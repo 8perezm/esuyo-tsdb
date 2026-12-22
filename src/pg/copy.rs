@@ -3508,9 +3508,14 @@ fn encode_copy_out_rs_bulk(
         .step_by(JOB_ROWS)
         .map(|s| (s, (s + JOB_ROWS).min(nrows)))
         .collect();
+    // Formatting reads session state (zone, datestyle/intervalstyle
+    // rendering) that pool workers do not inherit (#252): capture
+    // once on this thread, re-enter per 4096-row job.
+    let stmt_ctx = crate::sql::stmt_context::StmtContext::capture();
     let groups: Vec<std::result::Result<Vec<Vec<u8>>, crate::Error>> = jobs
         .par_iter()
         .map(|&(start, end)| {
+            let _ctx_guard = stmt_ctx.enter();
             crate::sql::cancel::check_token(cancel)?;
             let mut rows: Vec<Vec<u8>> = Vec::with_capacity(end - start);
             for ri in start..end {

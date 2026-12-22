@@ -164,6 +164,45 @@ fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
     crate::sql::tz::date_trunc_in_zone(unit, ns, &crate::sql::tz::current_zone()).ok()
 }
 
+/// Parse a compact interval spelling (`'1h'`, `'30m'`, `'500ms'`) for
+/// `timestamp_floor`, whose reference-dialect idiom is the compact form.
+/// Calendar units (`M` month, `y` year) have no fixed width and are
+/// refused, never guessed. Returns None when the text is not compact.
+fn parse_compact_interval(raw: &str) -> Option<i128> {
+    let t = raw.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = t.split_at(split);
+    if digits.is_empty() || unit.is_empty() || unit.eq_ignore_ascii_case("m") && unit == "M" {
+        return None;
+    }
+    let count: i128 = digits.parse().ok()?;
+    let mult: i128 = match unit {
+        "ns" | "n" => 1,
+        "us" | "U" => 1_000,
+        "ms" | "T" => 1_000_000,
+        "s" => NS_PER_SECOND as i128,
+        "m" => 60 * NS_PER_SECOND as i128,
+        "h" => 3_600 * NS_PER_SECOND as i128,
+        "d" => 86_400 * NS_PER_SECOND as i128,
+        "w" => 7 * 86_400 * NS_PER_SECOND as i128,
+        _ => return None,
+    };
+    let ns = count.checked_mul(mult)?;
+    (ns >= 1).then_some(ns)
+}
+
+/// `parse_interval` plus the compact spellings above; used only by
+/// `timestamp_floor` (the other bucket functions keep refusing them).
+fn parse_interval_with_compact(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
+    match parse_interval(s, dict) {
+        Ok(ns) => Ok(ns),
+        Err(e) => {
+            let raw = text_arg(s, dict)?;
+            parse_compact_interval(&raw).ok_or(e)
+        }
+    }
+}
+
 /// Parse a text interval such as `'5 minutes'`, `'1 day'`, `'250ms'` is
 /// *not* accepted (no silent guesses).  Unknown units are refused.
 fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
@@ -1867,6 +1906,23 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
+                let ts_ns = ts_arg(arg(args, 1))?;
+                let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
+                // Day/week buckets on timestamptz anchor to the
+                // session zone, like date_trunc.
+                if let Some(b) = bucket_day_week(ts_ns, stride, is_tstz) {
+                    checked_timestamp(b as i128, name)?
+                } else {
+                    let ts = ts_ns as i128;
+                    checked_timestamp(ts.div_euclid(stride) * stride, name)?
+                }
+            }
+        }
+        "timestamp_floor" => {
+            if arg(args, 0).is_null() || arg(args, 1).is_null() {
+                Value::Null
+            } else {
+                let stride = parse_interval_with_compact(arg(args, 0), dict)?;
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
                 // Day/week buckets on timestamptz anchor to the

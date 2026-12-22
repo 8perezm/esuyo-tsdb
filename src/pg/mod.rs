@@ -5900,13 +5900,24 @@ where
     let timeout_ms = resolve_statement_timeout(inner, session);
     let arming = arm_query_cancel(client, timeout_ms).await;
     let token = arming.token.clone();
-    let scanner = match crate::sql::exec::SelectStreamScanner::new(
-        engine.clone(),
-        sel,
-        dict,
-        now_ns,
-        Some(token),
-        SELECT_STREAM_CHUNK_ROWS,
+    let scanner_sid = lock_session(session).seq_session_id;
+    let scanner_zone = resolve_session_zone_name(session);
+    let scanner_iv = resolve_session_interval_style(session);
+    let scanner = match crate::sql::stmt_context::StmtContext::capture_with_engine_statement(
+        engine,
+        scanner_sid,
+        Some(&scanner_zone),
+        Some(scanner_iv),
+        || {
+            crate::sql::exec::SelectStreamScanner::new(
+                engine.clone(),
+                sel,
+                dict,
+                now_ns,
+                Some(token),
+                SELECT_STREAM_CHUNK_ROWS,
+            )
+        },
     ) {
         Ok(s) => s,
         Err(_) => {
@@ -8402,13 +8413,24 @@ where
     if let Some(sel) = streamable_sel {
         let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
         let prefix = copy::copy_out_initial_prefix(&spec, &defs);
-        let scanner = match crate::sql::exec::CopyOutScanner::new(
-            engine,
-            sel,
-            dict,
-            now_ns,
-            Some(token),
-            inner.config.copy_chunk_rows,
+        let scanner_sid = lock_session(session).seq_session_id;
+        let scanner_zone = resolve_session_zone_name(session);
+        let scanner_iv = resolve_session_interval_style(session);
+        let scanner = match crate::sql::stmt_context::StmtContext::capture_with_engine_statement(
+            &engine,
+            scanner_sid,
+            Some(&scanner_zone),
+            Some(scanner_iv),
+            || {
+                crate::sql::exec::CopyOutScanner::new(
+                    engine.clone(),
+                    sel,
+                    dict,
+                    now_ns,
+                    Some(token),
+                    inner.config.copy_chunk_rows,
+                )
+            },
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -8878,13 +8900,24 @@ where
         // empty. Peeking the first CopyData and comparing it to these
         // bytes tells us the COPY is empty without buffering the stream.
         let prefix = copy::copy_out_initial_prefix(&spec, &defs);
-        let scanner = match crate::sql::exec::CopyOutScanner::new(
-            engine,
-            sel,
-            dict,
-            now_ns,
-            Some(tok),
-            inner.config.copy_chunk_rows,
+        let scanner_sid = lock_session(&session).seq_session_id;
+        let scanner_zone = resolve_session_zone_name(&session);
+        let scanner_iv = resolve_session_interval_style(&session);
+        let scanner = match crate::sql::stmt_context::StmtContext::capture_with_engine_statement(
+            &engine,
+            scanner_sid,
+            Some(&scanner_zone),
+            Some(scanner_iv),
+            || {
+                crate::sql::exec::CopyOutScanner::new(
+                    engine.clone(),
+                    sel,
+                    dict,
+                    now_ns,
+                    Some(tok),
+                    inner.config.copy_chunk_rows,
+                )
+            },
         ) {
             Ok(s) => s,
             Err(e) => {

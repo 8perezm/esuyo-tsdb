@@ -75,6 +75,16 @@ pub(crate) struct PartitionWriter {
     /// path drops a stale-epoch writer instead of appending into the
     /// mover's source copy.
     tier_epoch: u64,
+    /// Shared per-partition writer guard entry (#264): appends lock
+    /// `writer_guard.mutex` (innermost, after `writers`) across
+    /// open+write, so no generation switch can land mid-append on
+    /// any handle.
+    writer_guard: Arc<crate::partition::WriterGuardEntry>,
+    /// `writer_guard.epoch` recorded when this writer started
+    /// opening: a flip/removal bumps it, and the append path drops
+    /// a cached writer whose recorded epoch no longer matches
+    /// instead of writing into the superseded generation.
+    gen_epoch: u64,
 }
 
 impl PartitionWriter {
@@ -497,6 +507,84 @@ fn append_pause_checkpoint(table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn append_pause_checkpoint(_table: &str) {}
 
+// Test-only one-shot pause INSIDE `append_inner` AFTER the writer
+// is acquired (cached or freshly opened) and BEFORE `write_batch`,
+// with the writers lock and the per-partition writer guard (#264)
+// held — the exact window of the reviewer's
+// `review_flip_mid_append_loses_rows` (#264): a generation switch
+// publisher must block on the guard until this append completes.
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static MID_APPEND_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot mid-append pause for `table`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_mid_append_pause_for(table: &str) {
+    MID_APPEND_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    MID_APPEND_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&MID_APPEND_PAUSE_TABLE) = Some(table.to_string());
+    MID_APPEND_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn mid_append_pause_reached() -> bool {
+    MID_APPEND_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_mid_append_pause() {
+    MID_APPEND_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn mid_append_pause_checkpoint(table: &str) {
+    if !MID_APPEND_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&MID_APPEND_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !MID_APPEND_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    MID_APPEND_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !MID_APPEND_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    MID_APPEND_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn mid_append_pause_checkpoint(_table: &str) {}
+
+/// Serializes every test that arms the process-global mid-append
+/// pause (one table slot): parallel tests would overwrite each
+/// other's armed table name and un-park the wrong append.
+#[cfg(test)]
+pub(crate) static WRITER_GUARD_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Lock [`WRITER_GUARD_TEST_SERIAL`] (poison-tolerant via
+/// [`crate::lock`]).
+#[cfg(test)]
+pub(crate) fn writer_guard_test_serial() -> std::sync::MutexGuard<'static, ()> {
+    crate::lock(&WRITER_GUARD_TEST_SERIAL)
+}
+
 // Test-only one-shot pause INSIDE `open_writer`, after the storage
 // directory resolution and torn-append recovery but before the
 // column-file opens, so a test can flip `CURRENT` to a successor
@@ -561,6 +649,70 @@ fn open_writer_pause_checkpoint(table: &str) {
 
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn open_writer_pause_checkpoint(_table: &str) {}
+
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static LAYOUT_PAUSE_TARGET: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Arm the one-shot layout pause for (`table`, `op`): the next
+/// layout-touching by-path operation (`close` / `seal` / `compress`
+/// prepare / `vacuum` prepare) for that table pauses right after it
+/// resolves the partition path (with its tier write guard already
+/// held), so a test can run a real MOVE exactly in the
+/// resolve->use window (#250).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn arm_layout_pause_for(table: &str, op: &str) {
+    LAYOUT_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    LAYOUT_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&LAYOUT_PAUSE_TARGET) = Some((table.to_string(), op.to_string()));
+    LAYOUT_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn layout_pause_reached() -> bool {
+    LAYOUT_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn release_layout_pause() {
+    LAYOUT_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn layout_pause_checkpoint(table: &str, op: &str) {
+    if !LAYOUT_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&LAYOUT_PAUSE_TARGET);
+        if armed_for.as_ref().map(|(t, o)| (t.as_str(), o.as_str())) != Some((table, op)) {
+            return;
+        }
+    }
+    if !LAYOUT_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    LAYOUT_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !LAYOUT_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    LAYOUT_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn layout_pause_checkpoint(_table: &str, _op: &str) {}
 
 // Test-only counters proving reopen cost: full-ts-column scans vs
 // O(1) tail reads in `init_sorted_state`.
@@ -1508,14 +1660,17 @@ impl Table {
     /// the superseded generation between that resolution and the
     /// column-file opens would otherwise surface as a bare ENOENT —
     /// or worse, hand back a writer appending into a deleted
-    /// generation. Seal/vacuum background publishes take this
-    /// writers lock, but the compression publish and the ALTER
-    /// superseded-generation cleanup do not, so the open itself
-    /// re-resolves: a NotFound after the generation moved, or a
-    /// completed open whose generation moved under it, drops any
-    /// partial writer and reopens on the live generation (bounded;
-    /// a generation that keeps moving is a loud error naming the
-    /// path and both generations, never a swallowed ENOENT).
+    /// generation. Since #264 every production caller holds the
+    /// per-partition writer guard across the open (`append_inner`,
+    /// `ensure_partition_writer`), and every flip takes the same
+    /// guard, so the generation cannot move mid-open there; this
+    /// bounded re-resolve is retained only for direct unguarded
+    /// callers (tests, offline tools): a NotFound after the
+    /// generation moved, or a completed open whose generation
+    /// moved under it, drops any partial writer and reopens on the
+    /// live generation (bounded; a generation that keeps moving is
+    /// a loud error naming the path and both generations, never a
+    /// swallowed ENOENT).
     fn open_writer(&self, path: &PathBuf) -> Result<PartitionWriter> {
         let mut last: Option<Error> = None;
         let mut last_gen_before = String::new();
@@ -1578,6 +1733,12 @@ impl Table {
     }
 
     fn open_writer_once(&self, path: &PathBuf) -> Result<PartitionWriter> {
+        // Record the writer-guard entry + epoch BEFORE resolving
+        // (#264): if a flip lands during an unguarded open (direct
+        // test callers), the epoch mismatch makes the next append
+        // reopen instead of trusting this writer.
+        let writer_guard = crate::partition::writer_guard_entry(path);
+        let gen_epoch = writer_guard.epoch.load(Ordering::SeqCst);
         // Column files live in the live generation directory
         // (`CURRENT` target after a seal; the root itself before).
         let storage = resolve_storage_dir(path);
@@ -1745,6 +1906,8 @@ impl Table {
         };
         Ok(PartitionWriter {
             tier_epoch,
+            writer_guard,
+            gen_epoch,
             columns,
             var_blobs,
             var_blob_paths,
@@ -1786,6 +1949,22 @@ impl Table {
     /// Callers must NOT hold the writers-cache lock: the mover's
     /// in-fence buffer hook takes that lock, so waiting on the fence
     /// while holding it would wedge both sides.
+    ///
+    /// #250 rule: every layout-touching by-path operation on `Table`
+    /// (close / seal / compress prepare+descriptors / vacuum
+    /// prepare+descriptors+whole vacuum / recover / tombstone+layout
+    /// probes) holds this guard for its WHOLE by-path operation,
+    /// acquired before any writers-lock/resolve. Lock order is
+    /// layout guard (outer callers) -> tier write guard -> writers
+    /// lock -> commit guard at publish; the guard is reentrant on
+    /// the same thread, so nested helpers (dirty sync inside
+    /// close/seal/prepare) compose. A concurrent MOVE's copy phase
+    /// proceeds in parallel and its finalization catch-up mirrors
+    /// the finished operation (marker, sealed/compressed/vacuumed
+    /// generation) into the target tier; the guard only ever waits
+    /// out the short `moving`/`move_wanted` fence, never the whole
+    /// move, and the mover's 30 s finalize drain bound turns a
+    /// pathological overlap into a retryable move error, not a hang.
     fn tier_write_guard(&self, date: Date) -> Result<Option<crate::tiering::TierWriteGuard>> {
         match &self.tiers {
             Some(registry) if !registry.is_hot_only() => Ok(Some(registry.begin_write(date)?)),
@@ -1933,9 +2112,26 @@ impl Table {
         }
         self.refuse_if_compressed_since_checked(date)?;
         let mut writers = crate::lock(&self.writers);
+        // Writer guard (#264), innermost after `writers`, held
+        // across the epoch check + open below.
+        let writer_guard = writers
+            .map
+            .get(&date)
+            .map(|w| Arc::clone(&w.writer_guard))
+            .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
+        let _writer_guard_lock = writer_guard.mutex.lock();
         if writers.contains(date) {
-            writers.touch(date);
-            return Ok(());
+            let stale = writers
+                .map
+                .get(&date)
+                .is_some_and(|w| w.gen_epoch != writer_guard.epoch.load(Ordering::SeqCst));
+            if !stale {
+                writers.touch(date);
+                return Ok(());
+            }
+            if let Some(mut stale_writer) = writers.remove(date) {
+                let _ = stale_writer.sync_all();
+            }
         }
         self.evict_writers_locked(&mut writers, self.schema.len())?;
         let writer = self.open_writer(&path)?;
@@ -2133,30 +2329,43 @@ impl Table {
         // identical, it does not add one per row).
         crate::lock(&self.symbols).flush()?;
         let mut writers = crate::lock(&self.writers);
-        // Generation-switch guard for a cached writer: a publish that
-        // flipped `CURRENT` without taking this writers lock
-        // (compression publish, ALTER superseded-generation cleanup)
-        // can leave a cached writer aimed at a superseded or deleted
-        // generation; writing through it would lose rows into an
-        // unlinked tree instead of failing loudly. Re-resolve and
-        // reopen on the live generation. (Seal/vacuum publishes drop
-        // the writer under this same lock, so they never leave a
-        // stale writer behind; see `open_writer` for the open-path
-        // half of the guard.)
+        // Writer guard (#264), innermost after `writers`: held
+        // across writer open + `write_batch` + rollback below, so
+        // no generation switch (flip/removal + superseded deletion,
+        // all of which take this same per-partition guard) can land
+        // between open and write on ANY handle of this partition —
+        // including a stale handle an ALTER swap left behind. The
+        // entry comes from the cached writer when there is one (no
+        // registry lookup on the hot path) or from the shared
+        // registry for a fresh open.
+        let writer_guard = writers
+            .map
+            .get(&date)
+            .map(|w| Arc::clone(&w.writer_guard))
+            .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
+        let _writer_guard_lock = writer_guard.mutex.lock();
+        // Stale-cache invalidation without a per-append `CURRENT`
+        // read: a switch completed before this append bumped the
+        // guard epoch, so a cached writer recorded under an older
+        // epoch is aimed at a superseded generation — drop and
+        // reopen on the live one.
         if writers.contains(date) {
-            let live_storage = resolve_storage_dir(&path);
             let stale = writers
                 .map
                 .get(&date)
-                .and_then(|w| w.paths.first())
-                .is_some_and(|p| p.parent() != Some(live_storage.as_path()));
+                .is_some_and(|w| w.gen_epoch != writer_guard.epoch.load(Ordering::SeqCst));
             if stale {
                 #[cfg(feature = "fault-inject")]
                 eprintln!(
-                    "[eno120-open] cached writer for {:?} partition {} is on a superseded generation (live storage {}); reopening",
+                    "[eno120-open] cached writer for {:?} partition {} is on a superseded generation (guard epoch {} != writer epoch {}); reopening",
                     self.name,
                     path.display(),
-                    live_storage.display()
+                    writer_guard.epoch.load(Ordering::SeqCst),
+                    writers
+                        .map
+                        .get(&date)
+                        .map(|w| w.gen_epoch)
+                        .unwrap_or(u64::MAX)
                 );
                 if let Some(mut stale_writer) = writers.remove(date) {
                     let _ = stale_writer.sync_all();
@@ -2171,6 +2380,10 @@ impl Table {
             let fresh = self.open_writer(&path)?;
             writers.insert(date, fresh);
         }
+        // Fault-inject pause with writers + writer guard held,
+        // after writer acquisition and before `write_batch` (#264
+        // deterministic mid-append window).
+        mid_append_pause_checkpoint(&self.name);
         // Maintain the sorted attribute in O(batch): batch internally
         // non-decreasing and its first value >= the stored last value.
         // Once false it stays false (no re-sorting).
@@ -2215,14 +2428,27 @@ impl Table {
                 // sorted flag flipped (the `.attrs` rewrite below);
                 // cloning it per batch was a wasted allocation on
                 // every append.
-                Ok(()) => Ok((
-                    writer.ts_sorted,
-                    if writer.ts_sorted != prev_sorted {
-                        writer.ts_col.clone()
-                    } else {
-                        None
-                    },
-                )),
+                //
+                // Flush userspace buffers to the OS while still
+                // holding the writer guard (#264): a publisher that
+                // acquires the guard after this append must see the
+                // acked rows in the files its revalidation/tail-merge
+                // reads; bytes left only in `BufWriter` would be
+                // invisible to it and then written into the
+                // superseded generation on drop. This is a `write()`
+                // per column, not an fsync — statement-level sync
+                // counts are unchanged.
+                Ok(()) => match writer.flush_buffers() {
+                    Ok(()) => Ok((
+                        writer.ts_sorted,
+                        if writer.ts_sorted != prev_sorted {
+                            writer.ts_col.clone()
+                        } else {
+                            None
+                        },
+                    )),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             }
         };
@@ -2388,7 +2614,14 @@ impl Table {
     /// column configured or persisted. Idempotent.
     pub fn seal_partition(&self, date: Date) -> Result<SealOutcome> {
         self.ensure_writable()?;
+        // Fence the whole by-path seal (#250): the guard is held
+        // across resolve + writer drop + generation rewrite, so a
+        // MOVE finalization waits for the seal to publish and its
+        // catch-up then mirrors the sealed tree into the target
+        // tier. Acquired before the writers lock (lock order).
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "seal");
         let Some(col) = self.seal_column_for(&root) else {
             return Err(Error::Unsupported(format!(
                 "table {:?} has no CLUSTER BY column configured",
@@ -2430,7 +2663,14 @@ impl Table {
     /// INSERTs keep flowing during encoding.
     pub(crate) fn prepare_compress(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
         self.ensure_writable()?;
+        // Fence resolve + flush (#250). Callers that build on the
+        // returned root must hold their own tier guard across the
+        // build+publish (catalog `compress_partition_date`, the
+        // leader prediction in `compress_entries`); standalone SQL
+        // COMPRESS additionally holds layout guards.
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "compress");
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -2459,6 +2699,9 @@ impl Table {
         &self,
         date: Date,
     ) -> Result<Option<crate::partition::LayoutDesc>> {
+        // Fence the by-path descriptor read (#250): a MOVE must not
+        // switch/delete the source tree between resolve and read.
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -2474,7 +2717,10 @@ impl Table {
     /// schema)` for a lock-free vacuum build/prediction.
     pub(crate) fn prepare_vacuum(&self, date: Date) -> Result<(PathBuf, Vec<ColumnDef>)> {
         self.ensure_writable()?;
+        // Fence resolve + flush (#250), as in `prepare_compress`.
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "vacuum");
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -2506,6 +2752,8 @@ impl Table {
         crate::partition::LayoutDesc,
         usize,
     )> {
+        // Fence the by-path descriptor read (#250).
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -2521,6 +2769,12 @@ impl Table {
     /// the writers guard. No-op when nothing is reclaimable.
     pub fn vacuum_partition(&self, date: Date) -> Result<crate::vacuum::VacuumOutcome> {
         self.ensure_writable()?;
+        // Fence the WHOLE synchronous vacuum (#250): prepare, fence
+        // read, lock-free build and publish all run on the root
+        // resolved here, so a MOVE finalization must wait for the
+        // publish (its catch-up then mirrors the vacuumed tree).
+        // `prepare_vacuum`'s own guard nests reentrantly.
+        let _tier_guard = self.tier_write_guard(date)?;
         let (root, schema) = self.prepare_vacuum(date)?;
         for _ in 0..3 {
             let fence = crate::vacuum::vacuum_fence_of(&root, &schema, self.schema_version())?;
@@ -2548,7 +2802,7 @@ impl Table {
                 Ok(mut o) => {
                     // Writers guard released: deferred superseded
                     // cleanup runs here, never under the guard.
-                    crate::vacuum::run_superseded_cleanup(&o.superseded_cleanup);
+                    crate::vacuum::run_superseded_cleanup(&root, &o.superseded_cleanup);
                     o.superseded_cleanup.clear();
                     return Ok(o);
                 }
@@ -2585,6 +2839,8 @@ impl Table {
         &self,
         date: Date,
     ) -> Result<Option<crate::partition::LayoutDesc>> {
+        // Fence the by-path descriptor read (#250).
+        let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date);
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -2599,11 +2855,15 @@ impl Table {
     /// Whether `date` carries a live tombstone pointer (see
     /// [`crate::compression::partition_has_live_tombstone`]).
     pub(crate) fn has_live_tombstone(&self, date: Date) -> Result<bool> {
+        // Fence the by-path probe (#250): the descriptor must name
+        // the live tree, not a tree a MOVE just deleted.
+        let _tier_guard = self.tier_write_guard(date)?;
         crate::compression::partition_has_live_tombstone(&self.partition_path(date), &self.schema)
     }
 
     /// Current layout descriptor of `date`'s partition.
     pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
+        let _tier_guard = self.tier_write_guard(date)?;
         crate::partition::current_layout_desc(&self.partition_path(date))
     }
 
@@ -2744,6 +3004,10 @@ impl Table {
     pub fn recover_partition(&self, date: Date) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only handle must never run it.
         self.ensure_writable()?;
+        // Fence the whole by-path recovery (#250): a MOVE must not
+        // relocate/delete the tree between resolve and truncate.
+        // Acquired before the writers lock (lock order).
+        let _tier_guard = self.tier_write_guard(date)?;
         {
             let mut writers = crate::lock(&self.writers);
             if let Some(mut writer) = writers.remove(date) {
@@ -2780,6 +3044,15 @@ impl Table {
 
     fn close_partition_inner(&self, date: Date, seal: bool) -> Result<()> {
         self.ensure_writable()?;
+        // Fence the WHOLE close (#250): writer drop, dirty sync,
+        // optional seal, `.attrs` persist and the `.closed` marker
+        // all land by the resolved path. A MOVE finalization waits
+        // for active guards, then its catch-up mirrors the closed
+        // tree into the target tier — the marker can never be
+        // written into a superseded tier. Acquired before the
+        // writers lock (lock order: the mover's in-fence hook takes
+        // that lock while finalization waits on this guard).
+        let _tier_guard = self.tier_write_guard(date)?;
         let mut writer_state: Option<(String, bool)> = None;
         let was_dirty: bool;
         {
@@ -2802,6 +3075,7 @@ impl Table {
             self.sync_partition_files(date)?;
         }
         let path = self.partition_path(date);
+        layout_pause_checkpoint(&self.name, "close");
         fs::create_dir_all(&path)?;
         let schema_file = path.join(".schema");
         if !schema_file.exists() || schema_file_is_empty(&schema_file) {
@@ -2919,6 +3193,14 @@ mod tests {
     /// of a compression/ALTER publish racing a replicated append).
     #[test]
     fn open_writer_reopens_when_generation_switches_mid_open() {
+        // #120+#264: a generation switch attempted while a writer
+        // open is parked (append holds the per-partition writer
+        // guard) must BLOCK until the append completes; the
+        // publisher then copies the post-append body, flips and
+        // deletes the superseded generation, and the next append
+        // reopens on the live generation via the guard epoch.
+        // Pre-fix the flip+delete landed mid-open and the append
+        // either ENOENTed or wrote into the deleted generation.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let schema = vec![
@@ -2937,31 +3219,33 @@ mod tests {
         table.append(date, batch(&[1, 2])).expect("append1");
         table.flush_buffers().expect("flush1");
         let part_root = root.join("2026.01.05").join("eno120t");
-        // Complete a first publish by hand: move the live legacy
-        // files into gen-000001 and flip CURRENT to it.
         let gen1 = part_root.join("gen-000001");
         fs::create_dir_all(&gen1).expect("gen1");
         for col in ["ts", "px"] {
             fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
         }
         crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
-        // Each round: park a writer open in the pause hook, then
-        // publish the next generation (copy live files, flip
-        // CURRENT, delete the superseded generation) exactly in
-        // the resolve->open window.
+        struct ReleaseOpenOnDrop;
+        impl Drop for ReleaseOpenOnDrop {
+            fn drop(&mut self) {
+                release_open_writer_pause();
+            }
+        }
         let mut expected_rows: usize = 2;
         for (from_gen, to_gen) in [("gen-000001", "gen-000002"), ("gen-000002", "gen-000003")] {
             table.drop_writer_for_date(date).expect("drop writer");
             arm_open_writer_pause_for("eno120t");
+            let _release = ReleaseOpenOnDrop;
             let mut t2 = table.clone();
-            let appender = std::thread::spawn(move || {
-                t2.append(
+            let (tx_append, rx_append) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_append.send(t2.append(
                     date,
                     crate::types::Batch::new(vec![
                         ColumnData::Timestamp(vec![3]),
                         ColumnData::Float(vec![3.0]),
                     ]),
-                )
+                ));
             });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             while !open_writer_pause_reached() {
@@ -2971,30 +3255,417 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let src = part_root.join(from_gen);
-            let dst = part_root.join(to_gen);
-            fs::create_dir_all(&dst).expect("dst gen");
-            for col in ["ts", "px"] {
-                fs::copy(src.join(col), dst.join(col)).expect("copy col");
+            // Publisher: takes the writer guard (blocks while the
+            // append is parked), only then copies the live body,
+            // flips and deletes the superseded generation.
+            let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+            let pub_root = part_root.clone();
+            let (from_s, to_s) = (from_gen.to_string(), to_gen.to_string());
+            std::thread::spawn(move || {
+                let entry = crate::partition::writer_guard_entry(&pub_root);
+                let _guard = entry.mutex.lock();
+                let src = pub_root.join(&from_s);
+                let dst = pub_root.join(&to_s);
+                let r = (|| {
+                    fs::create_dir_all(&dst)?;
+                    for col in ["ts", "px"] {
+                        fs::copy(src.join(col), dst.join(col))?;
+                    }
+                    crate::partition::flip_current(&pub_root, &to_s)?;
+                    fs::remove_dir_all(&src)?;
+                    Ok::<(), crate::error::Error>(())
+                })();
+                let _ = tx_pub.send(r);
+            });
+            // The publisher must not complete while the append is
+            // parked inside the open (guard held): bounded poll.
+            let poll_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < poll_deadline {
+                match rx_pub.try_recv() {
+                    Ok(_) => panic!(
+                        "generation switch completed while a writer open was parked mid-append (#264 guard missing)"
+                    ),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("publisher thread died")
+                    }
+                }
             }
-            crate::partition::flip_current(&part_root, to_gen).expect("flip");
-            fs::remove_dir_all(&src).expect("remove superseded");
             release_open_writer_pause();
-            let appended = appender
-                .join()
-                .expect("append thread panicked")
-                .expect("append must reopen on the live generation, not ENOENT");
+            let appended = rx_append
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("append thread wedged (deadlock watchdog)")
+                .expect("append must succeed on the generation it opened");
             assert_eq!(appended, 1);
+            rx_pub
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("publisher thread wedged (deadlock watchdog)")
+                .expect("publish");
             expected_rows += 1;
             assert_eq!(
                 table.row_count(date).expect("row_count"),
                 expected_rows,
                 "rows must land in the live generation"
             );
-            // Happy-path edge: the superseded generation is gone and
-            // the live one holds every row.
-            assert!(!src.exists(), "superseded generation removed");
+            assert!(
+                !part_root.join(from_gen).exists(),
+                "superseded generation removed"
+            );
         }
+    }
+
+    // ---- #264 writer-guard fault-point tests ---------------------
+    // APPEND_PAUSE / MID_APPEND pauses are process-global and
+    // table-scoped; every test below uses a unique table name and
+    // releases its pause on drop so a panic cannot wedge the suite.
+
+    struct MidAppendReleaseOnDrop;
+    impl Drop for MidAppendReleaseOnDrop {
+        fn drop(&mut self) {
+            release_mid_append_pause();
+        }
+    }
+
+    fn live_ts_values(part_root: &Path) -> Vec<i64> {
+        let storage = resolve_storage_dir(part_root);
+        let bytes = fs::read(storage.join("ts")).expect("live ts file");
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn assert_channel_open<T>(rx: &std::sync::mpsc::Receiver<T>, what: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(_) => panic!(
+                    "{what} completed while the append was parked mid-append (#264 guard missing)"
+                ),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("{what} thread died"),
+            }
+        }
+    }
+
+    fn make_gen_table(name: &str) -> (tempfile::TempDir, Table, Date, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let mut table = db.create_table(name, schema).expect("table");
+        let date = Date::new(2026, 1, 5).expect("date");
+        table
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![1, 2]),
+                    ColumnData::Float(vec![1.0, 2.0]),
+                ]),
+            )
+            .expect("seed append");
+        table.flush_buffers().expect("flush seed");
+        let part_root = root.join("2026.01.05").join(name);
+        let gen1 = part_root.join("gen-000001");
+        fs::create_dir_all(&gen1).expect("gen1");
+        for col in ["ts", "px"] {
+            fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+        }
+        crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+        (dir, table, date, part_root)
+    }
+
+    /// Reviewer's deterministic residual test (#264): the append is
+    /// parked AFTER `open_writer` returned (writer cached on
+    /// gen-000001), before `write_batch`. A publisher that copies
+    /// the live body, flips `CURRENT` and deletes gen-000001 must
+    /// block on the writer guard until the append completes; then
+    /// a further append lands in gen-000002. Final live ts values
+    /// must be exactly [1, 2, 3, 4] (pre-fix: [1, 2, 4], row 3
+    /// silently written into the deleted generation).
+    #[test]
+    fn review_flip_mid_append_loses_rows() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, mut table, date, part_root) = make_gen_table("wgflip");
+        arm_mid_append_pause_for("wgflip");
+        let _release = MidAppendReleaseOnDrop;
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Float(vec![3.0]),
+                ]),
+            ));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mid-append pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+        let pub_root = part_root.clone();
+        std::thread::spawn(move || {
+            let entry = crate::partition::writer_guard_entry(&pub_root);
+            let _guard = entry.mutex.lock();
+            let r = (|| {
+                let src = pub_root.join("gen-000001");
+                let dst = pub_root.join("gen-000002");
+                fs::create_dir_all(&dst)?;
+                for col in ["ts", "px"] {
+                    fs::copy(src.join(col), dst.join(col))?;
+                }
+                crate::partition::flip_current(&pub_root, "gen-000002")?;
+                fs::remove_dir_all(&src)?;
+                Ok::<(), crate::error::Error>(())
+            })();
+            let _ = tx_pub.send(r);
+        });
+        assert_channel_open(&rx_pub, "flip+delete publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append must succeed");
+        assert_eq!(appended, 1);
+        rx_pub
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("publisher wedged (deadlock watchdog)")
+            .expect("publish");
+        table
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![4]),
+                    ColumnData::Float(vec![4.0]),
+                ]),
+            )
+            .expect("append after flip");
+        table.flush_buffers().expect("flush");
+        assert_eq!(live_ts_values(&part_root), vec![1, 2, 3, 4]);
+        assert!(!part_root.join("gen-000001").exists());
+    }
+
+    /// Deadlock schedule 2 (#264): the publisher holds the writer
+    /// guard FIRST (copy+flip+delete), while an append arrives and
+    /// blocks acquiring the guard (holding only `writers`). The
+    /// publisher must complete without ever taking `writers`
+    /// (no lock-order inversion), then the append reopens on the
+    /// new generation via the epoch bump. Watchdog: both sides
+    /// must finish within 15 s or the test fails instead of
+    /// hanging the suite.
+    #[test]
+    fn writer_guard_schedule_publish_first_then_append() {
+        let (_dir, table, date, part_root) = make_gen_table("wgsched2");
+        let entry = crate::partition::writer_guard_entry(&part_root);
+        let guard = entry.mutex.lock();
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Float(vec![3.0]),
+                ]),
+            ));
+        });
+        // Append must be blocked on the guard while we hold it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        while std::time::Instant::now() < deadline {
+            match rx_append.try_recv() {
+                Ok(_) => panic!("append completed while the publisher held the writer guard"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("append thread died"),
+            }
+        }
+        let src = part_root.join("gen-000001");
+        let dst = part_root.join("gen-000002");
+        fs::create_dir_all(&dst).expect("dst");
+        for col in ["ts", "px"] {
+            fs::copy(src.join(col), dst.join(col)).expect("copy");
+        }
+        crate::partition::flip_current(&part_root, "gen-000002").expect("flip under held guard");
+        fs::remove_dir_all(&src).expect("delete superseded");
+        drop(guard);
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged after guard release (deadlock watchdog)")
+            .expect("append must reopen on gen-000002");
+        assert_eq!(appended, 1);
+        table.flush_buffers().expect("flush");
+        assert_eq!(live_ts_values(&part_root), vec![1, 2, 3]);
+        assert!(!part_root.join("gen-000001").exists());
+    }
+
+    /// Switch #3 (standalone SEAL, `seal_partition_dir`): the seal
+    /// takes the writer guard before reading live files, so a
+    /// mid-append-parked append blocks the seal; after release the
+    /// seal builds including the parked row. Pre-fix the seal
+    /// flipped + deleted the old generation while the append was
+    /// parked and row 3 was lost.
+    #[test]
+    fn writer_guard_seal_mid_append_no_row_loss() {
+        let _serial = writer_guard_test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+        ];
+        let db = crate::Database::open(&root).expect("db");
+        let mut table = db.create_table("wgseal", schema.clone()).expect("table");
+        table
+            .set_cluster_by(Some("sym".to_string()))
+            .expect("cluster by");
+        let date = Date::new(2026, 1, 5).expect("date");
+        let row = |ts: i64| {
+            crate::types::Batch::new(vec![
+                ColumnData::Timestamp(vec![ts]),
+                ColumnData::SymbolStr(vec![Some("A".to_string())]),
+                ColumnData::Float(vec![ts as f64]),
+            ])
+        };
+        table.append(date, row(1)).expect("seed1");
+        table.append(date, row(2)).expect("seed2");
+        table.flush_buffers().expect("flush");
+        let part_root = root.join("2026.01.05").join("wgseal");
+        arm_mid_append_pause_for("wgseal");
+        let _release = MidAppendReleaseOnDrop;
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(date, row(3)));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mid-append pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+        let pub_root = part_root.clone();
+        let pub_schema = schema.clone();
+        std::thread::spawn(move || {
+            let _ = tx_pub.send(crate::cluster::seal_partition_dir(
+                &pub_root,
+                &pub_schema,
+                "sym",
+            ));
+        });
+        assert_channel_open(&rx_pub, "standalone SEAL publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        let outcome = rx_pub
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("seal wedged (deadlock watchdog)")
+            .expect("seal");
+        assert_eq!(outcome.rows, 3, "seal body must include the parked row");
+        assert_eq!(live_ts_values(&part_root).len(), 3);
+    }
+
+    /// Switch #4 (compression publish): the guard is taken before
+    /// publish revalidation, so a parked append blocks the publish;
+    /// after release revalidation sees the new row and discards
+    /// the stale build (loud error, no flip). A retry then
+    /// compresses all 3 rows. Pre-fix the publish flipped +
+    /// deleted the old generation mid-append and row 3 was lost.
+    #[test]
+    fn writer_guard_compress_mid_append_no_row_loss() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, table, date, part_root) = make_gen_table("wgcomp");
+        let schema = table.schema().to_vec();
+        arm_mid_append_pause_for("wgcomp");
+        let _release = MidAppendReleaseOnDrop;
+        let mut t2 = table.clone();
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_append.send(t2.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Float(vec![3.0]),
+                ]),
+            ));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "mid-append pause never reached"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+        let pub_root = part_root.clone();
+        let pub_schema = schema.clone();
+        std::thread::spawn(move || {
+            let opts = crate::compression::CompressOptions {
+                suite: crate::compress::DEFAULT_SUITE,
+                require_closed: false,
+                publish_lock: None,
+            };
+            let _ = tx_pub.send(crate::compression::compress_partition_dir(
+                &pub_root,
+                &pub_schema,
+                &opts,
+            ));
+        });
+        assert_channel_open(&rx_pub, "compression publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        table.flush_buffers().expect("flush parked row");
+        let first = rx_pub
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("compress wedged (deadlock watchdog)");
+        assert!(
+            first.is_err(),
+            "stale compression build must be discarded by revalidation, got {first:?}"
+        );
+        let opts = crate::compression::CompressOptions {
+            suite: crate::compress::DEFAULT_SUITE,
+            require_closed: false,
+            publish_lock: None,
+        };
+        let retry = crate::compression::compress_partition_dir(&part_root, &schema, &opts)
+            .expect("compression retry");
+        assert_eq!(retry.rows, 3);
+        let rows = crate::partition::Partition::new(
+            part_root.clone(),
+            date,
+            "wgcomp".to_string(),
+            schema.clone(),
+        )
+        .row_count()
+        .expect("compressed row count");
+        assert_eq!(rows, 3);
     }
 
     /// Suspected-item regression: `.attrs` present but lacking the ts
@@ -3735,5 +4406,226 @@ mod tests {
             .expect("append after disarm");
         assert_eq!(table.row_count(date).expect("rc"), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Serializes the #250 layout-race tests: they share the
+    /// process-global layout-pause statics.
+    static LAYOUT_RACE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Two-tier table `t` (hot + warm) with 40 rows on 2026-12-11,
+    /// flushed and wrapped in an `Arc` (the shape of the #243-review
+    /// fault probes, now permanent).
+    fn layout_race_setup(
+        cluster: bool,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Arc<crate::tiering::TierRegistry>,
+        Arc<Table>,
+        Date,
+    ) {
+        let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let base =
+            std::env::temp_dir().join(format!("esuyo-layoutrace-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hot = base.join("hot");
+        let warm = base.join("warm");
+        fs::create_dir_all(&hot).expect("hot root");
+        fs::create_dir_all(&warm).expect("warm root");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+            ColumnDef::new("qty", ColumnType::Long).expect("qty"),
+        ];
+        let symbols = Arc::new(Mutex::new(SymbolDictionary::open(&hot).expect("dict")));
+        let mut table = Table::new(
+            hot.clone(),
+            "t".to_string(),
+            schema,
+            symbols,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        if cluster {
+            table
+                .set_cluster_by(Some("sym".to_string()))
+                .expect("cluster col");
+        }
+        let registry =
+            crate::tiering::TierRegistry::load(&hot, &[("warm".to_string(), warm.clone())], true)
+                .expect("load registry");
+        table.set_tiers(Arc::clone(&registry));
+        let date = Date::new(2026, 12, 11).expect("date");
+        let sym = table.intern_symbol("S").expect("intern");
+        let cols = vec![
+            ColumnData::Timestamp(
+                (0..40i64)
+                    .map(|i| 1_767_225_600_000_000_000 + i * 1_000_000)
+                    .collect(),
+            ),
+            ColumnData::Symbol(vec![sym; 40]),
+            ColumnData::Float(vec![1.5; 40]),
+            ColumnData::Long((0..40).collect()),
+        ];
+        table.append_columns(date, cols).expect("append 40");
+        table.flush().expect("flush");
+        (base, warm, registry, Arc::new(table), date)
+    }
+
+    /// Run `op` on its own thread, pause it immediately after it
+    /// resolves the partition path, run a real MOVE to warm while it
+    /// is paused, then release it. Returns (op result rendered by
+    /// the caller via the thread handle, move result) — implemented
+    /// as a closure driver used by the four race tests below.
+    fn run_paused_op_racing_move<R>(
+        reg: &Arc<crate::tiering::TierRegistry>,
+        date: Date,
+        op_name: &str,
+        op: impl FnOnce() -> R + Send + 'static,
+    ) -> (R, crate::error::Result<crate::tiering::MoveOutcome>)
+    where
+        R: Send + 'static,
+    {
+        arm_layout_pause_for("t", op_name);
+        let epoch_before = reg.epoch(date);
+        let op_thread = std::thread::spawn(op);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !layout_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{op_name} never reached its layout pause"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let reg2 = Arc::clone(reg);
+        let mover = std::thread::spawn(move || {
+            reg2.move_date(date, "warm", crate::tiering::MoveOptions::default())
+        });
+        // Deterministic rendezvous: on the fixed tree the mover
+        // reaches its finalization fence and queues on the layout
+        // op's tier write guard (`move_wanted`); on the unfixed
+        // tree it completes the move and flips the placement epoch.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !reg.move_wanted_for_test(date) && reg.epoch(date) == epoch_before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MOVE never reached finalization nor switched placement"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        release_layout_pause();
+        let op_result = op_thread.join().expect("op thread panicked");
+        let move_result = mover.join().expect("mover thread panicked");
+        (op_result, move_result)
+    }
+
+    /// #250: CLOSE paused after resolving the hot path, raced by a
+    /// real MOVE to warm. Fixed: the close holds the tier write
+    /// guard, the MOVE finalizes after it, and the `.closed` marker
+    /// lands in warm (exactly one tier). Pre-fix (review probe):
+    /// `Ok(())` with the marker + ghost dir in superseded hot.
+    #[test]
+    fn close_raced_by_real_move_lands_marker_in_landing_tier() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(false);
+        let t2 = Arc::clone(&table);
+        let (close_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "close", move || t2.close_partition(date));
+        let move_res = move_res.expect("MOVE must succeed after the guarded close");
+        assert!(!move_res.already_there, "MOVE must really relocate");
+        close_res.expect("close must succeed on the pre-move placement");
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(
+            warm_dir.join(".closed").exists(),
+            "marker must land in warm"
+        );
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #250: COMPRESS prepare paused after resolving the hot path,
+    /// raced by a real MOVE. Fixed: prepare holds the guard, so it
+    /// succeeds against the still-live source and the MOVE then
+    /// relocates it whole. Pre-fix (review probe): `Unsupported(
+    /// "partition .../hot/... does not exist")` after the MOVE.
+    #[test]
+    fn prepare_compress_raced_by_real_move_succeeds_on_live_source() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(false);
+        table.close_partition(date).expect("close for compress");
+        let t2 = Arc::clone(&table);
+        let (prep_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "compress", move || t2.prepare_compress(date));
+        move_res.expect("MOVE must succeed");
+        let (root, _schema) =
+            prep_res.expect("prepare_compress must succeed on the guarded source");
+        assert_eq!(
+            root,
+            base.join("hot").join(date.to_string()).join("t"),
+            "prepare resolved the pre-move source while fenced"
+        );
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(warm_dir.is_dir(), "partition must land in warm");
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #250: SEAL paused after resolving the hot path, raced by a
+    /// real MOVE. Fixed: the seal publishes under the guard and the
+    /// MOVE catch-up mirrors the sealed generation into warm.
+    #[test]
+    fn seal_raced_by_real_move_lands_sealed_in_landing_tier() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(true);
+        let t2 = Arc::clone(&table);
+        let (seal_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "seal", move || t2.seal_partition(date));
+        move_res.expect("MOVE must succeed after the guarded seal");
+        let outcome = seal_res.expect("seal must succeed on the guarded source");
+        assert_eq!(outcome.rows, 40, "seal must rewrite the real 40 rows");
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(warm_dir.is_dir(), "sealed partition must land in warm");
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #250: VACUUM (whole synchronous op, whose prepare pauses
+    /// after resolving the hot path) raced by a real MOVE. Fixed:
+    /// the op holds the guard across prepare+build+publish and
+    /// succeeds; pre-fix it fails with the hot path gone.
+    #[test]
+    fn vacuum_raced_by_real_move_succeeds_on_live_source() {
+        let _serial = crate::lock(&LAYOUT_RACE_TEST_LOCK);
+        let (base, _warm_root, reg, table, date) = layout_race_setup(false);
+        let t2 = Arc::clone(&table);
+        let (vac_res, move_res) =
+            run_paused_op_racing_move(&reg, date, "vacuum", move || t2.vacuum_partition(date));
+        move_res.expect("MOVE must succeed");
+        vac_res.expect("vacuum must succeed on the guarded source");
+        let hot_dir = base.join("hot").join(date.to_string()).join("t");
+        let warm_dir = base.join("warm").join(date.to_string()).join("t");
+        assert!(warm_dir.is_dir(), "partition must land in warm");
+        assert!(
+            !hot_dir.exists(),
+            "no ghost partition in the superseded tier"
+        );
+        assert_eq!(table.row_count(date).expect("rows"), 40);
+        let _ = fs::remove_dir_all(&base);
     }
 }
