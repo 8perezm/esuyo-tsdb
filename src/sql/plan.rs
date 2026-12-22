@@ -10412,9 +10412,52 @@ fn plan_table_factor(
             name,
             alias,
             args,
+            with_hints,
+            version,
+            with_ordinality,
+            partitions,
+            json_path,
             sample,
-            ..
+            index_directives,
+            inheritance,
         } => {
+            // Every FROM tail the parser accepts must be either
+            // implemented here or refused loudly (issue #298: a tail
+            // accepted and ignored returns wrong rows silently).
+            // TABLESAMPLE on a plain table and WITH ORDINALITY on
+            // generate_series/unnest (converted by the TVF rewrite
+            // before planning) are implemented; the rest is refused.
+            // This mirrors the DELETE/UPDATE target checks above.
+            if inheritance.is_some() {
+                return unsupported("FROM ONLY / inheritance markers are not supported yet");
+            }
+            if !with_hints.is_empty() {
+                return unsupported("table hints (WITH (...)) in FROM are not supported yet");
+            }
+            if let Some(version) = version {
+                return unsupported(format!(
+                    "table version ({version}) in FROM is not supported yet"
+                ));
+            }
+            if !partitions.is_empty() {
+                return unsupported(
+                    "partition selection (PARTITION (...)) in FROM is not supported yet",
+                );
+            }
+            if json_path.is_some() {
+                return unsupported("PartiQL json_path in FROM is not supported yet");
+            }
+            if !index_directives.is_empty() {
+                return unsupported("index hints in FROM are not supported yet");
+            }
+            if *with_ordinality {
+                return unsupported(
+                    "WITH ORDINALITY in FROM is only supported on generate_series/unnest table functions",
+                );
+            }
+            if args.is_some() && sample.is_some() {
+                return unsupported("TABLESAMPLE on a table function in FROM is not supported yet");
+            }
             if args.is_some() {
                 if let Some(r) = plan_udf_table_factor(
                     engine,

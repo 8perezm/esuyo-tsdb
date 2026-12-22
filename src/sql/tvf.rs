@@ -4539,12 +4539,57 @@ impl Rewriter {
                 name,
                 alias,
                 args: Some(targs),
+                with_hints,
+                version,
                 with_ordinality,
-                ..
+                partitions,
+                json_path,
+                sample,
+                index_directives,
+                inheritance,
             } => {
                 let fname = obj_last(name);
                 if fname != "generate_series" && fname != "unnest" {
                     return Ok(());
+                }
+                // Converting to a derived table would drop these
+                // decorations silently; refuse instead (issue #298).
+                // Other table functions keep them for the planner,
+                // which refuses them in plan_table_factor.
+                if inheritance.is_some() {
+                    return Err(Error::Unsupported(
+                        "FROM ONLY / inheritance markers are not supported yet".into(),
+                    ));
+                }
+                if !with_hints.is_empty() {
+                    return Err(Error::Unsupported(
+                        "table hints (WITH (...)) in FROM are not supported yet".into(),
+                    ));
+                }
+                if let Some(version) = version {
+                    return Err(Error::Unsupported(format!(
+                        "table version ({version}) in FROM is not supported yet"
+                    )));
+                }
+                if !partitions.is_empty() {
+                    return Err(Error::Unsupported(
+                        "partition selection (PARTITION (...)) in FROM is not supported yet".into(),
+                    ));
+                }
+                if json_path.is_some() {
+                    return Err(Error::Unsupported(
+                        "PartiQL json_path in FROM is not supported yet".into(),
+                    ));
+                }
+                if !index_directives.is_empty() {
+                    return Err(Error::Unsupported(
+                        "index hints in FROM are not supported yet".into(),
+                    ));
+                }
+                if sample.is_some() {
+                    return Err(Error::Unsupported(
+                        "TABLESAMPLE on a table function in FROM is not supported yet".into(),
+                    ));
                 }
                 let Some(arg_exprs) = table_fn_args(&targs.args) else {
                     return Ok(());
