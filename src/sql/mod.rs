@@ -57,6 +57,7 @@ pub(crate) mod seq_functions;
 pub(crate) mod sequences;
 pub(crate) mod session_guc;
 pub mod sessions;
+pub(crate) mod stmt_context;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
 pub(crate) mod to_char_temporal;
