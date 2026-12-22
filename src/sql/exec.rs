@@ -46643,7 +46643,10 @@ fn split_join_where(
         } else if cols.iter().all(|&c| c < lwidth) {
             left_preds.push(pred.clone());
         } else if cols.iter().all(|&c| c >= lwidth) {
-            if join_type == JoinType::Left || join_type == JoinType::Asof {
+            if join_type == JoinType::Left
+                || join_type == JoinType::Asof
+                || join_type == JoinType::Splice
+            {
                 post_preds.push(pred.clone());
             } else {
                 right_preds.push(remap_expr_columns(pred, &right_remap));
@@ -46701,6 +46704,21 @@ fn execute_source(
                 return Err(Error::Unsupported(
                     "WINDOW JOIN must be the outermost join in its SELECT".to_string(),
                 ));
+            }
+            if *join_type == JoinType::Splice {
+                return execute_splice_join(
+                    engine,
+                    left,
+                    right,
+                    on.as_ref(),
+                    *tolerance_ns,
+                    *strict,
+                    needed,
+                    preds,
+                    dict,
+                    now_ns,
+                    stats,
+                );
             }
             if *join_type == JoinType::Asof {
                 return execute_asof_join(
@@ -48723,6 +48741,7 @@ fn source_contains_asof(source: &SourcePlan) -> bool {
             ..
         } => {
             *join_type == JoinType::Asof
+                || *join_type == JoinType::Splice
                 || *join_type == JoinType::Window
                 || source_contains_asof(left)
                 || source_contains_asof(right)
@@ -49456,6 +49475,469 @@ fn execute_asof_join(
         cols,
     };
     filter_relation(&out, &post_preds, dict_ref, now_ns, stats.cancel_token())
+}
+
+/// Typed key component of one row for the SPLICE JOIN fast path
+/// (plain-column keys whose storage kinds match on both sides).
+/// NULL components become [`KeyVal::Null`]. Symbol ids ride as
+/// `Long` values: key position distinguishes them from genuine
+/// long keys, and both sides share the query dictionary snapshot.
+fn splice_fast_key_component(col: &RelCol, i: usize) -> KeyVal {
+    match col {
+        RelCol::Symbol(v) => match v.get(i).copied() {
+            Some(id) if id != SYMBOL_NULL => KeyVal::Long(id as i64),
+            _ => KeyVal::Null,
+        },
+        RelCol::Long(v) => match v.get(i).copied() {
+            Some(x) if x != LONG_NULL => KeyVal::Long(x),
+            _ => KeyVal::Null,
+        },
+        RelCol::Timestamp(v) => match v.get(i).copied() {
+            Some(x) if x != i64::MIN => KeyVal::Long(x),
+            _ => KeyVal::Null,
+        },
+        RelCol::Bool(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(KeyVal::Bool)
+            .unwrap_or(KeyVal::Null),
+        RelCol::Float(v) => match v.get(i).copied() {
+            Some(x) if !rel_float_is_null(x) => KeyVal::Float(if x == 0.0 {
+                0.0f64.to_bits()
+            } else if x.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                x.to_bits()
+            }),
+            _ => KeyVal::Null,
+        },
+        RelCol::Text(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().cloned())
+            .map(KeyVal::Text)
+            .unwrap_or(KeyVal::Null),
+        RelCol::Numeric(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().cloned())
+            .map(|d| KeyVal::Numeric(d.canonical_key()))
+            .unwrap_or(KeyVal::Null),
+        RelCol::Uuid(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().copied())
+            .map(KeyVal::Uuid)
+            .unwrap_or(KeyVal::Null),
+    }
+}
+
+/// One timestamp cell for the SPLICE JOIN fast path (`i64::MIN` =
+/// NULL / absent, matching the storage sentinel).
+fn splice_fast_time(col: &RelCol, i: usize) -> i64 {
+    match col {
+        RelCol::Timestamp(v) => v.get(i).copied().unwrap_or(i64::MIN),
+        RelCol::Long(v) => v.get(i).copied().unwrap_or(i64::MIN),
+        _ => i64::MIN,
+    }
+}
+
+/// `SPLICE JOIN` (full as-of join): every row of both sides, each
+/// paired with the latest row of the other side at or before it
+/// (equal keys, greatest designated timestamp `<=` its own; the
+/// last such row in storage order wins ties), NULL-extended when
+/// there is none (including before the first counterpart and for
+/// rows with a NULL key or NULL time). A pair produced from both
+/// directions is emitted once. Output order without `ORDER BY`:
+/// left-anchored rows in left input order, then right-anchored
+/// rows whose pair was not already emitted, in right input order.
+///
+/// Implementation: one merge pass per key group over both inputs
+/// sorted by (time, storage order) — no per-row search. Both
+/// sides are materialised (column-pruned) with evaluated key/time
+/// vectors, mirroring the materialised ASOF path; plain-column
+/// symbol/timestamp keys take the typed fast path above. Pushed
+/// predicates are applied after the join only (pushing a left
+/// predicate below the splice would wrongly keep right-anchored
+/// rows whose left counterpart the predicate filtered out).
+#[allow(clippy::too_many_arguments)]
+fn execute_splice_join(
+    engine: &crate::Engine,
+    left: &SourcePlan,
+    right: &SourcePlan,
+    on: Option<&Expr>,
+    tolerance_ns: Option<i64>,
+    strict: bool,
+    needed: &std::collections::HashSet<usize>,
+    preds: &[Expr],
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+) -> Result<Relation> {
+    let dict_ref: &SymSnapshot = dict.as_ref();
+    if strict {
+        return Err(Error::Unsupported(
+            "SPLICE JOIN does not take LT (strict) semantics".to_string(),
+        ));
+    }
+    let left_out = source_output_columns(engine, left)?;
+    let right_out = source_output_columns(engine, right)?;
+    let lwidth = left_out.len();
+    let rwidth = right_out.len();
+    let decomp = decompose_asof(on, lwidth, &left_out, &right_out, false)?;
+    if decomp.strict_op || decomp.following {
+        return Err(Error::Unsupported(
+            "SPLICE JOIN with a strict or following time comparison is not supported \
+             (use ASOF JOIN / LT JOIN)"
+                .to_string(),
+        ));
+    }
+    if !decomp.residuals.is_empty() {
+        return Err(Error::Unsupported(
+            "SPLICE JOIN supports only equality keys in ON (residual conditions \
+             are not supported)"
+                .to_string(),
+        ));
+    }
+
+    // Needed positions per side (+ key/time columns), as in ASOF.
+    let mut left_needed: std::collections::HashSet<usize> =
+        needed.iter().copied().filter(|&p| p < lwidth).collect();
+    let mut right_needed: std::collections::HashSet<usize> = needed
+        .iter()
+        .copied()
+        .filter(|&p| p >= lwidth)
+        .map(|p| p - lwidth)
+        .collect();
+    for (le, re) in &decomp.keys {
+        left_needed.extend(expr_column_set(le).into_iter().filter(|&c| c < lwidth));
+        right_needed.extend(
+            expr_column_set(re)
+                .into_iter()
+                .filter(|&c| c >= lwidth)
+                .map(|c| c - lwidth),
+        );
+    }
+    left_needed.extend(
+        expr_column_set(&decomp.left_time)
+            .into_iter()
+            .filter(|&c| c < lwidth),
+    );
+    right_needed.extend(
+        expr_column_set(&decomp.right_time)
+            .into_iter()
+            .filter(|&c| c >= lwidth)
+            .map(|c| c - lwidth),
+    );
+
+    let left_rel = execute_source(engine, left, &left_needed, &[], dict, now_ns, stats)?;
+    let right_rel = execute_source(engine, right, &right_needed, &[], dict, now_ns, stats)?;
+
+    let plain_col = |e: &Expr| match e {
+        Expr::Column { idx, .. } => Some(*idx),
+        _ => None,
+    };
+    let nkeys = decomp.keys.len();
+    // Fast path eligibility: plain time columns of timestamp/long
+    // storage kind, and plain key columns of matching storage kind
+    // on both sides.
+    let times_fast = match (
+        plain_col(&decomp.left_time),
+        plain_col(&decomp.right_time).and_then(|i| i.checked_sub(lwidth)),
+    ) {
+        (Some(li), Some(ri)) if li < left_rel.cols.len() && ri < right_rel.cols.len() => {
+            matches!(
+                (&left_rel.cols[li], &right_rel.cols[ri]),
+                (RelCol::Timestamp(_), RelCol::Timestamp(_))
+                    | (RelCol::Long(_), RelCol::Long(_))
+                    | (RelCol::Timestamp(_), RelCol::Long(_))
+                    | (RelCol::Long(_), RelCol::Timestamp(_))
+            )
+        }
+        _ => false,
+    };
+    let keys_fast = decomp.keys.iter().all(|(le, re)| {
+        match (
+            plain_col(le),
+            plain_col(re).and_then(|i| i.checked_sub(lwidth)),
+        ) {
+            (Some(li), Some(ri)) if li < left_rel.cols.len() && ri < right_rel.cols.len() => {
+                matches!(
+                    (&left_rel.cols[li], &right_rel.cols[ri]),
+                    (RelCol::Symbol(_), RelCol::Symbol(_))
+                        | (RelCol::Long(_), RelCol::Long(_))
+                        | (RelCol::Timestamp(_), RelCol::Timestamp(_))
+                        | (RelCol::Bool(_), RelCol::Bool(_))
+                        | (RelCol::Float(_), RelCol::Float(_))
+                        | (RelCol::Text(_), RelCol::Text(_))
+                        | (RelCol::Numeric(_), RelCol::Numeric(_))
+                        | (RelCol::Uuid(_), RelCol::Uuid(_))
+                )
+            }
+            _ => false,
+        }
+    });
+
+    let (left_comp, right_comp, left_times, right_times): (
+        Vec<KeyVal>,
+        Vec<KeyVal>,
+        Vec<i64>,
+        Vec<i64>,
+    ) = if times_fast && keys_fast {
+        let li_time = plain_col(&decomp.left_time).expect("fast time");
+        let ri_time = plain_col(&decomp.right_time)
+            .and_then(|i| i.checked_sub(lwidth))
+            .expect("fast time");
+        let left_times: Vec<i64> = (0..left_rel.len)
+            .map(|i| splice_fast_time(&left_rel.cols[li_time], i))
+            .collect();
+        let right_times: Vec<i64> = (0..right_rel.len)
+            .map(|i| splice_fast_time(&right_rel.cols[ri_time], i))
+            .collect();
+        let mut left_comp = vec![KeyVal::Null; left_rel.len * nkeys];
+        for (k, (le, _)) in decomp.keys.iter().enumerate() {
+            let li = plain_col(le).expect("fast key");
+            for i in 0..left_rel.len {
+                left_comp[i * nkeys + k] = splice_fast_key_component(&left_rel.cols[li], i);
+            }
+        }
+        let mut right_comp = vec![KeyVal::Null; right_rel.len * nkeys];
+        for (k, (_, re)) in decomp.keys.iter().enumerate() {
+            let ri = plain_col(re)
+                .and_then(|i| i.checked_sub(lwidth))
+                .expect("fast key");
+            for j in 0..right_rel.len {
+                right_comp[j * nkeys + k] = splice_fast_key_component(&right_rel.cols[ri], j);
+            }
+        }
+        (left_comp, right_comp, left_times, right_times)
+    } else {
+        // Generic path: evaluate key/time expressions per row.
+        let right_local = |e: &Expr| -> Expr {
+            let right_map: Vec<Option<usize>> = (0..lwidth + rwidth)
+                .map(|i| if i >= lwidth { Some(i - lwidth) } else { None })
+                .collect();
+            remap_expr_columns(e, &right_map)
+        };
+        let mut left_comp = vec![KeyVal::Null; left_rel.len * nkeys];
+        for (k, (le, _)) in decomp.keys.iter().enumerate() {
+            let vals = eval_over_relation(&left_rel, le, dict_ref, now_ns, stats.cancel_token())?;
+            for (i, v) in vals.iter().enumerate() {
+                left_comp[i * nkeys + k] = asof_key_val(v);
+            }
+        }
+        let mut right_comp = vec![KeyVal::Null; right_rel.len * nkeys];
+        for (k, (_, re)) in decomp.keys.iter().enumerate() {
+            let local = right_local(re);
+            let vals =
+                eval_over_relation(&right_rel, &local, dict_ref, now_ns, stats.cancel_token())?;
+            for (j, v) in vals.iter().enumerate() {
+                right_comp[j * nkeys + k] = asof_key_val(v);
+            }
+        }
+        let left_times: Vec<i64> = eval_over_relation(
+            &left_rel,
+            &decomp.left_time,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?
+        .iter()
+        .map(|v| value_to_ts(v).unwrap_or(i64::MIN))
+        .collect();
+        let right_time_local = right_local(&decomp.right_time);
+        let right_times: Vec<i64> = eval_over_relation(
+            &right_rel,
+            &right_time_local,
+            dict_ref,
+            now_ns,
+            stats.cancel_token(),
+        )?
+        .iter()
+        .map(|v| value_to_ts(v).unwrap_or(i64::MIN))
+        .collect();
+        (left_comp, right_comp, left_times, right_times)
+    };
+
+    // Group matchable rows (non-NULL time, no NULL key component)
+    // by key. Unmatchable rows keep a NULL counterpart below.
+    #[derive(Default)]
+    struct SpliceGroup {
+        l: Vec<usize>,
+        r: Vec<usize>,
+    }
+    let mut groups: Vec<SpliceGroup>;
+    if nkeys <= 1 {
+        let mut map: HashMap<KeyVal, SpliceGroup> = HashMap::new();
+        for i in 0..left_rel.len {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if left_times[i] == i64::MIN {
+                continue;
+            }
+            let key = if nkeys == 1 {
+                left_comp[i].clone()
+            } else {
+                KeyVal::Bool(true)
+            };
+            if key == KeyVal::Null {
+                continue;
+            }
+            map.entry(key).or_default().l.push(i);
+        }
+        for j in 0..right_rel.len {
+            if j & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if right_times[j] == i64::MIN {
+                continue;
+            }
+            let key = if nkeys == 1 {
+                right_comp[j].clone()
+            } else {
+                KeyVal::Bool(true)
+            };
+            if key == KeyVal::Null {
+                continue;
+            }
+            map.entry(key).or_default().r.push(j);
+        }
+        groups = map.into_values().collect();
+    } else {
+        let mut map: HashMap<Vec<KeyVal>, SpliceGroup> = HashMap::new();
+        for i in 0..left_rel.len {
+            if i & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if left_times[i] == i64::MIN {
+                continue;
+            }
+            let key: Vec<KeyVal> = left_comp[i * nkeys..(i + 1) * nkeys].to_vec();
+            if key.contains(&KeyVal::Null) {
+                continue;
+            }
+            map.entry(key).or_default().l.push(i);
+        }
+        for j in 0..right_rel.len {
+            if j & (CHUNK_ROWS - 1) == 0 {
+                stats.check_cancel()?;
+            }
+            if right_times[j] == i64::MIN {
+                continue;
+            }
+            let key: Vec<KeyVal> = right_comp[j * nkeys..(j + 1) * nkeys].to_vec();
+            if key.contains(&KeyVal::Null) {
+                continue;
+            }
+            map.entry(key).or_default().r.push(j);
+        }
+        groups = map.into_values().collect();
+    }
+
+    // Sort each group by (time, storage order); ts-partitioned
+    // storage usually arrives sorted already, so check first.
+    for g in &mut groups {
+        stats.check_cancel()?;
+        if g.l.windows(2).any(|w| left_times[w[0]] > left_times[w[1]]) {
+            let lt = &left_times;
+            g.l.sort_by_key(|&i| lt[i]);
+        }
+        if g.r
+            .windows(2)
+            .any(|w| right_times[w[0]] > right_times[w[1]])
+        {
+            let rt = &right_times;
+            g.r.sort_by_key(|&j| rt[j]);
+        }
+    }
+
+    // Merge pass per group: at each distinct timestamp, every left
+    // row pairs with the latest right at-or-before it (the last
+    // right row at this timestamp when present, else the last
+    // right row before it) and vice versa, subject to TOLERANCE.
+    let mut l2r: Vec<Option<usize>> = vec![None; left_rel.len];
+    let mut r2l: Vec<Option<usize>> = vec![None; right_rel.len];
+    for g in &groups {
+        let (mut a, mut b) = (0usize, 0usize);
+        let mut last_l: Option<usize> = None;
+        let mut last_r: Option<usize> = None;
+        while a < g.l.len() || b < g.r.len() {
+            let t = match (a < g.l.len(), b < g.r.len()) {
+                (true, true) => left_times[g.l[a]].min(right_times[g.r[b]]),
+                (true, false) => left_times[g.l[a]],
+                (false, true) => right_times[g.r[b]],
+                (false, false) => break,
+            };
+            let a0 = a;
+            while a < g.l.len() && left_times[g.l[a]] == t {
+                a += 1;
+            }
+            let b0 = b;
+            while b < g.r.len() && right_times[g.r[b]] == t {
+                b += 1;
+            }
+            let within = |other_t: i64| match tolerance_ns {
+                None => true,
+                Some(tol) => t - other_t <= tol,
+            };
+            let cur_r = if b > b0 { Some(g.r[b - 1]) } else { None };
+            let r_for_left = match cur_r {
+                Some(rj) if within(right_times[rj]) => Some(rj),
+                _ => last_r.filter(|&rj| within(right_times[rj])),
+            };
+            let cur_l = if a > a0 { Some(g.l[a - 1]) } else { None };
+            let l_for_right = match cur_l {
+                Some(li) if within(left_times[li]) => Some(li),
+                _ => last_l.filter(|&li| within(left_times[li])),
+            };
+            for &li in &g.l[a0..a] {
+                l2r[li] = r_for_left;
+            }
+            for &rj in &g.r[b0..b] {
+                r2l[rj] = l_for_right;
+            }
+            if a > a0 {
+                last_l = Some(g.l[a - 1]);
+            }
+            if b > b0 {
+                last_r = Some(g.r[b - 1]);
+            }
+        }
+    }
+
+    // Emit left-anchored rows in left order, then right-anchored
+    // rows whose pair was not already emitted by the left side.
+    let mut left_assign: Vec<Option<usize>> = Vec::with_capacity(left_rel.len + right_rel.len);
+    let mut right_assign: Vec<Option<usize>> = Vec::with_capacity(left_rel.len + right_rel.len);
+    for (i, &r) in l2r.iter().enumerate() {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        left_assign.push(Some(i));
+        right_assign.push(r);
+    }
+    for (j, &l) in r2l.iter().enumerate() {
+        if j & (CHUNK_ROWS - 1) == 0 {
+            stats.check_cancel()?;
+        }
+        let already = matches!(l, Some(i) if l2r.get(i).copied().flatten() == Some(j));
+        if !already {
+            left_assign.push(l);
+            right_assign.push(Some(j));
+        }
+    }
+    stats.materialised_join_rows += left_assign.len() as u64;
+
+    let mut cols: Vec<RelCol> = left_rel
+        .cols
+        .iter()
+        .map(|c| c.gather(&left_assign))
+        .collect();
+    cols.extend(right_rel.cols.iter().map(|c| c.gather(&right_assign)));
+    let out = Relation {
+        len: left_assign.len(),
+        cols,
+    };
+    filter_relation(&out, preds, dict_ref, now_ns, stats.cancel_token())
 }
 
 /// Typed right-side aggregate argument column for the WINDOW JOIN
@@ -53447,9 +53929,12 @@ fn try_execute_join_streaming(
             (None, Some(rn)) => (false, rn, left.as_ref()),
             (None, None) => return None,
         },
-        JoinType::Cross | JoinType::Asof | JoinType::Window | JoinType::Right | JoinType::Full => {
-            return None
-        }
+        JoinType::Cross
+        | JoinType::Asof
+        | JoinType::Splice
+        | JoinType::Window
+        | JoinType::Right
+        | JoinType::Full => return None,
     };
 
     let handle = engine.lookup_table(&probe_name).ok()?;

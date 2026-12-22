@@ -3,7 +3,8 @@
 //!
 //! * `SAMPLE BY <interval> [FILL(...)] [ALIGN TO CALENDAR|FIRST OBSERVATION]`
 //! * `LATEST ON <ts> [PARTITION BY <col>[, ...]]`
-//! * `ASOF JOIN` / `LT JOIN ... [ON (...)] [TOLERANCE <interval>]`
+//! * `ASOF JOIN` / `LT JOIN` / `SPLICE JOIN ... [ON (...)]
+//!   [TOLERANCE <interval>]`
 //! * `WINDOW JOIN ... [ON (...)] [TIME (l, r)] RANGE BETWEEN <bound>
 //!   AND <bound> [WJ | WJ1]` (see the WINDOW-JOIN design notes)
 //!
@@ -107,7 +108,7 @@ pub struct LatestSpec {
     pub partition_cols: Vec<String>,
 }
 
-/// One extracted `ASOF JOIN` / `LT JOIN` occurrence.
+/// One extracted `ASOF JOIN` / `LT JOIN` / `SPLICE JOIN` occurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsofSpec {
     /// Tolerance in nanoseconds, when a `TOLERANCE` clause was given.
@@ -115,6 +116,10 @@ pub struct AsofSpec {
     /// `true` for `LT JOIN` (strictly earlier match; `q.ts < t.ts`),
     /// `false` for `ASOF JOIN` (`q.ts <= t.ts`).
     pub strict: bool,
+    /// `true` for `SPLICE JOIN` (the full as-of join: rows from both
+    /// sides, each paired with the latest preceding row of the other
+    /// side).
+    pub splice: bool,
 }
 
 /// One extracted `WINDOW JOIN` occurrence (design the window-join design notes).
@@ -991,6 +996,7 @@ fn is_relation_stop_word(word_upper: &str) -> bool {
             | "CROSS"
             | "NATURAL"
             | "ASOF"
+            | "SPLICE"
             | "RANGE"
             | "TIME"
             | "WJ"
@@ -1120,6 +1126,13 @@ fn scan_asof(
                         native = true;
                         break;
                     }
+                    "USING" | "NATURAL" => {
+                        return Err(Error::Unsupported(
+                            "ASOF JOIN / LT JOIN / SPLICE JOIN do not support \
+                             USING/NATURAL (use ON (<left key> = <right key>, ...))"
+                                .to_string(),
+                        ));
+                    }
                     "ON" => {
                         if on_span.is_none() {
                             let on_start = j;
@@ -1181,6 +1194,9 @@ fn scan_asof(
                                                         | "RIGHT"
                                                         | "FULL"
                                                         | "CROSS"
+                                                        | "ASOF"
+                                                        | "LT"
+                                                        | "SPLICE"
                                                 ) {
                                                     break;
                                                 }
@@ -1220,7 +1236,7 @@ fn scan_asof(
                     }
                     "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "WINDOW" | "UNION"
                     | "EXCEPT" | "INTERSECT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL"
-                    | "CROSS" => break,
+                    | "CROSS" | "ASOF" | "LT" | "SPLICE" => break,
                     _ => {}
                 }
             }
@@ -1592,7 +1608,7 @@ fn scan_window_join(
                     }
                     "WHERE" | "GROUP" | "ORDER" | "LIMIT" | "HAVING" | "WINDOW" | "UNION"
                     | "EXCEPT" | "INTERSECT" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL"
-                    | "CROSS" | "ASOF" => break,
+                    | "CROSS" | "ASOF" | "SPLICE" => break,
                     _ => {}
                 }
             }
@@ -3360,13 +3376,15 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                     i += 1;
                     continue;
                 }
-                // ---- ASOF JOIN / LT JOIN ----
+                // ---- ASOF JOIN / LT JOIN / SPLICE JOIN ----
                 let is_asof = upper == "ASOF" && is_word(sql, toks.get(i + 1), "JOIN");
                 let is_lt = upper == "LT" && is_word(sql, toks.get(i + 1), "JOIN");
-                if is_asof || is_lt {
+                let is_splice = upper == "SPLICE" && is_word(sql, toks.get(i + 1), "JOIN");
+                if is_asof || is_lt || is_splice {
                     let Some(scope_id) = cur_scope else {
                         return Err(Error::Unsupported(
-                            "ASOF JOIN / LT JOIN is only allowed in a FROM clause inside a SELECT"
+                            "ASOF JOIN / LT JOIN / SPLICE JOIN is only allowed in a FROM \
+                             clause inside a SELECT"
                                 .to_string(),
                         ));
                     };
@@ -3379,9 +3397,10 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         AsofSpec {
                             tolerance_ns: scan.tolerance_ns,
                             strict: is_lt,
+                            splice: is_splice,
                         },
                     );
-                    if is_lt {
+                    if is_lt || is_splice {
                         edits.push(Edit {
                             start: tok.start,
                             end: tok.end,
@@ -3514,6 +3533,33 @@ mod tests {
         let p = preparse("SELECT * FROM t LT JOIN q ON (t.sym = q.sym)").expect("preparse");
         assert!(p.extras.asofs.values().next().expect("one asof").strict);
         assert!(p.sql.contains("ASOF JOIN q MATCH_CONDITION"));
+    }
+
+    #[test]
+    fn splice_join_rewritten_to_asof_match_condition() {
+        let p = preparse(
+            "SELECT * FROM trades t SPLICE JOIN quotes q ON (t.sym = q.sym) WHERE t.px > 1",
+        )
+        .expect("preparse splice");
+        let a = p.extras.asofs.values().next().expect("one splice spec");
+        assert!(a.splice, "spec must mark SPLICE JOIN");
+        assert!(!a.strict);
+        assert!(
+            p.sql.contains("MATCH_CONDITION (t.sym = q.sym)"),
+            "{}",
+            p.sql
+        );
+        assert!(!p.sql.to_ascii_uppercase().contains("SPLICE"), "{}", p.sql);
+        // Unkeyed form and bare-expression ON both rewrite.
+        let p = preparse("SELECT * FROM t SPLICE JOIN q").expect("preparse unkeyed");
+        assert!(p.extras.asofs.values().next().expect("spec").splice);
+        assert!(p.sql.contains("MATCH_CONDITION (TRUE)"), "{}", p.sql);
+        // String literals mentioning SPLICE JOIN are untouched.
+        let p = preparse("SELECT 'SPLICE JOIN q ON (x)' FROM t").expect("preparse literal");
+        assert!(p.extras.asofs.is_empty());
+        assert!(p.sql.contains("'SPLICE JOIN q ON (x)'"), "{}", p.sql);
+        // Outside a FROM the clause is refused clearly.
+        assert!(preparse("SPLICE JOIN q").is_err());
     }
 
     #[test]

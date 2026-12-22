@@ -2051,6 +2051,43 @@ With `TOLERANCE 1m` added to the ASOF query, the MSFT `09:45` trade,
 both `10:05` trades and the next-day trade match nothing (their latest
 quotes are more than a minute old) and their `px` comes back NULL.
 
+### SPLICE JOIN — the full as-of join (both timelines spliced)
+
+`SPLICE JOIN` keeps every row of *both* sides. Each left row is
+paired with the latest right row at or before it (exactly as
+`ASOF JOIN`), and each right row is paired with the latest left row
+at or before it; a pair produced from both directions is emitted
+once. Rows before the first counterpart on the other side (or with
+a NULL key or timestamp) keep NULLs on the other side, so the
+result is the interleaved trade+quote timeline rather than only
+the trade-anchored view. Join keys are the `ON` equalities as for
+`ASOF JOIN` (a lone bare column existing on both sides, `ON (sym)`,
+also works); without `ON` the designated timestamps pair the two
+streams. `TOLERANCE` applies to both directions: a counterpart
+older than the tolerance pairs as NULL, but the row itself is
+still emitted. Timestamp ties follow `ASOF JOIN`: among rows at
+the winning timestamp the last-stored row on that side wins, and
+rows sharing a timestamp that exists on both sides pair across
+the tie. `USING`/`NATURAL`, residual `ON` conditions beyond the
+equality keys, and strict/following time comparisons are refused
+(use `ASOF JOIN`/`LT JOIN` for those); `WHERE`, projections,
+`GROUP BY` and aggregates then operate on the spliced rows as
+usual. Without `ORDER BY`, rows come out left-anchored first (in
+left input order), then right-anchored rows not already emitted
+(in right input order); add `ORDER BY` for a chronological
+timeline (for example `ORDER BY coalesce(t.ts, q.ts)`).
+
+```sql
+SELECT t.sym, t.ts, t.px AS tpx, q.px AS qpx FROM trades t
+SPLICE JOIN quotes q ON (t.sym = q.sym)
+ORDER BY coalesce(t.ts, q.ts), t.sym;
+```
+
+On the ASOF example data this yields the eight trade rows above
+plus the quote rows that are not any trade's latest quote — or
+that precede the first trade of their symbol — each carrying the
+latest preceding trade (NULL before the first one).
+
 ### WINDOW JOIN — aggregates over a time window around each trade
 
 `WINDOW JOIN` (kdb+ `wj`/`wj1`) keeps every left row, like `ASOF JOIN`,
