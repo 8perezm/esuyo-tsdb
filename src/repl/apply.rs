@@ -2618,6 +2618,11 @@ impl crate::Engine {
                     needs_create = true;
                 }
                 if needs_create {
+                    // Deferred DROP removal (issue #240) may have left
+                    // a pending marker/trash for this name on this
+                    // follower: resolve it so the CREATE gets a fresh
+                    // directory, exactly as on the leader.
+                    self.resolve_pending_drop_for_create(name)?;
                     let handle = self.make_table_handle_cluster_pk(
                         name.clone(),
                         schema.clone(),
@@ -5116,6 +5121,10 @@ impl crate::Engine {
         let mut schema_owned = schema.clone();
         crate::types::normalize_column_ids(&mut schema_owned);
         let pk_names = crate::sql::keyed::primary_key_names(&schema_owned, &primary_key);
+        // Best-effort: a deferred DROP of this generation may still
+        // be pending (issue #240); detach it so the heal does not
+        // seed from the damaged files it is about to replay over.
+        let _ = self.resolve_pending_drop_for_create(table);
         let handle = self
             .make_table_handle_cluster_pk(
                 table.to_string(),

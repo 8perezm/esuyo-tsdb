@@ -251,7 +251,12 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
         if s.ends_with(".sidx.tmp") || s.ends_with(".gidx.tmp") {
             return true;
         }
+        // Detached DROP generations awaiting deferred removal
+        // (issue #240): never snapshot data — the DROP already
+        // applied; copying the bytes would only resurrect garbage
+        // the follower's startup sweep must delete anyway.
         if s == ".tx"
+            || s.starts_with(crate::database::DROP_TRASH_PREFIX)
             || s.starts_with(".seal-")
             || s.starts_with(".compress-tmp-")
             || s.starts_with(".alter-decoded-")
