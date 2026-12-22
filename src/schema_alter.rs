@@ -2559,7 +2559,6 @@ fn parse_built_marker(text: &str) -> Option<(usize, String, Vec<bool>)> {
 /// `[start, start+count)` of one final column to `out`.
 /// `live_dir` is the CURRENT live generation; the basis (old)
 /// schema names the source files there.
-#[allow(clippy::too_many_arguments)]
 fn append_converted_range(
     ctx: &AlterCtx,
     out: &mut File,
@@ -2771,7 +2770,6 @@ fn append_converted_range(
 /// build and the post-snapshot delta copy so both apply exactly the
 /// §8.4 cast matrix (including USING and PG typmod rounding) rather
 /// than silently NULL-filling rewritten rows.
-#[allow(clippy::too_many_arguments)]
 fn variable_values_for_range(
     ctx: &AlterCtx,
     action: &ColAction,
@@ -2964,7 +2962,6 @@ fn variable_values_for_range(
 /// Runs WITHOUT `commit_lock`: live appends only grow the files
 /// being prefix-read (fixed-width rows), and hardlinked columns
 /// track those appends by construction.
-#[allow(clippy::too_many_arguments)]
 fn build_partition(
     ctx: &AlterCtx,
     spec: &AlterSpec,
@@ -4863,7 +4860,6 @@ fn transform_mem_partitions(
 /// ancestor no-op (multi-ALTER replay reaches intermediate
 /// records whose effect a later ALTER already subsumed);
 /// `cur < expected` → `CorruptLog`; `cur == expected` → publish.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_alter_table_record(
     engine: &crate::Engine,
     _txid: u64,

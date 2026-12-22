@@ -459,6 +459,7 @@ fn crash_case(fault: &'static str, expect_tier: &str) {
 #[test]
 fn crash_recovery_at_every_move_phase() {
     // Before the COMMIT journal: roll back to hot, source untouched.
+    // (`crash_case` itself takes TIER_GLOBAL_INJECT_LOCK per case.)
     crash_case(TIER_FAULT_AFTER_BEGIN, "hot");
     crash_case(TIER_FAULT_MID_COPY, "hot");
     crash_case(TIER_FAULT_AFTER_COPY, "hot");

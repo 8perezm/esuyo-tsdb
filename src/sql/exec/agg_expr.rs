@@ -677,7 +677,6 @@ fn int_dec_const_parts<'a>(
     parts(left, right).or_else(|| parts(right, left))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_int_dec_const(
     compiled: &Compiled<'_>,
     def: &AggregateDef,
@@ -768,7 +767,6 @@ fn apply_int_dec_const(
 // Aggregate kernels (fold the compiled expression straight into `Acc`)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn minmax_loop_f(
     c: &Compiled<'_>,
     accs: &mut [Acc],
@@ -809,7 +807,6 @@ fn minmax_loop_f(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn minmax_loop_i(
     c: &Compiled<'_>,
     accs: &mut [Acc],
@@ -847,7 +844,6 @@ fn minmax_loop_i(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn minmax_loop_num(
     c: &Compiled<'_>,
     accs: &mut [Acc],
@@ -882,7 +878,6 @@ fn minmax_loop_num(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn count_loop(
     c: &Compiled<'_>,
     accs: &mut [Acc],
@@ -917,7 +912,6 @@ fn count_loop(
 /// Rows the mask rejects are not evaluated: a checked sub-expression
 /// (integer overflow, division by zero) on a filtered-out row must not
 /// fail the query (review F-5-1; the generic path defers identically).
-#[allow(clippy::too_many_arguments)]
 fn sum_float_expr(
     compiled: &Compiled<'_>,
     accs: &mut [Acc],
@@ -1090,7 +1084,6 @@ fn fget_of<'a>(node: &'a Node<'a>) -> Option<FGet<'a>> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn sum_f64_pair_unrolled<A, B, FOP, POST>(
     ga: A,
@@ -1261,7 +1254,6 @@ fn sum_f64_long_mul_slice(
 
 /// Dispatch the two-leaf f64 sum/avg kernel with monomorphized leaf getters.
 /// Returns `None` when the pair shape is not one of the specialized ones.
-#[allow(clippy::too_many_arguments)]
 fn sum_f64_pair_dispatch(
     ga: FGet<'_>,
     gb: FGet<'_>,
@@ -1591,7 +1583,6 @@ pub(crate) fn pred_compile<'a>(
 // Public entry point used by `run_agg_chunk_typed`
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     compiled: &Compiled<'_>,
     def: &AggregateDef,

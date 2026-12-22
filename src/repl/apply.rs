@@ -1286,7 +1286,6 @@ fn contentpin_tmpdir() -> std::path::PathBuf {
 /// the sealed body — all linear in the WAL / partition size, with
 /// no per-partition re-scan of other partitions' appends beyond
 /// rows whose key matches this partition's body.
-#[allow(clippy::too_many_arguments)]
 fn wal_seal_body_pin(
     wal: &crate::repl::log::Wal,
     table: &str,
@@ -1350,7 +1349,6 @@ fn wal_seal_body_pin(
     pin
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wal_seal_body_pin_inner(
     wal: &crate::repl::log::Wal,
     table: &str,
@@ -2620,6 +2618,11 @@ impl crate::Engine {
                     needs_create = true;
                 }
                 if needs_create {
+                    // Deferred DROP removal (issue #240) may have left
+                    // a pending marker/trash for this name on this
+                    // follower: resolve it so the CREATE gets a fresh
+                    // directory, exactly as on the leader.
+                    self.resolve_pending_drop_for_create(name)?;
                     let handle = self.make_table_handle_cluster_pk(
                         name.clone(),
                         schema.clone(),
@@ -5118,6 +5121,10 @@ impl crate::Engine {
         let mut schema_owned = schema.clone();
         crate::types::normalize_column_ids(&mut schema_owned);
         let pk_names = crate::sql::keyed::primary_key_names(&schema_owned, &primary_key);
+        // Best-effort: a deferred DROP of this generation may still
+        // be pending (issue #240); detach it so the heal does not
+        // seed from the damaged files it is about to replay over.
+        let _ = self.resolve_pending_drop_for_create(table);
         let handle = self
             .make_table_handle_cluster_pk(
                 table.to_string(),
@@ -5792,7 +5799,6 @@ impl crate::Engine {
     /// Any mismatch is a divergent log: fail loudly with
     /// `CorruptLog` and do not advance `applied_seq` (the caller
     /// only advances it after apply succeeds).
-    #[allow(clippy::too_many_arguments)]
     fn verify_overlapping_prefix(
         &self,
         handle: &Arc<TableHandle>,
@@ -6094,7 +6100,6 @@ impl crate::Engine {
     /// caller already probed (#224) — the sealed body being
     /// verified may include rows appended earlier in this record,
     /// which the physical snapshot includes.
-    #[allow(clippy::too_many_arguments)]
     fn verify_sealed_overlap_disk<F: Fn(String) -> Error>(
         &self,
         handle: &Arc<TableHandle>,
@@ -6169,7 +6174,6 @@ impl crate::Engine {
     /// like [`Self::verify_sealed_overlap_disk`] but reading the
     /// caller's guard-held columns, so probe and rows stay atomic
     /// against a mem seal publish (#224).
-    #[allow(clippy::too_many_arguments)]
     fn verify_sealed_overlap_mem<F: Fn(String) -> Error>(
         &self,
         handle: &Arc<TableHandle>,
@@ -6258,7 +6262,6 @@ impl crate::Engine {
     /// partition both sides and per-group sub-multiset containment
     /// is equivalent to whole-body containment — including duplicate
     /// counts within each run.
-    #[allow(clippy::too_many_arguments)]
     fn verify_sealed_body<F: Fn(String) -> Error>(
         &self,
         body_keys: &[Vec<CellKey>],

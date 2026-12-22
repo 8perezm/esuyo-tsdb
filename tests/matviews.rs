@@ -109,6 +109,31 @@ fn assert_mv_matches_live(engine: &Engine, mv: &str, live_query: &str) {
     );
 }
 
+fn mv_matches_live(engine: &Engine, mv: &str, live_query: &str) -> bool {
+    text_rows(engine, &format!("SELECT * FROM {mv}")) == text_rows(engine, live_query)
+}
+
+/// Poll for an AUTO_REFRESH effect (#244b): run `trigger` (the
+/// statement-entry path under test) and re-check the view contents
+/// until they match the live query, instead of sleeping a fixed
+/// 1200ms past the 1s interval. The interval expiry itself is the
+/// mechanism under test; its *effect* (contents updated after a
+/// triggering statement) is what we poll for. 60s anti-hang.
+fn wait_mv_matches_live(engine: &Engine, mv: &str, live_query: &str, mut trigger: impl FnMut()) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if mv_matches_live(engine, mv, live_query) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "materialized view {mv} never auto-refreshed to live contents"
+        );
+        trigger();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn setup_source(engine: &Engine) {
     ok(
         engine,
@@ -607,9 +632,13 @@ fn auto_refresh_fires_at_statement_entry() {
         before,
         "interval not yet elapsed: contents must still be the old generation"
     );
-    std::thread::sleep(Duration::from_millis(1200));
-    ok(&engine, "SELECT 1");
-    assert_mv_matches_live(&engine, "mv", SAMPLE_QUERY);
+    // Poll for the refresh effect (#244b) instead of sleeping a
+    // fixed 1200ms past the 1s interval: each SELECT 1 is a
+    // statement-entry trigger, and we stop as soon as the view
+    // contents match the live query.
+    wait_mv_matches_live(&engine, "mv", SAMPLE_QUERY, || {
+        let _ = engine.execute("SELECT 1");
+    });
 
     // REFRESH … CONCURRENTLY is accepted (atomic swap either way).
     insert_row(&engine, "2026-12-11 11:15:00", "CCC", 90, 3);
@@ -1338,17 +1367,33 @@ fn auto_refresh_params_coalesced_paths_backoff_and_clear() {
     // Parameterized execution path (prepared/bound parameters) must
     // run the statement-entry auto-refresh hook.
     insert_row(&engine, "2026-12-11 10:45:00", "BBB", 110, 7);
-    std::thread::sleep(Duration::from_millis(1200));
-    engine
-        .execute_params("SELECT $1", &[Value::Long(1)])
-        .expect("parameterized select");
-    assert_mv_matches_live(&engine, "amv", SAMPLE_QUERY);
+    // Poll via the parameterized path itself (#244b): every poll
+    // iteration is an execute_params statement-entry trigger.
+    wait_mv_matches_live(&engine, "amv", SAMPLE_QUERY, || {
+        engine
+            .execute_params("SELECT $1", &[Value::Long(1)])
+            .expect("parameterized select");
+    });
 
     // Break the definition, let the next statement fail auto-refresh
     // and install the per-view backoff, then restore the schema.
+    // Poll on the fault-inject failure counter (#244b): a SELECT 1
+    // trigger attempt only counts once the interval is due and the
+    // refresh actually failed + installed backoff.
     ok(&engine, "ALTER TABLE t DROP COLUMN qty");
-    std::thread::sleep(Duration::from_millis(1200));
-    ok(&engine, "SELECT 1");
+    let failures_before = esuyo_tsdb::matview_auto_refresh_failure_count();
+    let fail_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        ok(&engine, "SELECT 1");
+        if esuyo_tsdb::matview_auto_refresh_failure_count() > failures_before {
+            break;
+        }
+        assert!(
+            Instant::now() < fail_deadline,
+            "auto-refresh failure/backoff never installed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     ok(&engine, "ALTER TABLE t ADD COLUMN qty LONG DEFAULT 5");
     insert_row(&engine, "2026-12-11 11:15:00", "CCC", 90, 3);
     // Inside the 5s failure backoff the hook must not retry/refresh.
@@ -1369,9 +1414,10 @@ fn auto_refresh_params_coalesced_paths_backoff_and_clear() {
     ok(&engine, "REFRESH MATERIALIZED VIEW amv");
     assert_mv_matches_live(&engine, "amv", SAMPLE_QUERY);
     insert_row(&engine, "2026-12-11 12:15:00", "CCC", 120, 9);
-    std::thread::sleep(Duration::from_millis(1200));
-    ok(&engine, "SELECT 1");
-    assert_mv_matches_live(&engine, "amv", SAMPLE_QUERY);
+    // Poll for the post-backoff-clear refresh effect (#244b).
+    wait_mv_matches_live(&engine, "amv", SAMPLE_QUERY, || {
+        let _ = engine.execute("SELECT 1");
+    });
 }
 
 #[test]

@@ -88,7 +88,6 @@ fn spawn_node_with_repl_port(
 /// Like `spawn_node_with_repl_port`, with an optional
 /// `--copy-chunk-rows` override (atomic-COPY kill tests land a
 /// chunk deterministically instead of streaming 100k rows).
-#[allow(clippy::too_many_arguments)]
 fn spawn_node_opts(
     data_dir: &Path,
     role: &str,

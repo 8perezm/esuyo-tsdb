@@ -223,7 +223,6 @@ fn aggregate_template(agg: &sast::ExprWithAlias) -> Result<AggTemplate> {
 /// Build the SQL for a standard-form PIVOT table factor. `inner_sql` is
 /// the Display form of the input table factor; `inner_cols` are its
 /// output column names in order.
-#[allow(clippy::too_many_arguments)]
 pub fn pivot_sql(
     inner_sql: &str,
     aggregate_functions: &[sast::ExprWithAlias],
