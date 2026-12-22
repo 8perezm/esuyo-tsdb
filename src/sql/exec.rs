@@ -3370,6 +3370,75 @@ pub(crate) fn run_auto_vacuum_sweep(engine: &crate::Engine) {
 // DELETE execution (design §§5-6, task 5 — standalone only)
 // ---------------------------------------------------------------------------
 
+/// Test/fault-inject pause at SELECT entry (#244): when armed for
+/// a specific cancel token, `execute_select` pauses deterministically
+/// after planning, before any chunk runs. A test can then cancel
+/// the token *while the statement is provably in flight* (reached
+/// flag set, result not yet sent) instead of sleeping a
+/// baseline-derived fraction of a measured run and hoping the
+/// query is still running. The pause polls the token and a release
+/// flag, with a 60 s safety timeout so a wedged test cannot hang
+/// the suite forever. One-shot and keyed by token identity, so
+/// parallel statements can never consume another test's arm.
+#[cfg(any(test, feature = "fault-inject"))]
+static QUERY_PAUSE_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static QUERY_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static QUERY_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub fn arm_query_pause_for_token(token: &CancelToken) {
+    QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_TOKEN.store(
+        token as *const CancelToken as usize,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub fn query_pause_reached() -> bool {
+    QUERY_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub fn release_query_pause() {
+    QUERY_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn query_pause_at_select_start(cancel: Option<&CancelToken>) {
+    let Some(tok) = cancel else { return };
+    let armed_for = QUERY_PAUSE_TOKEN.load(std::sync::atomic::Ordering::SeqCst);
+    if armed_for == 0 || armed_for != tok as *const CancelToken as usize {
+        return; // armed for another statement (or nobody); leave the arm
+    }
+    if QUERY_PAUSE_TOKEN.swap(0, std::sync::atomic::Ordering::SeqCst) != armed_for {
+        return;
+    }
+    QUERY_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !QUERY_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if check_token(cancel).is_err() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn query_pause_at_select_start(_cancel: Option<&CancelToken>) {}
+
 /// Test/fault-inject pause hook (design §11): when armed, the
 /// DELETE scan pauses deterministically right after its statement
 /// snapshot is captured, so a test can append rows *during* the
@@ -33273,6 +33342,11 @@ pub fn execute_query(
     stats: &mut ExecStats,
 ) -> Result<ResultSet> {
     stats.check_cancel()?;
+    // Test/fault-inject pause (#244): deterministic mid-flight point
+    // for cancel tests, common to every SELECT family (window and
+    // ASOF dispatch around `execute_select`, so the pause cannot
+    // live there); a no-op in normal builds.
+    query_pause_at_select_start(stats.cancel_token());
     match plan {
         QueryPlan::Select(sel) => {
             // Safety backstop: DISTINCT ON and ROLLUP/CUBE/GROUPING

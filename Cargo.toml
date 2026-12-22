@@ -25,6 +25,10 @@ fault-inject = []
 file-id = "0.2"
 parking_lot = "0.12"
 memmap2 = "0.9"
+# Byte search (`memchr`/`memchr2`-style scans) for the COPY text
+# parser's per-chunk/per-line dispatch; already in Cargo.lock
+# transitively (2.8.4), promoted to a direct dependency.
+memchr = "2"
 rayon = "1.12.0"
 # Pure-Rust LZ4 block codec for src/compress/ (design D2). MIT-licensed,
 # Apache-2.0 compatible; frame/twox-hash features are disabled to keep the

@@ -8,20 +8,25 @@
 //! mutable-file bytes), then INSERTs resume while append-only
 //! column prefixes are copied capped at the captured limits.
 //!
-//! This test measures the stall directly: a writer thread inserts
-//! single rows throughout `create_snapshot` over a multi-million-row
-//! tree and records per-statement latency; the maximum latency
-//! during the snapshot must be a small fraction of the snapshot
-//! wall time, every acknowledged insert must land, and the snapshot
-//! must still install a consistent tree.
+//! This test proves the stall is gone from observed state, not
+//! from elapsed time (#244): a progress callback parks the
+//! snapshot thread inside the phase-2 copy (after the phase-1
+//! locks have dropped), and a writer thread must keep landing
+//! acknowledged inserts while the snapshot is provably still in
+//! progress (its done-flag cannot be set — the callback has not
+//! returned). Every acknowledged insert must land, and the
+//! snapshot must still install a consistent tree. The old version
+//! asserted `max_insert < snap_wall/2` and `< 75ms` — wall-clock
+//! bounds that flake on a loaded host where one unlucky insert
+//! waits on disk/CPU contention unrelated to the snapshot locks.
 
 #![cfg(feature = "server")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+use esuyo_tsdb::repl::snapshot::{create_snapshot_opts, install_snapshot, SnapshotCopyOptions};
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
     Batch, ColumnData, Database, Date, Engine, EngineOptions, QueryResult, ReplConfig, ReplState,
@@ -129,17 +134,14 @@ fn inserts_keep_flowing_during_snapshot_copy() {
     }
 
     let done = Arc::new(AtomicBool::new(false));
-    let latencies: Arc<Mutex<Vec<Duration>>> = Arc::new(Mutex::new(Vec::new()));
-    let inserted = Arc::new(Mutex::new(0u64));
+    let inserted = Arc::new(AtomicU64::new(0));
     let writer = {
         let engine = Arc::clone(&leader);
         let done = Arc::clone(&done);
-        let latencies = Arc::clone(&latencies);
         let inserted = Arc::clone(&inserted);
         std::thread::spawn(move || {
             let mut i = 0u64;
             while !done.load(Ordering::Relaxed) {
-                let t = Instant::now();
                 engine
                     .execute(&format!(
                         "INSERT INTO ins VALUES ('2026-12-11 12:{:02}:{:02}', 'S0002', {})",
@@ -148,39 +150,122 @@ fn inserts_keep_flowing_during_snapshot_copy() {
                         i as f64
                     ))
                     .expect("insert during snapshot");
-                latencies.lock().unwrap().push(t.elapsed());
-                *inserted.lock().unwrap() += 1;
+                inserted.fetch_add(1, Ordering::Relaxed);
                 i += 1;
             }
         })
     };
 
+    // Snapshot thread: its progress callback parks it inside the
+    // phase-2 copy on the first copied file. Phase-1 locks have
+    // already dropped by then (see `create_snapshot_opts`), so a
+    // writer insert landing while `copy_paused` is set and
+    // `snapshot_done` is still clear is direct state proof that
+    // INSERTs flow during the copy — no latency measurement.
     let snap_dir = tmp.path().join("snapshot");
-    let t0 = Instant::now();
-    let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
-    let snap_wall = t0.elapsed();
+    let copy_paused = Arc::new(AtomicBool::new(false));
+    let copy_claimed = Arc::new(AtomicBool::new(false));
+    let release_copy = Arc::new(AtomicBool::new(false));
+    let snapshot_done = Arc::new(AtomicBool::new(false));
+    // Releases a parked snapshot thread if an assert below panics.
+    struct ReleaseCopyOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseCopyOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _release_guard = ReleaseCopyOnDrop(Arc::clone(&release_copy));
+    let (mtx, mrx) = std::sync::mpsc::channel();
+    {
+        let leader = Arc::clone(&leader);
+        let lstate = Arc::clone(&lstate);
+        let snap_dir = snap_dir.clone();
+        let copy_paused = Arc::clone(&copy_paused);
+        let copy_claimed = Arc::clone(&copy_claimed);
+        let release_copy = Arc::clone(&release_copy);
+        let snapshot_done = Arc::clone(&snapshot_done);
+        std::thread::spawn(move || {
+            let progress: Arc<dyn Fn(u64, u64) + Send + Sync> = {
+                let copy_paused = Arc::clone(&copy_paused);
+                let copy_claimed = Arc::clone(&copy_claimed);
+                let release_copy = Arc::clone(&release_copy);
+                Arc::new(move |_copied: u64, _planned: u64| {
+                    if copy_claimed.swap(true, Ordering::Relaxed) {
+                        return; // only the first progress call parks
+                    }
+                    copy_paused.store(true, Ordering::Relaxed);
+                    let deadline = Instant::now() + Duration::from_secs(120);
+                    while !release_copy.load(Ordering::Relaxed) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            };
+            let opts = SnapshotCopyOptions {
+                progress: Some(progress),
+                ..Default::default()
+            };
+            let res = create_snapshot_opts(&leader, &lstate, &snap_dir, &opts);
+            snapshot_done.store(true, Ordering::Relaxed);
+            let _ = mtx.send(res);
+        });
+    }
+
+    // Bounded poll on the state itself (anti-hang deadlines only):
+    // wait until the snapshot thread is parked in the phase-2 copy,
+    // then require >=20 more acknowledged inserts to land while
+    // `snapshot_done` is still false. The snapshot thread cannot
+    // set `snapshot_done` while parked in the callback, so this
+    // conjunction is deterministic on any host speed/load.
+    let paused_deadline = Instant::now() + Duration::from_secs(120);
+    while !copy_paused.load(Ordering::Relaxed) {
+        assert!(
+            Instant::now() < paused_deadline,
+            "snapshot copy never reached its progress callback (anti-hang 120s)"
+        );
+        assert!(
+            !snapshot_done.load(Ordering::Relaxed),
+            "snapshot finished without ever parking in the copy callback"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let baseline_inserted = inserted.load(Ordering::Relaxed);
+    let flow_deadline = Instant::now() + Duration::from_secs(60);
+    while inserted.load(Ordering::Relaxed) < baseline_inserted + 20 {
+        assert!(
+            Instant::now() < flow_deadline,
+            "only {} inserts landed while the snapshot copy was parked \
+             (baseline {baseline_inserted}); INSERTs stalled behind the copy",
+            inserted.load(Ordering::Relaxed)
+        );
+        assert!(
+            !snapshot_done.load(Ordering::Relaxed),
+            "snapshot finished before the inserts landed (test setup broken)"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !snapshot_done.load(Ordering::Relaxed),
+        "snapshot must still be in progress (parked in copy) while inserts land"
+    );
+    eprintln!(
+        "snapshot_insert_flow: inserts during parked copy: {} -> {} (N=20 required)",
+        baseline_inserted,
+        inserted.load(Ordering::Relaxed)
+    );
+
+    release_copy.store(true, Ordering::Relaxed);
+    let manifest = mrx
+        .recv_timeout(Duration::from_secs(120))
+        .expect("snapshot thread did not finish (anti-hang 120s)")
+        .expect("create snapshot");
+    assert!(
+        snapshot_done.load(Ordering::Relaxed),
+        "snapshot_done flag must be set once the thread returns"
+    );
     done.store(true, Ordering::Relaxed);
     writer.join().expect("writer thread");
-
-    let lats = latencies.lock().unwrap();
-    let n_inserted = *inserted.lock().unwrap();
-    assert!(n_inserted >= 5, "writer made only {n_inserted} inserts");
-    let max_insert = lats.iter().max().copied().unwrap_or(Duration::ZERO);
-    eprintln!("snapshot wall={snap_wall:?} inserts={n_inserted} max_insert={max_insert:?}");
-    assert!(
-        snap_wall >= Duration::from_millis(25),
-        "snapshot copy too fast ({snap_wall:?}) to judge the stall; enlarge the seed"
-    );
-    assert!(
-        max_insert < snap_wall / 2,
-        "insert stalled {max_insert:?} during a {snap_wall:?} snapshot copy: \
-         INSERTs must keep flowing while the copy runs"
-    );
-    assert!(
-        max_insert < Duration::from_millis(75),
-        "insert stalled {max_insert:?} during snapshot (limit 75ms)"
-    );
-    drop(lats);
+    let n_inserted = inserted.load(Ordering::Relaxed);
+    assert!(n_inserted >= 20, "writer made only {n_inserted} inserts");
 
     // Every acknowledged insert landed.
     assert_eq!(
