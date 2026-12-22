@@ -181,6 +181,14 @@ pub enum Error {
     #[error("replication error: {0}")]
     Repl(String),
 
+    /// A storage-tier root is missing/unmounted/unaccessible, or a
+    /// partition directory is unexpectedly missing. Surfaced over
+    /// PostgreSQL as SQLSTATE `58030` (io_error) — distinct from
+    /// `CorruptColumnFile` so callers do not mistake media loss for
+    /// torn column bytes.
+    #[error("tier unavailable: {0}")]
+    TierUnavailable(String),
+
     /// Raft mode: this node is not the leader (or a deposed leader that
     /// lost quorum). The message names the current leader when known.
     /// Surfaced over PostgreSQL as SQLSTATE `25006`.

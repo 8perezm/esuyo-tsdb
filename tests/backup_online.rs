@@ -200,6 +200,52 @@ fn online_backup_quiesced_matches_statement_prefix_and_ignores_later_writes() {
     );
 }
 
+/// Issue #210: an online (snapshot) backup taken after a clean
+/// rename must restore the renamed table with its rows, verify
+/// clean offline, and reopen — the snapshot manifest carries the
+/// table identity across the name change.
+#[test]
+fn online_backup_after_rename_restores_renamed_table() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    ok(
+        &leader,
+        "INSERT INTO t (ts, sym, px, qty) VALUES \
+         ('2026-12-11 10:00:00', 'A', 1.0, 10), ('2026-12-12 10:00:00', 'B', 2.0, 11)",
+    );
+    ok(&leader, "ALTER TABLE t RENAME TO t2");
+
+    let backup = tmp.path().join("backup");
+    backup_online(&leader, &backup, &opts_default()).expect("online backup after rename");
+    verify_backup(&backup).expect("verify online backup");
+    drop(state);
+    drop(leader);
+
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore online backup");
+    let reports = esuyo_tsdb::verify_data_dir(&restored).expect("verify restored");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "restored renamed tree must verify clean: {:?}",
+        reports
+            .iter()
+            .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+            .collect::<Vec<_>>()
+    );
+    let engine = Engine::open(&restored).expect("open restored");
+    let got = text_rows(&engine, "SELECT qty, sym FROM t2 ORDER BY qty");
+    assert_eq!(
+        got,
+        vec![
+            vec![Some("10".into()), Some("A".into())],
+            vec![Some("11".into()), Some("B".into())],
+        ]
+    );
+    eprintln!("online-backup-after-rename cases examined: N=1 backup+restore+verify");
+}
+
 #[test]
 fn online_backup_under_load_matches_wal_prefix() {
     let tmp = tempfile::tempdir().expect("tempdir");

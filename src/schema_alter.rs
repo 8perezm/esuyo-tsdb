@@ -272,11 +272,16 @@ pub(crate) struct AlterSpec {
     pub final_schema: Vec<ColumnDef>,
     pub final_cluster_by: Option<String>,
     pub ops: Vec<AlterOp>,
+    /// Explicit target schema version when this spec does not
+    /// describe a single WAL ALTER step (startup stale-tier repair
+    /// rolls a lagging partition forward over several versions at
+    /// once). `None` keeps the usual `expected_version + 1`.
+    pub target_version: Option<u64>,
 }
 
 impl AlterSpec {
     fn final_version(&self) -> u64 {
-        self.expected_version + 1
+        self.target_version.unwrap_or(self.expected_version + 1)
     }
 }
 
@@ -2268,32 +2273,11 @@ fn column_data_to_bytes(col: &ColumnData, interner: &Interner) -> Result<Vec<u8>
 // Filesystem helpers
 // ---------------------------------------------------------------------------
 
-/// Partition roots of `table` under `root`, ascending by date
-/// (directory scan — the same discovery order `Database::tables`
-/// uses, so a flipped prefix decides the discovered schema).
+/// Partition roots of `table` across every tier holding a date,
+/// ascending by date (the single tier-aware partition iterator used by
+/// build/publish/recovery — N1).
 fn scan_partitions(root: &Path, table: &str) -> Vec<(Date, PathBuf)> {
-    let mut out = Vec::new();
-    let Ok(date_dirs) = fs::read_dir(root) else {
-        return out;
-    };
-    for entry in date_dirs.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(date) = Date::parse(name) else {
-            continue;
-        };
-        let part = path.join(table);
-        if part.is_dir() {
-            out.push((date, part));
-        }
-    }
-    out.sort_by_key(|(d, _)| *d);
-    out
+    crate::tiering::live_table_partition_dirs_on_disk(root, table)
 }
 
 /// Row count of a storage dir: min over the schema files present
@@ -4145,6 +4129,9 @@ fn publish_and_swap(
     spec: &AlterSpec,
     old_handle: &Arc<TableHandle>,
 ) -> Result<()> {
+    // Layout guard before commit guard: MOVE waits until the ALTER
+    // rebuilds every tier's partition artefacts (N1).
+    let _layouts = engine.layout_guards_for_table(&spec.table);
     let _commit = old_handle.commit_guard();
     let _gate = old_handle.publish_write_guard();
     alter_publish_pause_after_gate(old_handle.name());
@@ -4377,6 +4364,8 @@ pub(crate) fn leader_prebuild_alter(
             handle.schema_version()
         )));
     }
+    // Exclude MOVE of any partition while build/validation scans it.
+    let _layouts = engine.layout_guards_for_table(table);
     let spec = AlterSpec {
         txid,
         table: table.to_string(),
@@ -4384,6 +4373,7 @@ pub(crate) fn leader_prebuild_alter(
         final_schema: final_schema.to_vec(),
         final_cluster_by: final_cluster_by.map(str::to_string),
         ops: ops.to_vec(),
+        target_version: None,
     };
     // Heal any staged symbol the live generation still records but
     // the dictionary file lacks (kill after the previous ALTER
@@ -4903,6 +4893,10 @@ pub(crate) fn apply_alter_table_record(
             )));
         }
     };
+    // Exclude MOVE across the apply/replay (tier-aware partition scans
+    // and schema rewrites must not race a location switch). Acquired
+    // before any commit guard inside publish_and_swap.
+    let _layouts = engine.layout_guards_for_table(table);
     let cur = handle.schema_version();
     let new_version = expected_version + 1;
     // Index definitions follow the alter (DROP/RENAME/RETYPE
@@ -4956,6 +4950,7 @@ pub(crate) fn apply_alter_table_record(
                         final_schema: final_schema.to_vec(),
                         final_cluster_by: final_cluster_by.map(str::to_string),
                         ops: ops.to_vec(),
+                        target_version: None,
                     };
                     let ctx = AlterCtx::for_engine(engine);
                     let partitions = scan_partitions(db.root(), table);
@@ -5013,6 +5008,7 @@ pub(crate) fn apply_alter_table_record(
         final_schema: final_schema.to_vec(),
         final_cluster_by: final_cluster_by.map(str::to_string),
         ops: ops.to_vec(),
+        target_version: None,
     };
     {
         let mut old_schema = handle.schema().to_vec();
@@ -5107,6 +5103,9 @@ pub(crate) fn apply_rename_table_record(
                     Backend::Disk { db } => db.root().to_path_buf(),
                     Backend::Mem { .. } => unreachable!(),
                 };
+                // Layout guard before commit guard: MOVE must wait for
+                // the tier-aware partition directory rename.
+                let _layouts = engine.layout_guards_for_table(old_name);
                 let _commit = oh.commit_guard();
                 let _gate = oh.publish_write_guard();
                 oh.drop_disk_writers();
@@ -5235,6 +5234,7 @@ pub(crate) fn apply_rename_table_record(
                 };
             }
             if !oh.is_in_memory() {
+                let _layouts = engine.layout_guards_for_table(old_name);
                 oh.drop_disk_writers();
                 if let Backend::Disk { db } = engine.backend() {
                     let root = db.root().to_path_buf();
@@ -5338,15 +5338,11 @@ fn rename_with_retry(src: &Path, dst: &Path) -> Result<()> {
 /// commit lock, so the old catalog handle stays consistent;
 /// journal recovery simply retries from the clean base).
 pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = fs::read_dir(root) {
-        for entry in rd.flatten() {
-            if entry.path().is_dir() {
-                dirs.push(entry.path());
-            }
-        }
-    }
-    dirs.sort();
+    // Tier-aware (N1): rename the partition dir in whichever tier holds
+    // each date, not only the hot root.
+    let dirs: Vec<PathBuf> = crate::tiering::live_date_dirs_on_disk(root)
+        .into_values()
+        .collect();
     let cluster_old = root.join(format!("{old}.cluster"));
     let cluster_new = root.join(format!("{new}.cluster"));
     let cluster_old_before = fs::read(&cluster_old).ok();
@@ -5447,15 +5443,12 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
 /// Leader preflight (before any marker): no date dir may contain
 /// both the old and new partition dirs.
 pub(crate) fn rename_preflight_fs(root: &Path, old: &str, new: &str) -> Result<()> {
-    if let Ok(rd) = fs::read_dir(root) {
-        for entry in rd.flatten() {
-            let dir = entry.path();
-            if dir.is_dir() && dir.join(old).is_dir() && dir.join(new).is_dir() {
-                return Err(Error::SchemaMismatch(format!(
-                    "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
-                    dir.display()
-                )));
-            }
+    for dir in crate::tiering::live_date_dirs_on_disk(root).into_values() {
+        if dir.join(old).is_dir() && dir.join(new).is_dir() {
+            return Err(Error::SchemaMismatch(format!(
+                "RENAME_TABLE: both {old:?} and {new:?} exist at {}",
+                dir.display()
+            )));
         }
     }
     Ok(())
@@ -5491,6 +5484,8 @@ pub(crate) fn apply_repair_record(
     if handle.is_in_memory() {
         return Ok(()); // no files to repair
     }
+    // Exclude MOVE for repairs (layout guard before commit guard).
+    let _layouts = engine.layout_guards_for_table(table);
     let _commit = handle.commit_guard();
     let root = match engine.backend() {
         Backend::Disk { db } => db.root().to_path_buf(),
@@ -5508,6 +5503,7 @@ pub(crate) fn apply_repair_record(
         handle.table_id(),
         handle.schema_version(),
         &ctx.interner,
+        true,
     )
 }
 
@@ -5525,6 +5521,7 @@ pub(crate) fn repair_partitions_fs(
     table_id: u64,
     version: u64,
     interner: &Interner,
+    include_hot: bool,
 ) -> Result<()> {
     for (_date, part_root) in scan_partitions(root, table) {
         let schema_path = part_root.join(".schema");
@@ -5532,6 +5529,12 @@ pub(crate) fn repair_partitions_fs(
             continue;
         }
         let parsed = read_schema_file_full(&schema_path)?;
+        // Lagging hot-root partitions are owned by the .tx/WAL heal
+        // or the #211 refusal (see `repair_stale_partitions_fs`):
+        // never fill/rewrite their `.schema` here.
+        if !include_hot && parsed.version < version && part_root_is_hot(root, &part_root) {
+            continue;
+        }
         // Extra / type / id mismatch: hard error, never discard.
         for pcol in &parsed.columns {
             match catalog_schema.iter().find(|c| c.id == pcol.id) {
@@ -5591,6 +5594,130 @@ pub(crate) fn repair_partitions_fs(
         if filled_any || schema_lags {
             write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
         }
+    }
+    Ok(())
+}
+
+/// Whether `part_root` is a hot-root partition (`<root>/<date>/<table>`)
+/// as opposed to a tier-root one (`<tier-root>/<date>/<table>`, or a
+/// tier root nested under the hot root).
+pub(crate) fn part_root_is_hot(root: &Path, part_root: &Path) -> bool {
+    match part_root.strip_prefix(root) {
+        Ok(rel) => rel.components().count() == 2,
+        Err(_) => false,
+    }
+}
+
+/// Startup repair for tier-lagging partitions: roll every partition
+/// whose `.schema` is behind `authoritative` (ADD COLUMN lag, DROP
+/// COLUMN lag, RENAME COLUMN lag and ALTER TYPE lag are all the same
+/// shape — a lower schema version for the same table) forward to the
+/// authoritative schema through the normal ALTER publish machinery
+/// (`publish_partition`), so column conversion, compressed
+/// generations, variable-numeric file pairs and tombstone/update
+/// carry-forward behave exactly as they do for a live ALTER.
+/// Same-version divergence and table-id divergence are hard errors:
+/// those are real corruption, not lag, and must never be guessed at.
+/// With `include_hot == false` (the startup tier repair), lagging
+/// HOT-root partitions are left untouched: their roll-forward proof
+/// is the `.tx` journal (standalone) or the WAL record (#211 heal,
+/// which refuses loudly when no proof survives) — synthesizing one
+/// here would silently heal trees #211 requires refusing.
+pub(crate) fn repair_stale_partitions_fs(
+    root: &Path,
+    ctx: &AlterCtx,
+    table: &str,
+    authoritative: &[ColumnDef],
+    authoritative_table_id: u64,
+    authoritative_version: u64,
+    include_hot: bool,
+) -> Result<()> {
+    let cluster_by = fs::read_to_string(root.join(format!("{table}.cluster")))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    for (date, part_root) in scan_partitions(root, table) {
+        let schema_path = part_root.join(".schema");
+        if !schema_path.exists() {
+            continue;
+        }
+        let parsed = read_schema_file_full(&schema_path)?;
+        if parsed.version == authoritative_version && parsed.columns == authoritative {
+            continue;
+        }
+        if !include_hot
+            && parsed.version < authoritative_version
+            && part_root_is_hot(root, &part_root)
+        {
+            continue;
+        }
+        if parsed.version > authoritative_version {
+            return Err(Error::SchemaMismatch(format!(
+                "partition {} is at schema version {} (newer than authoritative version \
+                 {authoritative_version} for table {table:?}); refusing to downgrade",
+                part_root.display(),
+                parsed.version
+            )));
+        }
+        if parsed.version == authoritative_version {
+            return Err(Error::SchemaMismatch(format!(
+                "partition {} schema diverges from the authoritative version \
+                 {authoritative_version} schema of table {table:?} at the same version; \
+                 refusing to guess which is correct",
+                part_root.display()
+            )));
+        }
+        if let Some(part_table_id) = parsed.table_id {
+            if part_table_id != 0
+                && authoritative_table_id != 0
+                && part_table_id != authoritative_table_id
+            {
+                return Err(Error::SchemaMismatch(format!(
+                    "partition {} belongs to table id {part_table_id}, not \
+                     {authoritative_table_id} (table {table:?}); refusing to repair \
+                     across tables",
+                    part_root.display()
+                )));
+            }
+        }
+        // Synthesise the ops that describe the lag by stable column
+        // id. Retype uses the implicit cast matrix (`using_sql:
+        // None`): a USING expression from the original ALTER is not
+        // recoverable from the lagging partition alone, so a lagging
+        // partition whose original ALTER used USING is rebuilt with
+        // the implicit conversion instead — still a well-defined
+        // roll-forward, and the only case where no exact replay
+        // exists. Renames need no op: they are derived from the
+        // final schema by column id at build time.
+        let mut ops: Vec<AlterOp> = Vec::new();
+        for pcol in &parsed.columns {
+            match authoritative.iter().find(|c| c.id == pcol.id) {
+                None => ops.push(AlterOp::DropColumn { id: pcol.id }),
+                Some(bcol) => {
+                    if bcol.ty != pcol.ty || bcol.typmod != pcol.typmod {
+                        ops.push(AlterOp::RetypeColumn {
+                            id: pcol.id,
+                            using_sql: None,
+                        });
+                    }
+                }
+            }
+        }
+        for bcol in authoritative {
+            if !parsed.columns.iter().any(|pc| pc.id == bcol.id) {
+                ops.push(AlterOp::AddColumn { id: bcol.id });
+            }
+        }
+        let spec = AlterSpec {
+            txid: next_alter_txid(),
+            table: table.to_string(),
+            expected_version: parsed.version,
+            final_schema: authoritative.to_vec(),
+            final_cluster_by: cluster_by.clone(),
+            ops,
+            target_version: Some(authoritative_version),
+        };
+        publish_partition(ctx, &spec, authoritative_table_id, &part_root, date, None)?;
     }
     Ok(())
 }
@@ -5716,22 +5843,32 @@ fn parse_alter_journal(bytes: &[u8]) -> Option<Vec<RecordKind>> {
 /// journal/WAL roll-forward rebuilds whatever it needs, and a
 /// build without a durable marker is garbage by definition).
 fn cleanup_alter_tmps(root: &Path) {
-    let Ok(date_dirs) = fs::read_dir(root) else {
-        return;
-    };
-    for date_dir in date_dirs.flatten() {
-        let Ok(tables) = fs::read_dir(date_dir.path()) else {
+    // Tier-aware (N1): stray build dirs may live beside a partition in
+    // any configured tier root, not only the hot root.
+    let mut roots = vec![root.to_path_buf()];
+    for (_, tier_root) in crate::tiering::load_persisted_tiers(root) {
+        if !roots.contains(&tier_root) {
+            roots.push(tier_root);
+        }
+    }
+    for root in roots {
+        let Ok(date_dirs) = fs::read_dir(&root) else {
             continue;
         };
-        for table in tables.flatten() {
-            let Ok(children) = fs::read_dir(table.path()) else {
+        for date_dir in date_dirs.flatten() {
+            let Ok(tables) = fs::read_dir(date_dir.path()) else {
                 continue;
             };
-            for child in children.flatten() {
-                let name = child.file_name();
-                if let Some(name) = name.to_str() {
-                    if name.starts_with(".alter-tmp-") || name.starts_with(".alter-decoded-") {
-                        let _ = fs::remove_dir_all(child.path());
+            for table in tables.flatten() {
+                let Ok(children) = fs::read_dir(table.path()) else {
+                    continue;
+                };
+                for child in children.flatten() {
+                    let name = child.file_name();
+                    if let Some(name) = name.to_str() {
+                        if name.starts_with(".alter-tmp-") || name.starts_with(".alter-decoded-") {
+                            let _ = fs::remove_dir_all(child.path());
+                        }
                     }
                 }
             }
@@ -5786,6 +5923,7 @@ pub(crate) fn recover_alter_and_rename_journals(root: &Path, db: &Database) -> R
                                 final_schema: final_schema.clone(),
                                 final_cluster_by: final_cluster_by.clone(),
                                 ops: ops.clone(),
+                                target_version: None,
                             };
                             publish_fs(root, &ctx, &spec)?;
                         }
@@ -6274,6 +6412,7 @@ mod tombstone_carry_tests {
             final_schema: final_schema.clone(),
             final_cluster_by: None,
             ops: vec![AlterOp::AddColumn { id: 4 }],
+            target_version: None,
         };
         publish_fs(&root, &ctx, &spec).expect("recovery publish");
 
@@ -6972,6 +7111,7 @@ mod staged_symbol_tests {
             final_schema: final_schema.clone(),
             final_cluster_by: None,
             ops: vec![AlterOp::AddColumn { id: 4 }],
+            target_version: None,
         };
         let actions = classify(handle.schema(), &final_schema, &spec.ops);
         let using_plans = build_using_plans(&engine, handle.schema(), &spec.ops).expect("plans");

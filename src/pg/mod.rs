@@ -2166,6 +2166,12 @@ fn classify(sql: &str) -> SessionCmd {
                 } else {
                     (w1, a1)
                 };
+                // H3: `SET TIER POLICY ...` is an engine-level tiering
+                // statement, not a PostgreSQL GUC — forward it to the
+                // engine (which handles it before the general parser).
+                if w1 == "TIER" {
+                    return SessionCmd::Other;
+                }
                 if w1 == "TIME" {
                     let (w2, a2) = first_word(a1.trim_start());
                     if w2 == "ZONE" {
@@ -2241,6 +2247,11 @@ fn classify(sql: &str) -> SessionCmd {
         }
         "SHOW" => {
             let (name, _) = next_token(rest);
+            // H3: `SHOW TIERS` is an engine-level tiering statement,
+            // not an unknown GUC.
+            if name.eq_ignore_ascii_case("TIERS") {
+                return SessionCmd::Other;
+            }
             // `SHOW TRANSACTION ISOLATION LEVEL` (pgjdbc's
             // getTransactionIsolation) is PG's long form of
             // `SHOW transaction_isolation`.
@@ -2363,8 +2374,18 @@ fn classify(sql: &str) -> SessionCmd {
             SessionCmd::Fetch { name, amount, dir }
         }
         "MOVE" => {
-            let (name, amount, dir) = parse_fetch_move(rest);
-            SessionCmd::Move { name, amount, dir }
+            // Storage-tier statements (`MOVE PARTITION ... TO TIER ...`,
+            // `MOVE PARTITIONS OLDER THAN ...`) are an esuyo extension
+            // handled by the engine, not cursor moves: route them to
+            // the normal path (a cursor literally named `partition`
+            // consequently cannot be moved/fetched by that name).
+            let (w2, _) = first_word(rest.trim_start());
+            if w2.eq_ignore_ascii_case("PARTITION") || w2.eq_ignore_ascii_case("PARTITIONS") {
+                SessionCmd::Other
+            } else {
+                let (name, amount, dir) = parse_fetch_move(rest);
+                SessionCmd::Move { name, amount, dir }
+            }
         }
         "CLOSE" => {
             let (name, _) = next_token(rest);
@@ -2603,6 +2624,9 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg) if msg.contains("more than one row returned by a subquery") => {
             "21000"
         }
+        // Tier layout statements refused inside an explicit
+        // transaction (25001 active_sql_transaction).
+        EngineError::TypeError(msg) if msg.starts_with("tier layout statement") => "25001",
         // ON CONFLICT DO UPDATE affecting one row twice (21000).
         EngineError::TypeError(msg)
             if msg == "ON CONFLICT DO UPDATE command cannot affect row a second time" =>
@@ -2731,6 +2755,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SeqUndefined(_) | EngineError::LastvalUndefined => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
+        EngineError::TierUnavailable(_) => "58030",
         // A NUL byte in a SYMBOL/VARCHAR/TEXT value is rejected by the
         // symbol dictionary (the PostgreSQL character-type rule): that
         // is bad input data, not an engine fault. Only the
@@ -6311,6 +6336,64 @@ impl EngineRunError {
     }
 }
 
+/// Focused lane for write statements (#45): INSERT/COPY/COMMIT work
+/// runs on a small dedicated runtime (`esuyo-writer` threads)
+/// instead of the shared runtime's blocking pool, so the
+/// append + WAL ack path never queues behind reader `spawn_blocking`
+/// tasks.  CPU reservation against the scans themselves is the
+/// other half of the step — the capped, niced scan pool in
+/// `sql::exec` — while this lane guarantees the writer thread is
+/// never waiting for a *thread* behind reader work, and makes the
+/// writer thread identifiable in thread-state profiles.
+/// `ESUYO_WRITER_LANE=0` disables the whole step (A/B knob);
+/// failure to build the lane falls back to the shared pool.
+fn build_writer_lane() -> Option<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("esuyo-writer")
+        .thread_stack_size(64 * 1024 * 1024)
+        .max_blocking_threads(32)
+        .enable_all()
+        .build()
+        .ok()
+}
+
+fn writer_lane_handle() -> Option<tokio::runtime::Handle> {
+    static LANE: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    LANE.get_or_init(build_writer_lane)
+        .as_ref()
+        .map(|rt| rt.handle().clone())
+}
+
+/// Spawn `f` on the writer lane when `write` and the lane is
+/// enabled and built; otherwise on the shared runtime's blocking
+/// pool (the historical path).
+fn spawn_engine_blocking<F, T>(write: bool, f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if write && crate::delete_sched::writer_lane_enabled() {
+        if let Some(handle) = writer_lane_handle() {
+            return handle.spawn_blocking(f);
+        }
+    }
+    tokio::task::spawn_blocking(f)
+}
+
+/// True for statements whose execution is the write path the #45
+/// lane protects (append + WAL ack): first keyword INSERT, UPDATE,
+/// DELETE, MERGE, COPY or TRUNCATE (after leading comments).
+/// Misclassification is scheduling-only — a WITH…INSERT that reads
+/// as "WITH" runs on the shared pool as today, never incorrectly.
+fn is_write_statement(sql: &str) -> bool {
+    let (word, _) = first_word(strip_leading_comments(sql));
+    matches!(
+        word.as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "TRUNCATE"
+    )
+}
+
 #[allow(clippy::result_large_err)]
 async fn run_engine_blocking_typed<F>(
     engine: Arc<Engine>,
@@ -6320,8 +6403,21 @@ async fn run_engine_blocking_typed<F>(
 where
     F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
 {
+    run_engine_blocking_typed_lane(engine, token, f, false).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn run_engine_blocking_typed_lane<F>(
+    engine: Arc<Engine>,
+    token: Arc<CancelToken>,
+    f: F,
+    write: bool,
+) -> Result<QueryResult, EngineRunError>
+where
+    F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
+{
     let pid = BACKEND_PID.try_get().unwrap_or(0);
-    let handle = tokio::task::spawn_blocking(move || {
+    let handle = spawn_engine_blocking(write, move || {
         // `pg_backend_pid()` is evaluated inside `f` on this thread.
         crate::sql::sessions::set_current_pid(pid);
         f(engine)
@@ -7202,7 +7298,7 @@ where
             let arming = arm_query_cancel(client, timeout_ms).await;
             let tok = arming.token.clone();
             let engine = inner.engine.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = spawn_engine_blocking(true, move || {
                 engine.explicit_tx_commit(sid, Some(tok.as_ref()))
             })
             .await;
@@ -7652,34 +7748,44 @@ where
                 let tok = token.clone();
                 let zone_name = session_zone_name.clone();
                 let iv_style = session_iv_style;
-                run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
-                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
-                    let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
-                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
-                    let _operator_ceiling =
-                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
-                    e.execute_params_typed_cancel_in_session(
-                        &sql_owned,
-                        &values,
-                        &hints,
-                        tok,
-                        seq_session_id,
-                    )
-                })
+                run_engine_blocking_typed_lane(
+                    engine.clone(),
+                    token.clone(),
+                    move |e| {
+                        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                        let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
+                        let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                        let _operator_ceiling =
+                            crate::sql::session_guc::enter_operator_ceiling(operator_limit);
+                        e.execute_params_typed_cancel_in_session(
+                            &sql_owned,
+                            &values,
+                            &hints,
+                            tok,
+                            seq_session_id,
+                        )
+                    },
+                    is_write_statement(sql),
+                )
                 .await
             }
             None => {
                 let tok = token.clone();
                 let zone_name = session_zone_name.clone();
                 let iv_style = session_iv_style;
-                run_engine_blocking_typed(engine.clone(), token.clone(), move |e| {
-                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
-                    let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
-                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
-                    let _operator_ceiling =
-                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
-                    e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
-                })
+                run_engine_blocking_typed_lane(
+                    engine.clone(),
+                    token.clone(),
+                    move |e| {
+                        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                        let _style_guard = crate::sql::tz::enter_interval_style(iv_style);
+                        let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                        let _operator_ceiling =
+                            crate::sql::session_guc::enter_operator_ceiling(operator_limit);
+                        e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
+                    },
+                    is_write_statement(sql),
+                )
                 .await
             }
         };
@@ -7994,7 +8100,7 @@ where
     // zone into it so offset-less TIMESTAMPTZ text parses exactly as
     // it does over STDIN COPY (review N3).
     let zone_name = resolve_session_zone_name(session);
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = spawn_engine_blocking(true, move || {
         let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
         let mut state = state;
         let mut reader = std::io::BufReader::with_capacity(copy_file::READ_BUF, read_file.file);
@@ -8891,7 +8997,7 @@ impl CopyHandler for EsuyoCopyHandler {
         // (PostgreSQL): enter it on the blocking thread, whose
         // thread-local would otherwise silently default to UTC.
         let zone_name = resolve_session_zone_name(&session);
-        let joined = tokio::task::spawn_blocking(move || {
+        let joined = spawn_engine_blocking(true, move || {
             let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
             state.feed(&engine, &bytes);
             state
@@ -8929,7 +9035,7 @@ impl CopyHandler for EsuyoCopyHandler {
         };
         let engine = self.inner.engine.clone();
         let zone_name = resolve_session_zone_name(&session);
-        let joined = tokio::task::spawn_blocking(move || {
+        let joined = spawn_engine_blocking(true, move || {
             let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
             let committed = state.finish(&engine);
             (state, committed)
@@ -9475,19 +9581,24 @@ where
                 // thread (its thread-local would default to UTC and
                 // mis-read every naive temporal parameter).
                 let zone_name = resolve_session_zone_name(&session);
-                match run_engine_blocking_typed(engine, token.clone(), move |e| {
-                    let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
-                    let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
-                    let _operator_ceiling =
-                        crate::sql::session_guc::enter_operator_ceiling(operator_limit);
-                    e.execute_params_typed_cancel_in_session(
-                        &sql_owned,
-                        &set_owned,
-                        &hints_owned,
-                        tok,
-                        seq_session_id,
-                    )
-                })
+                match run_engine_blocking_typed_lane(
+                    engine,
+                    token.clone(),
+                    move |e| {
+                        let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
+                        let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
+                        let _operator_ceiling =
+                            crate::sql::session_guc::enter_operator_ceiling(operator_limit);
+                        e.execute_params_typed_cancel_in_session(
+                            &sql_owned,
+                            &set_owned,
+                            &hints_owned,
+                            tok,
+                            seq_session_id,
+                        )
+                    },
+                    true,
+                )
                 .await
                 {
                     Ok(qr) => break Ok(qr),
@@ -9530,7 +9641,7 @@ where
             // carry the session zone into the coalesced batch
             // thread (see the sequential fallback above).
             let zone_name = resolve_session_zone_name(&session);
-            let handle = tokio::task::spawn_blocking(move || {
+            let handle = spawn_engine_blocking(true, move || {
                 let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
                 let _limit = crate::sql::mem_budget::LimitOverride::new(query_limit);
                 let _operator_ceiling =
@@ -11276,6 +11387,61 @@ async fn handle_connection(
 mod tests {
     use super::*;
 
+    /// Writer-lane (#45) classification: write statements (the append
+    /// and WAL ack path) are recognised after leading comments and in
+    /// any case; reads and others are not.  Scheduling-only, so a
+    /// miss is safe, but a SELECT misrouted to the lane would lose
+    /// the shared pool's parallelism headroom, hence the negatives.
+    #[test]
+    fn is_write_statement_classification() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "insert into t values (1)",
+            "-- a comment\nINSERT INTO t VALUES (1)",
+            "/* block */ UPDATE t SET a = 1",
+            "DELETE FROM t WHERE a = 1",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1",
+            "COPY t FROM STDIN",
+            "TRUNCATE TABLE t",
+            "  INSERT INTO t VALUES (1)",
+        ] {
+            assert!(is_write_statement(sql), "write: {sql:?}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "CREATE TABLE t (a INT)",
+            "SET statement_timeout = 0",
+            "BEGIN",
+            "",
+        ] {
+            assert!(!is_write_statement(sql), "not write: {sql:?}");
+        }
+    }
+
+    /// The dedicated lane runtime exists, runs blocking work to
+    /// completion, and its threads carry the writer name (the
+    /// profile-visible identity).  Built fresh here so the test does
+    /// not depend on the process-global lane or env knobs.
+    #[test]
+    fn writer_lane_runtime_runs_blocking_work_on_named_threads() {
+        let rt = build_writer_lane().expect("writer lane runtime builds");
+        let name_handle = rt.handle().spawn_blocking(|| {
+            std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string()
+        });
+        let name = rt.block_on(name_handle).expect("blocking task completes");
+        assert!(
+            name.starts_with("esuyo-writer"),
+            "lane thread name: {name:?}"
+        );
+        let total_handle = rt.handle().spawn_blocking(|| (0..1000usize).sum::<usize>());
+        let total = rt.block_on(total_handle).expect("blocking task completes");
+        assert_eq!(total, 499_500);
+    }
+
     #[test]
     fn select_preflight_declines_on_gate_failure() {
         // The streaming arm shares the materialised read preflight. A
@@ -11780,6 +11946,16 @@ mod tests {
             SessionCmd::CopyOut(_)
         ));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+        // H3: tiering statements must route to the engine, not GUC handling.
+        assert_eq!(
+            classify("SET TIER POLICY warm AFTER '30 days'"),
+            SessionCmd::Other
+        );
+        assert_eq!(
+            classify("set session tier policy warm after '1 days'"),
+            SessionCmd::Other
+        );
+        assert_eq!(classify("SHOW TIERS"), SessionCmd::Other);
     }
 
     #[test]

@@ -1088,6 +1088,12 @@ pub fn execute_plan<'a>(
             }
         }
     }
+    // Test/fault-inject pause (#237): freeze here — INSERT target
+    // lock held, no rows built yet — for tests racing DDL against
+    // this statement. No-op outside test/fault-inject builds.
+    if let Some(table) = &insert_target {
+        super::locks::insert_target_pause_after_acquire(table);
+    }
     // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
     // TABLE` / `RENAME` / `VACUUM FULL` / `DROP INDEX` take an
     // ACCESS EXCLUSIVE lock on each target table, exactly as
@@ -2470,7 +2476,11 @@ fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<
         return Ok(());
     };
     for d in dates {
-        let part = root.join(d.to_string()).join(table);
+        let date_root = match engine.tier_registry() {
+            Some(tiers) => tiers.date_root(*d),
+            None => root.join(d.to_string()),
+        };
+        let part = date_root.join(table);
         crate::bg_seal::wait_seal_result_settled(&part, *d)?;
     }
     Ok(())
@@ -2519,6 +2529,10 @@ fn execute_seal(
         )));
     }
     let dates = seal_dates(engine, table, date)?;
+    // Layout guard held across build/settle: MOVE must wait until the
+    // seal publishes so its copy snapshot is stable (N1/M11 lock
+    // order: layout guard before commit guard).
+    let _layouts = engine.tier_registry().map(|t| t.begin_layout_dates(&dates));
     // Validate every date before sealing any: in-memory tables need
     // table-level CLUSTER BY (no `.attrs` fallback exists); disk
     // tables may fall back to the partition's persisted cluster
@@ -2692,6 +2706,11 @@ fn execute_compress(
     // Settle pending bg seals first so the preflight sees published
     // layouts/tombstones rather than mid-build fences.
     let settle_dates = seal_dates(engine, table, date)?;
+    // Exclude MOVE for all target dates while COMPRESS closes/encodes
+    // partitions (layout guard before commit guard).
+    let _layouts = engine
+        .tier_registry()
+        .map(|t| t.begin_layout_dates(&settle_dates));
     wait_bg_seals(engine, handle.name(), &settle_dates)?;
     // Atomic preflight: validate every date before closing any.
     let plan = compress_plan(engine, &handle, date)?;
@@ -2955,7 +2974,11 @@ fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Resul
         return Ok(());
     };
     for d in dates {
-        let part = root.join(d.to_string()).join(table);
+        let date_root = match engine.tier_registry() {
+            Some(tiers) => tiers.date_root(*d),
+            None => root.join(d.to_string()),
+        };
+        let part = date_root.join(table);
         crate::bg_vacuum::wait_vacuum_result_settled(&part, *d)?;
     }
     Ok(())
@@ -2971,6 +2994,14 @@ fn execute_vacuum(
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let targets = vacuum_targets(engine, tables, date)?;
+    let layout_dates: Vec<Date> = targets
+        .iter()
+        .filter(|(h, _)| !h.is_in_memory())
+        .flat_map(|(_, dates)| dates.iter().copied())
+        .collect();
+    let _layouts = engine
+        .tier_registry()
+        .map(|t| t.begin_layout_dates(&layout_dates));
     let mut scheduled: Vec<(String, Vec<Date>)> = Vec::new();
     for (handle, dates) in &targets {
         if handle.is_in_memory() {
@@ -3317,7 +3348,7 @@ pub(crate) fn run_auto_vacuum_sweep_table(engine: &crate::Engine, table: &str) {
             if engine.tx_must_defer_seal(&handle, d) {
                 engine.tx_defer_vacuum(table, d, None, 0);
             } else {
-                let _ = crate::bg_vacuum::schedule_handle(Arc::clone(&handle), d, false);
+                let _ = crate::bg_vacuum::schedule_handle_auto(Arc::clone(&handle), d);
             }
         }
     }
@@ -4519,6 +4550,78 @@ fn delete_scan_pool_for_statement() -> (Option<&'static rayon::ThreadPool>, bool
     }
 }
 
+/// Writer-lane scan pool (#45): while a writer stream is live
+/// ([`crate::delete_sched::writer_active`]), SELECT scans run on this
+/// pool instead of the rayon global pool, so INSERT/COPY/COMMIT
+/// never queue behind scan work for CPU.  Sized one core below the
+/// host and niced down on Unix (mirroring the DELETE fast pool
+/// above): an uncontended scan still gets nearly full CPU, while a
+/// runnable writer thread (nice 0, on the pg writer lane) wins the
+/// scheduling tie-break against these workers.  When no writer is
+/// active the pool is not selected and SELECT keeps the global pool
+/// unchanged, so single-reader latency without a writer is
+/// untouched.  A/B knobs: `ESUYO_WRITER_LANE=0` disables the whole
+/// step; `ESUYO_WRITER_SCAN_THREADS` / `ESUYO_WRITER_SCAN_NICE`
+/// tune this pool without a rebuild.
+#[cfg(unix)]
+const WRITER_SCAN_NICE: i32 = 10;
+
+#[cfg(unix)]
+fn writer_scan_nice() -> i32 {
+    std::env::var("ESUYO_WRITER_SCAN_NICE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(WRITER_SCAN_NICE)
+}
+
+fn writer_scan_threads(cores: usize) -> usize {
+    std::env::var("ESUYO_WRITER_SCAN_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| cores.saturating_sub(1).max(1))
+}
+
+fn writer_scan_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(writer_scan_threads(cores))
+            .start_handler(|_| {
+                #[cfg(unix)]
+                // SAFETY: as for the DELETE scan pools above; a
+                // positive nice never needs elevated privileges.
+                unsafe {
+                    let nice = writer_scan_nice();
+                    if nice != 0 {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                    }
+                }
+            })
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Pick the scan pool for one SELECT statement (decided once per
+/// statement, at [`run_select`] entry): the capped writer-lane pool
+/// while a writer stream is live, else `None` (rayon global pool,
+/// the historical path).
+fn select_scan_pool_for_statement() -> Option<&'static rayon::ThreadPool> {
+    if crate::delete_sched::writer_lane_enabled() && crate::delete_sched::writer_active() {
+        writer_scan_pool()
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DELETE... RETURNING support
 // ---------------------------------------------------------------------------
@@ -5416,6 +5519,17 @@ fn execute_delete(
         // a vacuum was merely in flight. Settle first, then pin.
         crate::bg_vacuum::wait_all_settled(root);
     }
+    // N2: standalone DELETE writes bitmap/pointer/journal files
+    // directly into each touched partition. Hold tier write guards for
+    // those dates so a MOVE cannot switch tiers/deletes files under the
+    // statement. Replicated modes leave the guards to the apply path
+    // (never hold them across propose/apply waits). Acquired after the
+    // bg-seal/vacuum settle barrier, before any snapshot/write.
+    let _tier_guards = if engine.replication().is_none() {
+        engine.tier_write_guards(dates.iter().copied())?
+    } else {
+        Vec::new()
+    };
 
     // Statement snapshot (§5.1): one grouped gate read pins each
     // partition's visible row count (= snapshot_end) together
@@ -8148,6 +8262,15 @@ fn execute_update(
         // with `execute_delete`).
         crate::bg_vacuum::wait_all_settled(root);
     }
+    // N2: standalone UPDATE writes patch/pointer/journal files directly
+    // into each touched partition; hold tier write guards for the dates
+    // from before the snapshot through commit/GC. Replicated modes
+    // leave the guards to apply (never across propose/apply waits).
+    let _tier_guards = if engine.replication().is_none() {
+        engine.tier_write_guards(dates.iter().copied())?
+    } else {
+        Vec::new()
+    };
     let mut parts = Vec::with_capacity(dates.len());
     for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
         parts.push((*date, snap?));
@@ -15668,6 +15791,15 @@ impl CopyTxState {
                 }
             }
         }
+        // N2: landing segments / in-place staging is a direct partition
+        // write. Hold tier write guards for every touched date across
+        // the chunk land + the immediate segment fdatasync so a MOVE
+        // cannot switch the tier or delete files underneath them.
+        let _tier_guards = if handle.is_in_memory() {
+            Vec::new()
+        } else {
+            engine.tier_write_guards(slices.iter().map(|(d, _)| *d))?
+        };
         let mut parts: Vec<TxPartitionChunk> = Vec::with_capacity(slices.len());
         for (date, columns) in slices {
             // Segment-only on disk (owner decision): the chunk
@@ -15717,7 +15849,13 @@ impl CopyTxState {
                     if part.placement != TxPlacement::Segment {
                         continue;
                     }
-                    let part_root = root.join(part.date.to_string()).join(&self.table);
+                    // M10: the partition may be tiered; resolve the
+                    // live tier-aware partition root for the fsync.
+                    let date_root = match handle.tier_registry() {
+                        Some(tiers) => tiers.date_root(part.date),
+                        None => crate::tiering::date_root_on_disk(root, part.date),
+                    };
+                    let part_root = date_root.join(&self.table);
                     for def in handle.schema() {
                         let path =
                             part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
@@ -15925,7 +16063,11 @@ impl CopyTxState {
             if track.placement != TxPlacement::Segment {
                 continue;
             }
-            let part_root = root.join(date.to_string()).join(&self.table);
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(*date),
+                None => crate::tiering::date_root_on_disk(root, *date),
+            };
+            let part_root = date_root.join(&self.table);
             for def in handle.schema() {
                 let path = part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
                 let file = std::fs::OpenOptions::new()
@@ -16165,254 +16307,277 @@ impl CopyTxState {
         let timing = crate::sql::tx::commit_timing_enabled();
         let t_all = std::time::Instant::now();
         check_token(cancel)?;
-        handle.flush_disk()?;
-        // Segment bytes durable BEFORE any lock is taken (per-chunk
-        // fdatasyncs during streaming already flushed them; this
-        // pass is then a cheap belt-and-braces), so the INSERT
-        // pause below is only allocation + journal + merge +
-        // publish — live-file fsyncs are deferred past unlock.
-        self.fsync_segment_files(engine, handle)?;
-        copy_commit_pause_checkpoint(self.txid);
-        // Prepare the landed-key sort OUTSIDE the commit guard so
-        // the serialized window is only membership + publish
-        // (HIGH-1; parse/convert/land were never serialized).
-        let prepared = self.prepare_unique_sorted(handle, cancel)?;
-        if timing {
-            eprintln!(
-                "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
-                self.txid,
-                t_all.elapsed()
-            );
-        }
-        check_token(cancel)?;
-        // Hold the (reentrant) commit lock across verification,
-        // allocation, journal COMMIT, merge and publish: standalone
-        // INSERTs take the same lock for their whole statement, so
-        // none can move `visible` between allocation and publish
-        // (an INSERT publishing over unmerged-but-allocated rows
-        // would hide them), and no writer (INSERT/COPY/UPSERT/
-        // UPDATE) can land a duplicate unique key between the
-        // verification below and the publish (HIGH-1). INSERTs
-        // wait out only this window — never streaming, which held
-        // no token at all.
-        let t_lock_wait = std::time::Instant::now();
-        // Global lock order (HIGH-1 deadlock fix, ): the
-        // table delete -> commit guards ALWAYS come before any
-        // pipeline barrier / repl write lock / Raft gate. INSERT
-        // takes delete -> commit first and holds them across its
-        // unique check and its pipeline submit/finish, while the
-        // TxCommit apply below needs the commit guard
-        // (`apply_tx_commit_inner`): taking barrier/repl first and
-        // commit second (the old order) is an ABBA cycle against a
-        // concurrent unique INSERT (COPY holds barrier+repl, wants
-        // commit; INSERT holds commit, wants barrier/submit/repl).
-        let _delete = handle.delete_guard(cancel)?;
-        let _commit = handle.commit_guard();
-        self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
-        drop(prepared);
-        if timing {
-            eprintln!(
-                "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
-                self.txid,
-                t_lock_wait.elapsed(),
-                t_all.elapsed()
-            );
-        }
-        let t_alloc = std::time::Instant::now();
-        let mut parts: Vec<TxPartitionCommit> = Vec::with_capacity(self.tracks.len());
-        for (date, track) in &self.tracks {
-            // Segment starts allocate (and persist their meta)
-            // BEFORE the journal COMMIT record; journal recovery
-            // merges at the recorded start.
-            let start_row = if track.placement == TxPlacement::Segment {
-                engine.tx_allocate_segment_start(handle, self.txid, *date)?
-            } else {
-                track.start_row
-            };
-            parts.push(TxPartitionCommit {
-                date: *date,
-                placement: track.placement,
-                start_row,
-                row_count: track.rows,
-            });
-        }
-        parts.sort_by_key(|p| p.date);
-        if let Some(journal) = &mut self.journal {
-            journal.commit(&self.table, self.schema_version, &parts)?;
-        }
-        if timing {
-            eprintln!(
-                "[commit-timing] standalone tx {} allocate+journal {:?}, {} partitions",
-                self.txid,
-                t_alloc.elapsed(),
-                parts.len()
-            );
-        }
-        let t_apply = std::time::Instant::now();
-        let targets =
-            match engine.tx_commit_local(self.txid, &self.table, self.schema_version, &parts) {
-                Ok(t) => t,
-                Err(e) => {
-                    if engine.writes_banned() {
-                        // Rollback failed inside apply: physical
-                        // state is uncertain and writes are banned.
-                        // Keep the journal COMMIT durable — restart
-                        // recovery redoes the merge from segments
-                        // (or surfaces the damage); never abort over
-                        // possibly-published bytes.
-                        self.resolved = true;
-                        return Err(e);
-                    }
-                    // Rollback succeeded (or nothing moved): the
-                    // COPY fails cleanly. Durably delete the journal
-                    // COMMIT and discard the tx NOW, still holding
-                    // the commit lock, so no INSERT can interleave
-                    // and a restart can never redo rows the client
-                    // was told failed. INSERTs continue normally.
-                    if let Some(journal) = self.journal.take() {
-                        if let Err(je) = journal.discard() {
-                            // A durable COMMIT we failed to remove would
-                            // be replayed at restart, surfacing rows the
-                            // client was told failed. The physical state
-                            // is now uncertain: stop accepting writes.
+        // N2: hold tier write guards for every tracked date across the
+        // whole standalone commit (flush, segment fsyncs, journal,
+        // allocation, merge/publish and deferred live fsync) so a MOVE
+        // cannot switch locations mid-commit. Released before the
+        // best-effort auto-seal round below.
+        let tier_guards = if handle.is_in_memory() {
+            Vec::new()
+        } else {
+            engine.tier_write_guards(self.tracks.keys().copied())?
+        };
+        // Lock order: tier write guards are held from here through the
+        // deferred live sync. Pending seal/close drain needs a layout
+        // guard, which must not be taken under a write guard, so the
+        // commit body runs in a closure and the outer guards are
+        // dropped before the single trailing `tx_drain_pending` call
+        // (including on error/discard paths).
+        let result: Result<()> = (|| -> Result<()> {
+            handle.flush_disk()?;
+            // Segment bytes durable BEFORE any lock is taken (per-chunk
+            // fdatasyncs during streaming already flushed them; this
+            // pass is then a cheap belt-and-braces), so the INSERT
+            // pause below is only allocation + journal + merge +
+            // publish — live-file fsyncs are deferred past unlock.
+            self.fsync_segment_files(engine, handle)?;
+            copy_commit_pause_checkpoint(self.txid);
+            // Prepare the landed-key sort OUTSIDE the commit guard so
+            // the serialized window is only membership + publish
+            // (HIGH-1; parse/convert/land were never serialized).
+            let prepared = self.prepare_unique_sorted(handle, cancel)?;
+            if timing {
+                eprintln!(
+                    "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
+                    self.txid,
+                    t_all.elapsed()
+                );
+            }
+            check_token(cancel)?;
+            // Hold the (reentrant) commit lock across verification,
+            // allocation, journal COMMIT, merge and publish: standalone
+            // INSERTs take the same lock for their whole statement, so
+            // none can move `visible` between allocation and publish
+            // (an INSERT publishing over unmerged-but-allocated rows
+            // would hide them), and no writer (INSERT/COPY/UPSERT/
+            // UPDATE) can land a duplicate unique key between the
+            // verification below and the publish (HIGH-1). INSERTs
+            // wait out only this window — never streaming, which held
+            // no token at all.
+            let t_lock_wait = std::time::Instant::now();
+            // Global lock order (HIGH-1 deadlock fix, ): the
+            // table delete -> commit guards ALWAYS come before any
+            // pipeline barrier / repl write lock / Raft gate. INSERT
+            // takes delete -> commit first and holds them across its
+            // unique check and its pipeline submit/finish, while the
+            // TxCommit apply below needs the commit guard
+            // (`apply_tx_commit_inner`): taking barrier/repl first and
+            // commit second (the old order) is an ABBA cycle against a
+            // concurrent unique INSERT (COPY holds barrier+repl, wants
+            // commit; INSERT holds commit, wants barrier/submit/repl).
+            let _delete = handle.delete_guard(cancel)?;
+            let _commit = handle.commit_guard();
+            self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
+            drop(prepared);
+            if timing {
+                eprintln!(
+                    "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
+                    self.txid,
+                    t_lock_wait.elapsed(),
+                    t_all.elapsed()
+                );
+            }
+            let t_alloc = std::time::Instant::now();
+            let mut parts: Vec<TxPartitionCommit> = Vec::with_capacity(self.tracks.len());
+            for (date, track) in &self.tracks {
+                // Segment starts allocate (and persist their meta)
+                // BEFORE the journal COMMIT record; journal recovery
+                // merges at the recorded start.
+                let start_row = if track.placement == TxPlacement::Segment {
+                    engine.tx_allocate_segment_start(handle, self.txid, *date)?
+                } else {
+                    track.start_row
+                };
+                parts.push(TxPartitionCommit {
+                    date: *date,
+                    placement: track.placement,
+                    start_row,
+                    row_count: track.rows,
+                });
+            }
+            parts.sort_by_key(|p| p.date);
+            if let Some(journal) = &mut self.journal {
+                journal.commit(&self.table, self.schema_version, &parts)?;
+            }
+            if timing {
+                eprintln!(
+                    "[commit-timing] standalone tx {} allocate+journal {:?}, {} partitions",
+                    self.txid,
+                    t_alloc.elapsed(),
+                    parts.len()
+                );
+            }
+            let t_apply = std::time::Instant::now();
+            let targets =
+                match engine.tx_commit_local(self.txid, &self.table, self.schema_version, &parts) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if engine.writes_banned() {
+                            // Rollback failed inside apply: physical
+                            // state is uncertain and writes are banned.
+                            // Keep the journal COMMIT durable — restart
+                            // recovery redoes the merge from segments
+                            // (or surfaces the damage); never abort over
+                            // possibly-published bytes.
+                            self.resolved = true;
+                            return Err(e);
+                        }
+                        // Rollback succeeded (or nothing moved): the
+                        // COPY fails cleanly. Durably delete the journal
+                        // COMMIT and discard the tx NOW, still holding
+                        // the commit lock, so no INSERT can interleave
+                        // and a restart can never redo rows the client
+                        // was told failed. INSERTs continue normally.
+                        if let Some(journal) = self.journal.take() {
+                            if let Err(je) = journal.discard() {
+                                // A durable COMMIT we failed to remove would
+                                // be replayed at restart, surfacing rows the
+                                // client was told failed. The physical state
+                                // is now uncertain: stop accepting writes.
+                                engine.ban_writes(format!(
+                                    "failed COPY tx {} rollback: journal discard failed: {je}",
+                                    self.txid
+                                ));
+                                self.resolved = true;
+                                return Err(e);
+                            }
+                        }
+                        if let Err(ae) = engine.tx_abort_local(self.txid) {
                             engine.ban_writes(format!(
-                                "failed COPY tx {} rollback: journal discard failed: {je}",
+                                "failed COPY tx {} rollback: abort cleanup failed: {ae}",
                                 self.txid
                             ));
                             self.resolved = true;
                             return Err(e);
                         }
-                    }
-                    if let Err(ae) = engine.tx_abort_local(self.txid) {
-                        engine.ban_writes(format!(
-                            "failed COPY tx {} rollback: abort cleanup failed: {ae}",
-                            self.txid
-                        ));
                         self.resolved = true;
                         return Err(e);
                     }
-                    self.resolved = true;
-                    return Err(e);
-                }
-            };
-        if timing {
-            eprintln!(
-                "[commit-timing] standalone tx {} apply (merge, deferred sync) {:?}",
-                self.txid,
-                t_apply.elapsed()
-            );
-        }
-        // A discard outcome (PartitionClosed / SchemaChanged /
-        // Failed) applies as Ok(empty) with the reason recorded —
-        // the client must still fail, with the journal COMMIT
-        // deleted under the commit lock so a restart can never
-        // redo rows the client was told failed (same discipline
-        // as the Err rollback arm above; manual/Raft modes map
-        // the outcome via `map_outcome`).
-        match engine.take_tx_outcome(self.txid) {
-            Some(TxOutcome::Committed) | None => {}
-            Some(discard) => {
-                if let Some(journal) = self.journal.take() {
-                    if let Err(je) = journal.discard() {
-                        engine.ban_writes(format!(
-                            "failed COPY tx {} rollback: journal discard failed: {je}",
-                            self.txid
-                        ));
-                    }
-                }
-                self.resolved = true;
-                return Self::map_outcome(Some(discard));
-            }
-        }
-        let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
-        #[cfg(not(feature = "server"))]
-        if !batch.is_empty() {
-            handle.publish_visible_batch(&batch);
-        }
-        // Live-only tick for standalone subscribers (discard outcomes
-        // returned above, so only committed rows are ever published).
-        // The live seq advances inside the visibility publish (same
-        // gate hold, still under the commit lock); the tick is the
-        // retained rows, or a marker when retention was impossible:
-        // seq-only for a gap / zero-subscriber COPY (a crossing
-        // subscriber errors clearly), Overflow past the caps.
-        #[cfg(feature = "server")]
-        if !batch.is_empty() {
-            let seq = handle.publish_visible_batch_live(&batch);
-            let hub = &handle.subscription_hub;
-            if self.live_retention.gap {
-                hub.publish(seq);
-            } else if self.live_retention.overflow {
-                hub.publish_kind(
-                    seq,
-                    crate::sql::subscription::TickKind::Overflow,
-                    Vec::new(),
+                };
+            if timing {
+                eprintln!(
+                    "[commit-timing] standalone tx {} apply (merge, deferred sync) {:?}",
+                    self.txid,
+                    t_apply.elapsed()
                 );
-            } else {
-                match self.live_retention.rows.take() {
-                    Some(rows) if !rows.is_empty() => {
-                        hub.publish_kind(seq, crate::sql::subscription::TickKind::Rows, rows)
+            }
+            // A discard outcome (PartitionClosed / SchemaChanged /
+            // Failed) applies as Ok(empty) with the reason recorded —
+            // the client must still fail, with the journal COMMIT
+            // deleted under the commit lock so a restart can never
+            // redo rows the client was told failed (same discipline
+            // as the Err rollback arm above; manual/Raft modes map
+            // the outcome via `map_outcome`).
+            match engine.take_tx_outcome(self.txid) {
+                Some(TxOutcome::Committed) | None => {}
+                Some(discard) => {
+                    if let Some(journal) = self.journal.take() {
+                        if let Err(je) = journal.discard() {
+                            engine.ban_writes(format!(
+                                "failed COPY tx {} rollback: journal discard failed: {je}",
+                                self.txid
+                            ));
+                        }
                     }
-                    _ => hub.publish(seq),
+                    self.resolved = true;
+                    return Self::map_outcome(Some(discard));
                 }
             }
-        }
-        drop(_commit);
-        let _ = engine.take_tx_outcome(self.txid);
-        // Deferred live fsync AFTER unlock: INSERTs are free again;
-        // segments + journal stay on disk until this completes, so
-        // a crash here redoes the merge from the journal at restart.
-        // Failure bans writes (journal retained for recovery redo).
-        //
-        // F2 (durability audit): the rows are already PUBLISHED
-        // (visible above, under the commit lock) and the journal
-        // COMMIT + segments were fsynced before publish, so the
-        // outcome is already decided COMMITTED — a crash redoes
-        // the merge from the journal and the rows are present.
-        // Returning Err here told the client the COPY failed while
-        // the rows survived in-process and after restart
-        // (outcome-unknown without the error kind). Deterministic
-        // fix: ban writes (nothing new is acked until a restart
-        // reconciles from the journal), KEEP the journal, and
-        // report success — committed and acked, or redo-committed
-        // after any crash, never absent-after-ack.
-        let t_sync = std::time::Instant::now();
-        let mut deferred_failed = false;
-        if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
-            engine.ban_writes(format!(
-                "deferred live fsync for tx {} failed: {e}",
-                self.txid
-            ));
-            eprintln!(
-                "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
+            let batch: Vec<(Date, usize)> = targets.iter().map(|(_, d, r)| (*d, *r)).collect();
+            #[cfg(not(feature = "server"))]
+            if !batch.is_empty() {
+                handle.publish_visible_batch(&batch);
+            }
+            // Live-only tick for standalone subscribers (discard outcomes
+            // returned above, so only committed rows are ever published).
+            // The live seq advances inside the visibility publish (same
+            // gate hold, still under the commit lock); the tick is the
+            // retained rows, or a marker when retention was impossible:
+            // seq-only for a gap / zero-subscriber COPY (a crossing
+            // subscriber errors clearly), Overflow past the caps.
+            #[cfg(feature = "server")]
+            if !batch.is_empty() {
+                let seq = handle.publish_visible_batch_live(&batch);
+                let hub = &handle.subscription_hub;
+                if self.live_retention.gap {
+                    hub.publish(seq);
+                } else if self.live_retention.overflow {
+                    hub.publish_kind(
+                        seq,
+                        crate::sql::subscription::TickKind::Overflow,
+                        Vec::new(),
+                    );
+                } else {
+                    match self.live_retention.rows.take() {
+                        Some(rows) if !rows.is_empty() => {
+                            hub.publish_kind(seq, crate::sql::subscription::TickKind::Rows, rows)
+                        }
+                        _ => hub.publish(seq),
+                    }
+                }
+            }
+            drop(_commit);
+            let _ = engine.take_tx_outcome(self.txid);
+            // Deferred live fsync AFTER unlock: INSERTs are free again;
+            // segments + journal stay on disk until this completes, so
+            // a crash here redoes the merge from the journal at restart.
+            // Failure bans writes (journal retained for recovery redo).
+            //
+            // F2 (durability audit): the rows are already PUBLISHED
+            // (visible above, under the commit lock) and the journal
+            // COMMIT + segments were fsynced before publish, so the
+            // outcome is already decided COMMITTED — a crash redoes
+            // the merge from the journal and the rows are present.
+            // Returning Err here told the client the COPY failed while
+            // the rows survived in-process and after restart
+            // (outcome-unknown without the error kind). Deterministic
+            // fix: ban writes (nothing new is acked until a restart
+            // reconciles from the journal), KEEP the journal, and
+            // report success — committed and acked, or redo-committed
+            // after any crash, never absent-after-ack.
+            let t_sync = std::time::Instant::now();
+            let mut deferred_failed = false;
+            if let Err(e) = engine.tx_finish_deferred_sync(handle, self.txid, &parts) {
+                engine.ban_writes(format!(
+                    "deferred live fsync for tx {} failed: {e}",
+                    self.txid
+                ));
+                eprintln!(
+                    "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
                  journal retained for recovery redo, writes banned until restart",
-                self.txid
-            );
-            deferred_failed = true;
-        }
-        if timing {
-            eprintln!(
+                    self.txid
+                );
+                deferred_failed = true;
+            }
+            if timing {
+                eprintln!(
                 "[commit-timing] standalone tx {} deferred live fsync+staging-delete {:?}, total {:?}",
                 self.txid,
                 t_sync.elapsed(),
                 t_all.elapsed()
             );
-        }
-        if !deferred_failed {
-            if let Some(journal) = self.journal.take() {
-                // Discard failure after a successful commit sync:
-                // a resurrected journal redoes this same committed
-                // merge idempotently at restart, so the outcome
-                // stays COMMITTED (acked Ok); ban writes because
-                // the on-disk journal state is uncertain.
-                if let Err(je) = journal.discard() {
-                    engine.ban_writes(format!(
-                        "COPY tx {} journal discard failed after commit: {je}",
-                        self.txid
-                    ));
+            }
+            if !deferred_failed {
+                if let Some(journal) = self.journal.take() {
+                    // Discard failure after a successful commit sync:
+                    // a resurrected journal redoes this same committed
+                    // merge idempotently at restart, so the outcome
+                    // stays COMMITTED (acked Ok); ban writes because
+                    // the on-disk journal state is uncertain.
+                    if let Err(je) = journal.discard() {
+                        engine.ban_writes(format!(
+                            "COPY tx {} journal discard failed after commit: {je}",
+                            self.txid
+                        ));
+                    }
                 }
             }
-        }
+            Ok(())
+        })();
+        drop(tier_guards);
+        let drain_result = engine.tx_drain_pending();
+        result?;
+        drain_result?;
         // Standalone multi-date COPY: seal the older partition(s)
         // this transaction created (best-effort local seal, exactly
         // like the standalone append tail in `append_partitioned`).
@@ -16429,7 +16594,6 @@ impl CopyTxState {
         self.resolved = true;
         Ok(())
     }
-
     fn commit_manual(
         &mut self,
         engine: &crate::Engine,
@@ -16861,6 +17025,41 @@ fn commit_txs_group_standalone(
     txs: &mut [(CopyTxState, Arc<TableHandle>)],
     cancel: Option<&CancelToken>,
 ) -> Result<()> {
+    // N2: guard every tracked date of every table in the group across
+    // the full standalone commit (acquired before any commit guard, in
+    // ascending date order). Lock order: the outer write guards are
+    // released before the trailing drain (which may take layout guards)
+    // on both success and failure paths.
+    let group_dates: Vec<Date> = txs
+        .iter()
+        .flat_map(|(tx, _)| tx.tracks.keys().copied())
+        .collect();
+    let tier_guards = engine.tier_write_guards(group_dates)?;
+    let result = commit_txs_group_standalone_inner(engine, txs, cancel);
+    drop(tier_guards);
+    let drain_result = engine.tx_drain_pending();
+    result?;
+    drain_result?;
+    for (tx, handle) in txs.iter() {
+        if tx.tracks.len() > 1 {
+            if let Some(newest) = tx.tracks.keys().max() {
+                if let Ok(h) = engine.lookup_table(handle.name()) {
+                    h.auto_seal_older_bg(*newest);
+                }
+            }
+        }
+    }
+    for (tx, _) in txs.iter_mut() {
+        engine.tx_frontend_unregister(tx.txid);
+    }
+    Ok(())
+}
+
+fn commit_txs_group_standalone_inner(
+    engine: &crate::Engine,
+    txs: &mut [(CopyTxState, Arc<TableHandle>)],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     for (tx, handle) in txs.iter_mut() {
         check_token(cancel)?;
         handle.flush_disk()?;
@@ -16955,6 +17154,10 @@ fn commit_txs_group_standalone(
                 // unreachable in practice; keep the single-tx
                 // discipline (delete this journal COMMIT, abort
                 // the rest) rather than leave a redoable record.
+                // Drop the commit guards before aborting (abort
+                // takes its own tier/commit guards: total lock
+                // order layout -> tier write -> commit).
+                drop(_guards);
                 if let Some(journal) = tx.journal.take() {
                     if let Err(je) = journal.discard() {
                         engine.ban_writes(format!(
@@ -17057,18 +17260,6 @@ fn commit_txs_group_standalone(
     }
     if let Some(root) = root {
         crate::sql::tx::remove_tx_group_files(root, gid);
-    }
-    for (tx, handle) in txs.iter() {
-        if tx.tracks.len() > 1 {
-            if let Some(newest) = tx.tracks.keys().max() {
-                if let Ok(h) = engine.lookup_table(handle.name()) {
-                    h.auto_seal_older_bg(*newest);
-                }
-            }
-        }
-    }
-    for (tx, _) in txs.iter_mut() {
-        engine.tx_frontend_unregister(tx.txid);
     }
     Ok(())
 }
@@ -17733,6 +17924,26 @@ fn staged_pk_intersects(
 /// to the scan path, which is always correct, just O(table).
 const DISK_DIRTY_KEY_LIMIT: usize = 8192;
 
+// Test-only counter (#242): how many in-block keyed upserts on THIS
+// thread took the O(table) scan-classification path in
+// `execute_insert_on_conflict` instead of the pk-index fast path.
+// Thread-local so parallel lib tests cannot pollute each other's
+// counts (the upsert executes synchronously on the caller's thread).
+#[cfg(test)]
+thread_local! {
+    static UPSERT_SCAN_PATH_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn upsert_scan_path_count_for_test() -> u64 {
+    UPSERT_SCAN_PATH_COUNT.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn note_upsert_scan_path_for_test() {
+    UPSERT_SCAN_PATH_COUNT.with(|c| c.set(c.get() + 1));
+}
+
 /// Whether the session's disk overlay (staged tombstones/UPDATE
 /// patches from earlier statements in this block) can change the
 /// classification of any proposed row — i.e. whether scan
@@ -18039,6 +18250,8 @@ fn execute_insert_on_conflict(
         }
     };
     if use_scan_path {
+        #[cfg(test)]
+        note_upsert_scan_path_for_test();
         // Phase 1 (scan classification): snapshot live rows once,
         // index them by every unique constraint, then classify
         // each proposed row (PG precedence above). Pre-evaluate
@@ -32256,22 +32469,74 @@ fn run_select<'a>(
     };
 
     let zone = super::tz::current_zone();
-    let collected: Vec<Result<TaskOutput>> = tasks
-        .par_iter()
-        .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
-            run_task(task)
-        })
-        .map(|out| {
-            let out = out?;
-            if !charge_upfront {
-                if let Some(q) = &mem {
-                    q.charge(out.estimated_bytes())?;
+    // Statement thread-locals the calling thread carries (session id,
+    // GUC state, ceilings, budgets, identity, pid): chunk tasks may
+    // run on pool workers that never saw the statement entry — on
+    // the rayon global pool the calling thread usually executes
+    // inline, but stolen chunks already ran context-free, and the
+    // #45 writer-lane pool (`pool.install` below) never runs on the
+    // calling thread at all.  Capture once, re-enter per chunk
+    // (like the tz zone above), so sessionful evaluation
+    // (`set_config`, `current_setting`, sequence owners,
+    // `pg_backend_pid()`) lands in the calling session either way.
+    let stmt_sid = super::sequences::current_session_id();
+    let stmt_guc = super::session_guc::active_snapshot();
+    let stmt_ceiling = super::session_guc::operator_ceiling();
+    let stmt_pid = super::sessions::current_pid();
+    let stmt_mem = crate::sql::mem_budget::current();
+    let stmt_limit_override = crate::sql::mem_budget::limit_override();
+    let stmt_iv_style = super::tz::current_interval_style();
+    let stmt_identity = super::roles::identity_snapshot();
+    let collect_tasks = || -> Vec<Result<TaskOutput>> {
+        tasks
+            .par_iter()
+            .map(|task| {
+                let _zone_guard = super::tz::enter_zone_value(&zone);
+                let _iv_guard = super::tz::enter_interval_style(stmt_iv_style);
+                let _sid_guard = super::sequences::enter_session(stmt_sid);
+                let _ceiling_guard = stmt_ceiling.map(super::session_guc::enter_operator_ceiling);
+                let _mem_guard = stmt_mem
+                    .clone()
+                    .map(crate::sql::mem_budget::QueryGuard::enter_existing);
+                let _limit_guard =
+                    stmt_limit_override.map(crate::sql::mem_budget::LimitOverride::new);
+                let prev_guc = stmt_guc
+                    .as_ref()
+                    .map(|s| super::session_guc::enter(std::sync::Arc::clone(s)));
+                let prev_identity = stmt_identity
+                    .as_ref()
+                    .map(|s| super::roles::enter_identity_arc(std::sync::Arc::clone(s)));
+                let prev_pid = super::sessions::current_pid();
+                super::sessions::set_current_pid(stmt_pid);
+                let out = run_task(task);
+                if let Some(prev) = prev_guc {
+                    super::session_guc::clear(prev);
                 }
-            }
-            Ok(out)
-        })
-        .collect();
+                if let Some(prev) = prev_identity {
+                    super::roles::clear_identity_snapshot(prev);
+                }
+                super::sessions::set_current_pid(prev_pid);
+                out
+            })
+            .map(|out| {
+                let out = out?;
+                if !charge_upfront {
+                    if let Some(q) = &mem {
+                        q.charge(out.estimated_bytes())?;
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    };
+    // #45 writer lane: while a writer stream is live this statement's
+    // chunks run on the capped, niced scan pool (see
+    // `select_scan_pool_for_statement`); otherwise the rayon global
+    // pool runs them exactly as before.
+    let collected = match select_scan_pool_for_statement() {
+        Some(pool) => pool.install(collect_tasks),
+        None => collect_tasks(),
+    };
     let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
 
     // Disk column-pruning evidence (first-open order across partitions).
@@ -47621,7 +47886,11 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             return None;
         }
         for date in &dates {
-            let part_root = root.join(date.to_string()).join(name);
+            let date_root = match engine.tier_registry() {
+                Some(tiers) => tiers.date_root(*date),
+                None => crate::tiering::date_root_on_disk(root, *date),
+            };
+            let part_root = date_root.join(name);
             let storage = crate::partition::resolve_storage_dir(&part_root);
             if crate::compression::generation_is_compressed(&storage) {
                 total += crate::partition::live_partition_rows(&part_root, handle.schema()) as u64;
@@ -54796,6 +55065,28 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    /// #45 writer lane: the capped scan pool exists on multi-core
+    /// hosts, is sized by `writer_scan_threads` (one core below the
+    /// host unless overridden), and executes work correctly through
+    /// `install`.  The writer-active selection itself is covered by
+    /// the `delete_sched` signal tests plus the sql test suites,
+    /// which run SELECTs while parallel tests insert.
+    #[test]
+    fn writer_scan_pool_sized_and_runs_work() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 {
+            assert!(writer_scan_pool().is_none());
+            return;
+        }
+        let pool = writer_scan_pool().expect("writer scan pool on multi-core host");
+        assert_eq!(pool.current_num_threads(), writer_scan_threads(cores));
+        assert_eq!(pool.install(|| 40 + 2), 42);
+        let sum: usize = pool.install(|| (0..1000usize).sum());
+        assert_eq!(sum, 499_500);
+    }
 
     /// Regression (differential harness): a UUID result column must survive
     /// the column-wise chunk append/merge paths.  Both helpers previously

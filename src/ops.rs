@@ -2852,6 +2852,15 @@ fn has_data_evidence(schema_files: &[String], lengths: &[(String, u64)]) -> bool
     })
 }
 
+/// Whether a partition path's first component is the internal
+/// schema-stamp sentinel date (`1970.01.01`, materialised empty at
+/// CREATE TABLE — see `tiering::is_schema_stamp_date`).
+fn rel_is_schema_stamp_partition(first_component: Option<&str>) -> bool {
+    first_component
+        .and_then(|s| crate::types::Date::parse(s).ok())
+        .is_some_and(crate::tiering::is_schema_stamp_date)
+}
+
 fn slash_rel(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -3254,16 +3263,17 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
         // Data evidence for the schema-presence rule (see
         // `has_data_evidence` — a var offsets sentinel alone is not
         // evidence of rows).
-        let evidence_lengths: Vec<(String, u64)> = meta
+        let entry_lengths: Vec<(String, u64)> = meta
             .entries
             .iter()
             .map(|(n, l, _)| (n.clone(), *l))
-            .chain(meta.schema_files.iter().filter_map(|name| {
-                fs::metadata(storage.join(name))
-                    .ok()
-                    .map(|m| (name.clone(), m.len()))
-            }))
             .collect();
+        let mut evidence_lengths = entry_lengths.clone();
+        evidence_lengths.extend(meta.schema_files.iter().filter_map(|name| {
+            fs::metadata(storage.join(name))
+                .ok()
+                .map(|m| (name.clone(), m.len()))
+        }));
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
         let gen_replaced = live_generation_replaced(meta, root, live_root);
         if let Some(c) = sealed_all_zero_columns_corrupt(root, meta, has_evidence, gen_replaced) {
@@ -3408,7 +3418,7 @@ pub fn backup_data_dir_allow_corrupt(
     // so a doomed run does not create `<src>/.lock` needlessly.
     let _lock_guard = lock_for_offline("back up", src)?;
 
-    let (dirs, mut files) = collect_tree(src)?;
+    let (mut dirs, mut files) = collect_tree(src)?;
     // `.checksums` write-staging temps are never backup data (same
     // predicate as the Raft snapshot walk): a crash orphan would
     // otherwise ship in every offline backup forever.
@@ -3416,6 +3426,73 @@ pub fn backup_data_dir_allow_corrupt(
         let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
         !crate::partition::is_checksums_staging_name(name)
     });
+    // Storage tiers: a tiered date's live copy sits in its tier root,
+    // not under the hot root. The backup COLLAPSES tiers onto the hot
+    // layout (restore lands everything in the target hot root; the
+    // node-local placement/config files never travel). `sources_map`
+    // maps each canonical rel to its actual source path.
+    let tier_locations = crate::tiering::load_persisted_locations(src);
+    let tier_roots = crate::tiering::load_persisted_tiers(src);
+    let stale_hot_date = |rel: &str| -> bool {
+        let first = rel.split('/').next().unwrap_or("");
+        crate::types::Date::parse(first).is_ok()
+            && tier_locations
+                .get(&crate::types::Date::parse(first).expect("parsed above"))
+                .is_some_and(|t| t != crate::tiering::HOT_TIER)
+    };
+    files.retain(|rel| !crate::tiering::is_tier_state_rel(rel) && !stale_hot_date(rel));
+    dirs.retain(|rel| !stale_hot_date(rel));
+    let mut sources_map: std::collections::BTreeMap<String, PathBuf> = files
+        .iter()
+        .map(|rel| {
+            (
+                rel.clone(),
+                src.join(rel_path_from_slash(rel).expect("listed rel")),
+            )
+        })
+        .collect();
+    for (date, tier) in &tier_locations {
+        if tier == crate::tiering::HOT_TIER {
+            continue;
+        }
+        let Some(troot) = tier_roots.get(tier) else {
+            return Err(invalid(format!(
+                "partition {date} is placed in tier {tier:?} but that tier is not recorded \
+                 in {}; refusing a backup that would silently omit it",
+                src.join(crate::tiering::TIERS_FILE).display()
+            )));
+        };
+        let ddir = troot.join(date.to_string());
+        if !ddir.is_dir() {
+            return Err(invalid(format!(
+                "tier {tier:?} partition {date} is missing at {}; refusing an incomplete backup",
+                ddir.display()
+            )));
+        }
+        let (tdirs, tfiles) = collect_tree(&ddir)?;
+        dirs.push(date.to_string());
+        for d in tdirs {
+            dirs.push(format!("{date}/{d}"));
+        }
+        for f in tfiles {
+            let name = f.rsplit('/').next().unwrap_or(f.as_str());
+            if crate::partition::is_checksums_staging_name(name) {
+                continue;
+            }
+            let rel = format!("{date}/{f}");
+            if !sources_map.contains_key(&rel) {
+                files.push(rel.clone());
+            }
+            sources_map.insert(
+                rel,
+                ddir.join(rel_path_from_slash(&f).expect("listed tier rel")),
+            );
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    files.sort();
+    files.dedup();
     // MED / round-5 HIGH B: refuse to silently ship a source
     // whose column files fail their `.checksums` sidecars — but do
     // it without a second read pass. Sidecar/schema *metadata* is
@@ -3426,7 +3503,33 @@ pub fn backup_data_dir_allow_corrupt(
     // the copy, the manifest hashes and the sidecar check) and a
     // strict-mode failure aborts with the partial destination
     // removed.
-    let metas = collect_partition_metas(src)?;
+    let mut metas = collect_partition_metas(src)?;
+    // Tiered partitions: collect their sidecar/schema metadata from
+    // the tier root and re-prefix the rels onto the canonical hot
+    // layout (`<date>/...`), matching `sources_map`/`files`.
+    for (date, tier) in &tier_locations {
+        if tier == crate::tiering::HOT_TIER {
+            continue;
+        }
+        let Some(troot) = tier_roots.get(tier) else {
+            continue;
+        };
+        let ddir = troot.join(date.to_string());
+        if !ddir.is_dir() {
+            continue;
+        }
+        for mut meta in collect_partition_metas(&ddir)? {
+            meta.part_rel = PathBuf::from(date.to_string()).join(&meta.part_rel);
+            meta.storage_rel = PathBuf::from(date.to_string()).join(&meta.storage_rel);
+            meta.rel_dir = if meta.rel_dir.is_empty() {
+                date.to_string()
+            } else {
+                format!("{date}/{}", meta.rel_dir)
+            };
+            meta.sidecar_rel = format!("{}/{}", meta.rel_dir, crate::partition::CHECKSUMS_FILE);
+            metas.push(meta);
+        }
+    }
     let file_set: BTreeSet<&str> = files.iter().map(|s| s.as_str()).collect();
     let mut expect: BTreeMap<String, (u64, u32)> = BTreeMap::new();
     let mut schema_rels: BTreeSet<String> = BTreeSet::new();
@@ -3438,6 +3541,9 @@ pub fn backup_data_dir_allow_corrupt(
     // source need not carry its WAL). All of these are definitive
     // damage shapes on a stopped tree; none fires on a healthy one.
     let backup_dict_len = crate::partition::sym_dictionary_len(src);
+    // `#table` identity acceptance is a whole-tree property shared
+    // with `admin verify-data` (see `accepted_table_ids_by_table`).
+    let accepted_by_table = crate::partition::accepted_table_ids_by_table(src);
     {
         let (_len, sym_issues) = crate::partition::sym_dictionary_audit(src);
         pre_corrupt.extend(sym_issues);
@@ -3482,17 +3588,29 @@ pub fn backup_data_dir_allow_corrupt(
                 ));
             }
         }
-        let storage = src.join(&meta.storage_rel);
-        let evidence_lengths: Vec<(String, u64)> = meta
+        // Actual storage dir: via `sources_map` for tiered partitions
+        // (their files live outside `src`), else the hot path.
+        let storage = meta
+            .schema_files
+            .iter()
+            .map(|name| join_rel(&meta.rel_dir, name))
+            .find_map(|rel| {
+                sources_map
+                    .get(&rel)
+                    .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+            })
+            .unwrap_or_else(|| src.join(&meta.storage_rel));
+        let entry_lengths: Vec<(String, u64)> = meta
             .entries
             .iter()
             .map(|(n, l, _)| (n.clone(), *l))
-            .chain(meta.schema_files.iter().filter_map(|name| {
-                fs::metadata(storage.join(name))
-                    .ok()
-                    .map(|m| (name.clone(), m.len()))
-            }))
             .collect();
+        let mut evidence_lengths = entry_lengths.clone();
+        evidence_lengths.extend(meta.schema_files.iter().filter_map(|name| {
+            fs::metadata(storage.join(name))
+                .ok()
+                .map(|m| (name.clone(), m.len()))
+        }));
         let has_evidence = has_data_evidence(&meta.schema_files, &evidence_lengths);
         if let Some(c) = sealed_all_zero_columns_corrupt(src, meta, has_evidence, false) {
             pre_corrupt.push(c);
@@ -3544,12 +3662,31 @@ pub fn backup_data_dir_allow_corrupt(
             // Genuine column damage in a sealed tree classifies
             // WARN here (consistent descriptor pair) and is then
             // refused by name by the copy's own sidecar verification.
+            let accepted_fallback;
+            let accepted_ids: &[u64] = match meta
+                .part_rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|t| accepted_by_table.get(t))
+            {
+                Some(ids) => ids,
+                None => {
+                    let table = meta
+                        .part_rel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    accepted_fallback = vec![crate::types::stable_table_id(table)];
+                    &accepted_fallback
+                }
+            };
             let (meta_issues, _meta_warns) = crate::partition::metadata_issues(
                 &part_root,
                 &storage,
                 &meta.schema,
                 backup_dict_len,
                 cluster_cfg.as_deref(),
+                accepted_ids,
             );
             for issue in meta_issues {
                 let where_ = if meta.rel_dir.is_empty() {
@@ -3595,11 +3732,32 @@ pub fn backup_data_dir_allow_corrupt(
     }
     pre_corrupt.sort();
     pre_corrupt.dedup();
-    let pre_check = SourceCheck {
-        corrupt: pre_corrupt.clone(),
-        ..SourceCheck::default()
-    };
-    refuse_corrupt_source(&pre_check, allow_corrupt)?;
+    // The schema-stamp sentinel partition (1970.01.01) is
+    // materialised empty at CREATE TABLE, but ts-less tables keep
+    // real rows there, so its findings cannot simply be dropped.
+    // However stamp findings are *pre-copy* evidence only: when
+    // EVERY pre-copy finding sits under the stamp date, defer the
+    // refusal until after the copy+sidecar pass. The during-copy
+    // sidecar verdict (recorded length / CRC) then names the real
+    // sealed corruption first — e.g. a probe truncating every
+    // `qty` file in the tree (stamp placeholder included) must
+    // refuse naming the sealed partition's sidecar mismatch, not
+    // the stamp's zero-length placeholder siblings. The deferred
+    // pre-copy findings (genuine missing/zero columns in a ts-less
+    // table's epoch partition included) are still refused after
+    // the copy loop when nothing during-copy fired.
+    let only_stamp_findings = !allow_corrupt
+        && !pre_corrupt.is_empty()
+        && pre_corrupt
+            .iter()
+            .all(|c| rel_is_schema_stamp_partition(c.split('/').next()));
+    if !only_stamp_findings {
+        let pre_check = SourceCheck {
+            corrupt: pre_corrupt.clone(),
+            ..SourceCheck::default()
+        };
+        refuse_corrupt_source(&pre_check, allow_corrupt)?;
+    }
     // Build into a hidden staging sibling and publish by rename:
     // any failure from here on (copy error, manifest write, the
     // post-write verify) removes only the staging tree, and a kill
@@ -3650,8 +3808,11 @@ pub fn backup_data_dir_allow_corrupt(
             files
                 .par_iter()
             .map(|rel| -> OpsResult<CopyOutcome> {
-                let rel_path = rel_path_from_slash(rel)?;
-                let from = src.join(&rel_path);
+let rel_path = rel_path_from_slash(rel)?;
+                let from = sources_map
+                    .get(rel.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| src.join(&rel_path));
                 let to = data_root.join(&rel_path);
                 create_parent_dirs(&to)?;
                 let mtime_ms = mtime_ms_of(&from);
@@ -3720,8 +3881,14 @@ pub fn backup_data_dir_allow_corrupt(
                 // guard removes the partial staging tree on drop,
                 // so a refused backup never masquerades as a tree
                 // at the destination a later run must clean.
+                // Include any deferred pre-copy findings alongside
+                // the during-copy verdict that fired.
+                let mut combined = pre_corrupt.clone();
+                combined.push(msg);
+                combined.sort();
+                combined.dedup();
                 let first = SourceCheck {
-                    corrupt: vec![msg],
+                    corrupt: combined,
                     ..SourceCheck::default()
                 };
                 let err = refuse_corrupt_source(&first, false)
@@ -3736,6 +3903,19 @@ pub fn backup_data_dir_allow_corrupt(
     all_corrupt.extend(corrupt_during.iter().cloned());
     all_corrupt.sort();
     all_corrupt.dedup();
+    if !allow_corrupt && !all_corrupt.is_empty() {
+        // Deferred stamp-only pre-copy findings (nothing during-copy
+        // fired): refuse now; the staging guard removes the partial
+        // staging tree exactly like the during-copy strict path.
+        let refusal = SourceCheck {
+            corrupt: all_corrupt.clone(),
+            ..SourceCheck::default()
+        };
+        let err =
+            refuse_corrupt_source(&refusal, false).expect_err("non-empty corrupt list must refuse");
+        // The staging guard removes the partial staging tree on drop.
+        return Err(err);
+    }
     manifest.source_corrupt = all_corrupt.clone();
     source.corrupt = all_corrupt;
 
@@ -4550,15 +4730,14 @@ fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsResult<Vec<St
             .and_then(|(_, p)| fs::read(p).ok())
             .and_then(|b| crate::partition::parse_checksums(&b).ok())
             .unwrap_or_default();
-        let evidence_lengths: Vec<(String, u64)> = entries
-            .iter()
-            .map(|(n, l, _)| (n.clone(), *l))
-            .chain(schema_files.iter().filter_map(|name| {
-                by_rel
-                    .get(&join_rel(&storage_rel, name))
-                    .map(|(size, _)| (name.clone(), *size))
-            }))
-            .collect();
+        let entry_lengths: Vec<(String, u64)> =
+            entries.iter().map(|(n, l, _)| (n.clone(), *l)).collect();
+        let mut evidence_lengths = entry_lengths.clone();
+        evidence_lengths.extend(schema_files.iter().filter_map(|name| {
+            by_rel
+                .get(&join_rel(&storage_rel, name))
+                .map(|(size, _)| (name.clone(), *size))
+        }));
         let has_evidence = has_data_evidence(&schema_files, &evidence_lengths);
         if !has_evidence {
             continue;

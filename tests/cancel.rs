@@ -276,74 +276,46 @@ fn expired_deadline_token_aborts_with_timeout() {
     );
 }
 
-/// Deadline mid-run: for each family, time the plain run, then rerun
-/// with a deadline at baseline/8 and require a `Cancelled` error that
-/// arrives well before the plain run would have finished.
+/// Deadline mid-run: for every family, a short fixed deadline must
+/// expire while the statement is still executing and the statement
+/// must report `Cancelled("statement timeout")` — never `Ok` rows.
 ///
-/// Determinism (this used to flake ~half the runs on a shared,
-/// loaded machine): the baseline is the *minimum* of five warm runs,
-/// not a single run, so a transient load spike cannot inflate it
-/// and hand the deadline run a budget the warm query beats
-/// legitimately (measured: 162ms spiked baseline vs ~28ms warm
-/// group-by — a >5x swing). With min-of-5 and deadline = baseline/8,
-/// finishing in time would require beating the fastest observed run
-/// by 8x, which warm-cache variance does not do; and the SELECT
-/// dispatch post-checks the token before returning rows, so any run
-/// whose runtime exceeds the deadline is guaranteed `Cancelled`
-/// regardless of internal check placement. The contract asserted
-/// for every family is therefore strict: `Cancelled`, never `Ok`
-/// after expiry.
+/// Determinism (#241): the old version derived the deadline from a
+/// measured baseline (`baseline/8`) and then asserted wall-clock
+/// orderings against that baseline. Two independent timing samples
+/// on a loaded host are not ordered (the cancelled run legitimately
+/// took longer than a spiked baseline), so it flaked under FULL
+/// parallel load while passing 10/10 alone. The replacement needs
+/// only one inequality, held by construction: every family scans,
+/// joins, sorts or windows the shared 2M-row dataset, which takes
+/// tens of milliseconds warm at the very fastest (group-by measured
+/// ~28 ms warm; the other families are slower), so a 1 ms deadline
+/// expires mid-run on any host — load only makes the query slower,
+/// never faster than the deadline. Asserting the token's own state
+/// at return plus the strict `Cancelled` payload is race-free:
+/// SELECT dispatch post-checks the token before returning rows, so
+/// a run past its deadline is guaranteed `Cancelled` regardless of
+/// internal check placement. No baseline is measured and no
+/// elapsed-time bound is asserted; if a family's cancellation
+/// checks were removed, it would return `Ok` rows and fail here.
 #[test]
 fn deadline_aborts_every_family_well_before_completion() {
     let _guard = serial_guard();
     let engine = shared_engine();
     for (family, sql) in FAMILY_QUERIES {
-        // Warm-up (page cache + JIT-free interpreter paths), then the
-        // baseline as the minimum of five runs (see above).
-        let _ = engine.execute(sql).expect("warmup");
-        let mut baseline: Option<Duration> = None;
-        for _ in 0..5 {
-            let t0 = Instant::now();
-            let base = engine.execute(sql).expect("baseline run");
-            let run = t0.elapsed();
-            assert!(
-                matches!(base, QueryResult::Rows(_)),
-                "{family}: baseline should return rows"
-            );
-            baseline = Some(match baseline {
-                None => run,
-                Some(b) => b.min(run),
-            });
-        }
-        let baseline = baseline.expect("five baseline runs");
-
-        let timeout = (baseline / 8).max(Duration::from_millis(1));
+        let timeout = Duration::from_millis(1);
         let token = Arc::new(CancelToken::with_timeout(timeout));
-        let t0 = Instant::now();
-        let res = engine.execute_with_cancel(sql, token);
-        let elapsed = t0.elapsed();
+        let res = engine.execute_with_cancel(sql, token.clone());
+        assert!(
+            token.is_cancelled(),
+            "{family}: 1ms deadline did not expire during the statement"
+        );
         assert!(
             matches!(res, Err(Error::Cancelled("statement timeout"))),
-            "{family}: expected Cancelled(statement timeout) after {timeout:?} \
-             (min baseline {baseline:?}), got {res:?} after {elapsed:?}"
-        );
-        // Slow families must abort strictly before the plain run
-        // would finish. Fast families (tens of ms) can legitimately
-        // take ~one chunk longer than baseline under load, so they
-        // get an absolute bound instead — the `Cancelled` payload
-        // assertion above is the strict correctness check for them.
-        let bound = if baseline > Duration::from_millis(500) {
-            baseline
-        } else {
-            baseline + Duration::from_secs(1)
-        };
-        assert!(
-            elapsed < bound,
-            "{family}: deadline run took {elapsed:?}, bound {bound:?} (baseline {baseline:?})"
-        );
-        assert!(
-            elapsed < Duration::from_secs(15),
-            "{family}: deadline run took {elapsed:?} (baseline {baseline:?})"
+            "{family}: expected Cancelled(statement timeout) with a 1ms \
+             deadline against the 2M-row dataset, got {res:?} \
+             (token cancelled={})",
+            token.is_cancelled()
         );
     }
 }

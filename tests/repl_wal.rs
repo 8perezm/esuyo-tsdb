@@ -565,6 +565,99 @@ fn wal_retention_never_deletes_past_persisted_applied_213() {
     wal2.close().expect("close wal2");
 }
 
+/// Issue #234 regression (retention vs the data-synced watermark):
+/// with small segments and a byte cap, retention must never delete
+/// a WAL record past the persisted `synced_seq + 1` — `applied_seq`
+/// being persisted proves nothing about the column files reaching
+/// disk. Deterministic form: persist `applied_seq` at the log tail
+/// with `synced_seq` still 0, sweep retention, and require (a) the
+/// sweep synced the data tree first (persisted synced advanced to
+/// the applied sample — the sync-before-delete half of the fix,
+/// without which retention would freeze at seq 1 and the WAL would
+/// grow without bound), (b) the retained head is at or below the
+/// *new* persisted synced floor + 1, and (c) the WAL actually
+/// shrank under the byte cap (bounded, not frozen).
+#[test]
+fn wal_retention_never_deletes_past_persisted_synced_234() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 1024,
+        wal_retain_bytes: 2048,
+        wal_retain_segments: 0,
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg.clone()).expect("repl state");
+    state.set_role(Role::Leader).expect("leader");
+    let wal = Arc::new(Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("wal"));
+    state.attach_wal(Arc::clone(&wal));
+    let mut last = 0u64;
+    for i in 0..400u64 {
+        last = wal.append(append_kind(i), 1).expect("append").seq;
+    }
+    // Applied (in memory and persisted) at the tail; the data-sync
+    // watermark has never advanced — the exact #234 shape: every
+    // record's column writes are, for all the state file proves,
+    // still only in the page cache.
+    state.set_applied(last).expect("set applied");
+    state.persist_state().expect("persist applied");
+    assert_eq!(state.persisted_applied_seq(), last);
+    assert_eq!(
+        state.persisted_synced_seq(),
+        0,
+        "precondition: synced watermark must lag at 0"
+    );
+    assert_eq!(
+        state.retention_floor_cap(),
+        1,
+        "precondition: cap must sit at synced+1 before the sweep"
+    );
+    let pre_bytes = esuyo_tsdb::ops::wal_bytes_in(&root.join("wal"));
+    state.apply_retention().expect("retention");
+    let synced_after = state.persisted_synced_seq();
+    assert!(
+        synced_after > 0,
+        "retention must sync the data tree before deleting past the \
+         old synced floor (synced stayed {synced_after})"
+    );
+    assert!(
+        wal.first_seq() <= synced_after + 1,
+        "retention deleted past the persisted synced floor: first={} synced={synced_after}",
+        wal.first_seq()
+    );
+    assert!(
+        wal.first_seq() <= state.persisted_seal_synced_seq() + 1,
+        "retention deleted past the persisted seal floor: first={} seal={}",
+        wal.first_seq(),
+        state.persisted_seal_synced_seq()
+    );
+    let bytes = esuyo_tsdb::ops::wal_bytes_in(&root.join("wal"));
+    assert!(
+        bytes * 2 <= pre_bytes,
+        "WAL not bounded after retention synced+deleted: {bytes} of {pre_bytes} (first={})",
+        wal.first_seq()
+    );
+    wal.close().expect("close wal");
+    drop(state);
+    // Restart view: the floors on disk still cover the retained head.
+    let reopened = ReplState::new(root.clone(), rcfg).expect("reopen state");
+    let wal2 = Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("reopen wal");
+    assert!(
+        wal2.first_seq() <= reopened.persisted_synced_seq() + 1,
+        "restart would lose acked-but-unsynced records: first={} synced={}",
+        wal2.first_seq(),
+        reopened.persisted_synced_seq()
+    );
+    assert!(
+        wal2.first_seq() <= reopened.persisted_seal_synced_seq() + 1,
+        "restart would lose unpublished seal records: first={} seal={}",
+        wal2.first_seq(),
+        reopened.persisted_seal_synced_seq()
+    );
+    wal2.close().expect("close wal2");
+}
+
 /// Issue #213 regression (startup tolerance): a data dir whose WAL
 /// head was already compacted above the persisted applied seq (the
 /// shape the bug produced in the field) must reopen instead of
