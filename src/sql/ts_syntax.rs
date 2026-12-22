@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-use super::value::Value;
+use super::value::{days_from_civil, parse_timestamp_ns, split_ns_pub, Value, NS_PER_DAY};
 
 // ---------------------------------------------------------------------------
 // Extracted clause data
@@ -78,13 +78,19 @@ pub struct LatestSpec {
 }
 
 /// One extracted `ASOF JOIN` / `LT JOIN` / `SPLICE JOIN` occurrence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsofSpec {
     /// Tolerance in nanoseconds, when a `TOLERANCE` clause was given.
     pub tolerance_ns: Option<i64>,
     /// `true` for `LT JOIN` (strictly earlier match; `q.ts < t.ts`),
     /// `false` for `ASOF JOIN` (`q.ts <= t.ts`).
     pub strict: bool,
+    /// Bare-column `ON (col[, col ...])` key list (issue #259): each
+    /// name means the same-named left/right equality. Empty for the
+    /// qualified-expression form. The planner expands these against
+    /// the combined left/right schemas it resolves (one code path
+    /// for ASOF, LT and SPLICE joins).
+    pub bare_cols: Vec<String>,
     /// `true` for `SPLICE JOIN` (the full as-of join: rows from both
     /// sides, each paired with the latest preceding row of the other
     /// side).
@@ -529,6 +535,41 @@ fn lex(input: &str) -> Vec<Tok> {
             });
             continue;
         }
+        // Dollar-quoted string ($tag$...$tag$): one opaque Str token,
+        // so its body is never mistaken for SQL keywords/operators
+        // (issue #275). A tag is empty or starts with a letter/`_`
+        // (so `$1` parameters are not mistaken for dollar quotes).
+        if b == b'$' {
+            let mut j = i + 1;
+            let tag_ok_start = bytes
+                .get(j)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+            if bytes.get(j) != Some(&b'$') && tag_ok_start {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+            }
+            if bytes.get(j) == Some(&b'$') {
+                let tag = &input[i..=j];
+                let body_start = j + 1;
+                let mut end = bytes.len();
+                let mut k = body_start;
+                while k + tag.len() <= bytes.len() {
+                    if &bytes[k..k + tag.len()] == tag.as_bytes() {
+                        end = k + tag.len();
+                        break;
+                    }
+                    k += 1;
+                }
+                toks.push(Tok {
+                    kind: TokKind::Str,
+                    start: i,
+                    end,
+                });
+                i = end;
+                continue;
+            }
+        }
         // Quoted identifiers ("..." / `...` with doubled-quote escape).
         if b == b'"' || b == b'`' {
             let quote = b;
@@ -897,6 +938,46 @@ struct AsofScan {
     tol_span: Option<(usize, usize)>,
     tolerance_ns: Option<i64>,
     native: bool,
+    /// Bare-column key list from `ON (col[, col ...])` (issue #259),
+    /// when the ON group was exactly that shape.
+    bare_cols: Vec<String>,
+}
+
+/// If tokens `[from, to)` are exactly a bare column list
+/// `col[, col ...]` (single identifiers only — no qualifiers,
+/// operators or literals), return the normalized column names.
+/// `TRUE`/`FALSE` are excluded so a boolean-constant ON keeps its
+/// ordinary meaning.
+fn bare_col_list(input: &str, toks: &[Tok], from: usize, to: usize) -> Option<Vec<String>> {
+    if from >= to || to > toks.len() {
+        return None;
+    }
+    let mut cols = Vec::new();
+    let mut expect_ident = true;
+    for t in &toks[from..to] {
+        if expect_ident {
+            match t.kind {
+                TokKind::Word => {
+                    let raw = tok_text(input, t);
+                    if raw.eq_ignore_ascii_case("TRUE") || raw.eq_ignore_ascii_case("FALSE") {
+                        return None;
+                    }
+                    cols.push(raw.to_ascii_lowercase());
+                }
+                TokKind::QIdent => cols.push(ident_name(input, t)?),
+                _ => return None,
+            }
+            expect_ident = false;
+        } else if t.kind == TokKind::Sym(b',') {
+            expect_ident = true;
+        } else {
+            return None;
+        }
+    }
+    if expect_ident {
+        return None;
+    }
+    Some(cols)
 }
 
 /// Analyze the tokens after an `ASOF JOIN`/`LT JOIN` (starting just
@@ -918,6 +999,7 @@ fn scan_asof(
     let mut cond: Option<String> = None;
     let mut tolerance_ns: Option<i64> = None;
     let mut native = false;
+    let mut bare_cols: Vec<String> = Vec::new();
     while j < toks.len() {
         let t = toks[j];
         match t.kind {
@@ -967,11 +1049,21 @@ fn scan_asof(
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                cond = Some(if inner.is_empty() {
-                                    "TRUE".to_string()
+                                // Bare-column form `ON (col[, col ...])`
+                                // (issue #259): carried to the planner,
+                                // which expands each name to the
+                                // same-named left/right equality. The
+                                // MATCH_CONDITION placeholder is TRUE.
+                                if let Some(cols) = bare_col_list(input, toks, j + 1, close_idx) {
+                                    bare_cols = cols;
+                                    cond = Some("TRUE".to_string());
                                 } else {
-                                    inner
-                                });
+                                    cond = Some(if inner.is_empty() {
+                                        "TRUE".to_string()
+                                    } else {
+                                        bare_in_wrapped(&inner)
+                                    });
+                                }
                                 on_span = Some((on_start, group_end));
                                 j = group_end;
                                 continue;
@@ -1034,11 +1126,18 @@ fn scan_asof(
                                     .unwrap_or("")
                                     .trim()
                                     .to_string();
-                                cond = Some(if text.is_empty() {
-                                    "TRUE".to_string()
+                                // Paren-less bare form `ON col` carries
+                                // the same meaning as `ON (col)` (#259).
+                                if let Some(cols) = bare_col_list(input, toks, j, k) {
+                                    bare_cols = cols;
+                                    cond = Some("TRUE".to_string());
                                 } else {
-                                    text
-                                });
+                                    cond = Some(if text.is_empty() {
+                                        "TRUE".to_string()
+                                    } else {
+                                        bare_in_wrapped(&text)
+                                    });
+                                }
                                 on_span = Some((on_start, k));
                                 j = k;
                                 continue;
@@ -1070,6 +1169,7 @@ fn scan_asof(
         tol_span,
         tolerance_ns,
         native,
+        bare_cols,
     })
 }
 
@@ -1225,7 +1325,7 @@ fn scan_window_join(
                         cond = Some(if inner.is_empty() {
                             "TRUE".to_string()
                         } else {
-                            inner
+                            bare_in_wrapped(&inner)
                         });
                         native = true;
                         on_span = Some((j, group_end));
@@ -1249,7 +1349,7 @@ fn scan_window_join(
                             cond = Some(if inner.is_empty() {
                                 "TRUE".to_string()
                             } else {
-                                inner
+                                bare_in_wrapped(&inner)
                             });
                             on_span = Some((on_start, group_end));
                             j = group_end;
@@ -1316,7 +1416,7 @@ fn scan_window_join(
                         cond = Some(if text.is_empty() {
                             "TRUE".to_string()
                         } else {
-                            text
+                            bare_in_wrapped(&text)
                         });
                         on_span = Some((on_start, k));
                         j = k;
@@ -1820,6 +1920,560 @@ fn move_trailing_truncate_if_exists(sql: &str, toks: &[Tok], edits: &mut Vec<Edi
 /// (the OR form would give NULL). Only a simple left-hand expression
 /// (column, literal or parenthesised expression) is accepted; anything
 /// wider is refused clearly.
+/// Precision of an interval-IN literal start that carries no
+/// `;duration` part: the half-open range is one unit of the
+/// literal's own precision (a bare date is a whole day, `YYYY-MM`
+/// a whole month, `YYYY` a whole year, a minute timestamp one
+/// minute, and so on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntervalPrecision {
+    Year,
+    Month,
+    Day,
+    Minute,
+    Second,
+    /// Fractional-second digits given (width = 10^(9-k) ns).
+    Frac(usize),
+}
+
+fn interval_in_days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Add calendar years/months to a UTC timestamp, clamping the
+/// day-of-month to the target month's length (31 Jan + 1M lands on
+/// 28/29 Feb, 29 Feb + 1y on 28 Feb). Returns i128 so out-of-range
+/// results clamp at the call site instead of wrapping.
+fn add_calendar_ns(ns: i64, years: i64, months: i64) -> i128 {
+    let (y, mo, d, h, mi, s, sub) = split_ns_pub(ns);
+    let total: i128 =
+        i128::from(y) * 12 + i128::from(mo) - 1 + i128::from(years) * 12 + i128::from(months);
+    let ny = total.div_euclid(12);
+    let nmo = total.rem_euclid(12) + 1;
+    let nd = i64::from(d).min(interval_in_days_in_month(ny as i64, nmo as i64));
+    let days = days_from_civil(ny as i64, nmo as i64, nd);
+    i128::from(days) * i128::from(NS_PER_DAY)
+        + i128::from(h * 3600 + mi * 60 + s) * 1_000_000_000
+        + i128::from(sub)
+}
+
+/// Precision of a full timestamp literal (already accepted by
+/// [`parse_timestamp_ns`]), from its written shape.
+fn interval_precision_of(s: &str) -> IntervalPrecision {
+    let Some(sep) = s.find(['T', 't', ' ']) else {
+        return IntervalPrecision::Day;
+    };
+    let time = s[sep + 1..].trim();
+    if time.is_empty() {
+        return IntervalPrecision::Day;
+    }
+    // Offset-only time (`+05`): midnight in that offset — day precision.
+    if time.starts_with(['+', '-']) {
+        return IntervalPrecision::Day;
+    }
+    let mut core = time;
+    if core.ends_with(['Z', 'z']) {
+        core = &core[..core.len() - 1];
+    } else if let Some(pos) = core.find(['+', '-']) {
+        core = &core[..pos];
+    }
+    if let Some(sp) = core.find(' ') {
+        core = core[..sp].trim();
+    }
+    if let Some((_, frac)) = core.split_once('.') {
+        let k = frac.bytes().take_while(|b| b.is_ascii_digit()).count();
+        return IntervalPrecision::Frac(k.max(1));
+    }
+    match core.matches(':').count() {
+        0 => IntervalPrecision::Day,
+        1 => IntervalPrecision::Minute,
+        _ => IntervalPrecision::Second,
+    }
+}
+
+/// Parse the start part of an interval-IN literal: a year, a
+/// year-month, or anything the shared timestamp parser accepts
+/// (date, date-time with `T`/space separator, fractional seconds,
+/// numeric offsets, trailing `Z`). Returns the start instant (UTC
+/// ns) and the literal's precision.
+fn parse_interval_start(s: &str) -> std::result::Result<(i64, IntervalPrecision), Error> {
+    let bad_date = || {
+        Error::Parse(format!(
+            "Invalid date: {s:?} in interval literal (expected '<date>[;<interval>]')"
+        ))
+    };
+    let all_digits = |a: &str| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit());
+    let from_days128 = |days: i128| -> std::result::Result<i64, Error> {
+        let ns = days * i128::from(NS_PER_DAY);
+        if ns < i128::from(i64::MIN) || ns > i128::from(i64::MAX) {
+            return Err(Error::Parse(format!(
+                "timestamp out of range: {s:?} in interval literal"
+            )));
+        }
+        Ok(ns as i64)
+    };
+    if s.len() == 4 && all_digits(s) {
+        let y: i64 = s.parse().map_err(|_| bad_date())?;
+        if !(1..=9999).contains(&y) {
+            return Err(bad_date());
+        }
+        return Ok((
+            from_days128(i128::from(days_from_civil(y, 1, 1)))?,
+            IntervalPrecision::Year,
+        ));
+    }
+    if s.len() == 7 && s.as_bytes()[4] == b'-' && all_digits(&s[..4]) && all_digits(&s[5..]) {
+        let y: i64 = s[..4].parse().map_err(|_| bad_date())?;
+        let m: i64 = s[5..].parse().map_err(|_| bad_date())?;
+        crate::types::Date::new(y as u16, m as u8, 1).map_err(|_| bad_date())?;
+        return Ok((
+            from_days128(i128::from(days_from_civil(y, m, 1)))?,
+            IntervalPrecision::Month,
+        ));
+    }
+    let ns = parse_timestamp_ns(s).map_err(|_| bad_date())?;
+    Ok((ns, interval_precision_of(s)))
+}
+
+struct IntervalDuration {
+    neg: bool,
+    years: i64,
+    months: i64,
+    fixed_ns: i128,
+}
+
+/// Parse a `;duration` body: one or more `<n><unit>` groups with
+/// unit in `s m h d w M y` (case-sensitive; `M` is a calendar
+/// month, `y` a calendar year), no spaces. Compound forms such as
+/// `1h30m` are accepted. An optional leading sign negates the
+/// whole duration.
+fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<IntervalDuration, Error> {
+    let mut rest = s;
+    let mut neg = false;
+    if let Some(r) = rest.strip_prefix('-') {
+        neg = true;
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('+') {
+        rest = r;
+    }
+    let bad_format = || {
+        Error::Parse(format!(
+            "Invalid interval format: {whole:?} (expected '<date>[;<interval>]')"
+        ))
+    };
+    if rest.is_empty() {
+        return Err(bad_format());
+    }
+    let mut dur = IntervalDuration {
+        neg,
+        years: 0,
+        months: 0,
+        fixed_ns: 0,
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if num_start == i {
+            let ch = rest[i..].chars().next().unwrap_or('?');
+            return Err(Error::Parse(format!(
+                "Expected number before unit '{ch}' in interval literal {whole:?}"
+            )));
+        }
+        let n: i64 = rest[num_start..i]
+            .parse()
+            .map_err(|_| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+        if i >= bytes.len() {
+            return Err(bad_format());
+        }
+        let unit = rest[i..].chars().next().unwrap_or('?');
+        i += unit.len_utf8();
+        let mult: i128 = match unit {
+            's' => 1_000_000_000,
+            'm' => 60 * 1_000_000_000,
+            'h' => 3_600 * 1_000_000_000i128,
+            'd' => 86_400 * 1_000_000_000i128,
+            'w' => 604_800 * 1_000_000_000i128,
+            'M' => {
+                dur.months = dur
+                    .months
+                    .checked_add(n)
+                    .ok_or_else(|| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+                continue;
+            }
+            'y' => {
+                dur.years = dur
+                    .years
+                    .checked_add(n)
+                    .ok_or_else(|| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+                continue;
+            }
+            other => {
+                return Err(Error::Parse(format!(
+                    "Invalid duration unit: {other} in interval literal {whole:?} (supported units: s, m, h, d, w, M, y)"
+                )))
+            }
+        };
+        dur.fixed_ns += i128::from(n) * mult;
+    }
+    Ok(dur)
+}
+
+/// Marker type name for the bare (unparenthesised) IN-string form
+/// `<expr> [NOT] IN '<string>'` (issues #257, #275, #276): the
+/// pre-parser rewrites the bare form to
+/// `<expr> IN (__interval_in_257 '<string>')` so sqlparser yields a
+/// distinct typed/prefixed literal node, and the planner recognises the
+/// marker, deciding from the resolved left-hand type whether to
+/// lower to the interval range (TIMESTAMP/TIMESTAMPTZ only) or to
+/// ordinary single-string equality (every other type, as reference
+/// engine B does). A user-written parenthesised list stays an
+/// ordinary `IN` list.
+pub(crate) const INTERVAL_IN_MARKER: &str = "__interval_in_257";
+
+/// Parse an interval-IN literal `'<date>[;<interval>]'` into the
+/// half-open range `[lo, hi)` of UTC nanoseconds it denotes.
+/// Without `;<interval>` the range is one unit of the start
+/// literal's precision; a trailing bare `;` is a zero-width range;
+/// a negative duration yields an empty range.
+pub(crate) fn parse_interval_literal(lit: &str) -> Result<(i64, i64)> {
+    let s = lit.trim();
+    if s.is_empty() {
+        return Err(Error::Parse(
+            "empty interval literal (expected '<date>[;<interval>]')".to_string(),
+        ));
+    }
+    let mut parts = s.split(';');
+    let start_part = parts.next().unwrap_or("");
+    let dur_part = parts.next();
+    if parts.next().is_some() {
+        return Err(Error::Parse(format!(
+            "Invalid interval format: {lit:?} (expected '<date>[;<interval>]')"
+        )));
+    }
+    let (start_ns, prec) = parse_interval_start(start_part.trim())?;
+    let end128: i128 = match dur_part {
+        None => match prec {
+            IntervalPrecision::Year => add_calendar_ns(start_ns, 1, 0),
+            IntervalPrecision::Month => add_calendar_ns(start_ns, 0, 1),
+            IntervalPrecision::Day => i128::from(start_ns) + i128::from(NS_PER_DAY),
+            IntervalPrecision::Minute => i128::from(start_ns) + 60_000_000_000i128,
+            IntervalPrecision::Second => i128::from(start_ns) + 1_000_000_000i128,
+            IntervalPrecision::Frac(k) => {
+                let shift = 9u32.saturating_sub(k as u32);
+                i128::from(start_ns) + 10i128.pow(shift)
+            }
+        },
+        Some(d) => {
+            let d = d.trim();
+            if d.is_empty() {
+                i128::from(start_ns)
+            } else {
+                let dur = parse_interval_duration(d, lit)?;
+                let sign: i64 = if dur.neg { -1 } else { 1 };
+                // Partial starts (`2026-12`, `2026`) with a duration:
+                // reference engine B widens the end by the start's own
+                // precision unit minus one day (probed: '2026-12;1M'
+                // ends 2027-01-31, '2026-12;1d' ends 2027-01-01,
+                // '2026;1d' ends 2027-01-01). Full-date and datetimes
+                // keep the plain start+duration end.
+                let base: i128 = match prec {
+                    IntervalPrecision::Year => {
+                        add_calendar_ns(start_ns, 1, 0) - i128::from(NS_PER_DAY)
+                    }
+                    IntervalPrecision::Month => {
+                        add_calendar_ns(start_ns, 0, 1) - i128::from(NS_PER_DAY)
+                    }
+                    _ => i128::from(start_ns),
+                };
+                // `base` is midnight-aligned in the partial cases, so
+                // the calendar part can be re-added on its i64 form.
+                let base_i64 = base.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                let cal = add_calendar_ns(base_i64, sign * dur.years, sign * dur.months);
+                cal + if dur.neg { -dur.fixed_ns } else { dur.fixed_ns }
+            }
+        }
+    };
+    let hi = end128.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    Ok((start_ns, hi))
+}
+
+/// End token index (exclusive) of a `::type[::type ...]` cast chain
+/// starting at token `i` (the first `:`). Consumes dotted type names,
+/// an optional `(...)` typmod/precision group, `[]` array markers and
+/// multi-word type continuations (`WITHOUT TIME ZONE`, ...).
+fn cast_chain_end(sql: &str, toks: &[Tok], mut i: usize) -> usize {
+    while is_sym(toks.get(i), b':') && is_sym(toks.get(i + 1), b':') {
+        i += 2;
+        if matches!(
+            toks.get(i).map(|t| t.kind),
+            Some(TokKind::Word) | Some(TokKind::QIdent)
+        ) {
+            i += 1;
+            while is_sym(toks.get(i), b'.')
+                && matches!(
+                    toks.get(i + 1).map(|t| t.kind),
+                    Some(TokKind::Word) | Some(TokKind::QIdent)
+                )
+            {
+                i += 2;
+            }
+        } else {
+            break;
+        }
+        if is_sym(toks.get(i), b'(') {
+            i = skip_balanced(toks, i);
+        }
+        while is_sym(toks.get(i), b'[') {
+            i += 1;
+            while i < toks.len() && !is_sym(toks.get(i), b']') {
+                i += 1;
+            }
+            if is_sym(toks.get(i), b']') {
+                i += 1;
+            }
+        }
+        loop {
+            match toks.get(i) {
+                Some(t) if t.kind == TokKind::Word => {
+                    let upper = tok_text(sql, t).to_ascii_uppercase();
+                    if matches!(
+                        upper.as_str(),
+                        "WITHOUT" | "WITH" | "TIME" | "ZONE" | "PRECISION"
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    i
+}
+
+/// End token index (exclusive) of one primary operand starting at
+/// token `i`: a literal, a (possibly qualified / called) name, a
+/// parenthesised group or a signed primary, plus any trailing cast
+/// chain. Used only to find the end of a `||` concatenation operand.
+fn primary_end(sql: &str, toks: &[Tok], mut i: usize) -> usize {
+    if is_sym(toks.get(i), b'-') || is_sym(toks.get(i), b'+') {
+        i += 1;
+    }
+    match toks.get(i).map(|t| t.kind) {
+        Some(TokKind::Sym(b'(')) => {
+            i = skip_balanced(toks, i);
+        }
+        Some(TokKind::Str) | Some(TokKind::Number) | Some(TokKind::Interval) => {
+            i += 1;
+        }
+        Some(TokKind::Word) | Some(TokKind::QIdent) => {
+            i += 1;
+            while is_sym(toks.get(i), b'.')
+                && matches!(
+                    toks.get(i + 1).map(|t| t.kind),
+                    Some(TokKind::Word) | Some(TokKind::QIdent)
+                )
+            {
+                i += 2;
+            }
+            if is_sym(toks.get(i), b'(') {
+                i = skip_balanced(toks, i);
+            }
+        }
+        _ => return i,
+    }
+    while is_sym(toks.get(i), b':') && is_sym(toks.get(i + 1), b':') {
+        i = cast_chain_end(sql, toks, i);
+    }
+    i
+}
+
+/// Parenthesise the bare interval-IN form `<expr> [NOT] IN '<string>'`
+/// (issue #257) for sqlparser, WITHOUT deciding its meaning here
+/// (issues #275/#276: the old textual range rewrite claimed every
+/// IN-string regardless of column type or trailing operators).
+///
+/// * A bare trailing string (`IN '<string>'` followed by a syntactic
+///   boundary) is wrapped as `IN (__interval_in_257 '<string>')`:
+///   a distinct marker node the planner recognises and lowers only
+///   when the left-hand side resolves to TIMESTAMP/TIMESTAMPTZ;
+///   every other type compares by equality, as reference engine B.
+/// * A trailing cast (`IN '<string>'::timestamp`), `||` operand or
+///   `COLLATE` belongs to the operand, so the whole operand is
+///   wrapped unmarked (`IN ('<string>'::timestamp)`): ordinary IN
+///   semantics, the cast/concatenation applied to the value first.
+///   A pure string-literal `||` chain keeps the marker on its first
+///   literal so the planner can fold it back to the bare string.
+/// * `IN` as the `POSITION(substr IN string)` separator is left
+///   untouched: string/comment/dollar-quoted bodies never reach
+///   this scan as Word tokens, and the enclosing-paren stack skips
+///   an `IN` whose innermost function call is `POSITION`.
+/// * Parenthesised lists/subqueries are untouched (the token after
+///   `IN` is not a bare string token).
+fn parenthesize_bare_in(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) {
+    // Function name for each open paren (uppercased, unquoted), so a
+    // POSITION(...) separator IN can be recognised at its own level.
+    let mut paren_stack: Vec<Option<String>> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let t = toks[i];
+        match t.kind {
+            TokKind::Sym(b'(') => {
+                let name = if i > 0 {
+                    match toks[i - 1].kind {
+                        TokKind::Word => Some(tok_text(sql, &toks[i - 1]).to_ascii_uppercase()),
+                        TokKind::QIdent => {
+                            ident_name(sql, &toks[i - 1]).map(|n| n.to_ascii_uppercase())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                paren_stack.push(name);
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b')') => {
+                paren_stack.pop();
+                i += 1;
+                continue;
+            }
+            TokKind::Sym(b';') => {
+                paren_stack.clear();
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if is_word(sql, Some(&t), "IN") && toks.get(i + 1).map(|x| x.kind) == Some(TokKind::Str) {
+            if matches!(paren_stack.last(), Some(Some(name)) if name == "POSITION") {
+                i += 1;
+                continue;
+            }
+            let str_idx = i + 1;
+            let str_tok = toks[str_idx];
+            let next = toks.get(str_idx + 1).copied();
+            // Trailing cast: the operand is `'<string>'::type...`, an
+            // ordinary (unmarked) IN list element.
+            if is_sym(next.as_ref(), b':') && is_sym(toks.get(str_idx + 2), b':') {
+                let end = cast_chain_end(sql, toks, str_idx + 1);
+                edits.push(Edit {
+                    start: str_tok.start,
+                    end: str_tok.start,
+                    replacement: "(".to_string(),
+                });
+                edits.push(Edit {
+                    start: toks[end - 1].end,
+                    end: toks[end - 1].end,
+                    replacement: ")".to_string(),
+                });
+                i = end;
+                continue;
+            }
+            // Trailing concatenation: wrap the whole `||` chain; the
+            // marker stays on the first literal for planner folding.
+            if is_sym(next.as_ref(), b'|') && is_sym(toks.get(str_idx + 2), b'|') {
+                let mut end = str_idx + 1;
+                while is_sym(toks.get(end), b'|') && is_sym(toks.get(end + 1), b'|') {
+                    let p_end = primary_end(sql, toks, end + 2);
+                    if p_end == end + 2 {
+                        break;
+                    }
+                    end = p_end;
+                }
+                if end > str_idx + 1 {
+                    let op_end = toks[end - 1].end;
+                    let operand = sql.get(str_tok.start..op_end).unwrap_or("");
+                    edits.push(Edit {
+                        start: str_tok.start,
+                        end: op_end,
+                        replacement: format!("({INTERVAL_IN_MARKER} {operand})"),
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+            // Trailing COLLATE belongs to the operand (ordinary IN).
+            if is_word(sql, next.as_ref(), "COLLATE") {
+                let mut end = str_idx + 2;
+                if matches!(
+                    toks.get(end).map(|x| x.kind),
+                    Some(TokKind::Word) | Some(TokKind::QIdent)
+                ) {
+                    end += 1;
+                }
+                edits.push(Edit {
+                    start: str_tok.start,
+                    end: str_tok.start,
+                    replacement: "(".to_string(),
+                });
+                edits.push(Edit {
+                    start: toks[end - 1].end,
+                    end: toks[end - 1].end,
+                    replacement: ")".to_string(),
+                });
+                i = end;
+                continue;
+            }
+            // Bare form at a syntactic boundary: mark it distinctly
+            // for the planner; no range decision is made here.
+            edits.push(Edit {
+                start: str_tok.start,
+                end: str_tok.end,
+                replacement: format!("({INTERVAL_IN_MARKER} {})", tok_text(sql, &str_tok)),
+            });
+            i = str_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Apply [`parenthesize_bare_in`] to an SQL fragment (used for
+/// condition texts copied verbatim into MATCH_CONDITION rewrites,
+/// whose source span is deleted by another edit).
+fn bare_in_wrapped(text: &str) -> String {
+    if !text.contains('\'') {
+        return text.to_string();
+    }
+    let toks = lex(text);
+    let mut edits: Vec<Edit> = Vec::new();
+    parenthesize_bare_in(text, &toks, &mut edits);
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    edits.sort_by_key(|e| (e.start, e.end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for e in &edits {
+        if e.start < cursor {
+            continue;
+        }
+        out.push_str(text.get(cursor..e.start).unwrap_or(""));
+        out.push_str(&e.replacement);
+        cursor = e.end;
+    }
+    out.push_str(text.get(cursor..).unwrap_or(""));
+    out
+}
+
 fn rewrite_between_symmetric(sql: &str, toks: &[Tok], edits: &mut Vec<Edit>) -> Result<()> {
     let mut depth = 0i32;
     let mut i = 0usize;
@@ -2340,6 +2994,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
     let mut edits: Vec<Edit> = Vec::new();
     rewrite_between_symmetric(sql, &toks, &mut edits)?;
     rewrite_order_by_using(sql, &toks, &mut edits)?;
+    parenthesize_bare_in(sql, &toks, &mut edits);
     extract_insert_alias(sql, &toks, &mut extras, &mut edits);
     move_trailing_truncate_if_exists(sql, &toks, &mut edits);
     let mut depth: i32 = 0;
@@ -3100,6 +3755,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         AsofSpec {
                             tolerance_ns: scan.tolerance_ns,
                             strict: is_lt,
+                            bare_cols: scan.bare_cols.clone(),
                             splice: is_splice,
                         },
                     );
@@ -3386,12 +4042,178 @@ mod tests {
     }
 
     #[test]
+    fn interval_in_bare_form_marked_not_rewritten() {
+        // The pre-parser only marks the bare form; the planner decides
+        // from the LHS type (issues #275/#276). No range text appears.
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11'").expect("preparse");
+        assert!(
+            p.sql.contains("ts IN (__interval_in_257 '2026-12-11')"),
+            "{}",
+            p.sql
+        );
+        assert!(!p.sql.contains(">="), "{}", p.sql);
+        // NOT IN keeps its negation outside the marked operand.
+        let p = preparse("SELECT * FROM trades WHERE ts NOT IN '2026-12-11'").expect("preparse");
+        assert!(
+            p.sql.contains("ts NOT IN (__interval_in_257 '2026-12-11')"),
+            "{}",
+            p.sql
+        );
+        // A trailing cast belongs to the operand: unmarked wrap.
+        let p =
+            preparse("SELECT * FROM trades WHERE ts IN '2026-12-11'::timestamp").expect("preparse");
+        assert!(
+            p.sql.contains("ts IN ('2026-12-11'::timestamp)"),
+            "{}",
+            p.sql
+        );
+        assert!(!p.sql.contains(INTERVAL_IN_MARKER), "{}", p.sql);
+        // A trailing concatenation chain is wrapped with the marker
+        // folded on its first literal (planner folds pure literals).
+        let p = preparse("SELECT * FROM trades WHERE ts IN '2026-12-11' || ''").expect("preparse");
+        assert!(
+            p.sql
+                .contains("ts IN (__interval_in_257 '2026-12-11' || '')"),
+            "{}",
+            p.sql
+        );
+        // Composes after other conjuncts without swallowing them,
+        // and before a following comparison.
+        let p = preparse(
+            "SELECT * FROM trades WHERE sym = 'AAPL' AND ts IN '2026-12-11;1d' ORDER BY ts",
+        )
+        .expect("preparse");
+        assert!(
+            p.sql
+                .contains("sym = 'AAPL' AND ts IN (__interval_in_257 '2026-12-11;1d')"),
+            "{}",
+            p.sql
+        );
+        assert!(p.sql.contains("ORDER BY ts"), "{}", p.sql);
+        let p =
+            preparse("SELECT * FROM trades WHERE ts IN '2026-12-11' = false").expect("preparse");
+        assert!(
+            p.sql
+                .contains("ts IN (__interval_in_257 '2026-12-11') = false"),
+            "{}",
+            p.sql
+        );
+        // The interval range itself is a planner-time parse.
+        let (lo, hi) = parse_interval_literal("2026-12").expect("month range");
+        assert_eq!(hi - lo, 31 * NS_PER_DAY);
+        let (lo, hi) = parse_interval_literal("2026-12-11").expect("day range");
+        assert_eq!(hi - lo, NS_PER_DAY);
+    }
+
+    #[test]
+    fn interval_in_refusals_and_untouched_lists() {
+        // Invalid calendar dates / duration shapes are refused by the
+        // planner-time interval parse (only reached for a timestamp
+        // LHS; a text LHS compares by equality instead).
+        for lit in [
+            "2026-13-01",
+            "2026-02-30",
+            "2023-02-29",
+            "2026-12-32",
+            "junk",
+            "",
+            "2026-12-11;500ms",
+            "2026-12-11;1us",
+            "2026-12-11;1min",
+            "2026-12-11;1D",
+            "2026-12-11;1 day",
+            "2026-12-11;1d;3",
+            "2026-12-11;1mo",
+        ] {
+            assert!(
+                parse_interval_literal(lit).is_err(),
+                "{lit} must be refused"
+            );
+        }
+        // Standard IN lists keep their meaning untouched.
+        let p = preparse("SELECT * FROM trades WHERE sym IN ('AAPL', 'MSFT')").expect("preparse");
+        assert!(p.sql.contains("sym IN ('AAPL', 'MSFT')"), "{}", p.sql);
+        let p = preparse("SELECT * FROM trades WHERE ts IN ('2026-12-11', '2026-12-12')")
+            .expect("preparse");
+        assert!(
+            p.sql.contains("IN ('2026-12-11', '2026-12-12')"),
+            "{}",
+            p.sql
+        );
+        // POSITION('<substr>' IN '<string>') keeps its IN separator,
+        // plain and with a parenthesised LHS (issues #275).
+        let p = preparse("SELECT POSITION('ll' IN 'hello')").expect("preparse");
+        assert!(p.sql.contains("POSITION('ll' IN 'hello')"), "{}", p.sql);
+        let p = preparse("SELECT POSITION(('ll') IN 'hello')").expect("preparse");
+        assert!(p.sql.contains("POSITION(('ll') IN 'hello')"), "{}", p.sql);
+        assert!(!p.sql.contains(INTERVAL_IN_MARKER), "{}", p.sql);
+        // IN-literal text inside a string literal is not rewritten,
+        // and dollar-quoted bodies are opaque string tokens.
+        let p =
+            preparse("SELECT * FROM trades WHERE note = 'ts IN ''2026-12-11'''").expect("preparse");
+        assert!(p.sql.contains("note = 'ts IN ''2026-12-11'''"), "{}", p.sql);
+        let sql = "SELECT $$ WHERE ts IN '2026-12-11' $$ AS s";
+        let p = preparse(sql).expect("preparse");
+        assert_eq!(p.sql, sql);
+        let sql = "SELECT $tag$ts IN '2026-12-11'$tag$ AS s";
+        let p = preparse(sql).expect("preparse");
+        assert_eq!(p.sql, sql);
+    }
+
+    #[test]
+    fn asof_bare_column_on_captured() {
+        let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (sym)").expect("preparse");
+        assert_eq!(
+            p.extras.asofs.get(&(0, 0)).map(|a| a.bare_cols.clone()),
+            Some(vec!["sym".to_string()])
+        );
+        assert!(p.sql.contains("MATCH_CONDITION (TRUE)"), "{}", p.sql);
+        // Two-column and paren-less bare forms, LT included.
+        let p =
+            preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (sym, s2)").expect("preparse");
+        assert_eq!(
+            p.extras.asofs.get(&(0, 0)).map(|a| a.bare_cols.clone()),
+            Some(vec!["sym".to_string(), "s2".to_string()])
+        );
+        let p = preparse("SELECT * FROM trades t LT JOIN quotes q ON sym").expect("preparse");
+        let spec = p.extras.asofs.get(&(0, 0)).expect("spec");
+        assert_eq!(spec.bare_cols, vec!["sym".to_string()]);
+        assert!(spec.strict);
+        // Qualified form stays a plain condition (no bare list).
+        let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (t.sym = q.sym)")
+            .expect("preparse");
+        assert!(p
+            .extras
+            .asofs
+            .get(&(0, 0))
+            .expect("spec")
+            .bare_cols
+            .is_empty());
+        assert!(
+            p.sql.contains("MATCH_CONDITION (t.sym = q.sym)"),
+            "{}",
+            p.sql
+        );
+        // A boolean-constant ON is not a bare column.
+        let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (TRUE)").expect("preparse");
+        assert!(p
+            .extras
+            .asofs
+            .get(&(0, 0))
+            .expect("spec")
+            .bare_cols
+            .is_empty());
+    }
+
+    #[test]
     fn truncations_never_panic() {
         let samples = [
             "SELECT sym, avg(px) FROM trades SAMPLE BY 1m FILL(NULL) ALIGN TO FIRST OBSERVATION",
             "SELECT * FROM trades LATEST ON ts PARTITION BY sym",
             "SELECT * FROM t ASOF JOIN q ON (t.sym = q.sym AND t.qty > 1) TOLERANCE 500ms WHERE x = 'a''b'",
             "SELECT * FROM (SELECT * FROM t SAMPLE BY 1h) s ASOF JOIN q ON (s.sym = q.sym)",
+            "SELECT * FROM trades WHERE ts IN '2026-12-11;1M' AND ts NOT IN '2026-12-25;2d'",
+            "SELECT * FROM trades t ASOF JOIN quotes q ON (sym, s2) TOLERANCE 1h",
         ];
         for sql in samples {
             for cut in 0..sql.len() {

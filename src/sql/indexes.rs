@@ -304,7 +304,10 @@ pub(crate) fn validate_existing_unique(engine: &crate::Engine, def: &IndexDef) -
 /// Layout: NULL `[0]`; bool `[1, b]`; integers/timestamps
 /// `[2, sign-flipped BE]`; floats `[3, total-order BE]`; text
 /// `[4, len BE, bytes]`; numeric `[5, len BE, canonical text]`;
-/// uuid `[6, bytes]`; interval `[7, len BE, text]`. Every component
+/// uuid `[6, bytes]`; interval `[7, sign-flipped BE months,
+/// sign-flipped BE days, sign-flipped BE ns]` (canonical binary,
+/// never styled text — a key built under one session
+/// `intervalstyle` must match under any other). Every component
 /// is prefix-free, so equality on a leading column is a byte-prefix
 /// range and multi-column keys concatenate unambiguously.
 fn push_len_prefixed(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
@@ -360,7 +363,14 @@ fn encode_ordered_component(out: &mut Vec<u8>, v: &Value) {
             out.extend_from_slice(u.as_bytes());
         }
         Value::Interval(iv) => {
-            push_len_prefixed(out, 7, super::tz::format_interval_pg(*iv).as_bytes())
+            // Canonical binary (months, days, ns), sign-flipped BE
+            // per field so the component stays order-preserving in
+            // the field triple. Never styled text: the session
+            // `intervalstyle` must not change key bytes (#271).
+            out.push(7);
+            for field in [iv.months, iv.days, iv.ns] {
+                out.extend_from_slice(&((field as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
+            }
         }
     }
 }
@@ -713,7 +723,8 @@ impl SecondaryIndex {
     //
     // `<partition-dir>/<index>.sidx`, mirroring `.gidx`: atomic
     // temp-file + rename + fsync-file + fsync-dir publish. Layout
-    // (little-endian): magic `ESUYOIX1` (8) | version u32 (=1) |
+    // (little-endian): magic `ESUYOIX1` (8) | version u32 (=2;
+    // v1 keys carried styled interval text, rejected on sight) |
     // header_len u32 (=44+gen_len) | rows_covered u64 |
     // gen_len u32 | checksum u64 | payload_len u64 | generation
     // bytes | payload (per entry: key_len u32, key bytes, pos u32;
@@ -757,7 +768,7 @@ impl SecondaryIndex {
         let header_len = 44u32 + generation.len() as u32;
         let mut bytes: Vec<u8> = Vec::with_capacity(header_len as usize + payload.len());
         bytes.extend_from_slice(b"ESUYOIX1");
-        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
         bytes.extend_from_slice(&header_len.to_le_bytes());
         bytes.extend_from_slice(&(rows as u64).to_le_bytes());
         bytes.extend_from_slice(&(generation.len() as u32).to_le_bytes());
@@ -798,7 +809,7 @@ impl SecondaryIndex {
         let gen_len = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?) as usize;
         let checksum = u64::from_le_bytes(bytes.get(28..36)?.try_into().ok()?);
         let payload_len = u64::from_le_bytes(bytes.get(36..44)?.try_into().ok()?) as usize;
-        if version != 1 || header_len != 44 + gen_len {
+        if version != 2 || header_len != 44 + gen_len {
             return None;
         }
         let gen_end = header_len;
@@ -2522,5 +2533,67 @@ pub(crate) fn update_unique_via_index(
         Some(true) => Some(Err(unique_violation_index(def))),
         Some(false) => Some(Ok(())),
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::tz::{IntervalStyle, PgInterval};
+
+    /// #271: ordered index keys for INTERVAL must be byte-identical
+    /// under every session `intervalstyle` (a key built at insert
+    /// time must be found at lookup time under a different style),
+    /// and distinct triples must not collide.
+    #[test]
+    fn interval_ordered_keys_are_style_independent() {
+        let iv = PgInterval {
+            months: 14,
+            days: 3,
+            ns: 14_706_000_000_000,
+        };
+        let row = [Value::Interval(iv)];
+        let mut keys = Vec::new();
+        for style in [
+            IntervalStyle::Postgres,
+            IntervalStyle::SqlStandard,
+            IntervalStyle::Iso8601,
+            IntervalStyle::PostgresVerbose,
+        ] {
+            let _g = super::super::tz::enter_interval_style(style);
+            keys.push(ordered_key_of(&row, &[0]).expect("non-null key"));
+        }
+        assert!(
+            keys.windows(2).all(|w| w[0] == w[1]),
+            "ordered interval keys must not depend on intervalstyle: {keys:?}"
+        );
+        // Distinct triples stay distinct (1 mon != 30 days as a
+        // stored triple), and a trailing column keeps keys
+        // unambiguous.
+        let mon = [Value::Interval(PgInterval {
+            months: 1,
+            days: 0,
+            ns: 0,
+        })];
+        let days = [Value::Interval(PgInterval {
+            months: 0,
+            days: 30,
+            ns: 0,
+        })];
+        assert_ne!(
+            ordered_key_of(&mon, &[0]),
+            ordered_key_of(&days, &[0]),
+            "distinct interval triples must produce distinct keys"
+        );
+        let comp_a = [Value::Interval(iv), Value::Long(1)];
+        let comp_b = [Value::Interval(iv), Value::Long(2)];
+        assert_ne!(
+            ordered_key_of(&comp_a, &[0, 1]),
+            ordered_key_of(&comp_b, &[0, 1])
+        );
+        // Fixed-width component: exactly one leading tag byte plus
+        // 24 binary bytes — never styled text.
+        assert_eq!(keys[0].len(), 25);
+        assert_eq!(keys[0][0], 7);
     }
 }
