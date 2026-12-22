@@ -10223,6 +10223,10 @@ fn execute_create(
             return Err(Error::TableExists(name.to_string()));
         }
     }
+    // A prior DROP of this name may have deferred physical removal
+    // (issue #240): resolve it (and retry the trash sweep) so this
+    // CREATE starts from a fresh directory, never the old files.
+    engine.resolve_pending_drop_for_create(name)?;
     let handle = engine.make_table_handle_cluster_pk(
         name.to_string(),
         schema.to_vec(),

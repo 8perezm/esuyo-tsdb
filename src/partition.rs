@@ -5755,6 +5755,13 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             if !part_root.is_dir() {
                 continue;
             }
+            // A detached DROP generation awaiting deferred removal
+            // (issue #240) is not a live partition: its WAL
+            // cross-checks would be meaningless (the DROP already
+            // applied everywhere it mattered).
+            if crate::database::is_drop_trash_name(&table_entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let schema_path = part_root.join(".schema");
             if !schema_path.is_file() {
                 continue;

@@ -24,7 +24,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
@@ -405,13 +405,269 @@ pub(crate) fn drop_marker_path(root: &Path, table: &str) -> PathBuf {
     root.join(format!(".drop-{}", drop_marker_name(table)))
 }
 
-/// Startup resolution of interrupted table drops: complete every
-/// pending `.drop-<hex>` marker (delete all `<date>/<table>` dirs and
-/// table config files, fsync parent dirs, then remove the marker and
-/// fsync the root) and discard stale `.drop-<hex>.tmp` temp markers.
-/// Runs before partition discovery/recovery so a half-deleted table can
-/// never be discovered in a torn state.
+/// Basename prefix of a detached DROP generation: when a table is
+/// dropped, each `<date>/<table>` partition directory is first renamed
+/// to a unique `.drop-trash-<hex(table)>-<pid>-<counter>` sibling
+/// (see [`detach_dropped_table_dirs`]). The rename atomically detaches
+/// the name — a same-name CREATE immediately gets a fresh directory
+/// and can never see the old generation's files — while readers
+/// holding snapshots/mmaps keep their inodes. The trash directory is
+/// then deleted best-effort; anything left is swept by
+/// [`sweep_drop_trash`] (next CREATE/DROP resolution and every startup
+/// in [`complete_pending_drops`]). User tables can never collide:
+/// `validate_name` rejects leading dots.
+pub(crate) const DROP_TRASH_PREFIX: &str = ".drop-trash-";
+
+pub(crate) fn is_drop_trash_name(name: &str) -> bool {
+    name.starts_with(DROP_TRASH_PREFIX)
+}
+
+static DROP_TRASH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn drop_trash_name(table: &str) -> String {
+    let n = DROP_TRASH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}{}-{}-{}",
+        DROP_TRASH_PREFIX,
+        drop_marker_name(table),
+        std::process::id(),
+        n
+    )
+}
+
+/// Test/fault-inject hook: fail the next trash-directory deletion
+/// under `root` once (simulating "files still in use" on the DROP
+/// path) so tests can prove a failed removal defers instead of
+/// failing the DROP. Root-scoped (like the catalog pause hooks)
+/// because the state is process-global and unit tests run in
+/// parallel threads of one binary.
+#[cfg(any(test, feature = "fault-inject"))]
+static DROP_TRASH_DELETE_FAULT_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub(crate) fn arm_drop_trash_delete_fault(root: &Path) {
+    *crate::lock(&DROP_TRASH_DELETE_FAULT_ROOT) = Some(root.to_path_buf());
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn consume_drop_trash_delete_fault(path: &Path) -> bool {
+    let mut slot = crate::lock(&DROP_TRASH_DELETE_FAULT_ROOT);
+    if slot.as_ref().is_some_and(|r| path.starts_with(r)) {
+        *slot = None;
+        return true;
+    }
+    false
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn consume_drop_trash_delete_fault(_path: &Path) -> bool {
+    false
+}
+
+fn remove_drop_trash_dir(path: &Path) -> std::io::Result<()> {
+    if consume_drop_trash_delete_fault(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected drop-trash deletion fault",
+        ));
+    }
+    fs::remove_dir_all(path)
+}
+
+/// Date dirs directly under `root` (entries whose name parses as a
+/// `Date`), sorted. Unreadable roots yield an empty list.
+fn drop_date_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if crate::types::Date::parse(name).is_ok() {
+                dirs.push(path);
+            }
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+/// Rename every `<date>/<table>` partition directory under `root` to a
+/// unique trash sibling (`<date>/.drop-trash-<hex(table)>-<unique>`).
+/// Returns `(detached trash dirs, leftover original dirs)`: a leftover
+/// is a directory whose rename failed — it still sits at the live name
+/// and must be retried later (the durable DROP marker, written by the
+/// caller first, makes the retry crash-safe). Never fails: rename
+/// trouble is reported via the leftover list and a stderr warning.
+pub(crate) fn detach_dropped_table_dirs(root: &Path, table: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut detached = Vec::new();
+    let mut leftover = Vec::new();
+    for date_dir in drop_date_dirs(root) {
+        let dir = date_dir.join(table);
+        if !dir.exists() {
+            continue;
+        }
+        let mut done = false;
+        for _ in 0..8 {
+            let trash = date_dir.join(drop_trash_name(table));
+            match fs::rename(&dir, &trash) {
+                Ok(()) => {
+                    crate::partition::sync_dir_best_effort(&date_dir);
+                    detached.push(trash);
+                    done = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    eprintln!(
+                        "warning: cannot detach dropped table directory {} \
+                         (deferred; retried at startup): {e}",
+                        dir.display()
+                    );
+                    break;
+                }
+            }
+        }
+        if !done {
+            leftover.push(dir);
+        }
+    }
+    (detached, leftover)
+}
+
+/// Best-effort deletion of detached trash directories. Returns the
+/// paths that could not be removed (still in use, permissions, …):
+/// they stay on disk under their trash name — invisible to discovery —
+/// until a later [`sweep_drop_trash`] succeeds.
+pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut remaining = Vec::new();
+    for path in paths {
+        match remove_drop_trash_dir(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot remove dropped table trash {} (deferred): {e}",
+                    path.display()
+                );
+                remaining.push(path.clone());
+            }
+        }
+    }
+    remaining
+}
+
+/// Delete every `.drop-trash-*` directory under every date dir of
+/// `root` (best-effort; failures are logged and returned). This is the
+/// deferred-removal retry: run at startup and whenever a pending DROP
+/// is resolved, so generations whose files were pinned by readers at
+/// DROP time disappear once the last user releases them.
+pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
+    let mut remaining = Vec::new();
+    for date_dir in drop_date_dirs(root) {
+        let Ok(rd) = fs::read_dir(&date_dir) else {
+            continue;
+        };
+        let mut touched = false;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if !is_drop_trash_name(&name) {
+                continue;
+            }
+            match remove_drop_trash_dir(&path) {
+                Ok(()) => touched = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    eprintln!(
+                        "warning: cannot remove dropped table trash {} (deferred): {e}",
+                        path.display()
+                    );
+                    remaining.push(path);
+                }
+            }
+        }
+        if touched {
+            crate::partition::sync_dir_best_effort(&date_dir);
+        }
+    }
+    remaining
+}
+
+/// Resolve a pending DROP of `table` (durable `.drop-<hex>` marker
+/// present): detach any leftover `<date>/<table>` dirs to trash,
+/// sweep trash, remove the table config files, and finally remove
+/// the marker. Returns `true` when the marker is gone (the name is
+/// fully detached; leftover trash deletion is deferred separately).
+/// When anything still blocks detachment (a leftover dir could not be
+/// renamed, or a config file/marker could not be removed) the marker
+/// is retained and `false` is returned so a same-name CREATE fails
+/// cleanly instead of reusing the old generation's files. Best-effort
+/// throughout: this never propagates an IO error.
+pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
+    let marker = drop_marker_path(root, table);
+    if !marker.exists() {
+        return true;
+    }
+    let (detached, leftover) = detach_dropped_table_dirs(root, table);
+    let _ = try_remove_drop_trash(&detached);
+    let _ = sweep_drop_trash(root);
+    let mut ok = leftover.is_empty();
+    for suffix in [".cluster", ".cluster.tmp", ".primarykey", ".primarykey.tmp"] {
+        let cfg = root.join(format!("{table}{suffix}"));
+        match fs::remove_file(&cfg) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!(
+                    "warning: cannot remove config of dropped table {table:?} \
+                     ({}): {e}",
+                    cfg.display()
+                );
+                ok = false;
+            }
+        }
+    }
+    if !ok {
+        return false;
+    }
+    match fs::remove_file(&marker) {
+        Ok(()) => {
+            crate::partition::sync_dir_best_effort(root);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            eprintln!(
+                "warning: cannot remove DROP marker {}: {e}",
+                marker.display()
+            );
+            false
+        }
+    }
+}
+
+/// Startup resolution of interrupted table drops: first sweep any
+/// detached `.drop-trash-*` generations (best-effort — discovery skips
+/// trash names, so a stubborn leftover cannot resurrect as a table),
+/// then complete every pending `.drop-<hex>` marker (delete all
+/// `<date>/<table>` dirs and table config files, fsync parent dirs,
+/// then remove the marker and fsync the root) and discard stale
+/// `.drop-<hex>.tmp` temp markers. Runs before partition
+/// discovery/recovery so a half-deleted table can never be discovered
+/// in a torn state.
 pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
+    let _ = sweep_drop_trash(root);
     let entries: Vec<PathBuf> = match fs::read_dir(root) {
         Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.path()).collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -925,7 +1181,11 @@ impl Database {
                     && !schema_file_is_empty(&schema_path)
                 {
                     if let Ok(name) = entry.file_name().into_string() {
-                        names.insert(name);
+                        // A detached DROP generation awaiting deferred
+                        // removal is not a live table.
+                        if !is_drop_trash_name(&name) {
+                            names.insert(name);
+                        }
                     }
                 }
             }
@@ -1057,6 +1317,12 @@ impl Database {
                     continue;
                 }
                 if let Ok(table_name) = entry.file_name().into_string() {
+                    // Detached DROP generations are not recovered: they
+                    // are garbage awaiting deferred removal (the sweep
+                    // in `complete_pending_drops` already ran).
+                    if is_drop_trash_name(&table_name) {
+                        continue;
+                    }
                     let partition_path = date_dir.join(&table_name);
                     partition_roots.push(partition_path.clone());
                     match self.recover_partition_inner(&table_name, date, false) {
@@ -1298,5 +1564,45 @@ mod tests {
 
     fn drops_marker_gone(root: &Path, table: &str) -> bool {
         !drop_marker_path(root, table).exists()
+    }
+
+    /// Issue #240: a detached DROP generation left under a
+    /// `.drop-trash-*` name (crash between detach and physical
+    /// deletion, or deletion deferred while readers held the files)
+    /// is swept at startup, is never discovered as a table, and never
+    /// disturbs the live generation of the same name. With the
+    /// deletion fault armed the sweep's first attempt fails: the
+    /// trash must STILL be invisible to discovery (proving the skip
+    /// is what hides it, not the deletion).
+    #[test]
+    fn drop_trash_swept_at_open_and_never_discovered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        let date_dir = root.join("2026.12.11");
+        let trash = date_dir.join(format!("{}t-999-1", DROP_TRASH_PREFIX));
+        fs::create_dir_all(&trash).expect("trash dir");
+        fs::write(trash.join(".schema"), b"ts:timestamp\npx:float\n").expect("trash schema");
+
+        // Faulted sweep: open must succeed, trash stays on disk, but
+        // discovery must not list it as a table.
+        arm_drop_trash_delete_fault(&root);
+        let db = Database::open(&root).expect("open with faulted trash sweep");
+        assert!(trash.exists(), "faulted sweep leaves trash in place");
+        let names = db.tables().expect("tables");
+        assert_eq!(names, vec!["t".to_string()], "trash never discovered");
+
+        // Unfaulted sweep at the next open removes it; `t` intact.
+        drop(db);
+        let db = Database::open(&root).expect("reopen sweeps trash");
+        assert!(!trash.exists(), "startup sweep removes deferred trash");
+        let table = db.table("t").expect("live table survives");
+        assert_eq!(
+            table
+                .row_count(Date::new(2026, 12, 11).expect("date"))
+                .expect("rows"),
+            1
+        );
+        assert_eq!(db.tables().expect("tables"), vec!["t".to_string()]);
     }
 }

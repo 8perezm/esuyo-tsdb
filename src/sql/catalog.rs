@@ -4576,32 +4576,64 @@ impl TableHandle {
 
     /// Remove every on-disk partition directory of this table (DROP TABLE).
     /// In-memory tables are a no-op here (dropping the handle drops the data).
+    ///
+    /// Deferred removal (issue #240): physical deletion must never fail
+    /// the DROP. In-flight readers hold snapshots/mmaps of the dropped
+    /// table's files, background seal/vacuum publishes can land files
+    /// mid-deletion, and writers flush on their own schedule — a
+    /// `remove_dir_all` racing any of them can fail (`Directory not
+    /// empty`, a mapped file on Windows, …), and the old code turned
+    /// that into an apply error that poisoned the whole node. Instead:
+    ///
+    /// 1. write the durable DROP marker (crash backstop, as before);
+    /// 2. drop writers/cache, then RENAME each `<date>/<table>` dir to
+    ///    a unique `.drop-trash-*` sibling — the rename atomically
+    ///    detaches the name (a same-name CREATE gets a fresh directory
+    ///    and never sees old files) while pinned readers keep their
+    ///    inodes;
+    /// 3. delete the trash best-effort; failures stay on disk under
+    ///    the trash name (invisible to discovery) and are retried by
+    ///    `sweep_drop_trash` at the next pending-drop resolution and
+    ///    at every startup (`complete_pending_drops`);
+    /// 4. remove the config files, then the marker — the marker is
+    ///    retained only while an original dir could not be detached
+    ///    or a config file could not be removed, so startup/CREATE
+    ///    resolution retries exactly those leftovers. The marker must
+    ///    NOT be retained merely because trash deletion is pending:
+    ///    a same-name CREATE may already be live under the detached
+    ///    name, and startup marker completion would delete ITS dirs.
+    ///
+    /// This function therefore never returns an IO error for removal
+    /// trouble: every failure is logged and deferred. The catalog
+    /// change is the durable commit point (WAL record / catalog
+    /// removal by the caller); garbage collection of the bytes is
+    /// opportunistic and node-local.
     pub fn remove_disk_partitions(&self, root: &Path) -> Result<()> {
         match &self.kind {
             TableKind::Mem(_) => Ok(()),
             TableKind::Disk(disk) => {
                 // Release cached templates (and their mmaps) before
-                // removing directories: on Windows a mapped file cannot
+                // detaching directories: on Windows a mapped file cannot
                 // be deleted. In-flight query snapshots hold their own
-                // `Arc`s and are unaffected (they are dropped at query
-                // end; sequential DROP after queries releases cleanly).
-                // Drop open writers too: their buffered files would
-                // also block deletion, and a lingering writer must
-                // never recreate the partition after the DROP.
-                // Write a durable root marker BEFORE removing anything:
-                // a crash mid-`remove_dir_all` leaves the marker behind,
-                // and the next writable open finishes the deletion
+                // `Arc`s and are unaffected (they keep their inodes
+                // across the rename on POSIX). Drop open writers too:
+                // their buffered files would also block deletion, and a
+                // lingering writer must never recreate the partition
+                // after the DROP.
+                // Write a durable root marker BEFORE detaching anything:
+                // a crash mid-detach leaves the marker behind, and the
+                // next writable open finishes the job
                 // (`complete_pending_drops`) before discovering tables.
-                // Without this, a partially deleted partition can be
-                // discovered from its surviving `.schema` and WAL replay
-                // fails on the missing rows.
+                // Without this, a leftover partition can be discovered
+                // from its surviving `.schema` and WAL replay fails on
+                // the missing rows.
                 let marker = crate::database::drop_marker_path(root, &self.name);
                 let marker_tmp = {
                     let mut tmp = marker.clone().into_os_string();
                     tmp.push(".tmp");
                     std::path::PathBuf::from(tmp)
                 };
-                {
+                let marker_write: Result<()> = (|| {
                     use std::io::Write as _;
                     let mut f = std::fs::OpenOptions::new()
                         .create(true)
@@ -4610,69 +4642,87 @@ impl TableHandle {
                         .open(&marker_tmp)?;
                     f.write_all(self.name.as_bytes())?;
                     f.sync_all()?;
+                    drop(f);
+                    std::fs::rename(&marker_tmp, &marker)?;
+                    crate::partition::sync_dir(root)
+                })();
+                if let Err(e) = marker_write {
+                    // Not fatal: the rename-detach below is itself
+                    // atomic, and trash generations are swept at
+                    // startup. Log loudly and proceed — returning the
+                    // error here poisoned the node (issue #240).
+                    eprintln!(
+                        "warning: cannot write DROP marker for {:?} ({}): {e}; \
+                         proceeding with detached removal",
+                        self.name,
+                        marker.display()
+                    );
                 }
-                std::fs::rename(&marker_tmp, &marker)?;
-                crate::partition::sync_dir(root)?;
 
                 self.drop_disk_writers();
                 disk.clear_cache();
-                let dates = self.list_dates()?;
-                let mut touched_date_dirs: Vec<std::path::PathBuf> = Vec::new();
-                for date in dates {
-                    let date_dir = root.join(date.to_string());
-                    let dir = date_dir.join(&self.name);
-                    if dir.exists() {
-                        std::fs::remove_dir_all(&dir).map_err(|e| {
-                            Error::Io(std::io::Error::new(
-                                e.kind(),
-                                format!(
-                                    "failed to remove dropped table directory {} (files may \
-                                     still be mapped by a concurrent query): {e}",
-                                    dir.display()
-                                ),
-                            ))
-                        })?;
-                        touched_date_dirs.push(date_dir);
-                    }
-                }
-                // Journal every partition-directory unlink in its PARENT
-                // date directory (the old code fsynced only the root,
-                // leaving the date dir's entry removals pending on power
-                // loss — a surviving `.schema` beside missing columns).
-                touched_date_dirs.sort();
-                touched_date_dirs.dedup();
-                for date_dir in &touched_date_dirs {
-                    crate::partition::sync_dir(date_dir)?;
-                }
+                let (detached, leftover) =
+                    crate::database::detach_dropped_table_dirs(root, &self.name);
+                let _still_pinned = crate::database::try_remove_drop_trash(&detached);
+
                 // The CLUSTER BY config file must not survive the
                 // DROP: a later CREATE of the same name without
                 // CLUSTER BY would otherwise resurrect the stale
-                // cluster setting on reopen.
+                // cluster setting on reopen. Same for the PRIMARY KEY
+                // config: a later unkeyed CREATE must not resurrect a
+                // key. Failures retain the marker (below) so startup /
+                // CREATE resolution retries them; they never fail here.
+                let mut configs_ok = true;
                 for path in [
                     root.join(format!("{}.cluster", self.name)),
                     root.join(format!("{}.cluster.tmp", self.name)),
-                    // Same for the PRIMARY KEY config: a later unkeyed
-                    // CREATE of the same name must not resurrect a key.
                     root.join(format!("{}.primarykey", self.name)),
                     root.join(format!("{}.primarykey.tmp", self.name)),
                 ] {
                     match std::fs::remove_file(&path) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(Error::Io(e)),
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot remove config of dropped table {:?} \
+                                 ({}): {e} (deferred)",
+                                self.name,
+                                path.display()
+                            );
+                            configs_ok = false;
+                        }
                     }
                 }
-                // F5: strict — these removals decide that a later
-                // same-name CREATE cannot resurrect stale config.
-                crate::partition::sync_dir(root)?;
-                // Marker last: only after every destructive change is
-                // durable does the root stop saying "drop pending".
-                match std::fs::remove_file(&marker) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(Error::Io(e)),
+                // Marker last: removed only once every original dir is
+                // detached and the configs are gone — i.e. once the name
+                // is fully free for a fresh CREATE. Pending trash
+                // deletion does not retain it (see fn docs).
+                if leftover.is_empty() && configs_ok {
+                    match std::fs::remove_file(&marker) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            eprintln!(
+                                "warning: cannot remove DROP marker {}: {e} (deferred)",
+                                marker.display()
+                            );
+                        }
+                    }
+                    if let Err(e) = crate::partition::sync_dir(root) {
+                        eprintln!(
+                            "warning: cannot sync root after DROP of {:?}: {e}",
+                            self.name
+                        );
+                    }
+                } else {
+                    eprintln!(
+                        "warning: DROP of {:?} partially deferred ({} dir(s) not \
+                         detached, configs_ok={configs_ok}); marker retained for \
+                         startup/CREATE resolution",
+                        self.name,
+                        leftover.len()
+                    );
                 }
-                crate::partition::sync_dir(root)?;
                 Ok(())
             }
         }
@@ -5332,6 +5382,29 @@ impl crate::Engine {
         }
         catalog.insert(key, handle);
         true
+    }
+
+    /// Prepare a same-name CREATE after a DROP whose physical
+    /// removal was deferred (issue #240): retry the deferred trash
+    /// sweep, and if a DROP marker for `name` is still pending,
+    /// resolve it (detach leftovers, remove configs + marker) so the
+    /// CREATE gets a fresh directory and never reuses the dropped
+    /// generation's files. Fails (retryable) only when the pending
+    /// DROP still cannot be detached — creating over the leftover
+    /// files would resurrect the old generation's rows/config.
+    pub(crate) fn resolve_pending_drop_for_create(&self, name: &str) -> Result<()> {
+        if let Some(root) = self.root() {
+            let root = root.to_path_buf();
+            let _ = crate::database::sweep_drop_trash(&root);
+            if crate::database::drop_marker_path(&root, name).exists()
+                && !crate::database::resolve_pending_drop(&root, name)
+            {
+                return Err(Error::SchemaChanged(format!(
+                    "pending DROP of table {name:?} is not resolved yet; retry CREATE"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn remove_table(&self, name: &str) -> Option<Arc<TableHandle>> {
@@ -6781,5 +6854,104 @@ mod tests {
             "snapshot clone partition pin is immutable too"
         );
         assert_eq!(pre.row_count, 5);
+    }
+
+    /// Issue #240: DROP TABLE must succeed even when physical
+    /// removal fails (reader snapshot pinned, files in use). The
+    /// generation is detached to a trash name, the DROP is acked,
+    /// a same-name CREATE gets a fresh directory (none of the old
+    /// rows), and the deferred trash deletion is retried — here by
+    /// the CREATE-side sweep — once it can succeed. The fault is
+    /// root-scoped and consumed once, so the "trash still present
+    /// after DROP" assertion proves the fault really fired (on the
+    /// pre-fix code the DROP itself returned the removal error).
+    #[test]
+    fn drop_defers_failed_removal_and_same_name_create_is_fresh() {
+        use std::path::PathBuf;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1), \
+                 ('2026-12-11 10:00:01', 2)",
+            )
+            .expect("insert");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let handle = engine.lookup_table("t").expect("lookup");
+        // A reader snapshot pins the generation across the DROP.
+        let pinned = handle.disk_snapshot(date).expect("reader snapshot");
+        assert_eq!(pinned.row_count, 2);
+
+        let date_dir = root.join("2026.12.11");
+        // Scan every date dir: the fault fires on the first deletion
+        // (the 1970.01.01 epoch partition), so exactly one trash dir
+        // survives the DROP across all date dirs.
+        let trash_dirs = |root: &Path| -> Vec<PathBuf> {
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(root) {
+                for d in rd.flatten() {
+                    if !d.path().is_dir() {
+                        continue;
+                    }
+                    if let Ok(rd2) = std::fs::read_dir(d.path()) {
+                        for e in rd2.flatten() {
+                            if e.file_name()
+                                .to_string_lossy()
+                                .starts_with(crate::database::DROP_TRASH_PREFIX)
+                            {
+                                out.push(e.path());
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort();
+            out
+        };
+        assert!(trash_dirs(&root).is_empty(), "no trash before DROP");
+
+        crate::database::arm_drop_trash_delete_fault(&root);
+        engine
+            .execute("DROP TABLE t")
+            .expect("DROP succeeds despite failed physical removal");
+        assert!(
+            !date_dir.join("t").exists(),
+            "name detached: no directory at the live path"
+        );
+        let trash = trash_dirs(&root);
+        assert_eq!(
+            trash.len(),
+            1,
+            "faulted deletion leaves exactly one deferred trash generation \
+             (fault proof); marker must be gone even though bytes remain"
+        );
+        assert!(
+            !crate::database::drop_marker_path(&root, "t").exists(),
+            "marker removed once detached (a same-name CREATE is live-safe)"
+        );
+
+        // Fresh CREATE of the same name: fresh directory, zero old rows.
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("same-name CREATE after deferred DROP");
+        let fresh = engine.lookup_table("t").expect("lookup fresh");
+        assert_eq!(
+            fresh.row_count_for_date(date).expect("fresh count"),
+            0,
+            "fresh generation sees none of the dropped rows"
+        );
+        assert!(
+            trash_dirs(&root).is_empty(),
+            "CREATE-side sweep retried and removed the deferred trash"
+        );
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:02', 99)")
+            .expect("insert into fresh generation");
+        assert_eq!(fresh.row_count_for_date(date).expect("count"), 1);
+        drop(pinned);
     }
 }
