@@ -467,6 +467,29 @@ fn slice_value_checked(
                 None => Value::Null,
             }
         }
+        ColumnSlice::TextVar { offsets, blob, .. } => {
+            match super::exec::text_var_at(offsets, blob, pos) {
+                Some(s) => Value::Text(s),
+                None => {
+                    // NULL span or undecodable record: distinguish by
+                    // span shape (NULL answers faithfully; anything
+                    // else aborts the cache build like a missing id).
+                    let span_ok =
+                        offsets
+                            .get(pos)
+                            .zip(offsets.get(pos + 1))
+                            .is_some_and(|(lo, hi)| {
+                                blob.get(*lo as usize..*hi as usize)
+                                    .is_some_and(|s| s.is_empty())
+                            });
+                    if span_ok {
+                        Value::Null
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
         ColumnSlice::Uuid(v) => match v.get(pos) {
             Some(u) if !u.is_null() => Value::Uuid(*u),
             Some(_) => Value::Null,

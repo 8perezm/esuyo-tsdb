@@ -1020,7 +1020,12 @@ impl ColumnDef {
         match self.ty {
             ColumnType::Bool => Some(1),
             ColumnType::Short => Some(2),
-            ColumnType::Int | ColumnType::Real | ColumnType::Symbol => Some(4),
+            ColumnType::Int | ColumnType::Real => Some(4),
+            // Declared TEXT/VARCHAR/... columns are offsets+blob
+            // (issue #226): no fixed width. Declared SYMBOL stays a
+            // 4-byte dictionary index.
+            ColumnType::Symbol if self.is_text_var_column() => None,
+            ColumnType::Symbol => Some(4),
             ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => Some(8),
             ColumnType::Numeric => match self.precision() {
                 Some(p) if p <= 18 => Some(8),
@@ -1044,6 +1049,38 @@ impl ColumnDef {
     /// width; storage arrives in task N6).
     pub fn is_variable_numeric(&self) -> bool {
         self.ty == ColumnType::Numeric && self.fixed_width().is_none()
+    }
+
+    /// Whether this declared string column uses per-partition
+    /// offsets+blob text storage instead of the global symbol
+    /// dictionary (issue #226): declared TEXT / VARCHAR / CHAR /
+    /// JSON / JSONB / NAME (the typmod markers), as opposed to a
+    /// declared SYMBOL column (typmod [`NUMERIC_UNCONSTRAINED`] /
+    /// Legacy, which includes the Rust-API `ColumnType::Symbol`
+    /// default) and array/vector columns, which stay interned.
+    pub fn is_text_var_column(&self) -> bool {
+        self.ty == ColumnType::Symbol
+            && matches!(
+                decode_symbol_typmod(self.typmod),
+                DeclaredSymbolType::Text
+                    | DeclaredSymbolType::Varchar(_)
+                    | DeclaredSymbolType::Bpchar(_)
+                    | DeclaredSymbolType::Json
+                    | DeclaredSymbolType::Jsonb
+                    | DeclaredSymbolType::Name
+            )
+    }
+
+    /// Whether this column's on-disk form is the variable-length
+    /// offsets+blob pair (variable numeric tier or text-var): the
+    /// column file holds `rows + 1` `u64` offsets and the companion
+    /// `<col>.varblob` file holds the concatenated records. Sites
+    /// that only manipulate the pair (row counts, truncation,
+    /// segment merge, recovery, file enumeration) use this
+    /// predicate; sites that encode/decode payloads branch on
+    /// [`Self::is_variable_numeric`] vs [`Self::is_text_var_column`].
+    pub fn is_var_blob_storage(&self) -> bool {
+        self.is_variable_numeric() || self.is_text_var_column()
     }
 
     /// [`ColumnDef::width`] as a fallible value. Fixed-width sites
@@ -1440,7 +1477,20 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// preserved); see `crate::symbol`. An older binary refuses a v5
 /// directory via this marker once a schema is rewritten, and via the
 /// dictionary's non-UTF-8 magic header even before that.
-pub const DISK_FORMAT_VERSION: u32 = 5;
+///
+/// v6 (issue #226) moves declared TEXT/VARCHAR/CHAR/JSON/JSONB/NAME
+/// columns out of the global dictionary into per-partition
+/// offsets+blob storage (SYMBOL stays interned). Per the owner
+/// decision there are no users yet and no backwards compatibility:
+/// a v6 build refuses any other marked version outright (no
+/// conversion/migration code), and an older binary refuses a v6
+/// directory via this marker / the protocol bump.
+///
+/// v7 (issue #226 round 2) adds tag `0x02` dictionary-reference records
+/// inside the same per-partition text blob (first-occurrence literals
+/// are the local dictionary; past 16,384 distinct values writers emit
+/// literals only). Exact-version refusal as above; no migration.
+pub const DISK_FORMAT_VERSION: u32 = 7;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1508,11 +1558,12 @@ pub fn parse_schema_file_text(text: &str) -> Result<ParsedSchema> {
                 let marked = digits.parse::<u32>().map_err(|_| {
                     Error::InvalidSchemaFile(format!("line {lineno}: bad format marker {line:?}"))
                 })?;
-                if marked > DISK_FORMAT_VERSION {
+                if marked != DISK_FORMAT_VERSION {
                     return Err(Error::UnsupportedFormat(format!(
-                        "version {marked} in {line:?} (this build supports up to \
-                         {DISK_FORMAT_VERSION}); stop every node, upgrade all binaries, \
-                         then restart"
+                        "version {marked} in {line:?} (this build requires format \
+                         version {DISK_FORMAT_VERSION} exactly; older data directories \
+                         are not converted — recreate the directory with this build, \
+                         and stop every node / upgrade all binaries on a mismatch)"
                     )));
                 }
                 continue;
@@ -1842,8 +1893,511 @@ pub enum ColumnSlice<'a> {
     /// Each non-null row is decoded on demand with
     /// [`crate::decimal::Decimal::from_var_blob`] (design §5.4).
     NumericVar { offsets: &'a [u64], blob: &'a [u8] },
+    /// Text-var values (declared TEXT/VARCHAR/... columns, issue
+    /// #226): `offsets[i]..offsets[i+1]` bounds each row's record in
+    /// `blob`; a zero-length span is SQL NULL and a non-null record
+    /// is one tag byte (`0x01`) followed by the UTF-8 bytes (the
+    /// empty string is the single tag byte). `offsets` has `rows + 1`
+    /// entries. Decode with [`text_var_decode_at`].
+    ///
+    /// `dense` (round 3, #226) carries the partition's cached dense
+    /// ids when the mmap pair was validated with a dense build (see
+    /// [`text_var_build_dense`]): one dense id per row (sub-sliced
+    /// with the offsets) plus the shared per-partition dictionary
+    /// `(literal_offset, len)` entries. It is `None` for materialised
+    /// pairs (UPDATE-overlay rebuilds, ALTER chunks) and for
+    /// partitions past the distinct-value cap; readers then fall
+    /// back to the span kernels, which stay correct for both.
+    TextVar {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+        dense: Option<TextVarDense<'a>>,
+    },
     /// 16-byte UUID/GUID values ([`UUID_NULL`] is null).
     Uuid(&'a [crate::uuid::Uuid]),
+}
+
+/// Tag byte prefixing every non-NULL text-var record (see
+/// [`ColumnSlice::TextVar`]).
+pub const TEXT_VAR_TAG: u8 = 0x01;
+
+/// Tag byte prefixing a dictionary-reference text-var record (round 2,
+/// issue #226): `[0x02][target u32 LE][len u32 LE]` — the value is the
+/// string bytes of the literal record at blob offset `target`
+/// (`blob[target+1 .. target+1+len]`). The per-partition local
+/// dictionary is the set of first-occurrence literal records in the
+/// same blob; no separate dictionary file and never the global `sym`.
+pub const TEXT_VAR_REF_TAG: u8 = 0x02;
+
+/// Byte length of one dictionary-reference text-var record.
+pub const TEXT_VAR_REF_LEN: usize = 9;
+
+/// Per-partition local-dictionary threshold (distinct values): while a
+/// partition column's distinct count stays at or below this, writers
+/// hash-cons repeats into [`TEXT_VAR_REF_TAG`] records; past it they
+/// write literals only (Parquet dictionary-page style switch).
+pub const TEXT_DICT_THRESHOLD: usize = 16_384;
+
+/// Append one dictionary-reference record to `blob`.
+pub fn text_var_encode_ref(target: u32, len: u32, blob: &mut Vec<u8>) {
+    blob.push(TEXT_VAR_REF_TAG);
+    blob.extend_from_slice(&target.to_le_bytes());
+    blob.extend_from_slice(&len.to_le_bytes());
+}
+
+/// If `span` is a dictionary-reference record, its `(target, len)`.
+pub fn text_var_ref_parts(span: &[u8]) -> Option<(u32, u32)> {
+    if span.len() == TEXT_VAR_REF_LEN && span.first() == Some(&TEXT_VAR_REF_TAG) {
+        let target = u32::from_le_bytes(span[1..5].try_into().ok()?);
+        let len = u32::from_le_bytes(span[5..9].try_into().ok()?);
+        Some((target, len))
+    } else {
+        None
+    }
+}
+
+/// Resolve one record span against its whole `blob`: empty span =
+/// NULL, literal = bytes after the tag, reference = the target
+/// literal's string bytes. Any other shape is corruption.
+pub fn text_var_resolved_bytes<'b>(span: &'b [u8], blob: &'b [u8]) -> Result<Option<&'b [u8]>> {
+    match span.split_first() {
+        None => Ok(None),
+        Some((&TEXT_VAR_TAG, rest)) => Ok(Some(rest)),
+        Some((&TEXT_VAR_REF_TAG, _)) => {
+            let (target, len) = text_var_ref_parts(span).ok_or_else(|| {
+                Error::CorruptColumnFile("text-var reference record has bad length".into())
+            })?;
+            let t = target as usize;
+            let from = blob.get(t + 1..t + 1 + len as usize).ok_or_else(|| {
+                Error::CorruptColumnFile("text-var reference points outside the blob".into())
+            })?;
+            if blob.get(t) != Some(&TEXT_VAR_TAG) {
+                Err(Error::CorruptColumnFile(
+                    "text-var reference does not point at a literal record".into(),
+                ))
+            } else {
+                Ok(Some(from))
+            }
+        }
+        Some(_) => Err(Error::CorruptColumnFile(
+            "text-var record has a bad tag byte".into(),
+        )),
+    }
+}
+
+/// Blob-aware decode (see [`text_var_resolved_bytes`]).
+pub fn text_var_decode_at(span: &[u8], blob: &[u8]) -> Result<Option<String>> {
+    match text_var_resolved_bytes(span, blob)? {
+        None => Ok(None),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(|s| Some(s.to_string()))
+            .map_err(|_| Error::CorruptColumnFile("text-var record is not valid UTF-8".into())),
+    }
+}
+
+/// Blob-aware borrowed decode (see [`text_var_resolved_bytes`]).
+pub fn text_var_decode_ref_at<'b>(span: &'b [u8], blob: &'b [u8]) -> Result<Option<&'b str>> {
+    match text_var_resolved_bytes(span, blob)? {
+        None => Ok(None),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| Error::CorruptColumnFile("text-var record is not valid UTF-8".into())),
+    }
+}
+
+/// Whether one text-var record span is well-formed against its whole
+/// `blob` (literal: tag present; reference: 9-byte span pointing at an
+/// in-blob literal whose bytes fit). UTF-8 of literals is checked on
+/// decode (mmap validation also walks literal targets).
+pub fn text_var_record_ok_at(span: &[u8], blob: &[u8]) -> bool {
+    match span.first() {
+        None => true,
+        Some(&TEXT_VAR_TAG) => true,
+        Some(&TEXT_VAR_REF_TAG) => match text_var_ref_parts(span) {
+            Some((target, len)) => {
+                let t = target as usize;
+                blob.get(t) == Some(&TEXT_VAR_TAG) && t + 1 + len as usize <= blob.len()
+            }
+            None => false,
+        },
+        Some(_) => false,
+    }
+}
+
+/// Per-partition-column local dictionary for text-var writers (round
+/// 2): maps string bytes to the blob offset of their first-occurrence
+/// literal record. Capped at [`TEXT_DICT_THRESHOLD`] entries; seeding
+/// scans existing records in blob order and stops once full, so
+/// seeding a high-cardinality partition is O(first THRESHOLD distinct
+/// literals), not O(partition).
+#[derive(Debug)]
+pub struct TextLocalDict {
+    map: std::collections::HashMap<Vec<u8>, (u32, u32)>,
+}
+
+impl TextLocalDict {
+    pub fn new() -> Self {
+        TextLocalDict {
+            map: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.len() >= TEXT_DICT_THRESHOLD
+    }
+
+    /// `(target_offset, len)` for `bytes`, if registered.
+    pub fn get(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        self.map.get(bytes).copied()
+    }
+
+    /// Register `bytes` at literal blob offset `target` (no-op when
+    /// already present or full).
+    pub fn insert(&mut self, bytes: &[u8], target: u32) {
+        if !self.is_full() && !self.map.contains_key(bytes) {
+            self.map
+                .insert(bytes.to_vec(), (target, bytes.len() as u32));
+        }
+    }
+
+    /// Seed from existing `(offsets, blob)` records `[0, rows)`: insert
+    /// each literal record's bytes in order until full. Reference
+    /// records are skipped (their targets are earlier literals, which
+    /// the in-order scan registers first; targets are always among the
+    /// first THRESHOLD distinct literals because refs are only emitted
+    /// while the registering writer was under the threshold).
+    pub fn seed_from(&mut self, offsets: &[u64], blob: &[u8]) {
+        if self.is_full() {
+            return;
+        }
+        for w in offsets.windows(2) {
+            if self.is_full() {
+                return;
+            }
+            let (lo, hi) = (w[0] as usize, w[1] as usize);
+            let Some(span) = blob.get(lo..hi) else {
+                return;
+            };
+            if span.first() == Some(&TEXT_VAR_TAG) {
+                self.insert(&span[1..], lo as u32);
+            }
+        }
+    }
+}
+
+impl Default for TextLocalDict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Dense-id sentinel for NULL rows in a [`TextVarDense`] (round 3,
+/// #226). Real dense ids are `< dict.len() <= TEXT_DENSE_MAX_DISTINCT`.
+pub const TEXT_DENSE_NULL: u32 = u32::MAX;
+
+/// Distinct-value cap for the dense build (round 3, #226): above it
+/// the partition serves the span kernels instead (the dictionary-mode
+/// writer threshold is [`TEXT_DICT_THRESHOLD`]; the dense cap only
+/// bounds reader-side cache memory).
+pub const TEXT_DENSE_MAX_DISTINCT: usize = 65_536;
+
+/// Borrowed dense-id view of one text-var column (round 3, #226):
+/// `ids[i]` is row `i`'s dense id ([`TEXT_DENSE_NULL`] for NULL) and
+/// `dict[id]` is the `(blob offset of a literal record holding the
+/// value, string byte length)` pair for that distinct value, so equal
+/// ids mean equal strings within this partition pair. Built once per
+/// (partition handle, generation, file lengths) by
+/// [`text_var_build_dense`] during mmap-pair validation and cached
+/// with the pair; sub-sliced alongside the offsets.
+/// Hash index from distinct string bytes to dense id (round 3,
+/// #226): built once with the dense cache when the dictionary's
+/// total bytes are modest, so constant resolution is O(1) like the
+/// global dictionary's `resolve`. `None` falls back to a linear
+/// dictionary scan in [`TextVarDense::id_of`].
+pub type DenseBytesIndex =
+    std::collections::HashMap<Box<[u8]>, u32, std::hash::BuildHasherDefault<DenseHasher>>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TextVarDense<'a> {
+    pub ids: &'a [u32],
+    pub dict: &'a [(u32, u32)],
+    pub index: Option<&'a DenseBytesIndex>,
+    /// Round 4 (#226): shared per-partition dictionary bytes, one
+    /// entry per dense id, present when the total dictionary bytes
+    /// are modest (same bound as the hash index). Lets GROUP BY
+    /// finalize and ORDER BY ranks resolve a dense id to its string
+    /// once per distinct per partition, from an `Arc` the chunk
+    /// partials can clone cheaply, instead of materialising an
+    /// owned `String` per distinct per chunk.
+    pub dict_bytes: Option<&'a std::sync::Arc<Vec<Box<[u8]>>>>,
+}
+
+impl<'a> TextVarDense<'a> {
+    /// Resolved string bytes for dense `id` (`None` for the NULL
+    /// sentinel or an out-of-range id).
+    pub fn bytes_at(&self, blob: &'a [u8], id: u32) -> Option<&'a [u8]> {
+        let &(target, len) = self.dict.get(id as usize)?;
+        let t = target as usize;
+        blob.get(t + 1..t + 1 + len as usize)
+    }
+
+    /// Dense id whose resolved bytes equal `bytes`, if any. Used
+    /// once per chunk per constant, never per row.
+    pub fn id_of(&self, blob: &[u8], bytes: &[u8]) -> Option<u32> {
+        if let Some(index) = self.index {
+            return index.get(bytes).copied();
+        }
+        self.dict
+            .iter()
+            .position(|&(t, len)| {
+                let t = t as usize;
+                blob.get(t + 1..t + 1 + len as usize) == Some(bytes)
+            })
+            .map(|i| i as u32)
+    }
+}
+
+/// FxHash-style hasher for the one-time dense build (mirrors the
+/// grouping hasher in `sql::exec` without depending on it from here).
+#[derive(Default)]
+pub struct DenseHasher {
+    hash: u64,
+}
+
+impl DenseHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for DenseHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[..8]);
+            self.add(u64::from_le_bytes(buf));
+            bytes = &bytes[8..];
+        }
+        if !bytes.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+/// Build dense ids + dictionary for one validated text-var pair
+/// (round 3, #226). Returns `(ids, dict)` with `ids.len() == rows`
+/// (`TEXT_DENSE_NULL` for NULL rows) and equal ids exactly for equal
+/// resolved strings, or `None` when the distinct count exceeds
+/// [`TEXT_DENSE_MAX_DISTINCT`] (callers then serve the span kernels)
+/// or a span is malformed (validation has already rejected those;
+/// this is defensive). Reference rows resolve through their target
+/// literal (no per-row byte hashing); literal rows hash-cons by
+/// resolved bytes so repeated literals (sealed/permuted blobs) still
+/// share one dense id.
+/// Target-offset -> dense-id map for the build: a direct array for
+/// blobs small enough to index (the common dictionary-mode shape,
+/// probing becomes one indexed load), a hash map above that.
+struct DenseTargetMap {
+    dense: Option<Vec<i32>>,
+    map: std::collections::HashMap<u32, u32, std::hash::BuildHasherDefault<DenseHasher>>,
+}
+
+impl DenseTargetMap {
+    fn new(blob_len: usize) -> Self {
+        DenseTargetMap {
+            dense: (blob_len <= 8_388_608).then(|| vec![-1i32; blob_len]),
+            map: std::collections::HashMap::default(),
+        }
+    }
+
+    fn get(&self, target: u32) -> Option<u32> {
+        match &self.dense {
+            Some(v) => v
+                .get(target as usize)
+                .copied()
+                .filter(|&x| x >= 0)
+                .map(|x| x as u32),
+            None => self.map.get(&target).copied(),
+        }
+    }
+
+    fn insert(&mut self, target: u32, id: u32) {
+        match &mut self.dense {
+            Some(v) => {
+                if (target as usize) < v.len() {
+                    v[target as usize] = id as i32;
+                }
+            }
+            None => {
+                self.map.insert(target, id);
+            }
+        }
+    }
+}
+
+/// Owned dense ids + dictionary + optional hash index for one
+/// text-var pair (see [`text_var_build_dense`]): the reader-side
+/// cache payload validated once per (partition, generation, file
+/// lengths) and stored with the mmap pair.
+#[derive(Debug)]
+pub struct TextVarDenseOwned {
+    pub ids: Vec<u32>,
+    pub dict: Vec<(u32, u32)>,
+    pub index: Option<DenseBytesIndex>,
+    /// Round 4 (#226): see [`TextVarDense::dict_bytes`].
+    pub dict_bytes: Option<std::sync::Arc<Vec<Box<[u8]>>>>,
+}
+
+pub fn text_var_build_dense(offsets: &[u64], blob: &[u8]) -> Option<TextVarDenseOwned> {
+    use std::collections::HashMap;
+    use std::hash::BuildHasherDefault;
+    type DenseMap<K, V> = HashMap<K, V, BuildHasherDefault<DenseHasher>>;
+    let rows = offsets.len().saturating_sub(1);
+    let mut ids: Vec<u32> = Vec::with_capacity(rows);
+    let mut dict: Vec<(u32, u32)> = Vec::new();
+    let mut by_bytes: DenseMap<&[u8], u32> = DenseMap::default();
+    let mut by_target = DenseTargetMap::new(blob.len());
+    for w in offsets.windows(2) {
+        let (lo, hi) = (usize::try_from(w[0]).ok()?, usize::try_from(w[1]).ok()?);
+        if lo == hi {
+            ids.push(TEXT_DENSE_NULL);
+            continue;
+        }
+        let span = blob.get(lo..hi)?;
+        if let Some((target, len)) = text_var_ref_parts(span) {
+            if let Some(id) = by_target.get(target) {
+                ids.push(id);
+                continue;
+            }
+            let t = target as usize;
+            if blob.get(t) != Some(&TEXT_VAR_TAG) {
+                return None;
+            }
+            let bytes = blob.get(t + 1..t + 1 + len as usize)?;
+            let id = match by_bytes.get(bytes) {
+                Some(&id) => id,
+                None => {
+                    if dict.len() >= TEXT_DENSE_MAX_DISTINCT {
+                        return None;
+                    }
+                    let id = dict.len() as u32;
+                    dict.push((target, len));
+                    by_bytes.insert(bytes, id);
+                    id
+                }
+            };
+            by_target.insert(target, id);
+            ids.push(id);
+        } else {
+            if span.first() != Some(&TEXT_VAR_TAG) || lo > u32::MAX as usize {
+                return None;
+            }
+            let bytes = &span[1..];
+            let id = match by_bytes.get(bytes) {
+                Some(&id) => id,
+                None => {
+                    if dict.len() >= TEXT_DENSE_MAX_DISTINCT {
+                        return None;
+                    }
+                    let id = dict.len() as u32;
+                    dict.push((lo as u32, bytes.len() as u32));
+                    by_bytes.insert(bytes, id);
+                    id
+                }
+            };
+            by_target.insert(lo as u32, id);
+            ids.push(id);
+        }
+    }
+    // Hash index for O(1) constant resolution, bounded so a
+    // partition of few-but-huge distinct values cannot blow memory.
+    let total_bytes: u64 = dict.iter().map(|&(_, len)| u64::from(len)).sum();
+    let index = (total_bytes <= 8 * 1024 * 1024).then(|| {
+        let mut index: DenseBytesIndex = DenseBytesIndex::default();
+        index.reserve(dict.len());
+        for (id, &(t, len)) in dict.iter().enumerate() {
+            let t = t as usize;
+            if let Some(bytes) = blob.get(t + 1..t + 1 + len as usize) {
+                index.insert(Box::from(bytes), id as u32);
+            }
+        }
+        index
+    });
+    // Round 4 (#226): shared dictionary bytes under the same bound,
+    // one `Box<[u8]>` per dense id in id order. Built once with the
+    // cache (the index build above already copies the same bytes).
+    let dict_bytes = (total_bytes <= 8 * 1024 * 1024).then(|| {
+        let v: Vec<Box<[u8]>> = dict
+            .iter()
+            .map(|&(t, len)| {
+                let t = t as usize;
+                Box::from(blob.get(t + 1..t + 1 + len as usize).unwrap_or(&[]))
+            })
+            .collect();
+        std::sync::Arc::new(v)
+    });
+    Some(TextVarDenseOwned {
+        ids,
+        dict,
+        index,
+        dict_bytes,
+    })
+}
+
+/// Append one text-var record for `value` to `blob` (`None` appends
+/// nothing: NULL is the zero-length span). The caller pushes the new
+/// `blob.len()` as the row's closing offset.
+pub fn text_var_encode(value: Option<&str>, blob: &mut Vec<u8>) {
+    if let Some(s) = value {
+        blob.push(TEXT_VAR_TAG);
+        blob.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// Decode one text-var record span: empty span = NULL, `[0x01] +
+/// bytes` = the string. Any other shape is corruption, never a
+/// silent NULL.
+pub fn text_var_decode(span: &[u8]) -> Result<Option<String>> {
+    match span.split_first() {
+        None => Ok(None),
+        Some((&TEXT_VAR_TAG, rest)) => match std::str::from_utf8(rest) {
+            Ok(s) => Ok(Some(s.to_string())),
+            Err(_) => Err(Error::CorruptColumnFile(
+                "text-var record is not valid UTF-8".into(),
+            )),
+        },
+        Some(_) => Err(Error::CorruptColumnFile(
+            "text-var record has a bad tag byte".into(),
+        )),
+    }
 }
 
 impl<'a> ColumnSlice<'a> {
@@ -1856,7 +2410,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Long(_) => ColumnType::Long,
             ColumnSlice::Real(_) => ColumnType::Real,
             ColumnSlice::Float(_) => ColumnType::Float,
-            ColumnSlice::Symbol(_) => ColumnType::Symbol,
+            ColumnSlice::Symbol(_) | ColumnSlice::TextVar { .. } => ColumnType::Symbol,
             ColumnSlice::Timestamp(_) => ColumnType::Timestamp,
             ColumnSlice::Numeric8 { .. }
             | ColumnSlice::Numeric16 { .. }
@@ -1889,6 +2443,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
             ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
             ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+            ColumnSlice::TextVar { offsets, .. } => offsets.len().saturating_sub(1),
             ColumnSlice::Uuid(v) => v.len(),
         }
     }
@@ -1919,8 +2474,120 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 5);
-        assert!(disk_format_marker_line().contains("FORMAT-5"));
+        assert_eq!(DISK_FORMAT_VERSION, 7);
+        assert!(disk_format_marker_line().contains("FORMAT-7"));
+    }
+
+    #[test]
+    fn text_var_ref_records_round_trip_and_seed() {
+        // Literal, then a reference to it, then the empty string and
+        // NULL: blob-aware decode resolves all four shapes.
+        let mut blob: Vec<u8> = Vec::new();
+        text_var_encode(Some("hello"), &mut blob);
+        let first = blob.len();
+        text_var_encode_ref(0, 5, &mut blob);
+        text_var_encode(Some(""), &mut blob);
+        let spans: Vec<&[u8]> = vec![
+            &blob[0..first],
+            &blob[first..first + TEXT_VAR_REF_LEN],
+            &blob[first + TEXT_VAR_REF_LEN..],
+            &[],
+        ];
+        assert_eq!(
+            text_var_decode_at(spans[0], &blob).unwrap(),
+            Some("hello".into())
+        );
+        assert_eq!(
+            text_var_decode_at(spans[1], &blob).unwrap(),
+            Some("hello".into())
+        );
+        assert_eq!(
+            text_var_decode_at(spans[2], &blob).unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(text_var_decode_at(spans[3], &blob).unwrap(), None);
+        // record_ok_at: ref to the literal is fine; ref past the blob
+        // and a bad tag are not.
+        assert!(text_var_record_ok_at(spans[1], &blob));
+        let bad_ref = [TEXT_VAR_REF_TAG, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0];
+        assert!(!text_var_record_ok_at(&bad_ref, &blob));
+        assert!(!text_var_record_ok_at(&[0x7f], &blob));
+        assert!(text_var_decode_at(&bad_ref, &blob).is_err());
+        // Span-only decode (patch-cell context) rejects references.
+        assert!(text_var_decode(spans[1]).is_err());
+        // Seeding registers literal targets in order and caps at the
+        // threshold: build offsets over the three records above.
+        let offsets = vec![
+            0u64,
+            first as u64,
+            (first + TEXT_VAR_REF_LEN) as u64,
+            blob.len() as u64,
+        ];
+        let mut dict = TextLocalDict::new();
+        dict.seed_from(&offsets, &blob);
+        assert_eq!(dict.get(b"hello"), Some((0, 5)));
+        assert_eq!(dict.get(b""), Some(((first + TEXT_VAR_REF_LEN) as u32, 0)));
+        assert_eq!(dict.get(b"absent"), None);
+    }
+
+    #[test]
+    fn text_var_dense_build_merges_refs_literals_and_nulls() {
+        // Rounds 3 (#226): dense ids are equal exactly for equal
+        // resolved strings across literal, reference and repeated
+        // literal rows; NULL is the sentinel; the cap aborts (None).
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        let mut row = |rec: &[u8]| {
+            blob.extend_from_slice(rec);
+            offsets.push(blob.len() as u64);
+        };
+        let lit = |s: &str| -> Vec<u8> {
+            let mut v = vec![TEXT_VAR_TAG];
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        row(&lit("hello")); // id 0 (literal)
+        let mut r = vec![TEXT_VAR_REF_TAG];
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(&5u32.to_le_bytes());
+        row(&r); // ref to "hello" -> id 0
+        row(&lit("hello")); // repeated literal bytes -> id 0
+        row(&lit("")); // empty string -> id 1
+        row(&[]); // NULL -> sentinel
+        row(&lit("world")); // id 2
+        let owned = text_var_build_dense(&offsets, &blob).expect("dense build");
+        let (ids, dict, index) = (&owned.ids, &owned.dict, &owned.index);
+        assert_eq!(owned.ids, vec![0, 0, 0, 1, TEXT_DENSE_NULL, 2]);
+        assert_eq!(owned.dict.len(), 3);
+        assert!(owned.index.is_some(), "small dictionary gets a hash index");
+        let dense = TextVarDense {
+            ids,
+            dict,
+            index: index.as_ref(),
+            dict_bytes: owned.dict_bytes.as_ref(),
+        };
+        assert_eq!(
+            owned.dict_bytes.as_ref().map(|v| v.len()).unwrap(),
+            3,
+            "small dictionary gets shared dictionary bytes"
+        );
+        assert_eq!(dense.bytes_at(&blob, 0), Some(&b"hello"[..]));
+        assert_eq!(dense.bytes_at(&blob, 1), Some(&b""[..]));
+        assert_eq!(dense.bytes_at(&blob, TEXT_DENSE_NULL), None);
+        assert_eq!(dense.id_of(&blob, b"world"), Some(2));
+        assert_eq!(dense.id_of(&blob, b"absent"), None);
+        // Cap: more distinct values than TEXT_DENSE_MAX_DISTINCT
+        // aborts the build (negative control for the cap branch).
+        let mut blob2: Vec<u8> = Vec::new();
+        let mut off2: Vec<u64> = vec![0];
+        for i in 0..(TEXT_DENSE_MAX_DISTINCT + 1) {
+            blob2.push(TEXT_VAR_TAG);
+            blob2.extend_from_slice(format!("v{i}").as_bytes());
+            off2.push(blob2.len() as u64);
+        }
+        assert!(text_var_build_dense(&off2, &blob2).is_none());
+        // Malformed span (bad tag) aborts rather than misassigning.
+        assert!(text_var_build_dense(&[0, 1], &[0x7f]).is_none());
     }
 
     #[test]
