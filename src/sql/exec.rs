@@ -1088,6 +1088,12 @@ pub fn execute_plan<'a>(
             }
         }
     }
+    // Test/fault-inject pause (#237): freeze here — INSERT target
+    // lock held, no rows built yet — for tests racing DDL against
+    // this statement. No-op outside test/fault-inject builds.
+    if let Some(table) = &insert_target {
+        super::locks::insert_target_pause_after_acquire(table);
+    }
     // DDL side (review N6): `DROP TABLE` / `TRUNCATE` / `ALTER
     // TABLE` / `RENAME` / `VACUUM FULL` / `DROP INDEX` take an
     // ACCESS EXCLUSIVE lock on each target table, exactly as
@@ -17805,6 +17811,26 @@ fn staged_pk_intersects(
 /// to the scan path, which is always correct, just O(table).
 const DISK_DIRTY_KEY_LIMIT: usize = 8192;
 
+// Test-only counter (#242): how many in-block keyed upserts on THIS
+// thread took the O(table) scan-classification path in
+// `execute_insert_on_conflict` instead of the pk-index fast path.
+// Thread-local so parallel lib tests cannot pollute each other's
+// counts (the upsert executes synchronously on the caller's thread).
+#[cfg(test)]
+thread_local! {
+    static UPSERT_SCAN_PATH_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn upsert_scan_path_count_for_test() -> u64 {
+    UPSERT_SCAN_PATH_COUNT.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn note_upsert_scan_path_for_test() {
+    UPSERT_SCAN_PATH_COUNT.with(|c| c.set(c.get() + 1));
+}
+
 /// Whether the session's disk overlay (staged tombstones/UPDATE
 /// patches from earlier statements in this block) can change the
 /// classification of any proposed row — i.e. whether scan
@@ -18111,6 +18137,8 @@ fn execute_insert_on_conflict(
         }
     };
     if use_scan_path {
+        #[cfg(test)]
+        note_upsert_scan_path_for_test();
         // Phase 1 (scan classification): snapshot live rows once,
         // index them by every unique constraint, then classify
         // each proposed row (PG precedence above). Pre-evaluate
