@@ -361,6 +361,13 @@ fn active_opt() -> Option<Arc<Mutex<SessionGucState>>> {
     ACTIVE.with(|a| a.borrow().clone())
 }
 
+/// Snapshot of this thread's active GUC state, for re-entry on
+/// parallel chunk workers (#45 writer-lane scan pool: chunk tasks
+/// may run on threads that never saw the statement entry).
+pub(crate) fn active_snapshot() -> Option<Arc<Mutex<SessionGucState>>> {
+    active_opt()
+}
+
 fn active_state() -> Arc<Mutex<SessionGucState>> {
     if let Some(s) = active_opt() {
         return s;

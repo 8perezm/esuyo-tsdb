@@ -4355,12 +4355,13 @@ impl TableHandle {
         // flowing so an in-flight DELETE can pick the gentle scan pool
         // instead of starving this append.  Bulk seeds use `Table::append`
         // directly and deliberately do not touch this signal.
+        let rows = columns.first().map_or(0, ColumnData::len);
         crate::delete_sched::note_append();
+        crate::delete_sched::note_writer_rows(rows as u64);
         self.check_not_retired()?;
         if columns.is_empty() {
             return Err(Error::TypeError("append with no columns".into()));
         }
-        let rows = columns.first().map_or(0, ColumnData::len);
         let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 // Pre-insert the watermark BEFORE bytes land so no
@@ -4421,12 +4422,13 @@ impl TableHandle {
         columns: &[ColumnData],
         mem_symbols: Option<&MemSymbols>,
     ) -> Result<usize> {
+        let rows = columns.first().map_or(0, ColumnData::len);
         crate::delete_sched::note_append();
+        crate::delete_sched::note_writer_rows(rows as u64);
         self.check_not_retired()?;
         if columns.is_empty() {
             return Err(Error::TypeError("append with no columns".into()));
         }
-        let rows = columns.first().map_or(0, ColumnData::len);
         let appended = match &self.kind {
             TableKind::Disk(disk) => {
                 disk.ensure_visible_entry(date)?;
