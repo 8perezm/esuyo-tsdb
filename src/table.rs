@@ -31,7 +31,7 @@ use crate::types::{
 
 /// Buffered append handles for one partition being written.
 #[derive(Debug)]
-struct PartitionWriter {
+pub(crate) struct PartitionWriter {
     columns: Vec<BufWriter<File>>,
     /// Blob writer for variable numeric columns (`None` for fixed
     /// columns); paired with `columns[i]` = offsets file (design §5.4).
@@ -70,6 +70,11 @@ struct PartitionWriter {
     /// `write_batch` rolls every column back to, so a retry cannot
     /// produce misaligned Franken-rows.
     byte_lens: Vec<u64>,
+    /// Tier location epoch this writer opened under (see
+    /// `crate::tiering`): a switch bumps the epoch, and the append
+    /// path drops a stale-epoch writer instead of appending into the
+    /// mover's source copy.
+    tier_epoch: u64,
 }
 
 impl PartitionWriter {
@@ -147,7 +152,7 @@ impl PartitionWriter {
     /// Blob bytes go first: an offsets entry that becomes visible before
     /// its record would make a reader map a blob shorter than the span
     /// the offsets claim (design §5.4).
-    fn flush_buffers(&mut self) -> Result<()> {
+    pub(crate) fn flush_buffers(&mut self) -> Result<()> {
         for blob in self.var_blobs.iter_mut().flatten() {
             blob.flush()?;
         }
@@ -363,6 +368,72 @@ fn record_synced_file(path: &Path) {
     let _ = path;
 }
 
+// ---------------------------------------------------------------------------
+// Test/fault-inject pause hook for append-vs-MOVE ordering (H1): when
+// armed for a table, an append pauses inside `append_inner` (with its
+// `TierWriteGuard` already held) so a test can start a MOVE and prove
+// the move waits for the suspended append instead of straddling it.
+// One-shot, table-scoped, 60 s safety timeout.
+// ---------------------------------------------------------------------------
+
+#[cfg(any(test, feature = "fault-inject"))]
+static APPEND_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static APPEND_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static APPEND_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static APPEND_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn arm_append_pause_for(table: &str) {
+    APPEND_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    APPEND_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&APPEND_PAUSE_TABLE) = Some(table.to_string());
+    APPEND_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn append_pause_reached() -> bool {
+    APPEND_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn release_append_pause() {
+    APPEND_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn append_pause_checkpoint(table: &str) {
+    if !APPEND_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&APPEND_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !APPEND_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    APPEND_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !APPEND_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    APPEND_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn append_pause_checkpoint(_table: &str) {}
+
 // Test-only counters proving reopen cost: full-ts-column scans vs
 // O(1) tail reads in `init_sorted_state`.
 #[cfg(test)]
@@ -496,7 +567,7 @@ fn read_ts_tail(path: &std::path::Path) -> Option<Vec<i64>> {
 /// `Table::flush` fsyncs them even though no handle is cached
 /// (eviction itself deliberately does not fsync — see there).
 #[derive(Debug, Default)]
-struct WritersState {
+pub(crate) struct WritersState {
     map: HashMap<Date, PartitionWriter>,
     last_used: HashMap<Date, u64>,
     clock: u64,
@@ -547,7 +618,7 @@ impl WritersState {
         self.touch(date);
     }
 
-    fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
+    pub(crate) fn remove(&mut self, date: Date) -> Option<PartitionWriter> {
         let writer = self.map.remove(&date)?;
         self.open_files = self.open_files.saturating_sub(writer.file_count());
         OPEN_WRITER_FILES.fetch_sub(writer.file_count(), Ordering::SeqCst);
@@ -558,7 +629,7 @@ impl WritersState {
     /// Mark `date` as flushed-but-unsynced after eviction (or after a
     /// best-effort sync elsewhere failed): `Table::flush` owes it an
     /// fsync of its column files.
-    fn mark_dirty(&mut self, date: Date) {
+    pub(crate) fn mark_dirty(&mut self, date: Date) {
         self.dirty_evicted.insert(date);
     }
 
@@ -645,6 +716,38 @@ pub struct Table {
     table_id: u64,
     /// Schema version (`.schema` `#version` header; 1 until ALTER).
     schema_version: u64,
+    /// Storage-tier registry (hot/warm/cold placement), shared with
+    /// the owning [`crate::Database`]; `None` on handles built
+    /// outside a Database (unit tests) — those resolve every
+    /// partition under `root` exactly as before tiering existed.
+    tiers: Option<Arc<crate::tiering::TierRegistry>>,
+}
+
+/// Tier-move flush hook for this table's writer cache: syncs + drops
+/// the cached writer for the moving date before the copy starts.
+struct WriterFlushHook {
+    writers: std::sync::Weak<Mutex<WritersState>>,
+}
+
+impl crate::tiering::FlushHook for WriterFlushHook {
+    fn flush_date(&self, date: Date) -> Result<()> {
+        let Some(writers) = self.writers.upgrade() else {
+            return Ok(());
+        };
+        let mut state = crate::lock(&writers);
+        if let Some(mut writer) = state.remove(date) {
+            let r = writer.sync_all();
+            if r.is_err() {
+                state.mark_dirty(date);
+            }
+            return r;
+        }
+        Ok(())
+    }
+
+    fn alive(&self) -> bool {
+        self.writers.strong_count() > 0
+    }
 }
 
 impl Table {
@@ -677,7 +780,33 @@ impl Table {
             bg_seal_delegated: Arc::new(AtomicBool::new(false)),
             table_id,
             schema_version: 1,
+            tiers: None,
         }
+    }
+
+    /// Attach the database's storage-tier registry: partition paths
+    /// resolve through the per-date placement map, appends fence on
+    /// in-flight moves, reads pin their location, and the writer
+    /// cache registers a flush hook for movers.
+    pub(crate) fn set_tiers(&mut self, tiers: Arc<crate::tiering::TierRegistry>) {
+        self.tiers = Some(Arc::clone(&tiers));
+        tiers.register_flush_hook(Arc::new(WriterFlushHook {
+            writers: Arc::downgrade(&self.writers),
+        }));
+    }
+
+    /// The tier registry attached to this handle, if any.
+    pub fn tier_registry(&self) -> Option<&Arc<crate::tiering::TierRegistry>> {
+        self.tiers.as_ref()
+    }
+
+    /// Shared writer-cache state. Move finalization drops a date's
+    /// cached writer through this Arc without taking the owning
+    /// `Mutex<Table>` (see `DiskMoveBufferHook` in the catalog): a
+    /// writer fenced by an in-flight move may hold that mutex while
+    /// it waits, so the mover must never block on it.
+    pub(crate) fn writers_state(&self) -> Arc<Mutex<WritersState>> {
+        Arc::clone(&self.writers)
     }
 
     /// Stable table id (design §4.1).
@@ -822,7 +951,12 @@ impl Table {
     }
 
     fn partition_path(&self, date: Date) -> PathBuf {
-        self.root.join(date.to_string()).join(&self.name)
+        match &self.tiers {
+            // Hot-only registry: placement is always the hot root,
+            // so skip the tier lookup (identical result, no locks).
+            Some(registry) if !registry.is_hot_only() => registry.date_root(date).join(&self.name),
+            _ => self.root.join(date.to_string()).join(&self.name),
+        }
     }
 
     /// Let the SQL catalog own background auto-seal for this table.
@@ -926,24 +1060,58 @@ impl Table {
 
     /// Dates that have a partition directory for this table, sorted ascending.
     pub fn partitions(&self) -> Result<Vec<Date>> {
-        let mut dates = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let dir_name = match entry.file_name().into_string() {
-                Ok(name) => name,
-                Err(_) => continue,
-            };
-            if let Ok(date) = Date::parse(&dir_name) {
-                if self.partition_path(date).is_dir() {
-                    dates.push(date);
+        let mut dates = std::collections::BTreeSet::new();
+        // Tier-aware: a date may live in any configured tier root.
+        // Hot-only (or no registry): the plain hot-root sweep, with
+        // no tier lock reads or placement-map clone per call.
+        let tier_aware = matches!(&self.tiers, Some(registry) if !registry.is_hot_only());
+        let roots: Vec<PathBuf> = if tier_aware {
+            self.tiers.as_ref().expect("tier-aware").all_roots()
+        } else {
+            vec![self.root.clone()]
+        };
+        for root in roots {
+            let entries = fs::read_dir(&root).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Error::TierUnavailable(format!(
+                        "tier root {} is missing or unavailable while listing table {:?} \
+                         partitions",
+                        root.display(),
+                        self.name
+                    ))
+                } else {
+                    Error::Io(e)
+                }
+            })?;
+            for entry in entries {
+                let entry = entry?;
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let dir_name = match entry.file_name().into_string() {
+                    Ok(name) => name,
+                    Err(_) => continue,
+                };
+                if let Ok(date) = Date::parse(&dir_name) {
+                    if root.join(dir_name).join(&self.name).is_dir() {
+                        dates.insert(date);
+                    }
                 }
             }
         }
-        dates.sort();
-        Ok(dates)
+        // Dates recorded in the placement map whose directory lives
+        // in a tier this handle's root sweep could not see (defensive:
+        // the map is authoritative for where to look).
+        if tier_aware {
+            if let Some(registry) = &self.tiers {
+                for date in registry.locations().keys() {
+                    if self.partition_path(*date).is_dir() {
+                        dates.insert(*date);
+                    }
+                }
+            }
+        }
+        Ok(dates.into_iter().collect())
     }
 
     /// Row count of one partition (see [`Partition::row_count`]).
@@ -1097,6 +1265,25 @@ impl Table {
     /// process since the partition was last probed.
     fn check_appendable(&self, date: Date, columns: &[ColumnData]) -> Result<()> {
         self.ensure_writable()?;
+        // Callers hold a `TierWriteGuard` (acquired by `append` /
+        // `append_borrowed` before this check), so no move can be in
+        // flight for this date here. A writer cached from before a
+        // switch is dropped so the append reopens in the new tier.
+        if let Some(registry) = &self.tiers {
+            if !registry.is_hot_only() {
+                let epoch = registry.epoch(date);
+                let mut writers = crate::lock(&self.writers);
+                if writers
+                    .map
+                    .get(&date)
+                    .is_some_and(|w| w.tier_epoch != epoch)
+                {
+                    if let Some(mut writer) = writers.remove(date) {
+                        let _ = writer.sync_all();
+                    }
+                }
+            }
+        }
         self.validate_batch(columns)?;
         let path = self.partition_path(date);
         if path.join(".closed").exists() {
@@ -1304,7 +1491,17 @@ impl Table {
         }
         let rows = if rows == u64::MAX { 0 } else { rows };
         let ts_idx = self.schema.iter().position(|c| c.is_timestamp_column());
+        let tier_epoch = match &self.tiers {
+            Some(registry) => path
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| Date::parse(&n.to_string_lossy()).ok())
+                .map(|d| registry.epoch(d))
+                .unwrap_or(0),
+            None => 0,
+        };
         Ok(PartitionWriter {
+            tier_epoch,
             columns,
             var_blobs,
             var_blob_paths,
@@ -1550,6 +1747,16 @@ impl Table {
     /// Returns the number of rows appended.
     pub fn append(&mut self, date: Date, batch: crate::types::Batch) -> Result<usize> {
         let columns = batch.into_columns();
+        // H1: acquire the per-date tier write guard before resolving
+        // paths / checking appendability and hold it through the whole
+        // append, so a concurrent MOVE either waits for this append or
+        // runs before it (never straddling the location switch).
+        // R5: hot-only registries skip even the inert guard
+        // construction (no tier exists to fence against).
+        let _tier_write = match &self.tiers {
+            Some(registry) if !registry.is_hot_only() => Some(registry.begin_write(date)?),
+            _ => None,
+        };
         self.check_appendable(date, &columns)?;
         let materialized = self.materialize(columns)?;
         self.append_inner(date, &materialized, &[])
@@ -1563,6 +1770,10 @@ impl Table {
     /// durability ordering, rollback on mid-batch failure) are
     /// identical to `append`; see there and [`Table::check_appendable`].
     pub(crate) fn append_borrowed(&mut self, date: Date, columns: &[ColumnData]) -> Result<usize> {
+        let _tier_write = match &self.tiers {
+            Some(registry) if !registry.is_hot_only() => Some(registry.begin_write(date)?),
+            _ => None,
+        };
         self.check_appendable(date, columns)?;
         let overrides = self.materialize_borrowed(columns)?;
         self.append_inner(date, columns, &overrides)
@@ -1583,6 +1794,7 @@ impl Table {
         symbol_overrides: &[Option<Vec<u32>>],
     ) -> Result<usize> {
         let path = self.partition_path(date);
+        append_pause_checkpoint(&self.name);
         let rows = columns.first().map_or(0, ColumnData::len);
         // Phase 7a auto-seal trigger: the first batch landing in a
         // newer partition seals every still-unsealed older partition
@@ -2308,7 +2520,16 @@ impl Table {
                 writer.flush_buffers()?;
             }
         }
-        let path = self.partition_path(date);
+        // M8: resolve the tier path and pin that exact location
+        // atomically BEFORE opening/reading the schema, so a move
+        // cannot switch/delete between path resolution and pinning.
+        let (path, tier_pin) = match &self.tiers {
+            Some(registry) => {
+                let (date_dir, pin) = registry.resolve_and_pin(date)?;
+                (date_dir.join(&self.name), Some(pin))
+            }
+            None => (self.partition_path(date), None),
+        };
         let schema_path = path.join(".schema");
         // Empty `.schema` = torn create; fall back to this handle's schema.
         let schema = if schema_path.exists() && !schema_file_is_empty(&schema_path) {
@@ -2324,7 +2545,14 @@ impl Table {
         } else {
             self.schema.clone()
         };
-        Ok(Partition::new(path, date, self.name.clone(), schema))
+        let mut partition = Partition::new(path, date, self.name.clone(), schema);
+        // Pin the resolved tier location for this snapshot's whole
+        // lifetime (snapshot clones share the pin): a concurrent
+        // tier move must not delete the files under this read.
+        if let Some(pin) = tier_pin {
+            partition.set_tier_pin(pin);
+        }
+        Ok(partition)
     }
 }
 

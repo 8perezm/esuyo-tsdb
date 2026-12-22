@@ -38,7 +38,7 @@ use crate::symbol::SymbolDictionary;
 use crate::table::Table;
 use crate::types::{
     read_schema_file, read_schema_file_full, schema_file_is_empty, validate_name, validate_schema,
-    ColumnDef,
+    ColumnDef, Date,
 };
 
 /// Identity of a lock file (device + inode / volume + file id),
@@ -221,6 +221,9 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
 #[derive(Debug)]
 pub struct Database {
     root: PathBuf,
+    /// Storage-tier registry (hot/warm/cold placement + moves),
+    /// shared with every [`Table`] this database creates.
+    tiers: Arc<crate::tiering::TierRegistry>,
     symbols: Arc<Mutex<SymbolDictionary>>,
     /// True when another process holds the writer lock: recovery was
     /// skipped at open and writes fail with [`Error::ReadOnly`].
@@ -533,6 +536,18 @@ impl Database {
     /// surfaces again on access to that partition, while every
     /// other partition opens and reads normally.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_tiers(root, &[])
+    }
+
+    /// Open the database at `root` with explicit extra storage tiers
+    /// (`(name, root)` pairs; the hot tier is `root` itself). Tiers
+    /// are persisted in `<root>/.tiers`: a later plain [`Database::open`]
+    /// reloads them, and refuses to open when a recorded tier root is
+    /// missing (its partitions would otherwise be invisible).
+    pub fn open_with_tiers(
+        root: impl AsRef<Path>,
+        configured_tiers: &[(String, PathBuf)],
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         // F-03: restore/refuse before creating anything (see
         // `reconcile_snapshot_root`).
@@ -562,14 +577,20 @@ impl Database {
         } else {
             SymbolDictionary::open(&root)?
         };
+        // Tier configuration loads after the lock decision (missing
+        // recorded roots refuse the open in both modes) and before
+        // recovery (journal roll-forward settles placements first).
+        let tiers = crate::tiering::TierRegistry::load(&root, configured_tiers, !read_only)?;
         let db = Database {
             root,
+            tiers,
             symbols: Arc::new(Mutex::new(dictionary)),
             read_only: Arc::new(AtomicBool::new(read_only)),
             auto_seal_allowed: Arc::new(AtomicBool::new(true)),
             lock_guard: Mutex::new(Some(guard)),
         };
         if !read_only {
+            db.tiers.recover_moves()?;
             let reports = db.recover_all()?;
             for report in &reports {
                 if let Some(error) = &report.skipped_error {
@@ -681,6 +702,39 @@ impl Database {
         &self.root
     }
 
+    /// The storage-tier registry (placement, moves, policy, metrics).
+    pub fn tiers(&self) -> &Arc<crate::tiering::TierRegistry> {
+        &self.tiers
+    }
+
+    /// Move one date's partition tree to `target` tier (node-local;
+    /// never logged). See `crate::tiering` for the protocol.
+    pub fn move_partition(
+        &self,
+        date: crate::types::Date,
+        target: &str,
+        opts: crate::tiering::MoveOptions<'_>,
+    ) -> Result<crate::tiering::MoveOutcome> {
+        self.ensure_writable()?;
+        self.tiers.move_date(date, target, opts)
+    }
+
+    /// Run one automatic tier-policy sweep (see
+    /// [`crate::tiering::TierRegistry::run_policy_pass`]).
+    pub fn run_tier_policy_pass(
+        &self,
+        today: crate::types::Date,
+        rate_bytes_per_sec: u64,
+    ) -> Result<usize> {
+        self.ensure_writable()?;
+        self.tiers.run_policy_pass(today, rate_bytes_per_sec)
+    }
+
+    /// Tier introspection/metrics snapshot.
+    pub fn tier_stats(&self) -> crate::tiering::TierStats {
+        self.tiers.stats()
+    }
+
     /// Intern a symbol in the shared dictionary, returning its index
     /// (existing symbols return their original index).
     pub fn intern_symbol(&self, symbol: &str) -> Result<u32> {
@@ -754,14 +808,16 @@ impl Database {
     pub fn create_table(&self, name: &str, schema: Vec<ColumnDef>) -> Result<Table> {
         validate_name(name)?;
         validate_schema(&schema)?;
-        Ok(Table::new(
+        let mut table = Table::new(
             self.root.clone(),
             name.to_string(),
             schema,
             Arc::clone(&self.symbols),
             Arc::clone(&self.read_only),
             Arc::clone(&self.auto_seal_allowed),
-        ))
+        );
+        table.set_tiers(Arc::clone(&self.tiers));
+        Ok(table)
     }
 
     /// Path of the table-level cluster-config file
@@ -792,6 +848,7 @@ impl Database {
             Arc::clone(&self.read_only),
             Arc::clone(&self.auto_seal_allowed),
         );
+        table.set_tiers(Arc::clone(&self.tiers));
         table.set_cluster_by(cluster_by.clone())?;
         // Persist (or clear) the config. A plain file at the root:
         // discovery iterates subdirectories only, and snapshot
@@ -838,17 +895,52 @@ impl Database {
 
     /// Sorted names of subdirectories directly under the root (date dirs and any
     /// stray entries); used for table discovery.
+    ///
+    /// Tier-aware: date dirs are swept in every tier root and
+    /// deduplicated by date name, preferring the root the placement
+    /// map names for that date (a stale source copy pending deletion
+    /// must never shadow the live one).
     fn root_subdirs(&self) -> Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            // A single unreadable entry must not fail discovery of
-            // every other directory (recovery-on-open reports the
-            // damage per partition instead).
-            let Ok(entry) = entry else { continue };
-            if entry.path().is_dir() {
-                dirs.push(entry.path());
+        let mut by_date: std::collections::BTreeMap<String, PathBuf> =
+            std::collections::BTreeMap::new();
+        for root in self.tiers.all_roots() {
+            let Ok(rd) = fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in rd {
+                // A single unreadable entry must not fail discovery of
+                // every other directory (recovery-on-open reports the
+                // damage per partition instead).
+                let Ok(entry) = entry else { continue };
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let date_name = entry.file_name().to_string_lossy().into_owned();
+                let is_live_root = crate::types::Date::parse(&date_name)
+                    .map(|d| self.tiers.tier_root_of_date(d) == root)
+                    .unwrap_or(false);
+                match by_date.get(&date_name) {
+                    None => {
+                        by_date.insert(date_name, entry.path());
+                    }
+                    Some(existing) => {
+                        // Keep the live root's copy; otherwise keep
+                        // the lexicographically smaller path (stable).
+                        let existing_is_live = crate::types::Date::parse(&date_name)
+                            .map(|d| {
+                                existing
+                                    .parent()
+                                    .is_some_and(|p| p == self.tiers.tier_root_of_date(d).as_path())
+                            })
+                            .unwrap_or(false);
+                        if is_live_root && !existing_is_live {
+                            by_date.insert(date_name, entry.path());
+                        }
+                    }
+                }
             }
         }
+        let mut dirs: Vec<PathBuf> = by_date.into_values().collect();
         dirs.sort();
         Ok(dirs)
     }
@@ -887,6 +979,7 @@ impl Database {
                     Arc::clone(&self.read_only),
                     Arc::clone(&self.auto_seal_allowed),
                 );
+                table.set_tiers(Arc::clone(&self.tiers));
                 // Adopt the on-disk header identity when present
                 // (v2); a v1 file leaves the name-derived id and
                 // version 1 in place.
@@ -956,7 +1049,7 @@ impl Database {
     ) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only open must never run it.
         self.ensure_writable()?;
-        let path = self.root.join(date.to_string()).join(table);
+        let path = self.tiers.date_root(date).join(table);
         if !path.is_dir() {
             return Ok(RecoveryReport {
                 path,
@@ -1068,26 +1161,31 @@ impl Database {
                 }
             }
         }
-        // Design §2.4 step 3: standalone COPY journals. COMMIT
-        // journals roll forward per placement; BEGIN-only journals
-        // truncate in-place tails to their recorded starts. A COMMIT
-        // whose fsynced staging is short is a hard open error (the
-        // marker was durable, so this is external damage) — unlike
-        // per-partition damage above it propagates.
-        recover_copy_journals(&self.root)?;
-        // Design §2.4 step 3 (ALTER twin): standalone ALTER/RENAME
-        // journals roll forward fs-level before generation cleanup
-        // below (a publish flip must survive for cleanup to keep).
-        crate::schema_alter::recover_alter_and_rename_journals(&self.root, self)?;
-        // Design §18 step 3: standalone DELETE journals. COMMIT
-        // journals flip their `.deleted` pointers idempotently (a
-        // short committed bitmap is a hard open error, like COPY's);
-        // torn/commit-less journals are discarded.
-        recover_delete_journals(&self.root)?;
-        // UPDATE design §6: standalone UPDATE journals roll forward
-        // after DELETE journals (patch files were fsynced before the
-        // marker, so a committed journal's flips are idempotent).
-        recover_update_journals(&self.root)?;
+        // Journal roll-forward runs per tier root (hot + every
+        // configured tier): a partition's COPY/ALTER/DELETE/UPDATE
+        // journals live beside it, in whichever tier holds the date.
+        for tier_root in self.tiers.all_roots() {
+            // Design §2.4 step 3: standalone COPY journals. COMMIT
+            // journals roll forward per placement; BEGIN-only journals
+            // truncate in-place tails to their recorded starts. A COMMIT
+            // whose fsynced staging is short is a hard open error (the
+            // marker was durable, so this is external damage) — unlike
+            // per-partition damage above it propagates.
+            recover_copy_journals(&tier_root)?;
+            // Design §2.4 step 3 (ALTER twin): standalone ALTER/RENAME
+            // journals roll forward fs-level before generation cleanup
+            // below (a publish flip must survive for cleanup to keep).
+            crate::schema_alter::recover_alter_and_rename_journals(&tier_root, self)?;
+            // Design §18 step 3: standalone DELETE journals. COMMIT
+            // journals flip their `.deleted` pointers idempotently (a
+            // short committed bitmap is a hard open error, like COPY's);
+            // torn/commit-less journals are discarded.
+            recover_delete_journals(&tier_root)?;
+            // UPDATE design §6: standalone UPDATE journals roll forward
+            // after DELETE journals (patch files were fsynced before the
+            // marker, so a committed journal's flips are idempotent).
+            recover_update_journals(&tier_root)?;
+        }
         // Now that journal roll-forward has had its chance to flip
         // renamed generations, superseded-generation cleanup runs.
         // The schema (when readable) enables F-10 adoption of a
@@ -1099,6 +1197,12 @@ impl Database {
             let schema = read_schema_file(&root.join(".schema")).ok();
             cleanup_partition_generations(root, schema.as_deref())?;
         }
+        // N1: repair stale per-partition `.schema` left behind in another
+        // tier by an earlier schema-changing DDL (e.g. ADD COLUMN before
+        // partition scans were tier-aware). Promotes the highest-version
+        // partition schema and fills the stale partitions through the
+        // idempotent REPAIR path so an already-damaged store opens.
+        self.repair_stale_tier_schemas()?;
         // Design §18 steps 4-5: tombstone pointer validation +
         // inert/orphan GC, stated against the recovered physical row
         // counts and the post-cleanup live generation. Partitions
@@ -1124,10 +1228,139 @@ impl Database {
         // this pass — WAL-referenced staging must survive until
         // WAL replay / the Raft startup scan decides its fate (the
         // engine-side recovery GCs there).
-        if !self.root.join("wal").is_dir() {
-            cleanup_tx_staging(&self.root, &std::collections::HashSet::new())?;
+        for tier_root in self.tiers.all_roots() {
+            if !tier_root.join("wal").is_dir() {
+                cleanup_tx_staging(&tier_root, &std::collections::HashSet::new())?;
+            }
         }
         Ok(reports)
+    }
+
+    /// Repair partitions whose `.schema` lags the table's authoritative
+    /// schema across tiers (N1). Scans live date dirs in every tier; a
+    /// single table whose partitions disagree resolves the highest
+    /// `(schema version, column count)` as authoritative and rolls each
+    /// lagging partition forward to it through the ALTER publish
+    /// machinery (ADD/DROP/RENAME/ALTER TYPE lag alike). Divergent
+    /// same-version schemas (or a different table id) are left
+    /// untouched for the normal open error (never guess).
+    fn repair_stale_tier_schemas(&self) -> Result<()> {
+        let mut by_table: std::collections::BTreeMap<String, Vec<(Date, PathBuf)>> =
+            std::collections::BTreeMap::new();
+        for (date, table, path) in self.tiers.live_partition_dirs() {
+            if path.join(".schema").exists() {
+                by_table.entry(table).or_default().push((date, path));
+            }
+        }
+        if by_table.is_empty() {
+            return Ok(());
+        }
+        let planner = crate::Engine::in_memory();
+        let ctx = crate::schema_alter::AlterCtx::for_database(self, &planner);
+        for (table, dirs) in by_table {
+            struct Info {
+                columns: Vec<ColumnDef>,
+                version: u64,
+                table_id: Option<u64>,
+                in_hot: bool,
+            }
+            let mut infos: Vec<Info> = Vec::new();
+            let mut unreadable = false;
+            for (_date, path) in dirs {
+                match read_schema_file_full(&path.join(".schema")) {
+                    Ok(parsed) => infos.push(Info {
+                        columns: parsed.columns,
+                        version: parsed.version,
+                        table_id: parsed.table_id,
+                        in_hot: crate::schema_alter::part_root_is_hot(self.root(), &path),
+                    }),
+                    Err(_) => unreadable = true,
+                }
+            }
+            if unreadable || infos.len() < 2 {
+                continue;
+            }
+            let best_idx = infos
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, i)| (i.version, i.columns.len()))
+                .map(|(idx, _)| idx)
+                .expect("non-empty");
+            let best_version = infos[best_idx].version;
+            let best_cols = infos[best_idx].columns.clone();
+            let best_id = infos[best_idx].table_id.unwrap_or(0);
+            let mut conflict = false;
+            let mut needs_repair = false;
+            for (idx, info) in infos.iter().enumerate() {
+                if idx == best_idx {
+                    continue;
+                }
+                if info.version == best_version {
+                    if info.columns != best_cols {
+                        conflict = true;
+                        break;
+                    }
+                    continue;
+                }
+                // Older partition of the same table: ALTER lag. Column
+                // ids are stable identities that are never reused, so
+                // a lower-version schema for the same table id is an
+                // ancestor of the authoritative schema: ids missing
+                // here were ADDed since, ids present only here were
+                // DROPed since, and name/type differences on a shared
+                // id are RENAME / ALTER TYPE lag. The previous
+                // id+name+type subset check mistook DROP/RENAME/TYPE
+                // lag for divergence, skipped the repair, and the
+                // open then failed permanently with a schema mismatch
+                // on a healthy moved partition. A different table id
+                // or a duplicated column id is real divergence.
+                if let (Some(info_id), Some(best_id)) = (info.table_id, infos[best_idx].table_id) {
+                    if info_id != 0 && best_id != 0 && info_id != best_id {
+                        conflict = true;
+                        break;
+                    }
+                }
+                let mut seen_ids = std::collections::HashSet::new();
+                if !info.columns.iter().all(|pc| seen_ids.insert(pc.id)) {
+                    conflict = true;
+                    break;
+                }
+                // Only tier-root (non-hot) lag is repaired here:
+                // hot-root lag keeps its .tx/WAL proof chain, and
+                // #211 refuses loudly when that proof is gone
+                // instead of this synthesis healing it silently.
+                if !info.in_hot {
+                    needs_repair = true;
+                }
+            }
+            if conflict || !needs_repair {
+                continue;
+            }
+            // Roll every lagging partition forward through the ALTER
+            // publish machinery (handles ADD/DROP/RENAME/ALTER TYPE
+            // lag, compressed generations and variable-numeric
+            // pairs), then run the in-place missing-file fill for
+            // any partition already at the authoritative schema.
+            crate::schema_alter::repair_stale_partitions_fs(
+                self.root(),
+                &ctx,
+                &table,
+                &best_cols,
+                best_id,
+                best_version,
+                false,
+            )?;
+            crate::schema_alter::repair_partitions_fs(
+                self.root(),
+                &table,
+                &best_cols,
+                best_id,
+                best_version,
+                &ctx.interner,
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     /// Close the symbol dictionary writer (releasing the `sym` handle),

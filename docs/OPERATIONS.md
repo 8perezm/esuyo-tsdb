@@ -258,10 +258,10 @@ Library engines need replication state for the cut: every
 ### Corrupt sources: backup refuses, or ships explicitly marked
 
 Before copying, both backup paths check every partition's column
-files against its `.checksums` sidecar (§6.3): each recorded file
+files against its `.checksums` sidecar (§7.3): each recorded file
 must reach its recorded (checkpointed) length with a matching
 prefix CRC32C, and (offline) every column of a partition must hold
-the same number of complete rows, as in §6.3 item 4 — this catches
+the same number of complete rows, as in §7.3 item 4 — this catches
 a truncated column even when no sidecar exists yet. Manifest CRCs
 alone are self-consistent — they are
 computed from whatever bytes were copied — so without this check a
@@ -321,7 +321,7 @@ fails, and `admin restore` refuses (target untouched) unless
 source_corrupt_files=K` so scripts can gate on K. Restoring a
 marked backup with `--allow-corrupt` copies the damaged bytes
 exactly as backed up; `admin verify-data` on the restored tree
-(§6.3) then names the same files against their sidecars.
+(§7.3) then names the same files against their sidecars.
 
 #### Backup parallelism is bounded (`ESUYO_BACKUP_THREADS`)
 
@@ -1164,7 +1164,7 @@ cannot read is a hard refusal. See
 - Column files, symbol dictionaries, `CURRENT`/generation directories,
   `.attrs`, sealed clustered partitions, `.deleted` bitmaps and
   `.layout` descriptors are read unchanged.
-- `.checksums` sidecars (§6.3): an older directory has none and is
+- `.checksums` sidecars (§7.3): an older directory has none and is
   treated as unverified (bit-rot detection simply inactive) until
   the next checkpoint/publish/sync writes one. No migration step;
   see `UPGRADING.md`.
@@ -1284,7 +1284,81 @@ limit is ignored for non-superuser logins. An operator value of `0`
 process-wide `--total-memory-limit-bytes` budget has no session
 setting and applies to every session regardless.
 
-## 6. Durability guarantees
+### Writer priority under mixed load
+
+While clients are writing (INSERT, UPDATE, DELETE, MERGE, COPY, TRUNCATE, COMMIT), write statements run on a dedicated writer lane, and SELECT scans run on a separate scan pool with one thread fewer than the machine has cores, at a lower scheduling priority. Writes therefore do not queue behind long scans. When no client is writing, scans use every core as before.
+
+The price is about one core's share of reader throughput while writers are active (roughly 15-18% on a 6-core machine in our measurements); single-reader latency without writers is unchanged.
+
+Environment variables, read by the server process:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ESUYO_WRITER_LANE` | on | `0` turns the writer lane and the scan reservation off (all statements share one pool, as in earlier builds). |
+| `ESUYO_WRITER_SCAN_THREADS` | cores - 1 (at least 1) | Scan threads used while writers are active. Lower favours writers more; set it to the core count to give readers every core. |
+| `ESUYO_WRITER_SCAN_NICE` | `10` | Unix nice value of those scan threads (0-19; higher favours writers more). |
+
+The scan reservation is not used on machines with 2 cores or fewer.
+
+## 6. Storage tiers: operations notes
+
+With `--tier <name>=<path>` (repeatable) the server keeps daily
+partitions across several directory roots; the data dir is always the
+`hot` tier. Placement state lives in the hot root as small text files
+(operator-visible, safe to inspect, do not hand-edit while the server
+runs):
+
+| File | Meaning |
+|---|---|
+| `.tiers` | `<tier>\t<root>` per extra tier (persisted at open) |
+| `.tier-locations` | `<YYYY.MM.DD>\t<tier>` durable placement record |
+| `.tier-policy` | `<tier>\t<days>` automatic age policy |
+| `.tier-move-<date>.journal` | in-flight move journal (transient; settled at open) |
+| `<tier-root>/.tier-staging/` | move staging area (transient) |
+
+Operational rules:
+
+- **Missing tier root = refused boot.** A tier recorded in `.tiers`
+  whose root directory does not exist makes the open fail loudly.
+  Storage accounting is defined by these files: partitions placed in
+  the missing tier would otherwise be invisible. Fix the mount/path
+  and restart; there is deliberately no “start without it” flag.
+- **Capacity precheck.** A move refuses (with a `StorageFull`-style
+  error naming the tier and free bytes) when the target filesystem
+  cannot hold the full partition plus 1 MiB margin — checked before
+  any journal or copy starts. Watch per-tier free space before bulk
+  `MOVE PARTITIONS … OLDER THAN …` runs; moves are sequential per
+  statement and a failure stops the statement (already-moved dates
+  stay moved).
+- **Policy mover.** `SET TIER POLICY warm AFTER '30 days', cold AFTER
+  '365 days'` persists and starts the background sweeper
+  (`--tier-policy-scan-secs`, default 30). Sweeps are best-effort per
+  partition: failures are logged (`warning: tier policy move …`) and
+  recorded as the tier registry’s last error; they never abort the
+  sweeper or the server. `--tier-move-rate-bytes-per-sec` caps copy
+  throughput so ingest keeps priority. A MOVE of a partition that is
+  being written faster than the move rate may fail with a retryable
+  error; move cold partitions instead.
+- **Backup/restore and snapshots collapse tiers.** Offline backup
+  reads the live copy from whichever tier holds each date and writes
+  a single hot-layout tree (tier state files are excluded); a backup
+  with a recorded tier root missing is refused rather than silently
+  incomplete. Replication snapshot install does the same collapse
+  onto the follower’s hot root — placement never travels, and each
+  node re-derives its own layout from its own `--tier` flags/policy.
+- **After a snapshot install**, the follower’s previously tiered date
+  directories may remain orphaned under its old tier roots
+  (unreferenced by the placement record). They are safe to delete
+  once the node is healthy and caught up.
+- **Introspection:** `SHOW TIERS` / `pg_tier_partitions` list one row
+  per date (tier, bytes, rows). A mapped date whose live directory
+  vanished still lists with 0 bytes so the damage stays visible.
+- Journal recovery at open rolls interrupted moves forward (COMMIT
+  journal present) or back (no COMMIT); a corrupt journal refuses the
+open with the exact file named — repair by restoring the recorded
+  tier roots, then restart (recovery is idempotent).
+
+## 7. Durability guarantees
 
 This section is the contract for what a client acknowledgement
 (or an apparently successful query) means under power loss. It
@@ -1293,7 +1367,7 @@ modes (`--ack-mode`), Raft, the no-WAL standalone paths, directory
 fsyncs at publish points, and bit-rot detection in checkpointed
 column files.
 
-### 6.1 What an ack means: `--wal-sync` × `--ack-mode`
+### 7.1 What an ack means: `--wal-sync` × `--ack-mode`
 
 `--wal-sync` sets when WAL appends reach stable storage. `always`
 fsyncs per append. `batch` (the default) is group commit: the
@@ -1344,7 +1418,7 @@ without replication syncs before acking each autocommit write
 `false` to batch and call `engine.sync()` at your own durability
 points. Replicated/server engines are unaffected (WAL sync).
 
-### 6.2 Directory fsyncs at publish points
+### 7.2 Directory fsyncs at publish points
 
 A file rename/truncate is only power-loss durable once its parent
 directory is fsynced. Outcome-deciding publish points therefore
@@ -1355,7 +1429,7 @@ cluster-config and `CURRENT` generation flips, primary-key file
 publishes, segment publish after segment fsync, COPY journal
 discard, DROP config removals, view/index stores, generation
 removal on rollback, and the live-partition deferred sync
-(including the `.checksums` sidecar write in §6.3).
+(including the `.checksums` sidecar write in §7.3).
 
 A few sites remain best-effort by design; each is idempotent or
 covered by a strict sync elsewhere, so a lost directory update
@@ -1392,7 +1466,7 @@ epochs, DELETE/UPDATE commits, drops) remain synchronous. This includes the
 inherent one-follower-fsync-per-row cost of
 `--ack-mode replicas=1` for synchronous clients.
 
-### 6.3 Bit-rot detection in checkpointed column files
+### 7.3 Bit-rot detection in checkpointed column files
 
 Torn writes are reconciled by length/CRC framing, but silent
 bit rot inside an already-checkpointed (closed) partition's
