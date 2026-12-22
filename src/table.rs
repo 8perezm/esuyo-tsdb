@@ -650,6 +650,71 @@ fn open_writer_pause_checkpoint(table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn open_writer_pause_checkpoint(_table: &str) {}
 
+// Test-only one-shot pause INSIDE `truncate_partition_to`, after the
+// storage directory resolution and before the `set_len` loop, so a
+// test can flip `CURRENT` to a successor generation (and delete the
+// superseded one) exactly in the resolve->truncate window (#274).
+// Table-scoped, one-shot, 60 s safety timeout, mirroring the open
+// pause above. Tests that arm it hold `writer_guard_test_serial`.
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot truncate pause for `table`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_truncate_pause_for(table: &str) {
+    TRUNCATE_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    TRUNCATE_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&TRUNCATE_PAUSE_TABLE) = Some(table.to_string());
+    TRUNCATE_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn truncate_pause_reached() -> bool {
+    TRUNCATE_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_truncate_pause() {
+    TRUNCATE_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn truncate_pause_checkpoint(table: &str) {
+    if !TRUNCATE_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&TRUNCATE_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !TRUNCATE_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    TRUNCATE_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !TRUNCATE_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    TRUNCATE_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn truncate_pause_checkpoint(_table: &str) {}
+
 #[cfg(any(test, feature = "fault-inject"))]
 static LAYOUT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
@@ -2152,14 +2217,32 @@ impl Table {
     /// applied replicated statement on the leader (the WAL record is
     /// truncated away in the same operation; see
     /// `Engine::log_and_apply_locked`). A missing partition is a
-    /// no-op. The next append reopens the writer and re-derives
-    /// sorted/last-ts state from the truncated files.
+    /// no-op; a column file missing from the resolved generation is
+    /// a loud error when rows must survive (or the generation dir
+    /// itself is gone), never a silent skip (#274). The next append
+    /// reopens the writer and re-derives sorted/last-ts state from
+    /// the truncated files.
     pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
         truncate_fault_check()?;
         // Fence the by-path truncate (#243): the partition path is
         // resolved once below and files are opened by path, so a
         // MOVE must not relocate/delete the tree mid-truncate.
         let _tier_guard = self.tier_write_guard(date)?;
+        let path = self.partition_path(date);
+        // Writer guard (#274), innermost after `writers` (lock order
+        // `tier -> writers -> writer_guard`; callers such as
+        // `truncate_partition_date` already hold `publish_gate`
+        // outside it): held across the writer flush/drop below, the
+        // `resolve_storage_dir` call, and the whole `set_len` + sync
+        // loop. Every generation switch (`flip_current` /
+        // `remove_current` plus superseded-generation deletion)
+        // takes this same guard, so the generation resolved here
+        // cannot be flipped away and deleted between resolve and
+        // cut — the window in which the pre-#274 code silently
+        // skipped every column and returned `Ok(())` with the
+        // rolled-back rows still live in the successor generation.
+        let writer_guard = crate::partition::writer_guard_entry(&path);
+        let _writer_guard_lock = writer_guard.mutex.lock();
         let was_dirty;
         {
             let mut writers = crate::lock(&self.writers);
@@ -2174,11 +2257,14 @@ impl Table {
             // it leaves the dirty-evicted set either way.
             was_dirty = writers.take_dirty(date);
         }
-        let path = self.partition_path(date);
         if !path.is_dir() {
             return Ok(());
         }
         let storage = resolve_storage_dir(&path);
+        // Test/fault-inject pause in the resolve->truncate window
+        // (#274): a generation switch attempted while parked must
+        // block on the writer guard held above.
+        truncate_pause_checkpoint(&self.name);
         // A compressed generation is immutable whole-file state:
         // truncating its RAW siblings to a smaller row count would
         // corrupt it. Refuse loudly (mirrors `truncate_partition_tail`).
@@ -2187,11 +2273,62 @@ impl Table {
                 "cannot truncate a compressed partition generation".into(),
             ));
         }
+        // Pre-flight (#274): under the writer guard the resolved
+        // generation cannot move, so missing column files are never
+        // the silent-skip signature of the pre-#274 bug (every
+        // lookup missed the deleted generation, `Ok(())` was
+        // returned, and the caller published the untruncated
+        // physical count over rolled-back rows). Two shapes stay
+        // loud, checked BEFORE the first `set_len` so a loud error
+        // never leaves a half-cut partition behind:
+        //   * the resolved storage directory itself is gone (the
+        //     generation was deleted out from under the resolve), or
+        //   * some column files are present and others missing
+        //     while rows must survive (`keep_rows > 0`): a torn
+        //     partition recovery would refuse anyway.
+        // The remaining shape is legitimate and stays a cut of the
+        // present files: `keep_rows == 0` over a partially
+        // segment-renamed partition (COPY commit rollback after a
+        // mid-rename fault: renamed columns present, not-yet-renamed
+        // columns still only in their segment files), and the
+        // all-missing storage-exists shape (interrupted creation:
+        // nothing to cut, the physical count derives as 0).
+        let storage_exists = storage.is_dir();
+        let mut metas: Vec<Option<fs::Metadata>> = Vec::with_capacity(self.schema.len());
+        let mut first_missing: Option<PathBuf> = None;
+        let mut any_present = false;
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
-            let Ok(meta) = fs::metadata(&file_path) else {
+            match fs::metadata(&file_path) {
+                Ok(meta) => {
+                    any_present = true;
+                    metas.push(Some(meta));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if first_missing.is_none() {
+                        first_missing = Some(file_path);
+                    }
+                    metas.push(None);
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        if let Some(missing) = &first_missing {
+            if !storage_exists || (keep_rows > 0 && any_present) {
+                return Err(Error::CorruptColumnFile(format!(
+                    "truncate_partition_to: column file {} missing from the \
+                     live generation while the partition writer guard is held \
+                     (keep_rows={keep_rows}, storage_exists={storage_exists}); \
+                     refusing to report a rollback that did not cut",
+                    missing.display()
+                )));
+            }
+        }
+        for (definition, meta) in self.schema.iter().zip(metas.iter()) {
+            let Some(meta) = meta else {
                 continue;
             };
+            let file_path = storage.join(&definition.name);
             if definition.is_variable_numeric() {
                 // Offset pairs: keep `keep_rows + 1` offset entries and
                 // truncate the blob to `offsets[keep_rows]` (design §5.4).
@@ -3328,6 +3465,13 @@ mod tests {
         }
     }
 
+    struct TruncateReleaseOnDrop;
+    impl Drop for TruncateReleaseOnDrop {
+        fn drop(&mut self) {
+            release_truncate_pause();
+        }
+    }
+
     fn live_ts_values(part_root: &Path) -> Vec<i64> {
         let storage = resolve_storage_dir(part_root);
         let bytes = fs::read(storage.join("ts")).expect("live ts file");
@@ -4009,6 +4153,138 @@ mod tests {
         assert_eq!(table.row_count(date).expect("rc after re-append"), 2);
         table.flush().expect("flush");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #274 deterministic regression: `truncate_partition_to` parked
+    /// between `resolve_storage_dir` and the `set_len` loop must hold
+    /// the partition writer guard, so a generation switch (copy +
+    /// flip + delete-superseded, under the guard) cannot land in that
+    /// window. Fixed tree: the publisher blocks, the cut lands on
+    /// gen-000001, and the switch then publishes the cut body —
+    /// live ts = [1, 2]. Pre-fix tree: the publisher completes while
+    /// parked, every column lookup misses the deleted gen-000001,
+    /// the truncate returns `Ok(())`, and the live gen-000002 keeps
+    /// [1, 2, 3, 4] (the review's PROBE_TRUNCATE shape). Negative
+    /// control: no switch attempted — the cut lands directly.
+    #[test]
+    fn truncate_guard_blocks_generation_switch_mid_truncate() {
+        fn scenario(flip: bool, name: &str) -> (Vec<i64>, bool) {
+            let _serial = writer_guard_test_serial();
+            let (_dir, mut table, date, part_root) = make_gen_table(name);
+            // Seed gen-000001 to [1, 2, 3, 4] (make_gen_table left
+            // [1, 2] there; this append reopens on the live gen).
+            table
+                .append(
+                    date,
+                    crate::types::Batch::new(vec![
+                        ColumnData::Timestamp(vec![3, 4]),
+                        ColumnData::Float(vec![3.0, 4.0]),
+                    ]),
+                )
+                .expect("seed rows 3-4");
+            table.flush_buffers().expect("flush seed");
+            assert_eq!(live_ts_values(&part_root), vec![1, 2, 3, 4], "seed");
+
+            arm_truncate_pause_for(name);
+            let _release = TruncateReleaseOnDrop;
+            let t2 = table.clone();
+            let (tx_trunc, rx_trunc) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_trunc.send(t2.truncate_partition_to(date, 2));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !truncate_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "truncate pause never reached"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if flip {
+                let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+                let pub_root = part_root.clone();
+                std::thread::spawn(move || {
+                    let entry = crate::partition::writer_guard_entry(&pub_root);
+                    let _guard = entry.mutex.lock();
+                    let r = (|| {
+                        let src = pub_root.join("gen-000001");
+                        let dst = pub_root.join("gen-000002");
+                        fs::create_dir_all(&dst)?;
+                        for col in ["ts", "px"] {
+                            fs::copy(src.join(col), dst.join(col))?;
+                        }
+                        crate::partition::flip_current(&pub_root, "gen-000002")?;
+                        fs::remove_dir_all(&src)?;
+                        Ok::<(), crate::error::Error>(())
+                    })();
+                    let _ = tx_pub.send(r);
+                });
+                // Fixed tree: the publisher is still blocked on the
+                // writer guard the parked truncate holds. Pre-fix it
+                // completes here and `assert_channel_open` panics.
+                assert_channel_open(&rx_pub, "generation-switch publisher");
+                release_truncate_pause();
+                let trunc_res = rx_trunc
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("truncate wedged (deadlock watchdog)");
+                rx_pub
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("publisher wedged (deadlock watchdog)")
+                    .expect("publish after truncate");
+                return (live_ts_values(&part_root), trunc_res.is_ok());
+            }
+            release_truncate_pause();
+            let trunc_res = rx_trunc
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("truncate wedged (deadlock watchdog)");
+            (live_ts_values(&part_root), trunc_res.is_ok())
+        }
+        let (nc_vals, nc_ok) = scenario(false, "truncnc");
+        assert!(nc_ok, "negative control: truncate must succeed");
+        assert_eq!(nc_vals, vec![1, 2], "negative control: cut to 2 rows");
+        let (vals, ok) = scenario(true, "truncflip");
+        assert!(ok, "truncate under the guard must succeed after release");
+        assert_eq!(
+            vals,
+            vec![1, 2],
+            "switch published the cut body (pre-fix: [1, 2, 3, 4] kept)"
+        );
+    }
+
+    /// #274: a column file missing beside present ones while rows
+    /// must survive is a loud error, never a silent skip + `Ok(())`
+    /// — and the pre-flight check leaves every present file
+    /// untouched (no half-cut partition). Pre-fix this returned
+    /// `Ok(())`. The `keep_rows == 0` partial-missing shape (COPY
+    /// commit rollback over a partially segment-renamed partition)
+    /// stays `Ok` and cuts the present files to zero.
+    #[test]
+    fn truncate_missing_column_file_is_loud_error() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, table, date, part_root) = make_gen_table("truncmissing");
+        let gen1 = part_root.join("gen-000001");
+        fs::remove_file(gen1.join("px")).expect("remove px");
+        table.drop_writer_for_date(date).expect("drop writer");
+        let res = table.truncate_partition_to(date, 1);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "missing column file must fail loudly, got {res:?}"
+        );
+        // Pre-flight, not half-cut: ts still holds both seeded rows.
+        assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+
+        // Legitimate shape (FULL-suite regression guard): rolling
+        // back to ZERO rows over a partially segment-renamed
+        // partition — present columns cut to 0, not-yet-renamed
+        // columns still only in segment files — stays `Ok`.
+        let (_dir2, table2, date2, part_root2) = make_gen_table("truncmissing0");
+        let gen1 = part_root2.join("gen-000001");
+        fs::remove_file(gen1.join("px")).expect("remove px");
+        table2.drop_writer_for_date(date2).expect("drop writer");
+        table2
+            .truncate_partition_to(date2, 0)
+            .expect("keep_rows=0 partial-missing rollback must succeed");
+        assert_eq!(live_ts_values(&part_root2), Vec::<i64>::new());
     }
 
     /// The cached-writer physical count tracks every successful

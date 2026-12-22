@@ -2775,6 +2775,14 @@ pub fn truncate_partition_tail(
     if !partition_root.is_dir() {
         return Ok(0);
     }
+    // Writer guard (#274 audit): held across resolve + the cut loops
+    // below, the same serialization `Table::truncate_partition_to`
+    // now takes, so the generation resolved here cannot be flipped
+    // away and deleted mid-tail-cut by a concurrent publisher.
+    // Recovery callers run uncontended; the guard is reentrant for
+    // any caller already holding it.
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
     // A compressed generation is immutable whole-file state: cutting
     // a raw tail into it would corrupt encoded columns. Refuse loudly
@@ -2785,18 +2793,41 @@ pub fn truncate_partition_tail(
         ));
     }
     let mut actual = usize::MAX;
+    let mut any_missing = false;
+    let mut any_present = false;
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
+                any_present = true;
                 if def.is_variable_numeric() {
                     var_rows_and_partial(meta.len()).0
                 } else {
                     (meta.len() / def.width() as u64) as usize
                 }
             }
-            Err(_) => 0,
+            Err(_) => {
+                any_missing = true;
+                0
+            }
         };
         actual = actual.min(count);
+    }
+    // Missing column files, under the guard: loud when the resolved
+    // storage directory itself is gone, or when some files are
+    // present beside missing ones while rows must survive
+    // (`keep_rows > 0`) — a torn partition recovery would refuse
+    // anyway. `keep_rows == 0` over present files is the legitimate
+    // partially-segment-renamed COPY rollback shape (cut the present
+    // files to 0), and all-missing with the storage dir present is
+    // an interrupted creation (no-op). Mirrors
+    // `Table::truncate_partition_to` (#274).
+    if any_missing && (!storage.is_dir() || (keep_rows > 0 && any_present)) {
+        return Err(Error::CorruptColumnFile(format!(
+            "truncate_partition_tail: a column file is missing from the live \
+             generation in {} (keep_rows={keep_rows}) while the partition \
+             writer guard is held; refusing to report a cut that did not land",
+            partition_root.display()
+        )));
     }
     let actual = if actual == usize::MAX { 0 } else { actual };
     let keep = (keep_rows as usize).min(actual);
@@ -3395,6 +3426,13 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
             "injected deferred live sync failure",
         )));
     }
+    // Writer guard (#274 audit): held across resolve + the per-file
+    // syncs + the checksum sidecar write, so the sync cannot land on
+    // a generation a concurrent switch has just superseded (which
+    // would leave the new live generation's durability/checksum
+    // contract silently unfulfilled while this call reports Ok).
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
     if storage.is_dir() {
         for def in schema {
@@ -6197,6 +6235,16 @@ pub(crate) fn merge_segment_into_live(
     on_renamed: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
+    // Writer guard (#274 audit): held across resolve + the
+    // rename/overwrite merge below, so the live generation resolved
+    // here cannot be flipped away and deleted mid-merge by a
+    // concurrent publisher (the merged bytes would land in a
+    // superseded generation and the switch would publish without
+    // them). TX-commit and recovery callers hold only outer locks
+    // (commit/apply order stays outside `writer_guard`, innermost);
+    // the guard is reentrant for a caller already holding it.
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
     // A compressed generation is immutable whole-file state: segment
     // bytes must never be renamed/pwritten into it (encoded columns
@@ -7885,6 +7933,14 @@ pub fn cleanup_partition_generations(
         rows
     }
 
+    // Writer guard (#274 audit): held across the live-generation
+    // resolution, any orphan adoption flip, and the superseded/torn
+    // generation deletions below, so the cleanup cannot delete the
+    // generation a concurrent append/truncate is writing to (or
+    // adopt over one being cut). Callers are startup recovery
+    // (uncontended; reentrant when recovery already holds it).
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let live = resolve_storage_dir(partition_root);
     let live_name = live
         .file_name()
@@ -8303,6 +8359,17 @@ fn recover_partition_dir_inner(
     if !path.is_dir() {
         return Ok(report);
     }
+    // Writer guard (#274 audit): held across the whole recovery —
+    // storage resolution, generation cleanup/adoption, checksum
+    // verification and the torn-tail trim — so no generation switch
+    // (flip/removal + superseded deletion, all under this guard) can
+    // land between the Phase-A snapshot and the trim loop and leave
+    // the trim writing to (or silently skipping) a superseded
+    // generation. Startup recovery runs uncontended; the live
+    // `open_writer` caller already holds the guard (reentrant here,
+    // lock order `writers -> writer_guard` unchanged).
+    let writer_guard = writer_guard_entry(path);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     // Variable-tier numeric columns derive their row count from the
     // offsets file (`rows + 1` entries, design §5.4); all other columns
     // divide the file length by their fixed width. Both cases are
