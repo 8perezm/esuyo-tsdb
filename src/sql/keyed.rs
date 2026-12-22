@@ -205,11 +205,10 @@ fn encode_component(out: &mut Vec<u8>, v: &Value) {
         Value::Date(ns) => push_tagged(out, 8, &ns.to_le_bytes()),
         Value::Time(ns) => push_tagged(out, 9, &ns.to_le_bytes()),
         Value::TimestampTz(ns) => push_tagged(out, 10, &ns.to_le_bytes()),
-        Value::Interval(iv) => push_tagged(
-            out,
-            11,
-            crate::sql::tz::format_interval_postgres(*iv).as_bytes(),
-        ),
+        // Canonical binary triple (months, days, ns), never styled
+        // text: key bytes must not depend on the building session's
+        // `intervalstyle` (#271).
+        Value::Interval(iv) => push_tagged(out, 11, &iv.canonical_key_bytes()),
         Value::Numeric(d) => push_tagged(out, 6, decimal_key_string(d).as_bytes()),
         Value::Uuid(u) => push_tagged(out, 7, u.as_bytes()),
     }
@@ -1243,6 +1242,44 @@ mod tests {
         let neg_zero = vec![Value::Numeric(Decimal::from_coeff8(0, 2))];
         let zero = vec![Value::Numeric(Decimal::from_coeff8(0, 0))];
         assert_eq!(encode_key(&neg_zero, &[0]), encode_key(&zero, &[0]));
+    }
+
+    #[test]
+    fn interval_keys_are_style_independent() {
+        use crate::sql::tz::{enter_interval_style, IntervalStyle, PgInterval};
+        // #271: canonical (months, days, ns) bytes — identical under
+        // every session intervalstyle, distinct for distinct triples.
+        let iv = PgInterval {
+            months: 14,
+            days: 3,
+            ns: 14_706_000_000_000,
+        };
+        let row = vec![Value::Interval(iv)];
+        let mut keys = Vec::new();
+        for style in [
+            IntervalStyle::Postgres,
+            IntervalStyle::SqlStandard,
+            IntervalStyle::Iso8601,
+            IntervalStyle::PostgresVerbose,
+        ] {
+            let _g = enter_interval_style(style);
+            keys.push(encode_key(&row, &[0]));
+        }
+        assert!(
+            keys.windows(2).all(|w| w[0] == w[1]),
+            "interval key bytes must not depend on intervalstyle: {keys:?}"
+        );
+        let other = vec![Value::Interval(PgInterval {
+            months: 1,
+            days: 30,
+            ns: 0,
+        })];
+        let mon = vec![Value::Interval(PgInterval {
+            months: 1,
+            days: 0,
+            ns: 0,
+        })];
+        assert_ne!(encode_key(&other, &[0]), encode_key(&mon, &[0]));
     }
 
     #[test]

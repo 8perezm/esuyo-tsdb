@@ -22349,6 +22349,9 @@ enum KeyVal {
     Numeric(String),
     /// 16-byte UUID key (GROUP BY / DISTINCT / joins).
     Uuid(crate::uuid::Uuid),
+    /// Canonical binary interval triple (months, days, ns):
+    /// style-independent grouping identity (#271).
+    Interval(i64, i64, i64),
 }
 
 impl KeyVal {
@@ -22370,7 +22373,7 @@ impl KeyVal {
             // Dates group/distinct by their midnight ns: two timestamps on
             // the same day cast to DATE collapse to one group.
             Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => KeyVal::Timestamp(*ns),
-            Value::Interval(iv) => KeyVal::Text(crate::sql::tz::format_interval_postgres(*iv)),
+            Value::Interval(iv) => KeyVal::Interval(iv.months, iv.days, iv.ns),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
             Value::Uuid(u) => KeyVal::Uuid(*u),
         }

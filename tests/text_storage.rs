@@ -525,6 +525,201 @@ fn corrupt_text_ref_record_is_an_error_not_a_null() {
     );
 }
 
+fn find_files(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, name: &str, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).ok().into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, name, out);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, &mut out);
+    out.sort();
+    out
+}
+
+/// Retarget the last dictionary-reference record of one txt blob
+/// (`mode`: interior | outside | nonliteral | truncated), returning
+/// the patched `(target, len)`, or `None` when this copy holds no
+/// reference record (a stale generation copy); at least one copy
+/// under the root must patch.
+fn patch_last_ref(blob_path: &std::path::Path, mode: &str) -> Option<(u32, u32)> {
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let mut blob = std::fs::read(blob_path).expect("read blob");
+    let mut interior: Option<u32> = None;
+    let mut last_ref: Option<usize> = None;
+    for w in offsets.windows(2) {
+        let (lo, hi) = (w[0] as usize, w[1] as usize);
+        match blob.get(lo) {
+            Some(&0x01u8) => {
+                if let Some(pos) = blob[lo + 1..hi].iter().position(|&b| b == 0x01) {
+                    if interior.is_none() {
+                        interior = Some((lo + 1 + pos) as u32);
+                    }
+                }
+            }
+            Some(&0x02u8) => last_ref = Some(lo),
+            _ => {}
+        }
+    }
+    let Some(last_ref) = last_ref else {
+        eprintln!(
+            "patch_last_ref: no ref record in {} (offsets={}, blob={} bytes)",
+            blob_path.display(),
+            offsets.len(),
+            blob.len()
+        );
+        return None;
+    };
+    let patch: Option<(u32, u32)> = match mode {
+        "interior" => interior.map(|t| (t, 1)),
+        "outside" => Some((0x00FF_FFF0, 3)),
+        "nonliteral" => Some((last_ref as u32, 3)),
+        "truncated" => Some((0, 1)),
+        other => panic!("unknown patch mode {other}"),
+    };
+    let Some((target, len)) = patch else {
+        eprintln!(
+            "patch_last_ref: no interior literal in {}",
+            blob_path.display()
+        );
+        return None;
+    };
+    blob[last_ref + 1..last_ref + 5].copy_from_slice(&target.to_le_bytes());
+    blob[last_ref + 5..last_ref + 9].copy_from_slice(&len.to_le_bytes());
+    std::fs::write(blob_path, &blob).expect("patch blob");
+    Some((target, len))
+}
+
+#[test]
+fn interior_literal_ref_is_corrupt_unprotected_and_detected() {
+    // Issue #280 (permanent form of the #226 review fault): a
+    // dictionary reference patched onto an interior 0x01 byte of
+    // the literal "a\x01b-val-0" must be refused as corruption —
+    // on an unprotected column file (no `.checksums`) exactly as
+    // on a checksummed one — and `verify-data` must report it.
+    // Controls: the clean tree passes both, and out-of-blob /
+    // non-literal targets stay refused. N = 5 scenarios here
+    // (clean + 4 attacks); the checksummed control is in the
+    // server-binary harness.
+    let ctrl = "a\u{1}b-val-0";
+    let build = |root: &std::path::Path| {
+        let engine = Engine::open(root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..300i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!(
+                "('2026-12-11 10:00:00', 'val-{}', 'S{}', {i})",
+                i % 5,
+                i % 3
+            ));
+        }
+        tuples.push_str(&format!(
+            ",('2026-12-11 10:00:00', '{ctrl}', 'S0', 300),\
+             ('2026-12-11 10:00:00', 'val-4', 'S1', 301)"
+        ));
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert");
+        drop(engine);
+    };
+    let mut cases = 0usize;
+
+    // Clean control: queries exact, verify-data clean.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        for cs in find_files(&root, ".checksums") {
+            std::fs::remove_file(&cs).expect("remove sidecar");
+        }
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "clean tree must verify clean: {reports:?}"
+        );
+        let engine = Engine::open(&root).expect("reopen clean");
+        assert_eq!(
+            one(&engine, "SELECT txt FROM t WHERE n = 301").as_deref(),
+            Some("val-4")
+        );
+        assert_eq!(
+            one(
+                &engine,
+                &format!("SELECT COUNT(*) FROM t WHERE txt = '{ctrl}'")
+            )
+            .as_deref(),
+            Some("1")
+        );
+        drop(engine);
+    }
+
+    // Attack scenarios on unprotected files (any sidecar removed
+    // so only the pair-level audit can catch them). The
+    // checksummed-file control lives in the server-binary harness
+    // (`format_fault.py`): a clean server stop checkpoints and
+    // writes `.checksums` over the live reference-encoded files,
+    // which an in-process engine drop does not.
+    for mode in ["interior", "outside", "nonliteral", "truncated"] {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        for cs in find_files(&root, ".checksums") {
+            std::fs::remove_file(&cs).expect("remove sidecar");
+        }
+        let blobs = find_files(&root, "txt~var");
+        assert!(!blobs.is_empty(), "txt blob exists");
+        let patched = blobs.iter().filter_map(|b| patch_last_ref(b, mode)).count();
+        assert!(
+            patched >= 1,
+            "{mode}: at least one blob copy must hold a ref record ({} copies)",
+            blobs.len()
+        );
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().any(|(_, r)| !r.is_clean()),
+            "{mode}: verify-data must report corrupt: {reports:?}"
+        );
+        assert!(
+            reports
+                .iter()
+                .any(|(_, r)| r.length_issues.iter().any(|i| i.contains("exact literal"))),
+            "{mode}: verify-data must name the exact-literal violation: {reports:?}"
+        );
+        let engine = Engine::open(&root).expect("reopen patched");
+        let err = engine
+            .execute("SELECT txt FROM t WHERE n = 301")
+            .expect_err("patched ref must error, never silently decode");
+        assert!(
+            format!("{err:?}").contains("Corrupt")
+                || format!("{err}").contains("torn or malformed")
+                || format!("{err}").contains("checksum"),
+            "{mode}: expected corruption error, got {err:?}"
+        );
+        drop(engine);
+    }
+    eprintln!("interior_literal_ref scenarios examined: N={cases}");
+    assert_eq!(cases, 5);
+}
+
 #[test]
 fn dense_cache_refreshes_on_append_growth() {
     // Round 3 (#226) fault test: queries after appends must reflect
