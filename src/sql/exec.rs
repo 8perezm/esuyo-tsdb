@@ -11589,7 +11589,13 @@ fn matview_bucket_spec(
         return None;
     }
     if let Some(sp) = &sel.sample_by {
-        if sp.align_first || sp.zone.is_some() || sp.interval_ns <= 0 {
+        if sp.align_first
+            || sp.zone.is_some()
+            || sp.interval_ns <= 0
+            || sp.calendar.is_some()
+            || sp.offset_ns != 0
+            || sp.from_wall_ns.is_some()
+        {
             return None;
         }
         return Some(BucketSpec::Sample {
@@ -33832,11 +33838,15 @@ fn rewrite_sym_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> O
     out.group_by = Vec::new();
     out.sample_by = Some(SamplePlan {
         interval_ns: interval,
+        calendar: None,
         fill: FillSpec::None,
         align_first: false,
         ts_idx,
         key_cols: vec![sym_idx],
         zone: None,
+        offset_ns: 0,
+        from_wall_ns: None,
+        to_wall_ns: None,
     });
     out.is_aggregate = true;
     Some(out)
@@ -33923,11 +33933,15 @@ fn rewrite_time_bucket_group(engine: &crate::Engine, plan: &SelectPlan) -> Optio
     out.group_by = Vec::new();
     out.sample_by = Some(SamplePlan {
         interval_ns: interval,
+        calendar: None,
         fill: FillSpec::None,
         align_first: false,
         ts_idx,
         key_cols: Vec::new(),
         zone: None,
+        offset_ns: 0,
+        from_wall_ns: None,
+        to_wall_ns: None,
     });
     out.is_aggregate = true;
     Some(out)
@@ -39851,31 +39865,395 @@ fn bucket_start_ns(ts: i64, interval: i64, anchor: i64) -> i64 {
     )
 }
 
-/// Zoned `SAMPLE BY` bucket label for instant `ts`: the largest
-/// bucket-boundary instant at or before `ts`. Boundaries are the
-/// instants whose wall reading sits on the interval grid (epoch
-/// anchored in wall space), plus the transition instant itself when
-/// the grid wall falls inside a spring-forward gap. Occurrence
-/// aware: in the repeated fall-back hour the same grid wall occurs
-/// twice, and rows in the second occurrence label to the second
-/// occurrence's start instant instead of merging into the first
-/// (defect #3).
-fn zoned_bucket_label(zone: &crate::sql::tz::Zone, ts: i64, interval: i64) -> i64 {
-    let wall = zone.utc_to_wall(ts);
-    let pb = bucket_start_ns(wall, interval, 0);
-    let cands = zone.wall_candidates(pb);
-    if let Some(&c) = cands.iter().rev().find(|&&c| c <= ts) {
-        return c;
+// --- Calendar / offset / FROM-anchored SAMPLE BY grids (issue #256) ---
+//
+// Fixed-width epoch grids keep the paths above and in the bucket
+// kernels. Variable-width calendar buckets (months/years/ISO
+// weeks), `WITH OFFSET` shifts and `FROM ... TO ...` anchored grids
+// are computed in wall-clock space here: a label wall is floored or
+// stepped in wall time, then converted to an instant occurrence-
+// awarely (repeated fall-back wall = two labels, spring gap wall =
+// the transition instant).
+
+type SampleCalendar = crate::sql::ts_syntax::SampleCalendar;
+
+fn sample_calendar_months(cal: SampleCalendar) -> Option<i64> {
+    cal.months()
+}
+
+fn weeks_step_ns(n: i64) -> i64 {
+    // 7 days per week, saturating (absurd counts are capped by the
+    // fill enumeration / label saturations, never panics).
+    n.saturating_mul(7)
+        .saturating_mul(crate::sql::value::NS_PER_DAY)
+}
+
+fn days_in_month_ym(year: i64, month: i64) -> i64 {
+    let first = crate::sql::value::days_from_civil(year, month, 1);
+    let (ny, nm) = if month >= 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    crate::sql::value::days_from_civil(ny, nm, 1) - first
+}
+
+/// `anchor_wall` shifted by `delta_months` calendar months, keeping
+/// the anchor's day-of-month and time-of-day, clamped to the target
+/// month's length (Jan 31 + 1 month = Feb 28/29, + 2 = Mar 31).
+fn add_months_clamped_wall(anchor_wall: i64, delta_months: i64) -> i64 {
+    let day_ns = crate::sql::value::NS_PER_DAY;
+    let anchor_days = anchor_wall.div_euclid(day_ns);
+    let tod = anchor_wall.rem_euclid(day_ns);
+    let (ay, am, ad) = crate::sql::value::civil_from_days(anchor_days);
+    let total = ay
+        .saturating_mul(12)
+        .saturating_add(i64::from(am) - 1)
+        .saturating_add(delta_months);
+    let ny = total.div_euclid(12);
+    let nm = total.rem_euclid(12) + 1;
+    let nd = i64::from(ad).min(days_in_month_ym(ny, nm));
+    crate::sql::value::days_from_civil(ny, nm, nd)
+        .saturating_mul(day_ns)
+        .saturating_add(tod)
+}
+
+fn months_between_walls(a_wall: i64, b_wall: i64) -> i64 {
+    let day_ns = crate::sql::value::NS_PER_DAY;
+    let (ay, am, _) = crate::sql::value::civil_from_days(a_wall.div_euclid(day_ns));
+    let (by, bm, _) = crate::sql::value::civil_from_days(b_wall.div_euclid(day_ns));
+    by.saturating_mul(12)
+        .saturating_add(i64::from(bm))
+        .saturating_sub(ay.saturating_mul(12).saturating_add(i64::from(am)))
+}
+
+/// Largest anchored calendar label wall at or before `wall_ts` on
+/// the grid `anchor_wall + k*n_months` (day clamped per target).
+fn anchored_calendar_label_wall(anchor_wall: i64, wall_ts: i64, n_months: i64) -> i64 {
+    if n_months <= 0 {
+        return wall_ts;
     }
-    if !cands.is_empty() {
-        // Every occurrence starts after `ts` (should not happen for
-        // a wall bucket containing `ts`); fold-0 is the least-wrong
-        // label.
-        return cands[0];
+    let diff = months_between_walls(anchor_wall, wall_ts);
+    let mut k = diff.div_euclid(n_months);
+    let mut cand = add_months_clamped_wall(anchor_wall, k.saturating_mul(n_months));
+    if cand > wall_ts {
+        k -= 1;
+        cand = add_months_clamped_wall(anchor_wall, k.saturating_mul(n_months));
     }
-    // Grid wall inside a spring-forward gap: the bucket starts at
-    // the transition instant, where the wall jumps past the gap.
-    zone.gap_boundary_instant(pb)
+    cand
+}
+
+/// Calendar-aligned month/year label wall: the first day of the
+/// epoch-anchored (1970-01) bucket month containing
+/// `wall_ts - offset_ns`, plus `offset_ns` back.
+fn calendar_aligned_label_wall(wall_ts: i64, offset_ns: i64, n_months: i64) -> i64 {
+    if n_months <= 0 {
+        return wall_ts;
+    }
+    let day_ns = crate::sql::value::NS_PER_DAY;
+    let shifted = wall_ts.saturating_sub(offset_ns);
+    let (y, m, _) = crate::sql::value::civil_from_days(shifted.div_euclid(day_ns));
+    let total = (y - 1970)
+        .saturating_mul(12)
+        .saturating_add(i64::from(m) - 1);
+    let bucket_total = total - total.rem_euclid(n_months);
+    let by = 1970 + bucket_total.div_euclid(12);
+    let bm = bucket_total.rem_euclid(12) + 1;
+    crate::sql::value::days_from_civil(by, bm, 1)
+        .saturating_mul(day_ns)
+        .saturating_add(offset_ns)
+}
+
+/// Monday-of-ISO-week label wall for `wall_ts` on the epoch-anchored
+/// (1969-12-29 Monday) `n_weeks` grid. Delegates to the shared
+/// [`crate::sql::value::iso_week_bucket_start_i128`] helper so SAMPLE
+/// BY week labels cannot drift from `date_trunc('week')` and the
+/// week-spelled bucket functions.
+fn monday_week_label_wall(wall_ts: i64, n_weeks: i64) -> i64 {
+    let out =
+        crate::sql::value::iso_week_bucket_start_i128(i128::from(wall_ts), i128::from(n_weeks));
+    i64::try_from(out).unwrap_or(if out < 0 { i64::MIN } else { i64::MAX })
+}
+
+fn anchored_fixed_label_wall(anchor_wall: i64, wall_ts: i64, step: i64) -> i64 {
+    if step <= 0 {
+        return wall_ts;
+    }
+    bucket_start_ns(wall_ts, step, anchor_wall)
+}
+
+/// `FROM` grid anchor wall (FROM wall + offset), when present.
+fn sample_from_anchor_wall(sample: &SamplePlan) -> Option<i64> {
+    sample
+        .from_wall_ns
+        .map(|f| f.saturating_add(sample.offset_ns))
+}
+
+/// PG-resolution instant of a wall reading in `zone` (None = naive).
+fn resolve_wall_instant(zone: Option<&crate::sql::tz::Zone>, wall: i64) -> i64 {
+    match zone {
+        Some(z) => z.wall_to_utc(wall),
+        None => wall,
+    }
+}
+
+fn sample_from_instant(sample: &SamplePlan, zone: Option<&crate::sql::tz::Zone>) -> Option<i64> {
+    sample_from_anchor_wall(sample).map(|w| resolve_wall_instant(zone, w))
+}
+
+fn sample_to_instant(sample: &SamplePlan, zone: Option<&crate::sql::tz::Zone>) -> Option<i64> {
+    sample
+        .to_wall_ns
+        .map(|t| resolve_wall_instant(zone, t.saturating_add(sample.offset_ns)))
+}
+
+/// Occurrence-aware instant for a label wall, for a row at `ts`.
+fn wall_label_to_instant(zone: Option<&crate::sql::tz::Zone>, label_wall: i64, ts: i64) -> i64 {
+    match zone {
+        None => label_wall,
+        Some(z) => {
+            let cands = z.wall_candidates(label_wall);
+            if let Some(&c) = cands.iter().rev().find(|&&c| c <= ts) {
+                return c;
+            }
+            if !cands.is_empty() {
+                return cands[0];
+            }
+            z.gap_boundary_instant(label_wall)
+        }
+    }
+}
+
+/// Every instant labelled by wall `label_wall` (one normally, two in
+/// a fall-back overlap, the transition instant in a spring gap).
+fn wall_label_instants(zone: Option<&crate::sql::tz::Zone>, label_wall: i64) -> Vec<i64> {
+    match zone {
+        None => vec![label_wall],
+        Some(z) => {
+            let cands = z.wall_candidates(label_wall);
+            if cands.is_empty() {
+                vec![z.gap_boundary_instant(label_wall)]
+            } else {
+                cands
+            }
+        }
+    }
+}
+
+/// Wall-space bucket label for instant `ts`. `anchor_wall` carries
+/// the per-group first-observation wall for `ALIGN TO FIRST
+/// OBSERVATION` calendar grids (callers derive it from the anchor
+/// instant); FROM-anchored and calendar-aligned grids ignore it.
+fn sample_label_wall(
+    sample: &SamplePlan,
+    zone: Option<&crate::sql::tz::Zone>,
+    ts: i64,
+    anchor_wall: Option<i64>,
+) -> i64 {
+    let wall_ts = match zone {
+        Some(z) => z.utc_to_wall(ts),
+        None => ts,
+    };
+    if let Some(anchor) = sample_from_anchor_wall(sample) {
+        return match sample.calendar {
+            Some(cal) => match sample_calendar_months(cal) {
+                Some(nm) => anchored_calendar_label_wall(anchor, wall_ts, nm),
+                None => anchored_fixed_label_wall(
+                    anchor,
+                    wall_ts,
+                    weeks_step_ns(match cal {
+                        SampleCalendar::Weeks(n) => n,
+                        _ => 0,
+                    }),
+                ),
+            },
+            None => anchored_fixed_label_wall(anchor, wall_ts, sample.interval_ns),
+        };
+    }
+    if sample.align_first {
+        if let Some(cal) = sample.calendar {
+            if let Some(nm) = sample_calendar_months(cal) {
+                let anchor = anchor_wall.unwrap_or(wall_ts);
+                return anchored_calendar_label_wall(anchor, wall_ts, nm);
+            }
+        }
+        // Fixed-width align-first buckets are instant-spaced; the
+        // caller uses `bucket_start_ns` directly for the label.
+        // Wall form (only used to seed fill enumeration): treat the
+        // anchor wall as the grid anchor.
+        let anchor = anchor_wall.unwrap_or(wall_ts);
+        return anchored_fixed_label_wall(anchor, wall_ts, sample.interval_ns);
+    }
+    match sample.calendar {
+        Some(cal) => match cal {
+            SampleCalendar::Months(n) => calendar_aligned_label_wall(wall_ts, sample.offset_ns, n),
+            SampleCalendar::Years(n) => {
+                calendar_aligned_label_wall(wall_ts, sample.offset_ns, n.saturating_mul(12))
+            }
+            SampleCalendar::Weeks(n) => {
+                if sample.offset_ns != 0 {
+                    // Offset weeks ride the fixed epoch (Thursday)
+                    // grid shifted by the offset.
+                    anchored_fixed_label_wall(sample.offset_ns, wall_ts, weeks_step_ns(n))
+                } else {
+                    monday_week_label_wall(wall_ts, n)
+                }
+            }
+        },
+        None => anchored_fixed_label_wall(sample.offset_ns, wall_ts, sample.interval_ns),
+    }
+}
+
+/// Bucket label instant for a row at `ts` under `sample`.
+/// `anchor_instant` is the per-group first-observation instant for
+/// align-first shapes (ignored otherwise).
+fn sample_bucket_label(
+    sample: &SamplePlan,
+    zone: Option<&crate::sql::tz::Zone>,
+    ts: i64,
+    anchor_instant: i64,
+) -> i64 {
+    if sample.from_wall_ns.is_none() && sample.align_first && sample.calendar.is_none() {
+        return bucket_start_ns(ts, sample.interval_ns, anchor_instant);
+    }
+    let anchor_wall = if sample.align_first && sample.calendar.is_some() {
+        Some(match zone {
+            Some(z) => z.utc_to_wall(anchor_instant),
+            None => anchor_instant,
+        })
+    } else {
+        None
+    };
+    let label_wall = sample_label_wall(sample, zone, ts, anchor_wall);
+    wall_label_to_instant(zone, label_wall, ts)
+}
+
+/// Next label wall after `label_wall` (`anchor_wall` = derived
+/// align-first anchor wall, when applicable).
+fn sample_next_label_wall(sample: &SamplePlan, label_wall: i64, anchor_wall: Option<i64>) -> i64 {
+    sample_step_label_wall(sample, label_wall, anchor_wall, 1)
+}
+
+fn sample_prev_label_wall(sample: &SamplePlan, label_wall: i64, anchor_wall: Option<i64>) -> i64 {
+    sample_step_label_wall(sample, label_wall, anchor_wall, -1)
+}
+
+fn sample_step_label_wall(
+    sample: &SamplePlan,
+    label_wall: i64,
+    anchor_wall: Option<i64>,
+    dir: i64,
+) -> i64 {
+    let anchor = sample_from_anchor_wall(sample).or(anchor_wall);
+    if let Some(anchor) = anchor {
+        return match sample.calendar {
+            Some(cal) => match sample_calendar_months(cal) {
+                Some(nm) => {
+                    let idx = months_between_walls(anchor, label_wall);
+                    add_months_clamped_wall(anchor, idx.saturating_add(dir.saturating_mul(nm)))
+                }
+                None => label_wall.saturating_add(dir.saturating_mul(weeks_step_ns(match cal {
+                    SampleCalendar::Weeks(n) => n,
+                    _ => 0,
+                }))),
+            },
+            None => label_wall.saturating_add(dir.saturating_mul(sample.interval_ns)),
+        };
+    }
+    match sample.calendar {
+        Some(cal) => match cal {
+            SampleCalendar::Months(n) => add_months_clamped_wall(label_wall, dir.saturating_mul(n)),
+            SampleCalendar::Years(n) => {
+                add_months_clamped_wall(label_wall, dir.saturating_mul(n).saturating_mul(12))
+            }
+            SampleCalendar::Weeks(n) => {
+                label_wall.saturating_add(dir.saturating_mul(weeks_step_ns(n)))
+            }
+        },
+        None => label_wall.saturating_add(dir.saturating_mul(sample.interval_ns)),
+    }
+}
+
+/// All bucket-label instants in `[a, b]` under the sample grid.
+/// `None` when the walk would exceed the fill cap.
+fn sample_labels_between(
+    sample: &SamplePlan,
+    zone: Option<&crate::sql::tz::Zone>,
+    a: i64,
+    b: i64,
+    anchor_wall: Option<i64>,
+) -> Option<Vec<i64>> {
+    if b < a {
+        return Some(Vec::new());
+    }
+    // Walk one step before `a`'s wall and one past `b`'s so gap
+    // transition labels and repeated fall-back walls are covered
+    // (same slack as `zoned_boundaries_between`).
+    let wall_a = sample_label_wall(sample, zone, a, anchor_wall);
+    let wall_b = sample_label_wall(sample, zone, b, anchor_wall);
+    let mut wall = sample_prev_label_wall(sample, wall_a, anchor_wall);
+    let end_wall = sample_next_label_wall(sample, wall_b, anchor_wall);
+    let mut out: Vec<i64> = Vec::new();
+    let mut iter: u64 = 0;
+    loop {
+        iter += 1;
+        if iter > 5_000_002 {
+            return None;
+        }
+        for inst in wall_label_instants(zone, wall) {
+            if inst >= a && inst <= b {
+                out.push(inst);
+            }
+        }
+        if wall >= end_wall {
+            break;
+        }
+        let next = sample_next_label_wall(sample, wall, anchor_wall);
+        if next <= wall {
+            break;
+        }
+        wall = next;
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+/// All `FROM..TO` grid-label instants: anchor + k steps while the
+/// label instant is `< TO`. `None` when over the fill cap.
+fn sample_range_labels(
+    sample: &SamplePlan,
+    zone: Option<&crate::sql::tz::Zone>,
+) -> Option<Vec<i64>> {
+    let anchor_wall = sample_from_anchor_wall(sample)?;
+    let to_wall = sample.to_wall_ns?.saturating_add(sample.offset_ns);
+    let from_inst = resolve_wall_instant(zone, anchor_wall);
+    let to_inst = resolve_wall_instant(zone, to_wall);
+    let mut out: Vec<i64> = Vec::new();
+    let mut wall = anchor_wall;
+    let mut iter: u64 = 0;
+    loop {
+        iter += 1;
+        if iter > 5_000_002 {
+            return None;
+        }
+        for inst in wall_label_instants(zone, wall) {
+            if inst >= from_inst && inst < to_inst {
+                out.push(inst);
+            }
+        }
+        if wall >= to_wall {
+            break;
+        }
+        let next = sample_next_label_wall(sample, wall, None);
+        if next <= wall {
+            break;
+        }
+        wall = next;
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
 }
 
 /// Every zoned bucket-boundary instant for grid walls in
@@ -40004,6 +40382,12 @@ fn apply_sample_fill(
     dict: &SymSnapshot,
     linear_float: &[bool],
 ) -> Result<Vec<Vec<Value>>> {
+    // Calendar / offset / FROM-anchored grids step in wall space on
+    // their own label sequences (see `apply_sample_fill_generic`);
+    // plain fixed-width shapes keep the arithmetic paths below.
+    if sample.calendar.is_some() || sample.offset_ns != 0 || sample.from_wall_ns.is_some() {
+        return apply_sample_fill_generic(rows, sample, aggregates, dict, linear_float);
+    }
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
     }
@@ -40321,6 +40705,340 @@ fn apply_sample_fill(
                 }
             }
             out.push(grows[seg].clone());
+        }
+    }
+    Ok(out)
+}
+
+/// LINEAR interpolation between two anchor values (shared arms of
+/// the generic calendar-grid fill below; mirrors the interpolation
+/// in `apply_sample_fill`).
+fn interp_anchor_fill(pa: &Value, na: &Value, step: i128, total: i128) -> Value {
+    match (pa, na) {
+        (Value::Long(a), Value::Long(b)) => {
+            let adj = div_round_i128((*b as i128 - *a as i128) * step, total);
+            let s = *a as i128 + adj;
+            Value::Long(i64::try_from(s).unwrap_or(if s > 0 { i64::MAX } else { i64::MIN }))
+        }
+        (Value::Float(a), Value::Float(b)) => {
+            Value::Float(a + (b - a) * (step as f64) / (total as f64))
+        }
+        (Value::Long(a), Value::Float(b)) => {
+            Value::Float(*a as f64 + (b - *a as f64) * (step as f64) / (total as f64))
+        }
+        (Value::Float(a), Value::Long(b)) => {
+            Value::Float(a + (*b as f64 - a) * (step as f64) / (total as f64))
+        }
+        (Value::Numeric(a), Value::Numeric(b)) => interp_decimal_fill(a, b, step, total)
+            .map(Value::Numeric)
+            .unwrap_or_else(|| pa.clone()),
+        (Value::Long(a), Value::Numeric(b)) => {
+            interp_decimal_fill(&Decimal::from_i64(*a), b, step, total)
+                .map(Value::Numeric)
+                .unwrap_or_else(|| pa.clone())
+        }
+        (Value::Numeric(a), Value::Long(b)) => {
+            interp_decimal_fill(a, &Decimal::from_i64(*b), step, total)
+                .map(Value::Numeric)
+                .unwrap_or_else(|| pa.clone())
+        }
+        (Value::Float(a), Value::Numeric(b)) => {
+            Value::Float(a + (b.to_f64() - a) * (step as f64) / (total as f64))
+        }
+        (Value::Numeric(a), Value::Float(b)) => {
+            Value::Float(a.to_f64() + (b - a.to_f64()) * (step as f64) / (total as f64))
+        }
+        _ => pa.clone(),
+    }
+}
+
+/// Synthetic aggregate values for NULL/CONST/PREV fills in the
+/// generic grid path (`prev` = previous observed bucket, if any).
+fn generic_synth_agg(
+    sample: &SamplePlan,
+    aggregates: &[AggregateDef],
+    prev: Option<&[Value]>,
+) -> Vec<Value> {
+    match &sample.fill {
+        FillSpec::Null => aggregates
+            .iter()
+            .map(|d| {
+                if d.func == AggFunc::Count {
+                    Value::Long(0)
+                } else {
+                    Value::Null
+                }
+            })
+            .collect(),
+        FillSpec::Const(v) => aggregates
+            .iter()
+            .map(|d| {
+                if d.func == AggFunc::Count {
+                    Value::Long(0)
+                } else {
+                    v.clone()
+                }
+            })
+            .collect(),
+        FillSpec::Prev => match prev {
+            Some(p) => p.to_vec(),
+            None => vec![Value::Null; aggregates.len()],
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// FILL expansion on calendar / offset / FROM-anchored grids.
+/// Sequences come from the wall-space label generators above.
+/// With `FROM ... TO ...`, the grid is anchored at FROM and labels
+/// run while `< TO`: NULL/CONST/PREV synthetics are emitted before
+/// the first and after the last observed bucket (PREV before the
+/// first observed bucket is all-NULL — there is no previous), while
+/// LINEAR emits nothing outside the observed span. Without FROM,
+/// synthetics fill only between the first and last observed
+/// buckets, exactly like the fixed-width path.
+fn apply_sample_fill_generic(
+    mut rows: Vec<Vec<Value>>,
+    sample: &SamplePlan,
+    aggregates: &[AggregateDef],
+    dict: &SymSnapshot,
+    linear_float: &[bool],
+) -> Result<Vec<Vec<Value>>> {
+    let fill_cap_err = || {
+        Error::Unsupported("SAMPLE BY FILL would generate more than 5000000 buckets".to_string())
+    };
+    let zone = sample
+        .zone
+        .as_deref()
+        .and_then(|n| crate::sql::tz::parse_zone(n).ok());
+    let zone_ref = zone.as_ref();
+    let nkeys = sample.key_cols.len();
+    let agg_off = 1 + nkeys;
+    if matches!(sample.fill, FillSpec::None) {
+        if sample.from_wall_ns.is_some() {
+            let lo = sample_from_instant(sample, zone_ref).unwrap_or(i64::MIN);
+            let hi = sample_to_instant(sample, zone_ref).unwrap_or(i64::MAX);
+            rows.retain(|r| {
+                let t = value_to_ts(r.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
+                t >= lo && t < hi
+            });
+        }
+        return Ok(rows);
+    }
+    if matches!(sample.fill, FillSpec::Linear) && linear_float.iter().any(|f| *f) {
+        for row in &mut rows {
+            for (j, flag) in linear_float.iter().enumerate() {
+                if !flag {
+                    continue;
+                }
+                if let Some(v) = row.get_mut(agg_off + j) {
+                    match v {
+                        Value::Long(x) => *v = Value::Float(*x as f64),
+                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        if sample.key_cols.is_empty()
+            && sample.from_wall_ns.is_some()
+            && !matches!(sample.fill, FillSpec::Linear)
+        {
+            let seq = sample_range_labels(sample, zone_ref).ok_or_else(fill_cap_err)?;
+            let agg_vals = generic_synth_agg(sample, aggregates, None);
+            return Ok(seq
+                .into_iter()
+                .map(|b| {
+                    let mut r = vec![Value::Timestamp(b)];
+                    r.extend(agg_vals.iter().cloned());
+                    r
+                })
+                .collect());
+        }
+        return Ok(rows);
+    }
+    let range_seq: Option<Vec<i64>> =
+        if sample.from_wall_ns.is_some() && !matches!(sample.fill, FillSpec::Linear) {
+            Some(sample_range_labels(sample, zone_ref).ok_or_else(fill_cap_err)?)
+        } else {
+            None
+        };
+    let from_inst = sample_from_instant(sample, zone_ref);
+    let to_inst = sample_to_instant(sample, zone_ref);
+    let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
+    let mut groups: HashMap<Vec<KeyVal>, Vec<Vec<Value>>> = HashMap::new();
+    for row in rows {
+        let key: Vec<KeyVal> = row
+            .get(1..agg_off)
+            .unwrap_or(&[])
+            .iter()
+            .map(KeyVal::of)
+            .collect();
+        if !groups.contains_key(&key) {
+            group_order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(row);
+    }
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for key in &group_order {
+        let mut grows = groups.remove(key).unwrap_or_default();
+        grows.sort_by(|a, b| {
+            compare_values(
+                a.first().unwrap_or(&Value::Null),
+                b.first().unwrap_or(&Value::Null),
+                dict,
+            )
+        });
+        if grows.is_empty() {
+            continue;
+        }
+        let key_vals: Vec<Value> = grows[0].get(1..agg_off).unwrap_or(&[]).to_vec();
+        let make_row = |bucket: i64, agg_vals: Vec<Value>| -> Vec<Value> {
+            let mut r = vec![Value::Timestamp(bucket)];
+            r.extend(key_vals.iter().cloned());
+            r.extend(agg_vals);
+            r
+        };
+        let mut obs: HashMap<i64, Vec<Value>> = HashMap::new();
+        for row in &grows {
+            let lab = value_to_ts(row.first().unwrap_or(&Value::Null)).unwrap_or(i64::MIN);
+            if let (Some(lo), Some(hi)) = (from_inst, to_inst) {
+                if !(lab >= lo && lab < hi) {
+                    continue;
+                }
+            }
+            obs.insert(lab, row.get(agg_off..).unwrap_or(&[]).to_vec());
+        }
+        if obs.is_empty() {
+            continue;
+        }
+        let mut obs_labels: Vec<i64> = obs.keys().copied().collect();
+        obs_labels.sort_unstable();
+        let anchor_wall: Option<i64> = if sample.align_first && sample.calendar.is_some() {
+            let first = obs_labels[0];
+            Some(match zone_ref {
+                Some(z) => z.utc_to_wall(first),
+                None => first,
+            })
+        } else {
+            None
+        };
+        let mut seq: Vec<i64> = if let Some(rs) = &range_seq {
+            rs.clone()
+        } else {
+            sample_labels_between(
+                sample,
+                zone_ref,
+                obs_labels[0],
+                obs_labels[obs_labels.len() - 1],
+                anchor_wall,
+            )
+            .ok_or_else(fill_cap_err)?
+        };
+        if seq.is_empty() {
+            continue;
+        }
+        // Observed labels are grid labels by construction; merge any
+        // straggler defensively so no observed row is ever dropped.
+        {
+            let have: std::collections::HashSet<i64> = seq.iter().copied().collect();
+            for l in &obs_labels {
+                if !have.contains(l) {
+                    seq.push(*l);
+                }
+            }
+            seq.sort_unstable();
+            seq.dedup();
+            if seq.len() > 5_000_000 {
+                return Err(fill_cap_err());
+            }
+        }
+        let pos_of: HashMap<i64, usize> = seq.iter().enumerate().map(|(i, l)| (*l, i)).collect();
+        let first_obs_pos = obs_labels
+            .iter()
+            .filter_map(|l| pos_of.get(l).copied())
+            .min()
+            .unwrap_or(0);
+        let last_obs_pos = obs_labels
+            .iter()
+            .filter_map(|l| pos_of.get(l).copied())
+            .max()
+            .unwrap_or(0);
+        let anchors: Vec<Vec<(usize, Value)>> = (0..aggregates.len())
+            .map(|j| {
+                obs_labels
+                    .iter()
+                    .filter_map(|l| {
+                        let v = obs.get(l)?.get(j)?.clone();
+                        let numeric = match &v {
+                            Value::Long(_) => true,
+                            Value::Float(f) => !f.is_nan(),
+                            Value::Numeric(d) => !d.is_special(),
+                            _ => false,
+                        };
+                        numeric.then(|| (pos_of[l], v))
+                    })
+                    .collect()
+            })
+            .collect();
+        let prev_obs_agg = |pos: usize| -> Option<Vec<Value>> {
+            obs_labels
+                .iter()
+                .rev()
+                .find(|l| pos_of[*l] < pos)
+                .and_then(|l| obs.get(l).cloned())
+        };
+        for (pos, label) in seq.iter().enumerate() {
+            let label = *label;
+            if let Some(agg) = obs.get(&label) {
+                out.push(make_row(label, agg.clone()));
+                continue;
+            }
+            match &sample.fill {
+                FillSpec::None => {}
+                FillSpec::Null | FillSpec::Const(_) => {
+                    let agg_vals = generic_synth_agg(sample, aggregates, None);
+                    out.push(make_row(label, agg_vals));
+                }
+                FillSpec::Prev => {
+                    let agg_vals =
+                        generic_synth_agg(sample, aggregates, prev_obs_agg(pos).as_deref());
+                    out.push(make_row(label, agg_vals));
+                }
+                FillSpec::Linear => {
+                    if sample.from_wall_ns.is_some() && (pos < first_obs_pos || pos > last_obs_pos)
+                    {
+                        continue;
+                    }
+                    let fallback = prev_obs_agg(pos);
+                    let agg_vals = aggregates
+                        .iter()
+                        .enumerate()
+                        .map(|(j, _)| {
+                            let anchors_j = &anchors[j];
+                            let prev_a = anchors_j.iter().rev().find(|(p, _)| *p < pos);
+                            let next_a = anchors_j.iter().find(|(p, _)| *p > pos);
+                            match (prev_a, next_a) {
+                                (Some((pp, pv)), Some((np, nv))) => interp_anchor_fill(
+                                    pv,
+                                    nv,
+                                    (pos - *pp) as i128,
+                                    (*np - *pp) as i128,
+                                ),
+                                (Some((_, pv)), None) => pv.clone(),
+                                (None, Some((_, nv))) => nv.clone(),
+                                (None, None) => fallback
+                                    .as_ref()
+                                    .and_then(|p| p.get(j).cloned())
+                                    .unwrap_or(Value::Null),
+                            }
+                        })
+                        .collect();
+                    out.push(make_row(label, agg_vals));
+                }
+            }
         }
     }
     Ok(out)
@@ -41961,6 +42679,9 @@ fn try_sample_by_parted(
     let dict_ref: &SymSnapshot = dict.as_ref();
     let sample = plan.sample_by.as_ref()?;
     if sample.align_first
+        || sample.calendar.is_some()
+        || sample.offset_ns != 0
+        || sample.from_wall_ns.is_some()
         || plan.source.is_some()
         || !plan.windows.is_empty()
         || !matches!(sample.fill, FillSpec::None)
@@ -42462,7 +43183,13 @@ fn try_sample_by_streaming(
     }
     let dict_ref: &SymSnapshot = dict.as_ref();
     let sample = plan.sample_by.as_ref()?;
-    if sample.align_first || plan.source.is_some() || !plan.windows.is_empty() {
+    if sample.align_first
+        || sample.calendar.is_some()
+        || sample.offset_ns != 0
+        || sample.from_wall_ns.is_some()
+        || plan.source.is_some()
+        || !plan.windows.is_empty()
+    {
         return None;
     }
     // DISTINCT needs per-group value deduplication, which neither the
@@ -43048,6 +43775,12 @@ fn sample_by_materialized_rows(
         .zone
         .as_deref()
         .and_then(|n| crate::sql::tz::parse_zone(n).ok());
+    // Plain fixed-width shapes keep the exact pre-calendar per-row
+    // labelling below (no per-row grid dispatch), so their speed is
+    // unchanged; only calendar/offset/FROM shapes take the generic
+    // wall-space label path.
+    let plain_fixed =
+        sample.calendar.is_none() && sample.offset_ns == 0 && sample.from_wall_ns.is_none();
     let mut buckets: Vec<i64> = Vec::with_capacity(rel.len);
     for (i, ts_opt) in ts_vals.iter().copied().enumerate() {
         if i & (CHUNK_ROWS - 1) == 0 {
@@ -43069,18 +43802,36 @@ fn sample_by_materialized_rows(
                 } else {
                     0
                 };
-                buckets.push(match sample_zone.as_ref() {
-                    // ALIGN TO FIRST OBSERVATION with a zone buckets
-                    // in absolute instant space from the anchor
-                    // instant (the non-zoned align-first rule): a
-                    // wall-space grid mis-buckets rows after a
-                    // spring-forward gap (defect #7).
-                    Some(_) if sample.align_first => {
-                        bucket_start_ns(ts, sample.interval_ns, anchor)
-                    }
-                    Some(zone) => zoned_bucket_label(zone, ts, sample.interval_ns),
-                    None => bucket_start_ns(ts, sample.interval_ns, anchor),
-                });
+                // ALIGN TO FIRST OBSERVATION with a zone buckets in
+                // absolute instant space from the anchor instant
+                // (the non-zoned align-first rule): a wall-space
+                // grid mis-buckets rows after a spring-forward gap
+                // (defect #7). Plain fixed shapes keep the original
+                // match; calendar / offset / FROM shapes take
+                // `sample_bucket_label`'s wall-space grids.
+                if plain_fixed {
+                    buckets.push(match sample_zone.as_ref() {
+                        Some(_) if sample.align_first => {
+                            bucket_start_ns(ts, sample.interval_ns, anchor)
+                        }
+                        Some(zone) => {
+                            let wall = zone.utc_to_wall(ts);
+                            wall_label_to_instant(
+                                Some(zone),
+                                bucket_start_ns(wall, sample.interval_ns, 0),
+                                ts,
+                            )
+                        }
+                        None => bucket_start_ns(ts, sample.interval_ns, anchor),
+                    });
+                } else {
+                    buckets.push(sample_bucket_label(
+                        sample,
+                        sample_zone.as_ref(),
+                        ts,
+                        anchor,
+                    ));
+                }
             }
         }
     }
@@ -43615,6 +44366,9 @@ fn try_sample_by_parted_nokey(
     let sample = plan.sample_by.as_ref()?;
     if !sample.key_cols.is_empty()
         || sample.align_first
+        || sample.calendar.is_some()
+        || sample.offset_ns != 0
+        || sample.from_wall_ns.is_some()
         || plan.source.is_some()
         || !plan.windows.is_empty()
         || !matches!(sample.fill, FillSpec::None)
@@ -43848,8 +44602,14 @@ fn execute_sample_by(
         .ok_or_else(|| internal_err("SAMPLE BY plan missing"))?;
     // Parted (clustered) path first: per-slice parallel bucketing.
     // Zone-aligned buckets are generic-path only (local calendar days
-    // are not fixed-width epoch buckets).
-    if sample.zone.is_none() {
+    // are not fixed-width epoch buckets). Calendar / offset /
+    // FROM-anchored grids likewise stay on the generic path, so the
+    // fixed-width kernels below are untouched (and unslowed).
+    if sample.zone.is_none()
+        && sample.calendar.is_none()
+        && sample.offset_ns == 0
+        && sample.from_wall_ns.is_none()
+    {
         if let Some(result) = try_sample_by_parted(engine, plan, dict, now_ns, stats) {
             #[cfg(feature = "fault-inject")]
             note_bars_fastpath_hit();

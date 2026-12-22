@@ -945,6 +945,55 @@ fn settle_signal(
     }
 }
 
+/// Bounded form of [`wait_all_settled`]: returns `true` when every
+/// in-flight seal under `root` settled within `bound`, `false` when
+/// the bound elapsed first. Snapshot building uses this so a stalled
+/// seal worker cannot wedge the caller forever (issue #101: the Raft
+/// core awaits the snapshot build, so an unbounded wait there froze
+/// the leader — no dial, no campaign — for 900 s). On `false` the
+/// caller must abort/retry its own work, never proceed unsettled.
+pub fn wait_all_settled_bounded(root: &Path, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-seal state");
+            state
+                .slots
+                .iter()
+                .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+                .map(|(_, s)| Arc::clone(&s.done))
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        for signal in &signals {
+            // Wait on this signal in short slices, rechecking the
+            // deadline between slices. (settle_signal cannot be used
+            // here: it loops until done regardless of slice length.)
+            let (lock, cv) = &**signal;
+            let mut done = lock.lock().expect("bg-seal done");
+            loop {
+                if done.done {
+                    break;
+                }
+                let remain = deadline.saturating_duration_since(Instant::now());
+                if remain.is_zero() {
+                    return false;
+                }
+                let (guard, _) = cv
+                    .wait_timeout(done, remain.min(Duration::from_millis(100)))
+                    .expect("bg-seal cv");
+                done = guard;
+            }
+        }
+    }
+}
+
 /// Wait until every in-flight seal under `root` has settled (published
 /// or failed), including jobs scheduled while waiting. The layout
 /// barrier for non-INSERT records and standalone DELETE.
@@ -1816,6 +1865,67 @@ mod tests {
                 Some((std::io::ErrorKind::Other, "boom".into()))
             )),
             "error recorded but not done is not settled"
+        );
+    }
+
+    /// #101: the bounded settle must return `false` promptly when a
+    /// job never settles (the unbounded form would hang the Raft
+    /// snapshot build — and with it the core — forever), and `true`
+    /// once the job settles.
+    #[test]
+    fn wait_all_settled_bounded_times_out_and_then_settles() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        let part = root.join("2026.12.11").join("t");
+        let done = signal(false, None);
+        {
+            let mut state = coord().state.lock().expect("bg-seal state");
+            state.slots.insert(
+                (part.clone(), date),
+                Slot {
+                    generation: 0,
+                    engine_root: root.clone(),
+                    done: Arc::clone(&done),
+                    vacuum: 0,
+                    queued: true,
+                    last_record_seq: 0,
+                },
+            );
+        }
+        // Cleanup even if an assert below panics.
+        struct Cleanup(PathBuf, crate::types::Date);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = coord()
+                    .state
+                    .lock()
+                    .map(|mut s| s.slots.remove(&(self.0.clone(), self.1)));
+            }
+        }
+        let _cleanup = Cleanup(part.clone(), date);
+        let t0 = Instant::now();
+        assert!(
+            !wait_all_settled_bounded(&root, Duration::from_millis(200)),
+            "unsettled job must exhaust the bound and report false"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "bounded wait took {:?}; bound not honoured",
+            t0.elapsed()
+        );
+        {
+            let (lock, cv) = &*done;
+            lock.lock().expect("done").done = true;
+            cv.notify_all();
+        }
+        assert!(
+            wait_all_settled_bounded(&root, Duration::from_secs(5)),
+            "settled job must report true"
+        );
+        assert!(
+            wait_all_settled_bounded(&root.join("absent"), Duration::from_millis(50)),
+            "no jobs under root settles immediately"
         );
     }
 

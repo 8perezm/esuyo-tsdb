@@ -52,11 +52,35 @@ pub enum FillSpec {
     Const(Value),
 }
 
+/// Calendar (variable-width) `SAMPLE BY` unit: `M` months, `y`
+/// years, `w` ISO weeks. The count is the interval multiplier
+/// (`2M`, `3y`, bare `M` = 1, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleCalendar {
+    Months(i64),
+    Years(i64),
+    Weeks(i64),
+}
+
+impl SampleCalendar {
+    /// Months spanned by one bucket (weeks are not month-based).
+    pub fn months(self) -> Option<i64> {
+        match self {
+            SampleCalendar::Months(n) => Some(n),
+            SampleCalendar::Years(n) => n.checked_mul(12),
+            SampleCalendar::Weeks(_) => None,
+        }
+    }
+}
+
 /// One extracted `SAMPLE BY` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleSpec {
-    /// Bucket width in nanoseconds.
+    /// Bucket width in nanoseconds for fixed-width units; `0` when
+    /// `calendar` is set (variable-width buckets have none).
     pub interval_ns: i64,
+    /// Calendar unit (`1M`/`1y`/`1w`/bare forms), if any.
+    pub calendar: Option<SampleCalendar>,
     /// Fill mode.
     pub fill: FillSpec,
     /// `true` for `ALIGN TO FIRST OBSERVATION`,
@@ -65,6 +89,13 @@ pub struct SampleSpec {
     /// IANA zone from `TIME ZONE '…'`: buckets align to that zone's
     /// local calendar (23/25-hour DST days are real buckets).
     pub zone: Option<String>,
+    /// `ALIGN TO CALENDAR WITH OFFSET 'hh:mm'` shift in ns (0 = none).
+    pub offset_ns: i64,
+    /// `FROM '…'` wall timestamp in ns (naive reading; converted in
+    /// the sample zone at plan/exec time). Anchors the bucket grid.
+    pub from_wall_ns: Option<i64>,
+    /// `TO '…'` wall timestamp in ns (exclusive grid end).
+    pub to_wall_ns: Option<i64>,
 }
 
 /// One extracted `LATEST ON ... [PARTITION BY ...]` clause.
@@ -402,9 +433,12 @@ impl TsCursor {
     /// Error if any extracted clause was never consumed by the planner.
     pub fn finish(&self) -> Result<()> {
         if let Some(s) = self.samples.values().next() {
+            let what = match s.calendar {
+                Some(c) => format!("calendar {c:?}"),
+                None => format!("interval {} ns", s.interval_ns),
+            };
             return Err(Error::Unsupported(format!(
-                "misplaced SAMPLE BY clause (interval {} ns) with no enclosing SELECT to apply it to",
-                s.interval_ns
+                "misplaced SAMPLE BY clause ({what}) with no enclosing SELECT to apply it to"
             )));
         }
         if let Some(l) = self.latests.values().next() {
@@ -809,6 +843,153 @@ fn parse_interval(
         ));
     }
     Ok((total, i))
+}
+
+/// Parse an `ALIGN TO CALENDAR WITH OFFSET` string: `[+-]HH:MM[:SS]`
+/// with exactly two digits per field and hour at most 23 (the
+/// reference dialect's `invalid offset` shape).
+fn parse_offset_ns(text: &str) -> std::result::Result<i64, Error> {
+    let err = || Error::Parse(format!("invalid offset: {text:?} (expected 'hh:mm')"));
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(err());
+    }
+    let mut fields = [0i64; 3];
+    for (k, p) in parts.iter().enumerate() {
+        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(err());
+        }
+        fields[k] = p.parse().map_err(|_| err())?;
+    }
+    if fields[0] > 23 || fields[1] > 59 || fields[2] > 59 {
+        return Err(err());
+    }
+    Ok(sign * (fields[0] * 3600 + fields[1] * 60 + fields[2]) * 1_000_000_000)
+}
+
+/// Parse the `SAMPLE BY` interval starting at token `i`: a bare
+/// one-letter unit (`h`, `d`, `M`, `y`, `w`, ...), a single calendar
+/// unit (`2M`, `3y`, `2w`), or the general fixed-width interval
+/// (`30m`, `1m30s`, spaced `1 h`). Returns
+/// `(interval_ns, calendar, next_index)`; `interval_ns` is 0 for
+/// calendar units. Spaced calendar units (`1 M`) are refused, as in
+/// the reference dialect.
+fn parse_sample_interval(
+    input: &str,
+    toks: &[Tok],
+    i: usize,
+) -> std::result::Result<(i64, Option<SampleCalendar>, usize), Error> {
+    let tok = toks.get(i).copied();
+    // Bare one-letter unit: `SAMPLE BY h` / `SAMPLE BY M` / ...
+    if let Some(t) = tok {
+        if t.kind == TokKind::Word {
+            let text = tok_text(input, &t);
+            let cal = match text {
+                "M" => Some(SampleCalendar::Months(1)),
+                "y" => Some(SampleCalendar::Years(1)),
+                "w" => Some(SampleCalendar::Weeks(1)),
+                _ => None,
+            };
+            let fixed = match text {
+                "s" => Some(1_000_000_000i64),
+                "m" => Some(60 * 1_000_000_000),
+                "h" => Some(3_600 * 1_000_000_000),
+                "d" => Some(86_400 * 1_000_000_000),
+                _ => None,
+            };
+            if cal.is_some() || fixed.is_some() {
+                return Ok((fixed.unwrap_or(0), cal, i + 1));
+            }
+            // Other words (incl. bare `ms`/`us`/`H`) fall through to
+            // the fixed parser, which refuses them.
+        }
+    }
+    // Single calendar-unit interval token: `2M`, `3y`, `2w`.
+    if let Some(t) = tok {
+        if t.kind == TokKind::Interval {
+            let text = tok_text(input, &t);
+            let split = text
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(text.len());
+            let (digits, unit) = text.split_at(split);
+            let cal = match unit {
+                "M" => digits.parse::<i64>().ok().map(SampleCalendar::Months),
+                "y" => digits.parse::<i64>().ok().map(SampleCalendar::Years),
+                "w" => digits.parse::<i64>().ok().map(SampleCalendar::Weeks),
+                _ => None,
+            };
+            if let Some(c) = cal {
+                // A calendar unit cannot be compounded.
+                let next = toks.get(i + 1).copied();
+                let compounded = match next {
+                    Some(nt) if nt.kind == TokKind::Interval => true,
+                    Some(nt) if nt.kind == TokKind::Number => {
+                        matches!(toks.get(i + 2).map(|u| u.kind), Some(TokKind::Word))
+                    }
+                    _ => false,
+                };
+                if compounded {
+                    return Err(Error::Parse(
+                        "calendar SAMPLE BY interval must be a single unit (e.g. 1M, 2y, 1w)"
+                            .to_string(),
+                    ));
+                }
+                return Ok((0, Some(c), i + 1));
+            }
+            if unit.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(Error::Parse(format!(
+                    "unsupported interval unit in {text:?} (supported: us, ms, s, m, h, d, w, M, y)"
+                )));
+            }
+        }
+        // Spaced calendar unit (`1 M`): refused like the reference.
+        if t.kind == TokKind::Number {
+            if let Some(u) = toks.get(i + 1).copied() {
+                if u.kind == TokKind::Word {
+                    let unit = tok_text(input, &u);
+                    if matches!(unit, "M" | "y" | "w") {
+                        let text = tok_text(input, &t);
+                        return Err(Error::Parse(format!(
+                            "unsupported SAMPLE BY interval {text:?} {unit:?} (calendar units are written compactly, e.g. 1M, 1y, 1w)"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let (ns, next) = parse_interval(input, toks, i)?;
+    Ok((ns, None, next))
+}
+
+/// Parse a `FROM '…' TO '…'` timestamp string at token `i` (an
+/// optional `TIMESTAMP` keyword may precede the string). Returns
+/// the naive wall-ns reading and the next token index.
+fn parse_sample_timestamp(
+    input: &str,
+    toks: &[Tok],
+    mut i: usize,
+    what: &str,
+) -> std::result::Result<(i64, usize), Error> {
+    if is_word(input, toks.get(i), "TIMESTAMP") {
+        i += 1;
+    }
+    let tok = toks
+        .get(i)
+        .copied()
+        .ok_or_else(|| Error::Parse(format!("SAMPLE BY {what} requires a timestamp string")))?;
+    if tok.kind != TokKind::Str {
+        return Err(Error::Parse(format!(
+            "SAMPLE BY {what} requires a quoted timestamp string"
+        )));
+    }
+    let text = unquote_string_token(tok_text(input, &tok));
+    let ns = crate::sql::value::parse_timestamp_ns(&text)
+        .map_err(|e| Error::Parse(format!("invalid SAMPLE BY {what} timestamp {text:?}: {e}")))?;
+    Ok((ns, i + 1))
 }
 
 /// Index just past the balanced `(...)` group starting at token `i`
@@ -3518,17 +3699,65 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             "SAMPLE BY is only allowed directly inside a SELECT".to_string(),
                         ));
                     };
-                    let (interval_ns, mut j) = parse_interval(sql, &toks, i + 2)?;
-                    if interval_ns <= 0 {
+                    let (interval_ns, calendar, mut j) = parse_sample_interval(sql, &toks, i + 2)?;
+                    if calendar.is_none() && interval_ns <= 0 {
                         return Err(Error::Parse(
                             "SAMPLE BY interval must be positive".to_string(),
                         ));
                     }
+                    if let Some(c) = calendar {
+                        let n = match c {
+                            SampleCalendar::Months(n)
+                            | SampleCalendar::Years(n)
+                            | SampleCalendar::Weeks(n) => n,
+                        };
+                        if n <= 0 {
+                            return Err(Error::Parse(
+                                "SAMPLE BY interval must be positive".to_string(),
+                            ));
+                        }
+                    }
                     let mut fill = FillSpec::None;
                     let mut align_first = false;
                     let mut zone: Option<String> = None;
-                    // Optional FILL(...) / ALIGN TO ... / TIME ZONE '…' in any order.
+                    let mut offset_ns: i64 = 0;
+                    let mut align_calendar_seen = false;
+                    let mut offset_seen = false;
+                    let mut from_wall_ns: Option<i64> = None;
+                    let mut to_wall_ns: Option<i64> = None;
+                    let mut seen_suffix = false;
+                    // Optional FROM '…' TO '…' (only directly after
+                    // the interval), then FILL(...) / ALIGN TO ... /
+                    // TIME ZONE '…' / WITH OFFSET '…' clauses.
                     loop {
+                        if is_word(sql, toks.get(j), "FROM") {
+                            if seen_suffix || from_wall_ns.is_some() {
+                                return Err(Error::Parse(
+                                    "SAMPLE BY FROM ... TO ... must directly follow the SAMPLE BY interval"
+                                        .to_string(),
+                                ));
+                            }
+                            let (from_ns, after_from) =
+                                parse_sample_timestamp(sql, &toks, j + 1, "FROM")?;
+                            if !is_word(sql, toks.get(after_from), "TO") {
+                                return Err(Error::Parse(
+                                    "SAMPLE BY FROM requires a TO timestamp".to_string(),
+                                ));
+                            }
+                            let (to_ns, after_to) =
+                                parse_sample_timestamp(sql, &toks, after_from + 1, "TO")?;
+                            if to_ns < from_ns {
+                                return Err(Error::Parse(
+                                    "TO timestamp must not be earlier than FROM timestamp"
+                                        .to_string(),
+                                ));
+                            }
+                            from_wall_ns = Some(from_ns);
+                            to_wall_ns = Some(to_ns);
+                            seen_suffix = true;
+                            j = after_to;
+                            continue;
+                        }
                         if is_word(sql, toks.get(j), "FILL") && is_sym(toks.get(j + 1), b'(') {
                             let group_end = skip_balanced(&toks, j + 1);
                             let inner_from = j + 2;
@@ -3539,6 +3768,7 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                                 ));
                             }
                             fill = parse_fill(sql, &toks, inner_from, inner_to)?;
+                            seen_suffix = true;
                             j = group_end;
                             continue;
                         }
@@ -3546,6 +3776,8 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         {
                             if is_word(sql, toks.get(j + 2), "CALENDAR") {
                                 align_first = false;
+                                align_calendar_seen = true;
+                                seen_suffix = true;
                                 j += 3;
                                 continue;
                             }
@@ -3553,6 +3785,8 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                                 && is_word(sql, toks.get(j + 3), "OBSERVATION")
                             {
                                 align_first = true;
+                                align_calendar_seen = false;
+                                seen_suffix = true;
                                 j += 4;
                                 continue;
                             }
@@ -3563,6 +3797,11 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                         if is_word(sql, toks.get(j), "TIME")
                             && is_word(sql, toks.get(j + 1), "ZONE")
                         {
+                            if offset_seen {
+                                return Err(Error::Parse(
+                                    "SAMPLE BY TIME ZONE must precede WITH OFFSET".to_string(),
+                                ));
+                            }
                             let zt = toks.get(j + 2).copied().ok_or_else(|| {
                                 Error::Parse("TIME ZONE requires a zone name".to_string())
                             })?;
@@ -3583,11 +3822,65 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             };
                             crate::sql::tz::parse_zone(&name)?;
                             zone = Some(name);
+                            seen_suffix = true;
+                            j += 3;
+                            continue;
+                        }
+                        if is_word(sql, toks.get(j), "WITH")
+                            && is_word(sql, toks.get(j + 1), "OFFSET")
+                        {
+                            if !align_calendar_seen || align_first || offset_seen {
+                                return Err(Error::Parse(
+                                    "SAMPLE BY WITH OFFSET requires a preceding ALIGN TO CALENDAR"
+                                        .to_string(),
+                                ));
+                            }
+                            let ot = toks.get(j + 2).copied().ok_or_else(|| {
+                                Error::Parse(
+                                    "WITH OFFSET requires an offset string like '02:00'"
+                                        .to_string(),
+                                )
+                            })?;
+                            if ot.kind != TokKind::Str {
+                                return Err(Error::Parse(
+                                    "WITH OFFSET requires a quoted offset string like '02:00'"
+                                        .to_string(),
+                                ));
+                            }
+                            let text = unquote_string_token(tok_text(sql, &ot));
+                            offset_ns = parse_offset_ns(&text)?;
+                            offset_seen = true;
+                            seen_suffix = true;
                             j += 3;
                             continue;
                         }
                         break;
                     }
+                    if align_first && from_wall_ns.is_some() {
+                        return Err(Error::Unsupported(
+                            "ALIGN TO FIRST OBSERVATION is incompatible with FROM-TO".to_string(),
+                        ));
+                    }
+                    // Align-first weeks are plain fixed-width buckets
+                    // spaced from the first observation (the ISO
+                    // Monday calendar grid applies only to calendar
+                    // alignment), so fold them into the fixed path.
+                    let (interval_ns, calendar) = if align_first {
+                        match calendar {
+                            Some(SampleCalendar::Weeks(n)) => {
+                                let ns = n
+                                    .checked_mul(7)
+                                    .and_then(|d| d.checked_mul(crate::sql::value::NS_PER_DAY))
+                                    .ok_or_else(|| {
+                                        Error::Parse("SAMPLE BY interval is too large".to_string())
+                                    })?;
+                                (ns, None)
+                            }
+                            other => (interval_ns, other),
+                        }
+                    } else {
+                        (interval_ns, calendar)
+                    };
                     let _ = &mut j;
                     if extras
                         .samples
@@ -3595,9 +3888,13 @@ pub fn preparse(sql: &str) -> Result<Preparsed> {
                             scope_id,
                             SampleSpec {
                                 interval_ns,
+                                calendar,
                                 fill,
                                 align_first,
                                 zone,
+                                offset_ns,
+                                from_wall_ns,
+                                to_wall_ns,
                             },
                         )
                         .is_some()

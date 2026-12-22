@@ -1,10 +1,12 @@
 //! sql-gap-219: two small reference-dialect parity fixes found by the
 //! differential harness (jobs/sql/sql-gap-219-harness in the private repo).
 //!
-//! 1. `SAMPLE BY 1M` / `TOLERANCE 1M`: an uppercase `M` is a calendar
-//!    month in the reference dialect, not a minute. Months have no fixed
-//!    nanosecond width, so the interval must be REFUSED — it previously
-//!    silently bucketed by minute and returned wrong rows.
+//! 1. `SAMPLE BY 1M`: an uppercase `M` is a calendar month in the
+//!    reference dialect, not a minute. (Originally refused here
+//!    because months have no fixed width and silently bucketing by
+//!    minute returned wrong rows; calendar month buckets themselves
+//!    landed in issue #256, see `tests/sample_calendar_256.rs`.)
+//!    The spaced form `1 M` remains refused, as in the reference.
 //! 2. `timestamp_floor('<compact>', ts)`: the reference-dialect name for
 //!    bucket flooring accepts compact spellings (`'1h'`, `'30m'`,
 //!    `'500ms'`). The pre-existing functions keep their stricter parser.
@@ -42,15 +44,17 @@ fn sample_by_month_unit_is_refused_not_minute() {
         "SELECT ts, count(*) FROM trades SAMPLE BY 1m ORDER BY ts",
     );
     assert_eq!(rs.len(), 4, "1m buckets: {rs:?}");
-    // The bug: 1M silently meant 1m (4 rows) instead of erroring.
-    let err = e
-        .execute("SELECT ts, count(*) FROM trades SAMPLE BY 1M ORDER BY ts")
-        .expect_err("SAMPLE BY 1M must be refused (month has no fixed width)");
-    assert!(
-        err.to_string().contains("unsupported interval unit"),
-        "unexpected error for 1M: {err}"
+    // 1M is a calendar month bucket (one bucket here, all rows in
+    // December 2026), never the minute bucketing it once silently
+    // meant (that was the sql-gap-219 wrong-rows bug).
+    let rs = rows(
+        &e,
+        "SELECT ts, count(*) FROM trades SAMPLE BY 1M ORDER BY ts",
     );
-    // Same unit through the spaced form and through TOLERANCE.
+    assert_eq!(rs.len(), 1, "1M month buckets: {rs:?}");
+    assert_eq!(rs[0][0].as_deref(), Some("2026-12-01 00:00:00"));
+    assert_eq!(rs[0][1].as_deref(), Some("4"));
+    // The spaced form stays refused, as in the reference dialect.
     assert!(e
         .execute("SELECT ts, count(*) FROM trades SAMPLE BY 1 M ORDER BY ts")
         .is_err());
