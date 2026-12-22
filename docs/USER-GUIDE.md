@@ -35,7 +35,9 @@ v1 supports **Linux only**. Windows and macOS are not supported for v1.
 
 ## Install on Linux from source
 
-You need a checkout of this repository, a stable Rust toolchain, and —
+You need a checkout of this repository and a Rust toolchain (the
+version used inside this repository is pinned in
+`rust-toolchain.toml`), and —
 for the `ring` cryptography used by the server — a C compiler and Perl
 (the container build in [`packaging/Dockerfile`](../packaging/Dockerfile)
 installs `gcc` and `perl` for the same reason). On Debian/Ubuntu:
@@ -48,7 +50,7 @@ If Rust is not installed, the same rustup invocation CI uses
 ([`azure-pipelines.yml`](../azure-pipelines.yml)) works:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 

@@ -1033,7 +1033,6 @@ impl MemTable {
     /// snapshot's rewrite generation; `txid == 0` disables replay
     /// idempotency. Returns `Ok(false)` when the publish must be
     /// discarded (generation moved, or this txid already applied).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn publish_update<F>(
         &self,
         _schema: &[ColumnDef],
@@ -5585,7 +5584,6 @@ impl crate::Engine {
 
     /// [`Self::make_table_handle_with_mem`] with an explicit PRIMARY
     /// KEY (ALTER/RENAME publish of a keyed table preserves the key).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_table_handle_with_mem_pk(
         &self,
         name: String,
@@ -5612,7 +5610,6 @@ impl crate::Engine {
     /// prebuilt PRIMARY KEY index (ALTER/RENAME publish transfers
     /// the predecessor handle's index so enforcement stays exact
     /// across the swap).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_table_handle_with_mem_pk_index(
         &self,
         name: String,
@@ -5707,7 +5704,6 @@ impl crate::Engine {
 
     /// [`Self::make_table_handle_cluster_versioned`] with an explicit
     /// PRIMARY KEY (CREATE/apply/discovery of a keyed table).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_table_handle_cluster_versioned_pk(
         &self,
         name: String,
@@ -5732,7 +5728,6 @@ impl crate::Engine {
 
     /// [`Self::make_table_handle_cluster_versioned_pk`] with an
     /// explicit prebuilt PRIMARY KEY index (ALTER/RENAME publish).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_table_handle_cluster_versioned_pk_index(
         &self,
         name: String,
@@ -5804,7 +5799,6 @@ impl crate::Engine {
 
     /// [`Self::make_table_handle_cluster_versioned_unpersisted`]
     /// with an explicit PRIMARY KEY (ALTER/RENAME publish).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_table_handle_cluster_versioned_unpersisted_pk(
         &self,
         name: String,
@@ -5827,7 +5821,6 @@ impl crate::Engine {
 
     /// [`Self::make_table_handle_cluster_versioned_unpersisted_pk`]
     /// with an explicit prebuilt PRIMARY KEY index.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_table_handle_cluster_versioned_unpersisted_pk_index(
         &self,
         name: String,
@@ -5850,7 +5843,6 @@ impl crate::Engine {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_table_handle_inner(
         &self,
         name: String,

@@ -8,10 +8,6 @@
 //! failure — parse error, cancel, disconnect — discards every
 //! landed row and reports the error.
 
-// ErrorInfo is pgwire's (large) error type, returned by value all
-// over the PG layer (see the per-function allows in `pg::mod`).
-#![allow(clippy::result_large_err)]
-
 use pgwire::error::ErrorInfo;
 
 use crate::decimal::Decimal;
@@ -1027,7 +1023,6 @@ pub(crate) struct BinaryParser {
 }
 
 impl CopyInState {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: Arc<crate::Engine>,
         spec: CopySpec,

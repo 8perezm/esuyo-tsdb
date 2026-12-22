@@ -5796,7 +5796,6 @@ fn pg_size_literal(engine: &crate::Engine, fname: &str, arg: &sast::Expr) -> Opt
     }
 }
 
-#[allow(clippy::too_many_arguments)] // merged signature
 fn rewrite_expr(
     engine: &crate::Engine,
     expr: &mut sast::Expr,

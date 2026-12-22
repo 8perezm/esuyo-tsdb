@@ -995,7 +995,6 @@ async fn send_error(tx: &mpsc::Sender<PgWireResult<Vec<Vec<u8>>>>, e: &Error) {
 /// Encode and send one bounded batch of emitted rows, attributing them to
 /// `seq` and advancing the cursor only after a frame was accepted. This is
 /// the single send path for both ordinary records and transaction rows.
-#[allow(clippy::too_many_arguments)]
 async fn flush_emitted(
     emitted: &[Emitted],
     seq: u64,
@@ -1076,7 +1075,6 @@ async fn flush_emitted(
 /// a resume at any `(commit_seq, ordinal)` continues exactly. If chunks
 /// are missing (compacted) this fails loudly; it never ends the feed
 /// normally or continues past the hole.
-#[allow(clippy::too_many_arguments)]
 async fn emit_tx_commit(
     wal: &Wal,
     txid: u64,
@@ -1826,7 +1824,6 @@ pub(crate) fn start_subscription(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_chunk(
     tx: &mpsc::Sender<PgWireResult<Vec<Vec<u8>>>>,
     item: PgWireResult<Vec<Vec<u8>>>,

@@ -6,6 +6,18 @@ description = "Phase 1 storage engine for a Rust time-series database: mmap colu
 license = "Apache-2.0"
 build = "build.rs"
 
+# Crate-wide lint policy (#191). `-D warnings` deliberately stays in the
+# CI/gate commands and is NOT set here. Only lints whose exception is a
+# crate-wide design choice live below; local, justified exceptions keep
+# their per-item `#[allow(...)]` (e.g. `eq_op` for the `v != v` NaN test).
+[lints.clippy]
+# Internal APIs thread many parameters through the engine/sql/repl layers
+# by design; regrouping them into structs would be a refactor, not a fix.
+too_many_arguments = "allow"
+# Internal error types (e.g. pgwire's ErrorInfo, StorageError) are returned
+# by value throughout pg/repl; boxing them would be an API change.
+result_large_err = "allow"
+
 [features]
 default = ["server", "pg-client"]
 server = ["dep:pgwire", "dep:tokio", "dep:tokio-util", "dep:async-trait", "dep:futures", "dep:bytes", "dep:sha2", "dep:hmac", "dep:md-5", "dep:pbkdf2", "dep:digest", "dep:openraft", "dep:serde", "dep:serde_json", "dep:getrandom", "dep:stringprep"]

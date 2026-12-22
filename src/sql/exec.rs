@@ -1922,7 +1922,6 @@ fn check_unique_constraint_names(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn repl_create(
     engine: &crate::Engine,
     name: &str,
@@ -5121,7 +5120,6 @@ fn mutation_conjuncts(where_expr: Option<&Expr>) -> Vec<Expr> {
 /// Build a `SourceSelection` for one mutation partition. With `use_index`
 /// false (the legacy path, or `EngineOptions::use_attributes == false`)
 /// this is the full `[0, rows)` range.
-#[allow(clippy::too_many_arguments)]
 fn mutation_selection(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -5157,7 +5155,6 @@ fn mutation_selection(
 /// Build one chunk's column views and physical positions, then call
 /// `eval` with them. Range tasks use zero-copy sub-slices; Positions
 /// tasks gather only the referenced columns at the indexed positions.
-#[allow(clippy::too_many_arguments)]
 fn with_mutation_chunk<T, F>(
     source: &PartitionSource<'_>,
     schema: &[ColumnDef],
@@ -5223,7 +5220,6 @@ struct StagedUpdateScan {
 /// table, evaluate SET assignments over its Mem rows, and build both the
 /// rewritten staged column image and (when RETURNING is present) the
 /// captured post-update row values.
-#[allow(clippy::too_many_arguments)]
 fn scan_staged_update_partition(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -5399,7 +5395,6 @@ fn scan_staged_update_partition(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn scan_staged_delete_partition(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -5478,7 +5473,6 @@ fn scan_staged_delete_partition(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_delete(
     engine: &crate::Engine,
     table: &str,
@@ -6198,7 +6192,6 @@ fn execute_delete(
 /// `SchemaChanged` (40001, retryable) — never a silently half-done delete.
 /// Replicated engines log one `DeleteCommit`; the apply path (followers
 /// and WAL replay) runs the same filtered publish.
-#[allow(clippy::too_many_arguments)]
 fn execute_delete_mem(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -6434,7 +6427,6 @@ fn execute_delete_mem(
 /// transport write gate, and only the small commit marker is logged
 /// there; apply then filters the current columns under one write
 /// hold, preserving any tail appended after each `snapshot_end`.
-#[allow(clippy::too_many_arguments)]
 fn commit_delete_mem_replicated<F>(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -6778,7 +6770,6 @@ fn ship_delete_records_raft(
 /// was published anywhere. A marker that indexed but failed to
 /// confirm is `OutcomeUnknown`, never aborted (the marker is durable
 /// and may apply on replay, exactly like the legacy single record).
-#[allow(clippy::too_many_arguments)]
 fn commit_delete_chunked<F>(
     engine: &crate::Engine,
     table: &str,
@@ -6970,7 +6961,6 @@ fn gc_superseded_delete_bitmaps(staged: &[StagedDelete], txid: u64) {
 /// logged under the transport write gate after the layout recheck, so
 /// no seal/ALTER can move a descriptor between the check and the
 /// marker (§8.2 step 4) while INSERTs flow throughout shipping.
-#[allow(clippy::too_many_arguments)]
 fn commit_delete_replicated(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -7691,7 +7681,6 @@ fn check_update_serial_null(def: &ColumnDef, v: &Value) -> Result<()> {
 /// row (serial allocation included). GENERATED ALWAYS AS (...) STORED
 /// columns are recomputed here from the post-assignment row and
 /// appended to the result, exactly like an assignment.
-#[allow(clippy::too_many_arguments)]
 fn eval_update_assignments(
     engine: &crate::Engine,
     schema: &[ColumnDef],
@@ -7956,7 +7945,6 @@ struct UpdatePartitionScan {
 /// Scan one partition for UPDATE. Partitions are independent (each owns
 /// its snapshot, layout fence and predecessor overlay), so the caller
 /// runs several of these in parallel and merges in date order.
-#[allow(clippy::too_many_arguments)]
 fn scan_update_partition(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -8148,7 +8136,6 @@ fn scan_update_partition(
 /// pre-update row (the snapshot's pinned overlay included); matched
 /// rows exclude tombstoned positions. Any type/overflow error during
 /// the scan or successor build aborts before the marker: nothing changes.
-#[allow(clippy::too_many_arguments)]
 /// UNIQUE enforcement for one UPDATE statement (shared by the
 /// disk and mem paths): `pairs` holds, per matched row, the old
 /// and new values of `def`'s columns aligned to `def.columns`.
@@ -8219,7 +8206,6 @@ fn unique_index_defs(engine: &crate::Engine, table: &str) -> Vec<super::indexes:
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_update(
     engine: &crate::Engine,
     table: &str,
@@ -9052,7 +9038,6 @@ fn intern_successor_symbols(
 /// cells below each `snapshot_end` under one write hold, preserving
 /// the concurrent-append tail. No tombstones exist in memory (DELETE
 /// filters physically), so every matched row updates.
-#[allow(clippy::too_many_arguments)]
 fn execute_update_mem(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -9415,7 +9400,6 @@ fn update_mem_record(
 
 /// Replicated commit for a mem UPDATE (UPDATE design §8): one
 /// `UpdateCommit` marker; apply overwrites cells in place.
-#[allow(clippy::too_many_arguments)]
 fn commit_update_mem_replicated<F>(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -9614,7 +9598,6 @@ fn publish_captured_successors(
 /// (UPDATE design §7): ONE `UpdateCommit` marker carrying every
 /// partition's successor patches; apply (leader + followers + replay)
 /// writes patch files/pointers and publishes.
-#[allow(clippy::too_many_arguments)]
 fn commit_update_replicated(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -10319,7 +10302,6 @@ fn repl_drop(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_create(
     engine: &crate::Engine,
     name: &str,
@@ -10550,7 +10532,6 @@ static CTAS_STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// dropped immediately before the rename; a crash exactly between
 /// the two loses the old table rather than publishing a partial
 /// new one (see USER-GUIDE).
-#[allow(clippy::too_many_arguments)]
 fn execute_create_table_as(
     engine: &crate::Engine,
     name: &str,
@@ -11341,7 +11322,6 @@ fn matview_plan_query(engine: &crate::Engine, query_sql: &str) -> Result<MatView
 }
 
 /// CREATE MATERIALIZED VIEW execution.
-#[allow(clippy::too_many_arguments)]
 fn execute_create_matview(
     engine: &crate::Engine,
     name: &str,
@@ -11551,7 +11531,6 @@ enum IncrementalOutcome {
 /// incremental is an optimization, never a correctness fork.
 /// Deletes/updates/seals of the source move the generation
 /// fingerprint and force the full path.
-#[allow(clippy::too_many_arguments)]
 fn matview_try_incremental(
     engine: &crate::Engine,
     def: &super::matview::MatViewDef,
@@ -12455,7 +12434,6 @@ fn merged_returning_result(
 /// (PostgreSQL behaviour), then run the ordinary UPDATE machinery
 /// per matched target row with substituted assignments and a
 /// PK/full-row identity WHERE.
-#[allow(clippy::too_many_arguments)]
 #[allow(unused_assignments)] // _commit_guard release/reacquire around inner calls
 fn execute_update_from(
     engine: &crate::Engine,
@@ -12571,7 +12549,6 @@ fn execute_update_from(
 /// first matching source row wins per target row (PostgreSQL
 /// behaviour) and the ordinary DELETE machinery applies the
 /// identity WHERE.
-#[allow(clippy::too_many_arguments)]
 #[allow(unused_assignments)] // _commit_guard release/reacquire around inner calls
 fn execute_delete_using(
     engine: &crate::Engine,
@@ -18128,7 +18105,6 @@ fn disk_overlay_pk_intersects(
 /// rows append through the ordinary seam (which re-checks keys).
 /// `rows_affected` counts inserted + updated rows; RETURNING merges
 /// inserted and updated projections in input order.
-#[allow(clippy::too_many_arguments)]
 #[allow(unused_assignments)] // _commit_guard release/reacquire around inner calls
 fn execute_insert_on_conflict(
     engine: &crate::Engine,
@@ -19148,7 +19124,6 @@ pub(crate) fn returning_result(
 /// resolves not-yet-interned strings without touching the live
 /// dictionary (execution-time interning would diverge node
 /// dictionaries ahead of the commit's log position).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn returning_result_in(
     _engine: &crate::Engine,
     schema: &[ColumnDef],
@@ -21510,7 +21485,6 @@ fn topk_trim_ok(sel: &SourceSelection, plan: &SelectPlan, ti: usize) -> bool {
 /// (with boundary-tie extension, matching the stable finalize sort)
 /// is a global superset of the answer. Unsorted segments and
 /// segments containing NULL timestamps are left whole.
-#[allow(clippy::too_many_arguments)]
 fn trim_selection_topk(
     handle: &TableHandle,
     date: Date,
@@ -21732,7 +21706,6 @@ fn group_topk_range(
 /// Apply [`group_topk_range`] to one source selection. Only sorted
 /// `Range`/`Ranges` selections are trimmed; `Positions` (index-driven)
 /// is left whole.
-#[allow(clippy::too_many_arguments)]
 fn trim_group_selection(
     handle: &TableHandle,
     date: Date,
@@ -21839,7 +21812,6 @@ fn selection_enforced_mask(
 ///
 /// Also returns the per-conjunct enforced mask (see
 /// [`selection_enforced_mask`]) aligned with `conjuncts`.
-#[allow(clippy::too_many_arguments)]
 fn attr_selection(
     handle: &TableHandle,
     date: Date,
@@ -22381,7 +22353,6 @@ enum AggKind {
 /// non-finite input} happens first in sequence decides the result
 /// (overflow errors immediately; a non-finite input poisons to
 /// NaN and suppresses later overflow).
-#[allow(clippy::too_many_arguments)]
 fn welford_push(
     n: &mut u64,
     mean: &mut f64,
@@ -22472,7 +22443,6 @@ fn clamp_var(var: f64) -> f64 {
 /// Precedence follows the sequential transition: an overflow or
 /// a non-finite input in `a` decides before `b` is examined;
 /// within `b`, overflow likewise precedes non-finite.
-#[allow(clippy::too_many_arguments)]
 fn welford_merge(
     an: &mut u64,
     amean: &mut f64,
@@ -24221,7 +24191,6 @@ fn num_best_to_dec(best: &NumBest, scale: i32) -> Result<Decimal> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn num_minmax_push_coeff(
     scale: &mut i32,
     locked: &mut bool,
@@ -24264,7 +24233,6 @@ fn num_minmax_push_coeff(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn num_minmax_push_dec(
     scale: &mut i32,
     locked: &mut bool,
@@ -24295,7 +24263,6 @@ fn num_minmax_push_dec(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn num_minmax_push_cand(
     scale: &mut i32,
     locked: &mut bool,
@@ -24309,7 +24276,6 @@ fn num_minmax_push_cand(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn num_minmax_merge(
     scale: &mut i32,
     locked: &mut bool,
@@ -25089,7 +25055,6 @@ fn kern_count_star(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn kern_count_first_last<F: Fn(usize) -> bool>(
     func: AggFunc,
     is_null: F,
@@ -25118,7 +25083,6 @@ fn kern_count_first_last<F: Fn(usize) -> bool>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_long<F: Fn(usize) -> Option<Result<i128>>>(
     get: F,
     is_avg: bool,
@@ -25232,7 +25196,6 @@ fn wf_val(col: &ArgCol<'_>, i: usize) -> Option<f64> {
 /// in row order, exactly like `FinAggState::Weighted`; partials merge in
 /// task order, so the result is identical at any thread count. Pairs with
 /// a NULL/NaN operand are skipped.
-#[allow(clippy::too_many_arguments)]
 fn kern_wfloat(
     weight: &ArgCol<'_>,
     value: &ArgCol<'_>,
@@ -25370,7 +25333,6 @@ fn wnum_dec(col: &ArgCol<'_>, i: usize) -> Option<Result<Decimal>> {
 
 /// Exact-decimal typed weighted kernel, mirroring
 /// `FinAggState::WeightedDec` (`sum(w*v)` and `sum(w)` with Decimal adds).
-#[allow(clippy::too_many_arguments)]
 fn kern_wnum<F: Fn(usize) -> Option<Result<(Decimal, Decimal)>>>(
     get: F,
     accs: &mut [Acc],
@@ -25764,7 +25726,6 @@ fn kern_sum_float_opt(
 /// materialising the product vector. Storage-NaN operands are NULL;
 /// computed NaN products (`inf * 0`) enter the sum, and finite-input
 /// overflow errors 22003, matching the generic path.
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_float_mul_slice(
     x: &[f64],
     y: &[f64],
@@ -25968,7 +25929,6 @@ fn sum_long_sym_filtered(vals: &[i64], keys: &[u32], kind: SymConst, negated: bo
 }
 
 /// Direct i64-slice sum (sentinels are NULL).
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_long_slice(
     slice: &[i64],
     is_avg: bool,
@@ -26218,7 +26178,6 @@ fn kern_sum_long_slice(
 /// Narrow (smallint/integer) slice sum: the ungrouped/unfiltered case
 /// uses the same four widened i128 partials as `kern_sum_long_slice`;
 /// grouped/masked shapes reuse the generic checked loop (§9.3).
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_narrow_slice<T: Copy + PartialEq + Into<i128>>(
     slice: &[T],
     null: T,
@@ -26300,7 +26259,6 @@ fn num_sum_state_at(accs: &mut [Acc], idx: usize) -> Result<&mut NumSumState> {
 /// coefficients cannot overflow them); masked ungrouped is
 /// branchless; grouped scatters per row through the checked
 /// same-scale push (promotion to `Decimal` only on overflow).
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_num8_slice(
     slice: &[i64],
     scale: i32,
@@ -26374,7 +26332,6 @@ fn kern_sum_num8_slice(
 /// Coefficients can approach `10^38`, so adds are checked per row
 /// and promote the accumulator to exact `Decimal` on overflow
 /// (the generic path's result, only slower on extreme sums).
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_num16_slice(
     slice: &[i128],
     scale: i32,
@@ -26426,7 +26383,6 @@ fn kern_sum_num16_slice(
 /// (materialised decimals and exotic derived columns). The slice
 /// kernels above cover the storage shapes; this path keeps every
 /// other numeric shape exact without plan-level fallbacks.
-#[allow(clippy::too_many_arguments)]
 fn kern_sum_num_cand<F: Fn(usize) -> Option<Result<NumCand>>>(
     get: F,
     accs: &mut [Acc],
@@ -26461,7 +26417,6 @@ fn kern_sum_num_cand<F: Fn(usize) -> Option<Result<NumCand>>>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn kern_minmax_num8_slice(
     slice: &[i64],
     scale: i32,
@@ -26553,7 +26508,6 @@ fn kern_minmax_num8_slice(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn kern_minmax_num16_slice(
     slice: &[i128],
     scale: i32,
@@ -26646,7 +26600,6 @@ fn kern_minmax_num16_slice(
 }
 
 /// Generic typed-numeric min/max kernel over normalised candidates.
-#[allow(clippy::too_many_arguments)]
 fn kern_minmax_num_cand<F: Fn(usize) -> Option<NumCand>>(
     get: F,
     accs: &mut [Acc],
@@ -26791,7 +26744,6 @@ fn kern_minmax_b<F: Fn(usize) -> Option<u8>>(
 /// running best in a register and stores once; grouped scatters per
 /// row exactly like [`kern_minmax_f`] but reads the slice directly.
 /// NaN is NULL (storage sentinel), matching `F64Col::get`.
-#[allow(clippy::too_many_arguments)]
 fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
     vals: &[T],
     conv: F,
@@ -26903,7 +26855,6 @@ fn kern_minmax_f_values<T: Copy, F: Fn(T) -> Option<f64>>(
 /// [`kern_minmax_f_values`]); the conversion supplies the NULL test
 /// (`LONG_NULL` sentinel for storage slices, NaN for float slices
 /// converted with `as i64` truncation, as in [`kern_minmax_i`]).
-#[allow(clippy::too_many_arguments)]
 fn kern_minmax_i_values<T: Copy, F: Fn(T) -> Option<i64>>(
     vals: &[T],
     conv: F,
@@ -27016,7 +26967,6 @@ fn kern_minmax_i_values<T: Copy, F: Fn(T) -> Option<i64>>(
 /// `gids` is `None` for the ungrouped single-group case.
 /// Welford kernel: fold a numeric argument column into per-group
 /// `(n, mean, m2)` accumulators without per-row `Value` s.
-#[allow(clippy::too_many_arguments)]
 fn kern_welford<F: Fn(usize) -> Option<f64>>(
     get: F,
     accs: &mut [Acc],
@@ -27050,7 +27000,6 @@ fn kern_welford<F: Fn(usize) -> Option<f64>>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_kernel(
     def: &AggregateDef,
     arg: Option<&ArgCol<'_>>,
@@ -28872,7 +28821,6 @@ fn gid_runs_capped(
 /// first/last, mul-fused operands). Float sums reassociate exactly
 /// like the ungrouped slice kernels (4-lane per run); integer sums
 /// and min/max are exact.
-#[allow(clippy::too_many_arguments)]
 fn kern_grouped_runs(
     def: &AggregateDef,
     arg: Option<&ArgCol<'_>>,
@@ -34835,7 +34783,6 @@ fn wval_cmp(a: WVal, b: WVal) -> std::cmp::Ordering {
 /// Typed trailing-window / row-to-row kernels over one partition segment.
 /// `sorted` holds row indexes in window order; all arithmetic is on
 /// typed scalars (`f64`, `i128`, typed sentinels) with no per-row `Value`.
-#[allow(clippy::too_many_arguments)]
 fn compute_financial_window_typed<F: FnMut(usize, WVal)>(
     def: &WindowDef,
     arg: &WinCol<'_>,
@@ -35280,7 +35227,6 @@ fn window_plain_risky(s: f64, peak: f64) -> bool {
 /// inconsistency (a left edge moving backwards, cancellation)
 /// declines with `None` and the caller falls back to the generic
 /// path, so results stay definitionally the compensated ones.
-#[allow(clippy::too_many_arguments)]
 fn window_sliding_rows_sum<F: FnMut(usize, WVal)>(
     arg: &WinCol<'_>,
     sorted: &[u32],
@@ -36665,7 +36611,6 @@ fn compute_window_column_fast(
     /// per-kind conversion of one emitted value. Any segment
     /// declining (cancellation, unsupported shape) declines the
     /// whole call.
-    #[allow(clippy::too_many_arguments)]
     fn run_parallel<T, F>(
         def: &WindowDef,
         perm: &[u32],
@@ -36724,7 +36669,6 @@ fn compute_window_column_fast(
     /// drivers above. This is the former in-loop body of
     /// `compute_window_column_fast`, with `win_set` by original row
     /// replaced by the position-based sink.
-    #[allow(clippy::too_many_arguments)]
     fn window_segment_kernel<F: FnMut(usize, WVal)>(
         def: &WindowDef,
         arg_col: &Option<WinCol<'_>>,
@@ -37625,7 +37569,6 @@ fn window_range_frames(
 /// which is definitionally PostgreSQL's semantics. Returns `false`
 /// when the function is not covered here (the caller then falls
 /// through to the regular frame kernels).
-#[allow(clippy::too_many_arguments)]
 fn window_exclude_direct(
     def: &WindowDef,
     exclude: WindowExclude,
@@ -39949,7 +39892,6 @@ fn build_sample_column(rows: &[Vec<Value>], pos: usize, ty: SqlType) -> Option<R
 /// FILL), FILL expansion, default bucket/key ordering, projection and
 /// ORDER BY/LIMIT evaluation. `rows` are synthetic
 /// `[bucket, keys..., aggregates...]` rows.
-#[allow(clippy::too_many_arguments)]
 fn finish_sample_by(
     plan: &SelectPlan,
     sample: &SamplePlan,
@@ -42016,7 +41958,6 @@ fn try_sample_by_streaming(
     // Emit one finished row per touched slot for `bucket`. Slot state
     // reset is deferred to next activation (stamp-based, see the
     // segment loop), so flushing only reads.
-    #[allow(clippy::too_many_arguments)]
     fn flush_bucket(
         rows_out: &mut Vec<Vec<Value>>,
         states: &[Option<Vec<AggState>>],
@@ -43373,7 +43314,6 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
 /// partition (unsorted tail, missing index, key != cluster column
 /// on a parted partition) declines the whole path (`Ok(None)`, stats
 /// are restored by the caller) so the generic scan stays correct.
-#[allow(clippy::too_many_arguments)]
 fn latest_on_candidates(
     handle: &TableHandle,
     plan: &SelectPlan,
@@ -46341,7 +46281,6 @@ fn eval_mask_relation(
 /// Coalesce one merged USING column: rows with no left side take
 /// the right side's value (PostgreSQL `COALESCE(l, r)` semantics
 /// for the merged column of RIGHT/FULL joins).
-#[allow(clippy::too_many_arguments)]
 fn coalesce_using_column(
     out: &mut RelCol,
     right_col: &RelCol,
@@ -46552,7 +46491,6 @@ fn classify_join(
 /// joins build on the smaller side and probe in parallel (rayon);
 /// LEFT JOIN probes the preserved left side. Non-equi `ON` falls back
 /// to a generic nested loop over candidate pairs (exotic only).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
 fn execute_join(
     left: &Relation,
@@ -47457,7 +47395,6 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
 /// `probe_identity` means probe positions are exactly `0..pairs.len()`
 /// (no pushed probe predicates and every kept probe row produced
 /// exactly one pair in order), so probe columns gather by prefix copy.
-#[allow(clippy::too_many_arguments)]
 fn gather_for_sources(
     srcs: &[SideSrc],
     tys: &[SqlType],
@@ -47695,7 +47632,6 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
 /// One streaming-probe chunk task: pushed probe predicates → hash
 /// probe → residual filter → LEFT fill → gathered combined chunk →
 /// existing runners.
-#[allow(clippy::too_many_arguments)]
 fn stream_join_task(
     source: &PartitionSource<'_>,
     schema: &[ColumnDef],
@@ -48392,7 +48328,6 @@ fn decompose_asof(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_asof_join(
     engine: &crate::Engine,
     left: &SourcePlan,
@@ -49839,7 +49774,6 @@ enum WjProj {
 /// bare symbol columns (dictionary ids are pushed directly, so no
 /// per-row string allocation or arena lock). Returns `None` for any
 /// other shape; the caller falls back to the generic Entry path.
-#[allow(clippy::too_many_arguments)]
 fn try_build_window_join_columns<'s>(
     plan: &SelectPlan,
     left_rel: &Relation,
@@ -51175,7 +51109,6 @@ impl WjAggStore {
 /// Sweep one key's left rows (sorted by time) over its right sequence
 /// with three sequential cursors (add-by-`hi`, inside-by-`lo`,
 /// remove-to-segment-start). Mirrors `sweep_window_group` semantics.
-#[allow(clippy::too_many_arguments)]
 fn sweep_wj_key(
     segs: &[WjSeg],
     parts: &[WjPart],
@@ -51335,7 +51268,6 @@ fn wj_disk_slice(
 /// Direct typed WINDOW JOIN over a base-table right side (see the
 /// section comment). `None` declines to the materialised path;
 /// `Some(Err)` propagates a genuine execution error.
-#[allow(clippy::too_many_arguments)]
 fn try_window_join_direct(
     engine: &crate::Engine,
     plan: &SelectPlan,
@@ -51982,7 +51914,6 @@ fn try_window_join_direct(
 /// search newest→oldest partitions (grouped-index positions for a
 /// single symbol key, whole-partition range otherwise). Returns `None`
 /// when the shape is not covered (caller falls back to materialising).
-#[allow(clippy::too_many_arguments)]
 fn try_asof_direct(
     engine: &crate::Engine,
     right_name: &str,
@@ -52634,7 +52565,6 @@ fn try_asof_direct(
 /// Try the streaming join pipeline for a join `SELECT`. Returns
 /// `None` when the shape is not covered (see the eligibility comment
 /// above), in which case the caller uses the materialised executor.
-#[allow(clippy::too_many_arguments)]
 fn try_execute_join_streaming(
     engine: &crate::Engine,
     plan: &SelectPlan,
@@ -53212,7 +53142,6 @@ fn asof_cursor_advance(
 /// `whole_sorted[p]` marks partitions whose whole ts slice is
 /// ascending, enabling the O(1) range skip (partitions entirely
 /// after `lt` contribute no candidate — bit-identical results).
-#[allow(clippy::too_many_arguments)]
 fn asof_match_row(
     ts_parts: &[&[i64]],
     gis: &[Option<Arc<crate::attributes::GroupIndex>>],
@@ -53371,7 +53300,7 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
 /// Returns `None` for shapes the direct matcher does not cover
 /// (residuals, non-plain keys/times, unsorted right side, non-table
 /// sides) so the caller keeps the materialised executor.
-#[allow(clippy::too_many_arguments, unused_assignments)]
+#[allow(unused_assignments)]
 fn try_execute_asof_streaming_agg(
     engine: &crate::Engine,
     plan: &SelectPlan,
