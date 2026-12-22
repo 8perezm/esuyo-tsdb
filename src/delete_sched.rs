@@ -52,13 +52,22 @@ static SLOT_COUNT: [AtomicU64; SUB_BUCKETS] = [const { AtomicU64::new(0) }; SUB_
 static LAST_APPEND_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Test-only clock advance so staleness can be simulated without sleeping.
-#[cfg(test)]
+#[cfg(any(test, feature = "fault-inject"))]
 static CLOCK_OFFSET_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Advance the scheduler's clock by `ms` (fault-inject builds only):
+/// integration tests drive staleness/expiry through this virtual
+/// clock instead of sleeping fixed wall-clock delays. Additive, so
+/// repeated calls keep moving time forward.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn advance_delete_sched_clock_ms(ms: u64) {
+    CLOCK_OFFSET_MS.fetch_add(ms, Ordering::Relaxed);
+}
 
 #[inline]
 fn now_ms() -> u64 {
     let elapsed = BASE.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-inject"))]
     let elapsed = elapsed + CLOCK_OFFSET_MS.load(Ordering::Relaxed);
     elapsed
 }

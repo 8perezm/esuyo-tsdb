@@ -710,7 +710,10 @@ async fn manual_streaming_pair_replicates_empty_table() {
 
     replica_node.shutdown();
     leader_node.shutdown();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // No fixed sleep (#244b): dropping our handles and then polling
+    // `wait_data_dir_unlocked` below waits on the actual state —
+    // the data-dir writer lock, released when the last node/engine
+    // handle (including node threads) is gone.
     drop(replica);
     drop(replica_state);
     drop(leader);
@@ -803,7 +806,10 @@ async fn snapshot_after_wal_compaction_join_preserves_empty_table() {
 
     replica_node.shutdown();
     leader_node.shutdown();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // No fixed sleep (#244b): dropping our handles and then polling
+    // `wait_data_dir_unlocked` below waits on the actual state —
+    // the data-dir writer lock, released when the last node/engine
+    // handle (including node threads) is gone.
     drop(replica);
     drop(replica_state);
     drop(leader);
@@ -1005,7 +1011,10 @@ async fn raft_snapshot_purge_and_cold_restart_preserve_empty_table() {
     drop(runtime);
     drop(engine);
     drop(state);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Poll for the actual state (#244b) instead of a fixed 400ms
+    // sleep: the data-dir writer lock must be free before reopen.
+    // (Listener rebind below is already retried by `start_raft`.)
+    wait_data_dir_unlocked(&root);
 
     let (engine2, state2) = make_raft_engine(&root);
     engine = engine2;
