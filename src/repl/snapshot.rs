@@ -465,6 +465,10 @@ pub fn create_snapshot_opts(
         Err(p) => p.into_inner(),
     };
     let _gate = state.snapshot_gate_write();
+    // M9: fence tier moves for the whole snapshot capture/copy so a
+    // move cannot switch/delete a source tree mid-walk; new moves wait
+    // until the snapshot finishes.
+    let _tier_fence = engine.tier_registry().map(|r| r.begin_snapshot());
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
     // transaction is open, its `TX_CHUNK` records sit at/after
     // `blocked_before_seq`. Reporting `applied_seq` would claim
@@ -553,9 +557,23 @@ pub fn create_snapshot_opts(
                     date: date.to_string(),
                     rows: visible,
                 });
-                let part_root = root.join(date.to_string()).join(handle.name());
+                // Tier-aware: the live copy may sit in a warm/cold
+                // tier root; the canonical rel (date/table/...) is
+                // computed against that tier root so the snapshot
+                // (and its install onto the receiver's hot root)
+                // keeps one rel namespace.
+                let (part_root, rel_base) = match engine.tier_registry() {
+                    Some(reg) => (
+                        reg.date_root(date).join(handle.name()),
+                        reg.tier_root_of_date(date),
+                    ),
+                    None => (
+                        root.join(date.to_string()).join(handle.name()),
+                        root.to_path_buf(),
+                    ),
+                };
                 let storage = crate::partition::resolve_storage_dir(&part_root);
-                let Ok(storage_rel) = storage.strip_prefix(&root) else {
+                let Ok(storage_rel) = storage.strip_prefix(&rel_base) else {
                     continue;
                 };
                 let storage_rel_s = storage_rel
@@ -587,23 +605,25 @@ pub fn create_snapshot_opts(
                         if visible > 0 {
                             required_files.insert(offsets_rel.clone());
                         }
+                        // Tier-aware absolute paths (`storage` may sit in a
+                        // warm/cold root); canonical rels stay hot-shaped.
+                        let offsets_abs = storage.join(&def.name);
+                        let blob_abs = std::path::PathBuf::from(crate::types::var_blob_file_name(
+                            &offsets_abs.to_string_lossy(),
+                        ));
                         let blob_rel = crate::types::var_blob_file_name(&offsets_rel);
-                        let blob_limit = if visible == 0 && !root.join(&offsets_rel).exists() {
+                        let blob_limit = if visible == 0 && !offsets_abs.exists() {
                             0
                         } else {
-                            crate::partition::var_blob_len_at(
-                                &root.join(&offsets_rel),
-                                &root.join(&blob_rel),
-                                visible,
-                            )
-                            .map_err(|e| {
-                                snap_io_ctx(
-                                    e,
-                                    format!(
-                                        "snapshot plan: variable-numeric offsets {offsets_rel}"
-                                    ),
-                                )
-                            })?
+                            crate::partition::var_blob_len_at(&offsets_abs, &blob_abs, visible)
+                                .map_err(|e| {
+                                    snap_io_ctx(
+                                        e,
+                                        format!(
+                                            "snapshot plan: variable-numeric offsets {offsets_rel}"
+                                        ),
+                                    )
+                                })?
                         };
                         if visible > 0 && blob_limit > 0 {
                             required_files.insert(blob_rel.clone());
@@ -644,8 +664,45 @@ pub fn create_snapshot_opts(
         fs::remove_dir_all(dest_dir)?;
     }
     fs::create_dir_all(dest_dir)?;
-    let files =
+    let hot_files =
         walk_files(&root).map_err(|e| snap_io_ctx(e, "walk_files(snapshot root)".to_string()))?;
+    // Tier-aware file list: (absolute source, canonical rel, from_hot).
+    // A tiered date contributes its LIVE tier copy under the same
+    // <date>/... rel the hot tree would have used (snapshot install
+    // collapses tiers onto the receiving node's hot root; the
+    // placement record itself is node-local and never travels).
+    let tier_locations: std::collections::BTreeMap<crate::types::Date, String> = engine
+        .tier_registry()
+        .map(|r| r.locations())
+        .unwrap_or_default();
+    let mut file_pairs: Vec<(PathBuf, PathBuf, bool)> = hot_files
+        .into_iter()
+        .map(|f| {
+            let rel = f.strip_prefix(&root).unwrap_or(&f).to_path_buf();
+            (f, rel, true)
+        })
+        .collect();
+    if let Some(reg) = engine.tier_registry() {
+        for (date, tier) in &tier_locations {
+            if tier == crate::tiering::HOT_TIER {
+                continue;
+            }
+            let Some(troot) = reg.tier_root(tier) else {
+                continue;
+            };
+            let ddir = troot.join(date.to_string());
+            if !ddir.is_dir() {
+                continue;
+            }
+            for f in walk_files(&ddir)
+                .map_err(|e| snap_io_ctx(e, "walk_files(tier date dir)".to_string()))?
+            {
+                let rel = f.strip_prefix(&troot).unwrap_or(&f).to_path_buf();
+                file_pairs.push((f, rel, false));
+            }
+        }
+    }
+    let files: Vec<PathBuf> = file_pairs.iter().map(|(f, _, _)| f.clone()).collect();
     // DELETE staging exclusion (design §14.2 interim rule, no A4
     // open-tx manifest yet): `.del-<txid>.bm.tmp` staging and
     // `.deleted.tmp` are never data; a published-candidate
@@ -702,6 +759,9 @@ pub fn create_snapshot_opts(
     struct CopyItem {
         rel: PathBuf,
         rel_s: String,
+        /// Absolute source path (may sit in a tier root while `rel`
+        /// stays the canonical hot-relative path).
+        src: PathBuf,
         bytes: CopyBytes,
         /// Generation-class file (under a `gen-*` dir or a compressed
         /// storage dir): the deferred superseded-generation cleanup
@@ -750,9 +810,35 @@ pub fn create_snapshot_opts(
         }
     }
     let mut plan: Vec<CopyItem> = Vec::new();
-    for file in files {
-        let rel = file.strip_prefix(&root).unwrap_or(&file).to_path_buf();
+    for (file, rel, from_hot) in &file_pairs {
+        let file = file.clone();
+        let rel = rel.clone();
+        // Stale hot copy of a tiered date (source pending delete):
+        // the live copy enters from its tier below, so the hot one
+        // must not shadow it under the same canonical rel.
+        if *from_hot {
+            let stale = rel
+                .components()
+                .next()
+                .and_then(|c| crate::types::Date::parse(&c.as_os_str().to_string_lossy()).ok());
+            if let Some(date) = stale {
+                if tier_locations
+                    .get(&date)
+                    .is_some_and(|t| t != crate::tiering::HOT_TIER)
+                {
+                    continue;
+                }
+            }
+        }
         if is_skipped_rel(&rel, &open_txids) {
+            continue;
+        }
+        let rel_s_tiercheck = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if crate::tiering::is_tier_state_rel(&rel_s_tiercheck) {
             continue;
         }
         // Superseded / unpublished generation (see `live_gen_dirs`
@@ -795,7 +881,11 @@ pub fn create_snapshot_opts(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let rel_s = rel_string(&root, &file);
+        let rel_s = if *from_hot {
+            rel_string(&root, &file)
+        } else {
+            rel_s_tiercheck.clone()
+        };
         // Transient atomic-write staging files are never snapshot
         // content: the writers (`write_sidecar` for `.sidx`,
         // group-index persistence for `.gidx`, partitioned-index
@@ -902,6 +992,7 @@ pub fn create_snapshot_opts(
         plan.push(CopyItem {
             rel,
             rel_s,
+            src: file,
             bytes,
             vanish_ok,
         });
@@ -993,8 +1084,8 @@ pub fn create_snapshot_opts(
                 // file that shrank below the limit (invisible-tail
                 // rollback) copies short — the manifest records the
                 // actual bytes, and install replays from `seq`.
-                phase2_vanish_fault_check(&root.join(&item.rel), &item.rel_s);
-                let f = match fs::File::open(root.join(&item.rel)) {
+                phase2_vanish_fault_check(&item.src, &item.rel_s);
+                let f = match fs::File::open(&item.src) {
                     Ok(f) => Some(f),
                     // Superseded generation unlinked by the deferred
                     // cleanup sweep after capture: not referenced by

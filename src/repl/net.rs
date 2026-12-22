@@ -1564,13 +1564,28 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
         "compact" => match state.wal() {
             Some(wal) => {
                 // #213: never compact past the persisted applied
-                // floor the startup tx scan resumes from. Refresh
-                // the persisted value first (same rule as
-                // `apply_retention`).
+                // floor the startup tx scan resumes from. #234:
+                // also never past the persisted data-synced
+                // (+ seal-synced) watermark — applied rows whose
+                // column writes were never fsynced would be lost
+                // on power loss. Refresh the persisted values
+                // first (same rule as `apply_retention`), and when
+                // the data-sync floor binds, sync the data tree
+                // synchronously (an operator op, not the write
+                // path) so the compact still makes progress.
                 let _ = state.persist_state();
-                let before = state
+                let mut before = state
                     .durable_applied_seq()
                     .min(state.persisted_applied_seq().saturating_add(1));
+                let cap = state.retention_floor_cap();
+                let sync_floor = state
+                    .persisted_synced_seq()
+                    .saturating_add(1)
+                    .min(state.persisted_seal_synced_seq().saturating_add(1));
+                if before > cap && sync_floor <= cap {
+                    let _ = state.sync_data_for_retention();
+                }
+                before = before.min(state.retention_floor_cap());
                 match wal.compact_before(before) {
                     Ok(()) => format!("compacted before seq {before}"),
                     Err(e) => format!("error: {e}"),

@@ -258,10 +258,10 @@ Library engines need replication state for the cut: every
 ### Corrupt sources: backup refuses, or ships explicitly marked
 
 Before copying, both backup paths check every partition's column
-files against its `.checksums` sidecar (§6.3): each recorded file
+files against its `.checksums` sidecar (§7.3): each recorded file
 must reach its recorded (checkpointed) length with a matching
 prefix CRC32C, and (offline) every column of a partition must hold
-the same number of complete rows, as in §6.3 item 4 — this catches
+the same number of complete rows, as in §7.3 item 4 — this catches
 a truncated column even when no sidecar exists yet. Manifest CRCs
 alone are self-consistent — they are
 computed from whatever bytes were copied — so without this check a
@@ -321,7 +321,7 @@ fails, and `admin restore` refuses (target untouched) unless
 source_corrupt_files=K` so scripts can gate on K. Restoring a
 marked backup with `--allow-corrupt` copies the damaged bytes
 exactly as backed up; `admin verify-data` on the restored tree
-(§6.3) then names the same files against their sidecars.
+(§7.3) then names the same files against their sidecars.
 
 #### Backup parallelism is bounded (`ESUYO_BACKUP_THREADS`)
 
@@ -1164,7 +1164,7 @@ cannot read is a hard refusal. See
 - Column files, symbol dictionaries, `CURRENT`/generation directories,
   `.attrs`, sealed clustered partitions, `.deleted` bitmaps and
   `.layout` descriptors are read unchanged.
-- `.checksums` sidecars (§6.3): an older directory has none and is
+- `.checksums` sidecars (§7.3): an older directory has none and is
   treated as unverified (bit-rot detection simply inactive) until
   the next checkpoint/publish/sync writes one. No migration step;
   see `UPGRADING.md`.
@@ -1300,7 +1300,65 @@ Environment variables, read by the server process:
 
 The scan reservation is not used on machines with 2 cores or fewer.
 
-## 6. Durability guarantees
+## 6. Storage tiers: operations notes
+
+With `--tier <name>=<path>` (repeatable) the server keeps daily
+partitions across several directory roots; the data dir is always the
+`hot` tier. Placement state lives in the hot root as small text files
+(operator-visible, safe to inspect, do not hand-edit while the server
+runs):
+
+| File | Meaning |
+|---|---|
+| `.tiers` | `<tier>\t<root>` per extra tier (persisted at open) |
+| `.tier-locations` | `<YYYY.MM.DD>\t<tier>` durable placement record |
+| `.tier-policy` | `<tier>\t<days>` automatic age policy |
+| `.tier-move-<date>.journal` | in-flight move journal (transient; settled at open) |
+| `<tier-root>/.tier-staging/` | move staging area (transient) |
+
+Operational rules:
+
+- **Missing tier root = refused boot.** A tier recorded in `.tiers`
+  whose root directory does not exist makes the open fail loudly.
+  Storage accounting is defined by these files: partitions placed in
+  the missing tier would otherwise be invisible. Fix the mount/path
+  and restart; there is deliberately no “start without it” flag.
+- **Capacity precheck.** A move refuses (with a `StorageFull`-style
+  error naming the tier and free bytes) when the target filesystem
+  cannot hold the full partition plus 1 MiB margin — checked before
+  any journal or copy starts. Watch per-tier free space before bulk
+  `MOVE PARTITIONS … OLDER THAN …` runs; moves are sequential per
+  statement and a failure stops the statement (already-moved dates
+  stay moved).
+- **Policy mover.** `SET TIER POLICY warm AFTER '30 days', cold AFTER
+  '365 days'` persists and starts the background sweeper
+  (`--tier-policy-scan-secs`, default 30). Sweeps are best-effort per
+  partition: failures are logged (`warning: tier policy move …`) and
+  recorded as the tier registry’s last error; they never abort the
+  sweeper or the server. `--tier-move-rate-bytes-per-sec` caps copy
+  throughput so ingest keeps priority. A MOVE of a partition that is
+  being written faster than the move rate may fail with a retryable
+  error; move cold partitions instead.
+- **Backup/restore and snapshots collapse tiers.** Offline backup
+  reads the live copy from whichever tier holds each date and writes
+  a single hot-layout tree (tier state files are excluded); a backup
+  with a recorded tier root missing is refused rather than silently
+  incomplete. Replication snapshot install does the same collapse
+  onto the follower’s hot root — placement never travels, and each
+  node re-derives its own layout from its own `--tier` flags/policy.
+- **After a snapshot install**, the follower’s previously tiered date
+  directories may remain orphaned under its old tier roots
+  (unreferenced by the placement record). They are safe to delete
+  once the node is healthy and caught up.
+- **Introspection:** `SHOW TIERS` / `pg_tier_partitions` list one row
+  per date (tier, bytes, rows). A mapped date whose live directory
+  vanished still lists with 0 bytes so the damage stays visible.
+- Journal recovery at open rolls interrupted moves forward (COMMIT
+  journal present) or back (no COMMIT); a corrupt journal refuses the
+open with the exact file named — repair by restoring the recorded
+  tier roots, then restart (recovery is idempotent).
+
+## 7. Durability guarantees
 
 This section is the contract for what a client acknowledgement
 (or an apparently successful query) means under power loss. It
@@ -1309,7 +1367,7 @@ modes (`--ack-mode`), Raft, the no-WAL standalone paths, directory
 fsyncs at publish points, and bit-rot detection in checkpointed
 column files.
 
-### 6.1 What an ack means: `--wal-sync` × `--ack-mode`
+### 7.1 What an ack means: `--wal-sync` × `--ack-mode`
 
 `--wal-sync` sets when WAL appends reach stable storage. `always`
 fsyncs per append. `batch` (the default) is group commit: the
@@ -1360,7 +1418,7 @@ without replication syncs before acking each autocommit write
 `false` to batch and call `engine.sync()` at your own durability
 points. Replicated/server engines are unaffected (WAL sync).
 
-### 6.2 Directory fsyncs at publish points
+### 7.2 Directory fsyncs at publish points
 
 A file rename/truncate is only power-loss durable once its parent
 directory is fsynced. Outcome-deciding publish points therefore
@@ -1371,7 +1429,7 @@ cluster-config and `CURRENT` generation flips, primary-key file
 publishes, segment publish after segment fsync, COPY journal
 discard, DROP config removals, view/index stores, generation
 removal on rollback, and the live-partition deferred sync
-(including the `.checksums` sidecar write in §6.3).
+(including the `.checksums` sidecar write in §7.3).
 
 A few sites remain best-effort by design; each is idempotent or
 covered by a strict sync elsewhere, so a lost directory update
@@ -1408,7 +1466,7 @@ epochs, DELETE/UPDATE commits, drops) remain synchronous. This includes the
 inherent one-follower-fsync-per-row cost of
 `--ack-mode replicas=1` for synchronous clients.
 
-### 6.3 Bit-rot detection in checkpointed column files
+### 7.3 Bit-rot detection in checkpointed column files
 
 Torn writes are reconciled by length/CRC framing, but silent
 bit rot inside an already-checkpointed (closed) partition's
@@ -1502,6 +1560,46 @@ Enforcement, in order:
    checksums instead and are never counted unprotected). Run it
    after suspected media errors and before trusting a restored
    directory.
+
+   One limit of the `.schema` `#table` identity check is worth
+   stating plainly. The `#table` number is a table *identity*
+   assigned at CREATE and carried across `RENAME TO` unchanged, so
+   a renamed table verifies clean under its new name: the accepted
+   numbers are the current name's derived id and the id recorded
+   for that name in `.repl_state` (`name_epoch` lines). When the
+   tree carries any such line, a missing or zero line for a name
+   that still has partitions, together with a foreign `#table` id,
+   is reported as corruption. When the tree carries **no**
+   `name_epoch` lines at all (`.repl_state` deleted or never kept
+   with the copied data, or a pre-epoch tree), there is nothing to
+   compare against: the check accepts any single identity number
+   the table's partitions agree on, because that is exactly what a
+   completed rename leaves behind. Hand-copying, swapping or
+   hand-restoring another table's directories under a different
+   name in such a tree is therefore **not** detected, and neither
+   is a uniform rewrite of every partition's `#table` id. Name
+   reuse after a rename (a fresh table under the old name beside
+   the renamed one) likewise shares the original identity number
+   by design and cannot be separated by this offline check;
+   restoring a pre-rename copy over the renamed name also matches
+   the recorded identity. Keep `.repl_state` with the data you
+   back up or archive, and treat `verify-data` rc=0 in an
+   epoch-less tree as "internally consistent", not as proof that
+   the directories were never copied by hand. If the server was
+   killed mid-rename, restart it once so the rename finishes or
+   rolls back and its epoch record lands, then verify. The same
+   first start heals an upgraded pre-epoch tree: on writer open the
+   server backfills a `name_epoch` line (seq 0, the table's carried
+   identity, persisted atomically) for every live table that lacks
+   one, so a tree left "mixed" by an older build (records for some
+   tables, none for a renamed older table) becomes complete before
+   any audit runs; read-only opens never write, and a tree never
+   opened by this build keeps the no-evidence fallback above. Each
+   cluster node backfills from its own catalog — the identity
+   written is the converged `#table` id, identical on every node,
+   and seq 0 cannot stale-skip any record, so local backfill cannot
+   diverge. After upgrading such a tree, start the server once
+   before offline verify/backup.
 
 Torn-tail healing (startup replay only): when WAL overlap
 verification finds a divergently torn append tail above the

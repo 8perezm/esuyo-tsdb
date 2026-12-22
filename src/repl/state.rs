@@ -350,6 +350,26 @@ pub struct ReplState {
     /// that fails to reopen with a log gap. Unlike `applied_mirror`
     /// this is NOT advisory for retention: the clamp reads it.
     persisted_applied_mirror: std::sync::atomic::AtomicU64,
+    /// Mirror of the `synced_seq` (data-synced watermark) last
+    /// written to `.repl_state` (issue #234). Retention and manual
+    /// compaction must never delete WAL at or above
+    /// `persisted_synced_seq + 1`: `applied_seq` only proves the
+    /// column writes reached the OS page cache, not that they are
+    /// power-loss durable. Only a checkpoint (`sync_filesystem` +
+    /// `mark_synced_to`) advances this, and the sync that precedes
+    /// `mark_synced_to` also makes the persisted value durable
+    /// before it is relied on — `persist_locked` writes both
+    /// watermarks in the same fsynced rename.
+    persisted_synced_mirror: std::sync::atomic::AtomicU64,
+    /// Mirror of the persisted `seal_synced_seq` (issue #234).
+    /// A checkpoint may advance the data watermark past a
+    /// still-unpublished seal/vacuum/close record, but such a
+    /// record must stay in the WAL until its publish is on disk
+    /// AND the seal watermark has been persisted past it, or a
+    /// power loss loses the publish forever (the node then runs
+    /// the pre-seal layout while later layout fences assume the
+    /// sealed one). Same mirror discipline as `synced_seq`.
+    persisted_seal_synced_mirror: std::sync::atomic::AtomicU64,
     /// Lock-free mirror of `Inner::apply_poisoned` (likewise advisory;
     /// set once, when poisoned, and never cleared in-process).
     poison_mirror: std::sync::atomic::AtomicBool,
@@ -510,6 +530,8 @@ impl ReplState {
             turn_changed: Condvar::new(),
             applied_mirror: Default::default(),
             persisted_applied_mirror: Default::default(),
+            persisted_synced_mirror: Default::default(),
+            persisted_seal_synced_mirror: Default::default(),
             poison_mirror: Default::default(),
             last_checkpoint_ms: Default::default(),
             checkpoint_in_flight: Default::default(),
@@ -542,6 +564,18 @@ impl ReplState {
                 state.lock_inner().applied_seq,
                 std::sync::atomic::Ordering::Relaxed,
             );
+            // Loaded synced/seal watermarks are by definition the
+            // persisted ones: retention starts from exactly the
+            // on-disk data-sync floor (#234).
+            {
+                let g = state.lock_inner();
+                state
+                    .persisted_synced_mirror
+                    .store(g.synced_seq, std::sync::atomic::Ordering::Relaxed);
+                state
+                    .persisted_seal_synced_mirror
+                    .store(g.seal_synced_seq, std::sync::atomic::Ordering::Relaxed);
+            }
             // Mode discipline (Phase 6): never mix manual and Raft on
             // one data dir. A Raft dir opened manually is always an
             // error; a manual dir with data (applied/last-write seqs or
@@ -738,6 +772,10 @@ impl ReplState {
             // adopt the durable value so retention is not frozen at 0.
             self.persisted_applied_mirror
                 .store(Self::durable(g), std::sync::atomic::Ordering::Relaxed);
+            self.persisted_synced_mirror
+                .store(g.synced_seq, std::sync::atomic::Ordering::Relaxed);
+            self.persisted_seal_synced_mirror
+                .store(g.seal_synced_seq, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
@@ -815,6 +853,13 @@ impl ReplState {
         // up to (#213).
         self.persisted_applied_mirror
             .store(Self::durable(g), std::sync::atomic::Ordering::Relaxed);
+        // The rename is journaled, so the synced/seal watermarks in
+        // the same file are now the persisted floors retention may
+        // compact up to (#234).
+        self.persisted_synced_mirror
+            .store(g.synced_seq, std::sync::atomic::Ordering::Relaxed);
+        self.persisted_seal_synced_mirror
+            .store(g.seal_synced_seq, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1040,6 +1085,107 @@ impl ReplState {
     pub fn persisted_applied_seq(&self) -> u64 {
         self.persisted_applied_mirror
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The data-synced watermark (`synced_seq`) last durably
+    /// written to `.repl_state` (issue #234). Records at or below
+    /// it have their column writes fsynced; records above it may
+    /// exist only in the OS page cache and MUST stay in the WAL.
+    pub fn persisted_synced_seq(&self) -> u64 {
+        self.persisted_synced_mirror
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The seal-synced watermark last durably written to
+    /// `.repl_state` (see `persisted_seal_synced_mirror`).
+    pub fn persisted_seal_synced_seq(&self) -> u64 {
+        self.persisted_seal_synced_mirror
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The largest `compact_before` argument WAL deletion may use
+    /// right now (issue #234): the minimum of every floor that
+    /// protects a record — persisted applied + 1 (#213 startup tx
+    /// scan), persisted data-synced + 1 (power-loss: applied rows
+    /// whose column writes were never fsynced), persisted
+    /// seal-synced + 1 (unpublished seal/vacuum/close publishes a
+    /// restart must still replay), the open-transaction blocked
+    /// seq, and the lowest pending seal publish seq. Retention,
+    /// manual `compact` and the Raft purge all clamp through
+    /// here so no deletion path can outrun the data sync.
+    pub fn retention_floor_cap(&self) -> u64 {
+        let mut cap = self
+            .persisted_applied_seq()
+            .saturating_add(1)
+            .min(self.persisted_synced_seq().saturating_add(1))
+            .min(self.persisted_seal_synced_seq().saturating_add(1));
+        let blocked = self.blocked_before_seq();
+        if blocked > 0 {
+            cap = cap.min(blocked);
+        }
+        if let Some(p) = self.lowest_pending_seal_seq() {
+            cap = cap.min(p);
+        }
+        cap
+    }
+
+    /// Sync the data tree and certify records up to `upto` as
+    /// data-synced (issue #234): refresh partition checksum
+    /// sidecars (best-effort, exactly like the detached periodic
+    /// checkpoint — a concurrent publish may vanish a generation
+    /// mid-walk), sync the whole tree, then
+    /// `mark_synced_to(upto)`, which persists the advanced
+    /// watermarks. Records applied after `upto` stay uncertified
+    /// even though their bytes may ride the same sync. Returns
+    /// `false` (watermarks unchanged, callers must keep clamping
+    /// to the old floor) when any step fails. An empty root has
+    /// no tree to sync; certification is then memory-only, as
+    /// everywhere else in this type.
+    pub(crate) fn sync_and_mark_synced_to(&self, upto: u64) -> bool {
+        self.sync_and_mark_synced_to_inner(upto, true)
+    }
+
+    /// [`Self::sync_and_mark_synced_to`] WITHOUT refreshing the
+    /// `.checksums` sidecars, for the Raft purge path (#234): a
+    /// purge runs only on the node that took the snapshot, and
+    /// creating sidecar files there that the snapshot (taken
+    /// before) does not carry would permanently diverge this
+    /// node's tree from snapshot-installed followers (Raft trees
+    /// are byte-identical by construction; `raft_cluster`'s
+    /// byte-compare caught exactly this). Skipping the refresh
+    /// is recovery-safe: an absent sidecar verifies clean and a
+    /// stale sidecar describes a checkpointed prefix that
+    /// appends never rewrite, so it still verifies as
+    /// prefix-only (partition.rs F3 gate); the synced watermark
+    /// — not the sidecar — is what replay trusts.
+    pub(crate) fn sync_tree_and_mark_synced_to(&self, upto: u64) -> bool {
+        self.sync_and_mark_synced_to_inner(upto, false)
+    }
+
+    fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
+        if self.root.as_os_str().is_empty() {
+            return self.mark_synced_to(upto).is_ok();
+        }
+        let root = self.root.clone();
+        if refresh_sidecars {
+            crate::partition::write_all_partition_checksums_best_effort(&root);
+        }
+        if super::apply::sync_filesystem(&root).is_err() {
+            return false;
+        }
+        self.mark_synced_to(upto).is_ok()
+    }
+
+    /// [`Self::sync_and_mark_synced_to`] up to the currently
+    /// applied seq, for retention sweeps that are blocked by the
+    /// data-sync floor: one whole-tree sync per sweep (throttled
+    /// to 1/s on the write path by `maybe_apply_retention`) keeps
+    /// the WAL bounded by the retention budget plus roughly one
+    /// sweep interval of writes, instead of freezing deletion at
+    /// the last periodic checkpoint.
+    pub(crate) fn sync_data_for_retention(&self) -> bool {
+        let upto = self.applied_seq_now();
+        self.sync_and_mark_synced_to(upto)
     }
 
     /// Current blocked watermark (`0` = no open transaction; see
@@ -1291,12 +1437,17 @@ impl ReplState {
     /// landed yet (`None` = nothing pending). Retention must
     /// never purge at or past this seq: after a restart the
     /// publish is replayed from the log, and a purged record
-    /// loses it forever. NOTE this is intentionally not derived
-    /// from `seal_synced_seq`: that watermark only advances at
-    /// checkpoints (schema epochs, publishes), so on a
-    /// plain-INSERT workload it sits at its initial value while
-    /// nothing is pending — clamping retention to it froze WAL
-    /// compaction entirely.
+    /// loses it forever. NOTE this pending floor is part of, but
+    /// no longer the whole of, the seal constraint: `seal_synced_seq`
+    /// only advances at checkpoints, so on a plain-INSERT workload
+    /// it sits at its initial value while nothing is pending and
+    /// clamping retention to it alone froze WAL compaction
+    /// entirely (the pre-#234 behaviour this in-memory floor
+    /// worked around). #234 therefore also clamps to the persisted
+    /// seal watermark in `retention_floor_cap`, and retention
+    /// unfreezes itself by syncing the data tree when that floor
+    /// binds (`sync_data_for_retention` advances both watermarks
+    /// whenever nothing is pending).
     pub(crate) fn lowest_pending_seal_seq(&self) -> Option<u64> {
         self.lock_inner().pending_seal_seqs.iter().next().copied()
     }
@@ -1323,6 +1474,18 @@ impl ReplState {
         g.snap_base_seq = 0;
         g.snap_base_term = 0;
         g.snap_base_crc = None;
+        drop(g);
+        // The replacement tree/log has no certified data sync at
+        // any position: retention must clamp to 1 until the next
+        // checkpoint/sync certifies the new epoch (#234). The
+        // persisted file still holds the old watermarks until the
+        // install path persists again, but the in-memory mirrors
+        // are what retention reads, and they must not keep
+        // claiming the discarded tree's sync.
+        self.persisted_synced_mirror
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.persisted_seal_synced_mirror
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Up to which record the data was already on disk at startup.
@@ -2078,26 +2241,14 @@ impl ReplState {
         // not freeze retention at the last checkpoint; segments
         // are deleted only strictly below the refreshed floor.
         let _ = self.persist_state();
-        let persisted_floor = self.persisted_applied_seq().saturating_add(1);
         let applied = self.durable_applied_seq();
-        let blocked = self.blocked_before_seq();
-        // Never purge a seal/vacuum/close record whose publish has
-        // not landed: the next restart must still be able to
-        // replay it. Retention stops at the lowest pending publish
-        // seq (`compact_before` deletes whole segments below its
-        // argument, so the segment carrying that record survives);
-        // with nothing pending there is no seal constraint.
-        let pending_floor = self.lowest_pending_seal_seq();
-        let keep = |before: u64| {
-            let mut before = match pending_floor {
-                Some(p) => before.min(p),
-                None => before,
-            };
-            if blocked > 0 {
-                before = before.min(blocked);
-            }
-            before.min(persisted_floor)
-        };
+        // Every deletion below clamps through `retention_compact`,
+        // which enforces `retention_floor_cap` (#213 persisted
+        // applied, #234 persisted data-synced + seal-synced,
+        // blocked open-tx, pending seal publish) and, when the
+        // data-sync floor is the binding one, syncs the data tree
+        // first so the WAL stays bounded instead of freezing at
+        // the last periodic checkpoint.
         if retain_bytes == 0 {
             // Segment-count retention only.
             if self.config.wal_retain_segments > 0 {
@@ -2107,7 +2258,7 @@ impl ReplState {
                     if let Some(&(_, last, _)) = infos.get(cut_idx.saturating_sub(1)) {
                         // Compact before first retained segment's first seq.
                         let before = infos.get(cut_idx).map(|(f, _, _)| *f).unwrap_or(last + 1);
-                        wal.compact_before(keep(before))?;
+                        self.retention_compact(&wal, before)?;
                     }
                 }
             }
@@ -2140,10 +2291,33 @@ impl ReplState {
             let _ = first;
         }
         if let Some(b) = before {
-            wal.compact_before(keep(b))?;
+            self.retention_compact(&wal, b)?;
         }
         let _ = applied;
         Ok(())
+    }
+
+    /// Delete WAL strictly below `before`, clamped to
+    /// `retention_floor_cap` (issue #234). When the persisted
+    /// data-sync (or seal-sync) floor is what binds below
+    /// `before`, sync the data tree first and re-read the cap, so
+    /// retention stays bounded by roughly one sweep interval of
+    /// writes past the budget instead of stalling at the last
+    /// periodic checkpoint. A failed sync keeps the old clamp —
+    /// deletion then makes partial (or no) progress this sweep
+    /// and the next sweep retries. When an open transaction or a
+    /// pending seal publish binds strictly below the sync floor,
+    /// no sync is attempted (it could not raise the cap).
+    fn retention_compact(&self, wal: &Wal, before: u64) -> Result<()> {
+        let mut cap = self.retention_floor_cap();
+        let sync_floor = self
+            .persisted_synced_seq()
+            .saturating_add(1)
+            .min(self.persisted_seal_synced_seq().saturating_add(1));
+        if before > cap && sync_floor <= cap && self.sync_data_for_retention() {
+            cap = self.retention_floor_cap();
+        }
+        wal.compact_before(before.min(cap))
     }
 
     // --- Status --------------------------------------------------------
@@ -2431,6 +2605,57 @@ mod tests {
         assert_eq!(state.lowest_pending_seal_seq(), Some(9));
         state.note_seal_published(9);
         assert_eq!(state.lowest_pending_seal_seq(), None);
+    }
+
+    /// Issue #234: the retention cap keys off the *persisted
+    /// data-synced* watermark (+1), not the in-memory applied seq:
+    /// with applied persisted at 100 but nothing ever synced, the
+    /// cap must stay at 1; a checkpoint (`mark_synced_to`) raises
+    /// it; a pending seal publish and an open tx bind below it;
+    /// and `forget_synced` (log/tree replaced) drops it back to 1
+    /// even though the on-disk file still holds the old values.
+    #[test]
+    fn retention_cap_tracks_persisted_synced_watermark_234() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        state.set_applied(100).expect("applied");
+        state.persist_state().expect("persist applied");
+        assert_eq!(state.persisted_applied_seq(), 100);
+        assert_eq!(state.persisted_synced_seq(), 0, "nothing synced yet");
+        assert_eq!(
+            state.retention_floor_cap(),
+            1,
+            "cap must not pass the persisted synced watermark + 1"
+        );
+        // A data sync certifies to the sampled applied seq and
+        // persists through the same rename.
+        state.mark_synced_to(60).expect("mark synced to 60");
+        assert_eq!(state.persisted_synced_seq(), 60);
+        assert_eq!(state.retention_floor_cap(), 61);
+        // An open transaction binds below the sync floor.
+        state.set_blocked_before(41);
+        assert_eq!(state.retention_floor_cap(), 41);
+        state.set_blocked_before(0);
+        // A pending seal publish binds at its own seq even though
+        // the data watermark already covers it.
+        state.note_seal_pending(50);
+        assert_eq!(state.retention_floor_cap(), 50);
+        state.note_seal_published(50);
+        state.mark_synced_to(100).expect("mark synced to 100");
+        assert_eq!(state.retention_floor_cap(), 101);
+        // Restart view: the persisted floors reload exactly.
+        drop(state);
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen");
+        assert_eq!(reopened.persisted_synced_seq(), 100);
+        assert_eq!(reopened.persisted_seal_synced_seq(), 100);
+        assert_eq!(reopened.retention_floor_cap(), 101);
+        // Wholesale replacement: no certified sync at any position
+        // in the new epoch, mirrors must not claim the old tree's.
+        reopened.forget_synced();
+        assert_eq!(reopened.persisted_synced_seq(), 0);
+        assert_eq!(reopened.persisted_seal_synced_seq(), 0);
+        assert_eq!(reopened.retention_floor_cap(), 1);
     }
 
     /// F-04: persisting `.repl_state` must surface a failed

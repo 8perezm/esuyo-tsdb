@@ -248,6 +248,18 @@ pub struct EngineOptions {
     /// process-global limit, so the last engine opened wins (the wire
     /// server also sets it from its own config).
     pub total_memory_limit_bytes: u64,
+    /// Extra storage tiers (`(name, root)` pairs; hot is the data
+    /// dir). Persisted in `<data-dir>/.tiers` at open; empty keeps
+    /// any previously persisted tiers (a missing recorded root then
+    /// refuses the open). Disk engines only.
+    pub tiers: Vec<(String, std::path::PathBuf)>,
+    /// Background/manual tier-move copy rate cap in bytes/sec
+    /// (0 = unlimited). The policy mover always runs at this rate so
+    /// concurrent INSERTs keep priority.
+    pub tier_move_rate_bytes_per_sec: u64,
+    /// Tier-policy background scan interval in seconds
+    /// (`ESUYO_TIER_POLICY_SCAN_SECS`, default 30).
+    pub tier_policy_scan_secs: u64,
 }
 
 impl Default for EngineOptions {
@@ -275,6 +287,12 @@ impl Default for EngineOptions {
                 .unwrap_or_else(mem_budget::default_query_limit),
             total_memory_limit_bytes: mem_budget::env_limit(mem_budget::TOTAL_LIMIT_ENV)
                 .unwrap_or_else(mem_budget::default_total_limit),
+            tiers: Vec::new(),
+            tier_move_rate_bytes_per_sec: 0,
+            tier_policy_scan_secs: std::env::var("ESUYO_TIER_POLICY_SCAN_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30),
         }
     }
 }
@@ -505,7 +523,7 @@ impl Engine {
         crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
         mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let root_buf = root.as_ref().to_path_buf();
-        let db = Database::open(&root_buf)?;
+        let db = Database::open_with_tiers(&root_buf, &options.tiers)?;
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
         // changes its layout on its own. The leader logs SealPartition
         // records that every node applies at the same log position;
@@ -588,6 +606,26 @@ impl Engine {
             // must refuse loudly instead of opening half-broken.
             crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
         }
+        // Upgrade backfill (#232): a tree written before `name_epoch`
+        // records existed (or copied without those lines) has live
+        // tables with no epoch line. The first ordinary DDL writes a
+        // line for the touched name only, which used to turn the
+        // touched tree "mixed" and make the offline audit falsely
+        // refuse the pre-epoch renamed tables. Complete the map now,
+        // from the catalog identity, before any audit can run.
+        engine.backfill_missing_name_epochs()?;
+        // Tier-policy mover: start only when a policy is persisted
+        // (SET TIER POLICY starts it on demand) so engines without
+        // tiering never grow a thread.
+        if let Backend::Disk { db } = &engine.backend {
+            let tiers = db.tiers().clone();
+            if !tiers.policy().is_empty() {
+                tiers.ensure_mover_started(
+                    engine.options.tier_policy_scan_secs,
+                    engine.options.tier_move_rate_bytes_per_sec,
+                );
+            }
+        }
         // Auto-vacuum sweep (DELETE design §9.6): reclaim partitions
         // whose tombstone waste clears the configured thresholds.
         // Best-effort; leader-only on replicated nodes (inside).
@@ -595,6 +633,63 @@ impl Engine {
         // unless the operator opted in.
         exec::run_auto_vacuum_sweep(&engine);
         Ok(engine)
+    }
+
+    /// Backfill a missing `name_epoch` line for every live disk table
+    /// that lacks one, from the catalog identity (the handle's carried
+    /// `#table` id under its current name), persisted through the same
+    /// atomic `set_name_epoch` + `persist_state` path as DDL (#232).
+    ///
+    /// Writer opens only: a read-only open (another process holds the
+    /// data-dir lock) never writes, and keeps today's behaviour. No
+    /// replication state attached (embedded/library engines) also
+    /// skips — those trees carry no `.repl_state` at all and the
+    /// offline audit's no-evidence fallback covers them.
+    ///
+    /// Only *missing* lines are filled; an existing line (including a
+    /// `0` "absent" line) is never rewritten here, so a genuinely
+    /// contradictory tree stays contradictory. The backfilled seq is
+    /// `0`: `set_name_epoch`'s max semantics let any later real epoch
+    /// (seq > 0) supersede it, a `0` marker can never make
+    /// `record_is_stale` skip a record, and every node derives the
+    /// identical line from its converged catalog, so followers cannot
+    /// diverge from each other by backfilling locally. One
+    /// `persist_state` call writes the whole file atomically (tmp +
+    /// fsync + rename + dir sync): a kill mid-backfill leaves either
+    /// the old state file or the completed one, and the next writer
+    /// open simply retries. Idempotent: with no missing lines nothing
+    /// is written.
+    fn backfill_missing_name_epochs(&self) -> Result<()> {
+        if self.is_read_only() || !self.is_on_disk() {
+            return Ok(());
+        }
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let handles: Vec<Arc<TableHandle>> = match self.catalog.read() {
+            Ok(g) => g.values().cloned().collect(),
+            Err(p) => p.into_inner().values().cloned().collect(),
+        };
+        let mut changed = false;
+        for handle in &handles {
+            if handle.is_in_memory() {
+                continue;
+            }
+            let id = handle.table_id();
+            if id == 0 {
+                continue;
+            }
+            let name = handle.name().to_string();
+            if state.name_epoch(&name).is_some() {
+                continue;
+            }
+            state.set_name_epoch(&name, 0, id);
+            changed = true;
+        }
+        if changed {
+            state.persist_state()?;
+        }
+        Ok(())
     }
 
     /// (Re)discover disk tables into an empty catalog.
@@ -1458,6 +1553,12 @@ impl Engine {
         if let Backend::Disk { db } = self.backend() {
             db.reacquire_root_lock()?;
             db.reload_symbols()?;
+            // The incoming tree collapsed every tier onto the hot
+            // root (placement state never travels in a snapshot):
+            // forget this node's old placements so discovery reads
+            // the collapsed tree. The node's own tier config and
+            // policy stay and may re-tier partitions afterwards.
+            db.tiers().collapse_to_hot();
         }
         // The root was replaced wholesale: reload the durable sequence
         // high-water from the incoming tree. Without this a bootstrapped
@@ -1566,6 +1667,16 @@ impl Engine {
     /// The on-disk root, if this is an on-disk engine.
     pub fn root(&self) -> Option<&Path> {
         self.backend.root()
+    }
+
+    /// Whether a storage-tier move is in flight (R1: the throttled
+    /// periodic checkpoint defers its filesystem-wide sync while a
+    /// large MOVE copy has page cache filled).
+    pub(crate) fn tier_move_in_progress(&self) -> bool {
+        match self.backend() {
+            crate::sql::catalog::Backend::Disk { db } => db.tiers().any_move_in_progress(),
+            crate::sql::catalog::Backend::Mem { .. } => false,
+        }
     }
 
     pub(crate) fn catalog(&self) -> &RwLock<BTreeMap<String, Arc<TableHandle>>> {
@@ -1876,6 +1987,9 @@ impl Engine {
         if let Some(r) = self.try_repl_show(sql)? {
             return Ok((r, ExecStats::default()));
         }
+        if let Some(r) = self.try_tier_statement(sql)? {
+            return Ok((r, ExecStats::default()));
+        }
         if let Some(r) = self.try_lock_table(sql)? {
             return Ok((r, ExecStats::default()));
         }
@@ -2066,6 +2180,429 @@ impl Engine {
         Ok(Some(QueryResult::Rows(rs)))
     }
 
+    /// The storage-tier registry of a disk engine (`None` in memory).
+    pub fn tier_registry(&self) -> Option<std::sync::Arc<crate::tiering::TierRegistry>> {
+        match self.backend() {
+            Backend::Disk { db } => Some(db.tiers().clone()),
+            Backend::Mem { .. } => None,
+        }
+    }
+
+    /// Acquire per-date layout guards for every live partition of
+    /// `table` (sorted by date), excluding concurrent MOVE of those
+    /// dates while a layout-mutating operation runs. No-op in memory.
+    pub(crate) fn layout_guards_for_table(
+        &self,
+        table: &str,
+    ) -> Vec<crate::tiering::TierLayoutGuard> {
+        let Some(tiers) = self.tier_registry() else {
+            return Vec::new();
+        };
+        // R5: hot-only (no tier to move to) — no layout fence can
+        // ever be contended, so hand out no guards.
+        if tiers.is_hot_only() {
+            return Vec::new();
+        }
+        let dates: Vec<crate::types::Date> = tiers
+            .live_table_partition_dirs(table)
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
+        tiers.begin_layout_dates(&dates)
+    }
+
+    /// Whether the calling thread holds any tier write guard for this
+    /// engine's registry (used to defer layout-touching drains).
+    pub(crate) fn tier_write_guard_held_any(&self) -> bool {
+        self.tier_registry()
+            .is_some_and(|t| t.holds_any_write_guard_on_thread())
+    }
+
+    /// Acquire tier write guards for a set of dates in ascending order
+    /// (deduped). No-op in memory. Used by explicit transaction and
+    /// DELETE/UPDATE commit paths that write partitions directly.
+    pub(crate) fn tier_write_guards(
+        &self,
+        dates: impl IntoIterator<Item = crate::types::Date>,
+    ) -> Result<Vec<crate::tiering::TierWriteGuard>> {
+        let Some(tiers) = self.tier_registry() else {
+            return Ok(Vec::new());
+        };
+        // R5: hot-only registries fence nothing (`begin_write`
+        // guards there are inert), so skip the sort/dedup and the
+        // per-date guard construction entirely.
+        if tiers.is_hot_only() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<crate::types::Date> = dates.into_iter().collect();
+        unique.sort();
+        unique.dedup();
+        let mut guards = Vec::with_capacity(unique.len());
+        for date in unique {
+            guards.push(tiers.begin_write(date)?);
+        }
+        Ok(guards)
+    }
+
+    /// Tier introspection rows `(partition, tier, bytes, rows)` for
+    /// `SHOW TIERS` and the `pg_tier_partitions` view: one row per
+    /// date, bytes from the live date tree, rows summed over tables.
+    pub(crate) fn tier_rows(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let Some(tiers) = self.tier_registry() else {
+            return Ok(Vec::new());
+        };
+        let catalog = self
+            .catalog()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        for info in tiers.list_partitions() {
+            let mut rows: i64 = 0;
+            for handle in catalog.values() {
+                if handle.is_in_memory() {
+                    continue;
+                }
+                if handle.list_dates()?.contains(&info.date) {
+                    rows += handle.row_count_for_date(info.date)? as i64;
+                }
+            }
+            out.push((
+                info.date.to_string(),
+                info.tier,
+                info.bytes.min(i64::MAX as u64) as i64,
+                rows,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Storage-tiering statements (`MOVE PARTITION(S) …`,
+    /// `SET TIER POLICY …`, `SHOW TIERS`) at the engine level,
+    /// before the general parser: moves are NODE-LOCAL and must
+    /// never enter the WAL/Raft log, so they are handled here and
+    /// never reach `execute_parsed`.
+    /// Require ownership of every (disk) table holding `date` — the
+    /// authorization one whole-date move needs. Superuser when no
+    /// table holds the date. Caller handles the superuser fast path
+    /// identically; `require_owner` itself also passes superusers.
+    fn require_owner_of_every_table_on_date(
+        &self,
+        ident: &roles::IdentitySnapshot,
+        date: &crate::types::Date,
+    ) -> Result<()> {
+        let mut tables: Vec<String> = Vec::new();
+        {
+            let catalog = self
+                .catalog()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for handle in catalog.values() {
+                if handle.is_in_memory() {
+                    continue;
+                }
+                if handle.list_dates()?.contains(date) {
+                    tables.push(handle.name().to_string());
+                }
+            }
+        }
+        if tables.is_empty() {
+            return self.require_superuser(ident, "move partition");
+        }
+        for t in &tables {
+            self.require_owner(ident, t, t)?;
+        }
+        Ok(())
+    }
+
+    /// Privilege gate for tier statements, which are handled ahead of
+    /// the planner and therefore never pass through `authorize()`.
+    /// `SHOW TIERS` and `SET TIER POLICY` are superuser-only (they
+    /// disclose or change global placement); `MOVE PARTITION` needs
+    /// the owner of every table holding that date (superuser when no
+    /// table does); `MOVE PARTITIONS ... TABLE t` selects dates via
+    /// `t` but placement still moves the whole date, so it needs the
+    /// owner of `t` AND the owner of every table holding each
+    /// selected date (superuser escape hatch kept); the unfiltered
+    /// age form is superuser-only. Denials are
+    /// `Error::PermissionDenied` (42501), checked before any layout
+    /// change. Unregistered embedded callers keep the historical
+    /// bootstrap-superuser semantics (enforcement inactive), exactly
+    /// as for planner-checked statements.
+    fn require_tier_statement_privileges(
+        &self,
+        stmt: &crate::tiering::TierStatement,
+    ) -> Result<()> {
+        let ident = roles::current_identity();
+        if !self.enforcement_active(&ident) {
+            return Ok(());
+        }
+        match stmt {
+            crate::tiering::TierStatement::ShowTiers => {
+                self.require_superuser(&ident, "show tiers")
+            }
+            crate::tiering::TierStatement::SetPolicy(_) => {
+                self.require_superuser(&ident, "set tier policy")
+            }
+            crate::tiering::TierStatement::MovePartition { date, .. } => {
+                if ident.superuser {
+                    Ok(())
+                } else {
+                    self.require_owner_of_every_table_on_date(&ident, date)
+                }
+            }
+            crate::tiering::TierStatement::MoveOlderThan {
+                days,
+                tier: target,
+                table: Some(t),
+            } => {
+                if ident.superuser {
+                    return Ok(());
+                }
+                let canonical = {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    catalog
+                        .get(t)
+                        .or_else(|| catalog.get(&t.to_ascii_lowercase()))
+                        .map(|h| h.name().to_string())
+                };
+                let tname = canonical.as_deref().unwrap_or(t);
+                self.require_owner(&ident, tname, tname)?;
+                // The executor uses `t` only to SELECT dates and then
+                // moves the WHOLE date directory (documented
+                // whole-date placement), so every date this statement
+                // would move needs the same authorization as
+                // MOVE PARTITION — checked up front, before any
+                // layout change. Selection mirrors the executor:
+                // non-stamp dates older than the cutoff, not already
+                // on the target tier, holding rows for `t`.
+                let Some(tiers) = self.tier_registry() else {
+                    return Ok(());
+                };
+                let handle = {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    catalog.get(tname).cloned()
+                };
+                // Missing table: the executor errors TableNotFound
+                // before moving anything; nothing to authorize here.
+                let Some(handle) = handle else {
+                    return Ok(());
+                };
+                let cutoff =
+                    crate::tiering::date_to_days(crate::tiering::today_date_local()) - *days as i64;
+                for info in tiers.list_partitions() {
+                    if crate::tiering::is_schema_stamp_date(info.date) {
+                        continue;
+                    }
+                    if crate::tiering::date_to_days(info.date) >= cutoff {
+                        continue;
+                    }
+                    if info.tier == *target {
+                        continue;
+                    }
+                    if !(handle.list_dates()?.contains(&info.date)
+                        && handle.row_count_for_date(info.date)? > 0)
+                    {
+                        continue;
+                    }
+                    self.require_owner_of_every_table_on_date(&ident, &info.date)?;
+                }
+                Ok(())
+            }
+            crate::tiering::TierStatement::MoveOlderThan { table: None, .. } => {
+                self.require_superuser(&ident, "move partitions without a TABLE filter")
+            }
+        }
+    }
+
+    fn try_tier_statement(&self, sql: &str) -> Result<Option<QueryResult>> {
+        let Some(stmt) = crate::tiering::parse_tier_statement(sql) else {
+            return Ok(None);
+        };
+        let stmt = stmt?;
+        self.require_tier_statement_privileges(&stmt)?;
+        // Tier moves are node-local multi-file layout changes that
+        // never enter the WAL, so they cannot be staged, published
+        // or rolled back with an explicit transaction: executing
+        // one mid-block would move files under the transaction's
+        // staged rows and could poison commit/replay against the
+        // old layout. Refuse with a clear error (SQLSTATE 25001
+        // on the wire) instead of the publish-first treatment DDL
+        // gets. SHOW TIERS is a pure read and stays allowed.
+        let layout_statement = matches!(
+            stmt,
+            crate::tiering::TierStatement::MovePartition { .. }
+                | crate::tiering::TierStatement::MoveOlderThan { .. }
+                | crate::tiering::TierStatement::SetPolicy(_)
+        );
+        if layout_statement && self.explicit_tx_is_active_current() {
+            return Err(Error::TypeError(
+                "tier layout statement (MOVE PARTITION / SET TIER POLICY) cannot run \
+                 inside an explicit transaction; commit or roll back first, then \
+                 issue it outside the transaction"
+                    .to_string(),
+            ));
+        }
+        let cmd = |tag: &str, rows: u64| {
+            Ok(Some(QueryResult::Command {
+                tag: tag.to_string(),
+                rows_affected: rows,
+            }))
+        };
+        let db = match self.backend() {
+            Backend::Disk { db } => db,
+            Backend::Mem { .. } => {
+                return Err(Error::Unsupported(
+                    "storage tiering requires an on-disk engine".to_string(),
+                ));
+            }
+        };
+        let tiers = db.tiers().clone();
+        // Inside-fence authorization re-check for moves (TOCTOU):
+        // the gate above ran before the copy, during which a
+        // foreign table could gain rows on the date and be
+        // relocated by the catch-up. Re-running the per-date owner
+        // requirement inside the finalization fence (writers
+        // drained/queued, so the date's table set is stable)
+        // aborts the move before catch-up/switch on a denial.
+        // Superuser and enforcement-inactive callers pass, exactly
+        // as in the gate.
+        let tier_ident = roles::current_identity();
+        let finalize_check: &(dyn Fn(crate::types::Date) -> Result<()> + Send + Sync) = &|date| {
+            if !self.enforcement_active(&tier_ident) || tier_ident.superuser {
+                return Ok(());
+            }
+            self.require_owner_of_every_table_on_date(&tier_ident, &date)
+        };
+        match stmt {
+            crate::tiering::TierStatement::ShowTiers => {
+                let rows = self.tier_rows()?;
+                let rs = ResultSet::from_rows(
+                    vec![
+                        "partition".to_string(),
+                        "tier".to_string(),
+                        "bytes".to_string(),
+                        "rows".to_string(),
+                    ],
+                    &[SqlType::Text, SqlType::Text, SqlType::Long, SqlType::Long],
+                    rows.into_iter()
+                        .map(|(p, t, b, r)| {
+                            vec![
+                                Value::Text(p),
+                                Value::Text(t),
+                                Value::Long(b),
+                                Value::Long(r),
+                            ]
+                        })
+                        .collect(),
+                )?;
+                Ok(Some(QueryResult::Rows(rs)))
+            }
+            crate::tiering::TierStatement::MovePartition { date, tier } => {
+                // Drop cached partition templates first: they hold
+                // reader pins on the source location, which would
+                // defer the source deletion for the cache's lifetime.
+                // In-flight snapshots keep their own clones/pins.
+                {
+                    let catalog = self
+                        .catalog()
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for handle in catalog.values() {
+                        handle.invalidate_date_bg(date);
+                    }
+                }
+                let opts = crate::tiering::MoveOptions {
+                    rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
+                    finalize_check: Some(finalize_check),
+                    ..Default::default()
+                };
+                let outcome = db.move_partition(date, &tier, opts)?;
+                cmd("MOVE", if outcome.already_there { 0 } else { 1 })
+            }
+            crate::tiering::TierStatement::MoveOlderThan { days, tier, table } => {
+                // M13: validate the target tier before selecting dates
+                // (an empty match must not silently accept a bad tier).
+                let tier = tiers.require_tier(&tier)?;
+                // M14: cutoff follows the session time zone, not UTC.
+                let cutoff =
+                    crate::tiering::date_to_days(crate::tiering::today_date_local()) - days as i64;
+                let opts = crate::tiering::MoveOptions {
+                    rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
+                    finalize_check: Some(finalize_check),
+                    ..Default::default()
+                };
+                // TABLE filter: only dates that actually hold rows for
+                // the named table (creation stamps an empty schema dir
+                // into every date, so mere directory presence would
+                // match partitions the table never wrote to).
+                let table_handle = match &table {
+                    Some(t) => {
+                        let catalog = self
+                            .catalog()
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let handle = catalog
+                            .get(t)
+                            .or_else(|| catalog.get(&t.to_lowercase()))
+                            .cloned();
+                        match handle {
+                            Some(h) => Some(h),
+                            None => return Err(Error::TableNotFound(t.clone())),
+                        }
+                    }
+                    None => None,
+                };
+                let mut moved = 0u64;
+                for info in tiers.list_partitions() {
+                    if crate::tiering::is_schema_stamp_date(info.date) {
+                        continue;
+                    }
+                    if crate::tiering::date_to_days(info.date) >= cutoff {
+                        continue;
+                    }
+                    if info.tier == tier {
+                        continue;
+                    }
+                    if let Some(handle) = &table_handle {
+                        let has_rows = handle.list_dates()?.contains(&info.date)
+                            && handle.row_count_for_date(info.date)? > 0;
+                        if !has_rows {
+                            continue;
+                        }
+                    }
+                    {
+                        let catalog = self
+                            .catalog()
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for handle in catalog.values() {
+                            handle.invalidate_date_bg(info.date);
+                        }
+                    }
+                    let outcome = tiers.move_date(info.date, &tier, opts)?;
+                    if !outcome.already_there {
+                        moved += 1;
+                    }
+                }
+                cmd("MOVE", moved)
+            }
+            crate::tiering::TierStatement::SetPolicy(policy) => {
+                tiers.set_policy(policy)?;
+                tiers.ensure_mover_started(
+                    self.options.tier_policy_scan_secs,
+                    self.options.tier_move_rate_bytes_per_sec,
+                );
+                cmd("SET", 0)
+            }
+        }
+    }
+
     /// `VERIFY TABLE <name>` (F3, durability audit): check every
     /// partition's column files against its `.checksums` sidecar,
     /// returning one `(partition, column, status)` row per column
@@ -2110,7 +2647,11 @@ impl Engine {
                 // Disk handle without a root: nothing on disk to check.
                 continue;
             };
-            let part_root = root.join(&partition).join(handle.name());
+            // Tier-aware: the live copy may sit in a warm/cold root.
+            let part_root = match self.tier_registry() {
+                Some(tiers) => tiers.date_root(date).join(handle.name()),
+                None => root.join(&partition).join(handle.name()),
+            };
             let storage = crate::partition::resolve_storage_dir(&part_root);
             let report =
                 crate::partition::verify_partition_checksums_report(&storage, handle.schema())?;
@@ -3249,43 +3790,87 @@ mod stale_handle_tests {
 
     #[test]
     fn insert_select_ddl_race_serializes_on_target() {
+        // Deterministic synchronisation (#237): the old version slept
+        // a fixed 10 ms and hoped the INSERT thread had taken the
+        // target lock before DROP started; under FULL parallel load
+        // it had not. Now the insert-target pause fault point freezes
+        // the inserter with the target lock held, and the test polls
+        // lock state until DROP is provably queued behind it. The
+        // deadlines below are anti-hang bounds only; every wait ends
+        // on an observed state, never on elapsed time.
         let engine = Arc::new(Engine::in_memory());
         engine
-            .execute("CREATE TABLE src (id LONG, px DOUBLE)")
+            .execute("CREATE TABLE race237_src (id LONG, px DOUBLE)")
             .expect("src");
         engine
-            .execute("CREATE TABLE dst (id LONG, px DOUBLE)")
+            .execute("CREATE TABLE race237_dst (id LONG, px DOUBLE)")
             .expect("dst");
         let mut i = 0i64;
         while i < 300_000 {
             let end = (i + 1000).min(300_000);
             let vals: Vec<String> = (i..end).map(|j| format!("({j}, {j}.5)")).collect();
             engine
-                .execute(&format!("INSERT INTO src VALUES {}", vals.join(",")))
+                .execute(&format!(
+                    "INSERT INTO race237_src VALUES {}",
+                    vals.join(",")
+                ))
                 .expect("seed");
             i = end;
         }
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        // Release the paused inserter even if an assertion fires
+        // while it is frozen.
+        struct PauseGuard;
+        impl Drop for PauseGuard {
+            fn drop(&mut self) {
+                locks::release_insert_pause();
+            }
+        }
+        let _pause_guard = PauseGuard;
+        locks::arm_insert_pause_for("race237_dst");
         let insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let e2 = Arc::clone(&engine);
         let done2 = Arc::clone(&insert_done);
         let inserter = std::thread::spawn(move || {
-            let r = e2.execute("INSERT INTO dst SELECT id, px FROM src");
-            done2.store(true, std::sync::atomic::Ordering::SeqCst);
+            let r = e2.execute("INSERT INTO race237_dst SELECT id, px FROM race237_src");
+            done2.store(true, Ordering::SeqCst);
             r
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let saw_insert_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let e3 = Arc::clone(&engine);
-        let done3 = Arc::clone(&insert_done);
-        let saw3 = Arc::clone(&saw_insert_done);
-        let dropper = std::thread::spawn(move || {
-            let r = e3.execute("DROP TABLE dst");
-            saw3.store(
-                done3.load(std::sync::atomic::Ordering::SeqCst),
-                std::sync::atomic::Ordering::SeqCst,
+        // State 1: inserter frozen, target lock held.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !locks::insert_pause_reached() {
+            assert!(
+                Instant::now() < deadline,
+                "insert pause not reached (inserter never took the target lock)"
             );
-            r
-        });
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let e3 = Arc::clone(&engine);
+        let dropper = std::thread::spawn(move || e3.execute("DROP TABLE race237_dst"));
+        // State 2: DROP queued as a waiter behind the inserter.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let queued = engine.lock_rows().iter().any(|row| {
+                !row.granted
+                    && row.mode == locks::LockMode::AccessExclusive
+                    && row.table.eq_ignore_ascii_case("race237_dst")
+            });
+            if queued {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "DROP never queued behind the in-flight INSERT; rows={:?}",
+                engine.lock_rows()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !insert_done.load(Ordering::SeqCst),
+            "insert finished while paused with DROP queued"
+        );
+        locks::release_insert_pause();
         let ins = inserter.join().expect("insert thread");
         let ddl = dropper.join().expect("drop thread");
         assert!(
@@ -3299,13 +3884,18 @@ mod stale_handle_tests {
             "insert must complete against the pre-DDL table, got {ins:?}"
         );
         assert!(ddl.is_ok(), "drop must then apply cleanly, got {ddl:?}");
-        assert!(
-            saw_insert_done.load(std::sync::atomic::Ordering::SeqCst),
-            "DROP must wait behind the in-flight INSERT (DDL returned while insert still running)"
-        );
+        // No "saw insert done" flag: DROP acquires ACCESS EXCLUSIVE
+        // the instant the inserter releases ROW EXCLUSIVE at
+        // statement end, which can precede the inserter thread's
+        // post-`execute` flag store — that observation races even
+        // when serialization is perfect (seen under load). The
+        // proof is the state observed above: DROP was queued as an
+        // AccessExclusive waiter while the inserter was frozen
+        // mid-statement holding the target lock, and the insert
+        // then completed all rows against the pre-DROP table.
         assert!(
             matches!(
-                engine.execute("SELECT COUNT(*) FROM dst"),
+                engine.execute("SELECT COUNT(*) FROM race237_dst"),
                 Err(Error::TableNotFound(_))
             ),
             "dst stays dropped"

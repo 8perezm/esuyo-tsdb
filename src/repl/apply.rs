@@ -2153,9 +2153,23 @@ impl crate::Engine {
         let Some(state) = self.replication() else {
             return;
         };
+        // R1: a filesystem-wide `syncfs` flushes every dirty page; while
+        // a large tier MOVE is copying data that takes hundreds of ms
+        // and would stall this writer. Defer the throttled periodic
+        // checkpoint without consuming the claim slot; the next write
+        // after the move retries, and apply-time durability checkpoints
+        // (schema epochs, delete commit, vacuum) stay synchronous.
+        if self.tier_move_in_progress() {
+            return;
+        }
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
+        // Run the periodic checkpoint off the writer path: sample the
+        // applied seq, sync asynchronously, then certify at most that
+        // seq (records applied before the sample had their buffers
+        // flushed and are on disk before `syncfs` starts). Keeps a
+        // large dirty page cache from stalling an INSERT (R1).
         self.spawn_throttled_checkpoint(state);
     }
 
@@ -2167,6 +2181,9 @@ impl crate::Engine {
         let Some(state) = self.replication() else {
             return;
         };
+        if self.tier_move_in_progress() {
+            return;
+        }
         if self.root().is_none() || !state.claim_checkpoint_due() {
             return;
         }
@@ -4129,6 +4146,11 @@ impl crate::Engine {
         let root = self.root().ok_or_else(|| {
             Error::CorruptLog("DeleteCommit on an engine without a data directory".into())
         })?;
+        // N2: apply writes bitmap/pointer files directly into each
+        // touched partition. Hold tier write guards (ascending date)
+        // from before root resolution through the pointer flips so a
+        // concurrent MOVE cannot switch the tier under this apply.
+        let _tier_guards = self.tier_write_guards(partitions.iter().map(|p| p.date))?;
 
         // Validate EVERY partition before writing ANY file. The bitmap
         // bits are node-local physical positions, so a mismatch on one
@@ -4144,7 +4166,13 @@ impl crate::Engine {
         );
         let mut plans: Vec<ApplyPlan> = Vec::with_capacity(partitions.len());
         for part in partitions {
-            let part_root = root.join(part.date.to_string()).join(handle.name());
+            // H2: resolve the live tier location (partition may live
+            // in warm/cold) instead of hardcoding the hot root.
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(part.date),
+                None => crate::tiering::date_root_on_disk(root, part.date),
+            };
+            let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
                 let reason = format!(
@@ -4331,6 +4359,10 @@ impl crate::Engine {
         let root = self.root().ok_or_else(|| {
             Error::CorruptLog("UpdateCommit on an engine without a data directory".into())
         })?;
+        // N2: apply writes patch/pointer files directly into each
+        // touched partition; hold tier write guards through the flips
+        // so MOVE cannot switch tiers under this apply.
+        let _tier_guards = self.tier_write_guards(partitions.iter().map(|p| p.date))?;
 
         type UpdateApplyPlan = (
             crate::types::Date,
@@ -4341,7 +4373,13 @@ impl crate::Engine {
         );
         let mut plans: Vec<UpdateApplyPlan> = Vec::with_capacity(partitions.len());
         for part in partitions {
-            let part_root = root.join(part.date.to_string()).join(handle.name());
+            // H2: resolve the live tier location (partition may live
+            // in warm/cold) instead of hardcoding the hot root.
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(part.date),
+                None => crate::tiering::date_root_on_disk(root, part.date),
+            };
+            let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
             })?;
@@ -5502,6 +5540,33 @@ impl crate::Engine {
             ) {
                 Ok(()) => self.flush_replayed_symbols()?,
                 Err(e) => {
+                    // Superseded-append discard (#53): this Append was
+                    // written before an ALTER sequence whose final shape
+                    // coincidentally matches the record's positional
+                    // count/types (e.g. DROP a LONG column then ADD a
+                    // LONG column with a default), so the shape checks
+                    // passed but values differ by column identity. The
+                    // handle is already post-ALTER (`poison_skip`) and
+                    // the record is fully overlapping — its rows are on
+                    // disk in final converted form — so discarding loses
+                    // nothing, while failing would brick every restart.
+                    // Partial overlaps still fail/heal below (their tail
+                    // cannot be landed in the new shape), as do v1
+                    // records (no ALTER explains a divergence there).
+                    // This takes precedence over the F4 torn-tail heal
+                    // only in the fully-overlapping post-ALTER case,
+                    // where relanding the old-shape record under the new
+                    // schema would corrupt column identity; F4 still
+                    // governs v1 and partial-overlap torn tails.
+                    if poison_skip && fully_overlapping && matches!(e, Error::CorruptLog(_)) {
+                        eprintln!(
+                            "[repl] discarding superseded Append to {table:?} at {date} \
+                             start_row={start_row}: fully overlapping replay record \
+                             diverged from on-disk rows after ALTER ({e}); \
+                             {current} rows already on disk"
+                        );
+                        return Ok(None);
+                    }
                     // F4 (durability audit): startup replay refusing
                     // to boot on a torn column tail. The record is
                     // power-loss durable in the WAL but its column

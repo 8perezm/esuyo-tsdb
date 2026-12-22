@@ -271,6 +271,154 @@ fn future_disk_format_directory_cannot_be_read() {
     assert!(msg.contains("unsupported on-disk format"), "{msg}");
 }
 
+/// Issue #232: a tree whose rename pre-dates `name_epoch` records
+/// (simulated by stripping every epoch line) must survive an upgrade:
+/// the first writer open backfills a line for every live table from
+/// its catalog identity, so ordinary later DDL no longer turns the
+/// tree "mixed" and makes verify-data / the offline-backup pre-check
+/// falsely refuse the renamed table.
+#[test]
+fn epochless_renamed_tree_backfills_name_epochs_on_writer_open() {
+    use esuyo_tsdb::ops::backup_data_dir;
+    use esuyo_tsdb::{Engine, EngineOptions, ReplConfig, ReplState};
+
+    fn replicated_engine(root: &Path) -> Engine {
+        let cfg = ReplConfig {
+            node_id: "leader".to_string(),
+            initial_role: Some(esuyo_tsdb::repl::state::Role::Leader),
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+        let _ = state.set_role(esuyo_tsdb::repl::state::Role::Leader);
+        let opts = EngineOptions {
+            replication: Some(state),
+            ..Default::default()
+        };
+        Engine::open_with_options(root, opts).expect("replicated engine")
+    }
+    fn ok(engine: &Engine, sql: &str) {
+        engine
+            .execute(sql)
+            .unwrap_or_else(|e| panic!("statement failed: {sql}\nerror: {e}"));
+    }
+    fn epoch_lines(root: &Path) -> Vec<String> {
+        let text = fs::read_to_string(root.join(".repl_state")).expect("repl state");
+        text.lines()
+            .filter(|l| l.starts_with("name_epoch="))
+            .map(str::to_string)
+            .collect()
+    }
+    fn header_id(part: &Path) -> u64 {
+        let text = fs::read_to_string(part.join(".schema")).expect("schema");
+        text.lines()
+            .find_map(|l| l.strip_prefix("#table "))
+            .expect("#table line")
+            .trim()
+            .parse()
+            .expect("#table id")
+    }
+    fn verify_clean(root: &Path) -> bool {
+        let reports = esuyo_tsdb::verify_data_dir(root).expect("verify-data");
+        !reports.is_empty()
+            && reports.iter().all(|(_, r)| {
+                r.is_clean() && !r.meta_issues.iter().any(|i| i.contains("#table id"))
+            })
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    // Phase 1: product-made tree with a rename (writes epoch lines).
+    {
+        let engine = replicated_engine(&root);
+        ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+        );
+        ok(
+            &engine,
+            "CREATE TABLE keep (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO keep VALUES ('2026-12-11 10:00:00', 'K', 2.5, 2)",
+        );
+        ok(&engine, "ALTER TABLE t RENAME TO t2");
+    }
+    assert!(
+        epoch_lines(&root)
+            .iter()
+            .any(|l| l.starts_with("name_epoch=7432\t")),
+        "phase 1 must record t2's epoch line: {:?}",
+        epoch_lines(&root)
+    );
+    let t2_id = header_id(&root.join("1970.01.01/t2"));
+    // Simulate the pre-epoch tree: strip every name_epoch line.
+    {
+        let path = root.join(".repl_state");
+        let text = fs::read_to_string(&path).expect("state");
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with("name_epoch="))
+            .collect();
+        fs::write(&path, kept.join("\n") + "\n").expect("strip lines");
+    }
+    assert!(epoch_lines(&root).is_empty(), "lines stripped");
+    // Untouched pre-epoch tree: offline verify still rc=0 (fallback).
+    assert!(
+        verify_clean(&root),
+        "epoch-less tree must verify clean before upgrade"
+    );
+
+    // Phase 2: first writer open backfills every live table's line.
+    {
+        let engine = replicated_engine(&root);
+        let lines = epoch_lines(&root);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("name_epoch=7432\t0\t{t2_id}"))),
+            "t2 backfilled with its carried identity {t2_id}: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("name_epoch=6b656570\t")),
+            "keep backfilled too (6b656570 = hex for keep): {lines:?}"
+        );
+        // Ordinary post-upgrade work that used to trip the mixed tree.
+        ok(
+            &engine,
+            "CREATE TABLE fresh (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO fresh VALUES ('2026-12-12 10:00:00', 'F', 3.5, 3)",
+        );
+        ok(
+            &engine,
+            "INSERT INTO t2 VALUES ('2026-12-12 11:00:00', 'B', 4.5, 4)",
+        );
+    }
+    // Phase 3: reopen (backfill idempotent) and audit + backup clean.
+    let before = epoch_lines(&root);
+    {
+        let _engine = replicated_engine(&root);
+    }
+    let after = epoch_lines(&root);
+    assert_eq!(
+        before, after,
+        "second writer open must not rewrite epoch lines"
+    );
+    assert!(
+        verify_clean(&root),
+        "upgraded tree must verify clean after backfill + DDL"
+    );
+    backup_data_dir(&root, &dir.path().join("bak")).expect("offline backup of upgraded tree");
+    eprintln!("epoch backfill cases examined: N=1 strip/backfill/DDL/verify/backup cycle");
+}
+
 #[cfg(feature = "server")]
 #[test]
 fn replication_protocol_covers_layout_record_kinds() {

@@ -912,3 +912,211 @@ fn orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open() {
     );
     assert!(keep.exists(), "unrelated file swept");
 }
+
+/// Issue #210: a table that was renamed (and survives to backup
+/// time) must pass the offline backup pre-check, restore, verify
+/// clean in the restored tree, and reopen with its rows — the
+/// `#table` identity audit follows the table, not its current name.
+#[test]
+fn offline_backup_after_rename_restores_and_verifies() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).expect("create data dir");
+    {
+        let engine = Engine::open(&data).expect("open");
+        ok(&engine, CREATE);
+        ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.0, 1), \
+             ('2026-12-11 10:01:00', 'B', 2.0, 2), \
+             ('2026-12-12 10:00:00', 'A', 3.0, 3)",
+        );
+        ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        ok(&engine, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+        ok(&engine, "ALTER TABLE t RENAME TO t2");
+    }
+    wait_data_dir_unlocked(&data);
+
+    // verify-data on the renamed source tree is clean.
+    let reports = esuyo_tsdb::verify_data_dir(&data).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "renamed source must verify clean: {:?}",
+        reports
+            .iter()
+            .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+            .collect::<Vec<_>>()
+    );
+
+    let backup = tmp.path().join("backup");
+    backup_data_dir(&data, &backup).expect("offline backup of renamed table");
+    verify_backup(&backup).expect("verify backup");
+
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore");
+    let reports = esuyo_tsdb::verify_data_dir(&restored).expect("verify restored");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "restored renamed tree must verify clean"
+    );
+
+    let engine = Engine::open(&restored).expect("reopen restored");
+    let got = engine
+        .execute("SELECT qty, sym FROM t2 ORDER BY qty")
+        .expect("select renamed");
+    match got {
+        QueryResult::Rows(rs) => assert_eq!(
+            rs.to_text_rows(),
+            vec![
+                vec![Some("1".into()), Some("A".into())],
+                vec![Some("2".into()), Some("B".into())],
+                vec![Some("3".into()), Some("A".into())],
+            ]
+        ),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    eprintln!("offline-backup-after-rename cases examined: N=1 backup+restore+verify");
+}
+
+/// Issue #227: when a tree carries epoch evidence (some
+/// `name_epoch` line exists), a table whose own epoch line is
+/// missing or `0` must not fall back to accepting its single
+/// consistent partition id. A real rename into a name always
+/// persists a nonzero `name_epoch` line for it, so a foreign
+/// `#table` id there is damage: `verify-data` flags it and the
+/// offline-backup pre-check (same shared rule) refuses the tree.
+/// Crafted shapes mirror the reviewer's comparison cases 07
+/// (line for `a` removed, `b`'s kept) and 12 (`a`'s line zeroed).
+#[test]
+fn verify_data_flags_foreign_id_when_epoch_line_missing_or_zero() {
+    fn copy_dir_all(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).expect("mkdir copy");
+        for entry in fs::read_dir(src).expect("read copy src") {
+            let entry = entry.expect("copy entry");
+            let to = dst.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir_all(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), &to).expect("copy file");
+            }
+        }
+    }
+    fn table_id_of(part: &Path) -> u64 {
+        let text = fs::read_to_string(part.join(".schema")).expect("read .schema");
+        text.lines()
+            .find_map(|l| l.strip_prefix("#table "))
+            .expect("#table line")
+            .trim()
+            .parse::<u64>()
+            .expect("#table id parses")
+    }
+    fn set_table_id(part: &Path, id: u64) {
+        let path = part.join(".schema");
+        let text = fs::read_to_string(&path).expect("read .schema");
+        let out: Vec<String> = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("#table ") {
+                    format!("#table {id}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        fs::write(&path, out.join("\n") + "\n").expect("write .schema");
+    }
+    fn parts_of(root: &Path, table: &str) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(root)
+            .expect("read root")
+            .flatten()
+            .map(|e| e.path().join(table))
+            .filter(|p| p.join(".schema").exists())
+            .collect();
+        found.sort();
+        assert!(!found.is_empty(), "expected partitions for {table}");
+        found
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tpl = tmp.path().join("tpl");
+    {
+        let engine = Engine::open(&tpl).expect("open");
+        for tbl in ["a", "b"] {
+            ok(
+                &engine,
+                &format!("CREATE TABLE {tbl} (ts TIMESTAMP, sym SYMBOL, px DOUBLE, n LONG) CLUSTER BY (sym)"),
+            );
+            ok(
+                &engine,
+                &format!("INSERT INTO {tbl} VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1)"),
+            );
+        }
+    }
+    wait_data_dir_unlocked(&tpl);
+    // Baseline: the product-made tree verifies clean.
+    let reports = esuyo_tsdb::verify_data_dir(&tpl).expect("verify baseline");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "baseline tree must verify clean: {:?}",
+        reports
+            .iter()
+            .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+            .collect::<Vec<_>>()
+    );
+
+    // `61`/`62` are the hex encodings of "a"/"b".
+    for (case, zero_a_line) in [("07-missing-line", false), ("12-zero-line", true)] {
+        let root = tmp.path().join(case);
+        copy_dir_all(&tpl, &root);
+        let a_parts = parts_of(&root, "a");
+        let b_id = table_id_of(&parts_of(&root, "b")[0]);
+
+        // Ensure epoch evidence for `b` exists, then shape `a`'s
+        // line per the case (absent, or present-but-zero).
+        let state_path = root.join(".repl_state");
+        let mut text = fs::read_to_string(&state_path).unwrap_or_else(|_| {
+            "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=0\n\
+             synced_seq=0\nseal_synced_seq=0\nlast_write_seq=0\nacked_floor=0\nleader=\n\
+             needs_snapshot_seq=0\nneeds_snapshot_reason=\n"
+                .to_string()
+        });
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.starts_with("name_epoch=61\t"))
+            .map(str::to_string)
+            .collect();
+        if !lines.iter().any(|l| l.starts_with("name_epoch=62\t")) {
+            lines.push(format!("name_epoch=62\t9\t{b_id}"));
+        }
+        if zero_a_line {
+            lines.push("name_epoch=61\t9\t0".to_string());
+        }
+        text = lines.join("\n") + "\n";
+        fs::write(&state_path, text).expect("write .repl_state");
+
+        // Foreign id on every partition of `a` (uniformly flipped,
+        // like case 07/12's single kept partition).
+        let foreign = table_id_of(&a_parts[0]) + 99991;
+        for p in &a_parts {
+            set_table_id(p, foreign);
+        }
+
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify crafted");
+        let a_issues: Vec<String> = reports
+            .iter()
+            .filter(|(part, _)| part.ends_with("a"))
+            .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+            .collect();
+        assert!(
+            a_issues.iter().any(|i| i.contains("#table id")),
+            "case {case}: foreign #table id must be flagged on a: {a_issues:?}"
+        );
+        // The shared rule also refuses the offline backup.
+        assert!(
+            backup_data_dir(&root, &tmp.path().join(format!("{case}-bak"))).is_err(),
+            "case {case}: offline backup must refuse the flagged tree"
+        );
+        eprintln!("case {case}: foreign id {foreign} flagged, backup refused");
+    }
+    eprintln!("verify-data epoch-line cases examined: N=2 crafted trees (+ baseline)");
+}
