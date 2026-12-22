@@ -32,6 +32,7 @@ use super::record::{
 use super::state::Role;
 use crate::attributes::PartedIndex;
 use crate::error::{Error, Result};
+use crate::partition::Partition;
 use crate::sql::catalog::{Backend, MemColumn, TableHandle};
 use crate::types::{
     ColumnData, ColumnSlice, ColumnType, Date, INT_NULL, LONG_NULL, NUMERIC16_NULL, NUMERIC8_NULL,
@@ -167,6 +168,60 @@ fn replay_verify_clear_all() {
         }
     });
 }
+
+/// Fault-inject pause inside overlapping-prefix verification
+/// (#224): when armed, verification parks deterministically right
+/// after its sealed probe / snapshot acquisition and before it
+/// reads any stored row, so a test can land a background seal
+/// publish in exactly that window — no sleeps, no timing races.
+/// One-shot; a 60 s safety timeout keeps a wedged test from
+/// hanging the suite (mirrors the snapshot pause in
+/// `sql::catalog`).
+#[cfg(any(test, feature = "fault-inject"))]
+static OVERLAP_VERIFY_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OVERLAP_VERIFY_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static OVERLAP_VERIFY_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn arm_overlap_verify_pause() {
+    OVERLAP_VERIFY_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    OVERLAP_VERIFY_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    OVERLAP_VERIFY_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn overlap_verify_pause_reached() -> bool {
+    OVERLAP_VERIFY_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn release_overlap_verify_pause() {
+    OVERLAP_VERIFY_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn overlap_verify_pause_after_probe() {
+    if !OVERLAP_VERIFY_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    OVERLAP_VERIFY_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !OVERLAP_VERIFY_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    OVERLAP_VERIFY_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn overlap_verify_pause_after_probe() {}
 
 /// Fold one record kind into the APPLIED-proven physical row end
 /// per `(table, partition)` for
@@ -5664,6 +5719,11 @@ impl crate::Engine {
     ///   rows are all still present in the body segment they were
     ///   appended to.)
     ///
+    /// The probe and every stored-row read below use ONE pinned
+    /// snapshot of the partition (disk) or one read guard held
+    /// across both (mem), so a seal publish landing mid-verification
+    /// cannot mix a pre-seal probe with post-seal rows (#224).
+    ///
     /// Any mismatch is a divergent log: fail loudly with
     /// `CorruptLog` and do not advance `applied_seq` (the caller
     /// only advances it after apply succeeds).
@@ -5687,12 +5747,38 @@ impl crate::Engine {
             ))
         };
         let record_keys = record_row_keys(columns, &interned, 0..overlap)?;
-        if let Some((cluster_idx, pi)) = self.sealed_parted_index(handle, date)? {
+        if handle.is_in_memory() {
+            return self.verify_overlapping_prefix_mem(
+                handle,
+                date,
+                start_row,
+                overlap,
+                &record_keys,
+                &divergent,
+            );
+        }
+        // ONE pinned physical snapshot feeds both the sealed probe
+        // and every stored-row read below (#224). The previous code
+        // probed the parted index through one snapshot acquisition
+        // and read the stored rows through a second, independent
+        // one; a background seal publish landing between the two
+        // (Append records deliberately do not wait for a
+        // non-vacuum seal) mixed the pre-seal probe (`None`) with
+        // the post-seal reordered rows, false-diverging a
+        // legitimate replay with CorruptLog. A physical snapshot
+        // pins its generation (files, `.attrs` and parted metadata
+        // under the table lock), so probe and rows always describe
+        // the same generation whichever side of a publish this
+        // verification lands on.
+        let part = self.verify_partition_snapshot(handle, date)?;
+        let sealed = self.sealed_parted_index_in_partition(handle, &part)?;
+        overlap_verify_pause_after_probe();
+        if let Some((cluster_idx, pi)) = sealed {
             let body_rows = pi.body_rows();
             if body_rows > 0 && (body_rows as u64) > start_row {
-                return self.verify_sealed_overlap(
+                return self.verify_sealed_overlap_disk(
                     handle,
-                    date,
+                    &part,
                     start_row,
                     overlap,
                     &record_keys,
@@ -5703,7 +5789,7 @@ impl crate::Engine {
             }
         }
         let lo = start_row as usize;
-        let stored = self.stored_row_keys(handle, date, lo..lo + overlap)?;
+        let stored = Self::row_keys_from_partition(&part, handle.schema(), lo..lo + overlap)?;
         for i in 0..overlap {
             if stored[i] != record_keys[i] {
                 return Err(divergent(format!(
@@ -5715,6 +5801,153 @@ impl crate::Engine {
             }
         }
         Ok(())
+    }
+
+    /// In-memory arm of [`Self::verify_overlapping_prefix`]: one
+    /// partitions read guard covers the parted-index probe and
+    /// every row read. A mem seal permutes the columns and
+    /// publishes its parted index under the partitions write lock
+    /// (see `MemTable::seal_partition`), so the guard makes the
+    /// probe + reads atomic against a seal publish (#224).
+    fn verify_overlapping_prefix_mem<F: Fn(String) -> Error>(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+        start_row: u64,
+        overlap: usize,
+        record_keys: &[Vec<CellKey>],
+        divergent: &F,
+    ) -> Result<()> {
+        let guard = handle
+            .mem_guard()
+            .ok_or_else(|| Error::CorruptLog("internal: mem table without mem guard".into()))?;
+        let cols = guard.get(&date).ok_or_else(|| {
+            Error::CorruptLog(format!(
+                "internal: overlapping Append to absent mem partition {date}"
+            ))
+        })?;
+        let sealed = self.sealed_parted_index_mem(handle, date)?;
+        overlap_verify_pause_after_probe();
+        if let Some((cluster_idx, pi)) = sealed {
+            let body_rows = pi.body_rows();
+            if body_rows > 0 && (body_rows as u64) > start_row {
+                return self.verify_sealed_overlap_mem(
+                    handle,
+                    cols,
+                    start_row,
+                    overlap,
+                    record_keys,
+                    cluster_idx,
+                    &pi,
+                    divergent,
+                );
+            }
+        }
+        let lo = start_row as usize;
+        for (i, rec) in record_keys.iter().enumerate().take(overlap) {
+            let mut row = Vec::with_capacity(cols.len());
+            for col in cols.iter() {
+                row.push(mem_cell_key(col, lo + i)?);
+            }
+            if row != *rec {
+                return Err(divergent(format!(
+                    "record row {i} {:?} != stored row {} {:?}",
+                    rec,
+                    lo + i,
+                    row
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sealed probe for an in-memory table, mirroring
+    /// [`Self::sealed_parted_index_compute`]: only a configured
+    /// cluster column seals a mem partition.
+    fn sealed_parted_index_mem(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+    ) -> Result<Option<(usize, Arc<PartedIndex>)>> {
+        let Some(col) = handle.cluster_by() else {
+            return Ok(None);
+        };
+        let schema = handle.schema();
+        let Some(idx) = schema.iter().position(|c| c.name == col) else {
+            return Err(Error::CorruptLog(format!(
+                "cluster column {col:?} not in schema of {:?}",
+                handle.name()
+            )));
+        };
+        Ok(handle.parted_index_for(date)?.map(|pi| (idx, pi)))
+    }
+
+    /// The one physical snapshot a disk verification reads
+    /// (#224): in startup replay, the cached snapshot (invalidated
+    /// per-partition when an apply lands rows and wholesale at
+    /// non-append-only records); live, a fresh pinned physical
+    /// snapshot. Either way the returned partition is
+    /// generation-pinned for the whole verification.
+    fn verify_partition_snapshot(
+        &self,
+        handle: &Arc<TableHandle>,
+        date: Date,
+    ) -> Result<Arc<Partition>> {
+        if replay_verify_enabled() {
+            let key = replay_cache_key(handle, date);
+            return REPLAY_VERIFY_CACHE.with(|c| {
+                let mut guard = c.borrow_mut();
+                let map = guard.as_mut().expect("replay verify cache enabled");
+                if map.len() >= 32 && !map.contains_key(&key) {
+                    map.clear();
+                }
+                let entry = map.entry(key).or_insert(ReplayVerifyEntry {
+                    count: None,
+                    pi: None,
+                    snap: None,
+                });
+                if entry.snap.is_none() {
+                    entry.snap = Some(handle.disk_snapshot_physical(date)?);
+                }
+                Ok(Arc::clone(
+                    &entry.snap.as_ref().expect("snapshot just stored").partition,
+                ))
+            });
+        }
+        Ok(handle.disk_snapshot_physical(date)?.partition)
+    }
+
+    /// Sealed probe against ONE already-acquired partition
+    /// snapshot (#224), mirroring
+    /// [`Self::sealed_parted_index_compute`] but reading the
+    /// parted index from `part` itself — never a second snapshot
+    /// acquisition that a concurrent seal publish could straddle.
+    fn sealed_parted_index_in_partition(
+        &self,
+        handle: &Arc<TableHandle>,
+        part: &Partition,
+    ) -> Result<Option<(usize, Arc<PartedIndex>)>> {
+        let schema = handle.schema();
+        let idx_of = |name: &str| schema.iter().position(|c| c.name == name);
+        if let Some(col) = handle.cluster_by() {
+            let Some(idx) = idx_of(col) else {
+                return Err(Error::CorruptLog(format!(
+                    "cluster column {col:?} not in schema of {:?}",
+                    handle.name()
+                )));
+            };
+            return Ok(part.parted_index(col)?.map(|pi| (idx, pi)));
+        }
+        if let Some((col, pi)) = part.cluster_parted_index()? {
+            let Some(idx) = idx_of(&col) else {
+                return Err(Error::CorruptLog(format!(
+                    "cluster column {col:?} not in schema of {:?}",
+                    handle.name()
+                )));
+            };
+            return Ok(Some((idx, pi)));
+        }
+        Ok(None)
     }
 
     /// `(cluster column index, parted index)` for a sealed
@@ -5788,15 +6021,19 @@ impl crate::Engine {
         Ok(None)
     }
 
-    /// Sealed-prefix verification split at `body_rows`: the body
-    /// part goes to `verify_sealed_body`; the tail part (record rows
-    /// claiming positions `>= body_rows`) must match the stored tail
-    /// positionally, exactly like the unsealed branch.
+    /// Sealed-prefix verification split at `body_rows` (disk arm):
+    /// the body part goes to `verify_sealed_body`; the tail part
+    /// (record rows claiming positions `>= body_rows`) must match
+    /// the stored tail positionally, exactly like the unsealed
+    /// branch. Every read comes from the ONE pinned snapshot the
+    /// caller already probed (#224) — the sealed body being
+    /// verified may include rows appended earlier in this record,
+    /// which the physical snapshot includes.
     #[allow(clippy::too_many_arguments)]
-    fn verify_sealed_overlap<F: Fn(String) -> Error>(
+    fn verify_sealed_overlap_disk<F: Fn(String) -> Error>(
         &self,
         handle: &Arc<TableHandle>,
-        date: Date,
+        part: &Partition,
         start_row: u64,
         overlap: usize,
         record_keys: &[Vec<CellKey>],
@@ -5808,18 +6045,98 @@ impl crate::Engine {
         let start = start_row as usize;
         debug_assert!(start < body_rows);
         let body_overlap = overlap.min(body_rows - start);
+        let schema = handle.schema();
+        let slices: Vec<ColumnSlice<'_>> = schema
+            .iter()
+            .map(|def| part.column(&def.name))
+            .collect::<Result<Vec<_>>>()?;
+        let row_key = |r: usize| -> Result<Vec<CellKey>> {
+            let mut row = Vec::with_capacity(slices.len());
+            for slice in &slices {
+                row.push(slice_cell_key(slice, r)?);
+            }
+            Ok(row)
+        };
         if overlap > body_overlap {
-            let lo = body_rows;
-            let tail_len = overlap - body_overlap;
-            let stored = self.stored_row_keys(handle, date, lo..lo + tail_len)?;
             for (k, rec) in record_keys[body_overlap..].iter().enumerate() {
-                if stored[k] != *rec {
+                let stored = row_key(body_rows + k)?;
+                if stored != *rec {
                     return Err(divergent(format!(
                         "record row {} {:?} != stored tail row {} {:?}",
                         body_overlap + k,
                         rec,
-                        lo + k,
-                        stored[k]
+                        body_rows + k,
+                        stored
+                    )));
+                }
+            }
+        }
+        if body_overlap == 0 {
+            return Ok(());
+        }
+        let body_keys = &record_keys[..body_overlap];
+        let ts_idx = schema.iter().position(|c| c.is_timestamp_column());
+        let ts_at = |r: usize| -> Result<i64> {
+            match ts_idx {
+                Some(ti) => match slice_cell_key(&slices[ti], r)? {
+                    CellKey::Int(v) => Ok(v),
+                    other => Err(divergent(format!(
+                        "stored timestamp cell at row {r} is {other:?}, not an integer"
+                    ))),
+                },
+                None => Err(divergent(
+                    "internal: timestamp probe on a schema without a timestamp column".to_string(),
+                )),
+            }
+        };
+        self.verify_sealed_body(
+            body_keys,
+            &row_key,
+            &ts_at,
+            cluster_idx,
+            ts_idx,
+            pi,
+            divergent,
+        )
+    }
+
+    /// Sealed-prefix verification split at `body_rows` (mem arm):
+    /// like [`Self::verify_sealed_overlap_disk`] but reading the
+    /// caller's guard-held columns, so probe and rows stay atomic
+    /// against a mem seal publish (#224).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_sealed_overlap_mem<F: Fn(String) -> Error>(
+        &self,
+        handle: &Arc<TableHandle>,
+        cols: &[MemColumn],
+        start_row: u64,
+        overlap: usize,
+        record_keys: &[Vec<CellKey>],
+        cluster_idx: usize,
+        pi: &Arc<PartedIndex>,
+        divergent: &F,
+    ) -> Result<()> {
+        let body_rows = pi.body_rows();
+        let start = start_row as usize;
+        debug_assert!(start < body_rows);
+        let body_overlap = overlap.min(body_rows - start);
+        let row_key = |r: usize| -> Result<Vec<CellKey>> {
+            let mut row = Vec::with_capacity(cols.len());
+            for col in cols.iter() {
+                row.push(mem_cell_key(col, r)?);
+            }
+            Ok(row)
+        };
+        if overlap > body_overlap {
+            for (k, rec) in record_keys[body_overlap..].iter().enumerate() {
+                let stored = row_key(body_rows + k)?;
+                if stored != *rec {
+                    return Err(divergent(format!(
+                        "record row {} {:?} != stored tail row {} {:?}",
+                        body_overlap + k,
+                        rec,
+                        body_rows + k,
+                        stored
                     )));
                 }
             }
@@ -5829,85 +6146,28 @@ impl crate::Engine {
         }
         let body_keys = &record_keys[..body_overlap];
         let ts_idx = handle.schema().iter().position(|c| c.is_timestamp_column());
-        if handle.is_in_memory() {
-            let guard = handle
-                .mem_guard()
-                .ok_or_else(|| Error::CorruptLog("internal: mem table without mem guard".into()))?;
-            let cols = guard.get(&date).ok_or_else(|| {
-                Error::CorruptLog(format!(
-                    "internal: overlapping Append to absent mem partition {date}"
-                ))
-            })?;
-            let row_key = |r: usize| -> Result<Vec<CellKey>> {
-                let mut row = Vec::with_capacity(cols.len());
-                for col in cols.iter() {
-                    row.push(mem_cell_key(col, r)?);
-                }
-                Ok(row)
-            };
-            let ts_at = |r: usize| -> Result<i64> {
-                match ts_idx {
-                    Some(ti) => match mem_cell_key(&cols[ti], r)? {
-                        CellKey::Int(v) => Ok(v),
-                        other => Err(divergent(format!(
-                            "stored timestamp cell at row {r} is {other:?}, not an integer"
-                        ))),
-                    },
-                    None => Err(divergent(
-                        "internal: timestamp probe on a schema without a timestamp column"
-                            .to_string(),
-                    )),
-                }
-            };
-            self.verify_sealed_body(
-                body_keys,
-                &row_key,
-                &ts_at,
-                cluster_idx,
-                ts_idx,
-                pi,
-                divergent,
-            )
-        } else {
-            // Physical snapshot: the sealed body being verified may
-            // include rows appended earlier in this record.
-            let snap = handle.disk_snapshot_physical(date)?;
-            let slices: Vec<ColumnSlice<'_>> = handle
-                .schema()
-                .iter()
-                .map(|def| snap.partition.column(&def.name))
-                .collect::<Result<Vec<_>>>()?;
-            let row_key = |r: usize| -> Result<Vec<CellKey>> {
-                let mut row = Vec::with_capacity(slices.len());
-                for slice in &slices {
-                    row.push(slice_cell_key(slice, r)?);
-                }
-                Ok(row)
-            };
-            let ts_at = |r: usize| -> Result<i64> {
-                match ts_idx {
-                    Some(ti) => match slice_cell_key(&slices[ti], r)? {
-                        CellKey::Int(v) => Ok(v),
-                        other => Err(divergent(format!(
-                            "stored timestamp cell at row {r} is {other:?}, not an integer"
-                        ))),
-                    },
-                    None => Err(divergent(
-                        "internal: timestamp probe on a schema without a timestamp column"
-                            .to_string(),
-                    )),
-                }
-            };
-            self.verify_sealed_body(
-                body_keys,
-                &row_key,
-                &ts_at,
-                cluster_idx,
-                ts_idx,
-                pi,
-                divergent,
-            )
-        }
+        let ts_at = |r: usize| -> Result<i64> {
+            match ts_idx {
+                Some(ti) => match mem_cell_key(&cols[ti], r)? {
+                    CellKey::Int(v) => Ok(v),
+                    other => Err(divergent(format!(
+                        "stored timestamp cell at row {r} is {other:?}, not an integer"
+                    ))),
+                },
+                None => Err(divergent(
+                    "internal: timestamp probe on a schema without a timestamp column".to_string(),
+                )),
+            }
+        };
+        self.verify_sealed_body(
+            body_keys,
+            &row_key,
+            &ts_at,
+            cluster_idx,
+            ts_idx,
+            pi,
+            divergent,
+        )
     }
 
     /// Check that every record body row (the first `body_keys.len()`
@@ -6036,99 +6296,34 @@ impl crate::Engine {
         Ok(())
     }
 
-    /// Owned comparable keys for stored rows `range` of one
-    /// partition (disk mmap slices or in-memory columns). Symbol
-    /// cells compare by dictionary index — the record side was
-    /// interned through the same dictionary, so a healed dictionary
-    /// makes the indexes directly comparable.
-    fn stored_row_keys(
-        &self,
-        handle: &Arc<TableHandle>,
-        date: Date,
+    /// Owned comparable keys for stored rows `range` of one pinned
+    /// disk partition snapshot (#224). Symbol cells compare by
+    /// dictionary index — the record side was interned through the
+    /// same dictionary, so a healed dictionary makes the indexes
+    /// directly comparable. In startup replay the caller passes
+    /// the replay cache's snapshot (invalidated per-partition when
+    /// an apply lands rows and cleared wholesale at
+    /// non-append-only records; see the cache notes above), so the
+    /// snapshot is built once per unchanged partition and reused
+    /// across records.
+    fn row_keys_from_partition(
+        part: &Partition,
+        schema: &[crate::types::ColumnDef],
         range: Range<usize>,
     ) -> Result<Vec<Vec<CellKey>>> {
+        let slices: Vec<ColumnSlice<'_>> = schema
+            .iter()
+            .map(|def| part.column(&def.name))
+            .collect::<Result<Vec<_>>>()?;
         let mut out = Vec::with_capacity(range.end.saturating_sub(range.start));
-        if handle.is_in_memory() {
-            let guard = handle
-                .mem_guard()
-                .ok_or_else(|| Error::CorruptLog("internal: mem table without mem guard".into()))?;
-            let cols = guard.get(&date).ok_or_else(|| {
-                Error::CorruptLog(format!(
-                    "internal: overlapping Append to absent mem partition {date}"
-                ))
-            })?;
-            for r in range {
-                let mut row = Vec::with_capacity(cols.len());
-                for col in cols.iter() {
-                    row.push(mem_cell_key(col, r)?);
-                }
-                out.push(row);
+        for r in range {
+            let mut row = Vec::with_capacity(slices.len());
+            for slice in &slices {
+                row.push(slice_cell_key(slice, r)?);
             }
-        } else if replay_verify_enabled() {
-            return self.stored_row_keys_cached(handle, date, range);
-        } else {
-            // Physical snapshot: overlap rows may have been appended
-            // earlier in this same record (not yet published).
-            let snap = handle.disk_snapshot_physical(date)?;
-            let slices: Vec<ColumnSlice<'_>> = handle
-                .schema()
-                .iter()
-                .map(|def| snap.partition.column(&def.name))
-                .collect::<Result<Vec<_>>>()?;
-            for r in range {
-                let mut row = Vec::with_capacity(slices.len());
-                for slice in &slices {
-                    row.push(slice_cell_key(slice, r)?);
-                }
-                out.push(row);
-            }
+            out.push(row);
         }
         Ok(out)
-    }
-
-    /// Cached-snapshot variant of the disk branch of
-    /// [`Self::stored_row_keys`] for startup replay: the physical
-    /// snapshot is built once per unchanged partition and reused
-    /// across records (see the replay verify cache notes above).
-    /// Invalidated per-partition when an apply lands rows and
-    /// cleared wholesale at non-append-only records.
-    fn stored_row_keys_cached(
-        &self,
-        handle: &Arc<TableHandle>,
-        date: Date,
-        range: Range<usize>,
-    ) -> Result<Vec<Vec<CellKey>>> {
-        let key = replay_cache_key(handle, date);
-        REPLAY_VERIFY_CACHE.with(|c| {
-            let mut guard = c.borrow_mut();
-            let map = guard.as_mut().expect("replay verify cache enabled");
-            if map.len() >= 32 && !map.contains_key(&key) {
-                map.clear();
-            }
-            let entry = map.entry(key).or_insert(ReplayVerifyEntry {
-                count: None,
-                pi: None,
-                snap: None,
-            });
-            if entry.snap.is_none() {
-                entry.snap = Some(handle.disk_snapshot_physical(date)?);
-            }
-            let snap = entry.snap.as_ref().expect("snapshot just stored");
-            let slices: Vec<ColumnSlice<'_>> = handle
-                .schema()
-                .iter()
-                .map(|def| snap.partition.column(&def.name))
-                .collect::<Result<Vec<_>>>()?;
-            let mut out = Vec::with_capacity(range.end.saturating_sub(range.start));
-            for r in range {
-                let mut row = Vec::with_capacity(slices.len());
-                for slice in &slices {
-                    row.push(slice_cell_key(slice, r)?);
-                }
-                out.push(row);
-            }
-            Ok(out)
-        })
     }
 
     /// Append entry whose `LogGap` message matches the given apply error:
