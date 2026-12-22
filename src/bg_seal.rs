@@ -495,7 +495,6 @@ fn fence_vacuum(fence: &Fence) -> u64 {
         .map_or(0, |d| d.deleted_below(fence.rows) as u64)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn schedule(
     target: Target,
     engine_root: PathBuf,
@@ -719,7 +718,6 @@ pub(crate) fn schedule_handle_at(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn schedule_handle_inner(
     handle: Arc<crate::sql::catalog::TableHandle>,
     date: Date,

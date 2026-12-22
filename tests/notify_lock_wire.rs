@@ -2053,3 +2053,202 @@ async fn queued_notification_precedes_extended_parse_error() {
     drop(sender);
     handle.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// #247: forced writer-lane scan pool must not lose pg_notify
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_notify_forced_writer_simple_and_extended() {
+    // Deterministic #247 repro: forcing writer_active puts every
+    // SELECT chunk (including the one-row constant form) on the
+    // reserved writer scan pool, whose threads never saw the calling
+    // thread's notify hub. Simple protocol, extended protocol, and
+    // the per-row FROM form must all still deliver.
+    esuyo_tsdb::delete_sched::set_writer_active_forced_for_test(true);
+    let (addr, handle) = start_server(seeded_engine()).await;
+    let mut listener = raw_connect(addr).await;
+    raw_simple(&mut listener, "LISTEN c247w").await;
+
+    // Simple protocol, constant form.
+    let mut sender = raw_connect(addr).await;
+    let msgs = raw_simple(&mut sender, "SELECT pg_notify('c247w', 'simple247')").await;
+    assert!(error_code(&msgs).is_none(), "simple pg_notify: {msgs:?}");
+    expect_notification(&mut listener, "c247w", "simple247").await;
+
+    // Per-row form over a scan chunk.
+    let msgs = raw_simple(&mut sender, "SELECT pg_notify('c247w', sym) FROM t").await;
+    assert!(error_code(&msgs).is_none(), "per-row pg_notify: {msgs:?}");
+    expect_notification(&mut listener, "c247w", "AAPL").await;
+    expect_notification(&mut listener, "c247w", "MSFT").await;
+
+    // Extended protocol self-notification: C, A, Z in order.
+    let mut conn = raw_connect(addr).await;
+    raw_simple(&mut conn, "LISTEN c247w").await;
+    let mut wire = parse_frame("", "SELECT pg_notify('c247w', 'ext247')");
+    wire.extend(bind_frame("", ""));
+    wire.extend(execute_frame("", 0));
+    wire.extend(frame(b'S', &[]));
+    conn.write_all(&wire).await.expect("write extended");
+    let msgs = read_until_ready(&mut conn).await;
+    let kinds = msg_kinds(&msgs);
+    let pos = |k: u8| kinds.iter().position(|x| *x == k);
+    assert!(
+        pos(b'C').is_some() && pos(b'A').is_some() && pos(b'Z').is_some(),
+        "C/A/Z all present under forced writer: {kinds:?} {msgs:?}"
+    );
+    assert!(
+        pos(b'C').unwrap() < pos(b'A').unwrap() && pos(b'A').unwrap() < pos(b'Z').unwrap(),
+        "order must be C, A, Z: {kinds:?}"
+    );
+    assert_eq!(parse_notification(&msgs[pos(b'A').unwrap()].1).2, "ext247");
+
+    esuyo_tsdb::delete_sched::set_writer_active_forced_for_test(false);
+    drop(conn);
+    drop(listener);
+    drop(sender);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_notify_and_sequence_stress_forced_writer() {
+    // #247 stress: 8 writer sessions inserting while 8 notifier
+    // sessions run SELECT pg_notify / nextval / random() FROM t /
+    // currval (plus setseed/RAISE probes, unsupported in this engine
+    // and expected to error exactly as with the lane off), with the
+    // writer signal forced on. Every notification must arrive
+    // exactly once, to its own listener, in per-session order;
+    // sequence values must be gap-free across all sessions.
+    const SESSIONS: usize = 8;
+    const PER_SESSION: usize = 125;
+    const WRITER_INSERTS: usize = 40;
+
+    esuyo_tsdb::delete_sched::set_writer_active_forced_for_test(true);
+    let engine = seeded_engine();
+    engine
+        .execute("CREATE SEQUENCE stressseq247")
+        .expect("create stress sequence");
+    let (addr, handle) = start_server(engine).await;
+
+    let mut writer_joins = Vec::new();
+    let mut notifier_joins = Vec::new();
+    // 8 writer sessions.
+    for _ in 0..SESSIONS {
+        writer_joins.push(tokio::spawn(async move {
+            let mut stmts = 0usize;
+            let mut c = raw_connect(addr).await;
+            for _ in 0..WRITER_INSERTS {
+                let msgs = raw_simple(
+                    &mut c,
+                    "INSERT INTO t VALUES ('2026-12-11 10:02:00','NVDA',800.0,10)",
+                )
+                .await;
+                assert!(error_code(&msgs).is_none(), "writer insert: {msgs:?}");
+                stmts += 1;
+            }
+            stmts
+        }));
+    }
+    // 8 notifier sessions, each with its own listener connection.
+    for i in 0..SESSIONS {
+        notifier_joins.push(tokio::spawn(async move {
+            let chan = format!("f247s{i}");
+            let mut listener = raw_connect(addr).await;
+            raw_simple(&mut listener, &format!("LISTEN {chan}")).await;
+            let mut c = raw_connect(addr).await;
+            let mut stmts = 0usize;
+            let mut nextvals: Vec<i64> = Vec::new();
+            let mut unsupported = 0usize;
+            for j in 0..PER_SESSION {
+                let msgs = raw_simple(&mut c, &format!("SELECT pg_notify('{chan}', 'm{j}')")).await;
+                assert!(error_code(&msgs).is_none(), "pg_notify s{i} m{j}: {msgs:?}");
+                stmts += 1;
+                let msgs = raw_simple(&mut c, "SELECT nextval('stressseq247')").await;
+                assert!(error_code(&msgs).is_none(), "nextval s{i}: {msgs:?}");
+                let rows = data_rows(&msgs);
+                nextvals.push(rows[0][0].parse::<i64>().expect("nextval digits"));
+                stmts += 1;
+            }
+            // random() over a scan chunk: values in [0,1).
+            for _ in 0..5 {
+                let msgs = raw_simple(&mut c, "SELECT random() FROM t").await;
+                assert!(error_code(&msgs).is_none(), "random: {msgs:?}");
+                for row in data_rows(&msgs) {
+                    let v: f64 = row[0].parse().expect("random digits");
+                    assert!((0.0..1.0).contains(&v), "random in [0,1): {v}");
+                }
+                stmts += 1;
+            }
+            // currval must equal this session's last nextval.
+            let msgs = raw_simple(&mut c, "SELECT currval('stressseq247')").await;
+            assert!(error_code(&msgs).is_none(), "currval: {msgs:?}");
+            let cv: i64 = data_rows(&msgs)[0][0].parse().expect("currval digits");
+            assert_eq!(cv, *nextvals.last().expect("nextvals"), "session currval");
+            stmts += 1;
+            // Unsupported session functions error identically (lane on).
+            for sql in [
+                "SELECT setseed(0.5)",
+                "DO $$ BEGIN RAISE NOTICE 'x'; END $$",
+            ] {
+                let msgs = raw_simple(&mut c, sql).await;
+                assert!(error_code(&msgs).is_some(), "{sql} must error: {msgs:?}");
+                unsupported += 1;
+                stmts += 1;
+            }
+            // Collect every notification for THIS listener, in order.
+            let mut payloads: Vec<String> = Vec::new();
+            while payloads.len() < PER_SESSION {
+                let (kind, body) = read_msg_timeout(&mut listener, Duration::from_secs(15))
+                    .await
+                    .unwrap_or_else(|| panic!("listener s{i} timed out after {payloads:?}"));
+                if kind == b'A' {
+                    let (_, ch, pl) = parse_notification(&body);
+                    assert_eq!(ch, chan, "right listener channel");
+                    payloads.push(pl);
+                }
+            }
+            (stmts, nextvals, payloads, unsupported)
+        }));
+    }
+
+    let mut total_stmts = 0usize;
+    for j in writer_joins {
+        total_stmts += j.await.expect("writer task");
+    }
+    let mut all_next: Vec<i64> = Vec::new();
+    let mut unsupported_total = 0usize;
+    for j in notifier_joins {
+        let (stmts, nextvals, payloads, unsupported) = j.await.expect("notifier task");
+        total_stmts += stmts;
+        unsupported_total += unsupported;
+        all_next.extend(nextvals);
+        let expected: Vec<String> = (0..PER_SESSION).map(|k| format!("m{k}")).collect();
+        assert_eq!(
+            payloads, expected,
+            "exactly-once, in-order delivery to the right listener"
+        );
+    }
+    esuyo_tsdb::delete_sched::set_writer_active_forced_for_test(false);
+
+    all_next.sort_unstable();
+    let expected_next: Vec<i64> = (1..=(SESSIONS * PER_SESSION) as i64).collect();
+    assert_eq!(
+        all_next, expected_next,
+        "sequence values gap-free and duplicate-free across sessions"
+    );
+    assert_eq!(
+        unsupported_total,
+        SESSIONS * 2,
+        "setseed+RAISE probes per session"
+    );
+    assert!(
+        total_stmts >= 2_000,
+        "stress must examine N>=2000 statements, got {total_stmts}"
+    );
+    eprintln!(
+        "FORCED247_STRESS N_stmts={total_stmts} notifications={} nextvals={} unsupported={unsupported_total}",
+        SESSIONS * PER_SESSION,
+        all_next.len()
+    );
+    handle.shutdown().await;
+}

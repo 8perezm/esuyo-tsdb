@@ -8,10 +8,6 @@
 //! failure — parse error, cancel, disconnect — discards every
 //! landed row and reports the error.
 
-// ErrorInfo is pgwire's (large) error type, returned by value all
-// over the PG layer (see the per-function allows in `pg::mod`).
-#![allow(clippy::result_large_err)]
-
 use pgwire::error::ErrorInfo;
 
 use crate::decimal::Decimal;
@@ -1027,7 +1023,6 @@ pub(crate) struct BinaryParser {
 }
 
 impl CopyInState {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         engine: Arc<crate::Engine>,
         spec: CopySpec,
@@ -1626,13 +1621,23 @@ fn push_row_fields(state: &mut CopyInState, fields: &mut [RawScalar<'_>]) -> Res
 
 // --- text -------------------------------------------------------------------
 
-fn unescape_text_field(field: &str) -> String {
-    // Index-based scan over chars: `\x`/`\u`/`\U`/octal escapes peek
+/// Unescape one raw text field; the bool reports whether a `\.`
+/// token was consumed (an embedded end-of-copy marker, which the
+/// caller rejects — PostgreSQL 22P04).
+fn unescape_text_field(field: &str) -> (String, bool) {
+    // Index-based scan over chars: `\x`/octal escapes peek
     // at following characters WITHOUT consuming a non-digit terminator
     // (it must be reprocessed normally — it may itself start an
     // escape). Consuming it was a Phase 7b fuzz find.
+    // PostgreSQL 18.7 semantics (probed on the oracle): `\b \f \n \r
+    // \t \v \\` are the letter escapes, `\xHH` takes 1-2 hex digits
+    // (with no hex digit at all, `\x` is just `x`), `\NNN` takes up
+    // to 3 octal digits, and a backslash before any other character
+    // yields that character literally — so `\u` is `u` and `\U` is
+    // `U`, not a unicode escape.
     let chars: Vec<char> = field.chars().collect();
     let mut out = String::with_capacity(field.len());
+    let mut dot_marker = false;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -1654,23 +1659,29 @@ fn unescape_text_field(field: &str) -> String {
             't' => out.push('\t'),
             'v' => out.push('\u{b}'),
             '\\' => out.push('\\'),
-            'x' | 'u' | 'U' => {
-                let max_digits = match e {
-                    'x' => 2,
-                    'u' => 4,
-                    _ => 8,
-                };
+            '.' => {
+                dot_marker = true;
+                out.push('.');
+            }
+            'x' => {
                 let mut val: u32 = 0;
-                for _ in 0..max_digits {
+                let mut digits = 0usize;
+                for _ in 0..2 {
                     match chars.get(i).copied().and_then(|c| c.to_digit(16)) {
                         Some(d) => {
                             val = val * 16 + d;
                             i += 1;
+                            digits += 1;
                         }
                         None => break,
                     }
                 }
-                out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+                if digits == 0 {
+                    // PostgreSQL: `\x` with no hex digit is a literal `x`.
+                    out.push('x');
+                } else {
+                    out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+                }
             }
             c @ '0'..='7' => {
                 let mut val: u32 = c as u32 - '0' as u32;
@@ -1688,12 +1699,150 @@ fn unescape_text_field(field: &str) -> String {
             other => out.push(other),
         }
     }
-    out
+    (out, dot_marker)
 }
 
+/// Number of consecutive backslashes at the end of `s`.
+fn trailing_backslashes(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut n = 0usize;
+    while n < b.len() && b[b.len() - 1 - n] == b'\\' {
+        n += 1;
+    }
+    n
+}
+
+/// Split a text-format COPY line into raw (still-escaped) fields,
+/// also reporting whether the line carries an embedded `\.`
+/// end-of-copy marker token (see [`contains_embedded_dot_marker`]).
+///
+/// A plain `split(delim)` is wrong when a field contains an escaped
+/// delimiter (`\<TAB>` in legacy output our own encoder used to
+/// emit, or `\|` under a custom delimiter): PostgreSQL scans
+/// escapes while looking for delimiters, so the character after a
+/// backslash — and the digits of a `\xHH` or `\NNN` escape — can
+/// never be a delimiter. But the escape-aware scan is only needed
+/// when an escaped delimiter (or, for a hex-digit delimiter, an
+/// escape digit equal to it) actually occurs; the common cases
+/// keep the plain fast split, and the marker scan runs only when
+/// the bytes `\.` occur at all. Both pre-checks ride on memchr
+/// substring search, so a typical COPY FROM line pays no per-char
+/// scan beyond what the pre-existing unescape already did.
+fn split_text_fields(text: &str, delim: char) -> (Vec<&str>, bool) {
+    if !text.contains('\\') {
+        return (text.split(delim).collect(), false);
+    }
+    let marker = text.contains("\\.") && contains_embedded_dot_marker(text);
+    let needs_escaped_scan = !delim.is_ascii()
+        || delim.is_ascii_hexdigit()
+        || text
+            .match_indices('\\')
+            .any(|(i, _)| text[i + 1..].starts_with(delim));
+    if !needs_escaped_scan {
+        return (text.split(delim).collect(), marker);
+    }
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                None => break,
+                Some((_, 'x')) => {
+                    for _ in 0..2 {
+                        match chars.peek() {
+                            Some((_, h)) if h.is_ascii_hexdigit() => {
+                                chars.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                Some((_, e @ '0'..='7')) => {
+                    let _ = e;
+                    for _ in 0..2 {
+                        match chars.peek() {
+                            Some((_, d)) if ('0'..='7').contains(d) => {
+                                chars.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        } else if c == delim {
+            fields.push(&text[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    fields.push(&text[start..]);
+    (fields, marker)
+}
+
+/// True when the line contains a `\.` escape token. PostgreSQL
+/// rejects such a line (`end-of-copy marker is not alone on its
+/// line`, 22P04) unless the whole line is the marker, which
+/// `process_text_line` handles before this is consulted. The scan
+/// is escape-aware: `\\.` (escaped backslash, then a dot) and hex /
+/// octal escapes that decode to a backslash or dot are ordinary
+/// field content, exactly as in PostgreSQL.
+fn contains_embedded_dot_marker(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            None => break,
+            Some('.') => return true,
+            Some('x') => {
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(h) if h.is_ascii_hexdigit() => {
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            Some('0'..='7') => {
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(d) if ('0'..='7').contains(d) => {
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// True when a physical line ends with an odd run of backslashes:
+/// the final backslash escapes the LF, so PostgreSQL continues the
+/// logical line on the next physical line (the escaped LF becomes
+/// field content). An even run is escaped backslashes and the LF
+/// terminates the line.
+fn line_ends_with_escaped_lf(line: &[u8]) -> bool {
+    let mut run = 0usize;
+    while run < line.len() && line[line.len() - 1 - run] == b'\\' {
+        run += 1;
+    }
+    run % 2 == 1
+}
+
+/// `has_backslash` is the caller's `memchr(b'\\', line)` verdict:
+/// when false the line cannot contain any escape, an escaped
+/// delimiter or an embedded `\.` marker, so it takes the plain
+/// pre-#217 split path with no per-field tests at all.
 fn process_text_line<'a>(
     state: &mut CopyInState,
     line: &'a [u8],
+    has_backslash: bool,
     header_pending: &mut bool,
     finished: &mut bool,
     scratch: &mut Vec<RawScalar<'a>>,
@@ -1720,11 +1869,17 @@ fn process_text_line<'a>(
             let delim = state.spec.delimiter.chars().next().unwrap_or('\t');
             let null_str = state.spec.null_str.as_str();
             let mut fields: Vec<Option<String>> = Vec::new();
-            for field in text.split(delim) {
+            let (raw_fields, dot_marker) = split_text_fields(text, delim);
+            if dot_marker {
+                return Err(copy_parse_err(
+                    "end-of-copy marker is not alone on its line",
+                ));
+            }
+            for field in raw_fields {
                 if field == null_str {
                     fields.push(None);
                 } else if field.contains('\\') {
-                    let unescaped = unescape_text_field(field);
+                    let (unescaped, _) = unescape_text_field(field);
                     if unescaped.contains('\0') {
                         return Err(nul_err());
                     }
@@ -1741,17 +1896,77 @@ fn process_text_line<'a>(
     let delim = state.spec.delimiter.chars().next().unwrap_or('\t');
     let null_str = state.spec.null_str.as_str();
     scratch.clear();
-    for field in text.split(delim) {
-        if field == null_str {
-            scratch.push(RawScalar::Null);
-        } else if field.contains('\\') {
-            let unescaped = unescape_text_field(field);
-            if unescaped.contains('\0') {
-                return Err(nul_err());
+    if !has_backslash {
+        // The common case, exactly the pre-#217 path: plain split,
+        // no allocation, no per-field escape tests. The caller's
+        // memchr verdict guarantees no field here can contain a
+        // backslash, so the old per-field `contains('\\')` check
+        // would always be false.
+        for field in text.split(delim) {
+            if field == null_str {
+                scratch.push(RawScalar::Null);
+            } else {
+                scratch.push(RawScalar::Text(field));
             }
-            scratch.push(RawScalar::OwnedText(unescaped));
-        } else {
-            scratch.push(RawScalar::Text(field));
+        }
+        return push_row_fields(state, scratch);
+    }
+    // Escape-aware path (only lines containing a backslash): plain
+    // split first, redoing with the escape-aware splitter only if
+    // an escaped delimiter actually occurs.
+    // An escaped delimiter shows up as a field boundary preceded by
+    // an odd run of backslashes (the last one escapes the delimiter
+    // that plain split cut at); only then is the line re-split with
+    // the escape-aware splitter. A hex-digit delimiter can also
+    // hide inside `\xHH` digits, so it always takes the slow path.
+    // The embedded-marker check rides on the unescape the fast path
+    // already performs, so no extra scan is paid per line.
+    let mut escaped_delim = delim.is_ascii_hexdigit();
+    if !escaped_delim {
+        let mut iter = text.split(delim).peekable();
+        while let Some(field) = iter.next() {
+            if iter.peek().is_some() && trailing_backslashes(field) % 2 == 1 {
+                escaped_delim = true;
+                break;
+            }
+            if field == null_str {
+                scratch.push(RawScalar::Null);
+            } else if field.contains('\\') {
+                let (unescaped, dot_marker) = unescape_text_field(field);
+                if dot_marker {
+                    return Err(copy_parse_err(
+                        "end-of-copy marker is not alone on its line",
+                    ));
+                }
+                if unescaped.contains('\0') {
+                    return Err(nul_err());
+                }
+                scratch.push(RawScalar::OwnedText(unescaped));
+            } else {
+                scratch.push(RawScalar::Text(field));
+            }
+        }
+    }
+    if escaped_delim {
+        scratch.clear();
+        let (raw_fields, dot_marker) = split_text_fields(text, delim);
+        if dot_marker {
+            return Err(copy_parse_err(
+                "end-of-copy marker is not alone on its line",
+            ));
+        }
+        for field in raw_fields {
+            if field == null_str {
+                scratch.push(RawScalar::Null);
+            } else if field.contains('\\') {
+                let (unescaped, _) = unescape_text_field(field);
+                if unescaped.contains('\0') {
+                    return Err(nul_err());
+                }
+                scratch.push(RawScalar::OwnedText(unescaped));
+            } else {
+                scratch.push(RawScalar::Text(field));
+            }
         }
     }
     push_row_fields(state, scratch)
@@ -1773,7 +1988,19 @@ impl TextParser {
         // trailing partial line is buffered.
         if self.pending.is_empty() {
             let mut start = 0usize;
-            while let Some(rel) = data[start..].iter().position(|b| *b == b'\n') {
+            // A physical line ending in an escaped LF continues on
+            // the next physical line (PostgreSQL reads one logical
+            // line); `logical` accumulates its segments joined by
+            // the escaped LF bytes, only for such lines.
+            let mut logical: Vec<u8> = Vec::new();
+            let mut continuing = false;
+            // Whole-chunk hoist: one memchr over the receive buffer
+            // decides whether ANY line below can need the
+            // escape-aware path or a continuation test. A
+            // backslash-free chunk (the typical finance load) then
+            // splits with zero extra work per line.
+            let chunk_has_backslash = memchr::memchr(b'\\', data).is_some();
+            while let Some(rel) = memchr::memchr(b'\n', &data[start..]) {
                 let pos = start + rel;
                 if pos - start > MAX_INCOMPLETE_COPY_BYTES {
                     return Err(copy_too_large_err("text line"));
@@ -1782,15 +2009,57 @@ impl TextParser {
                 if line_end > start && data[line_end - 1] == b'\r' {
                     line_end -= 1;
                 }
-                let result = process_text_line(
-                    state,
-                    &data[start..line_end],
-                    &mut self.header_pending,
-                    &mut self.finished,
-                    &mut scratch,
-                );
+                let seg = &data[start..line_end];
                 start = pos + 1;
-                result?;
+                // One memchr decides this line's path, and only in a
+                // mixed chunk (short-circuit: no scan at all when
+                // the chunk is backslash-free or a continuation is
+                // already being accumulated).
+                let seg_has_backslash =
+                    !continuing && chunk_has_backslash && memchr::memchr(b'\\', seg).is_some();
+                if continuing {
+                    logical.extend_from_slice(seg);
+                    if line_ends_with_escaped_lf(seg) {
+                        logical.push(b'\n');
+                        if logical.len() > MAX_INCOMPLETE_COPY_BYTES {
+                            return Err(copy_too_large_err("text line"));
+                        }
+                        continue;
+                    }
+                    continuing = false;
+                    // A scratch scoped to this call: the shared
+                    // `scratch` would keep `logical` borrowed across
+                    // iterations and block its reuse below.
+                    let result = {
+                        let mut fresh: Vec<RawScalar<'_>> =
+                            Vec::with_capacity(state.target_defs.len());
+                        process_text_line(
+                            state,
+                            &logical,
+                            true,
+                            &mut self.header_pending,
+                            &mut self.finished,
+                            &mut fresh,
+                        )
+                    };
+                    logical.clear();
+                    result?;
+                } else if seg_has_backslash && line_ends_with_escaped_lf(seg) {
+                    logical.extend_from_slice(seg);
+                    logical.push(b'\n');
+                    continuing = true;
+                    continue;
+                } else {
+                    let result = process_text_line(
+                        state,
+                        seg,
+                        seg_has_backslash,
+                        &mut self.header_pending,
+                        &mut self.finished,
+                        &mut scratch,
+                    );
+                    result?;
+                }
                 if self.finished {
                     return if start < data.len() {
                         Err(after_eof_err())
@@ -1798,6 +2067,9 @@ impl TextParser {
                         Ok(())
                     };
                 }
+            }
+            if continuing {
+                self.pending.extend_from_slice(&logical);
             }
             self.pending.extend_from_slice(&data[start..]);
             if self.pending.len() > MAX_INCOMPLETE_COPY_BYTES {
@@ -1808,25 +2080,43 @@ impl TextParser {
         }
         self.pending.extend_from_slice(data);
         let mut start = 0usize;
-        while let Some(rel) = self.pending[start..].iter().position(|b| *b == b'\n') {
+        // Start of the current logical line: a physical line ending
+        // in an escaped LF does not complete it (see the fast path).
+        let mut logical_start = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &self.pending[start..]) {
             let pos = start + rel;
-            if pos - start > MAX_INCOMPLETE_COPY_BYTES {
+            if pos - logical_start > MAX_INCOMPLETE_COPY_BYTES {
                 self.pending.clear();
                 return Err(copy_too_large_err("text line"));
             }
             let mut line_end = pos;
-            if line_end > start && self.pending[line_end - 1] == b'\r' {
+            if line_end > logical_start && self.pending[line_end - 1] == b'\r' {
                 line_end -= 1;
+            }
+            start = pos + 1;
+            // One memchr over the logical line: no backslash means
+            // no continuation is possible and the plain split path
+            // applies (see process_text_line).
+            let seg_has_backslash =
+                memchr::memchr(b'\\', &self.pending[logical_start..line_end]).is_some();
+            if seg_has_backslash
+                && line_ends_with_escaped_lf(&self.pending[logical_start..line_end])
+            {
+                // The segment check above uses the whole logical
+                // line so far; its tail is this physical line, so
+                // an odd trailing run still means continuation.
+                continue;
             }
             let result = process_text_line(
                 state,
-                &self.pending[start..line_end],
+                &self.pending[logical_start..line_end],
+                seg_has_backslash,
                 &mut self.header_pending,
                 &mut self.finished,
                 &mut scratch,
             );
-            start = pos + 1;
             result?;
+            logical_start = start;
             if self.finished {
                 // `\.` seen: anything already buffered past it (in
                 // this same CopyData) is data after EOF.
@@ -1835,8 +2125,8 @@ impl TextParser {
                 return if extra { Err(after_eof_err()) } else { Ok(()) };
             }
         }
-        if start > 0 {
-            self.pending.drain(..start);
+        if logical_start > 0 {
+            self.pending.drain(..logical_start);
         }
         if self.pending.len() > MAX_INCOMPLETE_COPY_BYTES {
             self.pending.clear();
@@ -1862,9 +2152,11 @@ impl TextParser {
             line.pop();
         }
         let mut scratch: Vec<RawScalar<'_>> = Vec::with_capacity(state.target_defs.len());
+        let has_backslash = memchr::memchr(b'\\', &line).is_some();
         process_text_line(
             state,
             &line,
+            has_backslash,
             &mut self.header_pending,
             &mut self.finished,
             &mut scratch,
@@ -2620,11 +2912,21 @@ impl BinaryParser {
 // ---------------------------------------------------------------------------
 
 fn escape_text_value(out: &mut String, text: &str, delim: char) {
+    // PostgreSQL 18.7 `CopyAttributeOutText` (probed on the oracle):
+    // `\b \f \n \r \t \v \\` get letter escapes, the delimiter gets a
+    // backslash prefix, and every other character — including the
+    // remaining ASCII controls — is emitted raw. The letter escapes
+    // take precedence over the delimiter rule, so a TAB value is
+    // `\t` (backslash + `t`), never backslash + a literal TAB.
     for c in text.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{b}' => out.push_str("\\v"),
             c if c == delim => {
                 out.push('\\');
                 out.push(c);
@@ -3065,8 +3367,12 @@ fn escape_text_bytes(out: &mut Vec<u8>, text: &str, delim: char) {
     for c in text.chars() {
         match c {
             '\\' => out.extend_from_slice(b"\\\\"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
             '\n' => out.extend_from_slice(b"\\n"),
             '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            '\u{b}' => out.extend_from_slice(b"\\v"),
             c if c == delim => {
                 out.push(b'\\');
                 push_char_bytes(out, c);
@@ -3867,7 +4173,9 @@ mod tests {
     fn text_escapes_nulls_and_terminator() {
         let engine = fuzz_engine();
         let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
-        // \x41 = 'A', \101 octal = 'A', \u0041 = 'A'; \N null px.
+        // \x41 = 'A', \101 octal = 'A'; PostgreSQL has no \u escape
+        // in COPY text — `\u` is a literal `u` (probed on PG 18.7),
+        // so \u0041 decodes to "u0041". \N is a null px.
         state.feed(
             &engine,
             b"2026-12-11 10:00:00\t\\x41\\101\\u0041\t\\N\t7\n2026-12-11 10:00:01\tMSFT\t2.5\t8\n\\.\n",
@@ -3878,7 +4186,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                vec![Some("AAA".into()), None, Some("7".into())],
+                vec![Some("AAu0041".into()), None, Some("7".into())],
                 vec![Some("MSFT".into()), Some("2.5".into()), Some("8".into())],
             ]
         );
@@ -3895,6 +4203,138 @@ mod tests {
         assert_eq!(err.code, "22P04", "{err:?}");
         assert!(err.message.contains("after EOF"), "{err:?}");
         assert_eq!(row_count(&engine, "fuzz_t"), 2);
+    }
+
+    #[test]
+    fn text_decoder_escape_classes_match_postgres() {
+        // Every escape class PostgreSQL 18.7 accepts in COPY text
+        // (probed on the oracle), plus #217's regression input: a
+        // backslash followed by a literal TAB (the old encoder's
+        // output) must decode to a TAB inside the field, not split
+        // the field there.
+        let engine = fuzz_engine();
+        let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        state.feed(
+            &engine,
+            b"2026-12-11 10:00:00\t\\b\\f\\n\\r\\t\\v\\\\\t1.5\t1\n\
+              2026-12-11 10:00:01\t\\x41\\x4\\101\\07\t2.5\t2\n\
+              2026-12-11 10:00:02\t\\xZZ\t3.5\t3\n\
+              2026-12-11 10:00:03\t\\q\\8\\9\\'\\\"\t4.5\t4\n\
+              2026-12-11 10:00:04\ta\\\tb\t5.5\t5\n\
+              2026-12-11 10:00:05\t\\\\N\t6.5\t6\n\
+              2026-12-11 10:00:06\ta\\\\\t7.5\t7\n\\.\n",
+        );
+        assert_eq!(state.finish(&engine), 7);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT sym FROM fuzz_t ORDER BY qty");
+        let syms: Vec<Option<String>> = rows.into_iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            syms,
+            vec![
+                Some("\u{8}\u{c}\n\r\t\u{b}\\".to_string()),
+                Some("A\u{4}A\u{7}".to_string()),
+                Some("xZZ".to_string()),
+                Some("q89'\"".to_string()),
+                Some("a\tb".to_string()),
+                Some("\\N".to_string()),
+                Some("a\\".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_decoder_escaped_custom_delimiter() {
+        // With DELIMITER '|', `\|` is field content (never a split),
+        // including at the very end of a field.
+        let engine = fuzz_engine();
+        let mut state = make_state(
+            engine.clone(),
+            "COPY fuzz_t FROM STDIN WITH (FORMAT text, DELIMITER '|')",
+            100,
+        );
+        state.feed(
+            &engine,
+            b"2026-12-11 10:10:00|a\\|b|1.5|1\n\
+              2026-12-11 10:10:01|end\\||2.5|2\n\
+              2026-12-11 10:10:02|a\\tb\\|c|3.5|3\n\\.\n",
+        );
+        assert_eq!(state.finish(&engine), 3);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT sym FROM fuzz_t ORDER BY qty");
+        let syms: Vec<Option<String>> = rows.into_iter().map(|r| r[0].clone()).collect();
+        assert_eq!(
+            syms,
+            vec![
+                Some("a|b".to_string()),
+                Some("end|".to_string()),
+                Some("a\tb|c".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_continuation_line_and_embedded_dot_marker() {
+        // PostgreSQL: a backslash before the LF escapes it, joining
+        // the next physical line into one logical line whose field
+        // contains the LF. Split across feed chunks to exercise the
+        // buffered path too.
+        let engine = fuzz_engine();
+        let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        state.feed(&engine, b"2026-12-11 10:20:00\ta\\\n");
+        state.feed(&engine, b"b\t1.5\t1\n\\.\n");
+        assert_eq!(state.finish(&engine), 1);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let rows = text_rows(&engine, "SELECT sym FROM fuzz_t");
+        assert_eq!(rows, vec![vec![Some("a\nb".to_string())]]);
+
+        // An embedded `\.` is a protocol error (22P04), as in
+        // PostgreSQL, and the whole COPY is discarded. `\\.` (an
+        // escaped backslash before a dot) is ordinary content.
+        let mut bad = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        bad.feed(&engine, b"2026-12-11 10:20:01\ta\\.b\t1.5\t2\n\\.\n");
+        assert_eq!(bad.finish(&engine), 0);
+        let err = bad.error.as_ref().expect("embedded-marker error");
+        assert_eq!(err.code, "22P04", "{err:?}");
+        assert!(
+            err.message.contains("end-of-copy marker is not alone"),
+            "{err:?}"
+        );
+        assert_eq!(row_count(&engine, "fuzz_t"), 1);
+
+        let mut ok = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        ok.feed(&engine, b"2026-12-11 10:20:02\t\\\\.\t1.5\t3\n\\.\n");
+        assert_eq!(ok.finish(&engine), 1);
+        assert!(ok.error.is_none(), "{:?}", ok.error);
+        let rows = text_rows(&engine, "SELECT sym FROM fuzz_t WHERE qty = 3");
+        assert_eq!(rows, vec![vec![Some("\\.".to_string())]]);
+    }
+
+    #[test]
+    fn text_encoder_matches_postgres_escape_table() {
+        // PG 18.7: \b \f \n \r \t \v \\ and \<delim> are escaped;
+        // every other ASCII control (and DEL) is emitted raw.
+        let value = "\u{8}\t\n\u{b}\u{c}\r\\\u{1}\u{7f}|";
+        let mut s = String::new();
+        escape_text_value(&mut s, value, '\t');
+        assert_eq!(s, "\\b\\t\\n\\v\\f\\r\\\\\u{1}\u{7f}|");
+        let mut b = Vec::new();
+        escape_text_bytes(&mut b, value, '\t');
+        assert_eq!(b, s.as_bytes());
+        let mut s = String::new();
+        escape_text_value(&mut s, value, '|');
+        assert_eq!(s, "\\b\\t\\n\\v\\f\\r\\\\\u{1}\u{7f}\\|");
+        let mut b = Vec::new();
+        escape_text_bytes(&mut b, value, '|');
+        assert_eq!(b, s.as_bytes());
+        for c in (1u8..32).chain([127]) {
+            if matches!(c, 8..=13) {
+                continue;
+            }
+            let ch = char::from(c);
+            let mut s = String::new();
+            escape_text_value(&mut s, &ch.to_string(), '\t');
+            assert_eq!(s, ch.to_string(), "control {c} must be raw");
+        }
     }
 
     #[test]

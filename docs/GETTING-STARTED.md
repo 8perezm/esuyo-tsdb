@@ -16,7 +16,8 @@ If you think in q, start with [MIGRATING-FROM-KDB.md](MIGRATING-FROM-KDB.md).
 ```sh
 sudo apt-get update
 sudo apt-get install -y build-essential curl git ca-certificates
-# Rust toolchain (skip if rustup/cargo >= 1.85 is already installed)
+# Rust toolchain (rustup; the version used inside this repo is pinned
+# in rust-toolchain.toml and is installed on first `cargo` use there)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 

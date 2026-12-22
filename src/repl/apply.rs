@@ -1286,7 +1286,6 @@ fn contentpin_tmpdir() -> std::path::PathBuf {
 /// the sealed body — all linear in the WAL / partition size, with
 /// no per-partition re-scan of other partitions' appends beyond
 /// rows whose key matches this partition's body.
-#[allow(clippy::too_many_arguments)]
 fn wal_seal_body_pin(
     wal: &crate::repl::log::Wal,
     table: &str,
@@ -1350,7 +1349,6 @@ fn wal_seal_body_pin(
     pin
 }
 
-#[allow(clippy::too_many_arguments)]
 fn wal_seal_body_pin_inner(
     wal: &crate::repl::log::Wal,
     table: &str,
@@ -5801,7 +5799,6 @@ impl crate::Engine {
     /// Any mismatch is a divergent log: fail loudly with
     /// `CorruptLog` and do not advance `applied_seq` (the caller
     /// only advances it after apply succeeds).
-    #[allow(clippy::too_many_arguments)]
     fn verify_overlapping_prefix(
         &self,
         handle: &Arc<TableHandle>,
@@ -6103,7 +6100,6 @@ impl crate::Engine {
     /// caller already probed (#224) — the sealed body being
     /// verified may include rows appended earlier in this record,
     /// which the physical snapshot includes.
-    #[allow(clippy::too_many_arguments)]
     fn verify_sealed_overlap_disk<F: Fn(String) -> Error>(
         &self,
         handle: &Arc<TableHandle>,
@@ -6178,7 +6174,6 @@ impl crate::Engine {
     /// like [`Self::verify_sealed_overlap_disk`] but reading the
     /// caller's guard-held columns, so probe and rows stay atomic
     /// against a mem seal publish (#224).
-    #[allow(clippy::too_many_arguments)]
     fn verify_sealed_overlap_mem<F: Fn(String) -> Error>(
         &self,
         handle: &Arc<TableHandle>,
@@ -6267,7 +6262,6 @@ impl crate::Engine {
     /// partition both sides and per-group sub-multiset containment
     /// is equivalent to whole-body containment — including duplicate
     /// counts within each run.
-    #[allow(clippy::too_many_arguments)]
     fn verify_sealed_body<F: Fn(String) -> Error>(
         &self,
         body_keys: &[Vec<CellKey>],

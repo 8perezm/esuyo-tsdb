@@ -86,7 +86,6 @@ impl Drop for CopyOutBody {
 /// Start a streaming COPY OUT. `scanner` owns the consistent snapshot;
 /// the blocking producer checks the token between chunks and never
 /// holds a lock that could block writers while waiting for the client.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_copy_out_stream(
     mut scanner: CopyOutScanner,
     spec: CopySpec,

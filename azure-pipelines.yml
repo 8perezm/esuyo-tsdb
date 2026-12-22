@@ -10,7 +10,8 @@
 #   fmt      - `cargo fmt --check` (formatting is platform-independent
 #              text, one OS is enough).
 #   clippy   - `cargo clippy --all-features --all-targets
-#              -- -D warnings` with a stable toolchain.
+#              -- -D warnings` with the pinned toolchain
+#              (see `rust-toolchain.toml`).
 #   test     - full `cargo test --all-features --no-fail-fast`
 #              (all features, which include the `server` feature);
 #              plus an engine-only (`--no-default-features`) compile
@@ -86,6 +87,9 @@ pool:
 
 variables:
   CARGO_TERM_COLOR: always
+  # Pinned Rust toolchain: must match `channel` in rust-toolchain.toml.
+  # Bump both together (see the developer note in the private repo).
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   - job: fmt
@@ -94,10 +98,10 @@ jobs:
     steps:
       - script: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(RUST_TOOLCHAIN)"
           "$HOME/.cargo/bin/rustup" component add rustfmt
           echo "##vso[task.prependpath]$HOME/.cargo/bin"
-        displayName: Install Rust toolchain (stable, rustfmt)
+        displayName: Install Rust toolchain ($(RUST_TOOLCHAIN), rustfmt)
       - script: cargo fmt --check
         displayName: cargo fmt --check
 
@@ -124,10 +128,10 @@ jobs:
         displayName: Cache cargo registry and target
       - script: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(RUST_TOOLCHAIN)"
           "$HOME/.cargo/bin/rustup" component add clippy
           echo "##vso[task.prependpath]$HOME/.cargo/bin"
-        displayName: Install Rust toolchain (stable, clippy)
+        displayName: Install Rust toolchain ($(RUST_TOOLCHAIN), clippy)
       - script: cargo clippy --all-features --all-targets -- -D warnings
         displayName: cargo clippy --all-features --all-targets -- -D warnings
 
@@ -151,9 +155,9 @@ jobs:
         displayName: Cache cargo registry and target
       - script: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(RUST_TOOLCHAIN)"
           echo "##vso[task.prependpath]$HOME/.cargo/bin"
-        displayName: Install Rust toolchain (stable)
+        displayName: Install Rust toolchain ($(RUST_TOOLCHAIN))
       - script: cargo test --all-features --no-fail-fast
         displayName: cargo test --all-features --no-fail-fast
       - script: cargo check --no-default-features --all-targets
@@ -175,9 +179,9 @@ jobs:
         displayName: Cache cargo registry and cargo-audit binary
       - script: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(RUST_TOOLCHAIN)"
           echo "##vso[task.prependpath]$HOME/.cargo/bin"
-        displayName: Install Rust toolchain (stable)
+        displayName: Install Rust toolchain ($(RUST_TOOLCHAIN))
       - script: |
           set -euo pipefail
           command -v cargo-audit >/dev/null 2>&1 || cargo install cargo-audit --locked
@@ -204,9 +208,9 @@ jobs:
         displayName: Cache cargo registry and target
       - script: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(RUST_TOOLCHAIN)"
           echo "##vso[task.prependpath]$HOME/.cargo/bin"
-        displayName: Install Rust toolchain (stable)
+        displayName: Install Rust toolchain ($(RUST_TOOLCHAIN))
       - script: cargo build --release --bin esuyo-server
         displayName: build esuyo-server (release)
       - task: UsePythonVersion@0
@@ -263,9 +267,9 @@ jobs:
         displayName: Restore bench baseline from last green main run
       - script: |
           set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$(RUST_TOOLCHAIN)"
           echo "##vso[task.prependpath]$HOME/.cargo/bin"
-        displayName: Install Rust toolchain (stable)
+        displayName: Install Rust toolchain ($(RUST_TOOLCHAIN))
       - script: cargo build --release --example bench
         displayName: build bench example (release)
       - bash: |

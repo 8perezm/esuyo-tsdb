@@ -12733,7 +12733,6 @@ fn moving_window_size(name: &str, frame: Option<WindowFrame>) -> Result<u64> {
 /// the referenced projection expression; anything else is planned as a
 /// normal expression (aliases still visible when `allow_agg` contexts
 /// request them via the planner's alias mode).
-#[allow(clippy::too_many_arguments)]
 fn plan_group_or_order_expr(
     engine: &crate::Engine,
     ctx: &PlanCtx,
@@ -12772,7 +12771,6 @@ fn plan_group_or_order_expr(
     planner.plan(ast, allow_agg)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_order_by_with(
     engine: &crate::Engine,
     ctx: &PlanCtx,
@@ -15471,7 +15469,6 @@ impl<'a> ExprPlanner<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn plan_like(
         &mut self,
         case_insensitive: bool,
@@ -16361,7 +16358,6 @@ impl<'a> ExprPlanner<'a> {
 
     // Both the branch's EXCLUDE frame clause and main's aggregate
     // ORDER BY are threaded through (8 args after the merge).
-    #[allow(clippy::too_many_arguments)]
     fn plan_window(
         &mut self,
         name: &str,
@@ -16413,7 +16409,6 @@ impl<'a> ExprPlanner<'a> {
         planned
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn plan_window_inner(
         &mut self,
         name: &str,
