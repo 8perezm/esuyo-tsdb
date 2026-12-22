@@ -12,10 +12,16 @@
 //!   (42601), JSON_TABLE / OPENJSON (0A000), unsupported LATERAL
 //!   derived tables (0A000).
 //! - refused (this fix, issue #298): table hints `WITH (...)`,
-//!   partition selection `PARTITION (...)`, `ONLY`/inheritance
-//!   markers, WITH ORDINALITY on a plain table, TABLESAMPLE on a
+//!   partition selection `PARTITION (...)`, the `t *` inheritance
+//!   marker, WITH ORDINALITY on a plain table, TABLESAMPLE on a
 //!   table function, table-version tails — in every FROM position
-//!   (plain, join side, subquery, CTE body, PIVOT inner, TVF).
+//!   (plain, join side, subquery, CTE body, PIVOT inner, TVF), and
+//!   on the `pg_compat` stub TVFs (`pg_get_keywords()` /
+//!   `pg_available_extensions()`) whose rewrite used to drop them
+//!   (issue #300).
+//! - accepted as a no-op (issue #301): `ONLY t` in SELECT, DELETE
+//!   and UPDATE — this engine has no table inheritance, so `ONLY t`
+//!   is exactly `t`, including `ONLY pg_catalog.*` client queries.
 //!
 //! The original #298 report claimed `SELECT * FROM inv PIVOT (...)`
 //! (no WHERE) returned the raw rows with the tail swallowed. It does
@@ -149,6 +155,31 @@ fn unpivot_and_tablesample_and_alias_lists_are_implemented() {
             vec![s("2026-01-02"), s("5"), s("aapl")],
         ]
     );
+    // UNPIVOT column aliases rename the emitted name value (issue
+    // #302): `aapl AS A` emits `A`, an unaliased column emits its own
+    // name.
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl AS A, msft AS M)) ORDER BY d, sym"
+        ),
+        vec![
+            vec![s("2026-01-01"), s("10"), s("A")],
+            vec![s("2026-01-01"), s("20"), s("M")],
+            vec![s("2026-01-02"), s("5"), s("A")],
+        ]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT * FROM wide UNPIVOT (qty FOR sym IN (aapl AS A, msft)) ORDER BY d, sym"
+        ),
+        vec![
+            vec![s("2026-01-01"), s("10"), s("A")],
+            vec![s("2026-01-01"), s("20"), s("msft")],
+            vec![s("2026-01-02"), s("5"), s("A")],
+        ]
+    );
     // TABLESAMPLE 100 keeps every row; 0 keeps none (deterministic).
     assert_eq!(
         rows(&e, "SELECT count(*) FROM inv TABLESAMPLE BERNOULLI (100)"),
@@ -249,10 +280,9 @@ fn unimplemented_tails_are_refused_in_every_position() {
         ("SELECT * FROM generate_series(1,4) WITH (NOLOCK)", "table hints"),
         // Partition selection.
         ("SELECT * FROM inv PARTITION (p0)", "partition selection"),
-        // ONLY / inheritance markers.
-        ("SELECT * FROM ONLY inv", "ONLY"),
+        // The `t *` inheritance marker (ONLY itself is a no-op, see
+        // `only_is_a_no_op_everywhere`).
         ("SELECT * FROM inv *", "ONLY"),
-        ("SELECT * FROM inv, ONLY inv i2", "ONLY"),
         // WITH ORDINALITY on a plain table.
         ("SELECT * FROM inv WITH ORDINALITY", "WITH ORDINALITY"),
         ("SELECT * FROM inv WITH ORDINALITY AS t(a,b,c,d)", "WITH ORDINALITY"),
@@ -290,6 +320,7 @@ fn unimplemented_tails_are_refused_in_every_position() {
         "SELECT * FROM inv AS x INDEXED BY idx",
         "SELECT * FROM inv NOT INDEXED",
         "SELECT * FROM inv, inv i2 PARTITION (p0)",
+        "SELECT * FROM inv, inv i2 *",
         "SELECT * FROM inv TABLESAMPLE CUSTOM (100)",
         "SELECT * FROM inv TABLESAMPLE BERNOULLI (100 ROWS)",
     ] {
@@ -324,4 +355,131 @@ fn refused_tails_do_not_break_neighbouring_queries() {
     // A refused statement leaves the engine usable.
     let _ = err(&e, "SELECT * FROM inv WITH (NOLOCK)");
     assert_eq!(rows(&e, "SELECT count(*) FROM inv"), vec![vec![s("3")]]);
+}
+
+#[test]
+fn only_is_a_no_op_everywhere() {
+    let e = Engine::in_memory();
+    seed(&e);
+    // SELECT: ONLY returns exactly the rows without it.
+    let plain = rows(&e, "SELECT ts, sym, db FROM inv ORDER BY ts, sym");
+    for sql in [
+        "SELECT ts, sym, db FROM ONLY inv ORDER BY ts, sym",
+        "SELECT ts, sym, db FROM ONLY (inv) ORDER BY ts, sym",
+        "SELECT i.ts FROM ONLY inv i ORDER BY i.ts",
+    ] {
+        let expect = if sql.contains(" i ") || sql.contains(" i ORDER") {
+            rows(&e, "SELECT i.ts FROM inv i ORDER BY i.ts")
+        } else {
+            plain.clone()
+        };
+        assert_eq!(rows(&e, sql), expect, "{sql}");
+    }
+    // The 6 pg_catalog reflection shapes from issue #301.
+    for (only_sql, plain_sql) in [
+        (
+            "SELECT oid, relname FROM ONLY pg_catalog.pg_class ORDER BY oid LIMIT 3",
+            "SELECT oid, relname FROM pg_catalog.pg_class ORDER BY oid LIMIT 3",
+        ),
+        (
+            "SELECT attname FROM ONLY pg_catalog.pg_attribute WHERE attrelid = 'inv'::regclass ORDER BY attnum",
+            "SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = 'inv'::regclass ORDER BY attnum",
+        ),
+        (
+            "SELECT typname FROM ONLY pg_catalog.pg_type ORDER BY oid LIMIT 3",
+            "SELECT typname FROM pg_catalog.pg_type ORDER BY oid LIMIT 3",
+        ),
+        (
+            "SELECT nspname FROM ONLY pg_catalog.pg_namespace ORDER BY oid LIMIT 3",
+            "SELECT nspname FROM pg_catalog.pg_namespace ORDER BY oid LIMIT 3",
+        ),
+        (
+            "SELECT indexname FROM ONLY pg_catalog.pg_indexes LIMIT 3",
+            "SELECT indexname FROM pg_catalog.pg_indexes LIMIT 3",
+        ),
+        (
+            "SELECT c.relname FROM ONLY pg_catalog.pg_class c JOIN ONLY pg_catalog.pg_namespace n ON n.oid = c.relnamespace LIMIT 3",
+            "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LIMIT 3",
+        ),
+    ] {
+        assert_eq!(rows(&e, only_sql), rows(&e, plain_sql), "{only_sql}");
+    }
+    // UPDATE / DELETE targets accept ONLY too.
+    ok(&e, "UPDATE ONLY inv SET db = db + 1 WHERE sym = 'DST'");
+    assert_eq!(
+        rows(&e, "SELECT db FROM inv WHERE sym = 'DST'"),
+        vec![vec![s("-0.5")]]
+    );
+    ok(&e, "DELETE FROM ONLY inv WHERE sym = 'DST'");
+    assert_eq!(rows(&e, "SELECT count(*) FROM inv"), vec![vec![s("2")]]);
+    // The `*` descendants marker stays refused in SELECT/UPDATE/DELETE.
+    for sql in [
+        "SELECT * FROM inv *",
+        "UPDATE inv * SET db = 0",
+        "DELETE FROM inv * WHERE sym = 'AAPL'",
+    ] {
+        let err = err(&e, sql);
+        assert!(
+            matches!(err, Error::Unsupported(_)) && err.to_string().contains("ONLY"),
+            "{sql}: expected 0A000 inheritance refusal, got {err}"
+        );
+    }
+}
+
+#[test]
+fn stub_tvf_decorations_are_refused_not_dropped() {
+    let e = Engine::in_memory();
+    seed(&e);
+    // Issue #300 probes: TABLESAMPLE (0), WITH ORDINALITY and hints
+    // on the pg_get_keywords() stub were silently dropped.
+    for (sql, needle) in [
+        (
+            "SELECT count(*) FROM pg_get_keywords() TABLESAMPLE BERNOULLI (0)",
+            "TABLESAMPLE on a table function",
+        ),
+        (
+            "SELECT * FROM pg_get_keywords() WITH ORDINALITY AS k(w,o) LIMIT 2",
+            "WITH ORDINALITY",
+        ),
+        (
+            "SELECT count(*) FROM pg_get_keywords() WITH (NOLOCK)",
+            "table hints",
+        ),
+        (
+            "SELECT count(*) FROM pg_available_extensions() TABLESAMPLE BERNOULLI (0)",
+            "TABLESAMPLE on a table function",
+        ),
+        (
+            "SELECT * FROM pg_available_extensions() WITH ORDINALITY AS k(a,b)",
+            "WITH ORDINALITY",
+        ),
+        (
+            "SELECT count(*) FROM pg_available_extensions() WITH (NOLOCK)",
+            "table hints",
+        ),
+    ] {
+        let err = err(&e, sql);
+        assert!(
+            matches!(err, Error::Unsupported(_)) && err.to_string().contains(needle),
+            "{sql}: expected 0A000 containing {needle:?}, got {err}"
+        );
+    }
+    // Neighbours without the decoration still work, and ONLY on a
+    // stub is the usual no-op (same 18 keyword rows).
+    assert_eq!(
+        rows(&e, "SELECT count(*) FROM pg_get_keywords()"),
+        vec![vec![s("18")]]
+    );
+    assert_eq!(
+        rows(&e, "SELECT count(*) FROM ONLY pg_get_keywords()"),
+        vec![vec![s("18")]]
+    );
+    assert_eq!(
+        rows(&e, "SELECT count(*) FROM pg_available_extensions()"),
+        vec![vec![s("0")]]
+    );
+    assert_eq!(
+        rows(&e, "SELECT count(*) FROM ONLY pg_available_extensions()"),
+        vec![vec![s("0")]]
+    );
 }

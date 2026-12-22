@@ -60,6 +60,7 @@ pub mod sessions;
 pub(crate) mod stmt_context;
 #[cfg(feature = "server")]
 pub(crate) mod subscription;
+pub(crate) mod table_decorations;
 pub(crate) mod to_char_temporal;
 pub(crate) mod ts_syntax;
 pub(crate) mod tvf;
@@ -3180,7 +3181,7 @@ impl Engine {
             .into_iter()
             .next()
             .ok_or_else(|| Error::Parse("expected exactly one SQL statement".into()))?;
-        pg_compat::rewrite_listening_channels(self, &mut stmt);
+        pg_compat::rewrite_listening_channels(self, &mut stmt)?;
         pg_compat::validate_expr_depth(&stmt)?;
         Ok((stmt, preparsed.extras))
     }
