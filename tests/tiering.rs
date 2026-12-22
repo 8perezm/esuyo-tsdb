@@ -740,6 +740,7 @@ fn reader_pin_defers_source_delete() {
             MoveOptions {
                 rate_bytes_per_sec: 0,
                 pin_wait: Duration::from_millis(300),
+                finalize_check: None,
             },
         )
         .expect("move with pinned source");
@@ -1640,6 +1641,7 @@ fn m6_pinned_prior_source_gives_clear_retryable_error_and_operator_copy_kept() {
     let opts = MoveOptions {
         rate_bytes_per_sec: 0,
         pin_wait: Duration::from_millis(20),
+        finalize_check: None,
     };
     let outcome = db
         .move_partition(date, "warm", opts)
@@ -2366,6 +2368,7 @@ fn deferred_pin_delete_completes_on_last_reader_drop() {
             MoveOptions {
                 rate_bytes_per_sec: 0,
                 pin_wait: Duration::from_millis(20),
+                finalize_check: None,
             },
         )
         .expect("move with pinned source");
@@ -2748,6 +2751,17 @@ fn fenced_writers_and_move_finalization_do_not_deadlock() {
     let stop = Arc::new(AtomicBool::new(false));
     let next_qty = Arc::new(AtomicI64::new(1_000_000));
     let inserted = Arc::new(AtomicUsize::new(0));
+    // Bounded total data: writers stop claiming rows at ROW_CAP.
+    // With unbounded writers the tree grows by exactly the bytes
+    // inserted during each rate-limited (2 MB/s) full copy, so
+    // successive copy sizes multiply (measured in release:
+    // 8.6 KB -> 40 MB by move 21) and the fixed move count cannot
+    // finish in any timeout — a throughput feedback loop, not a
+    // fence wait (the finalization drain itself is immediate; see
+    // the registry gate tests in src/tiering.rs). The cap keeps
+    // total copy work deterministic while writers still race
+    // every finalization until it is reached.
+    const ROW_CAP: i64 = 8192;
     let mut writers = Vec::with_capacity(WRITERS);
     for t in 0..WRITERS {
         let engine = Arc::clone(&engine);
@@ -2757,6 +2771,9 @@ fn fenced_writers_and_move_finalization_do_not_deadlock() {
         writers.push(std::thread::spawn(move || -> Result<(), String> {
             while !stop.load(Ordering::Relaxed) {
                 let qty = next_qty.fetch_add(1, Ordering::SeqCst);
+                if qty >= 1_000_000 + ROW_CAP {
+                    break;
+                }
                 engine
                     .execute(&format!(
                         "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'W{t}', 1.5, {qty})"
@@ -2824,6 +2841,150 @@ fn fenced_writers_and_move_finalization_do_not_deadlock() {
         (SEED_ROWS + n_inserted) as i64,
         "every fenced insert must land exactly once"
     );
+}
+
+/// Starvation bound at engine level: with writers inserting
+/// continuously (unbounded until stopped), a MOVE completes well
+/// within a fixed bound — writers arriving during finalization
+/// queue and resume after, in-flight writers drain. The count
+/// assertion proves no acknowledged write was lost or duplicated.
+#[test]
+fn move_completes_under_continuous_writers() {
+    use std::sync::atomic::AtomicI64;
+    const WRITERS: usize = 8;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(tiered_engine(&hot, &[("warm".to_string(), warm.clone())]));
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 100, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let next_qty = Arc::new(AtomicI64::new(2_000_000));
+    let inserted = Arc::new(AtomicUsize::new(0));
+    let mut writers = Vec::with_capacity(WRITERS);
+    for t in 0..WRITERS {
+        let engine = Arc::clone(&engine);
+        let stop = Arc::clone(&stop);
+        let next_qty = Arc::clone(&next_qty);
+        let inserted = Arc::clone(&inserted);
+        writers.push(std::thread::spawn(move || -> Result<(), String> {
+            while !stop.load(Ordering::Relaxed) {
+                let qty = next_qty.fetch_add(1, Ordering::SeqCst);
+                engine
+                    .execute(&format!(
+                        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'S{t}', 1.5, {qty})"
+                    ))
+                    .map_err(|e| format!("writer {t} qty {qty}: {e}"))?;
+                inserted.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+    }
+    // Wait until writers are demonstrably running before moving.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while inserted.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "writers never inserted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mover = {
+        let engine = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let r = engine
+                .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(r);
+        })
+    };
+    let move_result = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("MOVE under continuous writers exceeded its 30s bound");
+    move_result.expect("MOVE under continuous writers must succeed");
+    stop.store(true, Ordering::SeqCst);
+    mover.join().expect("mover thread");
+    let mut first_err: Option<String> = None;
+    for w in writers {
+        if let Err(e) = w.join().expect("writer thread") {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    assert!(first_err.is_none(), "writer failed: {first_err:?}");
+    let n = inserted.load(Ordering::SeqCst);
+    assert!(n > 0, "writers must have inserted during the move");
+    assert_eq!(
+        count_of(&engine),
+        (100 + n) as i64,
+        "every acknowledged insert must land exactly once"
+    );
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+}
+
+/// Deterministic finalize-check abort: a denial inside the
+/// finalization fence fails the move before catch-up/switch,
+/// leaving the date in its source tier with no journal/staging
+/// residue and every row readable; a following unguarded move
+/// succeeds. This is the mechanism that closes the gate/move
+/// TOCTOU (a foreign table gaining rows on the date during the
+/// copy is re-checked inside the fence, where the writer set is
+/// stable).
+#[test]
+fn finalize_check_denial_aborts_move_cleanly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let engine = Arc::new(tiered_engine(&hot, &[("warm".to_string(), warm.clone())]));
+    ok(&engine, CREATE);
+    seed(&engine, "2026-12-11", 0, 10, 0);
+    let date = Date::new(2026, 12, 11).unwrap();
+    let registry = engine.tier_registry().expect("tier registry");
+    let deny: &(dyn Fn(Date) -> Result<(), esuyo_tsdb::Error> + Send + Sync) = &|_| {
+        Err(esuyo_tsdb::Error::PermissionDenied(
+            "finalize check denied".to_string(),
+        ))
+    };
+    let opts = MoveOptions {
+        rate_bytes_per_sec: 0,
+        pin_wait: Duration::from_millis(20),
+        finalize_check: Some(deny),
+    };
+    let err = registry
+        .move_date(date, "warm", opts)
+        .expect_err("finalize-check denial must abort the move");
+    assert!(
+        err.to_string().contains("finalize check denied"),
+        "denial must surface: {err}"
+    );
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "hot");
+    assert!(hot.join("2026.12.11").is_dir(), "source copy must remain");
+    assert!(
+        !warm.join("2026.12.11").exists(),
+        "no target copy may appear"
+    );
+    assert!(
+        journal_files(&hot).is_empty(),
+        "journal must be cleaned: {:?}",
+        journal_files(&hot)
+    );
+    let staging = warm.join(".tier-staging");
+    assert!(
+        !staging.exists()
+            || fs::read_dir(&staging)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+        "staging must be cleaned"
+    );
+    assert_eq!(count_of(&engine), 10);
+    // Unguarded retry succeeds and lands exactly one copy.
+    let outcome = registry
+        .move_date(date, "warm", MoveOptions::default())
+        .expect("unguarded move after denial");
+    assert!(!outcome.already_there);
+    assert_eq!(tier_of_date(&engine, "2026.12.11"), "warm");
+    assert_eq!(count_of(&engine), 10);
 }
 
 #[test]

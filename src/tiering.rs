@@ -724,8 +724,8 @@ pub struct TierPartitionInfo {
 }
 
 /// Options for one move (see [`TierRegistry::move_date`]).
-#[derive(Debug, Clone, Copy)]
-pub struct MoveOptions {
+#[derive(Clone, Copy)]
+pub struct MoveOptions<'a> {
     /// Copy speed cap in bytes/sec; 0 = unlimited. The background
     /// policy mover always passes the configured engine rate; the
     /// copy also yields to active INSERT streams.
@@ -733,13 +733,25 @@ pub struct MoveOptions {
     /// How long to wait for source-location reader pins to drain
     /// before deferring the source deletion to recovery/next cleanup.
     pub pin_wait: Duration,
+    /// Optional authorization re-check invoked inside the
+    /// finalization fence, after writers drain and before catch-up
+    /// and the location switch. The statement-level privilege gate
+    /// runs before the copy; a foreign table gaining rows on the
+    /// date during the copy would otherwise be relocated by the
+    /// catch-up (TOCTOU). Inside the fence the date's writer set
+    /// is stable, so a denial here aborts the move before any
+    /// switch (staging/journal cleaned up as for any pre-commit
+    /// failure). The policy mover passes `None` (operator
+    /// authority under a superuser-set policy).
+    pub finalize_check: Option<&'a (dyn Fn(Date) -> Result<()> + Send + Sync)>,
 }
 
-impl Default for MoveOptions {
+impl Default for MoveOptions<'_> {
     fn default() -> Self {
         MoveOptions {
             rate_bytes_per_sec: 0,
             pin_wait: Duration::from_secs(10),
+            finalize_check: None,
         }
     }
 }
@@ -1462,6 +1474,15 @@ impl TierRegistry {
         }
     }
 
+    /// True when the tier set fixed at load contains only the hot
+    /// tier: no move can ever fence or relocate a date, so tier-aware
+    /// scans/lookups can take the plain hot-root path (identical to
+    /// a registry-less table) instead of paying per-call lock reads
+    /// and root sweeps on the append path.
+    pub(crate) fn is_hot_only(&self) -> bool {
+        self.hot_only
+    }
+
     /// Whether any tier move (copy, finalization, or source cleanup) is
     /// currently in flight. The throttled periodic WAL checkpoint uses
     /// this to defer its filesystem-wide `syncfs` while a large MOVE has
@@ -1800,7 +1821,7 @@ impl TierRegistry {
         self: &Arc<Self>,
         date: Date,
         target: &str,
-        opts: MoveOptions,
+        opts: MoveOptions<'_>,
     ) -> Result<MoveOutcome> {
         let target = target.to_ascii_lowercase();
         if !self.is_writable() {
@@ -1841,7 +1862,7 @@ impl TierRegistry {
         self: &Arc<Self>,
         date: Date,
         target: &str,
-        opts: MoveOptions,
+        opts: MoveOptions<'_>,
         fence: &mut MoveGuard<'_>,
     ) -> Result<MoveOutcome> {
         // Settle any previous move journal for this date first (M6):
@@ -1920,7 +1941,7 @@ impl TierRegistry {
         target: &str,
         src_root: &Path,
         dst_root: &Path,
-        opts: MoveOptions,
+        opts: MoveOptions<'_>,
         fence: &mut MoveGuard<'_>,
     ) -> Result<MoveOutcome> {
         let src_dir = src_root.join(date.to_string());
@@ -1962,6 +1983,15 @@ impl TierRegistry {
             // in-flight ones to drain, then stop writers only for catch-up
             // + rename + location switch.
             fence.begin_finalize()?;
+            // Authorization re-check inside the fence (see
+            // `MoveOptions::finalize_check`): writers are drained
+            // and new writers queued, so the set of tables holding
+            // this date cannot change under the check. A denial
+            // aborts before catch-up/switch; cleanup below removes
+            // staging + journal (pre-commit failure path).
+            if let Some(check) = opts.finalize_check {
+                check(date)?;
+            }
             // R1: flush writers' userspace buffers + drop the cached
             // writer without fsyncing source files (destination tail
             // copies are fsynced below); the legacy sync hook then sees
@@ -2357,6 +2387,7 @@ impl TierRegistry {
             let opts = MoveOptions {
                 rate_bytes_per_sec,
                 pin_wait: Duration::from_secs(10),
+                finalize_check: None,
             };
             match self.move_date(info.date, desired, opts) {
                 Ok(_) => moved += 1,
@@ -2498,15 +2529,39 @@ impl<'a> MoveGuard<'a> {
     /// `moving` holds the date. Never holds `moving` while waiting on
     /// `active`, so a writer can always release its guard.
     fn begin_finalize(&mut self) -> Result<()> {
+        self.begin_finalize_within(Duration::from_secs(30))
+    }
+
+    /// Bounded variant of finalization entry: if in-flight writers do
+    /// not drain within `timeout`, the move fails cleanly (writers
+    /// queued on `move_wanted` are released, no write is lost or
+    /// admitted into the fence) instead of waiting forever. The
+    /// caller surfaces the error as retryable; `move_in_progress` is
+    /// cleared by the guard's release path as for any other failure.
+    fn begin_finalize_within(&mut self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         let mut st = crate::lock(&self.registry.write_state);
         st.move_wanted.insert(self.date);
         self.registry.write_cv.notify_all();
         while st.active.get(&self.date).copied().unwrap_or(0) > 0 {
-            st = self
+            let now = Instant::now();
+            if now >= deadline {
+                let active = st.active.get(&self.date).copied().unwrap_or(0);
+                st.move_wanted.remove(&self.date);
+                drop(st);
+                self.registry.write_cv.notify_all();
+                return Err(tier_error(format!(
+                    "move finalization timed out after {timeout:?} waiting for \
+                     {active} writer(s) on partition {} to drain; retry",
+                    self.date
+                )));
+            }
+            let (guard, _) = self
                 .registry
                 .write_cv
-                .wait(st)
+                .wait_timeout(st, deadline - now)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
         }
         st.moving.insert(self.date);
         st.move_wanted.remove(&self.date);
@@ -3465,6 +3520,246 @@ mod tests {
                 assert!(!is_tier_state_rel(rel), "{rel} must be copied");
             }
         }
+    }
+
+    fn registry_with_warm(tmp: &Path) -> Arc<TierRegistry> {
+        let hot = tmp.join("hot");
+        let warm = tmp.join("warm");
+        fs::create_dir_all(&hot).expect("hot");
+        fs::create_dir_all(&warm).expect("warm");
+        TierRegistry::load(&hot, &[("warm".to_string(), warm)], true).expect("load registry")
+    }
+
+    fn wait_for_move_wanted(registry: &TierRegistry, date: Date) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if crate::lock(&registry.write_state)
+                .move_wanted
+                .contains(&date)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "move_wanted never set");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Deterministic finalization gate (barriers/channels, no sleeps
+    /// for ordering): a writer holding a guard blocks finalization;
+    /// a writer arriving after `move_wanted` queues behind the
+    /// mover, and is admitted only after the fence opens. Event
+    /// order on one channel pins the ordering.
+    #[test]
+    fn finalization_gate_queues_new_writers_until_fence_opens() {
+        use std::sync::mpsc;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = registry_with_warm(tmp.path());
+        let date = Date::new(2026, 12, 11).expect("date");
+
+        // Writer A holds an active write guard.
+        let (a_tx, a_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let a = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                let guard = registry.begin_write(date).expect("A begin_write");
+                a_tx.send(()).expect("A acquired signal");
+                release_rx.recv().expect("A release signal");
+                drop(guard);
+            })
+        };
+        a_rx.recv_timeout(Duration::from_secs(10))
+            .expect("writer A must acquire");
+
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            FinalizeDone,
+            FenceOpen,
+            BAcquired,
+        }
+        let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
+        let (open_tx, open_rx) = mpsc::channel::<()>();
+        let mover = {
+            let registry = Arc::clone(&registry);
+            let ev_tx = ev_tx.clone();
+            std::thread::spawn(move || {
+                let mut guard = registry.begin_move(date).expect("begin_move");
+                guard
+                    .begin_finalize_within(Duration::from_secs(10))
+                    .expect("finalize must drain once A releases");
+                ev_tx.send(Ev::FinalizeDone).expect("finalize event");
+                open_rx.recv().expect("open signal");
+                guard.open_writer_fence();
+                ev_tx.send(Ev::FenceOpen).expect("fence-open event");
+                drop(guard);
+            })
+        };
+        let (b_tx, b_rx) = mpsc::channel::<()>();
+        let waiter = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                // Start only after the mover has set `move_wanted`:
+                // a writer arriving earlier legitimately acquires.
+                b_rx.recv().expect("B start signal");
+                let guard = registry.begin_write(date).expect("B begin_write");
+                ev_tx.send(Ev::BAcquired).expect("B acquired event");
+                drop(guard);
+            })
+        };
+
+        wait_for_move_wanted(&registry, date);
+        b_tx.send(()).expect("start writer B");
+        // While A holds its guard, finalization cannot have drained
+        // and B cannot have been admitted: both are impossible by
+        // the gate invariant, not by timing.
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "no gate event may fire while writer A holds its guard"
+        );
+        release_tx.send(()).expect("release A");
+        assert_eq!(
+            ev_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("finalize must complete after drain"),
+            Ev::FinalizeDone
+        );
+        // `moving` now holds the date: B is still queued (again an
+        // invariant, checked without waiting).
+        assert!(
+            ev_rx.try_recv().is_err(),
+            "writer B must stay queued while the fence is moving"
+        );
+        open_tx.send(()).expect("open the fence");
+        assert_eq!(
+            ev_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("fence-open event"),
+            Ev::FenceOpen
+        );
+        assert_eq!(
+            ev_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("B must acquire after the fence opens"),
+            Ev::BAcquired
+        );
+        a.join().expect("writer A thread");
+        mover.join().expect("mover thread");
+        waiter.join().expect("writer B thread");
+    }
+
+    /// Bounded drain: a writer that never drops its guard makes
+    /// finalization fail with a retryable error (never a wedge),
+    /// `move_wanted` is cleared, and a queued writer is released.
+    #[test]
+    fn finalization_bounded_wait_fails_cleanly_and_releases_writers() {
+        use std::sync::mpsc;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = registry_with_warm(tmp.path());
+        let date = Date::new(2026, 12, 11).expect("date");
+        let held = registry.begin_write(date).expect("held guard");
+
+        #[derive(Debug, PartialEq)]
+        enum Ev {
+            FinalizeErr(String),
+            BAcquired,
+        }
+        let (ev_tx, ev_rx) = mpsc::channel::<Ev>();
+        let mover = {
+            let registry = Arc::clone(&registry);
+            let ev_tx = ev_tx.clone();
+            std::thread::spawn(move || {
+                let mut guard = registry.begin_move(date).expect("begin_move");
+                let err = guard
+                    .begin_finalize_within(Duration::from_millis(150))
+                    .expect_err("drain must time out while guard is held");
+                ev_tx
+                    .send(Ev::FinalizeErr(err.to_string()))
+                    .expect("err event");
+                drop(guard);
+            })
+        };
+        let (b_tx, b_rx) = mpsc::channel::<()>();
+        let waiter = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                b_rx.recv().expect("B start signal");
+                let guard = registry.begin_write(date).expect("B begin_write");
+                ev_tx.send(Ev::BAcquired).expect("B acquired event");
+                drop(guard);
+            })
+        };
+
+        wait_for_move_wanted(&registry, date);
+        b_tx.send(()).expect("start writer B");
+        let first = ev_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("bounded wait must fail, not wedge");
+        match first {
+            Ev::FinalizeErr(msg) => {
+                assert!(msg.contains("timed out"), "err must say timed out: {msg}");
+                assert!(msg.contains("retry"), "err must be retryable: {msg}");
+            }
+            Ev::BAcquired => panic!("writer B acquired before the bounded failure"),
+        }
+        assert_eq!(
+            ev_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("queued writer must be released after the failure"),
+            Ev::BAcquired
+        );
+        drop(held);
+        mover.join().expect("mover thread");
+        waiter.join().expect("writer B thread");
+        assert!(!registry.any_move_in_progress());
+    }
+
+    /// Starvation: continuous writers (acquire/drop in a tight loop)
+    /// cannot starve finalization — writers arriving after
+    /// `move_wanted` queue, in-flight writers drain, and the move
+    /// finalizes well within the bound.
+    #[test]
+    fn continuous_writers_do_not_starve_finalization() {
+        use std::sync::atomic::AtomicUsize;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let registry = registry_with_warm(tmp.path());
+        let date = Date::new(2026, 12, 11).expect("date");
+        let stop = Arc::new(AtomicBool::new(false));
+        let acquisitions = Arc::new(AtomicUsize::new(0));
+        let mut writers = Vec::new();
+        for _ in 0..8 {
+            let registry = Arc::clone(&registry);
+            let stop = Arc::clone(&stop);
+            let acquisitions = Arc::clone(&acquisitions);
+            writers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let guard = registry.begin_write(date).expect("writer guard");
+                    acquisitions.fetch_add(1, Ordering::SeqCst);
+                    drop(guard);
+                }
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while acquisitions.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "writers never ran");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut guard = registry.begin_move(date).expect("begin_move");
+        let started = Instant::now();
+        guard
+            .begin_finalize_within(Duration::from_secs(10))
+            .expect("finalization must not starve under continuous writers");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "finalization took {:?}",
+            started.elapsed()
+        );
+        stop.store(true, Ordering::SeqCst);
+        guard.open_writer_fence();
+        drop(guard);
+        for w in writers {
+            w.join().expect("writer thread");
+        }
+        assert!(acquisitions.load(Ordering::SeqCst) > 0);
     }
 
     #[test]

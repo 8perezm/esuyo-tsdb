@@ -713,7 +713,7 @@ impl Database {
         &self,
         date: crate::types::Date,
         target: &str,
-        opts: crate::tiering::MoveOptions,
+        opts: crate::tiering::MoveOptions<'_>,
     ) -> Result<crate::tiering::MoveOutcome> {
         self.ensure_writable()?;
         self.tiers.move_date(date, target, opts)
@@ -1262,6 +1262,7 @@ impl Database {
                 columns: Vec<ColumnDef>,
                 version: u64,
                 table_id: Option<u64>,
+                in_hot: bool,
             }
             let mut infos: Vec<Info> = Vec::new();
             let mut unreadable = false;
@@ -1271,6 +1272,7 @@ impl Database {
                         columns: parsed.columns,
                         version: parsed.version,
                         table_id: parsed.table_id,
+                        in_hot: crate::schema_alter::part_root_is_hot(self.root(), &path),
                     }),
                     Err(_) => unreadable = true,
                 }
@@ -1323,7 +1325,13 @@ impl Database {
                     conflict = true;
                     break;
                 }
-                needs_repair = true;
+                // Only tier-root (non-hot) lag is repaired here:
+                // hot-root lag keeps its .tx/WAL proof chain, and
+                // #211 refuses loudly when that proof is gone
+                // instead of this synthesis healing it silently.
+                if !info.in_hot {
+                    needs_repair = true;
+                }
             }
             if conflict || !needs_repair {
                 continue;
@@ -1340,6 +1348,7 @@ impl Database {
                 &best_cols,
                 best_id,
                 best_version,
+                false,
             )?;
             crate::schema_alter::repair_partitions_fs(
                 self.root(),
@@ -1348,6 +1357,7 @@ impl Database {
                 best_id,
                 best_version,
                 &ctx.interner,
+                false,
             )?;
         }
         Ok(())

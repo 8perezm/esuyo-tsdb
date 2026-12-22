@@ -600,6 +600,11 @@ impl Engine {
             engine.init_replication()?;
         } else {
             engine.recover_txdml_journals()?;
+            // #211: `Database::open` already ran the `.tx` ALTER
+            // journal roll-forward; any table still at mixed schema
+            // versions has no proof of a completed roll-forward and
+            // must refuse loudly instead of opening half-broken.
+            crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
         }
         // Tier-policy mover: start only when a policy is persisted
         // (SET TIER POLICY starts it on demand) so engines without
@@ -2382,6 +2387,22 @@ impl Engine {
             }
         };
         let tiers = db.tiers().clone();
+        // Inside-fence authorization re-check for moves (TOCTOU):
+        // the gate above ran before the copy, during which a
+        // foreign table could gain rows on the date and be
+        // relocated by the catch-up. Re-running the per-date owner
+        // requirement inside the finalization fence (writers
+        // drained/queued, so the date's table set is stable)
+        // aborts the move before catch-up/switch on a denial.
+        // Superuser and enforcement-inactive callers pass, exactly
+        // as in the gate.
+        let tier_ident = roles::current_identity();
+        let finalize_check: &(dyn Fn(crate::types::Date) -> Result<()> + Send + Sync) = &|date| {
+            if !self.enforcement_active(&tier_ident) || tier_ident.superuser {
+                return Ok(());
+            }
+            self.require_owner_of_every_table_on_date(&tier_ident, &date)
+        };
         match stmt {
             crate::tiering::TierStatement::ShowTiers => {
                 let rows = self.tier_rows()?;
@@ -2422,6 +2443,7 @@ impl Engine {
                 }
                 let opts = crate::tiering::MoveOptions {
                     rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
+                    finalize_check: Some(finalize_check),
                     ..Default::default()
                 };
                 let outcome = db.move_partition(date, &tier, opts)?;
@@ -2436,6 +2458,7 @@ impl Engine {
                     crate::tiering::date_to_days(crate::tiering::today_date_local()) - days as i64;
                 let opts = crate::tiering::MoveOptions {
                     rate_bytes_per_sec: self.options.tier_move_rate_bytes_per_sec,
+                    finalize_check: Some(finalize_check),
                     ..Default::default()
                 };
                 // TABLE filter: only dates that actually hold rows for

@@ -952,8 +952,10 @@ impl Table {
 
     fn partition_path(&self, date: Date) -> PathBuf {
         match &self.tiers {
-            Some(registry) => registry.date_root(date).join(&self.name),
-            None => self.root.join(date.to_string()).join(&self.name),
+            // Hot-only registry: placement is always the hot root,
+            // so skip the tier lookup (identical result, no locks).
+            Some(registry) if !registry.is_hot_only() => registry.date_root(date).join(&self.name),
+            _ => self.root.join(date.to_string()).join(&self.name),
         }
     }
 
@@ -1060,9 +1062,13 @@ impl Table {
     pub fn partitions(&self) -> Result<Vec<Date>> {
         let mut dates = std::collections::BTreeSet::new();
         // Tier-aware: a date may live in any configured tier root.
-        let roots: Vec<PathBuf> = match &self.tiers {
-            Some(registry) => registry.all_roots(),
-            None => vec![self.root.clone()],
+        // Hot-only (or no registry): the plain hot-root sweep, with
+        // no tier lock reads or placement-map clone per call.
+        let tier_aware = matches!(&self.tiers, Some(registry) if !registry.is_hot_only());
+        let roots: Vec<PathBuf> = if tier_aware {
+            self.tiers.as_ref().expect("tier-aware").all_roots()
+        } else {
+            vec![self.root.clone()]
         };
         for root in roots {
             let entries = fs::read_dir(&root).map_err(|e| {
@@ -1096,10 +1102,12 @@ impl Table {
         // Dates recorded in the placement map whose directory lives
         // in a tier this handle's root sweep could not see (defensive:
         // the map is authoritative for where to look).
-        if let Some(registry) = &self.tiers {
-            for date in registry.locations().keys() {
-                if self.partition_path(*date).is_dir() {
-                    dates.insert(*date);
+        if tier_aware {
+            if let Some(registry) = &self.tiers {
+                for date in registry.locations().keys() {
+                    if self.partition_path(*date).is_dir() {
+                        dates.insert(*date);
+                    }
                 }
             }
         }
@@ -1262,15 +1270,17 @@ impl Table {
         // flight for this date here. A writer cached from before a
         // switch is dropped so the append reopens in the new tier.
         if let Some(registry) = &self.tiers {
-            let epoch = registry.epoch(date);
-            let mut writers = crate::lock(&self.writers);
-            if writers
-                .map
-                .get(&date)
-                .is_some_and(|w| w.tier_epoch != epoch)
-            {
-                if let Some(mut writer) = writers.remove(date) {
-                    let _ = writer.sync_all();
+            if !registry.is_hot_only() {
+                let epoch = registry.epoch(date);
+                let mut writers = crate::lock(&self.writers);
+                if writers
+                    .map
+                    .get(&date)
+                    .is_some_and(|w| w.tier_epoch != epoch)
+                {
+                    if let Some(mut writer) = writers.remove(date) {
+                        let _ = writer.sync_all();
+                    }
                 }
             }
         }
