@@ -145,6 +145,7 @@ fn source_node(engine: &crate::Engine, source: &SourcePlan) -> Node {
                 JoinType::Right => ("Hash Join", Some("Right".to_string())),
                 JoinType::Full => ("Hash Join", Some("Full".to_string())),
                 JoinType::Asof => ("Nested Loop", Some("Asof".to_string())),
+                JoinType::Splice => ("Nested Loop", Some("Splice".to_string())),
                 JoinType::Window => ("Aggregate", Some("Window".to_string())),
             };
             let mut n = Node {
