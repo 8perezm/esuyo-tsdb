@@ -2166,6 +2166,12 @@ fn classify(sql: &str) -> SessionCmd {
                 } else {
                     (w1, a1)
                 };
+                // H3: `SET TIER POLICY ...` is an engine-level tiering
+                // statement, not a PostgreSQL GUC — forward it to the
+                // engine (which handles it before the general parser).
+                if w1 == "TIER" {
+                    return SessionCmd::Other;
+                }
                 if w1 == "TIME" {
                     let (w2, a2) = first_word(a1.trim_start());
                     if w2 == "ZONE" {
@@ -2241,6 +2247,11 @@ fn classify(sql: &str) -> SessionCmd {
         }
         "SHOW" => {
             let (name, _) = next_token(rest);
+            // H3: `SHOW TIERS` is an engine-level tiering statement,
+            // not an unknown GUC.
+            if name.eq_ignore_ascii_case("TIERS") {
+                return SessionCmd::Other;
+            }
             // `SHOW TRANSACTION ISOLATION LEVEL` (pgjdbc's
             // getTransactionIsolation) is PG's long form of
             // `SHOW transaction_isolation`.
@@ -2363,8 +2374,18 @@ fn classify(sql: &str) -> SessionCmd {
             SessionCmd::Fetch { name, amount, dir }
         }
         "MOVE" => {
-            let (name, amount, dir) = parse_fetch_move(rest);
-            SessionCmd::Move { name, amount, dir }
+            // Storage-tier statements (`MOVE PARTITION ... TO TIER ...`,
+            // `MOVE PARTITIONS OLDER THAN ...`) are an esuyo extension
+            // handled by the engine, not cursor moves: route them to
+            // the normal path (a cursor literally named `partition`
+            // consequently cannot be moved/fetched by that name).
+            let (w2, _) = first_word(rest.trim_start());
+            if w2.eq_ignore_ascii_case("PARTITION") || w2.eq_ignore_ascii_case("PARTITIONS") {
+                SessionCmd::Other
+            } else {
+                let (name, amount, dir) = parse_fetch_move(rest);
+                SessionCmd::Move { name, amount, dir }
+            }
         }
         "CLOSE" => {
             let (name, _) = next_token(rest);
@@ -2603,6 +2624,9 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TypeError(msg) if msg.contains("more than one row returned by a subquery") => {
             "21000"
         }
+        // Tier layout statements refused inside an explicit
+        // transaction (25001 active_sql_transaction).
+        EngineError::TypeError(msg) if msg.starts_with("tier layout statement") => "25001",
         // ON CONFLICT DO UPDATE affecting one row twice (21000).
         EngineError::TypeError(msg)
             if msg == "ON CONFLICT DO UPDATE command cannot affect row a second time" =>
@@ -2731,6 +2755,7 @@ fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::SeqUndefined(_) | EngineError::LastvalUndefined => "55000",
         EngineError::PartitionClosed(_) => "55000",
         EngineError::SchemaMismatch(_) => "55000",
+        EngineError::TierUnavailable(_) => "58030",
         // A NUL byte in a SYMBOL/VARCHAR/TEXT value is rejected by the
         // symbol dictionary (the PostgreSQL character-type rule): that
         // is bad input data, not an engine fault. Only the
@@ -11921,6 +11946,16 @@ mod tests {
             SessionCmd::CopyOut(_)
         ));
         assert_eq!(classify("SELECT 1"), SessionCmd::Other);
+        // H3: tiering statements must route to the engine, not GUC handling.
+        assert_eq!(
+            classify("SET TIER POLICY warm AFTER '30 days'"),
+            SessionCmd::Other
+        );
+        assert_eq!(
+            classify("set session tier policy warm after '1 days'"),
+            SessionCmd::Other
+        );
+        assert_eq!(classify("SHOW TIERS"), SessionCmd::Other);
     }
 
     #[test]

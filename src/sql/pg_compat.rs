@@ -9221,6 +9221,8 @@ const VIRTUAL_NAMES: &[&str] = &[
     // constraints); appended last so every oid above stays stable.
     "check_constraints",
     "triggers",
+    // Storage-tier placement (appended last; oid-stable).
+    "pg_tier_partitions",
 ];
 
 /// Information-schema relation names present in [`VIRTUAL_NAMES`].
@@ -10544,6 +10546,12 @@ fn compat_view_schema(name: &str) -> Option<Vec<ColumnDef>> {
             ("partition_count", long),
             ("schema_version", long),
         ]),
+        "pg_tier_partitions" => s(&[
+            ("partition", text),
+            ("tier", text),
+            ("bytes", long),
+            ("rows", long),
+        ]),
         _ => None,
     }
 }
@@ -11219,6 +11227,27 @@ fn build_compat_views(engine: &crate::Engine, users: &[UserInfo]) -> Vec<VDef> {
         "pg_stat_user_tables".into(),
         compat_view_schema("pg_stat_user_tables").expect("schema"),
         table_rows,
+    ));
+
+    // --- pg_tier_partitions: storage-tier placement (one row per date) ---
+    // Same privilege rule as SHOW TIERS: placement statistics are
+    // superuser-only once role enforcement applies to a registered
+    // session; other identities see an empty view (embedded/default
+    // identities keep the historical behaviour).
+    let tier_ident = super::roles::current_identity();
+    let tier_visible = !engine.enforcement_active(&tier_ident) || tier_ident.superuser;
+    let tier_rows: Vec<Vec<Value>> = (if tier_visible {
+        engine.tier_rows().unwrap_or_default()
+    } else {
+        Vec::new()
+    })
+    .into_iter()
+    .map(|(partition, tier, bytes, rows)| vec![txt(&partition), txt(&tier), lng(bytes), lng(rows)])
+    .collect();
+    defs.push((
+        "pg_tier_partitions".into(),
+        compat_view_schema("pg_tier_partitions").expect("schema"),
+        tier_rows,
     ));
 
     // --- pg_stat_database: engine metrics ---
