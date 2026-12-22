@@ -8317,7 +8317,7 @@ fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<CellKey> {
             };
             Some(CellKey::NumericBig(d.map(|x| x.canonical_key())))
         }
-        ColumnSlice::TextVar { offsets, blob } => {
+        ColumnSlice::TextVar { offsets, blob, .. } => {
             let (Some(&lo), Some(&hi)) = (offsets.get(row), offsets.get(row + 1)) else {
                 return Err(missing_cell(0, row));
             };

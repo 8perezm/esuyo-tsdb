@@ -8768,8 +8768,21 @@ fn recover_partition_dir_inner(
 
 /// Cached mmap pair for one variable numeric column: `(offsets, blob)`.
 /// The blob is `None` for an empty (all-NULL / zero-row) blob, which
-/// cannot be memory-mapped.
-type VarPairMmap = (Arc<Mmap>, Option<Arc<Mmap>>);
+/// cannot be memory-mapped. `dense` is the round-3 dense-id cache
+/// (text columns only, `None` past the distinct cap): built during
+/// the validation walk in `var_pair_for_index` and keyed by this
+/// handle's generation (`storage_dir`) plus the file lengths
+/// captured at validation (`offsets_len`/`blob_len` below).
+#[derive(Debug, Clone)]
+struct VarPairMmap {
+    offsets: Arc<Mmap>,
+    blob: Option<Arc<Mmap>>,
+    dense: Option<Arc<crate::types::TextVarDenseOwned>>,
+    /// Generation directory the pair was validated against.
+    storage_dir: PathBuf,
+    offsets_len: u64,
+    blob_len: u64,
+}
 
 /// Per-schema-index decoded column cells for encoded columns
 /// (`None` cell = raw column). `Vec<u128>` storage guarantees the
@@ -10278,7 +10291,22 @@ impl Partition {
             if let Some(column) = self.schema.get(idx) {
                 self.record_opened(&column.name);
             }
-            return Ok(cached.clone());
+            return Ok(Some(match cached {
+                Some(pair) if self.var_pair_key_current(idx, pair) => pair.clone(),
+                // Round 3 (#226): the files under this handle grew or
+                // were replaced since validation (append growth in
+                // place, external rewrite). The mmap snapshot itself
+                // is the pre-existing per-handle semantics, but the
+                // dense cache must never serve stale ids: degrade to
+                // the span kernels for this call. Engine paths never
+                // hit this: appends/seals/tier moves refresh the
+                // catalog template (fresh cells) first.
+                Some(pair) => VarPairMmap {
+                    dense: None,
+                    ..pair.clone()
+                },
+                None => return Ok(None),
+            }));
         }
         let column = self
             .schema
@@ -10367,7 +10395,25 @@ impl Partition {
                             }
                         }
                     }
-                    Some((Arc::new(mmap), blob_mmap))
+                    // Round 3 (#226): build the dense-id cache now
+                    // that every span validated, keyed by this
+                    // generation (`storage_dir`) and the file lengths
+                    // captured above (`olen`/`blen`). `None` past the
+                    // distinct cap (span kernels serve the column).
+                    let dense = if column.is_text_var_column() {
+                        let blob_bytes: &[u8] = blob_mmap.as_ref().map_or(&[], |b| &b[..]);
+                        crate::types::text_var_build_dense(offsets, blob_bytes).map(Arc::new)
+                    } else {
+                        None
+                    };
+                    Some(VarPairMmap {
+                        offsets: Arc::new(mmap),
+                        blob: blob_mmap,
+                        dense,
+                        storage_dir: self.storage_dir.clone(),
+                        offsets_len: olen,
+                        blob_len: blen,
+                    })
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -10393,28 +10439,76 @@ impl Partition {
         Ok(cell.get_or_init(|| initialized).clone())
     }
 
+    /// Whether the cached pair for `idx` still matches this handle's
+    /// generation directory and the offsets/blob file lengths
+    /// captured at validation time (round 3, #226). Two metadata
+    /// probes; used only to gate the dense cache (see the hit path
+    /// in `var_pair_for_index`).
+    fn var_pair_key_current(&self, idx: usize, pair: &VarPairMmap) -> bool {
+        if pair.storage_dir != self.storage_dir {
+            return false;
+        }
+        let Some(column) = self.schema.get(idx) else {
+            return false;
+        };
+        let offsets_path = self.storage_dir.join(&column.name);
+        let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+            &offsets_path.to_string_lossy(),
+        ));
+        let olen = fs::metadata(&offsets_path).map_or(u64::MAX, |m| m.len());
+        let blen = fs::metadata(&blob_path).map_or(0, |m| m.len());
+        olen == pair.offsets_len && blen == pair.blob_len
+    }
+
     /// The `(offsets, blob)` slices backing a variable numeric column,
     /// borrowed for the lifetime of this partition handle. An empty
     /// (missing / zero-byte offsets) column yields two empty slices.
-    fn var_column_slices<'a>(&'a self, idx: usize) -> Result<(&'a [u64], &'a [u8])> {
-        let Some((offsets_mmap, blob_mmap)) = self.var_pair_for_index(idx)? else {
-            return Ok((&[], &[]));
+    fn var_column_slices(&self, idx: usize) -> Result<(&[u64], &[u8])> {
+        let (offsets, blob, _dense) = self.var_column_slices_dense(idx)?;
+        Ok((offsets, blob))
+    }
+
+    /// `var_column_slices` plus the dense-id view (round 3, #226)
+    /// when the cached pair carries one for this column.
+    fn var_column_slices_dense<'a>(
+        &'a self,
+        idx: usize,
+    ) -> Result<(&'a [u64], &'a [u8], Option<crate::types::TextVarDense<'a>>)> {
+        let Some(pair) = self.var_pair_for_index(idx)? else {
+            return Ok((&[], &[], None));
         };
         let column_name = self
             .schema
             .get(idx)
             .map(|c| c.name.as_str())
             .unwrap_or("#idx");
-        let offsets: &[u64] = unsafe { Self::cast_slice(&offsets_mmap, column_name)? };
+        let offsets: &[u64] = unsafe { Self::cast_slice(&pair.offsets, column_name)? };
         let offsets: &'a [u64] = unsafe { std::mem::transmute::<&[u64], &'a [u64]>(offsets) };
-        let blob: &'a [u8] = match &blob_mmap {
+        let blob: &'a [u8] = match &pair.blob {
             Some(m) => {
                 let b: &[u8] = &m[..];
                 unsafe { std::mem::transmute::<&[u8], &'a [u8]>(b) }
             }
             None => &[],
         };
-        Ok((offsets, blob))
+        // Same lifetime discipline as the mmap slices above: the
+        // `Arc<TextVarDenseOwned>` lives in this handle's mmap cell for
+        // `'a` (replaced only by `&mut self` recover/close).
+        let dense =
+            pair.dense.as_ref().map(|d| {
+                let view = crate::types::TextVarDense {
+                    ids: &d.ids,
+                    dict: &d.dict,
+                    index: d.index.as_ref(),
+                };
+                unsafe {
+                    std::mem::transmute::<
+                        crate::types::TextVarDense<'_>,
+                        crate::types::TextVarDense<'a>,
+                    >(view)
+                }
+            });
+        Ok((offsets, blob, dense))
     }
 
     /// Bool column (`&[u8]`, each value 0 or 1) borrowed from the mmap.
@@ -10511,11 +10605,23 @@ impl Partition {
                 if let Some(state) = &self.updated_state {
                     if let Some(ord) = state.patch_index(&self.schema[idx].name) {
                         let (offsets, blob) = self.patched_var_pair(idx, ord, state)?;
-                        return Ok(ColumnSlice::TextVar { offsets, blob });
+                        // Round 3 (#226): the overlay pair is rebuilt
+                        // per snapshot with no dense cache — the base
+                        // pair's dense ids must never be served over
+                        // patched rows. Span kernels serve this path.
+                        return Ok(ColumnSlice::TextVar {
+                            offsets,
+                            blob,
+                            dense: None,
+                        });
                     }
                 }
-                let (offsets, blob) = self.var_column_slices(idx)?;
-                ColumnSlice::TextVar { offsets, blob }
+                let (offsets, blob, dense) = self.var_column_slices_dense(idx)?;
+                ColumnSlice::TextVar {
+                    offsets,
+                    blob,
+                    dense,
+                }
             }
             ColumnType::Symbol => ColumnSlice::Symbol(self.symbol_column(name)?),
             ColumnType::Timestamp => ColumnSlice::Timestamp(self.timestamp_column(name)?),
@@ -10605,6 +10711,93 @@ mod tests {
                 typmod: -1,
             },
         ]
+    }
+
+    #[test]
+    fn text_var_dense_cache_degrades_on_inplace_growth() {
+        // Round 3 (#226) fault test for the dense-cache key: after
+        // the pair validated and dense ids were built, growing the
+        // offsets/blob files in place under the same handle must
+        // never serve the stale dense ids — the accessor degrades
+        // to `dense: None` (span kernels) instead. Engine paths
+        // refresh the catalog template on row-count/generation
+        // changes first, so this is defence in depth for
+        // direct-handle reads.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        fs::create_dir_all(&root).expect("mkdir");
+        let schema = vec![
+            ColumnDef {
+                name: "ts".to_string(),
+                ty: ColumnType::Timestamp,
+                id: 0,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "txt".to_string(),
+                ty: ColumnType::Symbol,
+                id: 0,
+                default: None,
+                typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+            },
+        ];
+        assert!(schema[1].is_text_var_column());
+        // Rows: lit "aa", ref(0,len 2), NULL, lit "bb".
+        let mut blob: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("aa"), &mut blob);
+        crate::types::text_var_encode_ref(0, 2, &mut blob);
+        let offsets: Vec<u64> = vec![0, 3, 12, 12, 15];
+        assert_eq!(blob.len(), 12);
+        crate::types::text_var_encode(Some("bb"), &mut blob);
+        assert_eq!(blob.len(), 15);
+        fs::write(root.join("txt~var"), &blob).expect("write blob");
+        let off_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        fs::write(root.join("txt"), &off_bytes).expect("write offsets");
+
+        let part = Partition::new(
+            root.clone(),
+            Date::new(2026, 12, 11).expect("date"),
+            "t".to_string(),
+            schema,
+        );
+        let snap = part.snapshot_clone(4);
+        let expect_dense_none = |p: &Partition, what: &str| match p.column("txt") {
+            Ok(ColumnSlice::TextVar { dense: None, .. }) => {}
+            other => panic!("{what}: expected dense None after growth, got {other:?}"),
+        };
+        match part.column("txt").expect("column") {
+            ColumnSlice::TextVar {
+                dense: Some(dense),
+                blob: b,
+                ..
+            } => {
+                assert_eq!(dense.ids, [0, 0, crate::types::TEXT_DENSE_NULL, 1]);
+                assert_eq!(dense.dict, &[(0, 2), (12, 2)]);
+                assert_eq!(dense.bytes_at(b, 1), Some(&b"bb"[..]));
+                assert_eq!(dense.id_of(b, b"aa"), Some(0));
+            }
+            other => panic!("expected dense ids on first read, got {other:?}"),
+        }
+        // Grow both files in place (one appended literal row).
+        let mut blob_file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("txt~var"))
+            .expect("open blob append");
+        let mut rec: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("cc"), &mut rec);
+        blob_file.write_all(&rec).expect("append blob");
+        drop(blob_file);
+        let mut off_file = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("txt"))
+            .expect("open offsets append");
+        off_file
+            .write_all(&18u64.to_le_bytes())
+            .expect("append offset");
+        drop(off_file);
+        expect_dense_none(&part, "template handle");
+        expect_dense_none(&snap, "snapshot clone sharing the cell");
     }
 
     #[test]

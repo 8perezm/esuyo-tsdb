@@ -4936,7 +4936,7 @@ fn gather_column(
                 .map(|&p| var_decimal_at(offsets, blob, p))
                 .collect(),
         ),
-        ColumnSlice::TextVar { offsets, blob } => ColumnData::SymbolStr(
+        ColumnSlice::TextVar { offsets, blob, .. } => ColumnData::SymbolStr(
             positions
                 .iter()
                 .map(|&p| text_var_at(offsets, blob, p))
@@ -7221,7 +7221,7 @@ pub(crate) fn slice_value_at(
             Some(d) => Value::Numeric(d),
             None => Value::Null,
         },
-        ColumnSlice::TextVar { offsets, blob } => match text_var_at(offsets, blob, idx) {
+        ColumnSlice::TextVar { offsets, blob, .. } => match text_var_at(offsets, blob, idx) {
             Some(s) => Value::Text(s),
             None => Value::Null,
         },
@@ -27573,9 +27573,12 @@ enum KeyCol<'a> {
     Text(&'a [Option<String>]),
     /// Declared TEXT/VARCHAR storage slice (round 2, #226): group
     /// identity by dictionary-reference target / resolved bytes.
+    /// Round 3 (#226): `dense` carries the partition dense ids when
+    /// available, grouping exactly like the symbol arm.
     TextVar {
         offsets: &'a [u64],
         blob: &'a [u8],
+        dense: Option<crate::types::TextVarDense<'a>>,
     },
     /// Fixed-tier numeric coefficients at the column scale
     /// (`NUMERIC8_NULL` / `NUMERIC16_NULL` are NULL). The scale is
@@ -27595,7 +27598,15 @@ fn key_col<'a>(v: &'a Vector<'a>) -> KeyCol<'a> {
         Vector::SymbolSlice(s) => KeyCol::Sym(s),
         Vector::TextVec(s) => KeyCol::Text(s),
         Vector::TextSlice(s) => KeyCol::Text(s),
-        Vector::TextVarSlice { offsets, blob } => KeyCol::TextVar { offsets, blob },
+        Vector::TextVarSlice {
+            offsets,
+            blob,
+            dense,
+        } => KeyCol::TextVar {
+            offsets,
+            blob,
+            dense: *dense,
+        },
         Vector::Numeric8Slice { coeff, scale } => KeyCol::Num8(coeff, *scale),
         Vector::Numeric16Slice { coeff, scale } => KeyCol::Num16(coeff, *scale),
         Vector::NumericVec(s) => KeyCol::NumDec(s),
@@ -27710,7 +27721,7 @@ impl KeyCol<'_> {
                 .get(i)
                 .and_then(|o| o.as_ref())
                 .map_or_else(|| "n".to_string(), |s| format!("t:{s}")),
-            KeyCol::TextVar { offsets, blob } => {
+            KeyCol::TextVar { offsets, blob, .. } => {
                 match crate::sql::expr::text_var_scalar_at(offsets, blob, i) {
                     Some(s) => format!("t:{s}"),
                     None => "n".to_string(),
@@ -27896,7 +27907,41 @@ fn compute_gids(
                     }
                     return Ok(GidResult { gids, reps });
                 }
-                KeyCol::TextVar { offsets, blob } => {
+                KeyCol::TextVar {
+                    offsets,
+                    blob,
+                    dense,
+                } => {
+                    // Round 3 (#226): dense ids group exactly like
+                    // the symbol arm above — `dense -> gid` slot
+                    // array (NULL in the extra slot), no hashing.
+                    // Cross-chunk/partition merging stays by string
+                    // through the representative rows, as before.
+                    if let Some(dense) = dense.as_ref().filter(|d| d.ids.len() >= len) {
+                        let dict_len = dense.dict.len();
+                        let mut slots = vec![u32::MAX; dict_len + 1];
+                        for i in 0..len {
+                            if !kept(mask, i) {
+                                continue;
+                            }
+                            let id = dense.ids[i];
+                            let slot = if id == crate::types::TEXT_DENSE_NULL {
+                                dict_len
+                            } else {
+                                id as usize
+                            };
+                            let gid = slots[slot];
+                            if gid == u32::MAX {
+                                let gid = next_gid(reps.len())?;
+                                slots[slot] = gid;
+                                reps.push(i);
+                                gids[i] = gid;
+                            } else {
+                                gids[i] = gid;
+                            }
+                        }
+                        return Ok(GidResult { gids, reps });
+                    }
                     // Round 2 (#226) per-batch hash-cons over the
                     // offset-pair: reference rows probe by target
                     // offset (u32), literal rows by resolved bytes;
@@ -28344,6 +28389,29 @@ fn sym_group_key_values(rep: &GroupKey, dict: &SymSnapshot) -> Vec<Value> {
                 .map_or(Value::Null, |s| Value::Text(s.to_string()))]
         }
         _ => vec![Value::Null],
+    }
+}
+
+/// Key values reconstructed from a `GroupKey::Vals` rep whose
+/// producer left `key_values` empty (round 3, #226: the
+/// single-TEXT-dense path). Only exactly-invertible Text/Null reps
+/// qualify; anything else returns `None` and the caller keeps the
+/// meta's (empty) key values, matching the pre-existing behaviour
+/// for every other producer.
+fn rep_key_values(rep: &GroupKey) -> Option<Vec<Value>> {
+    match rep {
+        GroupKey::Vals(vals) => {
+            let mut out = Vec::with_capacity(vals.len());
+            for v in vals {
+                out.push(match v {
+                    KeyVal::Text(s) => Value::Text(s.clone()),
+                    KeyVal::Null => Value::Null,
+                    _ => return None,
+                });
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -29871,7 +29939,43 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             });
         }
     } else {
+        // Round 3 (#226): a single TEXT-dense key carries its string
+        // once per distinct per chunk — in `rep` only, with
+        // `key_values` empty (finalize reconstructs them per final
+        // group, mirroring the single-symbol placeholder). Saves the
+        // second owned String + the `Vec<Value>` per group per chunk.
+        let single_text_dense: Option<(&[u8], &crate::types::TextVarDense<'_>)> =
+            if keycols.len() == 1 {
+                match &keycols[0] {
+                    KeyCol::TextVar {
+                        blob,
+                        dense: Some(dense),
+                        ..
+                    } if dense.ids.len() >= len => Some((*blob, dense)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         for &rep_row in &reps {
+            if let Some((blob, dense)) = single_text_dense {
+                let id = dense
+                    .ids
+                    .get(rep_row)
+                    .copied()
+                    .unwrap_or(crate::types::TEXT_DENSE_NULL);
+                if id != crate::types::TEXT_DENSE_NULL {
+                    if let Some(bytes) = dense.bytes_at(blob, id) {
+                        if let Ok(s) = std::str::from_utf8(bytes) {
+                            metas.push(TypedGroupMeta {
+                                rep: GroupKey::Vals(vec![KeyVal::Text(s.to_string())]),
+                                key_values: Vec::new(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
             let key_values: Vec<Value> = if single_sym {
                 Vec::new()
             } else {
@@ -30207,7 +30311,7 @@ fn vector_to_result_column(
         Vector::SymbolSlice(s) => symbol_slice_to_column(s, dict),
         Vector::TextVec(s) => ResultColumn::Text(s.clone()),
         Vector::TextSlice(s) => ResultColumn::Text(s.to_vec()),
-        Vector::TextVarSlice { offsets, blob } => ResultColumn::Text(
+        Vector::TextVarSlice { offsets, blob, .. } => ResultColumn::Text(
             (0..offsets.len().saturating_sub(1))
                 .map(|i| {
                     crate::sql::expr::text_var_scalar_at(offsets, blob, i).map(|s| s.to_string())
@@ -32987,6 +33091,11 @@ fn finalize_task_outputs(
                                         && matches!(meta.rep, GroupKey::Sym(_))
                                     {
                                         sym_group_key_values(&meta.rep, dict_ref)
+                                    } else if meta.key_values.is_empty() {
+                                        // Round 3 (#226): TEXT-dense
+                                        // reps carry the string.
+                                        rep_key_values(&meta.rep)
+                                            .unwrap_or_else(|| meta.key_values.clone())
                                     } else {
                                         meta.key_values.clone()
                                     };
@@ -45327,7 +45436,7 @@ fn append_slice_rows(
                 }
             }
         }
-        (RelCol::Text(out), ColumnSlice::TextVar { offsets, blob }) => {
+        (RelCol::Text(out), ColumnSlice::TextVar { offsets, blob, .. }) => {
             let m = mask.unwrap_or(&[]);
             for i in 0..offsets.len().saturating_sub(1) {
                 if keep_all || m.get(i).copied().unwrap_or(false) {
@@ -45646,9 +45755,15 @@ fn materialize_table(
                         ColumnSlice::NumericVar { offsets, blob } => {
                             ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
                         }
-                        ColumnSlice::TextVar { offsets, blob } => {
-                            ChunkCol::Storage(ColumnSlice::TextVar { offsets, blob })
-                        }
+                        ColumnSlice::TextVar {
+                            offsets,
+                            blob,
+                            dense,
+                        } => ChunkCol::Storage(ColumnSlice::TextVar {
+                            offsets,
+                            blob,
+                            dense: *dense,
+                        }),
                         ColumnSlice::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
                     });
                 }
@@ -47494,7 +47609,7 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| var_decimal_at(offsets, blob, i as usize))
                 .collect(),
         ),
-        ColumnSlice::TextVar { offsets, blob } => GatheredCol::Text(
+        ColumnSlice::TextVar { offsets, blob, .. } => GatheredCol::Text(
             positions
                 .iter()
                 .map(|&i| text_var_at(offsets, blob, i as usize))
@@ -47615,7 +47730,7 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
                 .map(|i| var_decimal_at(offsets, blob, i))
                 .collect(),
         ),
-        ColumnSlice::TextVar { offsets, blob } => GatheredCol::Text(
+        ColumnSlice::TextVar { offsets, blob, .. } => GatheredCol::Text(
             (0..n.min(offsets.len().saturating_sub(1)))
                 .map(|i| text_var_at(offsets, blob, i))
                 .collect(),
@@ -47725,6 +47840,17 @@ enum ProbeCol<'a> {
     RealF(&'a [f32]),
     /// UUID/GUID storage (hashed from the 16 raw bytes).
     Uuid(&'a [crate::uuid::Uuid]),
+    /// Declared TEXT storage (round 3, #226): probe by dense id when
+    /// the partition carries one (word = the precomputed hash of that
+    /// id's dictionary bytes, string = the dictionary slice — never
+    /// an owned `String` per row); otherwise hash the resolved span
+    /// bytes per row (still allocation-free).
+    TextVar {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+        dense: Option<crate::types::TextVarDense<'a>>,
+        hash_by_id: Vec<u64>,
+    },
     None,
 }
 
@@ -47813,11 +47939,27 @@ impl ProbeCol<'_> {
                 }
                 stream_hash_raw(u.as_bytes())
             }
+            ProbeCol::TextVar {
+                offsets,
+                blob,
+                dense,
+                hash_by_id,
+            } => {
+                if let Some(dense) = dense {
+                    let id = *dense.ids.get(pos)?;
+                    if id == crate::types::TEXT_DENSE_NULL {
+                        return None;
+                    }
+                    return hash_by_id.get(id as usize).copied();
+                }
+                let bytes = crate::sql::expr::text_var_bytes_at(offsets, blob, pos)?;
+                stream_hash_raw(bytes)
+            }
             ProbeCol::None => return None,
         })
     }
 
-    fn str_at<'x>(&self, pos: usize, dict: &'x SymSnapshot) -> Option<&'x str> {
+    fn str_at<'s>(&'s self, pos: usize, dict: &'s SymSnapshot) -> Option<&'s str> {
         match self {
             ProbeCol::SS(v) => {
                 let x = *v.get(pos)?;
@@ -47826,6 +47968,22 @@ impl ProbeCol<'_> {
                 } else {
                     dict.get_str(x)
                 }
+            }
+            ProbeCol::TextVar {
+                offsets,
+                blob,
+                dense,
+                ..
+            } => {
+                if let Some(dense) = dense {
+                    let id = *dense.ids.get(pos)?;
+                    if id == crate::types::TEXT_DENSE_NULL {
+                        return None;
+                    }
+                    let bytes = dense.bytes_at(blob, id)?;
+                    return std::str::from_utf8(bytes).ok();
+                }
+                crate::sql::expr::text_var_scalar_at(offsets, blob, pos)
             }
             _ => None,
         }
@@ -47864,6 +48022,37 @@ fn probe_col_for<'a>(chunk: &ChunkView<'a>, leaf: usize, mode: KeyMode) -> Probe
         (ColumnSlice::Int(v), KeyMode::F64) => ProbeCol::IntF(v),
         (ColumnSlice::Real(v), KeyMode::F64) => ProbeCol::RealF(v),
         (ColumnSlice::Uuid(v), KeyMode::Uuid) => ProbeCol::Uuid(v),
+        (
+            ColumnSlice::TextVar {
+                offsets,
+                blob,
+                dense,
+            },
+            KeyMode::Str,
+        ) => {
+            // Round 3 (#226): one hash per distinct dictionary value
+            // per chunk (never per row, never an owned String); the
+            // probe then hashes/compares by dense id, translating to
+            // the build side's string hash only through this table.
+            let hash_by_id: Vec<u64> = dense
+                .map(|d| {
+                    d.dict
+                        .iter()
+                        .map(|&(t, len)| {
+                            let t = t as usize;
+                            blob.get(t + 1..t + 1 + len as usize)
+                                .map_or(0, stream_hash_raw)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ProbeCol::TextVar {
+                offsets,
+                blob,
+                dense: *dense,
+                hash_by_id,
+            }
+        }
         _ => ProbeCol::None,
     }
 }
@@ -48130,7 +48319,12 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
         // schema per call, which measurably penalises every join.
         let root = engine.backend().root()?;
         let first = handle.schema().first()?;
-        let width = first.width() as u64;
+        // Round 3 (#226): a var-blob first column (declared TEXT)
+        // has width 0, which used to decline the whole estimate —
+        // and with it the streaming join — for TEXT-keyed tables.
+        // Its offsets file holds (rows + 1) u64 entries instead.
+        let is_var = first.is_var_blob_storage();
+        let width = if is_var { 8 } else { first.width() as u64 };
         if width == 0 {
             return None;
         }
@@ -48147,7 +48341,13 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             }
             let path = storage.join(&first.name);
             match std::fs::metadata(&path) {
-                Ok(m) => total += m.len() / width,
+                Ok(m) => {
+                    total += if is_var {
+                        (m.len() / 8).saturating_sub(1)
+                    } else {
+                        m.len() / width
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => return None,
             }

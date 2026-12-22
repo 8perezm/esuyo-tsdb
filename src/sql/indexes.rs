@@ -467,7 +467,7 @@ fn slice_value_checked(
                 None => Value::Null,
             }
         }
-        ColumnSlice::TextVar { offsets, blob } => {
+        ColumnSlice::TextVar { offsets, blob, .. } => {
             match super::exec::text_var_at(offsets, blob, pos) {
                 Some(s) => Value::Text(s),
                 None => {

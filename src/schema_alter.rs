@@ -1201,7 +1201,11 @@ impl TypedChunk {
             TypedChunk::NumericVar { offsets, blob, .. } => {
                 ColumnSlice::NumericVar { offsets, blob }
             }
-            TypedChunk::TextVar { offsets, blob, .. } => ColumnSlice::TextVar { offsets, blob },
+            TypedChunk::TextVar { offsets, blob, .. } => ColumnSlice::TextVar {
+                offsets,
+                blob,
+                dense: None,
+            },
             TypedChunk::Uuid(v) => ColumnSlice::Uuid(v),
         }
     }

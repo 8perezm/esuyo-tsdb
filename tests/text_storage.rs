@@ -524,3 +524,217 @@ fn corrupt_text_ref_record_is_an_error_not_a_null() {
         "expected corruption error, got {err:?}"
     );
 }
+
+#[test]
+fn dense_cache_refreshes_on_append_growth() {
+    // Round 3 (#226) fault test: queries after appends must reflect
+    // the new rows exactly — a stale dense cache built from the
+    // first query would under-count the appended block (or serve
+    // pre-growth ids for old rows whose encodings the writers
+    // rewrote).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let block = |engine: &Engine, start: i64, distinct_base: i64, count: i64| {
+        let mut tuples = String::new();
+        for i in start..start + count {
+            if i > start {
+                tuples.push(',');
+            }
+            let v = format!("val-{}", distinct_base + (i % 7));
+            tuples.push_str(&format!("('2026-12-11 10:00:00', '{v}', {i})"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert block");
+    };
+    block(&engine, 0, 0, 7000);
+    // Force the dense build on the first block.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000")
+    );
+    block(&engine, 7000, 7, 7000);
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some("14000")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000"),
+        "old distinct still exact after growth"
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-7'").as_deref(),
+        Some("1000"),
+        "new distinct visible after growth"
+    );
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM t WHERE txt IN ('val-0', 'val-13')"
+        )
+        .as_deref(),
+        Some("2000")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 14, "7 old + 7 new distinct: {grouped:?}");
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt LIKE 'val-1%'").as_deref(),
+        Some("5000"),
+        "val-1 + val-10..13 after reopen"
+    );
+}
+
+#[test]
+fn recovery_trim_never_serves_stale_dense() {
+    // Round 3 (#226) fault test: simulate a torn append by cutting
+    // the live offsets+blob back to a whole-row prefix before
+    // reopen. Recovery trims the other columns to the same row
+    // count; queries must then see exactly the surviving prefix —
+    // never the pre-trim counts a stale dense cache would serve.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..7000i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!("('2026-12-11 10:00:00', 'val-{}', {i})", i % 7));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("insert");
+        // Build the dense cache in this engine instance.
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+            Some("1000")
+        );
+    }
+    let blob_path = find_file(&root, "txt~var").expect("blob file");
+    let offsets_path = blob_path.with_file_name("txt");
+    let raw = std::fs::read(&offsets_path).expect("read offsets");
+    let offsets: Vec<u64> = raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    assert_eq!(offsets.len(), 7001);
+    let keep_rows = 6000usize;
+    let keep_blob = offsets[keep_rows];
+    // Cut offsets to keep_rows+1 entries and blob to the same prefix.
+    std::fs::write(
+        &offsets_path,
+        offsets[..=keep_rows]
+            .iter()
+            .flat_map(|o| o.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .expect("truncate offsets");
+    let blob_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&blob_path)
+        .expect("open blob");
+    blob_file.set_len(keep_blob).expect("truncate blob");
+    drop(blob_file);
+
+    let engine = Engine::open(&root).expect("reopen after trim");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some("6000"),
+        "trimmed rows are gone, not served from a stale cache"
+    );
+    // First 6000 rows (i = 0..5999, value i%7): residues 0..5 occur
+    // 858 times, residue 6 occurs 857 times.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("858")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-6'").as_deref(),
+        Some("857")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 7, "all 7 distinct survive the trim");
+    assert_eq!(grouped[0][1].as_deref(), Some("858"));
+}
+
+#[test]
+fn update_overlay_never_serves_base_dense() {
+    // Round 3 (#226) fault test: after an UPDATE overlay is
+    // published, filtered/grouped queries must reflect the patched
+    // values — the base pair's dense ids describe pre-patch rows
+    // and must not be served over the overlay image.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let mut tuples = String::new();
+    for i in 0..7000i64 {
+        if i > 0 {
+            tuples.push(',');
+        }
+        tuples.push_str(&format!("('2026-12-11 10:00:00', 'val-{}', {i})", i % 7));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {tuples}"))
+        .expect("insert");
+    // Dense build on the base pair.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000")
+    );
+    engine
+        .execute("UPDATE t SET txt = 'patched' WHERE n = 0")
+        .expect("patch one row");
+    engine
+        .execute("UPDATE t SET txt = NULL WHERE n = 1")
+        .expect("patch one row to null");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("999"),
+        "patched row leaves the old group"
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'patched'").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt IS NULL").as_deref(),
+        Some("1")
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t WHERE txt = 'patched' GROUP BY txt",
+    );
+    assert_eq!(
+        grouped,
+        vec![vec![Some("patched".to_string()), Some("1".to_string())]]
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'patched'").as_deref(),
+        Some("1"),
+        "overlay survives reopen with the same answers"
+    );
+}

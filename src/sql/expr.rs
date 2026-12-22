@@ -5656,7 +5656,13 @@ pub enum Vector<'a> {
     /// offset-pair (round 2, #226): literals inline, dictionary
     /// references resolved against `blob` on access — no per-row
     /// `String` materialisation (records were validated at mmap load).
-    TextVarSlice { offsets: &'a [u64], blob: &'a [u8] },
+    /// `dense` (round 3) is the partition's cached dense-id view when
+    /// available; fast kernels scan it exactly like a symbol column.
+    TextVarSlice {
+        offsets: &'a [u64],
+        blob: &'a [u8],
+        dense: Option<crate::types::TextVarDense<'a>>,
+    },
     /// UUID column borrowed from storage (16 bytes each; the all-zero
     /// GUID is NULL).
     UuidSlice(&'a [crate::uuid::Uuid]),
@@ -5783,10 +5789,12 @@ impl<'a> Vector<'a> {
                     _ => ScalarRef::Null,
                 }
             }
-            Vector::TextVarSlice { offsets, blob } => match text_var_scalar_at(offsets, blob, i) {
-                Some(s) => ScalarRef::Text(s),
-                None => ScalarRef::Null,
-            },
+            Vector::TextVarSlice { offsets, blob, .. } => {
+                match text_var_scalar_at(offsets, blob, i) {
+                    Some(s) => ScalarRef::Text(s),
+                    None => ScalarRef::Null,
+                }
+            }
             Vector::UuidSlice(v) => match v.get(i) {
                 Some(u) if !u.is_null() => ScalarRef::Uuid(*u),
                 _ => ScalarRef::Null,
@@ -5935,12 +5943,21 @@ impl<'a> ChunkView<'a> {
                 blob,
                 decoded: std::sync::OnceLock::new(),
             },
-            ChunkCol::Storage(ColumnSlice::TextVar { offsets, blob }) => {
+            ChunkCol::Storage(ColumnSlice::TextVar {
+                offsets,
+                blob,
+                dense,
+            }) => {
                 // Round 2 (#226): borrow the offset-pair instead of
                 // materialising owned strings per chunk; generic
                 // paths resolve spans via `get_scalar`, fast paths
-                // compare/hash resolved bytes directly.
-                Vector::TextVarSlice { offsets, blob }
+                // compare/hash resolved bytes directly. Round 3
+                // carries the dense-id view into the fast kernels.
+                Vector::TextVarSlice {
+                    offsets,
+                    blob,
+                    dense: *dense,
+                }
             }
             ChunkCol::Storage(ColumnSlice::Uuid(v)) => Vector::UuidSlice(v),
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
@@ -5987,12 +6004,21 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
                 blob,
             }
         }
-        ColumnSlice::TextVar { offsets, blob } => {
+        ColumnSlice::TextVar {
+            offsets,
+            blob,
+            dense,
+        } => {
             let start = range.start.min(offsets.len().saturating_sub(1));
             let end = range.end.min(offsets.len().saturating_sub(1)).max(start);
             ColumnSlice::TextVar {
                 offsets: &offsets[start..=end],
                 blob,
+                dense: dense.map(|d| crate::types::TextVarDense {
+                    ids: &d.ids[start..end.min(d.ids.len())],
+                    dict: d.dict,
+                    index: d.index,
+                }),
             }
         }
         ColumnSlice::Uuid(v) => ColumnSlice::Uuid(clamp(v, &range)),
@@ -6681,7 +6707,18 @@ fn cmp_f64_slice_const(s: &[f64], c: f64, op: BinaryOp) -> Vec<i8> {
 /// Text-var slice vs constant bytes (round 2, #226): resolve each
 /// row's span (literal inline, dictionary reference via target) and
 /// compare bytes — no `String` allocation per row, NULL rows tri -1.
-fn cmp_text_var_const(offsets: &[u64], blob: &[u8], c: &[u8], op: BinaryOp, len: usize) -> Vec<i8> {
+/// Round 3 (#226): when the partition carries dense ids, scan those
+/// exactly like main's dictionary-id path — `=`/`<>` resolve the
+/// constant to one dense id and compare ids; ordering operators
+/// evaluate the comparison once per distinct id.
+fn cmp_text_var_const(
+    offsets: &[u64],
+    blob: &[u8],
+    dense: Option<&crate::types::TextVarDense<'_>>,
+    c: &[u8],
+    op: BinaryOp,
+    len: usize,
+) -> Vec<i8> {
     use std::cmp::Ordering;
     let tri_of = |b: &[u8]| -> i8 {
         let ord = b.cmp(c);
@@ -6696,6 +6733,53 @@ fn cmp_text_var_const(offsets: &[u64], blob: &[u8], c: &[u8], op: BinaryOp, len:
         };
         tri_hit(hit)
     };
+    if let Some(dense) = dense.filter(|d| d.ids.len() >= len) {
+        let ids = &dense.ids[..len];
+        if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+            let negated = op == BinaryOp::NotEq;
+            return match dense.id_of(blob, c) {
+                Some(target) => ids
+                    .iter()
+                    .map(|&id| {
+                        if id == crate::types::TEXT_DENSE_NULL {
+                            -1
+                        } else {
+                            tri_hit((id == target) != negated)
+                        }
+                    })
+                    .collect(),
+                None => ids
+                    .iter()
+                    .map(|&id| {
+                        if id == crate::types::TEXT_DENSE_NULL {
+                            -1
+                        } else {
+                            tri_hit(negated)
+                        }
+                    })
+                    .collect(),
+            };
+        }
+        // Ordering operators: one comparison per distinct value,
+        // mapped over the dense ids (sentinel 2 = uncomputed).
+        let mut by_id = vec![2i8; dense.dict.len()];
+        let mut out = Vec::with_capacity(len);
+        for &id in ids {
+            if id == crate::types::TEXT_DENSE_NULL {
+                out.push(-1);
+                continue;
+            }
+            let slot = &mut by_id[id as usize];
+            if *slot == 2 {
+                *slot = match dense.bytes_at(blob, id) {
+                    Some(b) => tri_of(b),
+                    None => -1,
+                };
+            }
+            out.push(*slot);
+        }
+        return out;
+    }
     // Round 2 (#226): dictionary references memo by target offset in
     // a direct-mapped cache (tri-state per distinct value), so a
     // low-cardinality scan degrades to the u32-id compare shape.
@@ -6950,12 +7034,20 @@ pub(crate) fn cmp_tri(
                 }));
             }
         }
-        (Vector::TextVarSlice { offsets, blob }, Vector::Const(cv)) => match cv {
+        (
+            Vector::TextVarSlice {
+                offsets,
+                blob,
+                dense,
+            },
+            Vector::Const(cv),
+        ) => match cv {
             Value::Null => return Ok(Some(vec![-1; len])),
             Value::Text(t) => {
                 return Ok(Some(cmp_text_var_const(
                     offsets,
                     blob,
+                    dense.as_ref(),
                     t.as_bytes(),
                     op,
                     len,
@@ -6963,13 +7055,21 @@ pub(crate) fn cmp_tri(
             }
             _ => {}
         },
-        (Vector::Const(cv), Vector::TextVarSlice { offsets, blob }) => match cv {
+        (
+            Vector::Const(cv),
+            Vector::TextVarSlice {
+                offsets,
+                blob,
+                dense,
+            },
+        ) => match cv {
             Value::Null => return Ok(Some(vec![-1; len])),
             Value::Text(t) => {
                 let rop = rev_cmp(op);
                 return Ok(Some(cmp_text_var_const(
                     offsets,
                     blob,
+                    dense.as_ref(),
                     t.as_bytes(),
                     rop,
                     len,
@@ -7681,6 +7781,16 @@ fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> {
             .iter()
             .map(|o| hit(o.is_none()))
             .collect(),
+        Vector::TextVarSlice {
+            offsets,
+            dense: Some(dense),
+            ..
+        } if dense.ids.len() >= len => dense
+            .ids
+            .iter()
+            .take(len)
+            .map(|&id| hit(id == crate::types::TEXT_DENSE_NULL))
+            .collect(),
         Vector::TextVarSlice { offsets, .. } => {
             offsets.windows(2).map(|w| hit(w[0] == w[1])).collect()
         }
@@ -7820,7 +7930,12 @@ fn typed_in_tri(
     // Text-var left operand (round 2, #226): constant text/NULL
     // elements resolved once; per-row resolved-span membership, no
     // allocation.
-    if let Vector::TextVarSlice { offsets, blob } = lv {
+    if let Vector::TextVarSlice {
+        offsets,
+        blob,
+        dense,
+    } = lv
+    {
         let mut set: Vec<&[u8]> = Vec::with_capacity(elems.len());
         let mut saw_null_elem = false;
         for e in elems {
@@ -7828,6 +7943,55 @@ fn typed_in_tri(
                 Vector::Const(Value::Null) => saw_null_elem = true,
                 Vector::Const(Value::Text(t)) => set.push(t.as_bytes()),
                 _ => return None,
+            }
+        }
+        // Round 3 (#226): resolve constants to dense ids once and
+        // scan ids like the symbol arm above, with the tri-state
+        // outcomes hoisted out of the per-row closure.
+        if !empty_list {
+            if let Some(dense) = dense.as_ref().filter(|d| d.ids.len() >= len) {
+                let mut id_set: Vec<u32> = Vec::with_capacity(set.len());
+                for b in &set {
+                    if let Some(id) = dense.id_of(blob, b) {
+                        id_set.push(id);
+                    }
+                }
+                let found_tri = finish(true, saw_null_elem, false);
+                let missed_tri = finish(false, saw_null_elem, false);
+                let ids = &dense.ids[..len];
+                if id_set.len() == 1 {
+                    let target = id_set[0];
+                    return Some(
+                        ids.iter()
+                            .map(|&id| {
+                                if id == crate::types::TEXT_DENSE_NULL {
+                                    -1
+                                } else if id == target {
+                                    found_tri
+                                } else {
+                                    missed_tri
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+                let mut marked = vec![0u8; dense.dict.len()];
+                for &id in &id_set {
+                    marked[id as usize] = 1;
+                }
+                return Some(
+                    ids.iter()
+                        .map(|&id| {
+                            if id == crate::types::TEXT_DENSE_NULL {
+                                -1
+                            } else if marked[id as usize] != 0 {
+                                found_tri
+                            } else {
+                                missed_tri
+                            }
+                        })
+                        .collect(),
+                );
             }
         }
         // Direct-mapped memo by reference target (round 2, #226).
@@ -8250,7 +8414,14 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
                         })
                         .collect::<Vec<i8>>(),
                 ),
-                (Vector::TextVarSlice { offsets, blob }, Vector::Const(Value::Text(pat))) => {
+                (
+                    Vector::TextVarSlice {
+                        offsets,
+                        blob,
+                        dense,
+                    },
+                    Vector::Const(Value::Text(pat)),
+                ) => {
                     // Round 2 (#226): evaluate the pattern once per
                     // distinct value in the chunk — dictionary
                     // references memo by target offset in a direct-
@@ -8288,47 +8459,72 @@ pub fn eval_tri(expr: &Expr, chunk: &ChunkView<'_>) -> Result<Vec<i8>> {
                             Err(_) => -1,
                         }
                     };
-                    const LCACHE: usize = 16384;
-                    let mut cache: Vec<(u32, i8)> = vec![(u32::MAX, 0); LCACHE];
-                    let mut by_bytes = crate::sql::exec::fx_map_with_capacity::<&[u8], i8>(256);
-                    let mut out = Vec::with_capacity(chunk.len);
-                    for i in 0..chunk.len {
-                        let (Some(&lo), Some(&hi)) = (offsets.get(i), offsets.get(i + 1)) else {
-                            out.push(-1);
-                            continue;
-                        };
-                        if lo == hi {
-                            out.push(-1);
-                            continue;
-                        }
-                        let span = match blob.get(lo as usize..hi as usize) {
-                            Some(s) => s,
-                            None => {
+                    // Round 3 (#226): dense ids — evaluate the
+                    // pattern once per distinct id (lazily, sentinel
+                    // 2 = uncomputed), mirroring the SymbolSlice arm.
+                    if let Some(dense) = dense.as_ref().filter(|d| d.ids.len() >= chunk.len) {
+                        let mut by_id = vec![2i8; dense.dict.len()];
+                        let out: Vec<i8> = dense.ids[..chunk.len]
+                            .iter()
+                            .map(|&id| {
+                                if id == crate::types::TEXT_DENSE_NULL {
+                                    return -1;
+                                }
+                                let slot = &mut by_id[id as usize];
+                                if *slot == 2 {
+                                    *slot = match dense.bytes_at(blob, id) {
+                                        Some(b) => eval_bytes(b),
+                                        None => -1,
+                                    };
+                                }
+                                *slot
+                            })
+                            .collect();
+                        Some(out)
+                    } else {
+                        const LCACHE: usize = 16384;
+                        let mut cache: Vec<(u32, i8)> = vec![(u32::MAX, 0); LCACHE];
+                        let mut by_bytes = crate::sql::exec::fx_map_with_capacity::<&[u8], i8>(256);
+                        let mut out = Vec::with_capacity(chunk.len);
+                        for i in 0..chunk.len {
+                            let (Some(&lo), Some(&hi)) = (offsets.get(i), offsets.get(i + 1))
+                            else {
+                                out.push(-1);
+                                continue;
+                            };
+                            if lo == hi {
                                 out.push(-1);
                                 continue;
                             }
-                        };
-                        let key = match crate::types::text_var_ref_parts(span) {
-                            Some((target, _)) => target,
-                            None => lo as u32,
-                        };
-                        let slot = (key.wrapping_mul(2654435761) >> 16) as usize & (LCACHE - 1);
-                        if cache[slot].0 == key {
-                            out.push(cache[slot].1);
-                            continue;
-                        }
-                        let bytes = match text_var_bytes_at(offsets, blob, i) {
-                            Some(b) => b,
-                            None => {
-                                out.push(-1);
+                            let span = match blob.get(lo as usize..hi as usize) {
+                                Some(s) => s,
+                                None => {
+                                    out.push(-1);
+                                    continue;
+                                }
+                            };
+                            let key = match crate::types::text_var_ref_parts(span) {
+                                Some((target, _)) => target,
+                                None => lo as u32,
+                            };
+                            let slot = (key.wrapping_mul(2654435761) >> 16) as usize & (LCACHE - 1);
+                            if cache[slot].0 == key {
+                                out.push(cache[slot].1);
                                 continue;
                             }
-                        };
-                        let t = *by_bytes.entry(bytes).or_insert_with(|| eval_bytes(bytes));
-                        cache[slot] = (key, t);
-                        out.push(t);
+                            let bytes = match text_var_bytes_at(offsets, blob, i) {
+                                Some(b) => b,
+                                None => {
+                                    out.push(-1);
+                                    continue;
+                                }
+                            };
+                            let t = *by_bytes.entry(bytes).or_insert_with(|| eval_bytes(bytes));
+                            cache[slot] = (key, t);
+                            out.push(t);
+                        }
+                        Some(out)
                     }
-                    Some(out)
                 }
                 (Vector::TextSlice(s), Vector::Const(Value::Text(pat))) => Some(
                     s.iter()
