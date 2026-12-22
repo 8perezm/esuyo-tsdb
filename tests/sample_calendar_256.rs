@@ -9,7 +9,7 @@
 //! buckets report count 0 (see tests/ext_aggregates.rs), where the
 //! reference reports NULL counts.
 
-use esuyo_tsdb::{Engine, QueryResult};
+use esuyo_tsdb::{Engine, QueryResult, Value};
 
 fn rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     match engine.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}")) {
@@ -855,4 +855,172 @@ fn week_functions_dst_zones_272() {
             .collect();
         assert_eq!(got_set, expect_set, "{zone} SAMPLE BY 1w labels");
     }
+}
+
+/// #283: the interval argument is parsed once when constant (the
+/// vector path's broadcast argument / the scalar cache), but a
+/// column-valued or `$1`-parameter interval must give byte-identical
+/// results to the constant form for every round-2 spelling —
+/// including the week-spelling rule (`'1w'`/`'1 week'` Monday vs
+/// `'7d'`/`'7 days'` epoch Thursday) and NULL handling.
+#[test]
+fn bucket_interval_const_column_param_agree_283() {
+    let e = Engine::in_memory();
+    e.execute("CREATE TABLE iv283 (ts TIMESTAMP, iv TEXT, ivs SYMBOL)")
+        .expect("create iv283");
+    // Three timestamps: Friday morning, Friday mid-morning, Sunday.
+    // 2026-12-11 is a Friday; its ISO Monday is 2026-12-07 and its
+    // epoch (Thursday) week starts 2026-12-10.
+    let timestamps = [
+        "2026-12-11 09:30:00",
+        "2026-12-11 10:05:00",
+        "2026-12-13 09:30:00",
+    ];
+    // Spellings accepted by timestamp_floor (compact + verbose).
+    let floor_spellings = ["1h", "1d", "1w", "2w", "1 week", "7 days"];
+    // Expected floor of the first timestamp under each spelling.
+    let expect_first: &[(&str, &str)] = &[
+        ("1h", "2026-12-11 09:00:00"),
+        ("1d", "2026-12-11 00:00:00"),
+        ("1w", "2026-12-07 00:00:00"),
+        ("2w", "2026-11-30 00:00:00"), // 2-week grid: block starts Mon 2026-11-30
+        ("1 week", "2026-12-07 00:00:00"),
+        ("7 days", "2026-12-10 00:00:00"),
+    ];
+    let mut examined = 0usize;
+    for sp in floor_spellings {
+        for t in timestamps {
+            e.execute(&format!("INSERT INTO iv283 VALUES ('{t}','{sp}','{sp}')"))
+                .expect("insert iv283");
+            examined += 1;
+        }
+    }
+    // One NULL-interval row. (A NULL timestamp cannot be inserted:
+    // `ts` is the designated timestamp column. NULL-timestamp cases
+    // below use scalar SELECTs instead.)
+    e.execute("INSERT INTO iv283 VALUES ('2026-12-11 09:30:00',NULL,NULL)")
+        .expect("insert null iv");
+    examined += 1;
+
+    let param_rows = |sql: &str, params: &[Value]| -> Vec<Vec<Option<String>>> {
+        match e.execute_params(sql, params) {
+            Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+
+    for (sp, &(_, expect)) in floor_spellings.iter().zip(expect_first) {
+        let where_iv = format!("WHERE iv = '{sp}'");
+        let const_rs = rows(
+            &e,
+            &format!("SELECT timestamp_floor('{sp}', ts) FROM iv283 {where_iv} ORDER BY ts"),
+        );
+        let col_rs = rows(
+            &e,
+            &format!("SELECT timestamp_floor(iv, ts) FROM iv283 {where_iv} ORDER BY ts"),
+        );
+        let sym_rs = rows(
+            &e,
+            &format!("SELECT timestamp_floor(ivs, ts) FROM iv283 {where_iv} ORDER BY ts"),
+        );
+        let par_rs = param_rows(
+            &format!("SELECT timestamp_floor($1, ts) FROM iv283 {where_iv} ORDER BY ts"),
+            &[Value::Text(sp.to_string())],
+        );
+        assert_eq!(const_rs.len(), 3, "{sp}");
+        assert_eq!(col_rs, const_rs, "column iv disagrees for {sp}");
+        assert_eq!(sym_rs, const_rs, "symbol ivs disagrees for {sp}");
+        assert_eq!(par_rs, const_rs, "param $1 disagrees for {sp}");
+        assert_eq!(
+            const_rs[0][0].as_deref(),
+            Some(expect),
+            "{sp} round-2 floor of {}",
+            timestamps[0]
+        );
+        examined += 4 * 3;
+    }
+
+    // The verbose-only bucket functions: const == column == param.
+    // A separate table, so no chunk mixes a compact-spelling row
+    // (which xbar/bar/time_bucket refuse) into a verbose query.
+    e.execute("CREATE TABLE iv283v (ts TIMESTAMP, iv TEXT)")
+        .expect("create iv283v");
+    for sp in ["1 hour", "1 day", "1 week", "2 weeks", "7 days"] {
+        for t in timestamps {
+            e.execute(&format!("INSERT INTO iv283v VALUES ('{t}','{sp}')"))
+                .expect("insert iv283v verbose");
+        }
+        for f in ["xbar", "bar", "time_bucket"] {
+            let where_iv = format!("WHERE iv = '{sp}'");
+            let const_rs = rows(
+                &e,
+                &format!("SELECT {f}('{sp}', ts) FROM iv283v {where_iv} ORDER BY ts"),
+            );
+            let col_rs = rows(
+                &e,
+                &format!("SELECT {f}(iv, ts) FROM iv283v {where_iv} ORDER BY ts"),
+            );
+            let par_rs = param_rows(
+                &format!("SELECT {f}($1, ts) FROM iv283v {where_iv} ORDER BY ts"),
+                &[Value::Text(sp.to_string())],
+            );
+            assert_eq!(col_rs, const_rs, "{f} column disagrees for {sp}");
+            assert_eq!(par_rs, const_rs, "{f} param disagrees for {sp}");
+            examined += 3 * const_rs.len();
+        }
+    }
+
+    // NULL arguments are NULL in every form. A NULL timestamp
+    // cannot be stored in the designated column, so the NULL-ts
+    // forms are scalar SELECTs (constant and $2-parameter).
+    let rs = rows(
+        &e,
+        "SELECT timestamp_floor(NULL, '2026-12-11 09:30:00'), \
+         timestamp_floor('1h', NULL), xbar('1 hour', NULL), \
+         time_bucket(NULL, '2026-12-11 09:30:00')",
+    );
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert!(
+        rs[0].iter().all(Option::is_none),
+        "NULL args must stay NULL: {rs:?}"
+    );
+    let rs = param_rows(
+        "SELECT timestamp_floor($1, $2)",
+        &[Value::Text("1h".to_string()), Value::Null],
+    );
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert!(rs[0][0].is_none(), "NULL $2 must stay NULL: {rs:?}");
+    let rs = param_rows(
+        "SELECT timestamp_floor($1, ts) FROM iv283 WHERE iv IS NULL",
+        &[Value::Null],
+    );
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert!(rs[0][0].is_none(), "NULL $1 must stay NULL: {rs:?}");
+    // The NULL-interval row through the column form.
+    let rs = rows(
+        &e,
+        "SELECT timestamp_floor(iv, ts) FROM iv283 WHERE iv IS NULL",
+    );
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert!(rs[0][0].is_none(), "NULL iv must stay NULL: {rs:?}");
+    examined += 4;
+
+    // Edge: a bad constant interval with only NULL timestamps never
+    // reaches the parse (strict NULL short-circuit), matching the
+    // pre-#283 scalar behaviour; with a live timestamp it errors.
+    let rs = rows(&e, "SELECT timestamp_floor('junk', NULL)");
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert!(rs[0][0].is_none(), "{rs:?}");
+    assert!(
+        e.execute("SELECT timestamp_floor('junk', ts) FROM iv283 WHERE ts IS NOT NULL")
+            .is_err(),
+        "bad interval with live rows must error"
+    );
+    assert!(
+        e.execute("SELECT xbar('1h', ts) FROM iv283 WHERE iv = '1h'")
+            .is_err(),
+        "xbar keeps refusing compact spellings"
+    );
+    examined += 3;
+    assert!(examined >= 100, "N={examined}");
 }

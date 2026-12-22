@@ -9,7 +9,7 @@
 //! and interval units are refused with a clear error instead of being
 //! rendered silently wrong.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::decimal::Decimal;
 use crate::error::{Error, Result};
@@ -30,6 +30,13 @@ thread_local! {
     /// cryptographic either).  Seeded from the monotonic clock once per
     /// thread; a zero state is replaced with a fixed non-zero value.
     static RANDOM_STATE: Cell<u64> = Cell::new(seed_random());
+    /// One-entry `BucketSpec` cache (#283): the interval text of the
+    /// last successfully parsed bucket call on this thread, with its
+    /// compact flag. Keyed by *content*, so a hit is correct for any
+    /// call site, dictionary or query; a miss costs one parse and
+    /// replaces the entry. Errors are never cached.
+    static BUCKET_SPEC_CACHE: RefCell<Option<(String, bool, BucketSpec)>> =
+        const { RefCell::new(None) };
 }
 
 fn seed_random() -> u64 {
@@ -132,19 +139,29 @@ fn ts_arg(s: ScalarRef<'_>) -> Result<i64> {
     scalar_to_timestamp(s)?.ok_or_else(|| Error::TypeError("expected a timestamp argument".into()))
 }
 
-/// Number of whole 10^n seconds in an interval unit.
+/// Number of whole 10^n seconds in an interval unit. Case-insensitive
+/// and allocation-free (#283): callers pass the raw unit text.
 fn interval_unit_ns(unit: &str) -> Option<i128> {
     const SECOND: i128 = NS_PER_SECOND as i128;
-    match unit.trim_end_matches('s') {
-        "nanosecond" => Some(1),
-        "microsecond" => Some(1_000),
-        "millisecond" => Some(1_000_000),
-        "second" => Some(SECOND),
-        "minute" => Some(60 * SECOND),
-        "hour" => Some(3_600 * SECOND),
-        "day" => Some(86_400 * SECOND),
-        "week" => Some(7 * 86_400 * SECOND),
-        _ => None,
+    let u = unit.trim_end_matches(['s', 'S']);
+    if u.eq_ignore_ascii_case("nanosecond") {
+        Some(1)
+    } else if u.eq_ignore_ascii_case("microsecond") {
+        Some(1_000)
+    } else if u.eq_ignore_ascii_case("millisecond") {
+        Some(1_000_000)
+    } else if u.eq_ignore_ascii_case("second") {
+        Some(SECOND)
+    } else if u.eq_ignore_ascii_case("minute") {
+        Some(60 * SECOND)
+    } else if u.eq_ignore_ascii_case("hour") {
+        Some(3_600 * SECOND)
+    } else if u.eq_ignore_ascii_case("day") {
+        Some(86_400 * SECOND)
+    } else if u.eq_ignore_ascii_case("week") {
+        Some(7 * 86_400 * SECOND)
+    } else {
+        None
     }
 }
 
@@ -180,19 +197,25 @@ fn bucket_day_week(ns: i64, stride: i128, is_tstz: bool) -> Option<i64> {
 /// Fractional week counts (`'1.5 weeks'`) have no Monday grid and
 /// fall back to the fixed stride.
 fn bucket_week_weeks(raw: &str) -> Option<i128> {
-    let t = raw.trim().to_ascii_lowercase();
-    if t == "w" {
+    // Allocation-free and case-insensitive (#283): this runs only
+    // when the stride is a whole number of weeks (see `BucketSpec`),
+    // and must not lowercase-allocate even then.
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("w") {
         return Some(1);
     }
-    let split = t.find(|c: char| !c.is_ascii_digit())?;
-    let (digits, unit) = t.split_at(split);
-    if !digits.is_empty() && unit == "w" {
-        return digits.parse::<i128>().ok().filter(|&w| w >= 1);
+    if let Some(split) = t.find(|c: char| !c.is_ascii_digit()) {
+        let (digits, unit) = t.split_at(split);
+        if !digits.is_empty() && unit.eq_ignore_ascii_case("w") {
+            return digits.parse::<i128>().ok().filter(|&w| w >= 1);
+        }
     }
     let mut parts = t.split_whitespace();
     let count_text = parts.next()?;
     let unit = parts.next()?;
-    if parts.next().is_some() || (unit != "week" && unit != "weeks") {
+    if parts.next().is_some()
+        || !(unit.eq_ignore_ascii_case("week") || unit.eq_ignore_ascii_case("weeks"))
+    {
         return None;
     }
     let count: f64 = count_text.parse().ok()?;
@@ -210,13 +233,8 @@ fn bucket_week_weeks(raw: &str) -> Option<i128> {
 /// otherwise); other intervals keep the existing behaviour
 /// (session-zone day/week truncation for timestamptz, epoch stride
 /// otherwise).
-fn bucket_value(
-    name: &str,
-    stride: i128,
-    week_weeks: Option<i128>,
-    ts_ns: i64,
-    is_tstz: bool,
-) -> Result<Value> {
+fn bucket_value(name: &str, spec: BucketSpec, ts_ns: i64, is_tstz: bool) -> Result<Value> {
+    let BucketSpec { stride, week_weeks } = spec;
     let week_ns = 7 * NS_PER_DAY as i128;
     if let Some(weeks) = week_weeks.filter(|&w| w >= 1 && stride == w * week_ns) {
         let b = if is_tstz {
@@ -266,24 +284,114 @@ fn parse_compact_interval(raw: &str) -> Option<i128> {
     (ns >= 1).then_some(ns)
 }
 
-/// `parse_interval` plus the compact spellings above; used only by
-/// `timestamp_floor` (the other bucket functions keep refusing them).
-fn parse_interval_with_compact(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
-    match parse_interval(s, dict) {
-        Ok(ns) => Ok(ns),
-        Err(e) => {
-            let raw = text_arg(s, dict)?;
-            parse_compact_interval(&raw).ok_or(e)
+/// A parsed bucket interval for `timestamp_floor` / `xbar` / `bar` /
+/// `time_bucket` (#283): the fixed stride plus, for week-spelled
+/// intervals, the whole-week count of the ISO-Monday grid. Built
+/// once per constant argument (vector path) or cached by content
+/// (scalar path), so the per-row path is pure integer arithmetic
+/// with no string work. `week_weeks` is only computed when the
+/// stride is a whole number of weeks — the only case the week rule
+/// can apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BucketSpec {
+    pub(crate) stride: i128,
+    pub(crate) week_weeks: Option<i128>,
+}
+
+impl BucketSpec {
+    /// Parse interval text into a spec. `compact` additionally
+    /// accepts the compact spellings (`'1h'`, `'7d'`, bare `'w'`)
+    /// that only `timestamp_floor` accepts verbosely-failed text.
+    fn from_text(raw: &str, compact: bool) -> Result<Self> {
+        let stride = match parse_interval_str(raw) {
+            Ok(ns) => ns,
+            Err(e) => {
+                if !compact {
+                    return Err(e);
+                }
+                parse_compact_interval(raw).ok_or(e)?
+            }
+        };
+        let week_ns = 7 * NS_PER_DAY as i128;
+        let week_weeks = if stride % week_ns == 0 {
+            bucket_week_weeks(raw)
+        } else {
+            None
+        };
+        Ok(Self { stride, week_weeks })
+    }
+
+    /// Spec for one scalar interval argument: one borrowed text view
+    /// (no owned materialisation for text/symbol scalars), served
+    /// from the one-entry content cache when the same text was the
+    /// last one parsed on this thread.
+    pub(crate) fn from_scalar(s: ScalarRef<'_>, dict: &SymSnapshot, compact: bool) -> Result<Self> {
+        let raw = scalar_text_cow(s, dict).ok_or_else(|| {
+            Error::TypeError(format!("expected a text argument, got {}", kind(s)))
+        })?;
+        if let Some(spec) = BUCKET_SPEC_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            match cache.as_ref() {
+                Some((text, c, spec)) if *c == compact && text.as_str() == raw.as_ref() => {
+                    Some(*spec)
+                }
+                _ => None,
+            }
+        }) {
+            return Ok(spec);
         }
+        let spec = Self::from_text(&raw, compact)?;
+        BUCKET_SPEC_CACHE.with(|cache| {
+            *cache.borrow_mut() = Some((raw.into_owned(), compact, spec));
+        });
+        Ok(spec)
     }
 }
 
-/// Parse a text interval such as `'5 minutes'`, `'1 day'`, `'250ms'` is
-/// *not* accepted (no silent guesses).  Unknown units are refused.
-fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
-    let raw = text_arg(s, dict)?;
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let mut parts = trimmed.split_whitespace();
+/// The bucket functions and whether their interval may use compact
+/// spellings: `timestamp_floor` accepts `'1h'`/`'7d'`/`'w'`;
+/// `xbar`/`bar`/`time_bucket` accept only the verbose forms.
+/// `xbar`/`bar` return a timestamp only for the timestamp overload.
+pub(crate) fn bucket_compact(name: &str, ty: SqlType) -> Option<bool> {
+    match name {
+        "timestamp_floor" => Some(true),
+        "time_bucket" => Some(false),
+        "xbar" | "bar" if ty == SqlType::Timestamp => Some(false),
+        _ => None,
+    }
+}
+
+/// Spec parsed from a *constant* interval scalar (the vector path's
+/// broadcast argument), or `None` when `name` is not a bucket
+/// function for this result type. The caller keeps the `Err` until
+/// a row actually needs it, preserving NULL short-circuiting.
+pub(crate) fn const_bucket_spec(
+    name: &str,
+    ty: SqlType,
+    arg0: ScalarRef<'_>,
+    dict: &SymSnapshot,
+) -> Option<Result<BucketSpec>> {
+    let compact = bucket_compact(name, ty)?;
+    Some(BucketSpec::from_scalar(arg0, dict, compact))
+}
+
+/// Bucket one timestamp scalar with a pre-parsed spec: pure integer
+/// arithmetic apart from `ts_arg` on text timestamps.
+pub(crate) fn bucket_from_scalar(
+    name: &str,
+    spec: BucketSpec,
+    ts: ScalarRef<'_>,
+    is_tstz: bool,
+) -> Result<Value> {
+    bucket_value(name, spec, ts_arg(ts)?, is_tstz)
+}
+
+/// Parse a text interval such as `'5 minutes'` or `'1 day'`.
+/// `'250ms'` is *not* accepted (no silent guesses). Unknown units
+/// are refused. Allocation-free (#283): operates on the borrowed
+/// text, case-insensitively.
+fn parse_interval_str(raw: &str) -> Result<i128> {
+    let mut parts = raw.split_whitespace();
     let count_text = parts.next().ok_or_else(|| {
         Error::Unsupported("interval must look like '5 minutes' (got an empty string)".into())
     })?;
@@ -311,6 +419,14 @@ fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
         )));
     }
     Ok(ns as i128)
+}
+
+/// Borrowed-text `parse_interval` for scalar arguments (one text
+/// view per call, no owned materialisation for text/symbol scalars).
+fn parse_interval(s: ScalarRef<'_>, dict: &SymSnapshot) -> Result<i128> {
+    let raw = scalar_text_cow(s, dict)
+        .ok_or_else(|| Error::TypeError(format!("expected a text argument, got {}", kind(s))))?;
+    parse_interval_str(&raw)
 }
 
 fn checked_timestamp(ns: i128, context: &str) -> Result<Value> {
@@ -1770,11 +1886,10 @@ pub(crate) fn apply_extra(
             if args.iter().any(|a| a.is_null()) {
                 Value::Null
             } else if ty == SqlType::Timestamp {
-                let stride = parse_interval(arg(args, 0), dict)?;
-                let week_weeks = bucket_week_weeks(&text_arg(arg(args, 0), dict)?);
+                let spec = BucketSpec::from_scalar(arg(args, 0), dict, false)?;
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
-                bucket_value(name, stride, week_weeks, ts_ns, is_tstz)?
+                bucket_value(name, spec, ts_ns, is_tstz)?
             } else if ty == SqlType::Long {
                 let width = int_arg(arg(args, 0), name)?;
                 let x = int_arg(arg(args, 1), name)?;
@@ -1976,22 +2091,20 @@ pub(crate) fn apply_extra(
             if arg(args, 0).is_null() || arg(args, 1).is_null() {
                 Value::Null
             } else {
-                let stride = parse_interval(arg(args, 0), dict)?;
-                let week_weeks = bucket_week_weeks(&text_arg(arg(args, 0), dict)?);
+                let spec = BucketSpec::from_scalar(arg(args, 0), dict, false)?;
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
-                bucket_value(name, stride, week_weeks, ts_ns, is_tstz)?
+                bucket_value(name, spec, ts_ns, is_tstz)?
             }
         }
         "timestamp_floor" => {
             if arg(args, 0).is_null() || arg(args, 1).is_null() {
                 Value::Null
             } else {
-                let stride = parse_interval_with_compact(arg(args, 0), dict)?;
-                let week_weeks = bucket_week_weeks(&text_arg(arg(args, 0), dict)?);
+                let spec = BucketSpec::from_scalar(arg(args, 0), dict, true)?;
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
-                bucket_value(name, stride, week_weeks, ts_ns, is_tstz)?
+                bucket_value(name, spec, ts_ns, is_tstz)?
             }
         }
         "date_bin" => {
@@ -2293,6 +2406,56 @@ mod tests {
         // The bare-'w' compact parse agrees with the detector.
         assert_eq!(parse_compact_interval("w"), Some(7 * NS_PER_DAY as i128));
         assert_eq!(parse_compact_interval("2w"), Some(14 * NS_PER_DAY as i128));
+        // Case-insensitive spellings, no allocation (#283).
+        assert_eq!(bucket_week_weeks("W"), Some(1));
+        assert_eq!(bucket_week_weeks("2W"), Some(2));
+        assert_eq!(bucket_week_weeks(" 1 Week "), Some(1));
+        assert_eq!(bucket_week_weeks("3 WEEKS"), Some(3));
+    }
+
+    #[test]
+    fn bucket_spec_parsing_matches_round2_spellings() {
+        // (text, compact, stride_days_or_hours_check, week_weeks)
+        // Strides are asserted in ns via NS_PER_DAY / hour multiples.
+        let hour = 3_600 * NS_PER_SECOND as i128;
+        let day = NS_PER_DAY as i128;
+        let cases: &[(&str, bool, i128, Option<i128>)] = &[
+            ("1h", true, hour, None),
+            ("1 hour", false, hour, None),
+            ("1d", true, day, None),
+            ("1 day", false, day, None),
+            ("1w", true, 7 * day, Some(1)),
+            ("w", true, 7 * day, Some(1)),
+            ("2w", true, 14 * day, Some(2)),
+            ("1 week", false, 7 * day, Some(1)),
+            ("2 weeks", false, 14 * day, Some(2)),
+            ("7d", true, 7 * day, None),
+            ("7 days", false, 7 * day, None),
+            ("14 days", false, 14 * day, None),
+            ("1.5 weeks", false, (3 * 7 * day) / 2, None),
+        ];
+        assert_eq!(cases.len(), 13);
+        for &(text, compact, stride, weeks) in cases {
+            let spec = BucketSpec::from_text(text, compact)
+                .unwrap_or_else(|e| panic!("{text:?} compact={compact}: {e}"));
+            assert_eq!(spec.stride, stride, "{text:?}");
+            assert_eq!(spec.week_weeks, weeks, "{text:?}");
+            // Re-parsing (cache-miss path) is stable.
+            let again = BucketSpec::from_text(text, compact).unwrap();
+            assert_eq!(again, spec, "{text:?}");
+        }
+        // Compact spellings stay refused without the compact flag,
+        // and junk is refused either way.
+        assert!(BucketSpec::from_text("1h", false).is_err());
+        assert!(BucketSpec::from_text("1w", false).is_err());
+        assert!(BucketSpec::from_text("junk", true).is_err());
+        assert!(BucketSpec::from_text("", true).is_err());
+        // Verbose parsing is case-insensitive without allocating.
+        assert_eq!(BucketSpec::from_text("1 HOUR", false).unwrap().stride, hour);
+        assert_eq!(
+            BucketSpec::from_text("2 Weeks", false).unwrap().week_weeks,
+            Some(2)
+        );
     }
 
     #[test]
