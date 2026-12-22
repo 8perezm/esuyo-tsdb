@@ -4243,6 +4243,12 @@ fn publish_and_swap(
     // constructor's physical scan — keeps any unpublished tail
     // invisible exactly as before.
     new_handle.seed_visible_map(old_handle.visible_map_snapshot());
+    // Tombstone states carry over verbatim too (row positions and
+    // bits are unchanged by the conversion; `deleted_state_for`
+    // revalidates gen/layout on use). Without this the replacement
+    // handle's `live_row_count_fast` counts deleted rows as live
+    // until its first snapshot (#249 follow-up).
+    new_handle.seed_deleted_map(old_handle.deleted_map_snapshot());
     // Constraint state is keyed by stable column ids and survives
     // the handle swap (ALTER that changes it republishes afterwards).
     new_handle.set_enforcement_state(old_handle.enforcement());
@@ -5164,6 +5170,7 @@ pub(crate) fn apply_rename_table_record(
                 new_handle.set_constraints(carried);
             }
             new_handle.seed_visible_map(oh.visible_map_snapshot());
+            new_handle.seed_deleted_map(oh.deleted_map_snapshot());
             // Constraint enforcement state is keyed by stable column ids
             // and must survive the handle swap just like the schema; the
             // sidecar file was renamed on disk above, so a restart would

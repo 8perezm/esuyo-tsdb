@@ -5775,13 +5775,13 @@ fn execute_delete(
         let (scan_pool, gentle_scan) = delete_scan_pool_for_statement();
         let yield_between_chunks =
             gentle_scan || std::env::var("ESUYO_DELETE_YIELD").is_ok_and(|v| v == "1");
-        // capture the session zone HERE, on the executing
+        // Capture the statement context HERE, on the executing
         // thread. `scan_chunks` runs under `pool.install` (below) or
         // on rayon workers; a capture inside it would read those
-        // threads' default UTC thread-local and silently evaluate
-        // mixed temporal compares in the wrong zone (mirrors the
-        // UPDATE scan at the execute_update pool install).
-        let zone = super::tz::current_zone();
+        // threads' default thread-locals and silently evaluate
+        // mixed temporal compares (and e.g. `pg_notify` in WHERE)
+        // in the wrong session (#252; mirrors the UPDATE scan).
+        let stmt_ctx = super::stmt_context::StmtContext::capture();
         let scan_chunks = || -> Result<Vec<DeleteChunkHits>> {
             let scan_one = |task: &MutationTask<'_>| -> Result<DeleteChunkHits> {
                 check_token(cancel)?;
@@ -5849,7 +5849,7 @@ fn execute_delete(
                 tasks
                     .par_iter()
                     .map(|t| {
-                        let _zone_guard = super::tz::enter_zone_value(&zone);
+                        let _ctx_guard = stmt_ctx.enter();
                         scan_one(t)
                     })
                     .collect()
@@ -8446,12 +8446,12 @@ fn execute_update(
         )
     };
     let scans: Vec<Result<Option<UpdatePartitionScan>>> = if parallel_parts {
-        let zone = super::tz::current_zone();
+        let stmt_ctx = super::stmt_context::StmtContext::capture();
         let run = || {
             parts
                 .par_iter()
                 .map(|part| {
-                    let _zone_guard = super::tz::enter_zone_value(&zone);
+                    let _ctx_guard = stmt_ctx.enter();
                     scan_part(part)
                 })
                 .collect::<Vec<_>>()
@@ -31354,12 +31354,12 @@ pub fn execute_select<'a>(
                         deleted: partition.deleted_state().cloned(),
                     });
                 }
-                let zone = super::tz::current_zone();
+                let stmt_ctx = super::stmt_context::StmtContext::capture();
                 let (mut sels, mut sel_masks): (Vec<SourceSelection>, Vec<Vec<bool>>) = sources
                     .par_iter()
                     .zip(scanned_dates.par_iter())
                     .map(|(source, date)| {
-                        let _zone_guard = super::tz::enter_zone_value(&zone);
+                        let _ctx_guard = stmt_ctx.enter();
                         attr_selection(
                             &handle,
                             *date,
@@ -32546,73 +32546,24 @@ fn run_select<'a>(
         }
     };
 
-    let zone = super::tz::current_zone();
-    // Statement thread-locals the calling thread carries (session id,
-    // GUC state, ceilings, budgets, identity, pid): chunk tasks may
-    // run on pool workers that never saw the statement entry — on
-    // the rayon global pool the calling thread usually executes
-    // inline, but stolen chunks already ran context-free, and the
-    // #45 writer-lane pool (`pool.install` below) never runs on the
-    // calling thread at all.  Capture once, re-enter per chunk
-    // (like the tz zone above), so sessionful evaluation
-    // (`set_config`, `current_setting`, sequence owners,
-    // `pg_backend_pid()`) lands in the calling session either way.
-    let stmt_sid = super::sequences::current_session_id();
-    let stmt_guc = super::session_guc::active_snapshot();
-    let stmt_ceiling = super::session_guc::operator_ceiling();
-    let stmt_pid = super::sessions::current_pid();
-    let stmt_mem = crate::sql::mem_budget::current();
-    let stmt_limit_override = crate::sql::mem_budget::limit_override();
-    let stmt_iv_style = super::tz::current_interval_style();
-    let stmt_identity = super::roles::identity_snapshot();
-    // #247 carry (audit of every thread-local expression evaluation
-    // can touch): the notify hub and the session datestyle were the
-    // two pieces NOT re-entered per chunk. Without the hub,
-    // `pg_notify`/`pg_notification_queue_usage`/
-    // `pg_listening_channels` evaluated in a stolen or writer-pool
-    // chunk silently saw no hub (notify.rs) and the notification was
-    // lost — the constant `SELECT pg_notify(...)` form included,
-    // because its one-row Empty-source task runs on the writer pool
-    // whenever the writer signal is live. The hub is a
-    // `Mutex`-guarded Arc shared with the calling thread, so
-    // publishes/staged tx notifications merge back in issue order
-    // per chunk with no extra plumbing. Datestyle is read by
-    // `session_setting_value("datestyle")` in chunks when no GUC
-    // value shadows it.
-    let stmt_hub = super::notify::current_hub();
-    let stmt_datestyle = super::tz::current_datestyle();
+    // One statement-context snapshot on this (statement) thread,
+    // re-entered per chunk task (#252, superseding the #247
+    // per-piece carry): chunk tasks may run on pool workers that
+    // never saw the statement entry — on the rayon global pool the
+    // calling thread usually executes inline, but stolen chunks
+    // already ran context-free, and the #45 writer-lane pool
+    // (`pool.install` below) never runs on the calling thread at
+    // all. The hub inside the snapshot is a `Mutex`-guarded Arc
+    // shared with the calling thread, so publishes/staged tx
+    // notifications merge back in issue order per chunk with no
+    // extra plumbing.
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let collect_tasks = || -> Vec<Result<TaskOutput>> {
         tasks
             .par_iter()
             .map(|task| {
-                let _zone_guard = super::tz::enter_zone_value(&zone);
-                let _iv_guard = super::tz::enter_interval_style(stmt_iv_style);
-                let _ds_guard = super::tz::enter_datestyle(&stmt_datestyle);
-                let _hub_guard = stmt_hub.as_ref().map(super::notify::enter_hub);
-                let _sid_guard = super::sequences::enter_session(stmt_sid);
-                let _ceiling_guard = stmt_ceiling.map(super::session_guc::enter_operator_ceiling);
-                let _mem_guard = stmt_mem
-                    .clone()
-                    .map(crate::sql::mem_budget::QueryGuard::enter_existing);
-                let _limit_guard =
-                    stmt_limit_override.map(crate::sql::mem_budget::LimitOverride::new);
-                let prev_guc = stmt_guc
-                    .as_ref()
-                    .map(|s| super::session_guc::enter(std::sync::Arc::clone(s)));
-                let prev_identity = stmt_identity
-                    .as_ref()
-                    .map(|s| super::roles::enter_identity_arc(std::sync::Arc::clone(s)));
-                let prev_pid = super::sessions::current_pid();
-                super::sessions::set_current_pid(stmt_pid);
-                let out = run_task(task);
-                if let Some(prev) = prev_guc {
-                    super::session_guc::clear(prev);
-                }
-                if let Some(prev) = prev_identity {
-                    super::roles::clear_identity_snapshot(prev);
-                }
-                super::sessions::set_current_pid(prev_pid);
-                out
+                let _ctx_guard = stmt_ctx.enter();
+                run_task(task)
             })
             .map(|out| {
                 let out = out?;
@@ -32718,11 +32669,11 @@ fn merge_typed_dense_sym(
                 slot_refs[slot].push(((ci as u64) << 32) | base as u64);
             }
         }
-        let zone = super::tz::current_zone();
+        let stmt_ctx = super::stmt_context::StmtContext::capture();
         order
             .par_iter()
             .map(|&slot| -> Result<(u32, Vec<Acc>)> {
-                let _zone_guard = super::tz::enter_zone_value(&zone);
+                let _ctx_guard = stmt_ctx.enter();
                 let mut accs: Vec<Acc> = defs.iter().map(fresh_acc).collect();
                 for &packed in &slot_refs[slot as usize] {
                     let ci = (packed >> 32) as usize;
@@ -34033,11 +33984,11 @@ fn run_plan_over_relation(
     }
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -40118,11 +40069,11 @@ fn finish_sample_by(
             let slice = &filled_rows[start..end];
             let tys = out_plan.output_types();
             let cols: Option<Vec<ResultColumn>> = if slice.len() >= 16_384 {
-                let zone = super::tz::current_zone();
+                let stmt_ctx = super::stmt_context::StmtContext::capture();
                 (0..prefs.len())
                     .into_par_iter()
                     .map(|i| {
-                        let _zone_guard = super::tz::enter_zone_value(&zone);
+                        let _ctx_guard = stmt_ctx.enter();
                         build_sample_column(slice, pos_of(prefs[i]), tys[i])
                     })
                     .collect()
@@ -41631,11 +41582,11 @@ fn try_sample_by_parted(
     let interval = sample.interval_ns;
     let null_slot = |pi: &crate::attributes::PartedIndex| pi.num_symbols();
     let cancel_token = stats.cancel_token.clone();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let per_slice: Vec<Vec<Value>> = match work
         .par_iter()
         .map(|w| -> Result<Vec<Vec<Value>>> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel_token.as_deref())?;
             let source = &sources[w.source];
             let pi = &parteds[w.source];
@@ -42207,11 +42158,11 @@ fn try_sample_by_streaming(
     // are byte-identical to the serial emission order. Slot states
     // are stamp-activated and reset in place on activation, avoiding
     // a Vec<AggState> alloc/drop per (bucket, symbol).
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let outcomes: Vec<Result<Option<Vec<Vec<Value>>>>> = segments
         .par_iter()
         .map(|seg| -> Result<Option<Vec<Vec<Value>>>> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel_token_stream.as_deref())?;
             let source = &sources[seg.source_idx];
             let info = &infos[seg.source_idx];
@@ -48661,11 +48612,11 @@ fn execute_asof_join(
     };
 
     let cancel_token = stats.cancel_token.clone();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let results: Vec<(Option<usize>, u64)> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<(Option<usize>, u64)> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel_token.as_deref())?;
             let mut examined: u64 = 0;
             let Some(lt) = left_times.get(i).copied().flatten() else {
@@ -49806,13 +49757,13 @@ fn execute_window_join(
     // thread count cannot change them.
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let per_group: Vec<Vec<(usize, Vec<Value>)>> = groups
         .into_values()
         .collect::<Vec<WGroup>>()
         .into_par_iter()
         .map(|g| {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             sweep_window_group(
                 &g,
                 w,
@@ -49903,11 +49854,11 @@ fn try_build_window_join_columns<'s>(
 
     // Kept row indexes (HAVING filter), in left-relation order.
     let cancel = stats.cancel_token();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let kept_opts: Vec<Option<u32>> = match (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<u32>> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -49974,6 +49925,7 @@ fn try_build_window_join_columns<'s>(
         match kept
             .par_chunks(chunk_rows)
             .map(|chunk| -> Result<Vec<ResultColumn>> {
+                let _ctx_guard = stmt_ctx.enter();
                 let mut columns: Vec<ResultColumn> = (0..types.len()).map(&empty_col).collect();
                 for column in &mut columns {
                     column.reserve(chunk.len());
@@ -50121,11 +50073,11 @@ fn finish_window_join<'s>(
         return result;
     }
     let cancel = stats.cancel_token();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let mut entries: Vec<Entry> = (0..left_rel.len)
         .into_par_iter()
         .map(|i| -> Result<Option<Entry>> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             if i & (CHUNK_ROWS - 1) == 0 {
                 check_token(cancel)?;
             }
@@ -50202,9 +50154,11 @@ fn entries_to_result_set_par(plan: &SelectPlan, mut entries: Vec<Entry>) -> Resu
     }
     let types = plan.output_types();
     let chunk = (entries.len() / 64).max(8192);
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let chunk_cols: Vec<Vec<ResultColumn>> = entries
         .par_chunks_mut(chunk)
         .map(|chunk_entries| -> Result<Vec<ResultColumn>> {
+            let _ctx_guard = stmt_ctx.enter();
             let mut columns: Vec<ResultColumn> = types
                 .iter()
                 .map(|ty| ResultColumn::empty_for_type(*ty))
@@ -50711,11 +50665,11 @@ fn wj_transpose_part(
         .as_u32s();
     let rows = part.ts.len.min(syms.len());
     let nchunks = rows.div_ceil(CHUNK_ROWS);
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let per_chunk: Vec<Vec<WjPart>> = (0..nchunks)
         .into_par_iter()
         .map(|ci| -> Result<Vec<WjPart>> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel)?;
             let start = ci * CHUNK_ROWS;
             let end = (start + CHUNK_ROWS).min(rows);
@@ -51899,11 +51853,11 @@ fn try_window_join_direct(
     let cancel_token = stats.cancel_token.clone();
     let defs: &[AggregateDef] = &plan.aggregates;
     let nslots = slots.len();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let per_key: Vec<WjKeyOut> = match distinct
         .par_iter()
         .map(|&sid| -> Result<WjKeyOut> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             let seg_slice = &flat[offsets[sid as usize]..offsets[sid as usize + 1]];
             let mut segs: Vec<WjSeg> = Vec::with_capacity(parts.len());
             for (pi, part) in parts.iter().enumerate() {
@@ -52971,11 +52925,11 @@ fn try_execute_join_streaming(
     };
     let is_left_join = *join_type == JoinType::Left;
     let cancel_token = stats.cancel_token.clone();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let outputs = tasks
         .par_iter()
         .map(|task| {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel_token.as_deref())?;
             stream_join_task(
                 &sources[task.source],
@@ -53805,11 +53759,11 @@ fn try_execute_asof_streaming_agg(
         start = end;
     }
     let cancel_token = stats.cancel_token.clone();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let chunk_out = ranges
         .par_iter()
         .map(|range| -> Result<(TaskOutput, u64)> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel_token.as_deref())?;
             let left_chunk = relation_chunk(&left_rel, range.clone(), dict_ref, now_ns);
             let chunk_len = left_chunk.len;
@@ -54083,11 +54037,11 @@ fn execute_select_complex(
     let prof = exec_profile_enabled();
     let t_chunks = prof.then(std::time::Instant::now);
     let cancel_token = stats.cancel_token.clone();
-    let zone = super::tz::current_zone();
+    let stmt_ctx = super::stmt_context::StmtContext::capture();
     let collected: Vec<Result<TaskOutput>> = ranges
         .par_iter()
         .map(|range| -> Result<TaskOutput> {
-            let _zone_guard = super::tz::enter_zone_value(&zone);
+            let _ctx_guard = stmt_ctx.enter();
             check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
@@ -54680,6 +54634,11 @@ pub struct CopyOutScanner {
     plan: SelectPlan,
     dict: Arc<SymSnapshot>,
     now_ns: i64,
+    /// Statement context captured at construction on the wire
+    /// thread (#252): the producer thread running `next_chunk`
+    /// never saw statement entry, so chunks re-enter this instead
+    /// of evaluating with producer-thread defaults.
+    stmt_ctx: super::stmt_context::StmtContext,
     token: Option<Arc<CancelToken>>,
     chunk_rows: usize,
     /// Disk snapshots, all acquired up front (one consistent view).
@@ -54758,6 +54717,7 @@ impl CopyOutScanner {
             plan,
             dict,
             now_ns,
+            stmt_ctx: super::stmt_context::StmtContext::capture(),
             token,
             chunk_rows: chunk_rows.max(1),
             snapshots,
@@ -54769,6 +54729,7 @@ impl CopyOutScanner {
     /// Next bounded result chunk, or `None` when the scan is complete.
     /// Statement timeout / CancelRequest is checked between chunks.
     pub fn next_chunk(&mut self) -> Result<Option<ResultSet>> {
+        let _ctx_guard = self.stmt_ctx.enter();
         check_token(self.token.as_deref())?;
         loop {
             if self.part_idx >= self.snapshots.len() {
@@ -54853,6 +54814,11 @@ pub struct SelectStreamScanner {
     plan: SelectPlan,
     dict: Arc<SymSnapshot>,
     now_ns: i64,
+    /// Statement context captured at construction (#252): the
+    /// producer thread running `next_chunk` never saw statement
+    /// entry, so chunks re-enter this instead of evaluating with
+    /// producer-thread defaults.
+    stmt_ctx: super::stmt_context::StmtContext,
     token: Option<Arc<CancelToken>>,
     snapshots: Vec<super::catalog::DiskSnapshot>,
     /// Ordered `(source, unit)` scan units in row order (partition
@@ -55029,6 +54995,7 @@ impl SelectStreamScanner {
             plan,
             dict,
             now_ns,
+            stmt_ctx: super::stmt_context::StmtContext::capture(),
             token,
             snapshots,
             units,
@@ -55047,6 +55014,7 @@ impl SelectStreamScanner {
     /// Next bounded result chunk, or `None` when the scan is complete.
     /// Statement timeout / CancelRequest is checked between chunks.
     pub fn next_chunk(&mut self) -> Result<Option<ResultSet>> {
+        let _ctx_guard = self.stmt_ctx.enter();
         check_token(self.token.as_deref())?;
         if self.limit == Some(0) {
             self.done = true;
