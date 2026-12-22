@@ -183,6 +183,7 @@ pub(crate) fn start_select_stream(
     metrics: StreamStatementRecorder,
     digits: usize,
     interval_style: crate::sql::tz::IntervalStyle,
+    live_session: Option<std::sync::Arc<std::sync::Mutex<super::SessionState>>>,
 ) -> SelectRowStream {
     let token = arming.token.clone();
     let stream_token = token.clone();
@@ -194,8 +195,20 @@ pub(crate) fn start_select_stream(
         loop {
             let (item, last) = match scanner.next_chunk() {
                 Ok(Some(rs)) => {
-                    let rows =
-                        encode_chunk(&rs, &fields, hint, field_count, digits, interval_style);
+                    // Suspended portal (#267): re-read the style per
+                    // chunk produced, so chunks encoded after an
+                    // intervening SET render in the style current at
+                    // the later Execute (PostgreSQL semantics). Rows
+                    // already encoded into the bounded queue
+                    // (≤ STREAM_QUEUE chunks) at suspension time keep
+                    // the style they were encoded with — the scanner
+                    // cannot rewind to re-render them; see the #267
+                    // report for this documented residual.
+                    let style = match &live_session {
+                        Some(sess) => super::resolve_session_interval_style(sess),
+                        None => interval_style,
+                    };
+                    let rows = encode_chunk(&rs, &fields, hint, field_count, digits, style);
                     (Ok(Some(rows)), false)
                 }
                 Ok(None) => (Ok(None), true),
