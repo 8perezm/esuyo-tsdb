@@ -2126,6 +2126,14 @@ pub struct TextVarDense<'a> {
     pub ids: &'a [u32],
     pub dict: &'a [(u32, u32)],
     pub index: Option<&'a DenseBytesIndex>,
+    /// Round 4 (#226): shared per-partition dictionary bytes, one
+    /// entry per dense id, present when the total dictionary bytes
+    /// are modest (same bound as the hash index). Lets GROUP BY
+    /// finalize and ORDER BY ranks resolve a dense id to its string
+    /// once per distinct per partition, from an `Arc` the chunk
+    /// partials can clone cheaply, instead of materialising an
+    /// owned `String` per distinct per chunk.
+    pub dict_bytes: Option<&'a std::sync::Arc<Vec<Box<[u8]>>>>,
 }
 
 impl<'a> TextVarDense<'a> {
@@ -2264,12 +2272,11 @@ pub struct TextVarDenseOwned {
     pub ids: Vec<u32>,
     pub dict: Vec<(u32, u32)>,
     pub index: Option<DenseBytesIndex>,
+    /// Round 4 (#226): see [`TextVarDense::dict_bytes`].
+    pub dict_bytes: Option<std::sync::Arc<Vec<Box<[u8]>>>>,
 }
 
-pub fn text_var_build_dense(
-    offsets: &[u64],
-    blob: &[u8],
-) -> Option<TextVarDenseOwned> {
+pub fn text_var_build_dense(offsets: &[u64], blob: &[u8]) -> Option<TextVarDenseOwned> {
     use std::collections::HashMap;
     use std::hash::BuildHasherDefault;
     type DenseMap<K, V> = HashMap<K, V, BuildHasherDefault<DenseHasher>>;
@@ -2344,7 +2351,25 @@ pub fn text_var_build_dense(
         }
         index
     });
-    Some(TextVarDenseOwned { ids, dict, index })
+    // Round 4 (#226): shared dictionary bytes under the same bound,
+    // one `Box<[u8]>` per dense id in id order. Built once with the
+    // cache (the index build above already copies the same bytes).
+    let dict_bytes = (total_bytes <= 8 * 1024 * 1024).then(|| {
+        let v: Vec<Box<[u8]>> = dict
+            .iter()
+            .map(|&(t, len)| {
+                let t = t as usize;
+                Box::from(blob.get(t + 1..t + 1 + len as usize).unwrap_or(&[]))
+            })
+            .collect();
+        std::sync::Arc::new(v)
+    });
+    Some(TextVarDenseOwned {
+        ids,
+        dict,
+        index,
+        dict_bytes,
+    })
 }
 
 /// Append one text-var record for `value` to `blob` (`None` appends
@@ -2539,7 +2564,13 @@ mod tests {
             ids,
             dict,
             index: index.as_ref(),
+            dict_bytes: owned.dict_bytes.as_ref(),
         };
+        assert_eq!(
+            owned.dict_bytes.as_ref().map(|v| v.len()).unwrap(),
+            3,
+            "small dictionary gets shared dictionary bytes"
+        );
         assert_eq!(dense.bytes_at(&blob, 0), Some(&b"hello"[..]));
         assert_eq!(dense.bytes_at(&blob, 1), Some(&b""[..]));
         assert_eq!(dense.bytes_at(&blob, TEXT_DENSE_NULL), None);

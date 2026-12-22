@@ -6018,6 +6018,7 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
                     ids: &d.ids[start..end.min(d.ids.len())],
                     dict: d.dict,
                     index: d.index,
+                    dict_bytes: d.dict_bytes,
                 }),
             }
         }
@@ -6737,28 +6738,30 @@ fn cmp_text_var_const(
         let ids = &dense.ids[..len];
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
             let negated = op == BinaryOp::NotEq;
-            return match dense.id_of(blob, c) {
-                Some(target) => ids
-                    .iter()
-                    .map(|&id| {
-                        if id == crate::types::TEXT_DENSE_NULL {
-                            -1
-                        } else {
-                            tri_hit((id == target) != negated)
-                        }
-                    })
-                    .collect(),
-                None => ids
-                    .iter()
-                    .map(|&id| {
-                        if id == crate::types::TEXT_DENSE_NULL {
-                            -1
-                        } else {
-                            tri_hit(negated)
-                        }
-                    })
-                    .collect(),
-            };
+            // Round 4 (#226): branch-free arithmetic select (hit /
+            // null terms) so the loop vectorizes like the symbol
+            // kernel; the branchy map form measured ~7x the
+            // scan-over-baseline of pristine on warm decomps.
+            let hit_tri: i32 = tri_hit(!negated) as i32;
+            let miss_tri: i32 = tri_hit(negated) as i32;
+            let mut out = vec![0i8; len];
+            match dense.id_of(blob, c) {
+                Some(target) => {
+                    for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                        let is_null = i32::from(id == crate::types::TEXT_DENSE_NULL);
+                        let hit = i32::from(id == target);
+                        *slot = (miss_tri + (hit_tri - miss_tri) * hit + (-1 - miss_tri) * is_null)
+                            as i8;
+                    }
+                }
+                None => {
+                    for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                        let is_null = i32::from(id == crate::types::TEXT_DENSE_NULL);
+                        *slot = (miss_tri + (-1 - miss_tri) * is_null) as i8;
+                    }
+                }
+            }
+            return out;
         }
         // Ordering operators: one comparison per distinct value,
         // mapped over the dense ids (sentinel 2 = uncomputed).
@@ -7975,23 +7978,74 @@ fn typed_in_tri(
                             .collect(),
                     );
                 }
-                let mut marked = vec![0u8; dense.dict.len()];
-                for &id in &id_set {
-                    marked[id as usize] = 1;
-                }
-                return Some(
-                    ids.iter()
-                        .map(|&id| {
-                            if id == crate::types::TEXT_DENSE_NULL {
-                                -1
-                            } else if marked[id as usize] != 0 {
-                                found_tri
-                            } else {
-                                missed_tri
+                // Round 4 (#226): for short lists scan the resolved
+                // ids directly (the symbol arm's shape: a handful of
+                // u32 compares in registers) instead of loading a
+                // mark byte per row from a dict-sized array; for
+                // long lists fold the mark array into a per-id
+                // tri-state table so the per-row work is one load of
+                // the final i8, with no found/missed select branch.
+                if id_set.len() <= 16 {
+                    // Round 4 (#226): explicit compares for the
+                    // common short lists + arithmetic select, so
+                    // the loop vectorizes (warm decomp: the map /
+                    // contains form scanned ~8x slower than the
+                    // pristine symbol arm).
+                    let found = found_tri as i32;
+                    let missed = missed_tri as i32;
+                    let mut out = vec![0i8; len];
+                    match id_set.len() {
+                        0 => {
+                            for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                                let is_null = i32::from(id == crate::types::TEXT_DENSE_NULL);
+                                *slot = (missed + (-1 - missed) * is_null) as i8;
                             }
-                        })
-                        .collect(),
-                );
+                        }
+                        1..=4 => {
+                            let (t0, t1, t2, t3) = (
+                                id_set[0],
+                                id_set.get(1).copied().unwrap_or(u32::MAX),
+                                id_set.get(2).copied().unwrap_or(u32::MAX),
+                                id_set.get(3).copied().unwrap_or(u32::MAX),
+                            );
+                            for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                                let is_null = i32::from(id == crate::types::TEXT_DENSE_NULL);
+                                // Pad targets are u32::MAX, the
+                                // NULL sentinel: mask them out.
+                                let hit =
+                                    i32::from((id == t0) | (id == t1) | (id == t2) | (id == t3))
+                                        & (1 - is_null);
+                                *slot = (missed + (found - missed) * hit + (-1 - missed) * is_null)
+                                    as i8;
+                            }
+                        }
+                        _ => {
+                            for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                                *slot = if id == crate::types::TEXT_DENSE_NULL {
+                                    -1
+                                } else if id_set.contains(&id) {
+                                    found_tri
+                                } else {
+                                    missed_tri
+                                };
+                            }
+                        }
+                    }
+                    return Some(out);
+                }
+                let mut by_id = vec![missed_tri; dense.dict.len()];
+                for &id in &id_set {
+                    by_id[id as usize] = found_tri;
+                }
+                let mut out = Vec::with_capacity(len);
+                for &id in ids {
+                    out.push(if id == crate::types::TEXT_DENSE_NULL {
+                        -1
+                    } else {
+                        by_id[id as usize]
+                    });
+                }
+                return Some(out);
             }
         }
         // Direct-mapped memo by reference target (round 2, #226).

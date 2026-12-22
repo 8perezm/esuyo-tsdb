@@ -28401,6 +28401,28 @@ struct TypedChunk {
     metas: Vec<TypedGroupMeta>,
     accs: Vec<Acc>,
     dense_slots: Option<usize>,
+    /// Round 4 (#226): per-partition identity for a single
+    /// TEXT-dense key chunk. When present, `dense_present[i]` is
+    /// group `i`'s dense id in its source partition (`TEXT_DENSE_NULL`
+    /// for the NULL group) and `metas[i].rep` is a placeholder the
+    /// finalize merge must not hash: finalize folds groups of the
+    /// same partition by dense id (an array index) and resolves the
+    /// string once per distinct per partition from `dict`.
+    text_part: Option<TextPart>,
+    dense_present: Vec<u32>,
+}
+
+/// Round 4 (#226): partition identity + shared dictionary bytes for
+/// [`TypedChunk::text_part`]. `key` is the `Arc` allocation address
+/// of the partition's dense dictionary bytes: chunks of one
+/// partition share one dense cache, hence one key; distinct
+/// partitions never share it while both chunks are alive (finalize
+/// holds every chunk). `dict_len` is the dense dictionary length
+/// (slot `dict_len` = the NULL group).
+struct TextPart {
+    key: usize,
+    dict: std::sync::Arc<Vec<Box<[u8]>>>,
+    dict_len: usize,
 }
 
 /// Caps for the dense slot-indexed typed paths (perf-queries Q6):
@@ -29789,6 +29811,8 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             }],
             accs,
             dense_slots: None,
+            text_part: None,
+            dense_present: Vec::new(),
         });
     }
 
@@ -29980,6 +30004,10 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
     } else {
         reps.len()
     });
+    // Round 4 (#226): filled by the single-TEXT-dense branch below
+    // when the partition carries shared dictionary bytes.
+    let mut text_part: Option<TextPart> = None;
+    let mut dense_present: Vec<u32> = Vec::new();
     if dense_slots.is_some() || !present_slots.is_empty() {
         // Both the dense and the compact (sparse/clustered) variants
         // of the single-symbol path carry their groups as slots in
@@ -30014,7 +30042,41 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             } else {
                 None
             };
+        // Round 4 (#226): when shared dictionary bytes are present
+        // and valid UTF-8, carry partition identity + dense ids
+        // instead of one owned String per distinct per chunk; the
+        // finalize merge folds by dense id per partition and
+        // resolves each string once per distinct per partition.
+        let part_dense: Option<&crate::types::TextVarDense<'_>> =
+            single_text_dense.map(|(_, d)| d).filter(|d| {
+                d.dict_bytes
+                    .is_some_and(|v| v.iter().all(|b| std::str::from_utf8(b).is_ok()))
+            });
+        if let Some(dense) = part_dense {
+            let dict_arc = dense.dict_bytes.expect("checked above").clone();
+            text_part = Some(TextPart {
+                key: std::sync::Arc::as_ptr(&dict_arc) as usize,
+                dict: dict_arc,
+                dict_len: dense.dict.len(),
+            });
+        }
         for &rep_row in &reps {
+            if let Some(dense) = part_dense {
+                let id = dense
+                    .ids
+                    .get(rep_row)
+                    .copied()
+                    .unwrap_or(crate::types::TEXT_DENSE_NULL);
+                dense_present.push(id);
+                metas.push(TypedGroupMeta {
+                    // Placeholder: finalize uses `text_part` +
+                    // `dense_present`, never this rep, for these
+                    // chunks.
+                    rep: GroupKey::Vals(vec![KeyVal::Null]),
+                    key_values: Vec::new(),
+                });
+                continue;
+            }
             if let Some((blob, dense)) = single_text_dense {
                 let id = dense
                     .ids
@@ -30061,6 +30123,8 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
         metas,
         accs,
         dense_slots,
+        text_part,
+        dense_present,
     })
 }
 
@@ -30168,6 +30232,11 @@ struct DirectChunk {
     cols: Vec<ResultColumn>,
     keys: Vec<DirectKey>,
     kept: usize,
+    /// Round 4 (#226): shared per-partition dictionary bytes for
+    /// `DirectKey::TextDense` cells (`part` indexes this vec,
+    /// chunk-local until `finalize_direct_chunks` remaps them onto
+    /// its global partition list).
+    dense_parts: Vec<std::sync::Arc<Vec<Box<[u8]>>>>,
 }
 
 /// One ORDER BY key cell of a [`DirectChunk`]: a materialised
@@ -30178,6 +30247,16 @@ struct DirectChunk {
 enum DirectKey {
     Val(Value),
     Sym(Option<u32>),
+    /// Round 4 (#226): plain TEXT column kept as (partition, dense
+    /// id); `None` = NULL row. Finalize builds one rank table per
+    /// partition over the dense ids present, so the row sort
+    /// compares u32 ranks and touches strings only where partitions
+    /// meet (identical ids in different partitions still need one
+    /// string compare to place them in the global rank order).
+    TextDense {
+        part: u32,
+        id: Option<u32>,
+    },
 }
 
 /// Lexicographic rank of each distinct symbol id present in one
@@ -30554,6 +30633,7 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
     }
     let conv_ms = t1.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
     let mut keys: Vec<DirectKey> = Vec::new();
+    let mut dense_parts: Vec<std::sync::Arc<Vec<Box<[u8]>>>> = Vec::new();
     if !plan.order_by.is_empty() {
         let mut order_vectors = Vec::with_capacity(plan.order_by.len());
         for item in &plan.order_by {
@@ -30563,14 +30643,34 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
         }
         keys.reserve(kept * order_vectors.len());
         let mut order_slots: Vec<Option<(u32, Value)>> = vec![None; order_vectors.len()];
+        // Round 4 (#226): per order-vector, the dense-parts index
+        // for a plain TEXT column carrying dense ids + shared
+        // dictionary bytes (else `None` -> materialised `Val`).
+        let mut order_parts: Vec<Option<u32>> = Vec::with_capacity(order_vectors.len());
+        for v in &order_vectors {
+            let p = match v {
+                Vector::TextVarSlice {
+                    dense: Some(dense), ..
+                } if dense.dict_bytes.is_some() => {
+                    let arc = dense.dict_bytes.expect("checked above").clone();
+                    let idx = dense_parts.len() as u32;
+                    dense_parts.push(arc);
+                    Some(idx)
+                }
+                _ => None,
+            };
+            order_parts.push(p);
+        }
         for (i, &keep) in mask.iter().enumerate() {
             if !keep {
                 continue;
             }
-            for (v, slot) in order_vectors.iter().zip(order_slots.iter_mut()) {
+            for (vi, (v, slot)) in order_vectors.iter().zip(order_slots.iter_mut()).enumerate() {
                 // Plain symbol columns keep raw ids (4 bytes/row, no
                 // string clone, no dictionary lock); finalize ranks
-                // them once per column. Everything else materialises
+                // them once per column. Plain TEXT columns with
+                // dense ids keep (part, dense id) the same way
+                // (round 4, #226). Everything else materialises
                 // as before.
                 match v {
                     Vector::SymbolSlice(s) => {
@@ -30580,6 +30680,15 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
                         } else {
                             Some(x)
                         }));
+                    }
+                    Vector::TextVarSlice { dense, .. }
+                        if order_parts.get(vi).copied().flatten().is_some() =>
+                    {
+                        let part = order_parts[vi].expect("checked above");
+                        let id = dense
+                            .and_then(|d| d.ids.get(i).copied())
+                            .filter(|&x| x != crate::types::TEXT_DENSE_NULL);
+                        keys.push(DirectKey::TextDense { part, id });
                     }
                     _ => keys.push(DirectKey::Val(get_value_run_memo(v, i, chunk.dict, slot))),
                 }
@@ -30593,7 +30702,12 @@ fn run_row_chunk_direct(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Dire
             t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3) - mask_ms - conv_ms
         );
     }
-    Ok(DirectChunk { cols, keys, kept })
+    Ok(DirectChunk {
+        cols,
+        keys,
+        kept,
+        dense_parts,
+    })
 }
 
 /// Append `src` columns onto `dst` (same projection), moving storage.
@@ -31028,7 +31142,19 @@ fn finalize_direct_chunks(
     crate::sql::mem_budget::charge((total as u64).saturating_mul(width).saturating_mul(32))?;
     let mut flat_keys: Vec<DirectKey> = Vec::with_capacity(total * nk);
     let mut all_cols: Vec<ResultColumn> = Vec::new();
-    for chunk in chunks {
+    // Round 4 (#226): remap chunk-local dense-part indices onto
+    // this global partition list as chunks are appended.
+    let mut global_parts: Vec<std::sync::Arc<Vec<Box<[u8]>>>> = Vec::new();
+    for mut chunk in chunks {
+        let base = global_parts.len() as u32;
+        if base > 0 {
+            for k in &mut chunk.keys {
+                if let DirectKey::TextDense { part, .. } = k {
+                    *part += base;
+                }
+            }
+        }
+        global_parts.extend(chunk.dense_parts);
         flat_keys.extend(chunk.keys);
         append_result_columns(&mut all_cols, chunk.cols)?;
     }
@@ -31045,27 +31171,49 @@ fn finalize_direct_chunks(
     // query) is materialised back to text values once, here.
     let mut col_sym: Vec<bool> = vec![false; nk];
     let mut sym_ranks: Vec<Option<SymRank>> = (0..nk).map(|_| None).collect();
+    // Round 4 (#226): TEXT-dense columns and their rank tables
+    // (per global partition, over the dense ids present).
+    let mut col_td: Vec<bool> = vec![false; nk];
+    let mut td_ranks: Vec<Option<Vec<Vec<u32>>>> = (0..nk).map(|_| None).collect();
     if total > 0 {
         for k in 0..nk {
-            let (mut has_sym, mut has_val) = (false, false);
+            let (mut has_sym, mut has_val, mut has_td) = (false, false, false);
             for row in 0..total {
                 match flat_keys[row * nk + k] {
                     DirectKey::Sym(_) => has_sym = true,
                     DirectKey::Val(_) => has_val = true,
+                    DirectKey::TextDense { .. } => has_td = true,
                 }
-                if has_sym && has_val {
+                if (has_sym || has_td) && has_val {
+                    break;
+                }
+                if has_sym && has_td {
                     break;
                 }
             }
-            if has_sym && has_val {
+            let mixed = (has_sym && has_val) || (has_td && (has_sym || has_val));
+            if mixed {
                 for row in 0..total {
                     let cell = &mut flat_keys[row * nk + k];
                     let old = std::mem::replace(cell, DirectKey::Val(Value::Null));
-                    if let DirectKey::Sym(id) = old {
-                        *cell = DirectKey::Val(match id.and_then(|i| dict.get_str(i)) {
-                            Some(s) => Value::Text(s.to_string()),
-                            None => Value::Null,
-                        });
+                    match old {
+                        DirectKey::Sym(id) => {
+                            *cell = DirectKey::Val(match id.and_then(|i| dict.get_str(i)) {
+                                Some(s) => Value::Text(s.to_string()),
+                                None => Value::Null,
+                            });
+                        }
+                        DirectKey::TextDense { part, id } => {
+                            let v = id.and_then(|i| {
+                                global_parts
+                                    .get(part as usize)
+                                    .and_then(|d| d.get(i as usize))
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                    .map(|s| Value::Text(s.to_string()))
+                            });
+                            *cell = DirectKey::Val(v.unwrap_or(Value::Null));
+                        }
+                        other => *cell = other,
                     }
                 }
             } else if has_sym {
@@ -31073,12 +31221,87 @@ fn finalize_direct_chunks(
                 if total >= 4096 {
                     sym_ranks[k] = Some(SymRank::build(dict, &flat_keys, nk, k, total));
                 }
+            } else if has_td {
+                col_td[k] = true;
+                if total >= 4096 {
+                    // Global rank over (part, id) present, ordered
+                    // by string bytes; equal bytes in different
+                    // partitions share one rank.
+                    let mut distinct: Vec<(u32, u32)> = Vec::new();
+                    for row in 0..total {
+                        if let DirectKey::TextDense { part, id: Some(id) } = flat_keys[row * nk + k]
+                        {
+                            distinct.push((part, id));
+                        }
+                    }
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    let mut texts: Vec<(&[u8], u32, u32)> = distinct
+                        .iter()
+                        .filter_map(|&(p, id)| {
+                            let d = global_parts.get(p as usize)?;
+                            let b: &[u8] = d.get(id as usize)?;
+                            Some((b, p, id))
+                        })
+                        .collect();
+                    texts.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    let mut ranks: Vec<Vec<u32>> = global_parts
+                        .iter()
+                        .map(|d| vec![u32::MAX; d.len()])
+                        .collect();
+                    let mut rank: u32 = 0;
+                    let mut prev: Option<&[u8]> = None;
+                    for &(bytes, p, id) in &texts {
+                        if prev.is_some_and(|pb| pb != bytes) {
+                            rank += 1;
+                        }
+                        prev = Some(bytes);
+                        if let Some(slot) = ranks.get_mut(p as usize) {
+                            if (id as usize) < slot.len() {
+                                slot[id as usize] = rank;
+                            }
+                        }
+                    }
+                    td_ranks[k] = Some(ranks);
+                }
             }
         }
     }
     let cmp_rows = |a: usize, b: usize| -> std::cmp::Ordering {
         for (idx, item) in plan.order_by.iter().enumerate() {
-            let ord = if let Some(rank) = &sym_ranks[idx] {
+            let ord = if let Some(ranks) = &td_ranks[idx] {
+                let rank_of = |cell: &DirectKey| -> Option<u32> {
+                    match cell {
+                        DirectKey::TextDense { part, id: Some(id) } => ranks
+                            .get(*part as usize)
+                            .and_then(|v| v.get(*id as usize).copied())
+                            .filter(|&r| r != u32::MAX),
+                        _ => None,
+                    }
+                };
+                cmp_ordered_opt(
+                    rank_of(&flat_keys[a * nk + idx]),
+                    rank_of(&flat_keys[b * nk + idx]),
+                    item,
+                )
+            } else if col_td[idx] {
+                // Small result: borrowed byte compares via the
+                // shared dictionary bytes (no per-row String).
+                let bytes_of = |cell: &DirectKey| -> Option<&[u8]> {
+                    match cell {
+                        DirectKey::TextDense { part, id: Some(id) } => global_parts
+                            .get(*part as usize)
+                            .and_then(|d| d.get(*id as usize))
+                            .map(|b| &b[..]),
+                        _ => None,
+                    }
+                };
+                cmp_ordered_opt(
+                    bytes_of(&flat_keys[a * nk + idx]),
+                    bytes_of(&flat_keys[b * nk + idx]),
+                    item,
+                )
+            } else if let Some(rank) = &sym_ranks[idx] {
                 let ra = match &flat_keys[a * nk + idx] {
                     DirectKey::Sym(Some(id)) => rank.rank_of(*id),
                     _ => None,
@@ -31221,8 +31444,59 @@ fn cmp_direct_key(
     b: &DirectKey,
     item: &OrderItem,
     dict: &SymSnapshot,
+    dense_parts: &[std::sync::Arc<Vec<Box<[u8]>>>],
 ) -> std::cmp::Ordering {
+    let td_bytes = |cell: &DirectKey| -> Option<Value> {
+        match cell {
+            DirectKey::TextDense { part, id } => Some(
+                id.and_then(|i| {
+                    dense_parts
+                        .get(*part as usize)
+                        .and_then(|d| d.get(i as usize))
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .map(|s| Value::Text(s.to_string()))
+                })
+                .unwrap_or(Value::Null),
+            ),
+            _ => None,
+        }
+    };
     match (a, b) {
+        (DirectKey::TextDense { .. }, DirectKey::TextDense { .. }) => {
+            let ba = match a {
+                DirectKey::TextDense { part, id: Some(id) } => dense_parts
+                    .get(*part as usize)
+                    .and_then(|d| d.get(*id as usize))
+                    .map(|x| &x[..]),
+                _ => None,
+            };
+            let bb = match b {
+                DirectKey::TextDense { part, id: Some(id) } => dense_parts
+                    .get(*part as usize)
+                    .and_then(|d| d.get(*id as usize))
+                    .map(|x| &x[..]),
+                _ => None,
+            };
+            cmp_ordered_opt(ba, bb, item)
+        }
+        (DirectKey::TextDense { .. }, DirectKey::Val(vb)) => {
+            compare_key(&td_bytes(a).expect("textdense"), vb, item, dict)
+        }
+        (DirectKey::Val(va), DirectKey::TextDense { .. }) => {
+            compare_key(va, &td_bytes(b).expect("textdense"), item, dict)
+        }
+        (DirectKey::TextDense { .. }, DirectKey::Sym(ib)) => {
+            let vb = ib
+                .and_then(|i| dict.get_str(i))
+                .map_or(Value::Null, |s| Value::Text(s.to_string()));
+            compare_key(&td_bytes(a).expect("textdense"), &vb, item, dict)
+        }
+        (DirectKey::Sym(ia), DirectKey::TextDense { .. }) => {
+            let va = ia
+                .and_then(|i| dict.get_str(i))
+                .map_or(Value::Null, |s| Value::Text(s.to_string()));
+            compare_key(&va, &td_bytes(b).expect("textdense"), item, dict)
+        }
         (DirectKey::Val(va), DirectKey::Val(vb)) => compare_key(va, vb, item, dict),
         (DirectKey::Sym(ia), DirectKey::Sym(ib)) => cmp_ordered_opt(
             ia.and_then(|i| dict.get_str(i)),
@@ -31282,6 +31556,7 @@ fn reduce_direct_chunk_topk(
                 &chunk.keys[b as usize * nk + idx],
                 item,
                 dict,
+                &chunk.dense_parts,
             );
             if ord != std::cmp::Ordering::Equal {
                 return ord;
@@ -31306,6 +31581,7 @@ fn reduce_direct_chunk_topk(
         cols,
         keys,
         kept: heap.len(),
+        dense_parts: chunk.dense_parts,
     })
 }
 
@@ -33077,6 +33353,9 @@ fn finalize_task_outputs(
                     let stride = plan.aggregates.len();
                     let mut tgroups: Vec<(Vec<Value>, Vec<Acc>)> = Vec::new();
                     let mut index: FxHashMap<GroupKey, usize> = fx_map_with_capacity(1024);
+                    // Round 4 (#226): per-partition dense-id ->
+                    // final group index, for TEXT-dense chunks.
+                    let mut part_maps: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
                     for chunk in &chunks {
                         for (mi, meta) in chunk.metas.iter().enumerate() {
                             let base = if chunk.dense_slots.is_some() {
@@ -33092,6 +33371,79 @@ fn finalize_task_outputs(
                                 .ok_or_else(|| {
                                     internal_err("typed chunk accumulator segment out of range")
                                 })?;
+                            // Round 4 (#226): TEXT-dense chunks fold
+                            // by (partition, dense id) — an array
+                            // index, no string hashing per chunk.
+                            // The string is resolved once per
+                            // distinct per partition, on first sight.
+                            if let Some(tp) = chunk
+                                .text_part
+                                .as_ref()
+                                .filter(|_| chunk.dense_present.len() == chunk.metas.len())
+                            {
+                                let id = chunk.dense_present[mi];
+                                let slot = if id == crate::types::TEXT_DENSE_NULL {
+                                    tp.dict_len
+                                } else {
+                                    id as usize
+                                };
+                                let map = part_maps
+                                    .entry(tp.key)
+                                    .or_insert_with(|| vec![None; tp.dict_len + 1]);
+                                let mut created = false;
+                                let gi = match map.get(slot).copied().flatten() {
+                                    Some(g) => g,
+                                    None => {
+                                        let (rep_key, key_values) = if slot == tp.dict_len {
+                                            (GroupKey::Vals(vec![KeyVal::Null]), vec![Value::Null])
+                                        } else {
+                                            let bytes =
+                                                tp.dict.get(slot).map(|b| &b[..]).unwrap_or(&[]);
+                                            let s = std::str::from_utf8(bytes).map_err(|_| {
+                                                Error::CorruptColumnFile(
+                                                    "text-var group key is not UTF-8".into(),
+                                                )
+                                            })?;
+                                            (
+                                                GroupKey::Vals(vec![KeyVal::Text(s.to_string())]),
+                                                vec![Value::Text(s.to_string())],
+                                            )
+                                        };
+                                        match index.get(&rep_key) {
+                                            Some(&g) => {
+                                                if slot < map.len() {
+                                                    map[slot] = Some(g);
+                                                }
+                                                g
+                                            }
+                                            None => {
+                                                let g = tgroups.len();
+                                                index.insert(rep_key, g);
+                                                if slot < map.len() {
+                                                    map[slot] = Some(g);
+                                                }
+                                                tgroups.push((key_values, seg.to_vec()));
+                                                created = true;
+                                                g
+                                            }
+                                        }
+                                    }
+                                };
+                                if created {
+                                    continue;
+                                }
+                                let dst = tgroups.get_mut(gi).ok_or_else(|| {
+                                    internal_err("merged typed group index out of range")
+                                })?;
+                                for (def, (dacc, sacc)) in plan
+                                    .aggregates
+                                    .iter()
+                                    .zip(dst.1.iter_mut().zip(seg.iter().cloned()))
+                                {
+                                    merge_acc(dacc, sacc, def, dict_ref)?;
+                                }
+                                continue;
+                            }
                             match index.get(&meta.rep) {
                                 None => {
                                     index.insert(meta.rep.clone(), tgroups.len());
@@ -48265,12 +48617,16 @@ fn stream_join_task(
                         }],
                         accs: plan.aggregates.iter().map(fresh_acc).collect(),
                         dense_slots: None,
+                        text_part: None,
+                        dense_present: Vec::new(),
                     })
                 } else {
                     TaskOutput::Typed(TypedChunk {
                         metas: Vec::new(),
                         accs: Vec::new(),
                         dense_slots: None,
+                        text_part: None,
+                        dense_present: Vec::new(),
                     })
                 }
             }
@@ -56131,6 +56487,8 @@ mod tests {
                 vec![Acc::SumLong(v, 1), Acc::SumLong(0, 0)]
             },
             dense_slots: Some(2),
+            text_part: None,
+            dense_present: Vec::new(),
         };
         let merged = merge_typed_dense_sym(
             std::slice::from_ref(&def),

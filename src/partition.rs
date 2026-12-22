@@ -10500,6 +10500,7 @@ impl Partition {
                     ids: &d.ids,
                     dict: &d.dict,
                     index: d.index.as_ref(),
+                    dict_bytes: d.dict_bytes.as_ref(),
                 };
                 unsafe {
                     std::mem::transmute::<

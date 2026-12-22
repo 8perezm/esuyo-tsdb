@@ -5,7 +5,7 @@
 //! the query surface (=, <>, IN, LIKE, ORDER BY, GROUP BY, JOIN on
 //! TEXT, length, substring, UPDATE, reopen).
 
-use esuyo_tsdb::{Engine, QueryResult};
+use esuyo_tsdb::{Engine, EngineOptions, QueryResult};
 
 fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     match engine.execute(sql) {
@@ -737,4 +737,330 @@ fn update_overlay_never_serves_base_dense() {
         Some("1"),
         "overlay survives reopen with the same answers"
     );
+}
+
+/// Insert `count` rows starting at `n = start` on one date, values
+/// `val-{i % distinct}` (distinct < 7000 keeps the local dictionary
+/// encoding), returning the expected per-value counts.
+fn seed_dense_block(
+    engine: &Engine,
+    date: &str,
+    start: i64,
+    count: i64,
+    distinct: i64,
+) -> std::collections::HashMap<String, i64> {
+    let mut expected: std::collections::HashMap<String, i64> = Default::default();
+    let mut tuples = String::new();
+    for i in start..start + count {
+        if i > start {
+            tuples.push(',');
+        }
+        let v = format!("val-{}", i % distinct);
+        *expected.entry(v.clone()).or_default() += 1;
+        tuples.push_str(&format!("('{date} 10:00:00', '{v}', {i})"));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {tuples}"))
+        .expect("seed block");
+    expected
+}
+
+#[test]
+fn vacuum_generation_switch_never_serves_stale_dense() {
+    // Round 4 (#226) fault test: VACUUM publishes a new generation
+    // (tombstoned rows physically removed, rows shift position).
+    // The dense cache of the pre-vacuum generation must never be
+    // served over the new files: eq counts, per-row values at
+    // shifted positions, and GROUP BY must all be exact after.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let _ = seed_dense_block(&engine, "2026-12-11", 0, 7000, 7);
+    // Force the dense build on the pre-vacuum generation.
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000")
+    );
+    engine
+        .execute("DELETE FROM t WHERE n < 1000")
+        .expect("delete prefix");
+    let mut expected: std::collections::HashMap<String, i64> = Default::default();
+    for i in 1000..7000i64 {
+        *expected.entry(format!("val-{}", i % 7)).or_default() += 1;
+    }
+    engine
+        .execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+        .expect("vacuum");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t").as_deref(),
+        Some("6000"),
+        "post-vacuum row count"
+    );
+    for (v, count) in &expected {
+        assert_eq!(
+            one(
+                &engine,
+                &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}'")
+            )
+            .as_deref(),
+            Some(count.to_string().as_str()),
+            "post-vacuum eq count for {v}"
+        );
+    }
+    // Row positions shifted by 1000 after the vacuum rewrite: a
+    // stale dense id at the old position would mislabel this row.
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 6999").as_deref(),
+        Some(format!("val-{}", 6999 % 7).as_str())
+    );
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 1000").as_deref(),
+        Some(format!("val-{}", 1000 % 7).as_str())
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 7, "post-vacuum groups: {grouped:?}");
+    for row in &grouped {
+        let v = row[0].as_deref().expect("key");
+        assert_eq!(row[1].as_deref(), Some(expected[v].to_string().as_str()));
+    }
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-3'").as_deref(),
+        Some(expected["val-3"].to_string().as_str()),
+        "vacuum generation answers survive reopen"
+    );
+}
+
+#[test]
+fn compress_publish_never_serves_stale_dense() {
+    // Round 4 (#226) fault test: COMPRESS publishes a compressed
+    // generation and switches the partition to it. Queries after
+    // the switch must reflect the switch exactly — the raw pair's
+    // dense ids describe the pre-compress files, never the `.cz`
+    // image.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let expected = seed_dense_block(&engine, "2026-12-11", 0, 7000, 7);
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000"),
+        "dense built on the raw generation"
+    );
+    // COMPRESS refuses the newest open partition: seed a newer
+    // partition so 2026-12-11 is compressable. Its row (n=900001)
+    // is excluded from every assertion below by `n < 100000`.
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-12 10:00:00', 'val-0', 900001)")
+        .expect("seed newer partition");
+    engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        .expect("compress");
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE n < 100000").as_deref(),
+        Some("7000"),
+        "post-compress row count"
+    );
+    for (v, count) in &expected {
+        assert_eq!(
+            one(
+                &engine,
+                &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}' AND n < 100000")
+            )
+            .as_deref(),
+            Some(count.to_string().as_str()),
+            "post-compress eq count for {v}"
+        );
+    }
+    assert_eq!(
+        one(&engine, "SELECT txt FROM t WHERE n = 6999").as_deref(),
+        Some(format!("val-{}", 6999 % 7).as_str())
+    );
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t WHERE n < 100000 GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(grouped.len(), 7, "post-compress groups: {grouped:?}");
+    for row in &grouped {
+        let v = row[0].as_deref().expect("key");
+        assert_eq!(row[1].as_deref(), Some(expected[v].to_string().as_str()));
+    }
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen engine");
+    assert_eq!(
+        one(
+            &engine,
+            "SELECT COUNT(*) FROM t WHERE txt IN ('val-1', 'val-5') AND n < 100000"
+        )
+        .as_deref(),
+        Some((expected["val-1"] + expected["val-5"]).to_string().as_str()),
+        "compressed generation answers survive reopen"
+    );
+}
+
+#[test]
+fn tier_move_never_serves_stale_dense() {
+    // Round 4 (#226) fault test: a tier MOVE relocates the
+    // partition directory; the handle must re-resolve under the
+    // new tier (new storage_dir) and never serve dense ids built
+    // under the old path. Move there and back, exact answers
+    // throughout.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hot = dir.path().join("hot");
+    let warm = dir.path().join("warm");
+    let engine = Engine::open_with_options(
+        &hot,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), warm.clone())],
+            ..Default::default()
+        },
+    )
+    .expect("open tiered engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    let expected = seed_dense_block(&engine, "2026-12-11", 0, 7000, 7);
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE txt = 'val-0'").as_deref(),
+        Some("1000"),
+        "dense built under the hot tier"
+    );
+    let check_all =
+        |engine: &Engine, expected: &std::collections::HashMap<String, i64>, where_: &str| {
+            assert_eq!(
+                one(engine, "SELECT COUNT(*) FROM t").as_deref(),
+                Some("7000"),
+                "{where_} row count"
+            );
+            for (v, count) in expected {
+                assert_eq!(
+                    one(engine, &format!("SELECT COUNT(*) FROM t WHERE txt = '{v}'")).as_deref(),
+                    Some(count.to_string().as_str()),
+                    "{where_} eq count for {v}"
+                );
+            }
+            assert_eq!(
+                one(engine, "SELECT txt FROM t WHERE n = 4242").as_deref(),
+                Some(format!("val-{}", 4242 % 7).as_str()),
+                "{where_} row value"
+            );
+            let grouped = text_rows(
+                engine,
+                "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+            );
+            assert_eq!(grouped.len(), 7, "{where_} groups: {grouped:?}");
+        };
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+        .expect("move to warm");
+    check_all(&engine, &expected, "in warm tier");
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER hot")
+        .expect("move back to hot");
+    check_all(&engine, &expected, "back in hot tier");
+}
+
+#[test]
+fn order_by_and_group_by_merge_across_partitions_by_string() {
+    // Round 4 (#226): two partitions (two dates) holding the same
+    // distinct strings must merge by string — ORDER BY over the
+    // union is exactly the string-sorted order (NULL last), and
+    // GROUP BY folds both partitions' groups into one per string.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, txt TEXT, n LONG)")
+        .expect("create");
+    // (txt, n) rows across both partitions; n is globally unique
+    // so the expected order is fully determined.
+    let mut all: Vec<(Option<String>, i64)> = Vec::new();
+    for (date, base) in [("2026-12-11", 0i64), ("2026-12-12", 100_000i64)] {
+        let mut tuples = String::new();
+        for i in 0..3000i64 {
+            let n = base + i;
+            let v: Option<String> = if i % 997 == 0 {
+                None
+            } else if i % 991 == 0 {
+                Some(String::new())
+            } else {
+                Some(format!("val-{:03}", i % 50))
+            };
+            if i > 0 {
+                tuples.push(',');
+            }
+            let lit = v.as_ref().map_or("NULL".to_string(), |s| format!("'{s}'"));
+            tuples.push_str(&format!("('{date} 10:00:00', {lit}, {n})"));
+            all.push((v, n));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {tuples}"))
+            .expect("seed partition");
+    }
+    // GROUP BY: one group per distinct string across partitions.
+    let mut counts: std::collections::HashMap<Option<String>, i64> = Default::default();
+    for (v, _) in &all {
+        *counts.entry(v.clone()).or_default() += 1;
+    }
+    let grouped = text_rows(
+        &engine,
+        "SELECT txt, COUNT(*) FROM t GROUP BY txt ORDER BY txt",
+    );
+    assert_eq!(
+        grouped.len(),
+        counts.len(),
+        "one group per distinct across partitions: {grouped:?}"
+    );
+    for row in &grouped {
+        let key = row[0].clone();
+        assert_eq!(
+            row[1].as_deref(),
+            Some(counts[&key].to_string().as_str()),
+            "group count for {key:?}"
+        );
+    }
+    // ORDER BY txt, n: full expected order (NULL last, then txt, n).
+    let mut expected = all.clone();
+    expected.sort_by(|a, b| match (&a.0, &b.0) {
+        (None, None) => a.1.cmp(&b.1),
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(y).then(a.1.cmp(&b.1)),
+    });
+    let got = text_rows(&engine, "SELECT txt, n FROM t ORDER BY txt, n");
+    assert_eq!(got.len(), expected.len(), "order by row count");
+    for (row, (txt, n)) in got.iter().zip(&expected) {
+        assert_eq!(&row[0], txt, "order by txt at n={n}");
+        assert_eq!(
+            row[1].as_deref(),
+            Some(n.to_string().as_str()),
+            "order by n"
+        );
+    }
+    // DESC + LIMIT (top-k path): engine default puts NULLs first
+    // in DESC; n ascending within equal txt.
+    let desc = text_rows(&engine, "SELECT txt, n FROM t ORDER BY txt DESC, n LIMIT 3");
+    let mut tail: Vec<_> = all.iter().collect();
+    tail.sort_by(|a, b| match (&a.0, &b.0) {
+        (None, None) => a.1.cmp(&b.1),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(x), Some(y)) => y.cmp(x).then(a.1.cmp(&b.1)),
+    });
+    let tail: Vec<_> = tail.into_iter().take(3).collect();
+    assert_eq!(desc.len(), 3);
+    for (row, (txt, n)) in desc.iter().zip(&tail) {
+        assert_eq!(&row[0], txt);
+        assert_eq!(row[1].as_deref(), Some(n.to_string().as_str()));
+    }
 }

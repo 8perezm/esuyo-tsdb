@@ -5593,6 +5593,7 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
                 ids: &d.ids[..n.min(d.ids.len())],
                 dict: d.dict,
                 index: d.index,
+                dict_bytes: d.dict_bytes,
             }),
         },
         ColumnSlice::Uuid(v) => ColumnSlice::Uuid(&v[..n.min(v.len())]),
