@@ -182,6 +182,7 @@ pub(crate) fn start_select_stream(
     permit: tokio::sync::OwnedSemaphorePermit,
     metrics: StreamStatementRecorder,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> SelectRowStream {
     let token = arming.token.clone();
     let stream_token = token.clone();
@@ -193,7 +194,8 @@ pub(crate) fn start_select_stream(
         loop {
             let (item, last) = match scanner.next_chunk() {
                 Ok(Some(rs)) => {
-                    let rows = encode_chunk(&rs, &fields, hint, field_count, digits);
+                    let rows =
+                        encode_chunk(&rs, &fields, hint, field_count, digits, interval_style);
                     (Ok(Some(rows)), false)
                 }
                 Ok(None) => (Ok(None), true),
@@ -225,6 +227,7 @@ fn encode_chunk(
     hint: usize,
     field_count: i16,
     digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> Vec<DataRow> {
     use rayon::prelude::{IntoParallelIterator, ParallelIterator};
     let total = rs.row_count();
@@ -239,6 +242,7 @@ fn encode_chunk(
                     hint,
                     digits,
                     crate::sql::tz::Zone::utc(),
+                    interval_style,
                 )
                 .data
             })
@@ -253,6 +257,7 @@ fn encode_chunk(
                     hint,
                     digits,
                     crate::sql::tz::Zone::utc(),
+                    interval_style,
                 )
                 .data
             })

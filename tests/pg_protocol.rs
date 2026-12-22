@@ -3676,3 +3676,146 @@ async fn pgwire_is_superuser_status_show_and_rejected_writes() {
 
     handle.shutdown().await;
 }
+
+/// #262: `SET intervalstyle` must reach every wire row encoder:
+/// small (sequential, <1024) and large (parallel, >=1024) results,
+/// simple and extended protocol, text and binary formats, for all
+/// four styles. Binary INTERVAL carries no style (time-us, days,
+/// months) and must be identical under every style.
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_intervalstyle_all_paths_and_styles() {
+    let engine = Engine::in_memory();
+    engine
+        .execute("CREATE TABLE ivs (x LONG)")
+        .expect("create ivs");
+    let mut values = String::from("INSERT INTO ivs VALUES ");
+    for i in 0..1200 {
+        if i > 0 {
+            values.push(',');
+        }
+        values.push_str(&format!("({i})"));
+    }
+    engine.execute(&values).expect("seed 1200 rows");
+    // INTERVAL literal column (no INTERVAL column type in CREATE
+    // TABLE): SELECT INTERVAL '1-2' ... FROM ivs is an Interval column.
+
+    let (addr, handle) = start_server(Arc::new(engine), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    let cases: [(&str, &str); 4] = [
+        ("postgres", "1 year 2 mons"),
+        ("postgres_verbose", "@ 1 year 2 mons"),
+        ("sql_standard", "1-2"),
+        ("iso_8601", "P1Y2M"),
+    ];
+    // PG binary INTERVAL for '1-2': 0 us, 0 days, 14 months.
+    let mut expected_binary = Vec::new();
+    expected_binary.extend_from_slice(&0i64.to_be_bytes());
+    expected_binary.extend_from_slice(&0i32.to_be_bytes());
+    expected_binary.extend_from_slice(&14i32.to_be_bytes());
+
+    async fn ext_rows(
+        stream: &mut TcpStream,
+        sql: &str,
+        result_format: i16,
+    ) -> Vec<Vec<Option<Vec<u8>>>> {
+        let mut wire = parse_msg("", sql, &[]);
+        wire.extend(bind_msg("", "", &[], &[], &[result_format]));
+        wire.extend(execute_msg("", 0));
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write extended");
+        let msgs = read_until_ready(stream).await;
+        assert!(error_code(&msgs).is_none(), "query failed: {msgs:?}");
+        msgs.iter()
+            .filter(|(k, _)| *k == b'D')
+            .map(|(_, p)| decode_raw_row(p))
+            .collect()
+    }
+
+    let mut examined = 0usize;
+    for (style, want) in cases {
+        let msgs = raw_simple(&mut stream, &format!("SET intervalstyle TO '{style}'")).await;
+        assert!(error_code(&msgs).is_none(), "SET {style}: {msgs:?}");
+
+        // Simple protocol, text: small (3) and large (1200, parallel).
+        for (label, sql, n) in [
+            ("simple-small", "SELECT INTERVAL '1-2' AS iv, TIMESTAMP '2026-01-01 10:00:00' AS ts FROM ivs LIMIT 3", 3usize),
+            ("simple-large", "SELECT INTERVAL '1-2' AS iv, TIMESTAMP '2026-01-01 10:00:00' AS ts FROM ivs", 1200usize),
+        ] {
+            let msgs = raw_simple(&mut stream, sql).await;
+            assert!(error_code(&msgs).is_none(), "{label} {style}: {msgs:?}");
+            let rows: Vec<Vec<Option<Vec<u8>>>> = msgs
+                .iter()
+                .filter(|(k, _)| *k == b'D')
+                .map(|(_, p)| decode_raw_row(p))
+                .collect();
+            assert_eq!(rows.len(), n, "{label} {style} row count");
+            for row in &rows {
+                assert_eq!(
+                    row[0].as_deref().map(String::from_utf8_lossy),
+                    Some(std::borrow::Cow::Borrowed(want)),
+                    "{label} style={style} iv; N={examined}"
+                );
+                assert_eq!(
+                    row[1].as_deref(),
+                    Some(b"2026-01-01 10:00:00".as_slice()),
+                    "{label} {style} ts"
+                );
+                examined += 1;
+            }
+        }
+
+        // Extended protocol, text formats 0: small and large.
+        for (label, sql, n) in [
+            (
+                "ext-text-small",
+                "SELECT INTERVAL '1-2' AS iv FROM ivs LIMIT 3",
+                3usize,
+            ),
+            (
+                "ext-text-large",
+                "SELECT INTERVAL '1-2' AS iv FROM ivs",
+                1200usize,
+            ),
+        ] {
+            let rows = ext_rows(&mut stream, sql, 0).await;
+            assert_eq!(rows.len(), n, "{label} {style} row count");
+            for row in &rows {
+                assert_eq!(
+                    row[0].as_deref().map(String::from_utf8_lossy),
+                    Some(std::borrow::Cow::Borrowed(want)),
+                    "{label} style={style} iv; N={examined}"
+                );
+                examined += 1;
+            }
+        }
+
+        // Extended protocol, binary format 1: style-independent bytes.
+        for (label, sql, n) in [
+            (
+                "ext-binary-small",
+                "SELECT INTERVAL '1-2' AS iv FROM ivs LIMIT 3",
+                3usize,
+            ),
+            (
+                "ext-binary-large",
+                "SELECT INTERVAL '1-2' AS iv FROM ivs",
+                1200usize,
+            ),
+        ] {
+            let rows = ext_rows(&mut stream, sql, 1).await;
+            assert_eq!(rows.len(), n, "{label} {style} row count");
+            for row in &rows {
+                assert_eq!(
+                    row[0].as_deref(),
+                    Some(expected_binary.as_slice()),
+                    "{label} style={style} binary iv; N={examined}"
+                );
+                examined += 1;
+            }
+        }
+    }
+    assert!(examined > 0, "examined no rows");
+    eprintln!("IV262_WIRE examined={examined} styles=4 sizes=small,large protos=simple,extended formats=text,binary");
+    handle.shutdown().await;
+}
