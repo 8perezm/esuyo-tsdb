@@ -53,7 +53,10 @@ pub(crate) fn refuse_dropped_table_decorations(factor: &sast::TableFactor) -> Re
         } => {
             // `ONLY t` is a no-op (no inheritance); `t *` asks for
             // descendants this engine does not have.
-            if matches!(inheritance, Some(sast::TableInheritance::IncludeDescendants)) {
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
                 return unsupported("FROM ONLY (*) / inheritance markers are not supported yet");
             }
             if !with_hints.is_empty() {

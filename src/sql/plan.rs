@@ -7556,7 +7556,10 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
             }
             // `ONLY t` is a no-op (no table inheritance, #301); the
             // `t *` descendants marker is still refused.
-            if matches!(inheritance, Some(sast::TableInheritance::IncludeDescendants)) {
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
                 return unsupported("DELETE FROM ONLY (*) / inheritance markers");
             }
             if *with_ordinality
@@ -7717,7 +7720,10 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
             }
             // `ONLY t` is a no-op (no table inheritance, #301); the
             // `t *` descendants marker is still refused.
-            if matches!(inheritance, Some(sast::TableInheritance::IncludeDescendants)) {
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
                 return unsupported("UPDATE ONLY (*) / inheritance markers");
             }
             if *with_ordinality
@@ -7925,7 +7931,10 @@ fn parse_plain_table_factor(
             }
             // `ONLY t` is a no-op (no table inheritance, #301); the
             // `t *` descendants marker is still refused.
-            if matches!(inheritance, Some(sast::TableInheritance::IncludeDescendants)) {
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
                 return unsupported(format!("{role} ONLY (*) / inheritance markers"));
             }
             if *with_ordinality
