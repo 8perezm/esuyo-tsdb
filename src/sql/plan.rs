@@ -3115,6 +3115,12 @@ fn plan_create(
     let cluster_by = super::ts_syntax::lock_cursor(ts).pop_cluster_by();
     if let Some(col) = &cluster_by {
         match schema.iter().find(|c| &c.name == col) {
+            Some(def) if def.is_text_var_column() => {
+                return Err(Error::Unsupported(format!(
+                    "CLUSTER BY column {col:?} is declared TEXT/VARCHAR: clustering \
+                     requires an interned SYMBOL column (issue #226)"
+                )))
+            }
             Some(def) if def.ty == ColumnType::Symbol => {}
             Some(def) => {
                 return Err(Error::ColumnTypeMismatch {
@@ -5734,6 +5740,23 @@ fn plan_alter_actions(
                         "cannot retype clustered column {col_name:?} away from SYMBOL"
                     )));
                 }
+                if cluster_id == Some(id)
+                    && new_ty == ColumnType::Symbol
+                    && matches!(
+                        crate::types::decode_symbol_typmod(new_typmod),
+                        crate::types::DeclaredSymbolType::Text
+                            | crate::types::DeclaredSymbolType::Varchar(_)
+                            | crate::types::DeclaredSymbolType::Bpchar(_)
+                            | crate::types::DeclaredSymbolType::Json
+                            | crate::types::DeclaredSymbolType::Jsonb
+                            | crate::types::DeclaredSymbolType::Name
+                    )
+                {
+                    return Err(Error::DependentColumn(format!(
+                        "cannot retype clustered column {col_name:?} to TEXT/VARCHAR \
+                         (issue #226): drop the clustering first"
+                    )));
+                }
                 let using_sql = match &using {
                     Some(expr) => {
                         let planned = validate_alter_using(engine, &working, expr)?;
@@ -5903,6 +5926,12 @@ fn plan_alter_actions(
                 let (id, ty, col_name) =
                     (working[idx].id, working[idx].ty, working[idx].name.clone());
                 if on {
+                    if working[idx].is_text_var_column() {
+                        return Err(Error::Unsupported(format!(
+                            "SET CLUSTERED requires an interned SYMBOL column, \
+                             {col_name:?} is TEXT/VARCHAR (issue #226)"
+                        )));
+                    }
                     if ty != ColumnType::Symbol {
                         return Err(Error::InvalidName(format!(
                             "SET CLUSTERED requires a symbol column, {col_name:?} is {ty:?}"
@@ -5958,6 +5987,13 @@ fn plan_alter_actions(
                 let idx = resolve_working(&working, &name)?;
                 let (id, ty, col_name) =
                     (working[idx].id, working[idx].ty, working[idx].name.clone());
+                if working[idx].is_text_var_column() {
+                    return Err(Error::Unsupported(format!(
+                        "{} GROUPED requires an interned SYMBOL column, \
+                         {col_name:?} is TEXT/VARCHAR (issue #226)",
+                        if on { "SET" } else { "DROP" }
+                    )));
+                }
                 if ty != ColumnType::Symbol {
                     return Err(Error::InvalidName(format!(
                         "{} GROUPED requires a symbol column, {col_name:?} is {ty:?}",

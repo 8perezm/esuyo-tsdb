@@ -95,6 +95,7 @@ pub(crate) fn start_copy_out_stream(
     metrics: StreamStatementRecorder,
     digits: usize,
     zone_name: String,
+    interval_style: crate::sql::tz::IntervalStyle,
 ) -> CopyOutBody {
     let (tx, rx) = mpsc::channel(STREAM_QUEUE);
     tokio::task::spawn_blocking(move || {
@@ -113,6 +114,7 @@ pub(crate) fn start_copy_out_stream(
                         &mut prefix,
                         Some(&token),
                         digits,
+                        interval_style,
                     ) {
                         Ok(chunks) => {
                             pending.extend(chunks);

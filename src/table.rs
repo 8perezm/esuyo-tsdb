@@ -40,6 +40,16 @@ pub(crate) struct PartitionWriter {
     var_blob_paths: Vec<Option<PathBuf>>,
     /// Current blob byte length per column (= last committed offset).
     var_blob_lens: Vec<u64>,
+    /// Per-column flag: declared TEXT/VARCHAR/... var-storage column
+    /// (issue #226) whose `SymbolStr` batch writes as tagged blob
+    /// records instead of being interned to dictionary indexes.
+    text_var: Vec<bool>,
+    /// Per-column local dictionary (round 2, issue #226): string bytes
+    /// -> blob offset of the first-occurrence literal, for text-var
+    /// columns (`Some` only there). Seeded at writer open from the
+    /// existing blob; repeats write reference records while under
+    /// `TEXT_DICT_THRESHOLD`, literals only past it.
+    text_dicts: Vec<Option<crate::types::TextLocalDict>>,
     /// On-disk path per column (schema order), for the sync-recording
     /// test hook.
     paths: Vec<PathBuf>,
@@ -116,7 +126,61 @@ impl PartitionWriter {
                 }
                 None => &columns[idx],
             };
-            if let ColumnData::NumericVar(values) = data {
+            if self.text_var.get(idx).copied().unwrap_or(false) {
+                // Declared TEXT/VARCHAR/... (issue #226): tagged
+                // offsets+blob records, never interned. NULL is the
+                // zero-length span; the empty string is the tag byte.
+                let ColumnData::SymbolStr(values) = data else {
+                    return Err(Error::CorruptColumnFile(
+                        "text-var column reached the writer without string values".into(),
+                    ));
+                };
+                let blob = self
+                    .var_blobs
+                    .get_mut(idx)
+                    .and_then(|b| b.as_mut())
+                    .ok_or_else(|| {
+                        Error::CorruptColumnFile("missing text-var blob writer".into())
+                    })?;
+                let mut dict = self.text_dicts.get_mut(idx).and_then(|d| d.as_mut());
+                let mut cur = self.var_blob_lens[idx];
+                let mut off_buf = Vec::with_capacity(values.len().saturating_mul(8));
+                let mut record: Vec<u8> = Vec::new();
+                for value in values {
+                    if let Some(s) = value {
+                        record.clear();
+                        // Round 2 local dictionary (#226): a repeat of
+                        // a registered value writes a 9-byte reference
+                        // to its first-occurrence literal; a new value
+                        // writes the literal and registers it, until
+                        // the threshold — past it, literals only and
+                        // no probing (round-1 high-cardinality speed).
+                        let located = match &dict {
+                            Some(d) if !d.is_full() => d.get(s.as_bytes()),
+                            _ => None,
+                        };
+                        if let Some((target, len)) = located {
+                            crate::types::text_var_encode_ref(target, len, &mut record);
+                        } else {
+                            let target = cur as u32;
+                            crate::types::text_var_encode(Some(s), &mut record);
+                            if let Some(d) = dict.as_deref_mut() {
+                                d.insert(s.as_bytes(), target);
+                            }
+                        }
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        column_write_fault_check()?;
+                        blob.write_all(&record)?;
+                        cur += record.len() as u64;
+                    }
+                    off_buf.extend_from_slice(&cur.to_le_bytes());
+                }
+                #[cfg(any(test, feature = "fault-inject"))]
+                column_write_fault_check()?;
+                self.columns[idx].write_all(&off_buf)?;
+                offsets_growth[idx] = values.len() as u64 * 8;
+                new_blob_lens[idx] = Some(cur);
+            } else if let ColumnData::NumericVar(values) = data {
                 let blob = self
                     .var_blobs
                     .get_mut(idx)
@@ -1523,8 +1587,16 @@ impl Table {
     /// already ran, so interning cannot fail on invalid symbol text.
     fn materialize(&self, columns: Vec<ColumnData>) -> Result<Vec<ColumnData>> {
         let mut out = Vec::with_capacity(columns.len());
-        for column in columns {
+        for (idx, column) in columns.into_iter().enumerate() {
             match column {
+                ColumnData::SymbolStr(values)
+                    if self.schema.get(idx).is_some_and(|d| d.is_text_var_column()) =>
+                {
+                    // Declared TEXT/VARCHAR/... (issue #226): written
+                    // as per-partition offsets+blob by the writer;
+                    // the global dictionary is never touched.
+                    out.push(ColumnData::SymbolStr(values));
+                }
                 ColumnData::SymbolStr(values) => {
                     let indexes = self.intern_symbol_column(&values)?;
                     out.push(ColumnData::Symbol(indexes));
@@ -1546,8 +1618,15 @@ impl Table {
     /// [`Table::validate_batch`] already ran.
     fn materialize_borrowed(&self, columns: &[ColumnData]) -> Result<Vec<Option<Vec<u32>>>> {
         let mut out = Vec::with_capacity(columns.len());
-        for column in columns {
+        for (idx, column) in columns.iter().enumerate() {
             match column {
+                ColumnData::SymbolStr(values)
+                    if self.schema.get(idx).is_some_and(|d| d.is_text_var_column()) =>
+                {
+                    // Text-var: no override; the writer encodes the
+                    // borrowed strings directly (issue #226).
+                    out.push(None);
+                }
                 ColumnData::SymbolStr(values) => {
                     out.push(Some(self.intern_symbol_column(values)?));
                 }
@@ -1833,6 +1912,7 @@ impl Table {
         let mut var_blobs: Vec<Option<BufWriter<File>>> = Vec::with_capacity(self.schema.len());
         let mut var_blob_paths: Vec<Option<PathBuf>> = Vec::with_capacity(self.schema.len());
         let mut var_blob_lens: Vec<u64> = Vec::with_capacity(self.schema.len());
+        let mut text_var: Vec<bool> = Vec::with_capacity(self.schema.len());
         let mut paths = Vec::with_capacity(self.schema.len());
         let mut byte_lens = Vec::with_capacity(self.schema.len());
         let mut created_any_column = false;
@@ -1847,7 +1927,7 @@ impl Table {
                 .open(&col_path)
                 .map_err(|e| crate::error::io_path(e, &col_path))?;
             let mut offsets_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if definition.is_variable_numeric() {
+            if definition.is_var_blob_storage() {
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                     &col_path.to_string_lossy(),
                 ));
@@ -1873,6 +1953,7 @@ impl Table {
                 var_blob_paths.push(None);
                 var_blob_lens.push(0);
             }
+            text_var.push(definition.is_text_var_column());
             byte_lens.push(offsets_len);
             paths.push(col_path);
             columns.push(BufWriter::with_capacity(64 * 1024, file));
@@ -1886,7 +1967,7 @@ impl Table {
         // offsets file holding `rows + 1` entries.
         let mut rows: u64 = u64::MAX;
         for (definition, len) in self.schema.iter().zip(byte_lens.iter()) {
-            let r = if definition.is_variable_numeric() {
+            let r = if definition.is_var_blob_storage() {
                 (*len / 8).saturating_sub(1)
             } else {
                 len / definition.width().max(1) as u64
@@ -1904,6 +1985,38 @@ impl Table {
                 .unwrap_or(0),
             None => 0,
         };
+        // Seed per-column local dictionaries (round 2, #226) from the
+        // existing blob pair, in record order. Seeding stops at the
+        // threshold inside `seed_from`, so a high-cardinality partition
+        // registers only its first THRESHOLD distinct literals; the
+        // files are read whole because literal bytes for those first
+        // occurrences may sit anywhere when the partition is in
+        // dictionary mode (writer opens are cached per partition).
+        let mut text_dicts: Vec<Option<crate::types::TextLocalDict>> =
+            Vec::with_capacity(self.schema.len());
+        for definition in &self.schema {
+            if definition.is_text_var_column() {
+                let mut dict = crate::types::TextLocalDict::new();
+                let col_path = storage.join(&definition.name);
+                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                    &col_path.to_string_lossy(),
+                ));
+                if let (Ok(raw_off), Ok(blob)) = (fs::read(&col_path), fs::read(&blob_path)) {
+                    if raw_off.len().is_multiple_of(8) && raw_off.len() > 8 {
+                        let offsets: Vec<u64> = raw_off
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect();
+                        dict.seed_from(&offsets, &blob);
+                    }
+                }
+                text_dicts.push(Some(dict));
+            } else {
+                text_dicts.push(None);
+            }
+        }
         Ok(PartitionWriter {
             tier_epoch,
             writer_guard,
@@ -1912,6 +2025,8 @@ impl Table {
             var_blobs,
             var_blob_paths,
             var_blob_lens,
+            text_var,
+            text_dicts,
             paths,
             ts_col,
             ts_idx,
@@ -2025,7 +2140,7 @@ impl Table {
         sync_pause_checkpoint(&self.name);
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
-            if definition.is_variable_numeric() {
+            if definition.is_var_blob_storage() {
                 // Blob first, then offsets (design §5.4): a dirty
                 // eviction must not leave committed offsets pointing
                 // at blob bytes that were never made durable.
@@ -2192,7 +2307,7 @@ impl Table {
             let Ok(meta) = fs::metadata(&file_path) else {
                 continue;
             };
-            if definition.is_variable_numeric() {
+            if definition.is_var_blob_storage() {
                 // Offset pairs: keep `keep_rows + 1` offset entries and
                 // truncate the blob to `offsets[keep_rows]` (design §5.4).
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
