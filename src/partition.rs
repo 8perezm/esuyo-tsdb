@@ -2779,6 +2779,75 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
     }
 }
 
+/// Whether `path` is a complete segment file for `def`: a regular
+/// file decoding to a whole number of rows (partial tail bytes are
+/// not complete), and for the variable tier a companion blob holding
+/// exactly the bytes the segment's final offset claims (the same
+/// completeness the zero-copy merge check applies).
+fn segment_file_is_complete(path: &Path, def: &ColumnDef) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if def.is_var_blob_storage() {
+        if meta.len() < 8 || meta.len() % 8 != 0 {
+            return false;
+        }
+        let rows = meta.len() / 8 - 1;
+        let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+        let Ok(blob_meta) = fs::metadata(&blob_path) else {
+            return false;
+        };
+        var_blob_len_at(path, &blob_path, rows).is_ok_and(|off| off == blob_meta.len())
+    } else {
+        let width = def.width() as u64;
+        width > 0 && meta.len() > 0 && meta.len() % width == 0
+    }
+}
+
+/// #287: the COPY-commit rollback shape — every live column flagged
+/// in `missing` (parallel to `schema`) still has a complete segment
+/// file `.seg-<txid>--<column>` in the partition root (the columns
+/// not yet renamed into the live generation, or renamed back by
+/// `rollback_segment_rename`). Any txid qualifies per column; a
+/// torn generation with no such segment files does not.
+pub(crate) fn missing_columns_have_complete_segments(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    missing: &[bool],
+) -> bool {
+    let Ok(entries) = fs::read_dir(partition_root) else {
+        return false;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    for (def, is_missing) in schema.iter().zip(missing.iter()) {
+        if !is_missing {
+            continue;
+        }
+        let complete = names.iter().filter_map(|name| {
+            let txid = tx_staging_txid(name)?;
+            let rest = name.strip_prefix(&format!(".seg-{txid}--"))?;
+            (rest == def.name).then(|| partition_root.join(name))
+        });
+        let mut found = false;
+        for seg in complete {
+            if segment_file_is_complete(&seg, def) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
 /// Truncate every live-generation column file of a partition to at
 /// most `keep_rows` rows (`set_len` + fsync per shortened file).
 /// Returns the row count actually present afterwards (the min
@@ -2800,8 +2869,13 @@ pub fn truncate_partition_tail(
     // below, the same serialization `Table::truncate_partition_to`
     // now takes, so the generation resolved here cannot be flipped
     // away and deleted mid-tail-cut by a concurrent publisher.
-    // Recovery callers run uncontended; the guard is reentrant for
-    // any caller already holding it.
+    // Lock order (#286 audit): this is a leaf by-path function — it
+    // takes no `writers` lock (or any other lock) after the guard,
+    // so the guard stays innermost (`tier -> publish_gate ->
+    // writers -> writer_guard`); callers either hold only outer
+    // commit/apply locks (released before the guard is taken here)
+    // or already hold the guard reentrantly (recovery / the live
+    // `open_writer` path, which took `writers -> writer_guard`).
     let writer_guard = writer_guard_entry(partition_root);
     let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
@@ -2816,10 +2890,12 @@ pub fn truncate_partition_tail(
     let mut actual = usize::MAX;
     let mut any_missing = false;
     let mut any_present = false;
+    let mut missing: Vec<bool> = Vec::with_capacity(schema.len());
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
                 any_present = true;
+                missing.push(false);
                 if def.is_var_blob_storage() {
                     var_rows_and_partial(meta.len()).0
                 } else {
@@ -2828,21 +2904,27 @@ pub fn truncate_partition_tail(
             }
             Err(_) => {
                 any_missing = true;
+                missing.push(true);
                 0
             }
         };
         actual = actual.min(count);
     }
-    // Missing column files, under the guard: loud when the resolved
-    // storage directory itself is gone, or when some files are
-    // present beside missing ones while rows must survive
-    // (`keep_rows > 0`) — a torn partition recovery would refuse
-    // anyway. `keep_rows == 0` over present files is the legitimate
-    // partially-segment-renamed COPY rollback shape (cut the present
-    // files to 0), and all-missing with the storage dir present is
-    // an interrupted creation (no-op). Mirrors
-    // `Table::truncate_partition_to` (#274).
-    if any_missing && (!storage.is_dir() || (keep_rows > 0 && any_present)) {
+    // Missing column files, under the guard (#287, mirrors
+    // `Table::truncate_partition_to`): loud unless the missing shape
+    // is provably not torn. Allowed: every column missing with the
+    // storage dir present (interrupted creation, nothing to cut),
+    // and `keep_rows == 0` where each missing live column has its
+    // complete segment file in the partition root (the COPY-commit
+    // partially-segment-renamed rollback shape: cut the present
+    // files to 0). Any other missing column beside a present file
+    // is `CorruptColumnFile`, same as `recover_partition_dir`
+    // refuses a torn generation beside nonempty columns.
+    let copy_rollback_shape = keep_rows == 0
+        && any_missing
+        && missing_columns_have_complete_segments(partition_root, schema, &missing);
+    let missing_allowed = storage.is_dir() && (!any_present || copy_rollback_shape);
+    if any_missing && !missing_allowed {
         return Err(Error::CorruptColumnFile(format!(
             "truncate_partition_tail: a column file is missing from the live \
              generation in {} (keep_rows={keep_rows}) while the partition \
@@ -3574,6 +3656,9 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     // a generation a concurrent switch has just superseded (which
     // would leave the new live generation's durability/checksum
     // contract silently unfulfilled while this call reports Ok).
+    // Lock order (#286 audit): leaf — no `writers` (or other) lock is
+    // taken after the guard; callers hold only outer commit/apply
+    // locks outside it, or re-enter it reentrantly.
     let writer_guard = writer_guard_entry(partition_root);
     let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
@@ -6392,6 +6477,10 @@ pub(crate) fn merge_segment_into_live(
     // them). TX-commit and recovery callers hold only outer locks
     // (commit/apply order stays outside `writer_guard`, innermost);
     // the guard is reentrant for a caller already holding it.
+    // Lock order (#286 audit): leaf — the caller drops the cached
+    // writer (`writers` released) before this call, the
+    // `on_renamed` callbacks take no locks (fault checkpoints
+    // only), and nothing here touches `writers` after the guard.
     let writer_guard = writer_guard_entry(partition_root);
     let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
@@ -8124,6 +8213,9 @@ pub fn cleanup_partition_generations(
     // generation a concurrent append/truncate is writing to (or
     // adopt over one being cut). Callers are startup recovery
     // (uncontended; reentrant when recovery already holds it).
+    // Lock order (#286 audit): leaf — no `writers` lock is taken
+    // after the guard here or in the flip/delete helpers below
+    // (their guard entries are reentrant re-entries).
     let writer_guard = writer_guard_entry(partition_root);
     let _writer_guard_lock = writer_guard.mutex.lock();
     let live = resolve_storage_dir(partition_root);
@@ -8552,7 +8644,9 @@ fn recover_partition_dir_inner(
     // the trim writing to (or silently skipping) a superseded
     // generation. Startup recovery runs uncontended; the live
     // `open_writer` caller already holds the guard (reentrant here,
-    // lock order `writers -> writer_guard` unchanged).
+    // having taken it after `writers`, lock order
+    // `tier -> publish_gate -> writers -> writer_guard` unchanged).
+    // Nothing inside recovery takes `writers` after the guard.
     let writer_guard = writer_guard_entry(path);
     let _writer_guard_lock = writer_guard.mutex.lock();
     // Variable-tier numeric columns derive their row count from the

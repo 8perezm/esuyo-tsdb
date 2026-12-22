@@ -2333,8 +2333,9 @@ impl Table {
     /// truncated away in the same operation; see
     /// `Engine::log_and_apply_locked`). A missing partition is a
     /// no-op; a column file missing from the resolved generation is
-    /// a loud error when rows must survive (or the generation dir
-    /// itself is gone), never a silent skip (#274). The next append
+    /// a loud error unless the shape is the all-missing or the
+    /// `keep_rows == 0` COPY segment-rollback shape (#274/#287),
+    /// never a silent skip. The next append
     /// reopens the writer and re-derives sorted/last-ts state from
     /// the truncated files.
     pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
@@ -2344,23 +2345,35 @@ impl Table {
         // MOVE must not relocate/delete the tree mid-truncate.
         let _tier_guard = self.tier_write_guard(date)?;
         let path = self.partition_path(date);
-        // Writer guard (#274), innermost after `writers` (lock order
-        // `tier -> writers -> writer_guard`; callers such as
-        // `truncate_partition_date` already hold `publish_gate`
-        // outside it): held across the writer flush/drop below, the
-        // `resolve_storage_dir` call, and the whole `set_len` + sync
-        // loop. Every generation switch (`flip_current` /
+        // Lock order (#286): exactly `tier -> publish_gate ->
+        // writers -> writer_guard` (see `src/partition.rs`). Take
+        // `writers` FIRST, then the writer guard inside it — the
+        // same order `append_inner` / `ensure_partition_writer`
+        // use — so no AB-BA cycle against an append is possible
+        // (`writers` is a non-reentrant `std` mutex; the guard's
+        // reentrancy does not protect an inversion). The guard is
+        // acquired while `writers` is held, flush/drop/`take_dirty`
+        // run under both, then `writers` is released and the guard
+        // alone is held across `resolve_storage_dir`, the
+        // pre-flight check and the whole `set_len` + sync loop.
+        // Every generation switch (`flip_current` /
         // `remove_current` plus superseded-generation deletion)
         // takes this same guard, so the generation resolved here
         // cannot be flipped away and deleted between resolve and
         // cut — the window in which the pre-#274 code silently
         // skipped every column and returned `Ok(())` with the
         // rolled-back rows still live in the successor generation.
-        let writer_guard = crate::partition::writer_guard_entry(&path);
-        let _writer_guard_lock = writer_guard.mutex.lock();
         let was_dirty;
+        let writer_guard: Arc<crate::partition::WriterGuardEntry>;
+        let _writer_guard_lock;
         {
             let mut writers = crate::lock(&self.writers);
+            writer_guard = writers
+                .map
+                .get(&date)
+                .map(|w| Arc::clone(&w.writer_guard))
+                .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
+            _writer_guard_lock = writer_guard.mutex.lock();
             if let Some(writer) = writers.map.get_mut(&date) {
                 writer.flush_buffers()?;
             }
@@ -2388,28 +2401,34 @@ impl Table {
                 "cannot truncate a compressed partition generation".into(),
             ));
         }
-        // Pre-flight (#274): under the writer guard the resolved
-        // generation cannot move, so missing column files are never
-        // the silent-skip signature of the pre-#274 bug (every
-        // lookup missed the deleted generation, `Ok(())` was
-        // returned, and the caller published the untruncated
-        // physical count over rolled-back rows). Two shapes stay
-        // loud, checked BEFORE the first `set_len` so a loud error
-        // never leaves a half-cut partition behind:
-        //   * the resolved storage directory itself is gone (the
-        //     generation was deleted out from under the resolve), or
-        //   * some column files are present and others missing
-        //     while rows must survive (`keep_rows > 0`): a torn
-        //     partition recovery would refuse anyway.
-        // The remaining shape is legitimate and stays a cut of the
-        // present files: `keep_rows == 0` over a partially
-        // segment-renamed partition (COPY commit rollback after a
-        // mid-rename fault: renamed columns present, not-yet-renamed
-        // columns still only in their segment files), and the
-        // all-missing storage-exists shape (interrupted creation:
-        // nothing to cut, the physical count derives as 0).
+        // Pre-flight (#274, refined #287): under the writer guard
+        // the resolved generation cannot move, so missing column
+        // files are never the silent-skip signature of the pre-#274
+        // bug (every lookup missed the deleted generation, `Ok(())`
+        // was returned, and the caller published the untruncated
+        // physical count over rolled-back rows). Checked BEFORE the
+        // first `set_len` so a loud error never leaves a half-cut
+        // partition behind. Missing files stay loud — mirroring
+        // `recover_partition_dir`'s refusal of a torn generation —
+        // unless the shape is provably not torn:
+        //   * every column missing with the storage dir present
+        //     (interrupted creation: nothing to cut, the physical
+        //     count derives as 0), or
+        //   * `keep_rows == 0` and each missing live column has its
+        //     complete segment file in the partition root (the
+        //     COPY-commit rollback shape: renamed columns restored
+        //     as empty live placeholders by
+        //     `rollback_segment_rename`, not-yet-renamed columns
+        //     still only in `.seg-<txid>--<column>` files; cut the
+        //     present files to 0).
+        // Any other missing column beside a present file — kept
+        // rows or not, present files empty or not — is
+        // `CorruptColumnFile`: on a torn live generation
+        // (`recover_partition_dir` refuses the same directory)
+        // `keep_rows == 0` must not silently cut the survivors.
         let storage_exists = storage.is_dir();
         let mut metas: Vec<Option<fs::Metadata>> = Vec::with_capacity(self.schema.len());
+        let mut missing_flags: Vec<bool> = Vec::with_capacity(self.schema.len());
         let mut first_missing: Option<PathBuf> = None;
         let mut any_present = false;
         for definition in &self.schema {
@@ -2417,19 +2436,28 @@ impl Table {
             match fs::metadata(&file_path) {
                 Ok(meta) => {
                     any_present = true;
+                    missing_flags.push(false);
                     metas.push(Some(meta));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if first_missing.is_none() {
                         first_missing = Some(file_path);
                     }
+                    missing_flags.push(true);
                     metas.push(None);
                 }
                 Err(e) => return Err(Error::Io(e)),
             }
         }
         if let Some(missing) = &first_missing {
-            if !storage_exists || (keep_rows > 0 && any_present) {
+            let copy_rollback_shape = keep_rows == 0
+                && crate::partition::missing_columns_have_complete_segments(
+                    &path,
+                    &self.schema,
+                    &missing_flags,
+                );
+            let missing_allowed = storage_exists && (!any_present || copy_rollback_shape);
+            if !missing_allowed {
                 return Err(Error::CorruptColumnFile(format!(
                     "truncate_partition_to: column file {} missing from the \
                      live generation while the partition writer guard is held \
@@ -4366,13 +4394,16 @@ mod tests {
         );
     }
 
-    /// #274: a column file missing beside present ones while rows
-    /// must survive is a loud error, never a silent skip + `Ok(())`
-    /// — and the pre-flight check leaves every present file
-    /// untouched (no half-cut partition). Pre-fix this returned
-    /// `Ok(())`. The `keep_rows == 0` partial-missing shape (COPY
-    /// commit rollback over a partially segment-renamed partition)
-    /// stays `Ok` and cuts the present files to zero.
+    /// #274/#287: a column file missing beside present ones is a
+    /// loud error, never a silent skip + `Ok(())` — and the
+    /// pre-flight check leaves every present file untouched (no
+    /// half-cut partition). Pre-fix this returned `Ok(())`; round 1
+    /// also let `keep_rows == 0` silently cut a torn generation
+    /// that `recover_partition_dir` refuses (#287). The only
+    /// `keep_rows == 0` partial-missing shape that stays `Ok` is
+    /// the real COPY-commit rollback shape: each missing live
+    /// column has its complete segment file in the partition root.
+    /// `truncate_partition_tail` mirrors both halves.
     #[test]
     fn truncate_missing_column_file_is_loud_error() {
         let _serial = writer_guard_test_serial();
@@ -4388,18 +4419,63 @@ mod tests {
         // Pre-flight, not half-cut: ts still holds both seeded rows.
         assert_eq!(live_ts_values(&part_root), vec![1, 2]);
 
-        // Legitimate shape (FULL-suite regression guard): rolling
-        // back to ZERO rows over a partially segment-renamed
-        // partition — present columns cut to 0, not-yet-renamed
-        // columns still only in segment files — stays `Ok`.
+        // Torn generation at keep_rows=0 (#287): nonempty `ts`
+        // beside missing `px`, no segment file — recovery refuses
+        // this directory, and so must the truncate (no silent cut).
         let (_dir2, table2, date2, part_root2) = make_gen_table("truncmissing0");
         let gen1 = part_root2.join("gen-000001");
         fs::remove_file(gen1.join("px")).expect("remove px");
         table2.drop_writer_for_date(date2).expect("drop writer");
+        let rec = crate::partition::recover_partition_dir(&part_root2, &table2.schema);
+        assert!(
+            matches!(rec, Err(Error::CorruptColumnFile(_))),
+            "recovery must refuse the torn partition: {rec:?}"
+        );
+        let res = table2.truncate_partition_to(date2, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "keep_rows=0 on a torn partition must fail loudly, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+
+        // An incomplete segment file (partial row bytes) is not the
+        // COPY rollback shape either — still loud, still uncut.
+        let seg = part_root2.join(".seg-424242--px");
+        fs::write(&seg, [0u8; 4]).expect("write partial segment");
+        let res = table2.truncate_partition_to(date2, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "partial segment file must not legitimize the cut, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+
+        // Legitimate shape (FULL-suite regression guard): rolling
+        // back to ZERO rows over a partially segment-renamed
+        // partition — the missing column's complete segment file
+        // (2 rows of px) sits in the partition root — stays `Ok`
+        // and cuts the present files to zero.
+        fs::write(&seg, [0u8; 16]).expect("write complete segment");
         table2
             .truncate_partition_to(date2, 0)
-            .expect("keep_rows=0 partial-missing rollback must succeed");
+            .expect("keep_rows=0 COPY segment-rollback shape must succeed");
         assert_eq!(live_ts_values(&part_root2), Vec::<i64>::new());
+
+        // `truncate_partition_tail` mirrors the rule (#287).
+        let (_dir3, table3, date3, part_root3) = make_gen_table("truncmissingtail");
+        let gen1 = part_root3.join("gen-000001");
+        fs::remove_file(gen1.join("px")).expect("remove px");
+        table3.drop_writer_for_date(date3).expect("drop writer");
+        let res = crate::partition::truncate_partition_tail(&part_root3, &table3.schema, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "tail keep_rows=0 on a torn partition must fail loudly, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
+        fs::write(part_root3.join(".seg-424243--px"), [0u8; 16]).expect("write complete segment");
+        let cut = crate::partition::truncate_partition_tail(&part_root3, &table3.schema, 0)
+            .expect("tail keep_rows=0 COPY segment-rollback shape must succeed");
+        assert_eq!(cut, 0);
+        assert_eq!(live_ts_values(&part_root3), Vec::<i64>::new());
     }
 
     /// The cached-writer physical count tracks every successful
