@@ -32487,12 +32487,30 @@ fn run_select<'a>(
     let stmt_limit_override = crate::sql::mem_budget::limit_override();
     let stmt_iv_style = super::tz::current_interval_style();
     let stmt_identity = super::roles::identity_snapshot();
+    // #247 carry (audit of every thread-local expression evaluation
+    // can touch): the notify hub and the session datestyle were the
+    // two pieces NOT re-entered per chunk. Without the hub,
+    // `pg_notify`/`pg_notification_queue_usage`/
+    // `pg_listening_channels` evaluated in a stolen or writer-pool
+    // chunk silently saw no hub (notify.rs) and the notification was
+    // lost — the constant `SELECT pg_notify(...)` form included,
+    // because its one-row Empty-source task runs on the writer pool
+    // whenever the writer signal is live. The hub is a
+    // `Mutex`-guarded Arc shared with the calling thread, so
+    // publishes/staged tx notifications merge back in issue order
+    // per chunk with no extra plumbing. Datestyle is read by
+    // `session_setting_value("datestyle")` in chunks when no GUC
+    // value shadows it.
+    let stmt_hub = super::notify::current_hub();
+    let stmt_datestyle = super::tz::current_datestyle();
     let collect_tasks = || -> Vec<Result<TaskOutput>> {
         tasks
             .par_iter()
             .map(|task| {
                 let _zone_guard = super::tz::enter_zone_value(&zone);
                 let _iv_guard = super::tz::enter_interval_style(stmt_iv_style);
+                let _ds_guard = super::tz::enter_datestyle(&stmt_datestyle);
+                let _hub_guard = stmt_hub.as_ref().map(super::notify::enter_hub);
                 let _sid_guard = super::sequences::enter_session(stmt_sid);
                 let _ceiling_guard = stmt_ceiling.map(super::session_guc::enter_operator_ceiling);
                 let _mem_guard = stmt_mem
@@ -55086,6 +55104,180 @@ mod tests {
         assert_eq!(pool.install(|| 40 + 2), 42);
         let sum: usize = pool.install(|| (0..1000usize).sum());
         assert_eq!(sum, 499_500);
+    }
+
+    /// #247: with the writer signal forced on, chunk tasks run on the
+    /// reserved writer scan pool (never the calling thread). Every
+    /// piece of session state expression evaluation touches must
+    /// still land in the calling session: the notify hub
+    /// (`pg_notify`, listening channels, queue usage), the session
+    /// datestyle, and sequence session state. N counts statements
+    /// examined under the forced signal.
+    #[test]
+    fn forced_writer_chunk_carries_notify_hub_and_session_state() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if cores <= 2 || writer_scan_pool().is_none() {
+            eprintln!("FORCED247 N=0 skipped: no writer scan pool on this host");
+            return;
+        }
+        let engine = crate::Engine::in_memory();
+        for sql in [
+            "CREATE TABLE t247 (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            "INSERT INTO t247 VALUES ('2026-12-11 10:00:00','AAPL',191.5),('2026-12-11 10:01:00','MSFT',402.25)",
+            "CREATE SEQUENCE seq247",
+        ] {
+            engine.execute(sql).unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+        }
+        let (listener_sid, sender_sid) = (247_001u64, 247_002u64);
+        engine.notify_listen(listener_sid, "c247");
+        engine
+            .execute_in_session("SET datestyle TO 'German, DMY'", sender_sid)
+            .expect("set datestyle");
+
+        let mut examined = 0usize;
+        crate::delete_sched::set_writer_active_forced_for_test(true);
+        assert!(
+            select_scan_pool_for_statement().is_some(),
+            "forced signal must select the writer scan pool"
+        );
+        // Constant form (one Empty-source chunk task, via run_select).
+        engine
+            .execute_in_session("SELECT pg_notify('c247', 'const247')", sender_sid)
+            .expect("constant pg_notify under forced writer");
+        examined += 1;
+        // Per-row form over a real scan chunk.
+        engine
+            .execute_in_session("SELECT pg_notify('c247', sym) FROM t247", sender_sid)
+            .expect("per-row pg_notify under forced writer");
+        examined += 1;
+        // Listening-channel / queue-usage reads from a chunk.
+        let chan_rows = match engine
+            .execute_in_session("SELECT pg_listening_channels() FROM t247", listener_sid)
+            .expect("pg_listening_channels from chunk")
+        {
+            QueryResult::Rows(rs) => rs.rows().clone(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        examined += 1;
+        // Datestyle read from a chunk must be the session's, not the
+        // pool thread's default.
+        let ds_rows = match engine
+            .execute_in_session("SELECT current_setting('datestyle') FROM t247", sender_sid)
+            .expect("current_setting datestyle from chunk")
+        {
+            QueryResult::Rows(rs) => rs.rows().clone(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        examined += 1;
+        // random() from a chunk: values in [0,1) (per-thread PRNG has no
+        // setseed contract; see audit). Range-checked only.
+        let rnd_rows = match engine
+            .execute_in_session("SELECT random() FROM t247", sender_sid)
+            .expect("random from chunk")
+        {
+            QueryResult::Rows(rs) => rs.rows().clone(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        examined += 1;
+        // txid_current() from a chunk: global atomic, distinct values.
+        let txid_rows = match engine
+            .execute_in_session("SELECT txid_current() FROM t247", sender_sid)
+            .expect("txid_current from chunk")
+        {
+            QueryResult::Rows(rs) => rs.rows().clone(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        examined += 1;
+        // Sequences: nextval is rewritten on the calling thread before
+        // planning; currval in a chunk must read the same session slot.
+        let nv = engine
+            .execute_in_session("SELECT nextval('seq247')", sender_sid)
+            .expect("nextval");
+        examined += 1;
+        let cv_rows = match engine
+            .execute_in_session("SELECT currval('seq247') FROM t247", sender_sid)
+            .expect("currval from chunk")
+        {
+            QueryResult::Rows(rs) => rs.rows().clone(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        examined += 1;
+        // setseed / advisory locks / RAISE: unsupported functions in
+        // this engine — the error must be identical on the pool.
+        let setseed_err = engine
+            .execute_in_session("SELECT setseed(0.5)", sender_sid)
+            .is_err();
+        let advisory_err = engine
+            .execute_in_session("SELECT pg_advisory_lock(247)", sender_sid)
+            .is_err();
+        let raise_err = engine
+            .execute_in_session("DO $$ BEGIN RAISE NOTICE 'x247'; END $$", sender_sid)
+            .is_err();
+        examined += 3;
+        crate::delete_sched::set_writer_active_forced_for_test(false);
+
+        // Notifications: exactly once each, right listener.
+        let got = engine.notify_drain(listener_sid);
+        let payloads: Vec<&str> = got.iter().map(|n| n.payload.as_str()).collect();
+        assert_eq!(
+            payloads,
+            vec!["const247", "AAPL", "MSFT"],
+            "every pg_notify under forced writer delivered exactly once in chunk row order; N={examined}"
+        );
+        assert!(
+            engine.notify_drain(listener_sid).is_empty(),
+            "second drain empty"
+        );
+        assert_eq!(
+            chan_rows.len(),
+            2,
+            "one listening channel per row: {chan_rows:?}"
+        );
+        assert!(
+            chan_rows
+                .iter()
+                .all(|r| r[0] == Value::Text("c247".to_string())),
+            "chunk must see listener session c247: {chan_rows:?}"
+        );
+        assert!(
+            ds_rows
+                .iter()
+                .all(|r| r[0] == Value::Text("German, DMY".to_string())),
+            "chunk datestyle must be the session's German, DMY: {ds_rows:?}"
+        );
+        for r in &rnd_rows {
+            match &r[0] {
+                Value::Float(f) => assert!((0.0..1.0).contains(f), "random in [0,1): {f}"),
+                other => panic!("random must be float, got {other:?}"),
+            }
+        }
+        assert_eq!(txid_rows.len(), 2, "txid per row: {txid_rows:?}");
+        assert_ne!(
+            txid_rows[0][0], txid_rows[1][0],
+            "txid distinct per call: {txid_rows:?}"
+        );
+        let nv_val = match &nv {
+            QueryResult::Rows(rs) => rs.rows()[0][0].clone(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(nv_val, Value::Long(1), "first nextval");
+        assert!(
+            cv_rows.iter().all(|r| r[0] == Value::Long(1)),
+            "currval from chunk must be session's last nextval (1): {cv_rows:?}"
+        );
+        assert!(setseed_err, "setseed unsupported (same as lane off)");
+        assert!(
+            advisory_err,
+            "pg_advisory_lock unsupported (same as lane off)"
+        );
+        assert!(raise_err, "RAISE unsupported (same as lane off)");
+        eprintln!(
+            "FORCED247 N={examined} notifications=3 datestyle_rows={} currval_rows={}",
+            ds_rows.len(),
+            cv_rows.len()
+        );
     }
 
     /// Regression (differential harness): a UUID result column must survive

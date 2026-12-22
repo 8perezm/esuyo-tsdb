@@ -2827,6 +2827,26 @@ pub fn set_current_datestyle(s: &str) {
     SESSION_DATESTYLE.with(|v| *v.borrow_mut() = s.to_string());
 }
 
+/// RAII guard entering a session datestyle on this thread until drop
+/// (mirrors [`IntervalStyleGuard`]); used to carry the statement's
+/// datestyle onto parallel chunk workers (#247).
+pub struct DatestyleGuard {
+    prev: String,
+}
+
+impl Drop for DatestyleGuard {
+    fn drop(&mut self) {
+        set_current_datestyle(&self.prev);
+    }
+}
+
+/// Enter `style` as this thread's datestyle until the guard drops.
+pub fn enter_datestyle(style: &str) -> DatestyleGuard {
+    let prev = current_datestyle();
+    set_current_datestyle(style);
+    DatestyleGuard { prev }
+}
+
 /// Validate an `intervalstyle` value; returns its canonical name.
 pub fn canonical_intervalstyle(s: &str) -> Option<String> {
     IntervalStyle::parse(s).map(|st| st.canonical().to_string())

@@ -147,6 +147,13 @@ pub(crate) fn note_writer_rows(rows: u64) {
 /// scan scheduler to reserve CPU for the writer lane (#45) and,
 /// indirectly, nothing else: correctness never depends on it.
 pub fn writer_active() -> bool {
+    // Deterministic test override (#247): forces the writer-lane scan
+    // pool so per-chunk thread-local carry can be proved without
+    // depending on a neighbouring parallel test's insert stream.
+    #[cfg(any(test, feature = "fault-inject"))]
+    if FORCE_WRITER_ACTIVE.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
     if inserts_active() {
         return true;
     }
@@ -174,9 +181,23 @@ pub(crate) fn writer_lane_enabled() -> bool {
     !std::env::var("ESUYO_WRITER_LANE").is_ok_and(|v| v == "0")
 }
 
+/// Forced writer-active override for deterministic tests (#247).
+/// Available to unit tests and, via the `fault-inject` feature (always
+/// on for integration tests through the self dev-dependency), to wire
+/// tests. Never set in production builds.
+#[cfg(any(test, feature = "fault-inject"))]
+static FORCE_WRITER_ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Force [`writer_active`] on/off deterministically (tests only).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_writer_active_forced_for_test(on: bool) {
+    FORCE_WRITER_ACTIVE.store(u64::from(on), Ordering::Relaxed);
+}
+
 /// Reset the signal.  Used by unit tests only.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
+    FORCE_WRITER_ACTIVE.store(0, Ordering::Relaxed);
     CLOCK_OFFSET_MS.store(0, Ordering::Relaxed);
     for slot in 0..SUB_BUCKETS {
         SLOT_BUCKET[slot].store(u64::MAX, Ordering::Relaxed);
@@ -267,6 +288,19 @@ mod tests {
         CLOCK_OFFSET_MS.store(1005 + STALE_MS + 1, Ordering::Relaxed);
         assert!(!inserts_active(), "a stopped stream must expire");
         reset_for_test();
+    }
+
+    #[test]
+    fn forced_writer_active_override_on_and_off() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        assert!(!writer_active(), "idle engine must not be writer-active");
+        set_writer_active_forced_for_test(true);
+        assert!(writer_active(), "forced override must report writer-active");
+        set_writer_active_forced_for_test(false);
+        assert!(!writer_active(), "cleared override must report idle again");
+        reset_for_test();
+        eprintln!("FORCED_WRITER N=2 on/off transitions verified");
     }
 
     #[test]
