@@ -3276,6 +3276,15 @@ fn publish_partition(
     date: Date,
     handle: Option<&TableHandle>,
 ) -> Result<()> {
+    // Writer guard (#264) for the whole per-partition publish:
+    // the build reads the live files, so an append on any handle
+    // either completes before the build reads them or waits until
+    // after the flip + schema writes. (The engine path already
+    // holds commit + publish gate; this guard is what a stale or
+    // replication handle — neither of which takes those — shares
+    // with appends.)
+    let _writer_entry = crate::partition::writer_guard_entry(part_root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let parsed: ParsedSchema = read_schema_file_full(&part_root.join(".schema"))?;
     let table_id = parsed.table_id.unwrap_or(table_id);
     let final_version = spec.final_version();
@@ -3830,6 +3839,11 @@ fn remove_new_generations(snap: &PartitionRollback) -> Result<()> {
 /// Best-effort per step: the first error is returned after all
 /// steps ran.
 fn rollback_partition(snap: &PartitionRollback) -> Result<()> {
+    // Writer guard (#264) across flip-back/removal + new-generation
+    // deletion: no append can be mid-write into the generation
+    // being discarded (or the one being restored) across the flip.
+    let _writer_entry = crate::partition::writer_guard_entry(&snap.part_root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let mut first_err: Option<Error> = None;
     let mut note = |r: Result<()>| {
         if let Err(e) = r {
@@ -3840,11 +3854,7 @@ fn rollback_partition(snap: &PartitionRollback) -> Result<()> {
     };
     note(match &snap.current {
         Some(gen) => flip_current(&snap.part_root, gen),
-        None => {
-            let _ = fs::remove_file(snap.part_root.join(crate::partition::CURRENT_FILE));
-            sync_dir_best_effort(&snap.part_root);
-            Ok(())
-        }
+        None => crate::partition::remove_current(&snap.part_root),
     });
     note(restore_file_bytes(
         &snap.part_root.join(".schema"),
@@ -4265,6 +4275,12 @@ fn publish_and_swap(
     // next recovery cleanup. Captured-at-publish generations
     // only: nothing created during publish is touched.
     for snap in &snaps {
+        // Superseded-generation deletion under the writer guard
+        // (#264): the new handle is already installed, so an append
+        // through it must not be mid-open into a superseded tree
+        // while it is unlinked.
+        let _writer_entry = crate::partition::writer_guard_entry(&snap.part_root);
+        let _writer_guard = _writer_entry.mutex.lock();
         let live = resolve_storage_dir(&snap.part_root);
         for gen in &snap.gens {
             if *gen != live {
@@ -7466,6 +7482,227 @@ mod staged_symbol_tests {
             }
             other => panic!("unexpected result: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_guard_alter_tests {
+    use super::*;
+    use crate::table::{
+        arm_mid_append_pause_for, mid_append_pause_reached, release_mid_append_pause,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct ReleaseOnDrop;
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            release_mid_append_pause();
+        }
+    }
+
+    fn wait_mid_append_parked() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !mid_append_pause_reached() {
+            assert!(Instant::now() < deadline, "mid-append pause never reached");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_open<T>(rx: &std::sync::mpsc::Receiver<T>, what: &str) {
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(_) => {
+                    panic!("{what} completed while append parked mid-append (#264 guard missing)")
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("{what} thread died"),
+            }
+        }
+    }
+
+    fn direct_table(root: &Path, name: &str) -> crate::Table {
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("n", ColumnType::Long).expect("n"),
+        ];
+        crate::table::Table::new(
+            root.to_path_buf(),
+            name.to_string(),
+            schema,
+            Arc::new(std::sync::Mutex::new(
+                crate::SymbolDictionary::open(root).expect("dict"),
+            )),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    /// Switch #5 (ALTER publish): a direct-handle append (the
+    /// replication/stale-handle shape — it takes neither the commit
+    /// lock nor the publish gate, and its writers cache is NOT the
+    /// one `drop_disk_writers` flushes) is parked mid-append.
+    /// The engine ALTER must block on the writer guard in
+    /// `publish_partition`; after release the ALTER build includes
+    /// the parked row. Pre-fix the ALTER flipped + deleted the old
+    /// generation mid-append and the row was lost.
+    #[test]
+    fn writer_guard_alter_mid_append_no_row_loss() {
+        let _serial = crate::table::writer_guard_test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+        engine
+            .execute("CREATE TABLE wgalt (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO wgalt VALUES ('2026-12-11 10:00:00', 1), \
+                 ('2026-12-11 11:00:00', 2)",
+            )
+            .expect("seed");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let mut direct = direct_table(&root, "wgalt");
+        arm_mid_append_pause_for("wgalt");
+        let _release = ReleaseOnDrop;
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = direct.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Long(vec![3]),
+                ]),
+            );
+            // Flush before signalling: the ALTER build reads files.
+            let r = r.and_then(|n| direct.flush_buffers().map(|()| n));
+            let _ = tx_append.send(r);
+        });
+        wait_mid_append_parked();
+        let (tx_alter, rx_alter) = std::sync::mpsc::channel();
+        let engine2 = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let _ = tx_alter.send(engine2.execute("ALTER TABLE wgalt ADD COLUMN m LONG DEFAULT 7"));
+        });
+        assert_open(&rx_alter, "ALTER publisher");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(Duration::from_secs(20))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        let altered = rx_alter
+            .recv_timeout(Duration::from_secs(20))
+            .expect("ALTER wedged (deadlock watchdog)")
+            .expect("ALTER must succeed");
+        let _ = altered;
+        // The direct handle bypasses the catalog visible-row
+        // watermark (by design — it simulates a replication append),
+        // so assert on the physical live generation: the parked row
+        // must be in the ALTER-published files.
+        let part_root = root.join("2026.12.11").join("wgalt");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let n_bytes = fs::read(storage.join("n")).expect("live n file");
+        let ns: Vec<i64> = n_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(ns, vec![1, 2, 3], "parked row must survive ALTER");
+    }
+
+    /// Switch #6 (ALTER rollback): `rollback_partition` flips
+    /// `CURRENT` back and deletes generations the failed publish
+    /// created. Parked mid-append on the restored generation, the
+    /// rollback must block on the writer guard (pre-fix it flipped
+    /// and deleted mid-append). After release the rollback completes,
+    /// the new generation is gone and the parked row is in the
+    /// restored generation.
+    #[test]
+    fn writer_guard_alter_rollback_mid_append() {
+        let _serial = crate::table::writer_guard_test_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let date = Date::new(2026, 12, 11).expect("date");
+        let mut direct = direct_table(&root, "wgroll");
+        direct
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![1, 2]),
+                    ColumnData::Long(vec![1, 2]),
+                ]),
+            )
+            .expect("seed");
+        direct.flush_buffers().expect("flush seed");
+        let part_root = root.join("2026.12.11").join("wgroll");
+        let gen1 = part_root.join("gen-000001");
+        fs::create_dir_all(&gen1).expect("gen1");
+        for col in ["ts", "n"] {
+            fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+        }
+        crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+        // Failed-publish generation gen-000002 (copy of gen-000001).
+        let gen2 = part_root.join("gen-000002");
+        fs::create_dir_all(&gen2).expect("gen2");
+        for col in ["ts", "n"] {
+            fs::copy(gen1.join(col), gen2.join(col)).expect("copy col");
+        }
+        let snap = PartitionRollback {
+            part_root: part_root.clone(),
+            live_dir: gen1.clone(),
+            schema: fs::read(part_root.join(".schema")).ok(),
+            attrs: None,
+            deleted_pointer: None,
+            updated_pointer: None,
+            layout: None,
+            current: Some("gen-000001".to_string()),
+            gens: vec![gen1.clone()],
+            gidx: Vec::new(),
+        };
+        arm_mid_append_pause_for("wgroll");
+        let _release = ReleaseOnDrop;
+        let (tx_append, rx_append) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = direct.append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![3]),
+                    ColumnData::Long(vec![3]),
+                ]),
+            );
+            let r = r.and_then(|n| direct.flush_buffers().map(|()| n));
+            let _ = tx_append.send(r);
+        });
+        wait_mid_append_parked();
+        let (tx_rb, rx_rb) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_rb.send(rollback_partition(&snap));
+        });
+        assert_open(&rx_rb, "ALTER rollback");
+        release_mid_append_pause();
+        let appended = rx_append
+            .recv_timeout(Duration::from_secs(15))
+            .expect("append wedged (deadlock watchdog)")
+            .expect("parked append");
+        assert_eq!(appended, 1);
+        rx_rb
+            .recv_timeout(Duration::from_secs(15))
+            .expect("rollback wedged (deadlock watchdog)")
+            .expect("rollback");
+        assert!(!gen2.exists(), "failed-publish generation deleted");
+        let ts_bytes = fs::read(gen1.join("ts")).expect("restored ts");
+        let vals: Vec<i64> = ts_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
+            .collect();
+        assert_eq!(vals, vec![1, 2, 3]);
     }
 }
 
