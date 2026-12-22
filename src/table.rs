@@ -377,6 +377,69 @@ fn record_synced_file(path: &Path) {
 // ---------------------------------------------------------------------------
 
 #[cfg(any(test, feature = "fault-inject"))]
+static SYNC_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SYNC_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SYNC_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SYNC_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot sync pause for `table`: the next
+/// `sync_partition_files` for that table pauses after resolving the
+/// partition path (and confirming the storage dir exists) but before
+/// opening any column file, so a test can relocate/delete the source
+/// partition exactly in the resolve->open window of a dirty-sync.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn arm_sync_pause_for(table: &str) {
+    SYNC_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    SYNC_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&SYNC_PAUSE_TABLE) = Some(table.to_string());
+    SYNC_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn sync_pause_reached() -> bool {
+    SYNC_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API
+pub fn release_sync_pause() {
+    SYNC_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn sync_pause_checkpoint(table: &str) {
+    if !SYNC_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&SYNC_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !SYNC_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    SYNC_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !SYNC_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    SYNC_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn sync_pause_checkpoint(_table: &str) {}
+
+#[cfg(any(test, feature = "fault-inject"))]
 static APPEND_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
 static APPEND_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
@@ -1535,7 +1598,60 @@ impl Table {
     /// dirty-evicted partitions whose writers are no longer cached,
     /// and after truncation of such a partition). Missing storage
     /// directories are a no-op.
+    /// Per-date tier write fence for path-resolving write helpers
+    /// that run outside `append`: held across resolve+open so a MOVE
+    /// finalization (which waits for active writers) cannot switch
+    /// and delete the source tree mid-sync. `None` on hot-only
+    /// registries (no tier exists to fence against — zero cost).
+    /// Callers must NOT hold the writers-cache lock: the mover's
+    /// in-fence buffer hook takes that lock, so waiting on the fence
+    /// while holding it would wedge both sides.
+    fn tier_write_guard(&self, date: Date) -> Result<Option<crate::tiering::TierWriteGuard>> {
+        match &self.tiers {
+            Some(registry) if !registry.is_hot_only() => Ok(Some(registry.begin_write(date)?)),
+            _ => Ok(None),
+        }
+    }
+
     fn sync_partition_files(&self, date: Date) -> Result<()> {
+        // Resolve + open under the tier fence (#243): a MOVE cannot
+        // relocate/delete this date's source tree while the guard is
+        // held, so the resolved path cannot vanish mid-sync. The
+        // epoch check + one retry covers a placement switch that
+        // landed just before the guard was acquired (the path was
+        // resolved against the old epoch); a still-missing partition
+        // after that is reported as a clear retryable tier error,
+        // never a raw ENOENT.
+        let _tier_guard = self.tier_write_guard(date)?;
+        let epoch_before = match &self.tiers {
+            Some(registry) if !registry.is_hot_only() => registry.epoch(date),
+            _ => 0,
+        };
+        for attempt in 0..2 {
+            match self.sync_partition_files_once(date) {
+                Ok(()) => return Ok(()),
+                Err(Error::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => {
+                    let epoch_now = match &self.tiers {
+                        Some(registry) if !registry.is_hot_only() => registry.epoch(date),
+                        _ => 0,
+                    };
+                    if attempt == 0 && epoch_now != epoch_before {
+                        continue;
+                    }
+                    return Err(Error::TierUnavailable(format!(
+                        "partition {date} of table {:?} vanished while syncing \
+                         under a tier move (tier root missing/unmounted or the \
+                         partition was relocated); retry the statement",
+                        self.name
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_partition_files_once(&self, date: Date) -> Result<()> {
         let path = self.partition_path(date);
         let storage = resolve_storage_dir(&path);
         if !storage.is_dir() {
@@ -1546,6 +1662,8 @@ impl Table {
         if crate::compression::generation_is_compressed(&storage) {
             return Ok(());
         }
+        // Fault-inject pause for the resolve->open race (#243).
+        sync_pause_checkpoint(&self.name);
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
             if definition.is_variable_numeric() {
@@ -1619,6 +1737,12 @@ impl Table {
     /// is WAL-logged, instead of failing mid-apply after earlier
     /// partitions of the statement were already written.
     pub(crate) fn ensure_partition_writer(&self, date: Date) -> Result<()> {
+        // Fence on the tier write guard (#243): the partition path is
+        // resolved and a writer opened/created below, so a MOVE must
+        // not relocate the date between resolve and open (it would
+        // recreate the partition in the superseded tier or fail
+        // ENOENT). The guard is held for the whole preflight.
+        let _tier_guard = self.tier_write_guard(date)?;
         // `.closed` is statted even when a writer is cached:
         // `Partition::close` seals without dropping this table's
         // writer, and this preflight must surface that before the
@@ -1656,6 +1780,10 @@ impl Table {
     /// sorted/last-ts state from the truncated files.
     pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
         truncate_fault_check()?;
+        // Fence the by-path truncate (#243): the partition path is
+        // resolved once below and files are opened by path, so a
+        // MOVE must not relocate/delete the tree mid-truncate.
+        let _tier_guard = self.tier_write_guard(date)?;
         let was_dirty;
         {
             let mut writers = crate::lock(&self.writers);
@@ -2332,20 +2460,32 @@ impl Table {
             return Ok(()); // read-only tables hold no writers/dictionary writer
         }
         crate::lock(&self.symbols).flush()?;
-        let mut writers = crate::lock(&self.writers);
-        for writer in writers.values_mut() {
-            writer.sync_all()?;
-        }
-        // Partitions whose writers were evicted after appends were
-        // flushed to the OS but never fsynced (snapshot creation and
-        // WAL compaction rely on this reaching them).
-        let mut dirty: Vec<Date> = writers.dirty_evicted.drain().collect();
-        dirty.sort();
+        let dirty: Vec<Date> = {
+            let mut writers = crate::lock(&self.writers);
+            for writer in writers.values_mut() {
+                writer.sync_all()?;
+            }
+            // Partitions whose writers were evicted after appends were
+            // flushed to the OS but never fsynced (snapshot creation and
+            // WAL compaction rely on this reaching them).
+            let mut dirty: Vec<Date> = writers.dirty_evicted.drain().collect();
+            dirty.sort();
+            dirty
+        };
+        // Sync dirty-evicted partitions by path WITHOUT holding the
+        // writers-cache lock (#243): the by-path sync resolves the
+        // tier path and fences on `begin_write`, and waiting on that
+        // fence while holding the writers lock would wedge against
+        // the mover's in-fence buffer-drop hook (which needs the
+        // writers lock). Cached-writer `sync_all` above stays under
+        // the lock (fd-based, cannot hit a relocated path).
         for (i, date) in dirty.iter().enumerate() {
             if let Err(e) = self.sync_partition_files(*date) {
                 // Keep the failed and not-yet-attempted partitions
                 // dirty so a retrying flush still reaches them.
-                writers.dirty_evicted.extend(dirty[i..].iter().copied());
+                crate::lock(&self.writers)
+                    .dirty_evicted
+                    .extend(dirty[i..].iter().copied());
                 return Err(e);
             }
         }
@@ -3160,6 +3300,94 @@ mod tests {
         table.ensure_partition_writer(date).expect("ensure again");
         assert_eq!(table.open_writer_partition_count(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #243 regression: syncing a dirty-evicted partition by path
+    /// (the statement-end `flush` every writer runs) must never
+    /// surface a raw ENOENT when the source tree is relocated/
+    /// deleted between path resolution and file open — the window a
+    /// MOVE finalization + source deletion opens. The sync pause
+    /// stops the flush exactly in that window; the test removes the
+    /// source tree (the mover's post-switch deletion) and releases
+    /// it. Pre-fix: `io error: No such file or directory`. Fixed:
+    /// a clear retryable tier error.
+    #[test]
+    fn dirty_sync_raced_by_source_deletion_never_raw_enoent() {
+        let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("esuyo-syncrace-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root");
+        let warm =
+            std::env::temp_dir().join(format!("esuyo-syncrace-warm-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&warm);
+        fs::create_dir_all(&warm).expect("warm root");
+        let warm_root = warm.clone();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("sym", ColumnType::Symbol).expect("sym"),
+            ColumnDef::new("px", ColumnType::Float).expect("px"),
+            ColumnDef::new("qty", ColumnType::Long).expect("qty"),
+        ];
+        let symbols = Arc::new(Mutex::new(SymbolDictionary::open(&root).expect("dict")));
+        let mut table = Table::new(
+            root.clone(),
+            "syncrace".to_string(),
+            schema,
+            symbols,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let registry =
+            crate::tiering::TierRegistry::load(&root, &[("warm".to_string(), warm_root)], true)
+                .expect("load registry");
+        table.set_tiers(registry);
+        let date = date_at(0);
+        table
+            .append_columns(date, batch(1_767_225_600_000_000_000, 1.0))
+            .expect("append");
+        // Drop + mark dirty-evicted (what the mover's buffer hook
+        // does), so `flush` takes the by-path dirty sync.
+        table.drop_writer_for_date(date).expect("drop writer");
+        let table = Arc::new(table);
+
+        arm_sync_pause_for("syncrace");
+        let flusher = {
+            let table = Arc::clone(&table);
+            std::thread::spawn(move || table.flush())
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !sync_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flush never reached the sync pause"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Path resolved + storage dir confirmed, no file opened yet.
+        // Remove the source tree: the deletion a real MOVE performs
+        // after its placement switch.
+        let src_dir = root.join(date.to_string());
+        assert!(src_dir.is_dir(), "source tree must exist at the pause");
+        fs::remove_dir_all(&src_dir).expect("simulate mover source deletion");
+        release_sync_pause();
+
+        let err = flusher
+            .join()
+            .expect("flusher thread")
+            .expect_err("sync against a vanished partition must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("No such file or directory"),
+            "flush must never surface a raw ENOENT from a racing MOVE: {msg}"
+        );
+        assert!(
+            msg.contains("tier"),
+            "flush failure must be a clear tier error: {msg}"
+        );
+        release_sync_pause();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&warm);
     }
 
     /// F-07: an ENOSPC-style failure mid-batch (column 3 of 4)

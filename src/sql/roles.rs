@@ -1080,7 +1080,6 @@ impl RoleCatalog {
 
     /// REVOKE one table privilege (or its GRANT OPTION) from `g`,
     /// cascading to grants made by `g` when `cascade` is set.
-    #[allow(clippy::too_many_arguments)]
     fn revoke_table_grant_cascade(
         &mut self,
         t: &str,
@@ -1192,7 +1191,6 @@ impl RoleCatalog {
     }
 
     /// Column-grant twin of [`Self::revoke_table_grant_cascade`].
-    #[allow(clippy::too_many_arguments)]
     fn revoke_column_grant_cascade(
         &mut self,
         t: &str,
@@ -1307,7 +1305,6 @@ impl RoleCatalog {
     }
 
     /// Sequence-grant twin of [`Self::revoke_table_grant_cascade`].
-    #[allow(clippy::too_many_arguments)]
     fn revoke_sequence_grant_cascade(
         &mut self,
         s: &str,
@@ -1462,7 +1459,6 @@ impl RoleCatalog {
 
     /// Schema-grant twin of [`Self::revoke_table_grant_cascade`]
     /// (single schema object, so the cascade walk stays flat).
-    #[allow(clippy::too_many_arguments)]
     fn revoke_schema_grant_cascade(
         &mut self,
         s: &str,

@@ -159,7 +159,6 @@ fn replay_range(engine: &Engine, leader_state: &Arc<ReplState>, from: u64, to: u
 /// Install a copy of `snap_dir` on a fresh follower; assert it equals
 /// the WAL prefix at `manifest.seq`, then replay the leader tail to
 /// `final_seq` and assert exact convergence with the leader.
-#[allow(clippy::too_many_arguments)]
 fn assert_install_prefix_then_tail(
     base: &Path,
     label: &str,

@@ -782,7 +782,6 @@ enum TcTok {
 
 /// Render one digit run of a numeric `to_char` pattern. `run` contains
 /// only Digit/Dot/Comma/V tokens (tokenised by [`to_char_num`]).
-#[allow(clippy::too_many_arguments)]
 fn render_num_pattern(
     abs: &Decimal,
     neg: bool,
@@ -1077,7 +1076,6 @@ fn num_ordinal_suffix(int_str: &str, upper: bool) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_scientific(
     abs: &Decimal,
     neg: bool,

@@ -836,7 +836,6 @@ fn make_log_id(term: u64, leader_node: u64, index: u64) -> LogId<u64> {
     LogId::new(CommittedLeaderId::new(term, leader_node), index)
 }
 
-#[allow(clippy::result_large_err)]
 fn entry_to_record(entry: &RaftEntry) -> std::result::Result<LogRecord, StorageError<u64>> {
     let kind = match &entry.payload {
         EntryPayload::Blank => RecordKind::Noop,
@@ -875,7 +874,6 @@ fn entry_to_record(entry: &RaftEntry) -> std::result::Result<LogRecord, StorageE
     ))
 }
 
-#[allow(clippy::result_large_err)]
 fn record_to_entry(
     rec: &LogRecord,
     meta: &RaftMeta,
@@ -986,7 +984,6 @@ fn map_storage_err(
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn get_wal(state: &ReplState) -> std::result::Result<Arc<Wal>, StorageError<u64>> {
     state.wal().ok_or_else(|| {
         io_subject(
@@ -997,7 +994,6 @@ fn get_wal(state: &ReplState) -> std::result::Result<Arc<Wal>, StorageError<u64>
     })
 }
 
-#[allow(clippy::result_large_err)]
 fn last_log_id_of(
     state: &ReplState,
     meta: &RaftMeta,
@@ -1031,7 +1027,6 @@ fn last_log_id_of(
 /// every entry at or below this coverage is durable in the state
 /// machine. `applied_state` relies on that invariant to clamp a
 /// stale persisted applied watermark (see there).
-#[allow(clippy::result_large_err)]
 fn purged_log_id_of(
     state: &ReplState,
     meta: &RaftMeta,
@@ -1133,7 +1128,6 @@ pub struct RaftLogReaderImpl {
 }
 
 impl RaftLogReaderImpl {
-    #[allow(clippy::result_large_err)]
     fn fetch_range(
         &self,
         start: u64,
@@ -1613,7 +1607,6 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         }
     }
 
-    #[allow(clippy::result_large_err)] // spawn_blocking closure returns StorageError
     async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
         // Blocked applied_seq clamp (design §5.2): never purge at or
         // past the earliest seq of a still-open TX — restart replay
@@ -2692,7 +2685,6 @@ impl RaftNetworkImpl {
         RPCError::Unreachable(Unreachable::new(&Error::Repl(msg)))
     }
 
-    #[allow(clippy::result_large_err)]
     async fn connect(&self, ttl: Duration) -> std::result::Result<net::ClientSession, RpcErr> {
         let stream = match tokio::time::timeout(ttl, tokio::net::TcpStream::connect(&self.addr))
             .await
@@ -2729,7 +2721,6 @@ impl RaftNetworkImpl {
         }
     }
 
-    #[allow(clippy::result_large_err)]
     async fn roundtrip<T>(
         &mut self,
         req_ty: u8,
@@ -2804,10 +2795,8 @@ impl RaftNetworkImpl {
     /// Binary chunk payload (see `handle_snapshot_chunk`):
     /// `[ver u8][flags u8][vote][meta][tl (first only)][offset u64]
     /// [total u64][data_len u32][chunk_crc u32][data]`, lengths u32 LE.
-    #[allow(clippy::too_many_arguments)]
     // The StreamingError return type is dictated by openraft's
     // RaftNetwork::full_snapshot signature.
-    #[allow(clippy::result_large_err)]
     async fn send_snapshot_stream(
         &mut self,
         vote: Vote<u64>,
@@ -4715,7 +4704,6 @@ fn abort_open_txs_on_leader(engine: &Arc<crate::Engine>, rt: &RaftRuntime, state
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn watcher_loop(
     raft: RaftHandle,
     state: Arc<ReplState>,

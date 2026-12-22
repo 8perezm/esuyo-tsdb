@@ -4109,7 +4109,6 @@ fn infer_text_value(text: &str) -> Value {
 /// with an int8-array OID) folds like the text-format parameter.
 /// Header: ndims, flags, element OID, then per-dimension
 /// (length, lower bound); elements are length-prefixed (-1 = NULL).
-#[allow(clippy::result_large_err)]
 fn decode_binary_array(bytes: &[u8]) -> Result<Value, ErrorInfo> {
     fn be_i32(bytes: &[u8], pos: &mut usize) -> Result<i32, ErrorInfo> {
         let end = pos.checked_add(4).filter(|&e| e <= bytes.len());
@@ -4176,7 +4175,6 @@ fn decode_binary_array(bytes: &[u8]) -> Result<Value, ErrorInfo> {
     Ok(Value::Text(format!("{{{}}}", rows.join(","))))
 }
 
-#[allow(clippy::result_large_err)]
 fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
     if crate::sql::pg_compat::is_array_oid(oid) {
         return decode_binary_array(bytes);
@@ -4308,7 +4306,6 @@ fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> {
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
     // PostgreSQL classifies malformed parameter text by target type:
     // datetime-family types get 22007 (invalid_datetime_format), every
@@ -4380,7 +4377,6 @@ fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorInfo> {
     })
 }
 
-#[allow(clippy::result_large_err)]
 fn decode_params(
     portal: &Portal<PgStatement>,
 ) -> Result<(Vec<Value>, Vec<Option<u32>>), ErrorInfo> {
@@ -5335,7 +5331,6 @@ fn accepted_set_name(name: &str) -> bool {
 /// stored, so `SHOW nosuchparam` happily returned the stored value
 /// and operators could believe a setting took effect when it did
 /// not (e.g. `SET esuyo_repl_insecure_loopback = on`).
-#[allow(clippy::result_large_err)]
 fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, _) in pairs {
         if name == "is_superuser" {
@@ -5358,7 +5353,6 @@ fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), Err
 
 /// Validate `intervalstyle`/`datestyle` SET values (22023 on bogus
 /// values); canonicalises in place.
-#[allow(clippy::result_large_err)]
 fn validate_style_params(pairs: &mut [(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, value) in pairs.iter_mut() {
         if value.eq_ignore_ascii_case("DEFAULT") {
@@ -5392,7 +5386,6 @@ fn validate_style_params(pairs: &mut [(String, String)]) -> std::result::Result<
 /// Decode parameters with the session zone entered, so text-format
 /// `TIMESTAMPTZ` parameters without an explicit offset parse in the
 /// session zone (PostgreSQL semantics).
-#[allow(clippy::result_large_err)]
 fn decode_params_in_session_zone(
     portal: &Portal<PgStatement>,
     session: &Arc<std::sync::Mutex<SessionState>>,
@@ -5454,7 +5447,6 @@ fn session_is_superuser_live(
 /// operator-set safety limit from a non-superuser session, with
 /// PostgreSQL's SUSET error (42501, `permission denied to set
 /// parameter "..."`).
-#[allow(clippy::result_large_err)]
 fn validate_safety_limit_sets(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
@@ -6263,7 +6255,6 @@ where
 /// return); normally the thread returns `Cancelled` immediately.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
 
-#[allow(clippy::result_large_err)]
 async fn await_blocking_with_grace<T>(
     mut handle: tokio::task::JoinHandle<T>,
     token: &CancelToken,
@@ -6394,7 +6385,6 @@ fn is_write_statement(sql: &str) -> bool {
     )
 }
 
-#[allow(clippy::result_large_err)]
 async fn run_engine_blocking_typed<F>(
     engine: Arc<Engine>,
     token: Arc<CancelToken>,
@@ -6406,7 +6396,6 @@ where
     run_engine_blocking_typed_lane(engine, token, f, false).await
 }
 
-#[allow(clippy::result_large_err)]
 async fn run_engine_blocking_typed_lane<F>(
     engine: Arc<Engine>,
     token: Arc<CancelToken>,
@@ -6429,7 +6418,6 @@ where
     }
 }
 
-#[allow(clippy::result_large_err)]
 async fn run_engine_blocking<F>(
     engine: Arc<Engine>,
     token: Arc<CancelToken>,
@@ -6479,7 +6467,6 @@ tokio::task_local! {
 /// are recorded by [`StreamStatementRecorder`], which the response
 /// stream owns and completes on drop; non-streamable COPY TO still
 /// goes through an engine SELECT and is recorded there.
-#[allow(clippy::too_many_arguments)]
 async fn handle_sql<C>(
     inner: &Arc<ServerInner>,
     client: &mut C,
