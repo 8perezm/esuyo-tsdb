@@ -5901,6 +5901,21 @@ impl<'a> ChunkView<'a> {
                 blob,
                 decoded: std::sync::OnceLock::new(),
             },
+            ChunkCol::Storage(ColumnSlice::TextVar { offsets, blob }) => {
+                // Materialise the chunk's strings (issue #226): the
+                // generic text paths (LIKE, functions, comparisons)
+                // consume owned strings, never dictionary ids.
+                Vector::TextVec(
+                    offsets
+                        .windows(2)
+                        .map(|w| {
+                            blob.get(w[0] as usize..w[1] as usize)
+                                .and_then(|span| crate::types::text_var_decode(span).ok())
+                                .flatten()
+                        })
+                        .collect(),
+                )
+            }
             ChunkCol::Storage(ColumnSlice::Uuid(v)) => Vector::UuidSlice(v),
             ChunkCol::BoolOpt(v) => Vector::BoolOptSlice(v),
             ChunkCol::Text(v) => Vector::TextSlice(v),
@@ -5942,6 +5957,14 @@ pub fn sub_slice<'a>(slice: ColumnSlice<'a>, range: Range<usize>) -> ColumnSlice
             let start = range.start.min(offsets.len().saturating_sub(1));
             let end = range.end.min(offsets.len().saturating_sub(1)).max(start);
             ColumnSlice::NumericVar {
+                offsets: &offsets[start..=end],
+                blob,
+            }
+        }
+        ColumnSlice::TextVar { offsets, blob } => {
+            let start = range.start.min(offsets.len().saturating_sub(1));
+            let end = range.end.min(offsets.len().saturating_sub(1)).max(start);
+            ColumnSlice::TextVar {
                 offsets: &offsets[start..=end],
                 blob,
             }

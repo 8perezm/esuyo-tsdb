@@ -428,7 +428,7 @@ impl LayoutDesc {
 /// special-cases them (their real row count comes from the offsets
 /// file, verified against the plan).
 pub(crate) fn compression_width(def: &ColumnDef) -> usize {
-    if def.is_variable_numeric() {
+    if def.is_var_blob_storage() {
         8
     } else {
         def.width()
@@ -1713,7 +1713,7 @@ pub(crate) fn body_content_crc(
     }
     let mut stream = Crc32cStream::new();
     for def in schema {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             let offsets_path = storage.join(&def.name);
             let entry_bytes = (body_rows.saturating_add(1)).saturating_mul(8);
             // Blob prefix length = offsets[body_rows] (0 when the
@@ -2420,18 +2420,39 @@ pub(crate) fn patch_cells_from_values(
     let bad = |what: &str| {
         Error::CorruptColumnFile(format!("UPDATE patch for column {:?}: {what}", def.name))
     };
-    if def.is_variable_numeric() {
-        let ColumnData::NumericVar(vals) = values else {
-            return Err(bad("values are not the variable numeric tier"));
-        };
+    if def.is_var_blob_storage() {
+        // Patch cells: `[len u32][record]` per value, len 0 = NULL.
+        // Text-var records are the tagged blob records (empty string
+        // = the 1-byte tag record, never len 0).
         let mut cells = Vec::new();
-        for v in vals {
-            match v {
-                None => cells.extend_from_slice(&0u32.to_le_bytes()),
-                Some(d) => {
-                    let blob = d.to_var_blob();
-                    cells.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-                    cells.extend_from_slice(&blob);
+        if def.is_text_var_column() {
+            let ColumnData::SymbolStr(vals) = values else {
+                return Err(bad("values are not text strings"));
+            };
+            let mut record: Vec<u8> = Vec::new();
+            for v in vals {
+                match v {
+                    None => cells.extend_from_slice(&0u32.to_le_bytes()),
+                    Some(s) => {
+                        record.clear();
+                        crate::types::text_var_encode(Some(s), &mut record);
+                        cells.extend_from_slice(&(record.len() as u32).to_le_bytes());
+                        cells.extend_from_slice(&record);
+                    }
+                }
+            }
+        } else {
+            let ColumnData::NumericVar(vals) = values else {
+                return Err(bad("values are not the variable numeric tier"));
+            };
+            for v in vals {
+                match v {
+                    None => cells.extend_from_slice(&0u32.to_le_bytes()),
+                    Some(d) => {
+                        let blob = d.to_var_blob();
+                        cells.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                        cells.extend_from_slice(&blob);
+                    }
                 }
             }
         }
@@ -2523,7 +2544,7 @@ fn validate_updated_patches_against_schema(
                 p.name
             ))
         })?;
-        let want = if def.is_variable_numeric() {
+        let want = if def.is_var_blob_storage() {
             0
         } else {
             def.width() as u32
@@ -2632,7 +2653,7 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     var_rows_and_partial(meta.len()).0
                 } else {
                     (meta.len() / def.width() as u64) as usize
@@ -2679,7 +2700,7 @@ pub fn truncate_partition_tail(
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     var_rows_and_partial(meta.len()).0
                 } else {
                     (meta.len() / def.width() as u64) as usize
@@ -2693,7 +2714,7 @@ pub fn truncate_partition_tail(
     let keep = (keep_rows as usize).min(actual);
     for def in schema {
         let file_path = storage.join(&def.name);
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                 &file_path.to_string_lossy(),
             ));
@@ -2814,7 +2835,7 @@ pub(crate) fn publish_new_partition(
                 // hard-fail recovery with a wrong diagnosis.
                 staging_sync_all(&f)?;
             }
-            if def.is_variable_numeric() {
+            if def.is_var_blob_storage() {
                 let blob_name = crate::types::var_blob_file_name(&def.name);
                 if let Ok(f) = File::open(staging.join(&blob_name)) {
                     staging_sync_all(&f)?;
@@ -2854,7 +2875,7 @@ pub(crate) fn publish_new_partition(
                 for def in schema {
                     match fs::metadata(path.join(&def.name)) {
                         Ok(meta) => {
-                            let count = if def.is_variable_numeric() {
+                            let count = if def.is_var_blob_storage() {
                                 var_rows_and_partial(meta.len()).0
                             } else {
                                 (meta.len() / def.width() as u64) as usize
@@ -3200,7 +3221,7 @@ pub(crate) fn rollback_segment_rename(
         let want = column_segment_len(def, row_count);
         let live_len = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
         if live_len == want && want > 0 {
-            if def.is_variable_numeric() {
+            if def.is_var_blob_storage() {
                 let seg_blob =
                     PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
                 let live_blob =
@@ -3211,7 +3232,7 @@ pub(crate) fn rollback_segment_rename(
             }
             rename_replace(&live, &seg)?;
             // Restore the empty live placeholder the rename replaced.
-            if def.is_variable_numeric() {
+            if def.is_var_blob_storage() {
                 let mut f = OpenOptions::new().create(true).append(true).open(&live)?;
                 f.write_all(&0u64.to_le_bytes())?;
                 let blob_path =
@@ -3542,7 +3563,7 @@ fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
     let mut out = Vec::with_capacity(schema.len());
     for def in schema {
         out.push(def.name.clone());
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             out.push(crate::types::var_blob_file_name(&def.name));
         }
     }
@@ -3716,7 +3737,7 @@ pub(crate) fn column_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<
                 continue;
             }
         };
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             let partial = len % 8;
             if partial != 0 {
                 issues.push(format!(
@@ -3881,7 +3902,7 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
             // RAW sibling (or an all-RAW generation): exactly
             // `rows × width` bytes, absent only at 0 rows — the same
             // rule the reader's cross-check enforces.
-            let expected = if def.is_variable_numeric() {
+            let expected = if def.is_var_blob_storage() {
                 (plan.rows + 1) * 8
             } else {
                 plan.rows * def.width() as u64
@@ -3904,7 +3925,7 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
                         def.name,
                         meta.len(),
                         plan.rows,
-                        if def.is_variable_numeric() {
+                        if def.is_var_blob_storage() {
                             8
                         } else {
                             def.width()
@@ -4559,6 +4580,12 @@ fn parted_and_coverage_issues(
     dict_len: Option<usize>,
     issues: &mut Vec<String>,
 ) {
+    // Declared TEXT/VARCHAR columns (issue #226) hold offsets, not
+    // dictionary ids: no parted/coverage audit applies (their pair
+    // is audited by `var_offsets_issue` via the length audit).
+    if def.is_text_var_column() {
+        return;
+    }
     use std::io::Read as _;
     let parted = match PartedIndex::load(storage, &def.name) {
         Ok(pi) => pi,
@@ -6105,7 +6132,7 @@ pub(crate) fn merge_segment_into_live(
             let want = column_segment_len(def, row_count);
             let seg = partition_root.join(seg_file_name(txid, &def.name));
             let mut seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
-            if seg_full && def.is_variable_numeric() {
+            if seg_full && def.is_var_blob_storage() {
                 // The companion blob must hold exactly the bytes the
                 // segment's final offset claims.
                 let seg_blob =
@@ -6119,7 +6146,7 @@ pub(crate) fn merge_segment_into_live(
                 .unwrap_or(0);
             // A fresh variable column holds a single leading 0 offset.
             let live_ok =
-                live_len == 0 || live_len == want || (def.is_variable_numeric() && live_len == 8);
+                live_len == 0 || live_len == want || (def.is_var_blob_storage() && live_len == 8);
             if !live_ok || (!seg_full && live_len != want) {
                 zero_ok = false;
                 break;
@@ -6130,7 +6157,7 @@ pub(crate) fn merge_segment_into_live(
             for def in schema {
                 let seg = partition_root.join(seg_file_name(txid, &def.name));
                 if seg.exists() {
-                    if def.is_variable_numeric() {
+                    if def.is_var_blob_storage() {
                         let seg_blob =
                             PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
                         let live_blob = PathBuf::from(crate::types::var_blob_file_name(
@@ -6183,7 +6210,7 @@ pub(crate) fn merge_segment_into_live(
     for def in schema {
         let seg_path = partition_root.join(seg_file_name(txid, &def.name));
         let live_path = storage.join(&def.name);
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             merge_var_segment_in_place(
                 partition_root,
                 &storage,
@@ -7742,7 +7769,7 @@ pub fn cleanup_partition_generations(
                     continue;
                 }
                 let meta = fs::metadata(dir.join(&def.name)).ok()?;
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     if plan.rows > 0 && meta.len() != (plan.rows + 1) * 8 {
                         return None;
                     }
@@ -7758,11 +7785,18 @@ pub fn cleanup_partition_generations(
         let mut rows: Option<usize> = None;
         for def in schema {
             let meta = fs::metadata(dir.join(&def.name)).ok()?;
-            let width = def.width() as u64;
-            if width == 0 || meta.len() % width != 0 {
-                return None;
-            }
-            let r = (meta.len() / width) as usize;
+            let r = if def.is_var_blob_storage() {
+                if meta.len() % 8 != 0 {
+                    return None;
+                }
+                (meta.len() / 8).saturating_sub(1) as usize
+            } else {
+                let width = def.width() as u64;
+                if width == 0 || meta.len() % width != 0 {
+                    return None;
+                }
+                (meta.len() / width) as usize
+            };
             match rows {
                 None => rows = Some(r),
                 Some(prev) if prev == r => {}
@@ -8014,7 +8048,7 @@ fn var_rows_and_partial(meta_len: u64) -> (usize, usize) {
 /// Rows and dropped tail bytes for one column file at recovery time,
 /// dispatching the variable numeric tier to its offset-pair format.
 fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) {
-    if column.is_variable_numeric() {
+    if column.is_var_blob_storage() {
         var_rows_and_partial(meta_len)
     } else {
         let width = column.width() as u64;
@@ -8025,7 +8059,7 @@ fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) 
 /// Byte length a column file must have for `rows` complete rows after
 /// recovery (variable numeric keeps `rows + 1` offset entries).
 fn column_desired_len(column: &ColumnDef, rows: usize) -> u64 {
-    if column.is_variable_numeric() {
+    if column.is_var_blob_storage() {
         (rows as u64 + 1).saturating_mul(8)
     } else {
         (rows as u64).saturating_mul(column.width() as u64)
@@ -8035,7 +8069,7 @@ fn column_desired_len(column: &ColumnDef, rows: usize) -> u64 {
 /// Byte length of a column's segment file for `rows` values (the
 /// offsets file plus its companion blob for the variable tier).
 fn column_segment_len(column: &ColumnDef, rows: u64) -> u64 {
-    if column.is_variable_numeric() {
+    if column.is_var_blob_storage() {
         rows.saturating_add(1).saturating_mul(8)
     } else {
         rows.saturating_mul(column.width() as u64)
@@ -8219,7 +8253,7 @@ fn recover_partition_dir_inner(
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && plan.rows == 0 => continue,
                 Err(e) => return Err(Error::Io(e)),
             };
-            if column.is_variable_numeric() {
+            if column.is_var_blob_storage() {
                 if plan.rows > 0 && olen != (plan.rows + 1) * 8 {
                     return Err(Error::CorruptColumnFile(format!(
                         "{}: numeric-var offsets length {olen} != manifest rows {} (+1 entry) in compressed generation",
@@ -8398,7 +8432,7 @@ fn recover_partition_dir_inner(
                 let q = quarantine_suffix(&storage.join(&column.name), desired)?;
                 report.quarantined_files.push(q);
                 // The blob's live prefix ends at offsets[min_rows].
-                if column.is_variable_numeric() {
+                if column.is_var_blob_storage() {
                     let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                         &storage.join(&column.name).to_string_lossy(),
                     ));
@@ -8426,7 +8460,7 @@ fn recover_partition_dir_inner(
                 file.sync_all()?;
             }
         }
-        if column.is_variable_numeric() {
+        if column.is_var_blob_storage() {
             // After the offsets are aligned, trim the blob to the
             // surviving prefix (`offsets[min_rows]`, design §5.4).
             let blob_path = PathBuf::from(crate::types::var_blob_file_name(
@@ -9248,7 +9282,7 @@ impl Partition {
             let path = self.storage_dir.join(&column.name);
             let count = match fs::metadata(&path) {
                 Ok(metadata) => {
-                    if column.is_variable_numeric() {
+                    if column.is_var_blob_storage() {
                         let olen = metadata.len();
                         if !olen.is_multiple_of(8) {
                             return Err(Error::CorruptColumnFile(format!(
@@ -9312,7 +9346,7 @@ impl Partition {
         for column in &self.schema {
             let count = match fs::metadata(self.storage_dir.join(&column.name)) {
                 Ok(metadata) => {
-                    if column.is_variable_numeric() {
+                    if column.is_var_blob_storage() {
                         var_rows_and_partial(metadata.len()).0
                     } else {
                         metadata
@@ -9379,7 +9413,7 @@ impl Partition {
                     }
                     Err(e) => return Err(Error::Io(e)),
                 };
-                if column.is_variable_numeric() {
+                if column.is_var_blob_storage() {
                     if want > 0 && olen != (want + 1) * 8 {
                         return Err(Error::CorruptColumnFile(format!(
                             "{}: numeric-var offsets length {olen} != manifest rows {want} (+1 entry)",
@@ -9408,7 +9442,7 @@ impl Partition {
             // check below instead of silently reading as fewer rows.
             let count = match fs::metadata(&path) {
                 Ok(metadata) => {
-                    if column.is_variable_numeric() {
+                    if column.is_var_blob_storage() {
                         let olen = metadata.len();
                         if !olen.is_multiple_of(8) {
                             return Err(Error::CorruptColumnFile(format!(
@@ -9499,7 +9533,7 @@ impl Partition {
             // under the table lock, before a concurrent SEAL can
             // remove the superseded generation. A later lazy open of
             // just the blob would otherwise fail mid-statement.
-            if column.is_variable_numeric() {
+            if column.is_var_blob_storage() {
                 let _ = self.var_pair_for_index(idx);
             }
         }
@@ -9951,42 +9985,48 @@ impl Partition {
             .get(idx)
             .map(|c| c.name.as_str())
             .unwrap_or("#idx");
+        // Payload-agnostic at the record level: base records are
+        // validated canonical by the mmap pair, patch records replace
+        // whole records (empty record = NULL), and the pair is
+        // rebuilt by concatenating the surviving record bytes.
+        // Text-var and numeric-var records rebuild identically.
+        let is_text = self.schema.get(idx).is_some_and(|c| c.is_text_var_column());
+        let validate = |span: &[u8], what: &str| -> Result<()> {
+            if span.is_empty() {
+                return Ok(());
+            }
+            if is_text {
+                crate::types::text_var_decode_ref(span)
+                    .map(|_| ())
+                    .map_err(|e| Error::CorruptColumnFile(format!("{what}: {e}")))
+            } else {
+                crate::decimal::Decimal::from_var_blob(span)
+                    .map(|_| ())
+                    .map_err(|e| Error::CorruptColumnFile(format!("{what}: {e}")))
+            }
+        };
         let rows = offsets.len().saturating_sub(1);
-        let mut values: Vec<Option<crate::decimal::Decimal>> = Vec::with_capacity(rows);
+        let mut records: Vec<&[u8]> = Vec::with_capacity(rows);
         for i in 0..rows {
             let lo = offsets[i] as usize;
             let hi = offsets[i + 1] as usize;
-            if lo == hi {
-                values.push(None);
-            } else {
-                let span = blob.get(lo..hi).ok_or_else(|| {
-                    Error::CorruptColumnFile(format!(
-                        "{column_name}: numeric-var span {lo}..{hi} exceeds blob"
-                    ))
-                })?;
-                values.push(Some(crate::decimal::Decimal::from_var_blob(span).map_err(
-                    |e| Error::CorruptColumnFile(format!("{column_name}: {e}")),
-                )?));
-            }
+            let span = blob.get(lo..hi).ok_or_else(|| {
+                Error::CorruptColumnFile(format!("{column_name}: var span {lo}..{hi} exceeds blob"))
+            })?;
+            validate(span, column_name)?;
+            records.push(span);
         }
         for (row, rec) in state.patches[ord].var_records() {
-            if (row as usize) < values.len() {
-                values[row as usize] = if rec.is_empty() {
-                    None
-                } else {
-                    Some(crate::decimal::Decimal::from_var_blob(rec).map_err(|e| {
-                        Error::CorruptColumnFile(format!("UPDATE patch for {column_name:?}: {e}"))
-                    })?)
-                };
+            if (row as usize) < records.len() {
+                validate(rec, &format!("UPDATE patch for {column_name:?}"))?;
+                records[row as usize] = rec;
             }
         }
-        let mut out_offsets: Vec<u64> = Vec::with_capacity(values.len() + 1);
+        let mut out_offsets: Vec<u64> = Vec::with_capacity(records.len() + 1);
         let mut out_blob: Vec<u8> = Vec::new();
         out_offsets.push(0);
-        for v in &values {
-            if let Some(d) = v {
-                out_blob.extend_from_slice(&d.to_var_blob());
-            }
+        for rec in &records {
+            out_blob.extend_from_slice(rec);
             out_offsets.push(out_blob.len() as u64);
         }
         let arc = Arc::new((out_offsets, out_blob));
@@ -10136,11 +10176,15 @@ impl Partition {
                                     offsets_path.display()
                                 ))
                             })?;
-                            if crate::decimal::Decimal::var_blob_record_len(span)
-                                != Some(span.len())
-                            {
+                            let record_ok = if column.is_text_var_column() {
+                                crate::types::text_var_record_ok(span)
+                            } else {
+                                crate::decimal::Decimal::var_blob_record_len(span)
+                                    == Some(span.len())
+                            };
+                            if !record_ok {
                                 return Err(Error::CorruptColumnFile(format!(
-                                    "{}: numeric-var record for row {i} at {lo}..{hi} \
+                                    "{}: var record for row {i} at {lo}..{hi} \
                                      is torn or malformed",
                                     offsets_path.display()
                                 )));
@@ -10273,7 +10317,7 @@ impl Partition {
                 column.ty,
                 i32::from(column.scale()),
                 column.precision(),
-                column.is_variable_numeric(),
+                column.is_var_blob_storage(),
             ),
             None => return Err(Error::UnknownColumn(name.to_string())),
         };
@@ -10284,6 +10328,19 @@ impl Partition {
             ColumnType::Long => ColumnSlice::Long(self.long_column(name)?),
             ColumnType::Real => ColumnSlice::Real(self.real_column(name)?),
             ColumnType::Float => ColumnSlice::Float(self.float_column(name)?),
+            ColumnType::Symbol if is_var => {
+                // Declared TEXT/VARCHAR/... (issue #226): offsets+blob
+                // pair, with the same UPDATE-overlay funnel as the
+                // variable numeric tier.
+                if let Some(state) = &self.updated_state {
+                    if let Some(ord) = state.patch_index(&self.schema[idx].name) {
+                        let (offsets, blob) = self.patched_var_pair(idx, ord, state)?;
+                        return Ok(ColumnSlice::TextVar { offsets, blob });
+                    }
+                }
+                let (offsets, blob) = self.var_column_slices(idx)?;
+                ColumnSlice::TextVar { offsets, blob }
+            }
             ColumnType::Symbol => ColumnSlice::Symbol(self.symbol_column(name)?),
             ColumnType::Timestamp => ColumnSlice::Timestamp(self.timestamp_column(name)?),
             ColumnType::Numeric if is_var => {

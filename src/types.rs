@@ -1020,7 +1020,12 @@ impl ColumnDef {
         match self.ty {
             ColumnType::Bool => Some(1),
             ColumnType::Short => Some(2),
-            ColumnType::Int | ColumnType::Real | ColumnType::Symbol => Some(4),
+            ColumnType::Int | ColumnType::Real => Some(4),
+            // Declared TEXT/VARCHAR/... columns are offsets+blob
+            // (issue #226): no fixed width. Declared SYMBOL stays a
+            // 4-byte dictionary index.
+            ColumnType::Symbol if self.is_text_var_column() => None,
+            ColumnType::Symbol => Some(4),
             ColumnType::Long | ColumnType::Float | ColumnType::Timestamp => Some(8),
             ColumnType::Numeric => match self.precision() {
                 Some(p) if p <= 18 => Some(8),
@@ -1044,6 +1049,38 @@ impl ColumnDef {
     /// width; storage arrives in task N6).
     pub fn is_variable_numeric(&self) -> bool {
         self.ty == ColumnType::Numeric && self.fixed_width().is_none()
+    }
+
+    /// Whether this declared string column uses per-partition
+    /// offsets+blob text storage instead of the global symbol
+    /// dictionary (issue #226): declared TEXT / VARCHAR / CHAR /
+    /// JSON / JSONB / NAME (the typmod markers), as opposed to a
+    /// declared SYMBOL column (typmod [`NUMERIC_UNCONSTRAINED`] /
+    /// Legacy, which includes the Rust-API `ColumnType::Symbol`
+    /// default) and array/vector columns, which stay interned.
+    pub fn is_text_var_column(&self) -> bool {
+        self.ty == ColumnType::Symbol
+            && matches!(
+                decode_symbol_typmod(self.typmod),
+                DeclaredSymbolType::Text
+                    | DeclaredSymbolType::Varchar(_)
+                    | DeclaredSymbolType::Bpchar(_)
+                    | DeclaredSymbolType::Json
+                    | DeclaredSymbolType::Jsonb
+                    | DeclaredSymbolType::Name
+            )
+    }
+
+    /// Whether this column's on-disk form is the variable-length
+    /// offsets+blob pair (variable numeric tier or text-var): the
+    /// column file holds `rows + 1` `u64` offsets and the companion
+    /// `<col>.varblob` file holds the concatenated records. Sites
+    /// that only manipulate the pair (row counts, truncation,
+    /// segment merge, recovery, file enumeration) use this
+    /// predicate; sites that encode/decode payloads branch on
+    /// [`Self::is_variable_numeric`] vs [`Self::is_text_var_column`].
+    pub fn is_var_blob_storage(&self) -> bool {
+        self.is_variable_numeric() || self.is_text_var_column()
     }
 
     /// [`ColumnDef::width`] as a fallible value. Fixed-width sites
@@ -1440,7 +1477,15 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// preserved); see `crate::symbol`. An older binary refuses a v5
 /// directory via this marker once a schema is rewritten, and via the
 /// dictionary's non-UTF-8 magic header even before that.
-pub const DISK_FORMAT_VERSION: u32 = 5;
+///
+/// v6 (issue #226) moves declared TEXT/VARCHAR/CHAR/JSON/JSONB/NAME
+/// columns out of the global dictionary into per-partition
+/// offsets+blob storage (SYMBOL stays interned). Per the owner
+/// decision there are no users yet and no backwards compatibility:
+/// a v6 build refuses any other marked version outright (no
+/// conversion/migration code), and an older binary refuses a v6
+/// directory via this marker / the protocol bump.
+pub const DISK_FORMAT_VERSION: u32 = 6;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -1508,11 +1553,12 @@ pub fn parse_schema_file_text(text: &str) -> Result<ParsedSchema> {
                 let marked = digits.parse::<u32>().map_err(|_| {
                     Error::InvalidSchemaFile(format!("line {lineno}: bad format marker {line:?}"))
                 })?;
-                if marked > DISK_FORMAT_VERSION {
+                if marked != DISK_FORMAT_VERSION {
                     return Err(Error::UnsupportedFormat(format!(
-                        "version {marked} in {line:?} (this build supports up to \
-                         {DISK_FORMAT_VERSION}); stop every node, upgrade all binaries, \
-                         then restart"
+                        "version {marked} in {line:?} (this build requires format \
+                         version {DISK_FORMAT_VERSION} exactly; older data directories \
+                         are not converted — recreate the directory with this build, \
+                         and stop every node / upgrade all binaries on a mismatch)"
                     )));
                 }
                 continue;
@@ -1842,8 +1888,68 @@ pub enum ColumnSlice<'a> {
     /// Each non-null row is decoded on demand with
     /// [`crate::decimal::Decimal::from_var_blob`] (design §5.4).
     NumericVar { offsets: &'a [u64], blob: &'a [u8] },
+    /// Text-var values (declared TEXT/VARCHAR/... columns, issue
+    /// #226): `offsets[i]..offsets[i+1]` bounds each row's record in
+    /// `blob`; a zero-length span is SQL NULL and a non-null record
+    /// is one tag byte (`0x01`) followed by the UTF-8 bytes (the
+    /// empty string is the single tag byte). `offsets` has `rows + 1`
+    /// entries. Decode with [`text_var_decode`].
+    TextVar { offsets: &'a [u64], blob: &'a [u8] },
     /// 16-byte UUID/GUID values ([`UUID_NULL`] is null).
     Uuid(&'a [crate::uuid::Uuid]),
+}
+
+/// Tag byte prefixing every non-NULL text-var record (see
+/// [`ColumnSlice::TextVar`]).
+pub const TEXT_VAR_TAG: u8 = 0x01;
+
+/// Append one text-var record for `value` to `blob` (`None` appends
+/// nothing: NULL is the zero-length span). The caller pushes the new
+/// `blob.len()` as the row's closing offset.
+pub fn text_var_encode(value: Option<&str>, blob: &mut Vec<u8>) {
+    if let Some(s) = value {
+        blob.push(TEXT_VAR_TAG);
+        blob.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// Decode one text-var record span: empty span = NULL, `[0x01] +
+/// bytes` = the string. Any other shape is corruption, never a
+/// silent NULL.
+pub fn text_var_decode(span: &[u8]) -> Result<Option<String>> {
+    match span.split_first() {
+        None => Ok(None),
+        Some((&TEXT_VAR_TAG, rest)) => match std::str::from_utf8(rest) {
+            Ok(s) => Ok(Some(s.to_string())),
+            Err(_) => Err(Error::CorruptColumnFile(
+                "text-var record is not valid UTF-8".into(),
+            )),
+        },
+        Some(_) => Err(Error::CorruptColumnFile(
+            "text-var record has a bad tag byte".into(),
+        )),
+    }
+}
+
+/// Borrowed decode of one text-var record span (see
+/// [`text_var_decode`]).
+pub fn text_var_decode_ref(span: &[u8]) -> Result<Option<&str>> {
+    match span.split_first() {
+        None => Ok(None),
+        Some((&TEXT_VAR_TAG, rest)) => std::str::from_utf8(rest)
+            .map(Some)
+            .map_err(|_| Error::CorruptColumnFile("text-var record is not valid UTF-8".into())),
+        Some(_) => Err(Error::CorruptColumnFile(
+            "text-var record has a bad tag byte".into(),
+        )),
+    }
+}
+
+/// Whether one text-var record span is well-formed (tag byte, when
+/// present). Cheap structural check for mmap validation; full UTF-8
+/// validation happens on decode / in verify-data.
+pub fn text_var_record_ok(span: &[u8]) -> bool {
+    span.is_empty() || span[0] == TEXT_VAR_TAG
 }
 
 impl<'a> ColumnSlice<'a> {
@@ -1856,7 +1962,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Long(_) => ColumnType::Long,
             ColumnSlice::Real(_) => ColumnType::Real,
             ColumnSlice::Float(_) => ColumnType::Float,
-            ColumnSlice::Symbol(_) => ColumnType::Symbol,
+            ColumnSlice::Symbol(_) | ColumnSlice::TextVar { .. } => ColumnType::Symbol,
             ColumnSlice::Timestamp(_) => ColumnType::Timestamp,
             ColumnSlice::Numeric8 { .. }
             | ColumnSlice::Numeric16 { .. }
@@ -1889,6 +1995,7 @@ impl<'a> ColumnSlice<'a> {
             ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
             ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
             ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+            ColumnSlice::TextVar { offsets, .. } => offsets.len().saturating_sub(1),
             ColumnSlice::Uuid(v) => v.len(),
         }
     }
@@ -1919,8 +2026,8 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 5);
-        assert!(disk_format_marker_line().contains("FORMAT-5"));
+        assert_eq!(DISK_FORMAT_VERSION, 6);
+        assert!(disk_format_marker_line().contains("FORMAT-6"));
     }
 
     #[test]

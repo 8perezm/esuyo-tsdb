@@ -3848,6 +3848,11 @@ fn column_data_variant_matches_def(
     values: &ColumnData,
     allow_raw_symbol: bool,
 ) -> bool {
+    if def.is_text_var_column() {
+        // Text-var columns travel as owned strings (issue #226);
+        // raw dictionary indexes are never valid for them.
+        return matches!(values, ColumnData::SymbolStr(_));
+    }
     if def.is_variable_numeric() {
         return matches!(values, ColumnData::NumericVar(_));
     }
@@ -4929,6 +4934,12 @@ fn gather_column(
             positions
                 .iter()
                 .map(|&p| var_decimal_at(offsets, blob, p))
+                .collect(),
+        ),
+        ColumnSlice::TextVar { offsets, blob } => ColumnData::SymbolStr(
+            positions
+                .iter()
+                .map(|&p| text_var_at(offsets, blob, p))
                 .collect(),
         ),
         ColumnSlice::Uuid(v) => ColumnData::Uuid(
@@ -7210,6 +7221,10 @@ pub(crate) fn slice_value_at(
             Some(d) => Value::Numeric(d),
             None => Value::Null,
         },
+        ColumnSlice::TextVar { offsets, blob } => match text_var_at(offsets, blob, idx) {
+            Some(s) => Value::Text(s),
+            None => Value::Null,
+        },
         ColumnSlice::Uuid(v) => match v.get(idx) {
             Some(u) if !u.is_null() => Value::Uuid(*u),
             _ => Value::Null,
@@ -7243,6 +7258,21 @@ fn prev_patch_values(
                     Value::Numeric(Decimal::from_var_blob(rec).map_err(|e| {
                         Error::CorruptColumnFile(format!("UPDATE patch for {:?}: {e}", def.name))
                     })?)
+                };
+                map.insert(row, v);
+            }
+            continue;
+        }
+        if def.is_text_var_column() {
+            for (row, rec) in patch.var_records() {
+                if row as usize >= prev.snapshot_end {
+                    continue;
+                }
+                let v = match crate::types::text_var_decode(rec).map_err(|e| {
+                    Error::CorruptColumnFile(format!("UPDATE patch for {:?}: {e}", def.name))
+                })? {
+                    Some(s) => Value::Text(s),
+                    None => Value::Null,
                 };
                 map.insert(row, v);
             }
@@ -7566,7 +7596,7 @@ fn successor_patches_standalone(
         let symbol_ids = intern_successor_symbols(engine, def, &values)?;
         let (width, cells) =
             crate::partition::patch_cells_from_values(def, &values, symbol_ids.as_deref())?;
-        let want = if def.is_variable_numeric() {
+        let want = if def.is_var_blob_storage() {
             0
         } else {
             def.width() as u32
@@ -7595,7 +7625,7 @@ fn successor_patches_standalone(
     let mut out = Vec::with_capacity(cols.len());
     for col_idx in cols {
         let def = &schema[col_idx];
-        let variable = def.is_variable_numeric();
+        let variable = def.is_var_blob_storage();
         let want = if variable { 0 } else { def.width() as u32 };
         let (mut positions, mut cells): (Vec<u32>, Vec<u8>) = (Vec::new(), Vec::new());
         if let Some(patches) = prev_by_col.get(&col_idx) {
@@ -9014,8 +9044,17 @@ fn intern_successor_symbols(
     def: &ColumnDef,
     values: &ColumnData,
 ) -> Result<Option<Vec<u32>>> {
-    let _ = def;
     match values {
+        ColumnData::SymbolStr(strings)
+            if def.is_text_var_column()
+                && matches!(engine.backend(), super::catalog::Backend::Disk { .. }) =>
+        {
+            // Declared TEXT/VARCHAR on a disk table (issue #226):
+            // patches carry the strings directly; the global
+            // dictionary is never touched. (In-memory tables keep
+            // the interned MemColumn::Symbol representation.)
+            Ok(None)
+        }
         ColumnData::SymbolStr(strings) => {
             let mut ids = Vec::with_capacity(strings.len());
             for s in strings {
@@ -19138,9 +19177,14 @@ pub(crate) fn returning_result_in(
     fresh: &SymSnapshot,
 ) -> Result<ResultSet> {
     // Resolve symbol strings first (owned storage), then borrow.
+    // Text-var columns (issue #226) are never in the dictionary:
+    // they materialise as owned text below.
     let mut symbol_ids: Vec<Vec<u32>> = Vec::new();
-    for col in returning_cols {
+    for (col, def) in returning_cols.iter().zip(schema.iter()) {
         if let ColumnData::SymbolStr(values) = col {
+            if def.is_text_var_column() {
+                continue;
+            }
             symbol_ids.push(
                 values
                     .iter()
@@ -19160,6 +19204,7 @@ pub(crate) fn returning_result_in(
             ColumnData::Long(v) => ChunkCol::Storage(ColumnSlice::Long(v)),
             ColumnData::Float(v) => ChunkCol::Storage(ColumnSlice::Float(v)),
             ColumnData::Symbol(v) => ChunkCol::Storage(ColumnSlice::Symbol(v)),
+            ColumnData::SymbolStr(v) if def.is_text_var_column() => ChunkCol::Text(v),
             ColumnData::SymbolStr(_) => ChunkCol::Storage(ColumnSlice::Symbol(
                 symbol_iter.next().expect("symbol ids built above"),
             )),
@@ -40255,7 +40300,9 @@ fn parted_direct_agg(
         Some(ColumnSlice::Real(v)) => RunView::R(sub(v, range)),
         Some(ColumnSlice::Numeric8 { coeff, scale }) => RunView::Num8(sub(coeff, range), *scale),
         Some(ColumnSlice::Numeric16 { coeff, scale }) => RunView::Num16(sub(coeff, range), *scale),
-        Some(ColumnSlice::NumericVar { .. }) | Some(ColumnSlice::Uuid(_)) => RunView::None,
+        Some(ColumnSlice::NumericVar { .. })
+        | Some(ColumnSlice::TextVar { .. })
+        | Some(ColumnSlice::Uuid(_)) => RunView::None,
     };
     let run_len = range.end.saturating_sub(range.start);
     match def.func {
@@ -43314,7 +43361,9 @@ fn touch_slice_at(slice: &ColumnSlice<'_>, pos: usize) {
             std::mem::size_of::<i128>(),
         ),
         // No zero-copy stride: prefetch is a no-op for the var tier.
-        ColumnSlice::NumericVar { .. } => (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1),
+        ColumnSlice::NumericVar { .. } | ColumnSlice::TextVar { .. } => {
+            (0, std::ptr::NonNull::<u8>::dangling().as_ptr(), 1)
+        }
         ColumnSlice::Uuid(v) => (v.len(), v.as_ptr().cast::<u8>(), 16),
     };
     if pos < len {
@@ -44975,6 +45024,17 @@ fn rename_output_columns(cols: &mut [CombinedColumn], aliases: &[String]) -> Res
     Ok(())
 }
 
+/// Decode one row of a text-var offset-pair slice (issue #226):
+/// `None` for an out-of-range row, a NULL span, or a corrupt record
+/// (mirrors [`var_decimal_at`]'s best-effort contract; strict
+/// validation lives in the partition mmap check and verify-data).
+pub(crate) fn text_var_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<String> {
+    let lo = *offsets.get(i)?;
+    let hi = *offsets.get(i + 1)?;
+    let span = blob.get(lo as usize..hi as usize)?;
+    crate::types::text_var_decode(span).ok().flatten()
+}
+
 /// Decode one row of a variable numeric offset-pair slice (design §5.4).
 pub(crate) fn var_decimal_at(offsets: &[u64], blob: &[u8], i: usize) -> Option<Decimal> {
     let lo = *offsets.get(i)?;
@@ -45004,6 +45064,7 @@ fn append_slice_rows(
         ColumnSlice::Numeric8 { coeff, .. } => coeff.len(),
         ColumnSlice::Numeric16 { coeff, .. } => coeff.len(),
         ColumnSlice::NumericVar { offsets, .. } => offsets.len().saturating_sub(1),
+        ColumnSlice::TextVar { offsets, .. } => offsets.len().saturating_sub(1),
         ColumnSlice::Uuid(v) => v.len(),
     };
     let keep_all = mask.is_none_or(|m| m.iter().all(|&k| k));
@@ -45129,6 +45190,14 @@ fn append_slice_rows(
                     if m.get(i).copied().unwrap_or(false) {
                         out.push(decode_symbol_text(x, dict));
                     }
+                }
+            }
+        }
+        (RelCol::Text(out), ColumnSlice::TextVar { offsets, blob }) => {
+            let m = mask.unwrap_or(&[]);
+            for i in 0..offsets.len().saturating_sub(1) {
+                if keep_all || m.get(i).copied().unwrap_or(false) {
+                    out.push(text_var_at(offsets, blob, i));
                 }
             }
         }
@@ -45442,6 +45511,9 @@ fn materialize_table(
                         }
                         ColumnSlice::NumericVar { offsets, blob } => {
                             ChunkCol::Storage(ColumnSlice::NumericVar { offsets, blob })
+                        }
+                        ColumnSlice::TextVar { offsets, blob } => {
+                            ChunkCol::Storage(ColumnSlice::TextVar { offsets, blob })
                         }
                         ColumnSlice::Uuid(v) => ChunkCol::Storage(ColumnSlice::Uuid(v)),
                     });
@@ -47288,6 +47360,12 @@ fn gather_probe_slice(slice: &ColumnSlice<'_>, positions: &[u32]) -> GatheredCol
                 .map(|&i| var_decimal_at(offsets, blob, i as usize))
                 .collect(),
         ),
+        ColumnSlice::TextVar { offsets, blob } => GatheredCol::Text(
+            positions
+                .iter()
+                .map(|&i| text_var_at(offsets, blob, i as usize))
+                .collect(),
+        ),
         ColumnSlice::Uuid(v) => GatheredCol::Uuid(
             positions
                 .iter()
@@ -47401,6 +47479,11 @@ fn gather_probe_prefix(slice: &ColumnSlice<'_>, n: usize) -> GatheredCol {
         ColumnSlice::NumericVar { offsets, blob } => GatheredCol::Numeric(
             (0..n.min(offsets.len().saturating_sub(1)))
                 .map(|i| var_decimal_at(offsets, blob, i))
+                .collect(),
+        ),
+        ColumnSlice::TextVar { offsets, blob } => GatheredCol::Text(
+            (0..n.min(offsets.len().saturating_sub(1)))
+                .map(|i| text_var_at(offsets, blob, i))
                 .collect(),
         ),
         ColumnSlice::Uuid(v) => GatheredCol::Uuid(

@@ -896,7 +896,7 @@ pub fn seal_partition_dir(
         let patch = updated
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_permuted_var_column(
                 &source_storage,
                 def,
@@ -1198,7 +1198,7 @@ pub(crate) fn build_sealed_generation(
         let patch = updated
             .as_deref()
             .and_then(|s| s.patches.iter().find(|p| p.name == def.name));
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_permuted_var_column(
                 &read_dir,
                 def,
@@ -1293,7 +1293,7 @@ pub(crate) fn merge_tail_into(
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     for def in schema {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             merge_tail_var_into(source_storage, tmp_dir, def, from_row, to_row)?;
             continue;
         }
@@ -1463,7 +1463,7 @@ fn validate_sealed_generation(
                 path.display()
             ))
         })?;
-        let rows = if def.is_variable_numeric() {
+        let rows = if def.is_var_blob_storage() {
             let blob_path =
                 PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
             if !blob_path.is_file() {

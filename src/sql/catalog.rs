@@ -5480,6 +5480,10 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
             offsets: &offsets[..(n + 1).min(offsets.len())],
             blob,
         },
+        ColumnSlice::TextVar { offsets, blob } => ColumnSlice::TextVar {
+            offsets: &offsets[..(n + 1).min(offsets.len())],
+            blob,
+        },
         ColumnSlice::Uuid(v) => ColumnSlice::Uuid(&v[..n.min(v.len())]),
     }
 }

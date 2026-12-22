@@ -148,7 +148,7 @@ pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, 
         if let Ok(m) = fs::metadata(storage.join(&def.name)) {
             total += m.len();
         }
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             let blob = PathBuf::from(crate::types::var_blob_file_name(
                 &storage.join(&def.name).to_string_lossy(),
             ));
@@ -383,7 +383,7 @@ fn build_vacuum_generation_inner(
         // overlay is GC'd at publish; without this the flip would
         // silently undo every committed update it carried.
         let patch = patch_for(fence.updated.as_deref(), def);
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             crate::cluster::write_permuted_var_column(
                 &read_dir,
                 def,
@@ -774,7 +774,7 @@ pub(crate) fn predict_vacuum_desc(
                 // `build_vacuum_generation_inner`) or the predicted
                 // codec_crc fences every follower out.
                 let patch = patch_for(updated.as_deref(), def);
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     crate::cluster::write_permuted_var_column(
                         &decoded_dir,
                         def,
@@ -821,7 +821,7 @@ pub(crate) fn predict_vacuum_desc(
             let mut stream = crate::partition::Crc32cStream::new();
             for def in schema {
                 let patch = patch_for(updated.as_deref(), def);
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     crate::cluster::write_permuted_var_column(
                         &storage,
                         def,

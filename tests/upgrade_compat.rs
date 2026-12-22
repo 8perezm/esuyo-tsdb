@@ -199,10 +199,12 @@ fn current_disk_format_marker_roundtrips() {
     assert_eq!(parsed.columns[1].ty, ColumnType::Float);
     // v3 adds the NULL boolean sentinel (BOOL_NULL = 2); v4 adds
     // materialized views (kinds 34-36); v5 length-prefixes the symbol
-    // dictionary so TEXT values may contain newlines (issue #214). An
+    // dictionary so TEXT values may contain newlines (issue #214);
+    // v6 moves declared TEXT/VARCHAR columns out of the dictionary
+    // into per-partition offsets+blob storage (issue #226). An
     // older binary refuses a directory written by this build (see the
-    // fence test below).
-    assert_eq!(DISK_FORMAT_VERSION, 5);
+    // fence test below), and this build refuses older marked dirs.
+    assert_eq!(DISK_FORMAT_VERSION, 6);
 }
 
 #[test]
@@ -429,10 +431,12 @@ fn replication_protocol_covers_layout_record_kinds() {
     // v5 peer cannot speak it, so the handshake must demand v6. v7
     // (disk format v5, issue #214) fences the length-prefixed symbol
     // dictionary: a v6 peer cannot decode WAL records carrying
-    // multi-line symbols into its line-format dictionary.
+    // multi-line symbols into its line-format dictionary. v8 (disk
+    // format v6, issue #226) fences per-partition TEXT storage: a v7
+    // peer would misread the new partition files.
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        7,
+        8,
         "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

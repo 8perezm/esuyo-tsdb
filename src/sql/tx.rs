@@ -813,17 +813,18 @@ impl crate::Engine {
     /// Intern symbol strings (dictionary order per §2.1: intern →
     /// flush dictionary → write bytes) and return typed columns
     /// with `Symbol` index vectors for staging-file writes.
-    fn intern_typed_columns(&self, columns: &[ColumnData]) -> Result<Vec<ColumnData>> {
-        let interned = self.intern_record_symbols(columns)?;
+    fn intern_typed_columns(
+        &self,
+        columns: &[ColumnData],
+        schema: &[crate::types::ColumnDef],
+    ) -> Result<Vec<Option<Vec<u32>>>> {
+        // Overrides only: `Some(ids)` for interned SYMBOL columns,
+        // `None` to write the borrowed column as-is. (Cloning the
+        // whole batch here used to deep-copy every string per chunk
+        // — on text-var columns that dominated COPY time.)
+        let interned = self.intern_record_symbols(columns, schema)?;
         self.flush_replayed_symbols()?;
-        let mut out = Vec::with_capacity(columns.len());
-        for (col, idx) in columns.iter().zip(interned) {
-            match (col, idx) {
-                (ColumnData::SymbolStr(_), Some(idxs)) => out.push(ColumnData::Symbol(idxs)),
-                _ => out.push(col.clone()),
-            }
-        }
-        Ok(out)
+        Ok(interned)
     }
 
     /// Append one chunk's typed bytes to a staging/segment file,
@@ -838,7 +839,7 @@ impl crate::Engine {
         col: &ColumnData,
         sync: bool,
     ) -> Result<()> {
-        if !matches!(col, ColumnData::NumericVar(_)) {
+        if !matches!(col, ColumnData::NumericVar(_) | ColumnData::SymbolStr(_)) {
             let want = prior_rows.saturating_mul(width as u64);
             let f = OpenOptions::new()
                 .create(true)
@@ -964,10 +965,61 @@ impl crate::Engine {
                 }
                 return Ok(());
             }
-            ColumnData::SymbolStr(_) => {
-                return Err(Error::CorruptLog(
-                    "uninterned symbol strings reached a staging write".into(),
-                ));
+            ColumnData::SymbolStr(values) => {
+                // Text-var staging (issue #226): only declared
+                // TEXT/VARCHAR columns reach here uninterned; they
+                // stage as a tagged offsets+blob pair, mirroring
+                // the numeric-var arm above.
+                let blob_path =
+                    PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+                let prior_blob_len = match std::fs::read(path) {
+                    Ok(offsets) => {
+                        let at = (prior_rows as usize).saturating_mul(8);
+                        let Some(slice) = offsets.get(at..at + 8) else {
+                            return Err(Error::LogGap(format!(
+                                "text-var staging offsets {} short for {prior_rows} prior rows",
+                                path.display()
+                            )));
+                        };
+                        u64::from_le_bytes(slice.try_into().expect("8-byte offset"))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && prior_rows == 0 => 0,
+                    Err(e) => return Err(Error::Io(e)),
+                };
+                let of = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(path)?;
+                of.set_len((prior_rows + 1).saturating_mul(8))?;
+                let bf = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&blob_path)?;
+                if bf.metadata()?.len() > prior_blob_len {
+                    bf.set_len(prior_blob_len)?;
+                }
+                drop(of);
+                drop(bf);
+                let mut blob = OpenOptions::new().append(true).open(&blob_path)?;
+                let mut off = OpenOptions::new().append(true).open(path)?;
+                let mut cur = prior_blob_len;
+                let mut record: Vec<u8> = Vec::new();
+                for value in values {
+                    if value.is_some() {
+                        record.clear();
+                        crate::types::text_var_encode(value.as_deref(), &mut record);
+                        blob.write_all(&record)?;
+                        cur += record.len() as u64;
+                    }
+                    off.write_all(&cur.to_le_bytes())?;
+                }
+                if sync {
+                    blob.sync_all()?;
+                    off.sync_all()?;
+                }
+                return Ok(());
             }
             ColumnData::Uuid(v) => {
                 for u in v {
@@ -1101,8 +1153,16 @@ impl crate::Engine {
                 std::fs::create_dir_all(&staging)?;
                 self.ensure_schema_file(&part_root, handle)?;
                 self.ensure_schema_file(&staging, handle)?;
-                let typed = self.intern_typed_columns(&part.columns)?;
-                for (def, col) in handle.schema().iter().zip(typed.iter()) {
+                let typed = self.intern_typed_columns(&part.columns, handle.schema())?;
+                for (idx, def) in handle.schema().iter().enumerate() {
+                    let override_tmp;
+                    let col: &ColumnData = match typed.get(idx).and_then(|o| o.as_ref()) {
+                        Some(idxs) => {
+                            override_tmp = ColumnData::Symbol(idxs.clone());
+                            &override_tmp
+                        }
+                        None => &part.columns[idx],
+                    };
                     Self::append_typed_file(
                         &staging.join(&def.name),
                         def.fixed_width().unwrap_or(0),
@@ -1116,13 +1176,21 @@ impl crate::Engine {
             TxPlacement::Segment => {
                 std::fs::create_dir_all(&part_root)?;
                 self.ensure_schema_file(&part_root, handle)?;
-                let typed = self.intern_typed_columns(&part.columns)?;
-                for (def, col) in handle.schema().iter().zip(typed.iter()) {
+                let typed = self.intern_typed_columns(&part.columns, handle.schema())?;
+                for (idx, def) in handle.schema().iter().enumerate() {
                     // Segment files are derived state: the WAL chunk
                     // records (durable) re-create them on replay, and
                     // the standalone journal COMMIT is written only
                     // after a once-at-commit fsync of every segment
                     // file. No per-chunk fsync needed.
+                    let override_tmp;
+                    let col: &ColumnData = match typed.get(idx).and_then(|o| o.as_ref()) {
+                        Some(idxs) => {
+                            override_tmp = ColumnData::Symbol(idxs.clone());
+                            &override_tmp
+                        }
+                        None => &part.columns[idx],
+                    };
                     Self::append_typed_file(
                         &part_root.join(partition::seg_file_name(txid, &def.name)),
                         def.fixed_width().unwrap_or(0),
@@ -1377,7 +1445,7 @@ impl crate::Engine {
             let storage = partition::resolve_storage_dir(&part_root);
             for def in handle.schema() {
                 let file = storage.join(&def.name);
-                let want = if def.is_variable_numeric() {
+                let want = if def.is_var_blob_storage() {
                     // Offsets carry rows+1 entries (design §5.4).
                     end.saturating_add(1).saturating_mul(8)
                 } else {
@@ -1386,7 +1454,7 @@ impl crate::Engine {
                 if !std::fs::metadata(&file).is_ok_and(|m| m.len() >= want) {
                     return Ok(false);
                 }
-                if def.is_variable_numeric() {
+                if def.is_var_blob_storage() {
                     let blob =
                         PathBuf::from(crate::types::var_blob_file_name(&file.to_string_lossy()));
                     if !blob.exists() {
@@ -1743,7 +1811,7 @@ impl crate::Engine {
                             })?;
                         for def in handle.schema() {
                             let seg = part_root.join(partition::seg_file_name(txid, &def.name));
-                            let want = if def.is_variable_numeric() {
+                            let want = if def.is_var_blob_storage() {
                                 part.row_count.saturating_add(1).saturating_mul(8)
                             } else {
                                 part.row_count
@@ -1751,7 +1819,7 @@ impl crate::Engine {
                             };
                             match std::fs::metadata(&seg) {
                                 Ok(m) if m.len() == want => {
-                                    if def.is_variable_numeric() {
+                                    if def.is_var_blob_storage() {
                                         let blob = PathBuf::from(crate::types::var_blob_file_name(
                                             &seg.to_string_lossy(),
                                         ));
@@ -1784,7 +1852,7 @@ impl crate::Engine {
                                         .map(|m| m.len())
                                         .unwrap_or(0);
                                     let end_row = part.start_row.saturating_add(part.row_count);
-                                    let merged_end = if def.is_variable_numeric() {
+                                    let merged_end = if def.is_var_blob_storage() {
                                         end_row.saturating_add(1).saturating_mul(8)
                                     } else {
                                         end_row.saturating_mul(def.require_fixed_width()? as u64)

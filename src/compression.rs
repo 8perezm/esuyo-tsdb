@@ -200,7 +200,7 @@ fn encode_source_columns(
     suite.validate()?;
     let mut out = Vec::with_capacity(schema.len());
     for def in schema {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             out.push(EncodedColumn::Raw);
             std::thread::yield_now();
             continue;
@@ -287,7 +287,7 @@ fn materialize_patched_dir(
         .collect();
     for def in schema {
         let patch = state.patches.iter().find(|p| p.name == def.name);
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             crate::cluster::write_permuted_var_column(
                 storage,
                 def,
@@ -358,7 +358,7 @@ pub(crate) fn compress_raw_directory(
     let manifest = build_manifest(rows, schema, &encoded, suite)?;
     let crc = codec_crc_of(&manifest, &encoded);
     for (idx, def) in schema.iter().enumerate() {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             continue;
         }
         match &encoded[idx] {
@@ -618,7 +618,7 @@ pub fn compress_partition_dir(
         fault_checkpoint(1)?;
 
         for (idx, def) in schema.iter().enumerate() {
-            if def.is_variable_numeric() {
+            if def.is_var_blob_storage() {
                 write_raw_copy(&source_dir.join(&def.name), &staging.join(&def.name))?;
                 let blob_src = PathBuf::from(crate::types::var_blob_file_name(
                     &source_dir.join(&def.name).to_string_lossy(),
@@ -746,7 +746,7 @@ pub(crate) fn materialize_decoded_generation(
     fs::create_dir_all(dst)?;
     let plan = CompressionPlan::load(src_storage, schema)?;
     for (idx, def) in schema.iter().enumerate() {
-        if def.is_variable_numeric() {
+        if def.is_var_blob_storage() {
             write_raw_copy(&src_storage.join(&def.name), &dst.join(&def.name))?;
             let blob_src = PathBuf::from(crate::types::var_blob_file_name(
                 &src_storage.join(&def.name).to_string_lossy(),
