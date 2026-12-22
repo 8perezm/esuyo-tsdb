@@ -3870,7 +3870,10 @@ mod tests {
                 Ev::BAcquired => saw_b = true,
             }
         }
-        assert!(saw_err && saw_b, "need both events (err={saw_err}, b={saw_b})");
+        assert!(
+            saw_err && saw_b,
+            "need both events (err={saw_err}, b={saw_b})"
+        );
         drop(held);
         mover.join().expect("mover thread");
         waiter.join().expect("writer B thread");
