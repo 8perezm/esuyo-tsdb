@@ -403,12 +403,12 @@ thread_local! {
     /// (`pg_notify(...)`) — which has no engine handle — reaches
     /// the right hub. Set by `Engine::execute_parsed_inner` for
     /// the statement's duration, and re-entered per chunk task by
-    /// `run_select` (#247 carry): chunk evaluation on rayon or
-    /// writer-lane pool threads inherits it there, so `pg_notify`
-    /// publishing/staging lands in the calling session's hub
-    /// (keyed by the carried session id) on every pool. Parallel
-    /// paths that evaluate expressions outside `run_select`'s
-    /// carry still see `None` and `pg_notify` is a no-op there.
+    /// every parallel boundary that can evaluate expressions, via
+    /// the shared `StmtContext` snapshot (#252): chunk evaluation
+    /// on rayon or writer-lane pool threads inherits it there, so
+    /// `pg_notify` publishing/staging lands in the calling
+    /// session's hub (keyed by the carried session id) on every
+    /// pool and every plan shape.
     static CURRENT_HUB: RefCell<Option<Arc<NotifyHub>>> = const { RefCell::new(None) };
 }
 

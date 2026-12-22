@@ -1220,6 +1220,14 @@ impl TierRegistry {
             .unwrap_or(0)
     }
 
+    /// Whether a MOVE of `date` is queued in its finalization fence
+    /// (waiting for active writers to drain). Test-only probe for
+    /// deterministic layout-vs-move race tests (#250).
+    #[cfg(test)]
+    pub(crate) fn move_wanted_for_test(&self, date: Date) -> bool {
+        crate::lock(&self.write_state).move_wanted.contains(&date)
+    }
+
     /// Register a live-table writer flush hook (pruned when dead).
     pub fn register_flush_hook(&self, hook: Arc<dyn FlushHook>) {
         crate::lock(&self.flush_hooks).push(hook);

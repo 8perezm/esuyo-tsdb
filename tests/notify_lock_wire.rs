@@ -2252,3 +2252,156 @@ async fn parallel_notify_and_sequence_stress_forced_writer() {
     );
     handle.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// #252: parallel paths outside run_select must carry the full
+// statement context (notify hub, session id, datestyle, ...)
+// ---------------------------------------------------------------------------
+
+async fn drain_notifications_252(stream: &mut TcpStream) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some((kind, body)) = read_msg_timeout(stream, Duration::from_millis(250)).await {
+        assert_eq!(kind, b'A', "unexpected message kind {kind} in drain");
+        out.push(parse_notification(&body).2);
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_notify_complex_paths_carry_stmt_context() {
+    // #252 permanent proof: the review probes (299,998 rows = 2
+    // CHUNK_ROWS ranges, so every named path really runs parallel
+    // chunk tasks) for subquery/complex, join, window, extended
+    // protocol, COPY TO from a query, session datestyle, and
+    // explicit-tx staging — with the writer lane forced OFF and
+    // ON. Pre-fix every complex case delivered 0 notifications
+    // and datestyle_complex was 299,998/299,998 wrong.
+    let engine = Engine::in_memory();
+    for sql in [
+        "CREATE TABLE big252 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        "INSERT INTO big252 SELECT '2026-12-11 10:00:00'::timestamp, 'AAPL', 100.0, 1 FROM generate_series(1, 99999)",
+        "INSERT INTO big252 SELECT '2026-12-11 10:00:00'::timestamp, 'AAPL', 100.0, 1 FROM generate_series(1, 99999)",
+        "INSERT INTO big252 SELECT '2026-12-11 10:00:00'::timestamp, 'AAPL', 100.0, 1 FROM generate_series(1, 99999)",
+        "INSERT INTO big252 VALUES ('2026-12-11 10:00:00','RARE',1.0,1)",
+        "CREATE TABLE t252 (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        "INSERT INTO t252 VALUES ('2026-12-11 10:00:00','RARE',1.0,1),('2026-12-11 10:01:00','AAPL',2.0,2)",
+    ] {
+        engine.execute(sql).unwrap_or_else(|e| panic!("seed {sql}: {e}"));
+    }
+    let (addr, handle) = start_server(Arc::new(engine)).await;
+    let mut listener = raw_connect(addr).await;
+    raw_simple(&mut listener, "LISTEN c252").await;
+    let mut sender = raw_connect(addr).await;
+    raw_simple(&mut sender, "SET datestyle TO 'German, DMY'").await;
+
+    // (case name, notification count) across both lane rounds,
+    // plus datestyle wrong-row counts and tx observations.
+    let mut counts: Vec<(bool, String, usize)> = Vec::new();
+    let mut ds_wrong: Vec<(bool, usize)> = Vec::new();
+    let mut tx_ok: Vec<bool> = Vec::new();
+    for force in [false, true] {
+        esuyo_tsdb::delete_sched::set_writer_active_forced_for_test(force);
+        let cases: Vec<(&str, &str)> = vec![
+            (
+                "subquery_complex",
+                "SELECT CASE WHEN sym='RARE' THEN pg_notify('c252','hit') ELSE NULL END FROM (SELECT sym, px FROM big252) s",
+            ),
+            (
+                "join",
+                "SELECT CASE WHEN a.sym='RARE' THEN pg_notify('c252','hit') ELSE NULL END FROM big252 a JOIN t252 b ON a.sym = b.sym",
+            ),
+            (
+                "window",
+                "SELECT CASE WHEN sym='RARE' THEN pg_notify('c252','hit') ELSE NULL END, sum(px) OVER (ORDER BY ts) FROM big252",
+            ),
+        ];
+        for (name, sql) in cases {
+            let msgs = raw_simple(&mut sender, sql).await;
+            let err = error_code(&msgs);
+            assert!(err.is_none(), "{name} force={force} errored: {err:?}");
+            let got = drain_notifications_252(&mut listener).await;
+            counts.push((force, name.to_string(), got.len()));
+        }
+        // Extended protocol over the complex (derived) source.
+        let mut wire = parse_frame(
+            "",
+            "SELECT CASE WHEN sym='RARE' THEN pg_notify('c252','ext') ELSE NULL END FROM (SELECT sym FROM big252) s",
+        );
+        wire.extend(bind_frame("", ""));
+        wire.extend(execute_frame("", 0));
+        wire.extend(frame(b'S', &[]));
+        sender.write_all(&wire).await.expect("write extended");
+        let msgs = read_until_ready(&mut sender).await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "extended_complex force={force}: {msgs:?}"
+        );
+        let got = drain_notifications_252(&mut listener).await;
+        counts.push((force, "extended_complex".to_string(), got.len()));
+
+        // COPY TO from a complex query.
+        let msgs = raw_simple(
+            &mut sender,
+            "COPY (SELECT CASE WHEN sym='RARE' THEN pg_notify('c252','copyhit') ELSE NULL END FROM (SELECT sym FROM big252) s) TO STDOUT",
+        )
+        .await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "copy_to_complex force={force}: {msgs:?}"
+        );
+        let got = drain_notifications_252(&mut listener).await;
+        counts.push((force, "copy_to_complex".to_string(), got.len()));
+
+        // Session datestyle read on the complex path.
+        let msgs = raw_simple(
+            &mut sender,
+            "SELECT current_setting('datestyle') FROM (SELECT sym FROM big252) s",
+        )
+        .await;
+        assert!(error_code(&msgs).is_none(), "datestyle_complex: {msgs:?}");
+        let rows = data_rows(&msgs);
+        let wrong = rows.iter().filter(|r| r[0] != "German, DMY").count();
+        ds_wrong.push((force, wrong));
+
+        // Explicit tx: staged on the complex path, delivered only
+        // at COMMIT, dropped on ROLLBACK.
+        raw_simple(&mut sender, "BEGIN").await;
+        raw_simple(
+            &mut sender,
+            "SELECT CASE WHEN sym='RARE' THEN pg_notify('c252','txcommit') ELSE NULL END FROM (SELECT sym FROM big252) s",
+        )
+        .await;
+        let before = drain_notifications_252(&mut listener).await;
+        let msgs = raw_simple(&mut sender, "COMMIT").await;
+        assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+        let after = drain_notifications_252(&mut listener).await;
+        raw_simple(&mut sender, "BEGIN").await;
+        raw_simple(&mut sender, "SELECT pg_notify('c252','txrollback')").await;
+        raw_simple(&mut sender, "ROLLBACK").await;
+        let leaked = drain_notifications_252(&mut listener).await;
+        tx_ok.push(before.is_empty() && !after.is_empty() && leaked.is_empty());
+        counts.push((force, "tx_commit".to_string(), after.len()));
+    }
+    esuyo_tsdb::delete_sched::set_writer_active_forced_for_test(false);
+    eprintln!(
+        "RV252 N={} counts={counts:?} datestyle_wrong={ds_wrong:?} tx_ok={tx_ok:?}",
+        counts.len()
+    );
+    for (force, name, n) in &counts {
+        assert!(
+            *n > 0,
+            "case {name} force={force} delivered 0 notifications (N={})",
+            counts.len()
+        );
+    }
+    for (force, wrong) in &ds_wrong {
+        assert_eq!(*wrong, 0, "datestyle_complex force={force} wrong rows");
+    }
+    assert!(
+        tx_ok.iter().all(|v| *v),
+        "tx staging/commit/rollback behaviour wrong: {tx_ok:?}"
+    );
+    drop(sender);
+    drop(listener);
+    handle.shutdown().await;
+}
