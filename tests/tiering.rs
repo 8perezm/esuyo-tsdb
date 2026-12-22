@@ -25,6 +25,20 @@ use esuyo_tsdb::{
     TIER_FAULT_PERSIST_LOCATIONS,
 };
 
+/// Serializes tests that arm process-global tier fault / free-space
+/// injection statics (`set_tier_fault`, `set_tier_free_space_override`)
+/// against each other and against `h1_move_waits_for_in_flight_append`:
+/// the injection statics and the append-pause hook are process-wide,
+/// so parallel tests in this binary could otherwise inject faults
+/// into an unrelated test's MOVE mid-flight.
+static TIER_GLOBAL_INJECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn tier_global_inject_lock() -> std::sync::MutexGuard<'static, ()> {
+    TIER_GLOBAL_INJECT_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
 fn journal_files(hot: &Path) -> Vec<PathBuf> {
     fs::read_dir(hot)
         .map(|rd| {
@@ -377,6 +391,7 @@ fn randomised_differential_tiered_vs_hot() {
 // ---------------------------------------------------------------------------
 
 fn crash_case(fault: &'static str, expect_tier: &str) {
+    let _inject = tier_global_inject_lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");
@@ -524,6 +539,7 @@ fn missing_tier_root_refuses_reopen() {
 
 #[test]
 fn full_target_disk_refused_before_journal() {
+    let _inject = tier_global_inject_lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");
@@ -1211,6 +1227,10 @@ async fn server_binary_tier_flag_moves_partition() {
 
 #[test]
 fn h1_move_waits_for_in_flight_append() {
+    // Hold the global-injection lock for the whole test: parallel
+    // fault-arming tests in this binary must not inject into this
+    // test's MOVE (the statics are process-wide).
+    let _inject = tier_global_inject_lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");
@@ -1276,7 +1296,19 @@ fn h1_move_waits_for_in_flight_append() {
         assert!(Instant::now() < deadline, "mover never started");
         std::thread::sleep(Duration::from_millis(2));
     }
-    std::thread::sleep(Duration::from_millis(150));
+    // State-based sync (no fixed sleep): wait until the mover has
+    // actually entered the move fence. While the inserter is paused
+    // holding its TierWriteGuard the move cannot complete, so the
+    // not-done assertion below is an invariant, not a timing hope.
+    let registry = engine.tier_registry().expect("tier registry");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !registry.any_move_in_progress() {
+        assert!(
+            Instant::now() < deadline,
+            "mover never entered the move fence"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(
         !move_done.load(Ordering::SeqCst),
         "MOVE must wait for the in-flight append's TierWriteGuard"
@@ -1561,6 +1593,7 @@ fn m3_move_preserves_permissions() {
 
 #[test]
 fn m5_failed_copy_cleans_journal_and_staging_synchronously() {
+    let _inject = tier_global_inject_lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");
@@ -2217,6 +2250,7 @@ fn r3_read_only_destination_reports_tier_unavailable() {
 
 #[test]
 fn m7_persist_locations_fault_rolls_back_placement_and_recovers_forward() {
+    let _inject = tier_global_inject_lock();
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");

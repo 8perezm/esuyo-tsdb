@@ -1320,7 +1320,9 @@ Operational rules:
   partition: failures are logged (`warning: tier policy move …`) and
   recorded as the tier registry’s last error; they never abort the
   sweeper or the server. `--tier-move-rate-bytes-per-sec` caps copy
-  throughput so ingest keeps priority.
+  throughput so ingest keeps priority. A MOVE of a partition that is
+  being written faster than the move rate may fail with a retryable
+  error; move cold partitions instead.
 - **Backup/restore and snapshots collapse tiers.** Offline backup
   reads the live copy from whichever tier holds each date and writes
   a single hot-layout tree (tier state files are excluded); a backup

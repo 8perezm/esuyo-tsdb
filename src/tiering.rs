@@ -3157,11 +3157,87 @@ fn parse_age(toks: &[Tok], pos: &mut usize) -> Option<u64> {
     Some(number)
 }
 
+/// R5 speed fix: cheap first-two-words gate for [`parse_tier_statement`].
+///
+/// This runs on EVERY statement before the fast-INSERT path, so it
+/// must not lowercase or tokenize the whole SQL text: a 2000-row
+/// batch INSERT is ~70KB and tokenizing it allocated a `String` per
+/// token (~16k tokens × 500 statements), which was the measured
+/// batch-INSERT regression versus main (batch +6%, single/COPY
+/// unaffected because their SQL is short / bypassed this path).
+///
+/// The gate mirrors the tokenizer's word boundaries (whitespace,
+/// `;`, `,`, `'`, `"` delimit words; a `"`-quoted identifier counts
+/// as a word, exactly as `tokenize_tier_sql` produces it) and only
+/// admits the three tier prefixes. Anything else returns `None`
+/// here with the same result the full parse would produce, having
+/// touched only the first two words.
+fn tier_prefix_word(bytes: &[u8], mut i: usize) -> Option<(&[u8], usize)> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    match bytes[i] {
+        b'"' => {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'"' {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            Some((&bytes[start..j], j + 1))
+        }
+        b'\'' | b';' | b',' => None,
+        _ => {
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b';' | b',' | b'\'' | b'"')
+            {
+                i += 1;
+            }
+            Some((&bytes[start..i], i))
+        }
+    }
+}
+
+fn tier_prefix_eq(word: &[u8], kw: &[u8]) -> bool {
+    word.len() == kw.len()
+        && word
+            .iter()
+            .zip(kw.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn has_tier_prefix(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let Some((w1, p1)) = tier_prefix_word(bytes, 0) else {
+        return false;
+    };
+    let Some((w2, _)) = tier_prefix_word(bytes, p1) else {
+        return false;
+    };
+    (tier_prefix_eq(w1, b"move")
+        && (tier_prefix_eq(w2, b"partition") || tier_prefix_eq(w2, b"partitions")))
+        || (tier_prefix_eq(w1, b"show") && tier_prefix_eq(w2, b"tiers"))
+        || (tier_prefix_eq(w1, b"set") && tier_prefix_eq(w2, b"tier"))
+}
+
 /// Parse a tiering statement, or `None` when `sql` is not one (the
 /// engine then runs its normal path). Malformed tiering-shaped input
 /// (starts with MOVE/SHOW TIERS/SET TIER) is `Some(Err(..))`.
 pub fn parse_tier_statement(sql: &str) -> Option<Result<TierStatement>> {
     let trimmed = sql.trim();
+    // R5: only tier-shaped prefixes pay the full lowercase +
+    // tokenize below; every other statement (INSERT/SELECT/...)
+    // exits after inspecting its first two words.
+    if !has_tier_prefix(trimmed) {
+        return None;
+    }
     let lower = trimmed.to_ascii_lowercase();
     let tier_shaped = lower.starts_with("move partition")
         || lower.starts_with("show tiers")
@@ -3366,6 +3442,76 @@ mod tests {
         assert!(parse_tier_statement("MOVE PARTITION 2024-01-05 WARM")
             .expect("some")
             .is_err());
+    }
+
+    #[test]
+    fn parse_tier_prefix_gate_preserves_recognition() {
+        // Multi-whitespace / tab / mixed-case forms the tokenizing
+        // parser has always recognized must still parse.
+        assert_eq!(
+            parse_tier_statement("  SHOW\t  TIERS")
+                .expect("some")
+                .expect("ok"),
+            TierStatement::ShowTiers
+        );
+        assert_eq!(
+            parse_tier_statement("move\tpartition '2024-01-05' TO TIER cold;")
+                .expect("some")
+                .expect("ok"),
+            TierStatement::MovePartition {
+                date: Date::new(2024, 1, 5).expect("date"),
+                tier: "cold".to_string()
+            }
+        );
+        // A `"`-quoted identifier is a word token in the tokenizer,
+        // so this shape was recognized before the R5 gate too.
+        assert_eq!(
+            parse_tier_statement("\"MOVE\" PARTITION '2024-01-05' TO TIER cold")
+                .expect("some")
+                .expect("ok"),
+            TierStatement::MovePartition {
+                date: Date::new(2024, 1, 5).expect("date"),
+                tier: "cold".to_string()
+            }
+        );
+        // Tier-shaped but tokenization fails (unterminated string):
+        // still the malformed-tier-statement error, not a fallthrough.
+        assert!(parse_tier_statement("MOVE PARTITION '2024-01-05")
+            .expect("some")
+            .is_err());
+        // Near-miss prefixes are not tier statements.
+        for sql in [
+            "movepartition '2024-01-05'",
+            "MOVE PARTITIONX '2024-01-05' TO TIER cold",
+            "SHOW TIERSX",
+            "SHOW esuyo_tiers",
+            "SET tiers = 1",
+            "'MOVE' PARTITION '2024-01-05' TO TIER cold",
+            "INSERT INTO t VALUES (1)",
+        ] {
+            assert!(parse_tier_statement(sql).is_none(), "gate leak: {sql}");
+        }
+    }
+
+    #[test]
+    fn parse_tier_gate_rejects_large_insert_without_tokenizing() {
+        // R5 regression shape: a batch INSERT must be rejected by the
+        // first-two-words gate (its result is `None` either way; the
+        // speed proof is the ABBA benchmark, this pins the result
+        // and that no tier error leaks for non-tier SQL).
+        let mut sql = String::from("INSERT INTO trades VALUES ");
+        for i in 0..2000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!(
+                "('2026-12-11 10:00:{:02}','S{}',1.5,{})",
+                i % 60,
+                i % 100,
+                i
+            ));
+        }
+        assert!(parse_tier_statement(&sql).is_none());
     }
 
     #[test]

@@ -1751,9 +1751,11 @@ impl Table {
         // paths / checking appendability and hold it through the whole
         // append, so a concurrent MOVE either waits for this append or
         // runs before it (never straddling the location switch).
+        // R5: hot-only registries skip even the inert guard
+        // construction (no tier exists to fence against).
         let _tier_write = match &self.tiers {
-            Some(registry) => Some(registry.begin_write(date)?),
-            None => None,
+            Some(registry) if !registry.is_hot_only() => Some(registry.begin_write(date)?),
+            _ => None,
         };
         self.check_appendable(date, &columns)?;
         let materialized = self.materialize(columns)?;
@@ -1769,8 +1771,8 @@ impl Table {
     /// identical to `append`; see there and [`Table::check_appendable`].
     pub(crate) fn append_borrowed(&mut self, date: Date, columns: &[ColumnData]) -> Result<usize> {
         let _tier_write = match &self.tiers {
-            Some(registry) => Some(registry.begin_write(date)?),
-            None => None,
+            Some(registry) if !registry.is_hot_only() => Some(registry.begin_write(date)?),
+            _ => None,
         };
         self.check_appendable(date, columns)?;
         let overrides = self.materialize_borrowed(columns)?;

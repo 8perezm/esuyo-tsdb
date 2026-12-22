@@ -1464,6 +1464,12 @@ impl crate::tiering::MoveBufferHook for DiskMoveBufferHook {
 
 pub struct DiskTable {
     table: std::sync::Mutex<Table>,
+    /// Tier registry captured at wrap time (R5): `Table::set_tiers`
+    /// only runs before a `DiskTable` is built, so snapshots and
+    /// tier lookups read this `Arc` directly instead of locking the
+    /// table and cloning the whole `Table` per call. `None` for
+    /// handles built outside a `Database`.
+    tiers: Option<std::sync::Arc<crate::tiering::TierRegistry>>,
     cache: std::sync::Mutex<PartitionCacheState>,
     capacity: usize,
     /// Published (visible) row count per partition date — the atomic
@@ -2008,12 +2014,15 @@ impl DiskTable {
     /// row counts (template freshness); only the returned snapshot
     /// watermark is the visible count.
     /// Current tier-registry epoch for `date` (0 without tiering).
+    /// R5: reads the registry captured at wrap time, and a hot-only
+    /// registry (no tier to switch to, so the epoch never moves)
+    /// answers 0 without touching the epochs lock — no tiering
+    /// configured stays off every snapshot's lock path.
     fn tier_epoch(&self, date: Date) -> u64 {
-        let registry = {
-            let table = self.lock();
-            table.tier_registry().cloned()
-        };
-        registry.map(|r| r.epoch(date)).unwrap_or(0)
+        match &self.tiers {
+            Some(registry) if !registry.is_hot_only() => registry.epoch(date),
+            _ => 0,
+        }
     }
 
     fn snapshot_inner(&self, date: Date, physical_only: bool) -> Result<DiskSnapshot> {
@@ -2766,8 +2775,12 @@ impl TableHandle {
     /// The storage-tier registry backing this handle (`None` for
     /// in-memory tables or non-tiered databases).
     pub(crate) fn tier_registry(&self) -> Option<Arc<crate::tiering::TierRegistry>> {
-        self.disk_table_clone()
-            .and_then(|t| t.tier_registry().cloned())
+        // R5: the wrap-time capture on `DiskTable` — avoids cloning
+        // the whole `Table` (lock + schema clone) per lookup.
+        match &self.kind {
+            TableKind::Disk(disk) => disk.tiers.clone(),
+            TableKind::Mem(_) => None,
+        }
     }
 
     /// Drop cached partition state after a background seal flip so the
@@ -5933,6 +5946,7 @@ impl crate::Engine {
                 let tier_registry = table.tier_registry().cloned();
                 let writers_state = table.writers_state();
                 let disk = Arc::new(DiskTable {
+                    tiers: tier_registry.clone(),
                     table: std::sync::Mutex::new(table),
                     cache: std::sync::Mutex::new(PartitionCacheState::default()),
                     capacity: self.options.partition_cache_capacity,
@@ -6796,6 +6810,7 @@ mod tests {
             .create_table_with_options("trades", schema, None)
             .expect("table");
         let disk = DiskTable {
+            tiers: None,
             table: Mutex::new(table),
             cache: Mutex::new(PartitionCacheState::default()),
             capacity: 1024,

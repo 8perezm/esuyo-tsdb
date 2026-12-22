@@ -2133,6 +2133,11 @@ impl Engine {
         let Some(tiers) = self.tier_registry() else {
             return Vec::new();
         };
+        // R5: hot-only (no tier to move to) — no layout fence can
+        // ever be contended, so hand out no guards.
+        if tiers.is_hot_only() {
+            return Vec::new();
+        }
         let dates: Vec<crate::types::Date> = tiers
             .live_table_partition_dirs(table)
             .into_iter()
@@ -2158,6 +2163,12 @@ impl Engine {
         let Some(tiers) = self.tier_registry() else {
             return Ok(Vec::new());
         };
+        // R5: hot-only registries fence nothing (`begin_write`
+        // guards there are inert), so skip the sort/dedup and the
+        // per-date guard construction entirely.
+        if tiers.is_hot_only() {
+            return Ok(Vec::new());
+        }
         let mut unique: Vec<crate::types::Date> = dates.into_iter().collect();
         unique.sort();
         unique.dedup();
