@@ -3284,6 +3284,80 @@ fn put_i64_text(buf: &mut BytesMut, v: i64) {
     buf.put_slice(&tmp[pos..]);
 }
 
+/// Append `d` in PostgreSQL numeric text form, no allocation on
+/// the common path (round 2, #312 speed: `sum(BIGINT)` under
+/// FILL(LINEAR) encodes scale-0 `Small` decimals per output cell).
+/// Byte-identical to `d.to_display_string()`; shapes outside the
+/// fast path fall back to it.
+fn put_numeric_text(buf: &mut BytesMut, d: &crate::Decimal) {
+    use crate::Decimal;
+    if let Decimal::Small {
+        coeff,
+        scale,
+        dscale,
+    } = d
+    {
+        let dsc = i64::from(*dscale).max(0);
+        let scale = i64::from(*scale);
+        if scale <= dsc && dsc <= 38 && scale >= -38 {
+            let mag = coeff.unsigned_abs();
+            if mag == 0 {
+                buf.put_u8(b'0');
+                if dsc > 0 {
+                    buf.put_u8(b'.');
+                    for _ in 0..dsc {
+                        buf.put_u8(b'0');
+                    }
+                }
+                return;
+            }
+            let mut tmp = [0u8; 20];
+            let mut pos = tmp.len();
+            let mut u = mag;
+            loop {
+                pos -= 1;
+                tmp[pos] = b'0' + (u % 10) as u8;
+                u /= 10;
+                if u == 0 {
+                    break;
+                }
+            }
+            let digits = &tmp[pos..];
+            let pad = (dsc - scale) as usize;
+            let int_len = digits.len() as i64 - scale;
+            if *coeff < 0 {
+                buf.put_u8(b'-');
+            }
+            if int_len <= 0 {
+                buf.put_u8(b'0');
+            } else if (int_len as usize) <= digits.len() {
+                buf.put_slice(&digits[..int_len as usize]);
+            } else {
+                buf.put_slice(digits);
+                for _ in 0..(int_len as usize - digits.len()) {
+                    buf.put_u8(b'0');
+                }
+            }
+            if dsc > 0 {
+                buf.put_u8(b'.');
+                if int_len < 0 {
+                    for _ in 0..(-int_len) {
+                        buf.put_u8(b'0');
+                    }
+                    buf.put_slice(digits);
+                } else if (int_len as usize) < digits.len() {
+                    buf.put_slice(&digits[int_len as usize..]);
+                }
+                for _ in 0..pad {
+                    buf.put_u8(b'0');
+                }
+            }
+            return;
+        }
+    }
+    buf.put_slice(d.to_display_string().as_bytes());
+}
+
 /// Append `v` zero-padded to at least `width` digits (the semantics
 /// of `{:0width$}` for the non-negative values timestamps produce).
 fn put_padded_u64(buf: &mut BytesMut, v: u64, width: usize) {
@@ -3652,7 +3726,7 @@ fn encode_field(
             Value::Interval(iv) => buf
                 .put_slice(crate::sql::tz::format_interval_pg_with(*iv, interval_style).as_bytes()),
             Value::Date(ns) => buf.put_slice(crate::sql::value::format_date_ns(*ns).as_bytes()),
-            Value::Numeric(d) => buf.put_slice(d.to_display_string().as_bytes()),
+            Value::Numeric(d) => put_numeric_text(buf, d),
             Value::Uuid(u) if u.is_null() => is_null = true,
             Value::Uuid(u) => buf.put_slice(u.to_string().as_bytes()),
         }
@@ -4027,7 +4101,7 @@ fn encode_field_from_column(
                 None => is_null = true,
             },
             crate::ResultColumn::Numeric(v) => match v.get(row_idx) {
-                Some(Some(d)) => buf.put_slice(d.to_display_string().as_bytes()),
+                Some(Some(d)) => put_numeric_text(buf, d),
                 _ => is_null = true,
             },
             crate::ResultColumn::Uuid(v) => match v.get(row_idx).copied().flatten() {
@@ -8295,6 +8369,13 @@ fn start_copy_in(
     } else {
         None
     };
+    // #337: enter the wire session so `current_lock_key()` resolves
+    // to this session inside `CopyInState::new` — its RowExclusive
+    // lock wait must honour the session's `lock_timeout` (55P03 via
+    // `acquire_current_lock`), exactly like every other statement.
+    // Without this the thread-hash fallback key misses the session
+    // GUC and COPY waits only for `statement_timeout` (57014).
+    let _session_guard = crate::sql::sequences::enter_session(sid);
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,
@@ -8425,6 +8506,10 @@ where
                 .to_string(),
         ))));
     }
+    // #337: enter the wire session around `CopyInState::new` (see
+    // `start_copy_in`) so the COPY lock wait honours `lock_timeout`.
+    let sid = lock_session(session).seq_session_id;
+    let _session_guard = crate::sql::sequences::enter_session(sid);
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,

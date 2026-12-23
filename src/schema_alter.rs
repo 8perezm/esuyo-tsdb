@@ -3528,6 +3528,57 @@ fn publish_partition(
     // with appends.)
     let _writer_entry = crate::partition::writer_guard_entry(part_root);
     let _writer_guard = _writer_entry.mutex.lock();
+    // #331 decision 5 (ALTER replay safety): a staging-only
+    // partition (`.seg-*`/`.copy-tmp-*`/`.alter-tmp-*` entries, no
+    // usable `.schema`) is skipped, never read and never removed —
+    // its `.schema` is written at COPY commit from the then-current
+    // table schema, and dead-transaction staging is the #303 boot
+    // recovery's job. Reading the missing `.schema` here is what
+    // poisoned WAL/Raft replay when an ALTER record met an
+    // in-flight segment COPY. Only this ALTER's own tmp dir (built
+    // by the leader prebuild for this publish) is discarded.
+    let own_tmp = alter_tmp_dir(part_root, spec.txid);
+    let own_tmp_name = own_tmp
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !part_root.join(".schema").is_file()
+        && crate::partition::partition_has_staging_entries_excluding(part_root, Some(&own_tmp_name))
+    {
+        eprintln!(
+            "[esuyo] skipping ALTER publish for staging-only partition {} (pending COPY recovery; left untouched)",
+            part_root.display()
+        );
+        if own_tmp.exists() {
+            let _ = fs::remove_dir_all(&own_tmp);
+        }
+        return Ok(());
+    }
+    // Schema-less with no foreign staging: this publish's own tmp
+    // is dead weight (the partition is removed by the provably-
+    // empty skip below or fails loudly) — drop it first so the
+    // staging scan inside that check sees the partition as it is.
+    if !part_root.join(".schema").is_file() && own_tmp.exists() {
+        let _ = fs::remove_dir_all(&own_tmp);
+    }
+    // #307 defensive ALTER apply: a provably empty schema-less
+    // partition (the old empty-date SEAL skeleton: `CURRENT` +
+    // zero-length column files, layout pinning 0 body rows) is
+    // skipped and removed instead of failing the read below — that
+    // failure poisoned the node in WAL mode and bricked the data
+    // dir on replay. A schema-less partition holding data falls
+    // through to the loud read error.
+    if crate::partition::schema_less_partition_is_provably_empty(part_root) {
+        eprintln!(
+            "[esuyo] skipping ALTER publish for provably empty schema-less partition {} (removed)",
+            part_root.display()
+        );
+        let _ = fs::remove_dir_all(part_root);
+        if let Some(parent) = part_root.parent() {
+            let _ = crate::partition::sync_dir(parent);
+        }
+        return Ok(());
+    }
     let parsed: ParsedSchema = read_schema_file_full(&part_root.join(".schema"))?;
     let table_id = parsed.table_id.unwrap_or(table_id);
     let final_version = spec.final_version();
