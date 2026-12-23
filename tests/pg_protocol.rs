@@ -627,6 +627,206 @@ async fn simple_query_insert_and_create_tags() {
     handle.shutdown().await;
 }
 
+/// Count `trades` rows for one symbol through the raw stream.
+async fn raw_sym_count(stream: &mut TcpStream, sym: &str) -> String {
+    let msgs = raw_simple(
+        stream,
+        &format!("SELECT count(*) FROM trades WHERE sym = '{sym}'"),
+    )
+    .await;
+    assert!(error_code(&msgs).is_none(), "count {sym}: {msgs:?}");
+    let row = msgs.iter().find(|(k, _)| *k == b'D').expect("count row");
+    decode_text_row(&row.1)[0].clone().expect("count value")
+}
+
+fn trade_insert(sym: &str, qty: &str) -> String {
+    format!("INSERT INTO trades VALUES ('2026-12-11 12:00:00', '{sym}', 1.0, {qty}, true)")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_multi_statement_is_atomic() {
+    // Issue #378: one Query string is one implicit transaction. A
+    // failure midway rolls back the statements before it (PG 18.7
+    // differential, harness case C1) and the connection reports
+    // idle; a single-statement Query keeps the autocommit path.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    let sql = format!(
+        "{}; {}; {}",
+        trade_insert("SQ1A", "1"),
+        trade_insert("SQ1B", "'BAD'"),
+        trade_insert("SQ1C", "3")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(
+        error_code(&msgs).is_some(),
+        "bad batch must error: {msgs:?}"
+    );
+    assert_eq!(
+        ready_status(&msgs),
+        Some(b'I'),
+        "implicit rollback ends idle"
+    );
+    assert_eq!(raw_sym_count(&mut stream, "SQ1A").await, "0");
+    assert_eq!(raw_sym_count(&mut stream, "SQ1C").await, "0");
+
+    // Read-your-own-writes inside the string: the SELECT sees the
+    // staged row, then the bad INSERT still rolls the string back.
+    let sql = format!(
+        "{}; SELECT count(*) FROM trades WHERE sym = 'SQ1OWN'; {}",
+        trade_insert("SQ1OWN", "1"),
+        trade_insert("SQ1BAD", "'BAD'")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_some(), "{msgs:?}");
+    let row = msgs.iter().find(|(k, _)| *k == b'D').expect("select row");
+    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("1"));
+    assert_eq!(raw_sym_count(&mut stream, "SQ1OWN").await, "0");
+
+    // All-success batch commits whole; single bad statement is
+    // unchanged autocommit (error, idle, nothing staged).
+    let sql = format!(
+        "{}; {}",
+        trade_insert("SQ1D", "1"),
+        trade_insert("SQ1E", "2")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(raw_sym_count(&mut stream, "SQ1D").await, "1");
+    assert_eq!(raw_sym_count(&mut stream, "SQ1E").await, "1");
+
+    let msgs = raw_simple(&mut stream, &trade_insert("SQ1F", "'BAD'")).await;
+    assert!(error_code(&msgs).is_some(), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(raw_sym_count(&mut stream, "SQ1F").await, "0");
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_multi_statement_tx_control_divides() {
+    // BEGIN/COMMIT/ROLLBACK pieces inside the string divide it as
+    // in PostgreSQL (harness C3-C8): BEGIN converts the implicit
+    // block to explicit, COMMIT/ROLLBACK end the current block.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    // Pre-BEGIN rows commit with the block at COMMIT; the bad row
+    // after COMMIT is its own implicit segment and fails alone.
+    let sql = format!(
+        "{}; BEGIN; {}; COMMIT; {}",
+        trade_insert("SQ2A", "1"),
+        trade_insert("SQ2B", "2"),
+        trade_insert("SQ2BAD", "'BAD'")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_some(), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(raw_sym_count(&mut stream, "SQ2A").await, "1");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2B").await, "1");
+
+    // Error inside the converted explicit block: the pre-BEGIN row
+    // rolls back with the block, the connection stays aborted
+    // ('E') until ROLLBACK (harness C4).
+    let sql = format!(
+        "{}; BEGIN; {}; {}",
+        trade_insert("SQ2C", "1"),
+        trade_insert("SQ2D", "2"),
+        trade_insert("SQ2BAD2", "'BAD'")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_some(), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'E'));
+    let msgs = raw_simple(&mut stream, "SELECT 1").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    let msgs = raw_simple(&mut stream, "ROLLBACK").await;
+    assert_eq!(ready_status(&msgs), Some(b'I'), "{msgs:?}");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2C").await, "0");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2D").await, "0");
+
+    // COMMIT without BEGIN ends (commits) the implicit block.
+    let sql = format!(
+        "{}; COMMIT; {}; {}",
+        trade_insert("SQ2E", "1"),
+        trade_insert("SQ2F", "2"),
+        trade_insert("SQ2BAD3", "'BAD'")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_some(), "{msgs:?}");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2E").await, "1");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2F").await, "0");
+
+    // ROLLBACK without BEGIN rolls the implicit block back.
+    let sql = format!(
+        "{}; ROLLBACK; {}",
+        trade_insert("SQ2G", "1"),
+        trade_insert("SQ2H", "2")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2G").await, "0");
+    assert_eq!(raw_sym_count(&mut stream, "SQ2H").await, "1");
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_multi_statement_savepoint_and_vacuum_refused() {
+    // PostgreSQL refuses SAVEPOINT (25P01) and VACUUM (25001) inside
+    // an implicit block, rolling the block back (harness C10/C15).
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    let sql = format!(
+        "{}; SAVEPOINT sp; {}",
+        trade_insert("SQ3A", "1"),
+        trade_insert("SQ3B", "2")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P01"), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(raw_sym_count(&mut stream, "SQ3A").await, "0");
+
+    let sql = format!(
+        "{}; VACUUM trades; {}",
+        trade_insert("SQ3C", "1"),
+        trade_insert("SQ3D", "2")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25001"), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(raw_sym_count(&mut stream, "SQ3C").await, "0");
+    assert_eq!(raw_sym_count(&mut stream, "SQ3D").await, "0");
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_multi_statement_ddl_boundary_is_documented() {
+    // Statements the explicit transaction cannot hold are segment
+    // boundaries in an implicit block (documented deviation in
+    // docs/PROTOCOL.md): the preceding segment commits and the DDL
+    // runs in autocommit, so a later failure does not roll it back.
+    // This test pins that documented behaviour; changing it means
+    // updating PROTOCOL.md in the same change.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    let sql = format!(
+        "{}; CREATE TABLE sq378u (x LONG); INSERT INTO sq378u VALUES ('BAD')",
+        trade_insert("SQ4A", "1")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert!(error_code(&msgs).is_some(), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    // Boundary committed SQ4A; the created table exists and is empty.
+    assert_eq!(raw_sym_count(&mut stream, "SQ4A").await, "1");
+    let msgs = raw_simple(&mut stream, "SELECT count(*) FROM sq378u").await;
+    assert!(error_code(&msgs).is_none(), "sq378u must exist: {msgs:?}");
+    let row = msgs.iter().find(|(k, _)| *k == b'D').expect("count row");
+    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("0"));
+    handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Extended protocol: parameters, results, describe, reuse
 // ---------------------------------------------------------------------------
