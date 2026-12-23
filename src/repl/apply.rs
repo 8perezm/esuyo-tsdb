@@ -272,15 +272,34 @@ fn overlap_verify_pause_after_probe() {}
 /// partition could be proven 0 while holding 5 acked rows under a
 /// live overlay, making the heal's overlay veto reachable in
 /// ordinary crash recovery. The tracked fold therefore also
-/// records, per partition, the absolute end of every append-like
-/// record ABOVE the floor (`above_floor_ends`, in scan order,
-/// cleared by every poison/rewrite exactly like the proof). The
-/// caller extends the floor proof along that chain only as far as
-/// the partition's PHYSICAL row count reaches: physical rows at a
-/// record's absolute end prove the SM landed that record (the SM
-/// applies committed entries only, in log order, at absolute
-/// positions), while a torn or never-applied record stops the
-/// chain at its start and its partial rows are still cut.
+/// records, per partition, every append-like record ABOVE the
+/// floor (`above_floor_ends`, in scan order, cleared by every
+/// poison/rewrite exactly like the proof).
+///
+/// #375 round 2: reaching the physical row count is NOT by itself
+/// proof that this record produced the rows — a torn or
+/// never-applied full-length tail (or a deposed leader's
+/// overwritten suffix) can reach the same absolute end. Before the
+/// caller accepts a chain end, it therefore corroborates the
+/// record against the physical rows: the record's payload cells
+/// must match the stored rows cell-for-cell at `[start_row, end)`
+/// (via `verify_overlapping_prefix`; for `TxCommit`, the chunk
+/// payloads at the commit's placement window). Only the SM's apply
+/// writes a record's payload bytes at its allocated positions, so
+/// a full payload match proves landing; a torn, garbage, dup-tail
+/// or overwritten row set mismatches and stops the chain. Two
+/// records with identical payloads are interchangeable here: the
+/// stored bytes are exactly what either would land, so accepting
+/// the end yields the identical visible content (and a differing
+/// payload at the same window is rejected). The first
+/// uncorroborated end stops the chain: its rows (partial or
+/// full-length foreign) are cut to the last corroborated end.
+/// One above-floor append-like record in scan order:
+/// `(seq, start_row, absolute_end, txid)`. `txid` is `Some` only
+/// for `TxCommit` (chunked-tx/COPY) candidates, whose payload
+/// lives in the preceding `TxChunk` records (`tx_chunk_seqs`).
+type AboveFloorCand = (u64, u64, u64, Option<u64>);
+
 #[cfg(test)]
 fn fold_proven_rows(
     kind: &RecordKind,
@@ -294,6 +313,7 @@ fn fold_proven_rows(
     // Compatibility wrapper for the floor-only proof (unit tests);
     // the startup heal uses the tracked fold directly.
     let mut discarded = HashMap::new();
+    let mut discarded_chunks = HashMap::new();
     fold_proven_rows_tracked(
         kind,
         seq,
@@ -303,6 +323,7 @@ fn fold_proven_rows(
         tx_tables,
         created_after_coverage,
         &mut discarded,
+        &mut discarded_chunks,
     );
 }
 
@@ -315,17 +336,19 @@ fn fold_proven_rows_tracked(
     proven: &mut HashMap<(String, Date), Option<u64>>,
     tx_tables: &mut HashMap<u64, String>,
     created_after_coverage: &mut std::collections::HashSet<String>,
-    above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+    above_floor_ends: &mut HashMap<(String, Date), Vec<AboveFloorCand>>,
+    tx_chunk_seqs: &mut HashMap<u64, Vec<u64>>,
 ) {
     fn note_append(
         proven: &mut HashMap<(String, Date), Option<u64>>,
-        above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+        above_floor_ends: &mut HashMap<(String, Date), Vec<AboveFloorCand>>,
         table: &str,
         date: Date,
         start_row: u64,
         n: u64,
         seq: u64,
         applied_floor: u64,
+        txid: Option<u64>,
     ) {
         use std::collections::hash_map::Entry;
         let end = start_row.saturating_add(n);
@@ -333,7 +356,7 @@ fn fold_proven_rows_tracked(
             above_floor_ends
                 .entry((table.to_string(), date))
                 .or_default()
-                .push(end);
+                .push((seq, start_row, end, txid));
         }
         match proven.entry((table.to_string(), date)) {
             Entry::Vacant(e) => {
@@ -348,7 +371,7 @@ fn fold_proven_rows_tracked(
     }
     fn poison_table(
         proven: &mut HashMap<(String, Date), Option<u64>>,
-        above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+        above_floor_ends: &mut HashMap<(String, Date), Vec<AboveFloorCand>>,
         table: &str,
     ) {
         for ((t, _), proof) in proven.iter_mut() {
@@ -360,7 +383,7 @@ fn fold_proven_rows_tracked(
     }
     fn poison_all(
         proven: &mut HashMap<(String, Date), Option<u64>>,
-        above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+        above_floor_ends: &mut HashMap<(String, Date), Vec<AboveFloorCand>>,
     ) {
         for proof in proven.values_mut() {
             *proof = None;
@@ -383,6 +406,7 @@ fn fold_proven_rows_tracked(
                 row_count_of(columns) as u64,
                 seq,
                 applied_floor,
+                None,
             );
         }
         RecordKind::Batch { entries } => {
@@ -396,6 +420,7 @@ fn fold_proven_rows_tracked(
                     tx_tables,
                     created_after_coverage,
                     above_floor_ends,
+                    tx_chunk_seqs,
                 );
             }
         }
@@ -414,6 +439,7 @@ fn fold_proven_rows_tracked(
                         row_count_of(&ins.columns) as u64,
                         seq,
                         applied_floor,
+                        None,
                     );
                 }
             }
@@ -440,7 +466,7 @@ fn fold_proven_rows_tracked(
                 .collect();
             proven.retain(|(t, _), _| t != old_name);
             proven.extend(moved);
-            let moved_above: Vec<((String, Date), Vec<u64>)> = above_floor_ends
+            let moved_above: Vec<((String, Date), Vec<AboveFloorCand>)> = above_floor_ends
                 .iter()
                 .filter(|((t, _), _)| t == old_name)
                 .map(|((_, d), v)| ((new_name.clone(), *d), v.clone()))
@@ -467,14 +493,28 @@ fn fold_proven_rows_tracked(
         RecordKind::TxBegin { txid, table, .. } => {
             tx_tables.insert(*txid, table.clone());
         }
-        RecordKind::TxChunk { txid, .. } | RecordKind::TxAbort { txid } => {
+        RecordKind::TxChunk { txid, .. } => {
+            // #375: remember where this tx's payload frames sit so
+            // the heal can corroborate a TxCommit candidate by
+            // re-reading its chunks (seqs only — no payload retained).
+            tx_chunk_seqs.entry(*txid).or_default().push(seq);
+            match tx_tables.get(txid) {
+                Some(table) => poison_table(proven, above_floor_ends, &table.clone()),
+                None => poison_all(proven, above_floor_ends),
+            }
+        }
+        RecordKind::TxAbort { txid } => {
+            tx_chunk_seqs.remove(txid);
             match tx_tables.get(txid) {
                 Some(table) => poison_table(proven, above_floor_ends, &table.clone()),
                 None => poison_all(proven, above_floor_ends),
             }
         }
         RecordKind::TxCommit {
-            table, partitions, ..
+            txid,
+            table,
+            partitions,
+            ..
         } => {
             // A chunked-tx commit (COPY substrate) lands each
             // partition at an absolute end: `start_row` is the
@@ -503,6 +543,7 @@ fn fold_proven_rows_tracked(
                     part.row_count,
                     seq,
                     applied_floor,
+                    Some(*txid),
                 );
             }
         }
@@ -6872,6 +6913,204 @@ impl crate::Engine {
         Ok(count)
     }
 
+    /// #375: corroborate one above-floor heal candidate against the
+    /// physical rows. Re-reads the candidate's WAL frame (and, for a
+    /// `TxCommit`, its chunk frames) and requires the record's
+    /// payload cells to match the stored rows cell-for-cell at the
+    /// candidate window, via the same positional verification apply
+    /// uses (`verify_overlapping_prefix`). Only SM apply writes a
+    /// record's payload bytes at its allocated positions, so a
+    /// match proves this record (or a content-identical twin) landed
+    /// it; dup-tail/torn/garbage/overwritten rows mismatch and the
+    /// candidate is rejected. Startup-only cost: steady-state
+    /// insert/COPY paths are untouched. Any read/verify failure
+    /// rejects (the safe direction: cut, then SM re-apply re-lands).
+    #[allow(clippy::too_many_arguments)]
+    fn heal_corroborates_candidate(
+        &self,
+        handle: &Arc<TableHandle>,
+        table: &str,
+        date: Date,
+        wal: &crate::repl::log::Wal,
+        tx_chunk_seqs: &HashMap<u64, Vec<u64>>,
+        cand: AboveFloorCand,
+        physical: u64,
+    ) -> bool {
+        let (seq, start, end, txid) = cand;
+        if end > physical || end < start {
+            return false;
+        }
+        let read_kind = |s: u64| -> Option<RecordKind> {
+            let frames = wal.read_range_raw(s, s).ok()?;
+            let record = crate::repl::log::decode_frame_bytes(frames.first()?).ok()??;
+            Some(record.kind)
+        };
+        fn collect_append(
+            kind: &RecordKind,
+            table: &str,
+            date: Date,
+            start: u64,
+            out: &mut Vec<(u64, Vec<ColumnData>)>,
+        ) {
+            match kind {
+                RecordKind::Append {
+                    table: t,
+                    date: d,
+                    start_row,
+                    columns,
+                } if t == table && *d == date && *start_row == start => {
+                    out.push((start, columns.clone()));
+                }
+                RecordKind::Batch { entries } => {
+                    for e in entries {
+                        collect_append(e, table, date, start, out);
+                    }
+                }
+                RecordKind::TxDmlCommit(commit) => {
+                    for t in &commit.tables {
+                        if t.table == table {
+                            for ins in &t.inserts {
+                                if ins.date == date && ins.start_row == start {
+                                    out.push((start, ins.columns.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut segments: Vec<(u64, Vec<ColumnData>)> = Vec::new();
+        let mut merged_window: Option<u64> = None;
+        match txid {
+            None => {
+                let kind = match read_kind(seq) {
+                    Some(k) => k,
+                    None => return false,
+                };
+                collect_append(&kind, table, date, start, &mut segments);
+            }
+            Some(txid) => {
+                use crate::repl::record::TxPlacement;
+                let kind = match read_kind(seq) {
+                    Some(k) => k,
+                    None => return false,
+                };
+                let part = match &kind {
+                    RecordKind::TxCommit {
+                        txid: ct,
+                        table: t,
+                        partitions,
+                        ..
+                    } if *ct == txid && t == table => partitions
+                        .iter()
+                        .find(|p| {
+                            p.date == date && p.start_row == start && start + p.row_count == end
+                        })
+                        .cloned(),
+                    _ => None,
+                };
+                let part = match part {
+                    Some(p) => p,
+                    None => return false,
+                };
+                let chunk_seqs = match tx_chunk_seqs.get(&txid) {
+                    Some(s) => s.clone(),
+                    None => return false,
+                };
+                let mut placements_ok = true;
+                for cs in &chunk_seqs {
+                    let ck = match read_kind(*cs) {
+                        Some(k) => k,
+                        None => return false,
+                    };
+                    if let RecordKind::TxChunk {
+                        txid: ct,
+                        partitions: cps,
+                        ..
+                    } = &ck
+                    {
+                        if *ct != txid {
+                            continue;
+                        }
+                        for cp in cps {
+                            if cp.date != date {
+                                continue;
+                            }
+                            if cp.placement != part.placement {
+                                placements_ok = false;
+                            }
+                            segments.push((cp.start_row, cp.columns.clone()));
+                        }
+                    }
+                }
+                if !placements_ok || segments.is_empty() {
+                    return false;
+                }
+                match part.placement {
+                    TxPlacement::InPlace => {}
+                    TxPlacement::Segment | TxPlacement::NewPartition => {
+                        merged_window = Some(start);
+                    }
+                }
+            }
+        }
+        if let Some(wstart) = merged_window {
+            let runs: Vec<&[ColumnData]> = segments.iter().map(|(_, c)| c.as_slice()).collect();
+            let merged = match concat_append_columns(&runs) {
+                Some(m) => m,
+                None => return false,
+            };
+            if row_count_of(&merged) as u64 != end - start {
+                return false;
+            }
+            return self.heal_verify_segment(handle, table, date, wstart, physical, &merged);
+        }
+        if segments.is_empty() {
+            return false;
+        }
+        let mut total = 0u64;
+        for (sstart, cols) in &segments {
+            total += row_count_of(cols) as u64;
+            if !self.heal_verify_segment(handle, table, date, *sstart, physical, cols) {
+                return false;
+            }
+        }
+        total == end - start
+    }
+
+    /// One payload window of heal corroboration: stored rows at
+    /// `[start, start+n)` must equal `columns` cell-for-cell.
+    fn heal_verify_segment(
+        &self,
+        handle: &Arc<TableHandle>,
+        table: &str,
+        date: Date,
+        start: u64,
+        physical: u64,
+        columns: &[ColumnData],
+    ) -> bool {
+        let n = row_count_of(columns) as u64;
+        if n == 0 || start + n > physical {
+            return false;
+        }
+        match self
+            .verify_overlapping_prefix(handle, table, date, start, physical, n as usize, columns)
+        {
+            Ok(()) => {
+                let _ = self.flush_replayed_symbols();
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "[repl] startup heal: table {table:?} partition {date}: candidate \
+                     payload at row {start} not corroborated ({e}); heal chain stops"
+                );
+                false
+            }
+        }
+    }
+
     /// Startup heal for the Raft power-loss class where column files
     /// are AHEAD of the surviving log (raft_powerloss cut 28 shape):
     /// a follower live-applied entries whose WAL frames were then
@@ -6939,9 +7178,10 @@ impl crate::Engine {
         // (table, date) -> proven physical end (`Some`), or unknown
         // (`None`): present-but-unknown partitions are never cut.
         let mut proven: HashMap<(String, Date), Option<u64>> = HashMap::new();
-        // #371: absolute ends of above-floor append-like records, in
-        // scan order; resolved against physical rows in pass 1.
-        let mut above_floor_ends: HashMap<(String, Date), Vec<u64>> = HashMap::new();
+        // #371/#375: above-floor append-like candidates, in scan
+        // order; corroborated against physical payloads in pass 1.
+        let mut above_floor_ends: HashMap<(String, Date), Vec<AboveFloorCand>> = HashMap::new();
+        let mut tx_chunk_seqs: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut tx_tables: HashMap<u64, String> = HashMap::new();
         let mut created_after_coverage: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -6985,6 +7225,7 @@ impl crate::Engine {
                         &mut tx_tables,
                         &mut created_after_coverage,
                         &mut above_floor_ends,
+                        &mut tx_chunk_seqs,
                     ),
                     Ok(None) => {
                         scan_complete = false;
@@ -7065,29 +7306,42 @@ impl crate::Engine {
                     continue;
                 }
             };
-            // #371: extend the floor proof along the above-floor
-            // chain exactly as far as the physical rows reach. A
-            // record whose absolute end is present physically was
-            // landed by the SM before the crash (applied-but-not-
-            // persisted: the persisted `applied_seq` lags it), so
-            // its rows are proven — including under a live overlay,
-            // which makes the pass-2 veto unreachable for them. The
-            // first end beyond the physical count stops the chain:
-            // that record was torn or never applied, and the proof
-            // stays at the last landed end (or the floor proof), so
-            // its partial rows are still cut below. Ends are in log
-            // order and allocation is monotonic per partition, so
-            // no later end can be landed when an earlier one is not.
+            // #371/#375: extend the floor proof along the above-floor
+            // chain only over records CORROBORATED against the
+            // physical payload (see `heal_corroborates_candidate`):
+            // physical length alone is not proof of landing — a
+            // torn full-length tail reaches the same end with
+            // foreign rows. Corroborated records were landed by the
+            // SM before the crash (applied-but-not-persisted), so
+            // their rows are proven — including under a live
+            // overlay, which makes the pass-2 veto unreachable for
+            // them. The first end beyond the physical count, or the
+            // first uncorroborated payload, stops the chain: its
+            // rows are still cut to the last corroborated end.
             let proven_rows = match above_floor_ends.get(&(table.clone(), date)) {
-                Some(ends) => {
+                Some(cands) => {
+                    let cands = cands.clone();
                     let mut accepted = proven_rows;
-                    for end in ends {
-                        if *end > physical {
+                    for cand in cands {
+                        let cend = cand.2;
+                        if cend > physical {
                             break;
                         }
-                        if *end >= accepted {
-                            accepted = *end;
+                        if cend < accepted {
+                            continue;
                         }
+                        if !self.heal_corroborates_candidate(
+                            &handle,
+                            &table,
+                            date,
+                            &wal,
+                            &tx_chunk_seqs,
+                            cand,
+                            physical,
+                        ) {
+                            break;
+                        }
+                        accepted = cend;
                     }
                     accepted
                 }
@@ -9982,7 +10236,8 @@ mod tests {
         let date = Date::new(2026, 12, 11).expect("date");
         let key = ("trades".to_string(), date);
         let mut proven: HashMap<(String, Date), Option<u64>> = HashMap::new();
-        let mut above: HashMap<(String, Date), Vec<u64>> = HashMap::new();
+        let mut above: HashMap<(String, Date), Vec<AboveFloorCand>> = HashMap::new();
+        let mut chunks: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut tx: HashMap<u64, String> = HashMap::new();
         let mut created: std::collections::HashSet<String> = Default::default();
         let app = |start_row: u64, n: usize| RecordKind::Append {
@@ -9994,10 +10249,11 @@ mod tests {
         let fold = |kind: &RecordKind,
                     seq: u64,
                     proven: &mut HashMap<(String, Date), Option<u64>>,
-                    above: &mut HashMap<(String, Date), Vec<u64>>,
+                    above: &mut HashMap<(String, Date), Vec<AboveFloorCand>>,
+                    chunks: &mut HashMap<u64, Vec<u64>>,
                     tx: &mut HashMap<u64, String>,
                     created: &mut std::collections::HashSet<String>| {
-            fold_proven_rows_tracked(kind, seq, FLOOR, 0, proven, tx, created, above);
+            fold_proven_rows_tracked(kind, seq, FLOOR, 0, proven, tx, created, above, chunks);
         };
         // Two above-floor appends, first-seen: floor proof is only
         // the first start_row; the chain carries both ends.
@@ -10006,6 +10262,7 @@ mod tests {
             11,
             &mut proven,
             &mut above,
+            &mut chunks,
             &mut tx,
             &mut created,
         );
@@ -10014,13 +10271,14 @@ mod tests {
             12,
             &mut proven,
             &mut above,
+            &mut chunks,
             &mut tx,
             &mut created,
         );
         assert_eq!(proven.get(&key), Some(&Some(0)));
         assert_eq!(
             above.get(&key).map(|v| v.as_slice()),
-            Some([5, 7].as_slice())
+            Some([(11, 0, 5, None), (12, 5, 7, None)].as_slice())
         );
         // Vacuum poisons proof and chain together.
         fold(
@@ -10033,6 +10291,7 @@ mod tests {
             13,
             &mut proven,
             &mut above,
+            &mut chunks,
             &mut tx,
             &mut created,
         );
@@ -10045,6 +10304,7 @@ mod tests {
             8,
             &mut proven,
             &mut above,
+            &mut chunks,
             &mut tx,
             &mut created,
         );
@@ -10054,10 +10314,290 @@ mod tests {
             14,
             &mut proven,
             &mut above,
+            &mut chunks,
             &mut tx,
             &mut created,
         );
-        assert_eq!(above.get(&key).map(|v| v.as_slice()), Some([9].as_slice()));
+        assert_eq!(
+            above.get(&key).map(|v| v.as_slice()),
+            Some([(14, 8, 9, None)].as_slice())
+        );
+    }
+
+    /// #375: an above-floor end is accepted only when the record's
+    /// PAYLOAD corroborates the physical rows — a torn/never-applied
+    /// full-length tail reaching the same end (A1, incl. the A2
+    /// term-change variant) must be cut to the exact acked rows,
+    /// while genuinely landed chains (A3), a torn surplus row (A4),
+    /// an overlay with surplus (A7) and a content-identical twin
+    /// record (B1) keep exactly the acked rows. Shapes ported from
+    /// the round-1 review attacks (rev371_attack.rs A1–A7).
+    #[test]
+    fn startup_heal_corroborates_above_floor_candidates_375() {
+        use crate::{ColumnDef, ColumnType, QueryResult};
+
+        const D1: &str = "2026.12.11";
+        const D2: &str = "2026.12.12";
+        const D3: &str = "2026.12.13";
+
+        fn open375(root: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Raft,
+                    node_id: "heal375".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        }
+        fn app375(date: &str, start: u64, n: u64, px0: i64) -> RecordKind {
+            let dt = Date::parse(date).expect("date");
+            RecordKind::Append {
+                table: "trades".to_string(),
+                date: dt,
+                start_row: start,
+                columns: vec![
+                    ColumnData::Timestamp((0..n).map(|i| 100 + i as i64).collect()),
+                    ColumnData::Float((0..n).map(|i| (px0 + i as i64) as f64).collect()),
+                ],
+            }
+        }
+        fn create375() -> RecordKind {
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: vec![
+                    ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+                    ColumnDef::new("px", ColumnType::Float).expect("c"),
+                ],
+                cluster_by: None,
+                primary_key: Vec::new(),
+            }
+        }
+        fn build375(root: &std::path::Path, recs: Vec<(RecordKind, bool)>, persist: u64) {
+            let (engine, state) = open375(root);
+            let wal = state.wal().expect("wal");
+            for (kind, apply) in recs {
+                let rec = wal.append_no_wait(kind, 1).expect("append");
+                if apply {
+                    engine.apply_log_record(&rec).expect("apply");
+                }
+            }
+            state.set_applied(persist).expect("set applied");
+            state.mark_synced_to(persist).expect("mark synced");
+            drop(wal);
+            drop(engine);
+            drop(state);
+        }
+        fn dup_last375(root: &std::path::Path, date: &str, copies: usize) {
+            let dir = crate::partition::resolve_storage_dir(&root.join(date).join("trades"));
+            for col in ["ts", "px"] {
+                let p = dir.join(col);
+                let bytes = std::fs::read(&p).expect("read col");
+                let tail = bytes[bytes.len() - 8..].to_vec();
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&p)
+                    .expect("open col append");
+                use std::io::Write as _;
+                for _ in 0..copies {
+                    f.write_all(&tail).expect("write dup");
+                }
+            }
+        }
+        fn heal375(root: &std::path::Path, floor: u64) -> (Vec<Option<String>>, bool, String) {
+            let (engine, state) = open375(root);
+            state.force_set_applied_persisted(floor).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            let rows = match engine
+                .execute("SELECT px FROM trades ORDER BY ts")
+                .expect("query")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            };
+            let clean = crate::verify_data_dir(root)
+                .map(|rs| rs.iter().all(|(_, r)| r.is_clean()))
+                .unwrap_or(false);
+            let marker = crate::partition::read_heal_proof(root)
+                .iter()
+                .map(|((t, d), e)| format!("{t} {d} {e:?}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            drop(engine);
+            drop(state);
+            (rows, clean, marker)
+        }
+
+        // A1: never-applied append above floor; torn full-length
+        // dup tail reaches its end (5) but payload mismatches.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build375(
+                dir.path(),
+                vec![
+                    (create375(), true),
+                    (app375(D1, 0, 2, 1), true),
+                    (app375(D1, 2, 3, 30), false),
+                ],
+                2,
+            );
+            dup_last375(dir.path(), D1, 3);
+            let (rows, clean, marker) = heal375(dir.path(), 2);
+            assert_eq!(
+                rows,
+                vec![Some("1".to_string()), Some("2".to_string())],
+                "A1: uncommitted full-length tail must be cut: {rows:?} clean={clean} marker={marker:?}"
+            );
+            assert!(clean, "A1 verify-data clean");
+        }
+        // A2: same with TermStart (conflicting tail after term change).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build375(
+                dir.path(),
+                vec![
+                    (create375(), true),
+                    (app375(D1, 0, 2, 1), true),
+                    (RecordKind::TermStart { term: 2 }, true),
+                    (app375(D1, 2, 3, 30), false),
+                ],
+                2,
+            );
+            dup_last375(dir.path(), D1, 3);
+            let (rows, clean, marker) = heal375(dir.path(), 2);
+            assert_eq!(
+                rows,
+                vec![Some("1".to_string()), Some("2".to_string())],
+                "A2: conflicting-term dirty tail must be cut: {rows:?} clean={clean} marker={marker:?}"
+            );
+            assert!(clean, "A2 verify-data clean");
+        }
+        // A3: landed chain across 3 partitions / 5 records above floor.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build375(
+                dir.path(),
+                vec![
+                    (create375(), true),
+                    (app375(D1, 0, 2, 1), true),
+                    (app375(D1, 2, 2, 10), true),
+                    (app375(D2, 0, 3, 20), true),
+                    (app375(D2, 3, 1, 30), true),
+                    (app375(D3, 0, 5, 40), true),
+                ],
+                1,
+            );
+            let (rows, clean, marker) = heal375(dir.path(), 0);
+            assert_eq!(
+                rows.len(),
+                13,
+                "A3 landed rows kept: {rows:?} marker={marker:?}"
+            );
+            assert!(clean, "A3 verify-data clean");
+            assert!(marker.is_empty(), "A3 no marker: {marker:?}");
+        }
+        // A4: A3 + one torn surplus row on D2.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build375(
+                dir.path(),
+                vec![
+                    (create375(), true),
+                    (app375(D1, 0, 2, 1), true),
+                    (app375(D1, 2, 2, 10), true),
+                    (app375(D2, 0, 3, 20), true),
+                    (app375(D2, 3, 1, 30), true),
+                    (app375(D3, 0, 5, 40), true),
+                ],
+                6,
+            );
+            dup_last375(dir.path(), D2, 1);
+            let (rows, clean, marker) = heal375(dir.path(), 0);
+            assert_eq!(
+                rows.len(),
+                13,
+                "A4 torn row cut, acked kept: {rows:?} marker={marker:?}"
+            );
+            assert!(clean, "A4 verify-data clean");
+        }
+        // A7: live overlay + landed append + surplus row.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build375(
+                dir.path(),
+                vec![
+                    (create375(), true),
+                    (app375(D1, 0, 2, 1), true),
+                    (app375(D1, 2, 2, 10), true),
+                ],
+                3,
+            );
+            {
+                let (engine, _state) = open375(dir.path());
+                engine
+                    .execute("UPDATE trades SET px = 9.5 WHERE px = 1.0")
+                    .expect("overlay update");
+            }
+            dup_last375(dir.path(), D1, 1);
+            let (rows, clean, marker) = heal375(dir.path(), 0);
+            assert_eq!(
+                rows.len(),
+                4,
+                "A7 surplus cut, overlay rows kept: {rows:?} marker={marker:?}"
+            );
+            assert!(
+                rows.contains(&Some("9.5".to_string())),
+                "A7 overlay visible: {rows:?}"
+            );
+            assert!(clean, "A7 verify-data clean");
+        }
+        // B1: content-identical twin record (same payload/start,
+        // never applied) — accepting its end yields identical rows.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build375(
+                dir.path(),
+                vec![
+                    (create375(), true),
+                    (app375(D1, 0, 2, 1), true),
+                    (app375(D1, 2, 3, 30), true),
+                    (app375(D1, 2, 3, 30), false),
+                ],
+                2,
+            );
+            let (rows, clean, marker) = heal375(dir.path(), 2);
+            let mut px: Vec<f64> = rows
+                .iter()
+                .map(|r| r.as_ref().expect("px").parse::<f64>().expect("f64"))
+                .collect();
+            // Synthetic helper reuses ts 100.. per record, so ties
+            // make ORDER BY ts order among equal ts unspecified;
+            // compare the exact multiset of rows instead.
+            px.sort_by(|a, b| a.partial_cmp(b).expect("f64 order"));
+            assert_eq!(
+                px,
+                vec![1.0, 2.0, 30.0, 31.0, 32.0],
+                "B1 twin rows exact: {rows:?} marker={marker:?}"
+            );
+            assert!(clean, "B1 verify-data clean");
+        }
     }
 
     /// F3 (durability audit): after a checkpoint writes the
