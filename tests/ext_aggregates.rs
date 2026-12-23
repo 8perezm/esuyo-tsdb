@@ -315,19 +315,24 @@ fn bit_or(rows: &[&Row]) -> Option<i64> {
     p
 }
 
-/// keyed extreme: prefer greater/lesser key; ties choose smaller value.
+/// keyed extreme: prefer greater/lesser key; rows are walked in
+/// storage order and equal keys keep the first-stored row (issue
+/// #293: a NULL value at the extremal key also wins).
 fn by_key<'a>(rows: &[&'a Row], max: bool) -> Option<&'a Row> {
     let mut best: Option<&Row> = None;
     for r in rows {
-        let (Some(k), Some(v)) = (r.k, r.v) else {
+        let Some(k) = r.k else {
             continue;
         };
         let replace = match best {
             None => true,
             Some(b) => {
                 let bk = b.k.unwrap();
-                let better = if max { k > bk } else { k < bk };
-                better || (k == bk && v < b.v.unwrap())
+                if max {
+                    k > bk
+                } else {
+                    k < bk
+                }
             }
         };
         if replace {

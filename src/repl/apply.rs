@@ -4870,6 +4870,20 @@ impl crate::Engine {
                         t.table, ins.date, ins.start_row, current
                     )));
                 }
+                // Closed-partition fence (#358), Phase 1: an insert that
+                // would LAND new rows in a closed/compressed partition
+                // is refused here, before any file is written, so the
+                // whole record stays unapplied and a leader can roll its
+                // WAL record back instead of poisoning (see
+                // `rollback_failed_leader_record`). Fully-overlapping
+                // inserts are exempt: their rows are already on disk
+                // (idempotent replay of a landed record whose partition
+                // was closed by a later record).
+                if ins.start_row + rows as u64 > current
+                    && (handle.is_closed(ins.date) || handle.partition_is_compressed(ins.date))
+                {
+                    return Err(Error::PartitionClosed(ins.date));
+                }
                 inserts.push(InsPlan {
                     date: ins.date,
                     start_row: ins.start_row,
@@ -6674,6 +6688,40 @@ impl crate::Engine {
                                 restart = true;
                                 break 'replay;
                             }
+                            // Defence in depth (#358): a TxDmlCommit
+                            // retained in the WAL by a pre-fix build
+                            // whose insert hits a closed partition can
+                            // never apply at its log position. Refuse
+                            // the open naming the exact record instead
+                            // of the bare io error — skipping it silently
+                            // would break the record's cross-partition
+                            // atomicity and every positional successor.
+                            if let Error::PartitionClosed(date) = e {
+                                let is_txdml = match &record.kind {
+                                    RecordKind::TxDmlCommit(_) => true,
+                                    RecordKind::Batch { entries } => entries
+                                        .iter()
+                                        .any(|en| matches!(en, RecordKind::TxDmlCommit(_))),
+                                    _ => false,
+                                };
+                                if is_txdml {
+                                    return Err(Error::CorruptLog(format!(
+                                        "WAL replay refused record seq {} \
+                                         (TxDmlCommit): insert partition {date} \
+                                         is closed (late rows for a \
+                                         closed/compressed date are refused); \
+                                         record retained unshipped by a \
+                                         pre-fix build — refusing to open the \
+                                         data directory; truncate the WAL \
+                                         after seq {} to roll this \
+                                         never-applied transaction back, or \
+                                         restore from backup",
+                                        record.seq,
+                                        record.seq - 1
+                                    )));
+                                }
+                                return Err(Error::PartitionClosed(date));
+                            }
                             return Err(e);
                         }
                     }
@@ -7440,6 +7488,37 @@ impl crate::Engine {
                     );
                 }
             }
+        }
+        // Closed-partition refusal (#358): a TxDmlCommit (possibly in a
+        // Batch with SeqAlloc/SeqSetVal bookkeeping) whose Phase-1 fence
+        // refused an insert into a closed/compressed partition. Phase 1
+        // validates every partition before any file is written, so
+        // nothing from this record landed; truncate the WAL record and
+        // return the clean PartitionClosed (55000) — never poison, and
+        // never retain a record whose replay at restart would refuse
+        // the whole data directory.
+        let closed_txdml = matches!(orig, Error::PartitionClosed(_))
+            && match &record.kind {
+                RecordKind::TxDmlCommit(_) => true,
+                RecordKind::Batch { entries } => entries
+                    .iter()
+                    .any(|e| matches!(e, RecordKind::TxDmlCommit(_))),
+                _ => false,
+            };
+        if closed_txdml {
+            return match wal.truncate_after(record.seq - 1) {
+                Ok(()) => Err(orig),
+                Err(rb) => poison(
+                    state,
+                    format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                         failed ({rb}); record seq {} retained unshipped; node poisoned \
+                         until restart",
+                        record.seq
+                    ),
+                ),
+            };
         }
         if let RecordKind::CreateTable { name, .. } = &record.kind {
             // Single-table create: remove the half-created table,

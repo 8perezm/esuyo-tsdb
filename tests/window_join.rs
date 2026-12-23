@@ -171,8 +171,10 @@ fn ref_row(trade: &Row, quotes: &[Row], spec: &WindowSpec) -> Vec<Value> {
         .iter()
         .filter_map(|q| q.px)
         .fold(None::<f64>, |a, x| Some(a.map_or(x, |a| a.max(x))));
-    let first_px = set.iter().find_map(|q| q.px);
-    let last_px = set.iter().rev().find_map(|q| q.px);
+    // Issue #293: FIRST/LAST keep the frame's extremal row even
+    // when its px is NULL (no longer the first/last non-NULL px).
+    let first_px = set.first().and_then(|q| q.px);
+    let last_px = set.last().and_then(|q| q.px);
     let sum_qty: Option<i64> = {
         let mut acc: Option<i128> = None;
         for q in &set {

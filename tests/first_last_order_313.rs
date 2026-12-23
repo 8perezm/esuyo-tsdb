@@ -114,7 +114,7 @@ fn hunt_probe_all_kernel_shapes_agree() {
 }
 
 #[test]
-fn duplicate_timestamp_ties_and_null_skipping() {
+fn duplicate_timestamp_ties_and_null_extremal_rows() {
     let engine = Engine::in_memory();
     ok(
         &engine,
@@ -122,7 +122,11 @@ fn duplicate_timestamp_ties_and_null_skipping() {
     );
     // Earliest ts duplicated: earliest-stored (100) wins first().
     // Latest ts duplicated: latest-stored (111) wins last().
-    // The 09:59 NULL-px row and 10:20 NULL-px row are skipped.
+    // The 09:59 NULL-px row is the global earliest row and the
+    // 10:20 NULL-px row the global latest, so under issue #293
+    // (extremal row wins even when NULL) GROUP BY first/last over
+    // the whole table are NULL; within the 10:00 bucket the
+    // extremal rows are 10:00 (100) and 10:20 (NULL).
     ok(
         &engine,
         "INSERT INTO tt VALUES \
@@ -138,7 +142,8 @@ fn duplicate_timestamp_ties_and_null_skipping() {
         &engine,
         "SELECT sym, first(px) AS o, last(px) AS c FROM tt GROUP BY sym",
     );
-    assert_open_close(&rows, 1, 2, &[(100.0, 111.0)], "ties + null skip group by");
+    assert_eq!(rows[0][1], None, "global earliest row is NULL: {rows:?}");
+    assert_eq!(rows[0][2], None, "global latest row is NULL: {rows:?}");
     let rows = oks(
         &engine,
         "SELECT ts, sym, first(px) AS o, last(px) AS c FROM tt SAMPLE BY 30m ORDER BY ts",
@@ -146,12 +151,11 @@ fn duplicate_timestamp_ties_and_null_skipping() {
     // 09:59 NULL row forms the 09:30 bucket with NULL first/last.
     assert_eq!(rows.len(), 2, "ties sample rows: {rows:?}");
     assert_eq!(rows[0][2], None, "09:30 bucket all-null first: {rows:?}");
-    assert_open_close(
-        &rows[1..2],
-        2,
-        3,
-        &[(100.0, 111.0)],
-        "ties + null skip sample by",
+    assert_eq!(rows[0][3], None, "09:30 bucket all-null last: {rows:?}");
+    assert_eq!(f(&rows[1], 2), 100.0, "10:00 bucket open: {rows:?}");
+    assert_eq!(
+        rows[1][3], None,
+        "10:00 bucket close is the 10:20 NULL row: {rows:?}"
     );
 
     // All-NULL group stays NULL.
@@ -239,9 +243,11 @@ struct TRow {
 }
 
 fn expected_open_close(rows: &[TRow], sym: &str, lo: i64, hi: i64) -> (Option<f64>, Option<f64>) {
+    // Issue #293: the extremal row wins even when its px is NULL,
+    // so NULL rows are candidates like any other row.
     let mut cand: Vec<&TRow> = rows
         .iter()
-        .filter(|r| r.sym == sym && r.ts_sec >= lo && r.ts_sec < hi && r.px.is_some())
+        .filter(|r| r.sym == sym && r.ts_sec >= lo && r.ts_sec < hi)
         .collect();
     cand.sort_by_key(|r| (r.ts_sec, r.seq));
     (
