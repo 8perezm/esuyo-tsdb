@@ -2156,7 +2156,7 @@ pub(crate) fn rewrite_statement(engine: &crate::Engine, stmt: &mut sast::Stateme
     // legacy integer-series expansion below, which stays as a fallback
     // for shapes the newer rewrite leaves alone.
     super::tvf::rewrite(engine, stmt)?;
-    rewrite_generate_series(stmt);
+    rewrite_generate_series(stmt)?;
     rewrite_correlated(stmt);
     Ok(())
 }
@@ -3587,7 +3587,10 @@ pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
 /// derived table over the calling session's current channels
 /// (the function is session state, so the rows must be baked at
 /// parse time for this statement, like `generate_series`).
-pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast::Statement) {
+pub(crate) fn rewrite_listening_channels(
+    engine: &crate::Engine,
+    stmt: &mut sast::Statement,
+) -> Result<()> {
     let channels = engine.notify_listening_current();
     let mut sql = String::new();
     if channels.is_empty() {
@@ -3603,9 +3606,9 @@ pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast
         }
     }
     let Some(values_q) = parse_query_sql(&sql) else {
-        return;
+        return Ok(());
     };
-    fn walk_tf(tf: &mut sast::TableFactor, template: &sast::Query) {
+    fn walk_tf(tf: &mut sast::TableFactor, template: &sast::Query) -> Result<()> {
         let hit = match tf {
             sast::TableFactor::TableFunction {
                 expr: sast::Expr::Function(f),
@@ -3623,6 +3626,9 @@ pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast
             _ => false,
         };
         if hit {
+            // Replacing the factor with the baked derived table must
+            // not drop a decoration (shared guard, issues #298/#300).
+            super::table_decorations::refuse_dropped_table_decorations(tf)?;
             let alias = match tf {
                 sast::TableFactor::TableFunction { alias, .. } => alias.take(),
                 sast::TableFactor::Function { alias, .. } => alias.take(),
@@ -3636,44 +3642,48 @@ pub(crate) fn rewrite_listening_channels(engine: &crate::Engine, stmt: &mut sast
                 sample: None,
             };
         }
+        Ok(())
     }
-    fn walk_twj(tfj: &mut sast::TableWithJoins, template: &sast::Query) {
-        walk_tf(&mut tfj.relation, template);
+    fn walk_twj(tfj: &mut sast::TableWithJoins, template: &sast::Query) -> Result<()> {
+        walk_tf(&mut tfj.relation, template)?;
         for j in &mut tfj.joins {
-            walk_tf(&mut j.relation, template);
+            walk_tf(&mut j.relation, template)?;
         }
+        Ok(())
     }
-    fn walk_set(body: &mut sast::SetExpr, template: &sast::Query) {
+    fn walk_set(body: &mut sast::SetExpr, template: &sast::Query) -> Result<()> {
         match body {
             sast::SetExpr::Select(sel) => {
                 for tfj in sel.from.iter_mut() {
-                    walk_twj(tfj, template);
+                    walk_twj(tfj, template)?;
                 }
+                Ok(())
             }
             sast::SetExpr::Query(q) => walk_query(q, template),
             sast::SetExpr::SetOperation { left, right, .. } => {
-                walk_set(left, template);
-                walk_set(right, template);
+                walk_set(left, template)?;
+                walk_set(right, template)
             }
-            _ => {}
+            _ => Ok(()),
         }
     }
-    fn walk_query(q: &mut sast::Query, template: &sast::Query) {
+    fn walk_query(q: &mut sast::Query, template: &sast::Query) -> Result<()> {
         if let Some(with) = &mut q.with {
             for cte in with.cte_tables.iter_mut() {
-                walk_query(&mut cte.query, template);
+                walk_query(&mut cte.query, template)?;
             }
         }
-        walk_set(&mut q.body, template);
+        walk_set(&mut q.body, template)
     }
     match stmt {
         sast::Statement::Query(q) => walk_query(q, &values_q),
         sast::Statement::Insert(ins) => {
             if let Some(src) = &mut ins.source {
-                walk_query(src, &values_q);
+                walk_query(src, &values_q)?;
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -4420,48 +4430,51 @@ fn utf8_len(b: u8) -> usize {
     }
 }
 
-pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) {
+pub(crate) fn rewrite_generate_series(stmt: &mut sast::Statement) -> Result<()> {
     match stmt {
         sast::Statement::Query(q) => tf_walk_query(q),
         sast::Statement::Insert(ins) => {
             if let Some(src) = &mut ins.source {
-                tf_walk_query(src);
+                tf_walk_query(src)?;
             }
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
-fn tf_walk_query(q: &mut sast::Query) {
+fn tf_walk_query(q: &mut sast::Query) -> Result<()> {
     if let Some(with) = &mut q.with {
         for cte in with.cte_tables.iter_mut() {
-            tf_walk_query(&mut cte.query);
+            tf_walk_query(&mut cte.query)?;
         }
     }
-    tf_walk_set_expr(&mut q.body);
+    tf_walk_set_expr(&mut q.body)
 }
 
-fn tf_walk_set_expr(body: &mut sast::SetExpr) {
+fn tf_walk_set_expr(body: &mut sast::SetExpr) -> Result<()> {
     match body {
         sast::SetExpr::Select(sel) => {
             for tfj in sel.from.iter_mut() {
-                tf_walk_twj(tfj);
+                tf_walk_twj(tfj)?;
             }
+            Ok(())
         }
         sast::SetExpr::Query(q) => tf_walk_query(q),
         sast::SetExpr::SetOperation { left, right, .. } => {
-            tf_walk_set_expr(left);
-            tf_walk_set_expr(right);
+            tf_walk_set_expr(left)?;
+            tf_walk_set_expr(right)
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
-fn tf_walk_twj(tfj: &mut sast::TableWithJoins) {
-    tf_walk_tf(&mut tfj.relation);
+fn tf_walk_twj(tfj: &mut sast::TableWithJoins) -> Result<()> {
+    tf_walk_tf(&mut tfj.relation)?;
     for j in tfj.joins.iter_mut() {
-        tf_walk_tf(&mut j.relation);
+        tf_walk_tf(&mut j.relation)?;
     }
+    Ok(())
 }
 
 /// Parse a fixed SQL string into a `Query` (stub derived tables below).
@@ -4529,7 +4542,7 @@ fn tvf_stub_query(name: &str) -> Option<sast::Query> {
     }
 }
 
-fn tf_walk_tf(tf: &mut sast::TableFactor) {
+fn tf_walk_tf(tf: &mut sast::TableFactor) -> Result<()> {
     match tf {
         sast::TableFactor::TableFunction { expr, alias } => {
             let stub_q = match expr {
@@ -4540,6 +4553,9 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
             let single_col = gs_q.is_some();
             if let Some(values_q) = gs_q.or(stub_q) {
                 let mut taken_alias = alias.take();
+                // Replacing the factor with a derived table must not
+                // drop a decoration (shared guard, issues #298/#300).
+                super::table_decorations::refuse_dropped_table_decorations(tf)?;
                 // PostgreSQL: a bare table alias on a single-column
                 // function renames the output column (`FROM
                 // generate_series(1,2) g` – header and reference are
@@ -4566,6 +4582,10 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
             let stub_q = tvf_stub_query(&object_name_last_lower(name));
             if let Some(values_q) = stub_q {
                 let taken_alias = alias.take();
+                // Stub conversion drops every decoration the shared
+                // guard does not honour (`WITH ORDINALITY` on a stub
+                // has no ordinality column to emit, issue #300).
+                super::table_decorations::refuse_dropped_table_decorations(tf)?;
                 *tf = sast::TableFactor::Derived {
                     lateral: false,
                     subquery: Box::new(values_q),
@@ -4578,27 +4598,48 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
         // Table factor with `args` (a table-valued function call), not
         // TableFunction.
         sast::TableFactor::Table {
-            name, alias, args, ..
+            name,
+            alias,
+            args,
+            with_ordinality,
+            ..
         } => {
             let is_gs = matches!(name.0.last(), Some(sast::ObjectNamePart::Identifier(id)) if id.value.eq_ignore_ascii_case("generate_series"));
             if args.is_some() {
                 let stub_q = tvf_stub_query(&object_name_last_lower(name));
                 if let Some(values_q) = stub_q {
                     let taken_alias = alias.take();
+                    // Stub conversion (issue #300): refuse every
+                    // decoration it would drop (sample, ordinality,
+                    // hints, `*`, ...) via the shared guard; `ONLY`
+                    // passes as a no-op.
+                    super::table_decorations::refuse_dropped_table_decorations(tf)?;
                     *tf = sast::TableFactor::Derived {
                         lateral: false,
                         subquery: Box::new(values_q),
                         alias: taken_alias,
                         sample: None,
                     };
-                    return;
+                    return Ok(());
                 }
             }
             if is_gs {
                 if let Some(targs) = args.as_ref() {
                     if let Some(nums) = fn_arg_slice_ints(&targs.args) {
                         if let Some(values_q) = generate_series_values_from_nums(&nums) {
+                            let ordinality = *with_ordinality;
                             let taken_alias = alias.take();
+                            super::table_decorations::refuse_dropped_table_decorations(tf)?;
+                            // This legacy fallback builds a
+                            // single-column VALUES list, so it cannot
+                            // honour WITH ORDINALITY (the TVF rewrite
+                            // above handles that form first); refuse
+                            // instead of dropping it.
+                            if ordinality {
+                                return Err(Error::Unsupported(
+                                    "WITH ORDINALITY on generate_series(...) in this form is not supported yet".into(),
+                                ));
+                            }
                             *tf = sast::TableFactor::Derived {
                                 lateral: false,
                                 subquery: Box::new(values_q),
@@ -4610,12 +4651,13 @@ fn tf_walk_tf(tf: &mut sast::TableFactor) {
                 }
             }
         }
-        sast::TableFactor::Derived { subquery, .. } => tf_walk_query(subquery),
+        sast::TableFactor::Derived { subquery, .. } => tf_walk_query(subquery)?,
         sast::TableFactor::NestedJoin {
             table_with_joins, ..
-        } => tf_walk_twj(table_with_joins),
+        } => tf_walk_twj(table_with_joins)?,
         _ => {}
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

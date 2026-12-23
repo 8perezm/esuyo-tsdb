@@ -4080,7 +4080,7 @@ impl Rewriter {
 
     /// One LATERAL derived-table decorrelation step; `true` when a
     /// factor was rewritten (indices may have shifted).
-    fn lateral_step(&self, sel: &mut sast::Select, enclosing: &HashSet<String>) -> bool {
+    fn lateral_step(&self, sel: &mut sast::Select, enclosing: &HashSet<String>) -> Result<bool> {
         fn lateral_derived(tf: &sast::TableFactor) -> Option<(&sast::Query, String)> {
             match tf {
                 sast::TableFactor::Derived {
@@ -4134,6 +4134,11 @@ impl Rewriter {
                             sast::TableFactor::Derived { alias, .. } => alias.clone(),
                             _ => None,
                         };
+                        // Replacing the factor must not drop its
+                        // sample (shared guard).
+                        super::table_decorations::refuse_dropped_table_decorations(
+                            &sel.from[ti].relation,
+                        )?;
                         let mut twj = sel.from.remove(ti);
                         let moved_joins = std::mem::take(&mut twj.joins);
                         // An ungrouped aggregate lateral yields one row
@@ -4158,7 +4163,7 @@ impl Rewriter {
                             );
                             replace_in_select(sel, &ref_e, &repl);
                         }
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
@@ -4217,6 +4222,11 @@ impl Rewriter {
                         } else {
                             sast::JoinOperator::Inner(sast::JoinConstraint::On(final_on))
                         };
+                        // Replacing the factor must not drop its
+                        // sample (shared guard).
+                        super::table_decorations::refuse_dropped_table_decorations(
+                            &sel.from[ti].joins[ji].relation,
+                        )?;
                         let j = &mut sel.from[ti].joins[ji];
                         j.relation = derived_factor(derived, &orig_alias);
                         j.join_operator = join_op;
@@ -4234,7 +4244,7 @@ impl Rewriter {
                             );
                             replace_in_select(sel, &ref_e, &repl);
                         }
-                        return true;
+                        return Ok(true);
                     }
                 }
                 within.extend(factor_aliases(&sel.from[ti].joins[ji].relation));
@@ -4251,14 +4261,19 @@ impl Rewriter {
                                 sast::TableFactor::Derived { alias, .. } => alias.clone(),
                                 _ => None,
                             };
+                            // Replacing the factor must not drop its
+                            // sample (shared guard).
+                            super::table_decorations::refuse_dropped_table_decorations(
+                                &sel.from[0].relation,
+                            )?;
                             sel.from[0].relation = derived_factor(plan.derived, &orig_alias);
-                            return true;
+                            return Ok(true);
                         }
                     }
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn transform_lateral_select(
@@ -4270,7 +4285,7 @@ impl Rewriter {
             return Ok(());
         }
         for _ in 0..32 {
-            if !self.lateral_step(sel, enclosing) {
+            if !self.lateral_step(sel, enclosing)? {
                 break;
             }
         }
@@ -4407,7 +4422,7 @@ impl Rewriter {
             // column, which a FROM TVF cannot express here. Lower it to a
             // plain join against the synthetic `_key_columns` view and add
             // the correlation predicate to the join's ON clause.
-            self.rewrite_key_unnest(j);
+            self.rewrite_key_unnest(j)?;
             self.transform_factor(&mut j.relation)?;
         }
         Ok(())
@@ -4416,7 +4431,7 @@ impl Rewriter {
     /// Rewrite `JOIN LATERAL unnest(<catalog-array-col>) WITH ORDINALITY
     /// AS u(attnum, ordinality) ON ...` into a join against `_key_columns`.
     /// Returns without touching the join for every other shape.
-    fn rewrite_key_unnest(&self, join: &mut sast::Join) {
+    fn rewrite_key_unnest(&self, join: &mut sast::Join) -> Result<()> {
         let (arg, alias) = match &mut join.relation {
             sast::TableFactor::Function {
                 lateral: true,
@@ -4428,7 +4443,7 @@ impl Rewriter {
             } if obj_last(name) == "unnest" && args.len() == 1 => {
                 let arg = match &args[0] {
                     sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) => e.clone(),
-                    _ => return,
+                    _ => return Ok(()),
                 };
                 (arg, alias.take())
             }
@@ -4438,7 +4453,7 @@ impl Rewriter {
                 with_ordinality: true,
                 ..
             } if array_exprs.len() == 1 => (array_exprs[0].clone(), alias.take()),
-            _ => return,
+            _ => return Ok(()),
         };
         // The array argument must be a (possibly qualified) reference to a
         // catalog key column. `indkey` lives on pg_index (backed by the
@@ -4448,24 +4463,28 @@ impl Rewriter {
                 ids.iter().map(|i| i.value.to_ascii_lowercase()).collect()
             }
             sast::Expr::Identifier(id) => vec![id.value.to_ascii_lowercase()],
-            _ => return,
+            _ => return Ok(()),
         };
         let col = parts.last().map(String::as_str).unwrap_or("");
         let oid_col = match col {
             "indkey" => "indexrelid",
             "conkey" => "oid",
-            _ => return,
+            _ => return Ok(()),
         };
         let outer = if parts.len() >= 2 {
             parts[parts.len() - 2].clone()
         } else {
-            return;
+            return Ok(());
         };
         let alias_name = alias
             .as_ref()
             .map(|a| a.name.value.clone())
             .unwrap_or_else(|| "u".to_string());
 
+        // Replacing this factor with `_key_columns` must not drop a
+        // decoration (e.g. UNNEST WITH OFFSET); the ordinality flag
+        // itself is honoured by the rewrite above.
+        super::table_decorations::refuse_dropped_table_decorations(&join.relation)?;
         join.relation = sast::TableFactor::Table {
             name: sast::ObjectName(vec![sast::ObjectNamePart::Identifier(ident(
                 "_key_columns",
@@ -4506,6 +4525,7 @@ impl Rewriter {
                 other => *other = sast::JoinConstraint::On(pred),
             }
         }
+        Ok(())
     }
 
     fn tvf_to_derived(
@@ -4531,6 +4551,30 @@ impl Rewriter {
     }
 
     fn transform_factor(&self, tf: &mut sast::TableFactor) -> Result<()> {
+        // Converting a factor to a derived table below would drop its
+        // decorations silently; refuse first with the shared guard
+        // (issues #298/#300). Only factors this function actually
+        // rewrites are checked here — others keep their decorations
+        // for the planner, which refuses them in plan_table_factor.
+        // `TableFunction` carries no decorations beyond the alias and
+        // expression the rewrite honours, so it needs no check.
+        let will_rewrite = match tf {
+            sast::TableFactor::Table {
+                name,
+                args: Some(_),
+                ..
+            } => matches!(obj_last(name).as_str(), "generate_series" | "unnest"),
+            sast::TableFactor::Function { name, .. } => {
+                matches!(obj_last(name).as_str(), "generate_series" | "unnest")
+            }
+            sast::TableFactor::UNNEST {
+                with_offset: false, ..
+            } => true,
+            _ => false,
+        };
+        if will_rewrite {
+            super::table_decorations::refuse_dropped_table_decorations(tf)?;
+        }
         match tf {
             sast::TableFactor::NestedJoin {
                 table_with_joins, ..
