@@ -41,6 +41,8 @@ Options:
   --idle-timeout-secs <n>  Close connections idle this long; 0 disables (default 0)
   --frame-read-timeout-secs <n>  Per-frame read deadline in seconds: a declared frame body must complete within n seconds or the connection closes (mid-frame only; idle pooled connections unaffected); 0 disables (default 30, env ESUYO_FRAME_READ_TIMEOUT_SECS). Applies to PG + replication ports
   --statement-timeout-ms <n> Per-statement timeout in ms (cooperative; SQLSTATE 57014), overridable per session via SET statement_timeout; 0 disables (default 0)
+  --idle-in-transaction-timeout-ms <n> Terminate (FATAL 25P03, transaction rolled back) a session idle in a transaction block longer than n ms; 0 disables (default 0); overridable per session via SET idle_in_transaction_session_timeout
+  --idle-session-timeout-ms <n> Terminate (FATAL 57P05) a session idle outside a transaction longer than n ms; 0 disables (default 0); overridable per session via SET idle_session_timeout
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
   --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
@@ -285,6 +287,8 @@ struct Args {
     idle_timeout_secs: u64,
     frame_read_timeout_secs: u64,
     statement_timeout_ms: u64,
+    idle_in_transaction_timeout_ms: u64,
+    idle_session_timeout_ms: u64,
     max_message_bytes: usize,
     copy_chunk_rows: usize,
     copy_dir: Option<String>,
@@ -427,6 +431,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         idle_timeout_secs: 0,
         frame_read_timeout_secs: PgConfig::default().frame_read_timeout_secs,
         statement_timeout_ms: 0,
+        idle_in_transaction_timeout_ms: 0,
+        idle_session_timeout_ms: 0,
         max_message_bytes: 16 * 1024 * 1024,
         copy_chunk_rows: 100_000,
         copy_dir: None,
@@ -534,6 +540,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 args.statement_timeout_ms = v
                     .parse()
                     .map_err(|_| format!("--statement-timeout-ms expects a number, got {v}"))?;
+            }
+            "--idle-in-transaction-timeout-ms" => {
+                let v = take_value(&mut i)?;
+                args.idle_in_transaction_timeout_ms = v.parse().map_err(|_| {
+                    format!("--idle-in-transaction-timeout-ms expects a number, got {v}")
+                })?;
+            }
+            "--idle-session-timeout-ms" => {
+                let v = take_value(&mut i)?;
+                args.idle_session_timeout_ms = v
+                    .parse()
+                    .map_err(|_| format!("--idle-session-timeout-ms expects a number, got {v}"))?;
             }
             "--max-message-bytes" => {
                 let v = take_value(&mut i)?;
@@ -698,6 +716,18 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                         "--statement-timeout-ms" => {
                             args.statement_timeout_ms = value.parse().map_err(|_| {
                                 format!("--statement-timeout-ms expects a number, got {value}")
+                            })?;
+                        }
+                        "--idle-in-transaction-timeout-ms" => {
+                            args.idle_in_transaction_timeout_ms = value.parse().map_err(|_| {
+                                format!(
+                                    "--idle-in-transaction-timeout-ms expects a number, got {value}"
+                                )
+                            })?;
+                        }
+                        "--idle-session-timeout-ms" => {
+                            args.idle_session_timeout_ms = value.parse().map_err(|_| {
+                                format!("--idle-session-timeout-ms expects a number, got {value}")
                             })?;
                         }
                         "--max-message-bytes" => {
@@ -2294,6 +2324,8 @@ async fn run() -> ExitCode {
         idle_timeout_secs: args.idle_timeout_secs,
         frame_read_timeout_secs: args.frame_read_timeout_secs,
         statement_timeout_ms: args.statement_timeout_ms,
+        idle_in_transaction_timeout_ms: args.idle_in_transaction_timeout_ms,
+        idle_session_timeout_ms: args.idle_session_timeout_ms,
         max_message_bytes: args.max_message_bytes,
         copy_chunk_rows: args.copy_chunk_rows,
         copy_dir: args.copy_dir.map(PathBuf::from),

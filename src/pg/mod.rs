@@ -156,6 +156,19 @@ pub struct PgConfig {
     /// so an expired statement stops within one chunk and the client
     /// gets SQLSTATE `57014`.
     pub statement_timeout_ms: u64,
+    /// Default `idle_in_transaction_session_timeout` in milliseconds
+    /// (0 = disabled, the default), used when the session has not set
+    /// one (`SET` / `RESET` / startup option override it, including
+    /// `0` to disable). While a session is idle inside a transaction
+    /// block (waiting for the next message, including the
+    /// failed-transaction state) longer than this, the connection is
+    /// terminated FATAL `25P03` and the transaction rolled back.
+    pub idle_in_transaction_timeout_ms: u64,
+    /// Default `idle_session_timeout` in milliseconds (0 = disabled),
+    /// used when the session has not set one. While a session is idle
+    /// outside a transaction block longer than this, the connection
+    /// is terminated FATAL `57P05`.
+    pub idle_session_timeout_ms: u64,
     /// Maximum accepted query/parse message size in bytes (handler level).
     pub max_message_bytes: usize,
     /// Log every query to stderr.
@@ -217,6 +230,11 @@ impl Debug for PgConfig {
             .field("idle_timeout_secs", &self.idle_timeout_secs)
             .field("frame_read_timeout_secs", &self.frame_read_timeout_secs)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
+            .field(
+                "idle_in_transaction_timeout_ms",
+                &self.idle_in_transaction_timeout_ms,
+            )
+            .field("idle_session_timeout_ms", &self.idle_session_timeout_ms)
             .field("max_message_bytes", &self.max_message_bytes)
             .field("log_queries", &self.log_queries)
             .field("replication", &self.replication)
@@ -249,6 +267,8 @@ impl Default for PgConfig {
             idle_timeout_secs: 0,
             frame_read_timeout_secs: frame_read_timeout_secs_from_env(),
             statement_timeout_ms: 0,
+            idle_in_transaction_timeout_ms: 0,
+            idle_session_timeout_ms: 0,
             max_message_bytes: 16 * 1024 * 1024,
             log_queries: false,
             replication: None,
@@ -506,7 +526,10 @@ impl ServerInner {
             "intervalstyle" => Some("postgres".to_string()),
             "application_name" => Some(String::new()),
             "lock_timeout" => Some("0".to_string()),
-            "idle_in_transaction_session_timeout" => Some("0".to_string()),
+            "idle_in_transaction_session_timeout" => {
+                Some(self.config.idle_in_transaction_timeout_ms.to_string())
+            }
+            "idle_session_timeout" => Some(self.config.idle_session_timeout_ms.to_string()),
             "extra_float_digits" => Some("1".to_string()),
             "transaction_read_only" => Some("off".to_string()),
             "default_transaction_deferrable" => Some("off".to_string()),
@@ -571,6 +594,8 @@ impl ServerInner {
             "default_transaction_read_only",
             "in_hot_standby",
             "integer_datetimes",
+            "idle_in_transaction_session_timeout",
+            "idle_session_timeout",
             "intervalstyle",
             "is_superuser",
             "port",
@@ -1653,6 +1678,18 @@ where
         // startup packet metadata saved at connect time.
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
+        // #318: ALTER ROLE ... SET idle-timeout defaults seed at
+        // login, under any startup-packet value for the same name.
+        for guc in [
+            "idle_in_transaction_session_timeout",
+            "idle_session_timeout",
+        ] {
+            if !state.params.contains_key(guc) {
+                if let Some(v) = engine.role_guc_get(&user, guc) {
+                    state.params.insert(guc.to_string(), v);
+                }
+            }
+        }
         std::sync::Mutex::new(state)
     });
     // R5-4: the registered session now counts against the CONNECTION
@@ -4966,6 +5003,29 @@ fn resolve_statement_timeout(
     }
 }
 
+/// Effective idle timeout (the `idle_in_transaction_session_timeout`
+/// and `idle_session_timeout` GUCs share `statement_timeout`'s
+/// parsing): a session `SET` (including `0` = disabled) wins, then a
+/// `set_config`/role value in the session GUC store, then the server
+/// flag default (`server_default_ms`, 0 = off). `RESET` removes the
+/// session value, falling back to the server default.
+fn resolve_session_timeout_ms(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    name: &str,
+    server_default_ms: u64,
+) -> u64 {
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (guard.params.get(name).cloned(), guard.seq_session_id)
+    };
+    let raw = inner.engine.session_guc_get(sid, name).or(raw);
+    match raw.as_deref().and_then(parse_statement_timeout_value) {
+        Some(ms) => ms,
+        None => server_default_ms,
+    }
+}
+
 /// Rows scanned per chunk by the streaming SELECT path. Bounded and
 /// independent of `copy_chunk_rows`; a batch of encoded DataRows is at
 /// most this many entries, so the bounded channel holds a few MiB.
@@ -5113,7 +5173,14 @@ fn seed_params_from_startup(
             for (n, val) in parse_options_param(v) {
                 apply_startup_param(params, &n, &val);
             }
-        } else if matches!(lower.as_str(), "timezone" | "intervalstyle" | "datestyle") {
+        } else if matches!(
+            lower.as_str(),
+            "timezone"
+                | "intervalstyle"
+                | "datestyle"
+                | "idle_in_transaction_session_timeout"
+                | "idle_session_timeout"
+        ) {
             apply_startup_param(params, &lower, v);
         }
     }
@@ -11462,6 +11529,12 @@ async fn handle_connection(
             socket.get_mut().scanner.authenticated();
         }
         let idle = inner.config.idle_timeout_secs;
+        // Set when an idle timeout expires during the wait below: the
+        // (SQLSTATE, message) of the FATAL error to send before
+        // closing. Closing drops the socket (and with it the session
+        // state), which rolls the transaction back and releases every
+        // lock/staged write exactly as a disconnect does.
+        let mut idle_kill: Option<(&'static str, &'static str)> = None;
         let msg = if awaiting_startup {
             match tokio::time::timeout(STARTUP_TIMEOUT, socket.next()).await {
                 Ok(m) => m,
@@ -11474,13 +11547,67 @@ async fn handle_connection(
             // onto the wire — the asynchronous delivery point.
             // Delivery is suppressed mid-extended-cycle (only
             // after a simple Query or a Sync, see `notify_pump_ok`).
+            //
+            // The same tick enforces `idle_in_transaction_session_timeout`
+            // (25P03, while idle in a transaction block incl. the
+            // failed-transaction state) and `idle_session_timeout`
+            // (57P05, while idle outside one). The timer runs only
+            // here — while waiting for the next frontend message — so
+            // it never fires during a query or COPY (those are
+            // processed before the wait, and any arriving message
+            // restarts the wait). No timer task is spawned: when both
+            // values are 0 (the default) the checks below are two
+            // integer comparisons per tick on a tick that already
+            // exists for notifications.
+            let wait_start = tokio::time::Instant::now();
             let idle_deadline =
                 (idle > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(idle));
+            let session = session_state(&socket.codec().client_info, &inner.engine);
+            let idle_in_tx_ms = resolve_session_timeout_ms(
+                &inner,
+                &session,
+                "idle_in_transaction_session_timeout",
+                inner.config.idle_in_transaction_timeout_ms,
+            );
+            let idle_session_ms = resolve_session_timeout_ms(
+                &inner,
+                &session,
+                "idle_session_timeout",
+                inner.config.idle_session_timeout_ms,
+            );
+            let idle_in_tx_deadline = (idle_in_tx_ms > 0)
+                .then(|| wait_start.checked_add(Duration::from_millis(idle_in_tx_ms)))
+                .flatten();
+            let idle_session_deadline = (idle_session_ms > 0)
+                .then(|| wait_start.checked_add(Duration::from_millis(idle_session_ms)))
+                .flatten();
             loop {
                 match tokio::time::timeout(Duration::from_millis(10), socket.next()).await {
                     Ok(m) => break m,
                     Err(_) => {
-                        if idle_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        let now = tokio::time::Instant::now();
+                        if idle_deadline.is_some_and(|d| now >= d) {
+                            break None;
+                        }
+                        if idle_in_tx_deadline.is_some_and(|d| now >= d)
+                            && matches!(
+                                socket.transaction_status(),
+                                TransactionStatus::Transaction | TransactionStatus::Error
+                            )
+                        {
+                            idle_kill = Some((
+                                "25P03",
+                                "terminating connection due to idle-in-transaction timeout",
+                            ));
+                            break None;
+                        }
+                        if idle_session_deadline.is_some_and(|d| now >= d)
+                            && socket.transaction_status() == TransactionStatus::Idle
+                        {
+                            idle_kill = Some((
+                                "57P05",
+                                "terminating connection due to idle session timeout",
+                            ));
                             break None;
                         }
                         if notify_pump_ok && !pump_pending_notifications(&mut socket, &inner).await
@@ -11491,6 +11618,17 @@ async fn handle_connection(
                 }
             }
         };
+        if let Some((code, message)) = idle_kill {
+            let info = ErrorInfo::new(
+                SEVERITY_FATAL.to_string(),
+                code.to_string(),
+                message.to_string(),
+            );
+            let _ = socket
+                .send(PgWireBackendMessage::ErrorResponse(info.into()))
+                .await;
+            break;
+        }
         let msg = match msg {
             Some(Ok(m)) => m,
             Some(Err(e)) if format!("{e}").contains("exceeds the maximum message size") => {
