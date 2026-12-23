@@ -4892,6 +4892,57 @@ pub fn restore_backup_allow_corrupt(
     restore_backup_inner(src_backup, dest, None, allow_corrupt)
 }
 
+/// Issue #334: refuse a restored tree that fails offline data
+/// verification. A backup whose captured files do not form a clean
+/// data tree (missing generation files, columns shorter than their
+/// checksum sidecars, unequal column lengths, corrupt descriptors)
+/// must never be reported as a successful restore — the manifest
+/// CRCs only prove the backup faithfully contains its (possibly
+/// short) captured bytes, not that those bytes are a complete tree.
+/// Partitions with no checksum sidecar yet are `unprotected`, not
+/// corrupt, and do not fail this check.
+fn verify_restored_tree_clean(dest: &Path) -> OpsResult<()> {
+    let reports = crate::partition::verify_data_dir(dest).map_err(|e| {
+        corrupt(format!(
+            "restored-tree verification could not run on {}: {e}",
+            dest.display()
+        ))
+    })?;
+    let mut bad: Vec<String> = Vec::new();
+    for (part_root, report) in &reports {
+        if report.is_clean() {
+            continue;
+        }
+        let detail = report.corruption().unwrap_or_else(|| {
+            let mut parts: Vec<String> = Vec::new();
+            parts.extend(report.length_issues.iter().cloned());
+            parts.extend(report.wal_issues.iter().cloned());
+            parts.extend(report.meta_issues.iter().cloned());
+            for (col, status) in &report.columns {
+                let label = status.label();
+                if label != "ok" && label != "ok-prefix" {
+                    parts.push(format!("{col}: {label}"));
+                }
+            }
+            if parts.is_empty() {
+                parts.push("fails verify-data".to_string());
+            }
+            parts.join("; ")
+        });
+        bad.push(format!("{}: {detail}", part_root.display()));
+    }
+    if !bad.is_empty() {
+        return Err(corrupt(format!(
+            "restored tree fails verify-data in {} partition(s) ({}); \
+             refusing to report success for a backup that does not \
+             contain a clean, complete data tree",
+            bad.len(),
+            bad.join("; ")
+        )));
+    }
+    Ok(())
+}
+
 /// Restore implementation. `fail_after` is a test hook: when set,
 /// fail with an injected error immediately after copying the file
 /// at that index, to exercise the midway-failure cleanup.
@@ -4982,7 +5033,15 @@ fn restore_backup_inner(
                 return Err(corrupt("injected restore failure (test hook)"));
             }
         }
-        verify_tree(dest, &manifest)
+        verify_tree(dest, &manifest)?;
+        // Issue #334: the copied tree must also pass offline data
+        // verification (verify-data) before success is reported.
+        // Skipped only on the explicit allow-corrupt path, which
+        // already requires the operator to opt into a marked backup.
+        if !allow_corrupt {
+            verify_restored_tree_clean(dest)?;
+        }
+        Ok(())
     })();
     if let Err(e) = result {
         // Remove everything the restore created. The lock guard is
@@ -5498,6 +5557,17 @@ pub fn verify_backup_deep(backup_dir: &Path) -> OpsResult<VerifyReport> {
     let data = scratch_root.join("data");
     let result = (|| -> OpsResult<()> {
         restore_backup(backup_dir, &data)?;
+        // Issue #334: deep verify must also fail a backup whose
+        // restored tree is not a clean data tree (e.g. generation
+        // files never captured), even when the manifest statistics
+        // agree with the short restored scan. (`restore_backup`
+        // already enforces this; the explicit check keeps deep
+        // verify's contract independent of the restore path.)
+        verify_restored_tree_clean(&data).map_err(|e| {
+            corrupt(format!(
+                "deep verify refused: restored tree is not clean: {e}"
+            ))
+        })?;
         let engine = crate::Engine::open(&data)
             .map_err(|e| corrupt(format!("deep verify: cannot open restored tree: {e}")))?;
         if !leaf.tables.is_empty() {
@@ -5961,6 +6031,14 @@ pub fn restore_backup_until_allow_corrupt(
     if let Err(e) = replay {
         cleanup(dest, dest_existed);
         return Err(e);
+    }
+    // Issue #334: the replayed result must pass verify-data before
+    // PITR reports success (same gate as a plain restore).
+    if !allow_corrupt {
+        if let Err(e) = verify_restored_tree_clean(dest) {
+            cleanup(dest, dest_existed);
+            return Err(e);
+        }
     }
     // The tree now reports the recovered position, not the base
     // backup's (the plain restore inside seeded the base seq and

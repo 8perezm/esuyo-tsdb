@@ -867,19 +867,31 @@ pub fn create_snapshot_opts(
     // exclusively through `CURRENT`, so superseded generations are
     // never needed in the copy.
     let mut live_gen_dirs: HashSet<String> = HashSet::new();
-    for f in &files {
-        if f.file_name()
+    for (file, rel, _from_hot) in &file_pairs {
+        if file
+            .file_name()
             .is_some_and(|n| n == crate::partition::CURRENT_FILE)
         {
-            if let Some(part_root) = f.parent() {
-                let storage = crate::partition::resolve_storage_dir(part_root);
-                if let Ok(rel) = storage.strip_prefix(&root) {
-                    let rel_s = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    live_gen_dirs.insert(rel_s);
+            // Issue #334: derive the canonical generation rel from
+            // the CURRENT pointer's own canonical rel (`<date>/<table>`
+            // + generation name), NOT by stripping the hot root from
+            // the resolved storage dir: a partition moved to a warm
+            // tier resolves under the TIER root, so the hot-root strip
+            // silently failed and every gen-* file of a tiered
+            // partition was skipped below as "superseded" — the
+            // backup shipped CURRENT/.layout without their generation
+            // files, restoring short with verify-data corrupt.
+            if let Ok(gen) = fs::read_to_string(file) {
+                let gen = gen.trim();
+                if crate::partition::is_generation_name(gen) {
+                    if let Some(parent) = rel.parent() {
+                        let parent_s = parent
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        live_gen_dirs.insert(format!("{parent_s}/{gen}"));
+                    }
                 }
             }
         }
