@@ -1399,6 +1399,104 @@ fn merge_tail_var_into(
     ));
     let dst_base = std::fs::metadata(&dst_blob_path).map_or(0, |m| m.len());
 
+    // Text-var tail (#360): a dictionary-reference record carries an
+    // ABSOLUTE offset into the SOURCE blob, but the destination blob
+    // is the permuted seal/vacuum body followed by this tail — the
+    // literal a reference names sits at a different offset (or is not
+    // in the copied range at all), so copying the record verbatim
+    // either points at the wrong literal (silent wrong TEXT values)
+    // or at a non-literal / wrong-length span (torn-record
+    // corruption). Expand every reference to its literal record,
+    // exactly like `write_permuted_var_column` does for the body;
+    // literal and NULL spans copy verbatim. Offsets accumulate over
+    // the expanded bytes, blob first then offsets (crash order).
+    if def.is_text_var_column() {
+        let src_blob_len = std::fs::metadata(&src_blob_path).map_or(0, |m| m.len());
+        let mut src_offsets = std::fs::File::open(&src_offsets_path)?;
+        src_offsets.seek(SeekFrom::Start(from as u64 * 8))?;
+        let read_entry = |file: &mut std::fs::File| -> Result<u64> {
+            let mut buf = [0u8; 8];
+            file.read_exact(&mut buf)?;
+            Ok(u64::from_le_bytes(buf))
+        };
+        let mut lo = read_entry(&mut src_offsets)?;
+        let mut src_blob = std::fs::File::open(&src_blob_path)?;
+        let mut dst_blob = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&dst_blob_path)?;
+        let mut cur = dst_base;
+        let mut entries: Vec<u64> = Vec::with_capacity((to - from) as usize);
+        for _ in (from + 1)..=to {
+            let hi = read_entry(&mut src_offsets)?;
+            if hi < lo || hi > src_blob_len {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: text-var tail span {lo}..{hi} out of blob ({} bytes)",
+                    src_offsets_path.display(),
+                    src_blob_len
+                )));
+            }
+            if hi > lo {
+                let span_len = (hi - lo) as usize;
+                let mut span = vec![0u8; span_len];
+                src_blob.seek(SeekFrom::Start(lo))?;
+                src_blob.read_exact(&mut span)?;
+                match crate::types::text_var_ref_parts(&span) {
+                    Some((target, len)) => {
+                        let t = target as usize;
+                        let lit_end = t
+                            .checked_add(1)
+                            .and_then(|s| s.checked_add(len as usize))
+                            .ok_or_else(|| {
+                                Error::CorruptColumnFile(format!(
+                                    "{}: text-var reference target {t} len {len} overflows",
+                                    src_offsets_path.display()
+                                ))
+                            })?;
+                        if lit_end > src_blob_len as usize
+                            || src_blob.seek(SeekFrom::Start(t as u64)).is_err()
+                        {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: text-var reference target {t} len {len} out of blob",
+                                src_offsets_path.display()
+                            )));
+                        }
+                        let mut lit = vec![0u8; lit_end - t];
+                        src_blob.read_exact(&mut lit)?;
+                        if lit.first() != Some(&crate::types::TEXT_VAR_TAG) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: text-var reference target {t} is not a literal record",
+                                src_offsets_path.display()
+                            )));
+                        }
+                        dst_blob.write_all(&lit)?;
+                        cur += lit.len() as u64;
+                    }
+                    None => {
+                        dst_blob.write_all(&span)?;
+                        cur += span.len() as u64;
+                    }
+                }
+            }
+            entries.push(cur);
+            lo = hi;
+        }
+        dst_blob.flush()?;
+        dst_blob.sync_all()?;
+        drop(dst_blob);
+        let dst_offsets = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&dst_offsets_path)?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, dst_offsets.try_clone()?);
+        for entry in &entries {
+            out.write_all(&entry.to_le_bytes())?;
+        }
+        out.flush()?;
+        dst_offsets.sync_all()?;
+        return Ok(());
+    }
+
     // Source offsets for rows [from, to]: entries from..=to.
     let mut src_offsets = std::fs::File::open(&src_offsets_path)?;
     src_offsets.seek(SeekFrom::Start(from as u64 * 8))?;
@@ -1577,6 +1675,61 @@ fn validate_sealed_generation(
     Ok(())
 }
 
+/// True when the raw timestamp tail in `path` (rows `[body_rows, total)`)
+/// continues the sealed body's non-decreasing order: internally
+/// non-decreasing and its first value >= the body's last value. The
+/// sealed body itself is sorted by the slice-triviality caller (at most
+/// one non-empty parted slice, per-slice ts order), so body+tail is
+/// globally sorted iff this holds. Any doubt (missing/short/non-multiple
+/// file, unreadable tail) is conservative `false` — a missing claim only
+/// loses the fast path, a false claim makes queries miss rows.
+pub(crate) fn ts_tail_continues_sorted(path: &Path, body_rows: usize) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return body_rows == 0;
+    };
+    if meta.len() % 8 != 0 {
+        return false;
+    }
+    let total = (meta.len() / 8) as usize;
+    if total < body_rows {
+        return false;
+    }
+    if total == body_rows {
+        return true;
+    }
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut prev: Option<i64> = None;
+    if body_rows > 0 {
+        if f.seek(SeekFrom::Start((body_rows as u64 - 1) * 8)).is_err() {
+            return false;
+        }
+        let mut b = [0u8; 8];
+        if f.read_exact(&mut b).is_err() {
+            return false;
+        }
+        prev = Some(i64::from_le_bytes(b));
+        if f.seek(SeekFrom::Start(body_rows as u64 * 8)).is_err() {
+            return false;
+        }
+    }
+    let mut buf = [0u8; 8];
+    for _ in body_rows..total {
+        if f.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let v = i64::from_le_bytes(buf);
+        if prev.is_some_and(|p| p > v) {
+            return false;
+        }
+        prev = Some(v);
+    }
+    true
+}
+
 /// Short publish of a built generation: optional late-row tail merge,
 /// atomic `CURRENT` flip, descriptor writes and old-generation cleanup.
 /// Callers must hold the partition's commit guard so no writer is live.
@@ -1641,8 +1794,22 @@ pub(crate) fn publish_built_generation(
     }
     let mut flags = attributes::read_attrs(root).unwrap_or_default();
     if let Some(def) = ts_def {
+        // Certify `sorted` over the PUBLISHED generation (body + every
+        // merged tail row, bulk-merged by the caller before this
+        // publish as well as the `tail` merged above), read from
+        // `gen_dir` AFTER the rename: slice-triviality
+        // (`non_empty_slices <= 1`) only proves the sealed body, so an
+        // out-of-order tail row would otherwise publish a false
+        // `sorted ts 1` claim (issue #361; fix/text-var-360's attempt
+        // at this site reads `built.tmp_dir` after renaming it away
+        // and always writes 0 — #372). The body is sorted by the
+        // per-slice order when at most one slice is non-empty, so
+        // body+tail is sorted iff the tail continues it
+        // (`ts_tail_continues_sorted`); any doubt stays false.
         let non_empty_slices = built.offsets.windows(2).filter(|w| w[1] > w[0]).count();
-        flags.insert(def.name.clone(), non_empty_slices <= 1);
+        let sorted = non_empty_slices <= 1
+            && ts_tail_continues_sorted(&gen_dir.join(&def.name), built.body_rows);
+        flags.insert(def.name.clone(), sorted);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
     desc.write_atomic(root)?;
@@ -1998,6 +2165,140 @@ mod tests {
         );
     }
 
+    /// Regression (#360): the bg-seal/vacuum tail merge copied
+    /// text-var dictionary-reference records verbatim into the built
+    /// generation, whose blob layout differs from the source — the
+    /// absolute target then named the wrong literal (silent wrong
+    /// TEXT values) or a non-exact span (torn-record corruption).
+    /// The tail merge must expand references against the SOURCE
+    /// blob. N = the 4 tail rows plus 1 corrupt-tail refusal case.
+    #[test]
+    fn merge_tail_expands_text_var_references() {
+        let def = ColumnDef {
+            name: "tag".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        };
+        assert!(def.is_text_var_column());
+        let schema = [def];
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::create_dir_all(&dst).expect("mkdir dst");
+
+        // Source rows: lit t11, lit t12, lit t9, ref(0,3)->t11,
+        // lit t0, NULL, ref(20,2)->t0 (points into the tail itself).
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in ["t11", "t12", "t9"] {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        crate::types::text_var_encode_ref(0, 3, &mut blob);
+        offsets.push(blob.len() as u64);
+        crate::types::text_var_encode(Some("t0"), &mut blob);
+        offsets.push(blob.len() as u64);
+        offsets.push(blob.len() as u64); // NULL row
+        let t0_at = offsets[4] as u32;
+        crate::types::text_var_encode_ref(t0_at, 2, &mut blob);
+        offsets.push(blob.len() as u64);
+        write_col(
+            &src,
+            "tag",
+            &offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(&src, &crate::types::var_blob_file_name("tag"), &blob);
+
+        // Built body: permuted literals t9, t11, t12 (11 bytes).
+        let mut dst_blob: Vec<u8> = Vec::new();
+        for v in ["t9", "t11", "t12"] {
+            crate::types::text_var_encode(Some(v), &mut dst_blob);
+        }
+        let dst_offsets: Vec<u64> = vec![0, 3, 7, 11];
+        write_col(
+            &dst,
+            "tag",
+            &dst_offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(&dst, &crate::types::var_blob_file_name("tag"), &dst_blob);
+
+        merge_tail_into(&src, &dst, &schema, 3, 7).expect("tail merge");
+        let raw_offsets = std::fs::read(dst.join("tag")).expect("dst offsets");
+        let new_offsets: Vec<u64> = raw_offsets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        let new_blob =
+            std::fs::read(dst.join(crate::types::var_blob_file_name("tag"))).expect("dst blob");
+        assert_eq!(
+            crate::types::text_var_pair_first_bad_row(&new_offsets, &new_blob),
+            None,
+            "merged pair must validate (offsets={new_offsets:?}, blob={new_blob:?})"
+        );
+        let got: Vec<Option<String>> = (0..7)
+            .map(|i| {
+                let span = &new_blob[new_offsets[i] as usize..new_offsets[i + 1] as usize];
+                crate::types::text_var_decode_at(span, &new_blob).expect("decode")
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("t9".to_string()),
+                Some("t11".to_string()),
+                Some("t12".to_string()),
+                Some("t11".to_string()),
+                Some("t0".to_string()),
+                None,
+                Some("t0".to_string()),
+            ],
+            "tail values must survive the merge byte-exact"
+        );
+
+        // Negative case: a tail reference past the source blob is a
+        // loud refusal, never a verbatim copy.
+        let bad_src = root.path().join("badsrc");
+        let bad_dst = root.path().join("baddst");
+        std::fs::create_dir_all(&bad_src).expect("mkdir badsrc");
+        std::fs::create_dir_all(&bad_dst).expect("mkdir baddst");
+        let mut bad_blob: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("aa"), &mut bad_blob);
+        crate::types::text_var_encode_ref(999, 2, &mut bad_blob);
+        let bad_offsets: Vec<u64> = vec![0, 3, bad_blob.len() as u64];
+        write_col(
+            &bad_src,
+            "tag",
+            &bad_offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(
+            &bad_src,
+            &crate::types::var_blob_file_name("tag"),
+            &bad_blob,
+        );
+        write_col(&bad_dst, "tag", &0u64.to_le_bytes());
+        write_col(&bad_dst, &crate::types::var_blob_file_name("tag"), &[]);
+        let err = merge_tail_into(&bad_src, &bad_dst, &schema, 1, 2)
+            .expect_err("out-of-blob reference must refuse");
+        assert!(
+            err.to_string().contains("out of blob"),
+            "refusal must name the cause: {err}"
+        );
+    }
+
     /// Regression (disk-corruption): a background seal build whose
     /// temp generation lost already-written column files mid-build
     /// (runtime generation cleanup deleting `.seal-tmp-*` under the
@@ -2086,6 +2387,126 @@ mod tests {
             6 * 8,
             "var-numeric offsets hold rows+1 entries"
         );
+    }
+
+    /// Issue #361 (remaining-producer side): the torn-publish heal in
+    /// bg_seal certifies `sorted` from the live parted offsets; with a
+    /// post-seal tail present it must also cover the tail bytes via
+    /// `ts_tail_continues_sorted`. (The publish-site certification in
+    /// `publish_built_generation` uses the same predicate.) Direct
+    /// cases for the tail predicate:
+    /// boundary descent, internal tail descent, in-order tail, no tail,
+    /// and doubt (short file) all behave conservatively.
+    #[test]
+    fn ts_tail_continues_sorted_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ts");
+        let case = |vals: &[i64], body_rows: usize| {
+            write_col(dir.path(), "ts", &le_i64(vals));
+            ts_tail_continues_sorted(&path, body_rows)
+        };
+        // Body [1000,2000,3000], tail first value below body last.
+        assert!(!case(&[1000, 2000, 3000, 500], 3));
+        // In-order tail keeps the claim available.
+        assert!(case(&[1000, 2000, 3000, 3000, 4000], 3));
+        // Tail internally descending after a valid boundary.
+        assert!(!case(&[1000, 3000, 4000, 3500], 1));
+        // No tail: trivially continues.
+        assert!(case(&[1000, 2000, 3000], 3));
+        assert!(case(&[], 0));
+        // Doubt: claimed body longer than the file.
+        assert!(!case(&[1000, 2000], 3));
+        // Empty body with an unsorted tail segment.
+        assert!(!case(&[3000, 1000], 0));
+        assert!(case(&[1000, 3000], 0));
+    }
+
+    /// Issue #361: rows appended after the build fence are merged as a
+    /// physical tail by `publish_built_generation` (explicit `tail` or
+    /// the earlier bulk merge in bg-seal). The published `.attrs`
+    /// sorted claim must cover body + tail: an out-of-order tail row
+    /// (ts below the sealed body's last ts) must publish
+    /// `sorted ts 0`, an in-order tail must publish `sorted ts 1`
+    /// (both directions certified, #372). A false `1` makes offline
+    /// verify flag the server's own tree and lets live queries
+    /// trusting the claim (binary-search range scans, as-of/window
+    /// joins) miss or invent rows.
+    #[test]
+    fn publish_tail_merge_recomputes_sorted_claim_over_body_and_tail() {
+        // (tail_ts, bulk_merge_before_publish, want_sorted)
+        let cases: [(i64, bool, bool); 3] =
+            [(500, false, false), (500, true, false), (4000, false, true)];
+        for (case, &(tail_ts, bulk, want_sorted)) in cases.iter().enumerate() {
+            let schema = [
+                ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+                ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+                ColumnDef::new("px", ColumnType::Float).unwrap(),
+            ];
+            let root = tempfile::tempdir().expect("tempdir");
+            let part = root.path().join("2026.01.01").join("t");
+            std::fs::create_dir_all(&part).expect("mkdir");
+            // One symbol only: the sealed body is a single slice, so the
+            // slice-triviality rule alone would claim sorted=true.
+            write_col(&part, "ts", &le_i64(&[3000, 1000, 2000]));
+            write_col(&part, "sym", &le_u32(&[0, 0, 0]));
+            write_col(&part, "px", &le_f64(&[3.0, 1.0, 2.0]));
+
+            let built = build_sealed_generation(&part, &schema, "sym", 3, false).expect("build");
+            // Late append lands in the live generation after the fence.
+            {
+                use std::io::Write as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.append(true).write(true);
+                for (name, bytes) in [
+                    ("ts", le_i64(&[tail_ts])),
+                    ("sym", le_u32(&[0])),
+                    ("px", le_f64(&[9.0])),
+                ] {
+                    let mut f = opts.open(part.join(name)).expect("open tail");
+                    f.write_all(&bytes).expect("append tail");
+                }
+            }
+            let tail_arg = if bulk {
+                merge_tail(&built, &schema, 3, 4).expect("bulk tail merge");
+                None
+            } else {
+                Some((3usize, 4usize))
+            };
+            publish_built_generation(&part, &schema, "sym", built, tail_arg, false)
+                .expect("publish");
+
+            let storage = resolve_storage_dir(&part);
+            let ts_bytes = std::fs::read(storage.join("ts")).expect("published ts");
+            let ts: Vec<i64> = ts_bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
+                .collect();
+            assert_eq!(ts, vec![1000, 2000, 3000, tail_ts], "case {case}");
+            let recorded = attributes::read_attrs(&part)
+                .and_then(|f| f.get("ts").copied())
+                .expect("sorted flag recorded");
+            assert_eq!(
+                recorded,
+                attributes::is_sorted(&ts),
+                "case {case}: .attrs sorted claim must be true of the published \
+                 body+tail bytes (ts={ts:?})"
+            );
+            assert_eq!(recorded, want_sorted, "case {case}");
+            let date = Date::parse("2026.01.01").expect("date");
+            let partition = crate::partition::Partition::new(
+                part.clone(),
+                date,
+                "t".to_string(),
+                schema.to_vec(),
+            );
+            assert_eq!(
+                partition.sorted_attr("ts").expect("sorted_attr"),
+                want_sorted,
+                "case {case}: live sorted_attr must not claim a false sorted column"
+            );
+        }
     }
 
     #[test]

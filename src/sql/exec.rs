@@ -2470,19 +2470,32 @@ fn raft_post_append_auto_seal(
     raft_seal_targets_now(engine, handle, newest, &[], cancel)
 }
 
-/// Wait for every in-flight background partition-shape publish
-/// (seal and vacuum) on this engine's data root to settle.
+/// Wait for the background partition-shape publishes (seal and
+/// vacuum) in flight at call time on this engine's data root to
+/// settle (#366, the replicated form of #348).
 ///
 /// Must be called WITHOUT holding `commit_guard` (a publish needs
 /// that guard) and BEFORE revalidating a statement's layout-dependent
-/// plan under the transport write gate / repl write lock. Once all
-/// pending publishes have settled, newly logged layout records
-/// cannot apply while the caller holds the same gate/lock, so the
-/// recheck that follows remains valid through the log write.
+/// plan under the transport write gate / repl write lock. The
+/// snapshot form (`wait_inflight_settled`) gathers the in-flight set
+/// once: a seal/vacuum scheduled *while waiting* (a continuous
+/// rollover stream on the leader) cannot extend the wait and starve
+/// the write gate, which is exactly the `wait_all_settled` re-gather
+/// loop #348 removed from standalone DELETE/UPDATE. Determinism is
+/// preserved by the recheck every caller runs immediately after
+/// this wait (`recheck()` / `validate_captured_records`): a publish
+/// that lands after the snapshot but before the recheck changed the
+/// generation/layout the plan was computed against, so the recheck
+/// aborts the statement pre-log with a retryable `SchemaChanged` —
+/// nothing is logged, so no node can apply a record against a
+/// layout the others did not see. Publishes of jobs scheduled after
+/// the snapshot that have not landed by the recheck are fenced the
+/// same way on the apply side (the record's layout descriptor is
+/// checked at apply, before any position is written).
 fn wait_layout_settled(engine: &crate::Engine) {
     if let Some(root) = engine.root() {
-        crate::bg_seal::wait_all_settled(root);
-        crate::bg_vacuum::wait_all_settled(root);
+        crate::bg_seal::wait_inflight_settled(root);
+        crate::bg_vacuum::wait_inflight_settled(root);
     }
 }
 
@@ -62417,6 +62430,189 @@ mod tests {
         assert!(
             !crate::sql::keyed::capture_active(),
             "capture frame consumed"
+        );
+    }
+
+    /// #366 mechanism (replicated leader): a DELETE whose commit-time
+    /// layout settle snapshot contains seal A must complete (or lose
+    /// the layout recheck with a retryable SchemaChanged) while seal
+    /// B — scheduled after the snapshot was gathered and held at
+    /// publish — is still parked. On the pre-fix code the commit wait
+    /// is `wait_all_settled`, which re-gathers B and stays blocked
+    /// behind the held B until the stream is released, so the recv
+    /// below times out. The test calls the commit wait directly on
+    /// a thread and parks it at its snapshot gather, so the window
+    /// is deterministic; a real replicated DELETE then runs after
+    /// the stream is released and its exact result is asserted.
+    /// N: one wait invocation examined, plus exact DELETE counts.
+    #[test]
+    fn replicated_delete_settle_snapshot_ignores_later_held_seal_366() {
+        use std::sync::mpsc;
+        let _serial = crate::bg_seal::serial366_lock();
+
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute(
+                "CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        // Newer partitions first (descending), so no rollover
+        // auto-seal fires while seeding: day12 (20 rows, seal B's
+        // partition), day11 (20 rows, seal A's partition), then
+        // day10 (100 rows, the DELETE target; id=1 is the victim).
+        for (base, day) in [(300_000i64, "2026-12-12"), (200_000i64, "2026-12-11")] {
+            let mut vals = String::new();
+            for i in 0..20i64 {
+                if !vals.is_empty() {
+                    vals.push(',');
+                }
+                vals.push_str(&format!(
+                    "({base_i},'{day}T10:00:00','MSFT',1.0)",
+                    base_i = base + i
+                ));
+            }
+            engine
+                .execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed newer day");
+        }
+        {
+            let mut vals = String::new();
+            for i in 1..=100i64 {
+                if !vals.is_empty() {
+                    vals.push(',');
+                }
+                vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+            }
+            engine
+                .execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("day10");
+        }
+        let handle = engine.lookup_table("t").expect("handle");
+        // Seal A sits on the DELETE's own partition (day10): its
+        // publish after the commit snapshot deterministically trips
+        // the layout recheck (SchemaChanged), so the statement
+        // completes at the recheck instead of reaching its own
+        // inline marker-apply (whose snapshot would legitimately
+        // include the held B).
+        let d11 = crate::types::Date::new(2026, 12, 11).expect("d11");
+        let d12 = crate::types::Date::new(2026, 12, 12).expect("d12");
+        let part11 = root.join("2026.12.11").join("t");
+        let part12 = root.join("2026.12.12").join("t");
+
+        // Deterministic choreography (no scan-duration timing):
+        // call `wait_layout_settled` itself — the exact replicated
+        // commit wait #366 changes — on a thread. Seal C (day12) is
+        // parked before build; the wait's seal snapshot gathers {C}
+        // and parks in the gather checkpoint; seal D (day11) is then
+        // scheduled and held at publish (queued behind C on the
+        // single bg-seal worker). Releasing the gather and C must
+        // let the wait return while D is still held: the snapshot
+        // form never re-gathers. On the pre-fix code the same wait
+        // is `wait_all_settled`, which re-gathers the held D and
+        // stays blocked behind it until the stream is released.
+        // Collect every flag first and release everything before
+        // asserting, so a failure cannot wedge the next test.
+        crate::bg_seal::set_gather_park_for_root(Some(&root));
+        crate::bg_seal::set_pause_for_root(1, Some(&part12));
+        crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d12).expect("schedule seal C");
+        let a_parked = crate::bg_seal::wait_pause(1, Duration::from_secs(15));
+        let (tx, rx) = mpsc::channel::<String>();
+        let eng = Arc::clone(&engine);
+        let t0 = std::time::Instant::now();
+        let del = std::thread::spawn(move || {
+            super::wait_layout_settled(&eng);
+            let _ = tx.send("returned".to_string());
+        });
+        let gathered1 = crate::bg_seal::wait_gather_count(1, Duration::from_secs(20));
+        // Snapshot = {C}: schedule D held at publish behind C.
+        crate::bg_seal::set_hold_stream_for_root(true, Some(&part11));
+        crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d11).expect("schedule seal D");
+        // Release the gather and C: C publishes and settles, then D
+        // builds and parks held at publish.
+        crate::bg_seal::release_gather_park();
+        crate::bg_seal::release_pause();
+        for _ in 0..6 {
+            crate::bg_seal::release_gather_park();
+        }
+        let b_parked = crate::bg_seal::wait_pause(3, Duration::from_secs(20));
+        eprintln!(
+            "REPL366_LEADER gathered1={gathered1} c_parked={a_parked} t={:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+        let gathered2 = gathered1;
+
+        // The DELETE must now finish — ok, or SchemaChanged from the
+        // layout recheck after A's publish — while B is still held.
+        let first = rx.recv_timeout(Duration::from_secs(6)).ok();
+        let secs = t0.elapsed().as_secs_f64();
+        // Release the stream before asserting so a failure cannot wedge.
+        crate::bg_seal::set_hold_stream_for_root(false, Some(&part11));
+        crate::bg_seal::release_pause();
+        let joined = del.join();
+        assert!(
+            gathered1,
+            "statement-start snapshot gather never reached (N=1)"
+        );
+        assert!(a_parked, "seal A never parked");
+        assert!(
+            gathered2,
+            "commit settle snapshot gather never reached (N=1 DELETE)"
+        );
+        assert!(b_parked, "seal B never parked at publish");
+        assert!(joined.is_ok(), "DELETE thread panicked");
+        assert!(
+            first.is_some(),
+            "DELETE blocked behind held seal B scheduled after its \
+             commit snapshot (#366 unbounded re-gather; N=1 DELETE, \
+             {secs:.2}s elapsed)"
+        );
+        let first = first.expect("checked above");
+        assert_eq!(first, "returned", "wait_layout_settled outcome");
+        assert!(
+            crate::bg_seal::wait_for_seal(&part12, d12, Duration::from_secs(20)),
+            "seal C never settled after release"
+        );
+        // Retry through the recheck race, as a client would.
+        let mut rows = 0u64;
+        for _ in 0..30 {
+            match engine.execute("DELETE FROM t WHERE id = 1") {
+                Ok(QueryResult::Command { rows_affected, .. }) => {
+                    rows = rows_affected;
+                    break;
+                }
+                Ok(_) => panic!("unexpected DELETE result shape"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        let id1 = match engine
+            .execute("SELECT COUNT(*) FROM t WHERE id = 1")
+            .expect("count id1")
+        {
+            QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+                Some(crate::Value::Long(n)) => *n,
+                other => panic!("count id1 shape: {other:?}"),
+            },
+            other => panic!("count id1 result: {other:?}"),
+        };
+        let total = match engine
+            .execute("SELECT COUNT(*) FROM t")
+            .expect("count total")
+        {
+            QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+                Some(crate::Value::Long(n)) => *n,
+                other => panic!("count total shape: {other:?}"),
+            },
+            other => panic!("count total result: {other:?}"),
+        };
+        println!(
+            "REPL366_LEADER first={first} retry_rows={rows} id1={id1} total={total} secs={secs:.2} N=1"
+        );
+        assert_eq!(id1, 0, "row id=1 deleted after retry");
+        assert_eq!(
+            total, 139,
+            "exact row count after DELETE (100 + 20 + 20 - 1)"
         );
     }
 }
