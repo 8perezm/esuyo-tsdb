@@ -665,9 +665,11 @@ impl crate::Engine {
     ) -> Result<u64> {
         let _commit = handle.commit_guard();
         let visible = handle.row_count_for_date(date)? as u64;
-        let part_root = self.tx_partition_root(handle.name(), date).ok_or_else(|| {
-            Error::Repl("segment allocation on a disk table without a root".into())
-        })?;
+        let part_root = self
+            .tx_partition_root(handle.name(), date)?
+            .ok_or_else(|| {
+                Error::Repl("segment allocation on a disk table without a root".into())
+            })?;
         std::fs::create_dir_all(&part_root)?;
         self.seg_start_write(&part_root, txid, visible)?;
         {
@@ -695,13 +697,15 @@ impl crate::Engine {
         }
     }
 
-    fn tx_partition_root(&self, table: &str, date: Date) -> Option<PathBuf> {
-        let root = self.root()?;
+    fn tx_partition_root(&self, table: &str, date: Date) -> Result<Option<PathBuf>> {
+        let Some(root) = self.root() else {
+            return Ok(None);
+        };
         let date_root = match self.tier_registry() {
             Some(tiers) => tiers.date_root(date),
             None => crate::tiering::date_root_on_disk(root, date),
-        };
-        Some(date_root.join(table))
+        }?;
+        Ok(Some(date_root.join(table)))
     }
 
     // -----------------------------------------------------------------------
@@ -1162,7 +1166,7 @@ impl crate::Engine {
         prior_rows: u64,
     ) -> Result<()> {
         let part_root = self
-            .tx_partition_root(handle.name(), date)
+            .tx_partition_root(handle.name(), date)?
             .ok_or_else(|| Error::Repl("tx landing on a disk table without a root".into()))?;
         match part.placement {
             TxPlacement::InPlace => {
@@ -1490,7 +1494,7 @@ impl crate::Engine {
     ) -> Result<bool> {
         for part in partitions {
             let end = part.start_row.saturating_add(part.row_count);
-            let Some(part_root) = self.tx_partition_root(handle.name(), part.date) else {
+            let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? else {
                 return Ok(false);
             };
             let storage = partition::resolve_storage_dir(&part_root);
@@ -1521,7 +1525,7 @@ impl crate::Engine {
     }
 
     fn delete_staging_files_for(&self, handle: &TableHandle, txid: u64, date: Date) {
-        if let Some(root) = self.tx_partition_root(handle.name(), date) {
+        if let Ok(Some(root)) = self.tx_partition_root(handle.name(), date) {
             partition::delete_tx_staging_in_partition(&root, txid);
         }
     }
@@ -1574,7 +1578,7 @@ impl crate::Engine {
                 let date_root = match self.tier_registry() {
                     Some(tiers) => tiers.date_root(*date),
                     None => crate::tiering::date_root_on_disk(root, *date),
-                };
+                }?;
                 let part_root = date_root.join(&table);
                 partition::delete_tx_staging_in_partition(&part_root, txid);
             }
@@ -1829,7 +1833,7 @@ impl crate::Engine {
                         // owns this partition: flip-replacing them
                         // would lose those rows.
                         let part_root = self
-                            .tx_partition_root(handle.name(), part.date)
+                            .tx_partition_root(handle.name(), part.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx commit on a disk table without a root".into())
                             })?;
@@ -1856,7 +1860,7 @@ impl crate::Engine {
                     }
                     if !is_mem && part.placement == TxPlacement::Segment {
                         let part_root = self
-                            .tx_partition_root(handle.name(), part.date)
+                            .tx_partition_root(handle.name(), part.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx commit on a disk table without a root".into())
                             })?;
@@ -1984,7 +1988,7 @@ impl crate::Engine {
                         }
                         (false, TxPlacement::Segment) => {
                             let part_root = self
-                                .tx_partition_root(handle.name(), part.date)
+                                .tx_partition_root(handle.name(), part.date)?
                                 .ok_or_else(|| {
                                     Error::Repl("tx commit on a disk table without a root".into())
                                 })?;
@@ -2138,7 +2142,7 @@ impl crate::Engine {
                         }
                         (false, TxPlacement::NewPartition) => {
                             let part_root = self
-                                .tx_partition_root(handle.name(), part.date)
+                                .tx_partition_root(handle.name(), part.date)?
                                 .ok_or_else(|| {
                                     Error::Repl("tx commit on a disk table without a root".into())
                                 })?;
@@ -2303,7 +2307,7 @@ impl crate::Engine {
         };
         if !handle.is_in_memory() {
             for part in partitions {
-                let Some(part_root) = self.tx_partition_root(handle.name(), part.date) else {
+                let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? else {
                     continue;
                 };
                 partition::sync_live_partition(&part_root, handle.schema())?;
@@ -2341,7 +2345,7 @@ impl crate::Engine {
             match t.placement {
                 TxPlacement::Segment => {
                     let part_root =
-                        self.tx_partition_root(handle.name(), t.date)
+                        self.tx_partition_root(handle.name(), t.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx rollback on a disk table without a root".into())
                             })?;
@@ -2399,7 +2403,7 @@ impl crate::Engine {
                 }
                 TxPlacement::NewPartition => {
                     let part_root =
-                        self.tx_partition_root(handle.name(), t.date)
+                        self.tx_partition_root(handle.name(), t.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx rollback on a disk table without a root".into())
                             })?;

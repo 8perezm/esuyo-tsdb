@@ -1314,7 +1314,7 @@ impl Database {
                 }
                 let date_name = entry.file_name().to_string_lossy().into_owned();
                 let is_live_root = crate::types::Date::parse(&date_name)
-                    .map(|d| self.tiers.tier_root_of_date(d) == root)
+                    .map(|d| matches!(self.tiers.tier_root_of_date(d), Ok(r) if r == *root))
                     .unwrap_or(false);
                 match by_date.get(&date_name) {
                     None => {
@@ -1325,9 +1325,9 @@ impl Database {
                         // the lexicographically smaller path (stable).
                         let existing_is_live = crate::types::Date::parse(&date_name)
                             .map(|d| {
-                                existing
-                                    .parent()
-                                    .is_some_and(|p| p == self.tiers.tier_root_of_date(d).as_path())
+                                existing.parent().is_some_and(|p| {
+                                    matches!(self.tiers.tier_root_of_date(d), Ok(r) if p == r.as_path())
+                                })
                             })
                             .unwrap_or(false);
                         if is_live_root && !existing_is_live {
@@ -1453,7 +1453,7 @@ impl Database {
         // Fence resolve + truncate (#250): a concurrent MOVE must
         // not switch/delete the source tree mid-recovery.
         let _tier_guard = self.tiers.begin_write(date)?;
-        let path = self.tiers.date_root(date).join(table);
+        let path = self.tiers.date_root(date)?.join(table);
         if !path.is_dir() {
             return Ok(RecoveryReport {
                 path,

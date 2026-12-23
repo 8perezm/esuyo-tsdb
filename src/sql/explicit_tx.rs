@@ -2240,7 +2240,7 @@ impl crate::Engine {
                     let date_root = match handle.tier_registry() {
                         Some(tiers) => tiers.date_root(date),
                         None => crate::tiering::date_root_on_disk(root, date),
-                    };
+                    }?;
                     let part_root = date_root.join(handle.name());
                     if !part_root.is_dir() {
                         return Err(Error::TierUnavailable(format!(
@@ -2282,7 +2282,7 @@ impl crate::Engine {
                     let date_root = match handle.tier_registry() {
                         Some(tiers) => tiers.date_root(date),
                         None => crate::tiering::date_root_on_disk(root, date),
-                    };
+                    }?;
                     let part_root = date_root.join(handle.name());
                     if !part_root.is_dir() {
                         return Err(Error::TierUnavailable(format!(

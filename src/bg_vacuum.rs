@@ -374,7 +374,7 @@ fn schedule_handle_inner(
         }
         None => None,
     };
-    let root = table.partition_path_bg(date);
+    let root = table.partition_path_bg(date)?;
     let fence = crate::vacuum::vacuum_fence_of(&root, handle.schema(), handle.schema_version())?;
     schedule(
         Arc::clone(&handle),
@@ -508,7 +508,10 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
+                    let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+                        return None;
+                    };
+                    let part = date_dir.join(table);
                     state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
                 })
                 .filter(|sig| !signal_done(sig))
@@ -540,7 +543,10 @@ pub fn wait_pending_vacuum_cancellable(
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
+                    let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+                        return None;
+                    };
+                    let part = date_dir.join(table);
                     let slot = state.slots.get(&(part, *date))?;
                     (slot.vacuum > 0).then(|| Arc::clone(&slot.done))
                 })
