@@ -69,10 +69,13 @@ WHERE ts >= '2026-03-02' AND ts < '2026-03-03'
 SAMPLE BY 15m FILL(PREV) ORDER BY ts, sym;
 ```
 
-`FILL(LINEAR)` interpolates averages correctly, but **rounds interpolated
-`count(*)` values to integers** (a gap between counts 1 and 2 renders as
-2, not 1.5). Fill ranges follow each symbol's
-first/last *observed* bucket inside the `WHERE` filter.
+`FILL(LINEAR)` interpolates averages correctly, and **truncates
+interpolated integer values toward zero** — integer aggregates
+(`count(*)`, and `sum`/`min`/`max`/`first`/`last` over integer
+columns) keep their integer type in filled buckets too (a gap
+between counts 1 and 2 renders as 1, not 1.5). Fill ranges follow
+each symbol's first/last *observed* bucket inside the `WHERE`
+filter.
 
 ## 3. Latest values (LATEST ON)
 
