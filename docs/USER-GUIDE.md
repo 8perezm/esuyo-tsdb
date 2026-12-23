@@ -1997,19 +1997,19 @@ timestamp may only appear bare or inside aggregates; the usual
 aggregates (`avg`, `count`, `sum`, `min`, `max`, …) go in the select
 list.
 
-**`first()`/`last()` visit order.** Within a bucket, `first(x)` and
-`last(x)` return the first/last value in *scan (storage) visit
-order*, not timestamp order — so when storage order differs from
-timestamp order, `first(ts)` is not necessarily the bucket's
-earliest timestamp. The plain `SAMPLE BY` shape is internally
-consistent (it has always answered this way, and every execution
-kernel for the plain shape preserves it bit-for-bit), but an
-equivalently-shaped query forced onto a different kernel — say by
-adding a tautological `WHERE`, or an extra aggregate — may visit
-rows in a different order and answer `first`/`last` from the other
-end. If you need timestamp-ordered first/last, aggregate with
-`min`/`max` over the timestamp, or sort before aggregating,
-instead of relying on `first`/`last` here.
+**`first()`/`last()` order.** When the source has a designated
+timestamp column, `first(x)` and `last(x)` in `SAMPLE BY` and
+`GROUP BY` return the value of `x` at the bucket's earliest /
+latest timestamp — so `first(px)` / `last(px)` are the OHLC open
+and close even after out-of-order ingest, and `first(ts)` /
+`last(ts)` equal `min(ts)` / `max(ts)`. Ties at equal timestamps
+are broken by storage order: `first` takes the earliest-stored
+row, `last` the latest-stored (the same `(time, storage order)`
+rule `WINDOW JOIN` documents). NULL values of `x` are skipped, as
+before. Every execution kernel answers this way, so adding a
+tautological `WHERE` or an extra aggregate cannot change the
+result. Over a source with no designated timestamp (a join or a
+derived result), `first`/`last` keep storage order.
 
 ### FILL — emitting empty buckets
 
