@@ -1287,7 +1287,15 @@ impl crate::Engine {
             let m = meta.get(key).ok_or_else(|| {
                 Error::TypeError("internal: shadow table without metadata".to_string())
             })?;
-            let real = self.lookup_table_real(key)?;
+            // #364: a DROP/RENAME under an open shadow block is the
+            // same retryable 40001 conflict, not 42P01.
+            let real = self.lookup_table_real(key).map_err(|e| match e {
+                Error::TableNotFound(_) => Error::SchemaChanged(format!(
+                    "table {key:?} was dropped or renamed since this \
+                     transaction began; whole transaction discarded — retry"
+                )),
+                other => other,
+            })?;
             if !Arc::ptr_eq(&real, &m.base_handle) {
                 return Err(Error::SchemaChanged(format!(
                     "table {key:?} changed schema or was replaced since this \
@@ -2163,7 +2171,22 @@ impl crate::Engine {
         }
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let handle = self.lookup_table(&key)?;
+            // #364: a table dropped/renamed by another session since
+            // this transaction modified it is a retryable schema
+            // conflict at COMMIT (40001), not an undefined-table
+            // reference (42P01) — same code as the touched-table and
+            // staged-rows paths. 42P01 is for a statement naming a
+            // table that does not exist; here it existed when the
+            // transaction staged its work, so the whole transaction
+            // is discarded and the client may retry after re-staging.
+            let handle = self.lookup_table(&key).map_err(|e| match e {
+                Error::TableNotFound(_) => Error::SchemaChanged(format!(
+                    "table {key:?} was dropped or renamed since it was \
+                     modified in this transaction; whole transaction \
+                     discarded — retry after re-staging"
+                )),
+                other => other,
+            })?;
             if handle.is_in_memory() {
                 return Err(Error::TypeError(format!(
                     "internal: disk DML commit for in-memory table {key:?}"
@@ -2921,7 +2944,17 @@ impl crate::Engine {
             if staged.rows == 0 {
                 continue;
             }
-            let handle = self.lookup_table(&name)?;
+            // #364: see `resolve_tx_dml_handles` — a DROP/RENAME by
+            // another session since rows were staged fails COMMIT
+            // with retryable SchemaChanged (40001), not 42P01.
+            let handle = self.lookup_table(&name).map_err(|e| match e {
+                Error::TableNotFound(_) => Error::SchemaChanged(format!(
+                    "table {name:?} was dropped or renamed since rows were \
+                     staged in this transaction; whole transaction discarded \
+                     — retry after re-staging"
+                )),
+                other => other,
+            })?;
             if handle.is_in_memory() {
                 mem.insert(name, staged);
             } else {
@@ -3107,7 +3140,15 @@ impl crate::Engine {
                     let m = st.shadow_meta.get(key).ok_or_else(|| {
                         Error::TypeError("internal: shadow table without metadata".to_string())
                     })?;
-                    let real = self.lookup_table_real(key)?;
+                    // #364: a DROP/RENAME under an open shadow block
+                    // is the same retryable 40001 conflict, not 42P01.
+                    let real = self.lookup_table_real(key).map_err(|e| match e {
+                        Error::TableNotFound(_) => Error::SchemaChanged(format!(
+                            "table {key:?} was dropped or renamed since this \
+                             transaction began; whole transaction discarded — retry"
+                        )),
+                        other => other,
+                    })?;
                     if !Arc::ptr_eq(&real, &m.base_handle)
                         || real.schema_version() != shadow.schema_version()
                         || real.mem_rewrite_generation().unwrap_or(0) != m.base_gen
