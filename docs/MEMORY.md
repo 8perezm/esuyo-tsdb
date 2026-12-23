@@ -25,12 +25,33 @@ no engine-level limit: `--result-memory-limit-bytes` (default `0`) only
 *estimated* the finished `ResultSet` in the wire layer and rejected it
 **after** it had been built, which is too late to prevent the OOM.
 
-Reproduce (Linux only, server build):
+Reproduce (Linux only). Build the probe example first — a plain
+`cargo build --release --bin esuyo-server` does not build it — then run
+the current build:
+
+```sh
+cargo build --release --locked --example memlimit_probe
+```
 
 ```sh
 (ulimit -v 8388608; \
   ./target/release/examples/memlimit_probe --rows 30000000 --query order)
 ```
+
+On the current build the 30M-row `ORDER BY` no longer runs to the
+pre-guard baseline above: the guard refuses it before it builds the
+relation. Current output (30M rows loaded, `peak_rss_kb` after load
+and at the refusal):
+
+```text
+loaded rows=30000000 load_ms=66352 peak_rss_kb=487152
+query=order error=result would exceed the per-statement memory limit: query needs at least 2880000000 more bytes, exceeding the server total memory limit of 4294967296 bytes query_ms=712 peak_rss_kb=2367540
+```
+
+(Timings and the exact refusal point vary by host and by the memory
+limits in effect; the byte counts in the error are the guard's
+estimate for this query shape. The table at the top is the
+historical pre-guard baseline, kept to show why the guard exists.)
 
 ## What the guard does now
 

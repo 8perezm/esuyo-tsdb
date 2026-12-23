@@ -10,11 +10,25 @@ statement batch by class and per-session consistency mode, preserves
 extended-protocol prepared statements and portal suspension across
 backends, and pins transactions to one backend connection.
 
-After `cargo build --release --bin esuyo-gateway`, with
-`client-pw.txt`/`backend-pw.txt` holding the client/backend
-passwords and `secret.txt` the shared cluster secret:
+Placeholder convention for this guide: `<name>` marks a value you
+substitute before running a command. Blocks fitted with the `template`
+fence label need a running cluster behind them; every other command
+block runs as-is with the values shown.
+
+After `cargo build --release --bin esuyo-gateway`, create the three
+password/secret files first (two `esuyo-server` nodes must already be
+running on the `--node` addresses below):
 
 ```sh
+printf '%s\n' 'change-me' > client-pw.txt
+printf '%s\n' 'change-me' > backend-pw.txt
+printf '%s\n' 'cluster-secret' > secret.txt
+chmod 600 client-pw.txt backend-pw.txt secret.txt
+```
+
+Then start the gateway (a template: it needs those running nodes):
+
+```sh template
 ./target/release/esuyo-gateway --listen 127.0.0.1:6543 \
   --node 127.0.0.1:5432@127.0.0.1:5433 \
   --node 127.0.0.1:5442@127.0.0.1:5443 \
@@ -389,7 +403,7 @@ Run the end-to-end check on Linux with a Python client library
 choice so checks do not run concurrently:
 
 ```sh
-flock -s -w 1800 /path/to/checks.lock timeout 300 \
+flock -s -w 1800 ./checks.lock timeout 300 \
   python3 scripts/gateway_failover_load.py --mode raft --duration 60 --clients 4
 # use --mode manual for the leader/replica pair
 ```
