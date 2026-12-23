@@ -227,6 +227,8 @@ impl PartitionWriter {
     /// its record would make a reader map a blob shorter than the span
     /// the offsets claim (design §5.4).
     pub(crate) fn flush_buffers(&mut self) -> Result<()> {
+        #[cfg(any(test, feature = "fault-inject"))]
+        flush_buffers_fault_check()?;
         for blob in self.var_blobs.iter_mut().flatten() {
             blob.flush()?;
         }
@@ -342,6 +344,42 @@ pub fn set_writer_file_budget_override(files: usize) {
 #[cfg(any(test, feature = "fault-inject"))]
 thread_local! {
     static COLUMN_WRITE_FAIL_AFTER: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+}
+
+// One-shot flush fault (issue #381): the next
+// `PartitionWriter::flush_buffers` call on this thread fails with
+// an injected ENOSPC instead of writing the buffered column bytes.
+// This reaches the failure mode the write hook cannot: `write_batch`
+// has already succeeded (every `BufWriter` accepted its bytes and
+// the writer's tracked lengths advanced) when the flush to the OS
+// fails — exactly a real disk filling up at flush time. Auto-disarms
+// after firing; thread-local like the write hook.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static FLUSH_BUFFERS_FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm the one-shot flush fault (see above).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_flush_buffers_fault() {
+    FLUSH_BUFFERS_FAIL_NEXT.with(|c| c.set(true));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn flush_buffers_fault_check() -> Result<()> {
+    let armed = FLUSH_BUFFERS_FAIL_NEXT.with(|c| c.replace(false));
+    if armed {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected flush_buffers failure (simulated ENOSPC)",
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn flush_buffers_fault_check() -> Result<()> {
+    Ok(())
 }
 
 /// Arm the column-write fault hook on the calling thread: the next
@@ -2442,7 +2480,11 @@ impl Table {
                 .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
             _writer_guard_lock = writer_guard.mutex.lock();
             if let Some(writer) = writers.map.get_mut(&date) {
-                writer.flush_buffers()?;
+                // Best-effort (#381): the cut below sets absolute
+                // lengths and drops this writer, so a flush failure
+                // here (the ENOSPC that provoked the rollback) must
+                // not abort the truncation before any file is cut.
+                let _ = writer.flush_buffers();
             }
             if let Some(writer) = writers.remove(date) {
                 drop(writer);
@@ -2539,6 +2581,53 @@ impl Table {
                 )));
             }
         }
+        // #381: plan EVERY cut (and validate every precondition)
+        // before the first `set_len`. The previous loop validated
+        // lazily per column — `var_blob_len_at` for a torn-short
+        // blob failed only after every earlier column had already
+        // been shortened, leaving a half-cut partition that live
+        // reads reject as corrupt; and a file already shorter than
+        // its desired length was silently left short while the
+        // rollback reported success. Preconditions that fail here
+        // (a present file shorter than `keep_rows` requires, or a
+        // blob shorter than `offsets[keep_rows]`) mean acked bytes
+        // are already gone: refuse loudly with NOTHING cut, so the
+        // caller poisons (outcome unknown) instead of publishing a
+        // rollback that did not happen, and boot recovery reconciles
+        // the untouched torn shape. The one extension allowed is a
+        // zero-length var offsets placeholder at `keep_rows == 0`
+        // (COPY segment-rollback shape): extending it to the single
+        // zero entry is semantically exact, not fabricated rows.
+        struct Cut {
+            path: PathBuf,
+            desired: u64,
+            actual: u64,
+        }
+        // Nothing-landed case: when EVERY present column already
+        // holds fewer complete rows than `keep_rows`, this rollback
+        // has nothing to cut — the failed statement never landed
+        // its rows (e.g. a positional LogGap whose `start_row` is
+        // ahead of the physical count: leader rollback truncates to
+        // that ahead `start_row` and must succeed as a no-op, not
+        // poison the node). Only when some column DOES hold rows
+        // beyond `keep_rows` is a short file evidence of lost acked
+        // bytes worth refusing over (plan validation below).
+        let mut phys_max_rows: Option<u64> = None;
+        for (definition, meta) in self.schema.iter().zip(metas.iter()) {
+            let Some(meta) = meta else { continue };
+            let rows = if definition.is_var_blob_storage() {
+                (meta.len() / 8).saturating_sub(1)
+            } else {
+                meta.len() / definition.width().max(1) as u64
+            };
+            phys_max_rows = Some(phys_max_rows.map_or(rows, |m: u64| m.max(rows)));
+        }
+        if let Some(max_rows) = phys_max_rows {
+            if max_rows < keep_rows {
+                return Ok(());
+            }
+        }
+        let mut cuts: Vec<Cut> = Vec::new();
         for (definition, meta) in self.schema.iter().zip(metas.iter()) {
             let Some(meta) = meta else {
                 continue;
@@ -2550,44 +2639,90 @@ impl Table {
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                     &file_path.to_string_lossy(),
                 ));
+                let desired_offsets = (keep_rows + 1).saturating_mul(8);
+                if meta.len() == 0 && keep_rows == 0 {
+                    cuts.push(Cut {
+                        path: file_path,
+                        desired: desired_offsets,
+                        actual: 0,
+                    });
+                    continue;
+                }
+                if meta.len() < desired_offsets {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "truncate_partition_to: column file {} is {} bytes, shorter than the {} bytes keep_rows={keep_rows} requires; acked bytes lost, refusing a half rollback",
+                        file_path.display(),
+                        meta.len(),
+                        desired_offsets
+                    )));
+                }
+                // Validates offsets[keep_rows] against the blob
+                // BEFORE any file is cut (see plan comment above).
                 let blob_len =
                     crate::partition::var_blob_len_at(&file_path, &blob_path, keep_rows)?;
-                let desired_offsets = (keep_rows + 1).saturating_mul(8);
-                if meta.len() > desired_offsets {
-                    let file = OpenOptions::new().write(true).open(&file_path)?;
-                    file.set_len(desired_offsets)?;
-                    file.sync_all()?;
-                    record_synced_file(&file_path);
-                } else if was_dirty {
-                    let file = OpenOptions::new().append(true).open(&file_path)?;
-                    file.sync_all()?;
-                    record_synced_file(&file_path);
-                }
+                cuts.push(Cut {
+                    path: file_path,
+                    desired: desired_offsets,
+                    actual: meta.len(),
+                });
                 if let Ok(bmeta) = fs::metadata(&blob_path) {
-                    if bmeta.len() > blob_len {
-                        let file = OpenOptions::new().write(true).open(&blob_path)?;
-                        file.set_len(blob_len)?;
-                        file.sync_all()?;
-                        record_synced_file(&blob_path);
-                    }
+                    cuts.push(Cut {
+                        path: blob_path,
+                        desired: blob_len,
+                        actual: bmeta.len(),
+                    });
                 }
                 continue;
             }
             let desired = keep_rows.saturating_mul(definition.require_fixed_width()? as u64);
-            if meta.len() > desired {
-                let file = OpenOptions::new().write(true).open(&file_path)?;
-                file.set_len(desired)?;
-                file.sync_all()?;
-                record_synced_file(&file_path);
-            } else if was_dirty {
-                // Unshortened but flushed-but-unsynced (evicted):
-                // sync so a later flush does not miss it.
-                let file = OpenOptions::new().append(true).open(&file_path)?;
-                file.sync_all()?;
-                record_synced_file(&file_path);
+            if meta.len() < desired {
+                return Err(Error::CorruptColumnFile(format!(
+                    "truncate_partition_to: column file {} is {} bytes, shorter than the {} bytes keep_rows={keep_rows} requires; acked bytes lost, refusing a half rollback",
+                    file_path.display(),
+                    meta.len(),
+                    desired
+                )));
+            }
+            cuts.push(Cut {
+                path: file_path,
+                desired,
+                actual: meta.len(),
+            });
+        }
+        // Cut EVERY planned file even when one cut/sync fails: the
+        // lengths must move together or the partition is torn.
+        // Report the first failure after the last attempt.
+        let mut cut_err: Option<Error> = None;
+        for cut in &cuts {
+            let step: Result<()> = (|| {
+                if cut.actual != cut.desired {
+                    // `actual < desired` reaches here only for the
+                    // validated zero-length offsets placeholder
+                    // (8 zero bytes = the single entry 0); every
+                    // other short file was refused in the plan.
+                    let file = OpenOptions::new().write(true).open(&cut.path)?;
+                    file.set_len(cut.desired)?;
+                    file.sync_all()?;
+                    record_synced_file(&cut.path);
+                } else if was_dirty {
+                    // Unshortened but flushed-but-unsynced (evicted):
+                    // sync so a later flush does not miss it.
+                    let file = OpenOptions::new().append(true).open(&cut.path)?;
+                    file.sync_all()?;
+                    record_synced_file(&cut.path);
+                }
+                Ok(())
+            })();
+            if let Err(e) = step {
+                if cut_err.is_none() {
+                    cut_err = Some(e);
+                }
             }
         }
-        Ok(())
+        match cut_err {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
     }
 
     /// Append one batch to the partition for `date`, creating the partition
@@ -2741,12 +2876,25 @@ impl Table {
         // Once false it stays false (no re-sorting).
         let prev_sorted;
         let prev_last_ts;
+        // #381: capture the PRE-batch tracked lengths before
+        // `write_batch`. A successful `write_batch` advances
+        // `byte_lens`/`var_blob_lens` to the post-batch lengths
+        // (its writes only land in `BufWriter`s); if the flush to
+        // the OS right after it then fails (ENOSPC/EIO), rolling
+        // back to the writer's *current* lengths would truncate
+        // to the failed batch's lengths — `set_len` even extends
+        // files whose bytes never landed with zeros — tearing the
+        // partition. The rollback below must cut to these values.
+        let pre_byte_lens;
+        let pre_blob_lens;
         let write_outcome: Result<(bool, Option<String>)> = {
             let writer = writers
                 .get_mut_touch(date)
                 .expect("writer just opened or already cached");
             prev_sorted = writer.ts_sorted;
             prev_last_ts = writer.last_ts;
+            pre_byte_lens = writer.byte_lens.clone();
+            pre_blob_lens = writer.var_blob_lens.clone();
             if rows > 0 {
                 if let Some(ts_idx) = writer.ts_idx {
                     {
@@ -2823,27 +2971,63 @@ impl Table {
                         writer.ts_sorted = prev_sorted;
                         writer.last_ts = prev_last_ts;
                         let paths = writer.paths.clone();
-                        let lens = writer.byte_lens.clone();
                         let blob_paths = writer.var_blob_paths.clone();
-                        let blob_lens = writer.var_blob_lens.clone();
+                        // Drop first (its buffer flush is best-effort
+                        // and ignored, as before), then cut every file
+                        // to the PRE-batch lengths captured above —
+                        // never the writer's current lengths, which a
+                        // successful `write_batch` already advanced
+                        // before the failing flush (#381).
                         drop(writer);
-                        let rollback: Result<()> = (|| {
-                            for (p, len) in paths.iter().zip(lens.iter()) {
-                                let f = OpenOptions::new().write(true).open(p)?;
-                                f.set_len(*len)?;
-                                f.sync_all()?;
+                        // Attempt EVERY file even when one fails: a
+                        // sync error on column 1 must not skip the
+                        // cut on columns 2..n and leave a torn
+                        // partition behind. Shrinking (`set_len` to a
+                        // smaller length) needs no free space, so an
+                        // ENOSPC that caused the append failure does
+                        // not block the rollback cuts themselves. A
+                        // file already SHORTER than its pre-batch
+                        // length has lost acked bytes: never extend
+                        // it with zeros (that fabricates rows) —
+                        // record the loss and keep cutting the rest.
+                        let mut rollback_err: Option<Error> = None;
+                        let cut_one = |p: &PathBuf, len: u64, rollback_err: &mut Option<Error>| {
+                            let step: Result<()> = (|| {
+                                let actual = fs::metadata(p)?.len();
+                                if actual < len {
+                                    return Err(Error::CorruptColumnFile(format!(
+                                            "{}: {} bytes on disk is shorter than the pre-batch length {len}; acked bytes lost, refusing to fabricate the tail with zeros",
+                                            p.display(),
+                                            actual
+                                        )));
+                                }
+                                if actual > len {
+                                    let f = OpenOptions::new().write(true).open(p)?;
+                                    f.set_len(len)?;
+                                    f.sync_all()?;
+                                }
+                                Ok(())
+                            })();
+                            if let Err(rb) = step {
+                                if rollback_err.is_none() {
+                                    *rollback_err = Some(rb);
+                                }
                             }
-                            for (p, len) in blob_paths
-                                .iter()
-                                .zip(blob_lens.iter())
-                                .filter_map(|(p, l)| p.as_ref().map(|p| (p, l)))
-                            {
-                                let f = OpenOptions::new().write(true).open(p)?;
-                                f.set_len(*len)?;
-                                f.sync_all()?;
-                            }
-                            Ok(())
-                        })();
+                        };
+                        for (p, len) in paths.iter().zip(pre_byte_lens.iter()) {
+                            cut_one(p, *len, &mut rollback_err);
+                        }
+                        for (p, len) in blob_paths
+                            .iter()
+                            .zip(pre_blob_lens.iter())
+                            .filter_map(|(p, l)| p.as_ref().map(|p| (p, l)))
+                        {
+                            cut_one(p, *len, &mut rollback_err);
+                        }
+                        let rollback: Result<()> = match rollback_err {
+                            None => Ok(()),
+                            Some(rb) => Err(rb),
+                        };
                         match rollback {
                             Ok(()) => {}
                             Err(rb) => {
@@ -5232,6 +5416,123 @@ mod tests {
         assert_eq!(ts[1], base_ts + 200, "row 1 ts must be the retry batch's");
         let px = part.float_column("px").expect("px");
         assert_eq!(px[1], 3.0, "row 1 px must align with the retry ts");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #381: ENOSPC at the flush *after* a successful `write_batch`
+    /// must still roll every column back to its PRE-batch length.
+    /// `write_batch` advances the tracked lengths before the flush,
+    /// so rolling back to the writer's current lengths (the pre-fix
+    /// behaviour) `set_len`-extends files whose bytes never landed
+    /// with zeros and tears the partition. File lengths after the
+    /// failed append must be byte-identical to the acked state, and
+    /// a retry must land aligned.
+    #[test]
+    fn flush_failure_after_write_batch_rolls_back_to_pre_batch_lengths() {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        table
+            .append_columns(date, batch(base_ts, 1.0))
+            .expect("append good batch");
+        table.flush().expect("flush");
+        let part_dir = root.join(date.to_string()).join("t");
+        let lens_before: Vec<u64> = ["ts", "sym", "px", "qty"]
+            .iter()
+            .map(|c| fs::metadata(part_dir.join(c)).expect("meta").len())
+            .collect();
+        set_flush_buffers_fault();
+        let failed = table.append_columns(date, batch(base_ts + 100, 2.0));
+        assert!(failed.is_err(), "flush failure must propagate");
+        let lens_after: Vec<u64> = ["ts", "sym", "px", "qty"]
+            .iter()
+            .map(|c| fs::metadata(part_dir.join(c)).expect("meta").len())
+            .collect();
+        assert_eq!(
+            lens_after, lens_before,
+            "flush-failed append changed column lengths"
+        );
+        table
+            .append_columns(date, batch(base_ts + 200, 3.0))
+            .expect("retry append");
+        table.flush().expect("flush");
+        let part = table.partition(date).expect("partition");
+        assert_eq!(part.row_count().expect("rc"), 2, "only acked + retry rows");
+        let ts = part.timestamp_column("ts").expect("ts");
+        assert_eq!(ts[1], base_ts + 200, "row 1 must be the retry batch's");
+        let px = part.float_column("px").expect("px");
+        assert_eq!(px[1], 3.0, "row 1 px must align with the retry ts");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #381: `truncate_partition_to` must validate the WHOLE cut
+    /// plan before the first `set_len`. A var blob torn shorter
+    /// than `offsets[keep_rows]` used to fail only after earlier
+    /// columns were already shortened — a half-cut partition. The
+    /// fixed tree refuses with nothing cut; the fixed column
+    /// lengths stay exactly as they were.
+    #[test]
+    fn truncate_refuses_torn_blob_without_half_cutting() {
+        let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
+        let root = std::env::temp_dir().join(format!("esuyo-trunctorn-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+            ColumnDef::new("v", ColumnType::Numeric).expect("v"),
+        ];
+        let symbols = Arc::new(Mutex::new(SymbolDictionary::open(&root).expect("dict")));
+        let mut table = Table::new(
+            root.clone(),
+            "t".to_string(),
+            schema,
+            symbols,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        table
+            .append_columns(
+                date,
+                vec![
+                    ColumnData::Timestamp(vec![base_ts, base_ts + 1]),
+                    ColumnData::NumericVar(vec![
+                        Some(crate::Decimal::from_i64(11)),
+                        Some(crate::Decimal::from_i64(22)),
+                    ]),
+                ],
+            )
+            .expect("append var rows");
+        table.flush().expect("flush");
+        let part_dir = root.join(date.to_string()).join("t");
+        // Simulate the torn blob: every blob byte lost.
+        let blob_path = part_dir.join("v~var");
+        OpenOptions::new()
+            .write(true)
+            .open(&blob_path)
+            .expect("open blob")
+            .set_len(0)
+            .expect("tear blob");
+        let ts_len_before = fs::metadata(part_dir.join("ts")).expect("meta").len();
+        let off_len_before = fs::metadata(part_dir.join("v")).expect("meta").len();
+        assert_eq!(ts_len_before, 16);
+        assert_eq!(off_len_before, 24, "2 rows + 1 offset entry");
+        let res = table.truncate_partition_to(date, 1);
+        assert!(
+            res.is_err(),
+            "truncate below a torn blob must refuse (acked bytes lost)"
+        );
+        assert_eq!(
+            fs::metadata(part_dir.join("ts")).expect("meta").len(),
+            ts_len_before,
+            "half-cut: ts shortened before the refusal"
+        );
+        assert_eq!(
+            fs::metadata(part_dir.join("v")).expect("meta").len(),
+            off_len_before,
+            "half-cut: offsets shortened before the refusal"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

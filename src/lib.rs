@@ -162,8 +162,8 @@ pub use table::Table;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use table::{
     append_pause_reached, arm_append_pause_for, arm_sync_pause_for, release_append_pause,
-    release_sync_pause, set_column_write_fault, set_partition_truncate_fault, set_sync_recording,
-    sync_pause_reached, take_synced_files,
+    release_sync_pause, set_column_write_fault, set_flush_buffers_fault,
+    set_partition_truncate_fault, set_sync_recording, sync_pause_reached, take_synced_files,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use tiering::{

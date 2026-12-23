@@ -9352,6 +9352,84 @@ pub(crate) fn var_blob_len_at(offsets_path: &Path, blob_path: &Path, row: u64) -
     Ok(offset)
 }
 
+/// #381: largest row count a torn var pair can honestly claim:
+/// offsets entries must start at 0, be non-decreasing, and every
+/// entry `offsets[r]` (r rows kept) must fit inside the blob.
+/// Streaming; used ONLY on torn shapes (see
+/// [`apply_var_effective_rows`]), never on the healthy open path.
+fn var_effective_rows(offsets_path: &Path, blob_path: &Path) -> usize {
+    use std::io::Read as _;
+    let blob_len = fs::metadata(blob_path).map(|m| m.len()).unwrap_or(0);
+    let Ok(mut file) = File::open(offsets_path) else {
+        return 0;
+    };
+    let mut prev: u64 = 0;
+    let mut idx: u64 = 0;
+    let mut buf = [0u8; 8];
+    loop {
+        if file.read_exact(&mut buf).is_err() {
+            // EOF (clean or mid-entry): entries completed so far.
+            return idx.saturating_sub(1) as usize;
+        }
+        let entry = u64::from_le_bytes(buf);
+        if idx == 0 {
+            if entry != 0 {
+                return 0;
+            }
+        } else if entry < prev || entry > blob_len {
+            return (idx - 1) as usize;
+        }
+        prev = entry;
+        idx += 1;
+    }
+}
+
+/// #381: fold var-blob reality into recovery's per-column row
+/// counts. The length-only snapshot cannot see a blob that is
+/// shorter than the offsets claim (a torn append flushed the
+/// offsets file but not all blob bytes — the #381 boot-brick
+/// shape): recovery then kept every column at the offsets-implied
+/// count and left readers facing offsets past the blob end.
+/// Healthy partitions (all counts equal and each blob exactly
+/// `offsets[rows]` long) skip the scan entirely — the
+/// metadata-only fast path is unchanged. Any other shape scans
+/// the var offsets and caps that column at its honest prefix;
+/// the shared `min_rows` cut then truncates every column (and
+/// the blob, to `offsets[min_rows]`) consistently, preserving
+/// every acked row whose bytes survived in ALL columns.
+fn apply_var_effective_rows(storage: &Path, schema: &[ColumnDef], row_counts: &mut [usize]) {
+    let Some(&min_rows) = row_counts.iter().min() else {
+        return;
+    };
+    let all_equal = row_counts.iter().all(|&r| r == min_rows);
+    if all_equal {
+        let healthy = schema.iter().filter(|c| c.is_var_blob_storage()).all(|c| {
+            let offsets_path = storage.join(&c.name);
+            let blob_path =
+                PathBuf::from(crate::types::var_blob_file_name(&offsets_path.to_string_lossy()));
+            let blob_len = fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
+            matches!(var_blob_len_at(&offsets_path, &blob_path, min_rows as u64), Ok(v) if v == blob_len)
+        });
+        if healthy {
+            return;
+        }
+    }
+    for (i, column) in schema.iter().enumerate() {
+        if !column.is_var_blob_storage() {
+            continue;
+        }
+        let offsets_path = storage.join(&column.name);
+        if !offsets_path.exists() {
+            continue;
+        }
+        let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+            &offsets_path.to_string_lossy(),
+        ));
+        let effective = var_effective_rows(&offsets_path, &blob_path);
+        row_counts[i] = row_counts[i].min(effective);
+    }
+}
+
 /// Streaming `is_sorted` over a little-endian i64 file (constant
 /// memory, unlike reading the whole column). Returns `None` on any
 /// I/O error. Assumes whole elements only (recovery truncates
@@ -9607,6 +9685,10 @@ fn recover_partition_dir_inner(
             Err(e) => return Err(Error::Io(e)),
         }
     }
+    // #381: a blob shorter than its offsets claim (or non-monotonic
+    // offsets from a torn flush) caps the var column at its honest
+    // prefix before `min_rows` is derived below.
+    apply_var_effective_rows(&storage, schema, &mut row_counts);
     if any_missing && any_nonempty_present {
         return Err(Error::CorruptColumnFile(format!(
             "partition {} has a missing column file beside nonempty columns; \
@@ -9652,6 +9734,7 @@ fn recover_partition_dir_inner(
                     Err(e) => return Err(Error::Io(e)),
                 }
             }
+            apply_var_effective_rows(&storage, schema, &mut row_counts);
             if any_missing && any_nonempty_present {
                 return Err(Error::CorruptColumnFile(format!(
                     "partition {} has a missing column file beside nonempty columns; \
