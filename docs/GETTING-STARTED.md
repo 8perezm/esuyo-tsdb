@@ -13,6 +13,9 @@ If you think in q, start with [MIGRATING-FROM-KDB.md](MIGRATING-FROM-KDB.md).
 
 ## 1. Install and build (Ubuntu 24.04)
 
+Clone this repository first (using whatever URL your source for it gives
+you) and run the commands below from the root of that checkout:
+
 ```sh
 sudo apt-get update
 sudo apt-get install -y build-essential curl git ca-certificates
@@ -21,7 +24,6 @@ sudo apt-get install -y build-essential curl git ca-certificates
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 . "$HOME/.cargo/env"
 
-git clone <your-fork-or-this-repo> esuyo-tsdb && cd esuyo-tsdb
 cargo build --release --locked --bin esuyo-server
 # optional read/write proxy and ingest_bench example:
 cargo build --release --locked --bin esuyo-gateway
@@ -47,10 +49,12 @@ SCRAM is the default, so a password is required unless you pass `--auth trust`
 (loopback only). Use a password file rather than an environment variable so
 the password does not appear in your shell history:
 
+Run this from the repository root (the data directory `./db` is created
+in place):
+
 ```sh
-mkdir -p ~/esuyo/db && cd ~/esuyo
 printf '%s\n' 'change-me' > db.password
-nohup ./esuyo-server --data-dir ./db --listen 127.0.0.1:5432 \
+nohup ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432 \
     --password-file ./db.password --auth scram \
     > server.log 2>&1 < /dev/null &
 echo $! > server.pid
@@ -97,11 +101,13 @@ Recommended shape for a real feed:
 CREATE TABLE trades (
     ts   TIMESTAMP,
     sym  SYMBOL,
-    px   DOUBLE,
-    qty  LONG
+    px   NUMERIC,
+    qty  BIGINT
 ) CLUSTER BY (sym);
 ```
 
+The loader in §4.2 creates `trades` with exactly this schema (the same
+`--ddl` is passed there); keep one schema per table for the whole guide.
 `CLUSTER BY (sym)` keeps sealed partitions sorted by symbol with a slice
 index, which speeds up per-symbol buckets and `LATEST ON`. For keyed
 upserts, declare a primary key:
@@ -117,64 +123,7 @@ The conflict target is mandatory.
 
 ## 4. Load your data
 
-### 4.1 The built-in CSV loader (small and medium files)
-
-From the repository root, with the two CSVs from §4.2 in the current
-directory:
-
-```sh
-python3 scripts/load_csv.py trades.csv \
-    --table trades --replace --yes \
-    --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
-python3 scripts/load_csv.py quotes.csv \
-    --table quotes --replace --yes \
-    --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
-```
-
-Verified output for an 8-row `trades.csv`:
-
-```text
-NOTICE: naive timestamps are stored as written (UTC wall clock); no zone is assumed or converted. Offset policy: reject.
--- Inferred CREATE TABLE (override with --ddl/--ddl-file):
-CREATE TABLE "trades" (
-  "ts" TIMESTAMP,
-  "sym" SYMBOL,
-  "px" NUMERIC,
-  "qty" BIGINT
-);
-LOADED 8 row(s) into trades (time column: ts, 4 columns).
-```
-
-Because decimal prices infer as `NUMERIC`, pass `--ddl` for tick tables if you
-want the fast `DOUBLE` path shown in §3:
-
-```sh
-python3 scripts/load_csv.py trades.csv \
-  --table trades --replace --yes \
-  --ddl "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)" \
-  --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
-```
-
-Useful flags (all verified in `scripts/load_csv.py --help`):
-
-- `--time-column ts` — choose the designated timestamp explicitly.
-- `--ddl "..."` / `--ddl-file f.sql` — replace the inferred DDL.
-- `--dry-run` — validate and print the DDL without connecting.
-- `--null NA --null missing` — add NULL spellings (default: empty field).
-- `--delimiter ';' --quote '"'` — non-comma or differently quoted input.
-- `--epoch-unit ms` — numeric epoch timestamps (s/ms/us/ns).
-- `--tz convert-utc` — accept offset/`Z` values and normalise to UTC (default
-  is `reject`: naïve values are stored verbatim, offsets are refused so no
-  zone is ever guessed).
-- `--sample-rows 50000` — widen the type-inference sample.
-- `--max-bad-rows N`, `--chunk-bytes N` — error budget and streaming chunk.
-- `--yes` — skip the confirmation prompt (only prompts on a TTY).
-- `.gz` files are accepted by the same command.
-
-A bad row aborts the whole load and is reported with its physical CSV line
-number; COPY is all-or-nothing.
-
-### 4.2 A tiny pair of CSVs to try first
+### 4.1 A tiny pair of CSVs to try first
 
 ```sh
 cat > trades.csv <<'CSV'
@@ -199,49 +148,80 @@ ts,sym,px,qty
 CSV
 ```
 
-### 4.3 Large files: streaming COPY, batching, partial loads
 
-`COPY ... FROM STDIN` streams from the client; server-side file paths are
-refused (`42501`) unless the server is started with `--copy-dir`. psycopg's
-`cur.copy()` is the reliable path. `examples/load_ticks.py` is a complete,
-verified loader that recreates the tables and streams in 1 MiB blocks:
+### 4.2 The built-in CSV loader (small and medium files)
+
+Run this from the repository root, with the two CSVs from §4.1 in the
+current directory. The first command passes the §3 schema explicitly
+with `--ddl` so `trades` keeps that one schema:
 
 ```sh
-python3 examples/gen_ticks.py --out-dir ./tickdata --trades 1000000 --quotes 200000
-python3 examples/load_ticks.py \
-    --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me" \
-    --dir ./tickdata
+python3 scripts/load_csv.py trades.csv \
+    --table trades --replace --yes \
+    --ddl "CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px NUMERIC, qty BIGINT) CLUSTER BY (sym)" \
+    --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
+python3 scripts/load_csv.py quotes.csv \
+    --table quotes --replace --yes \
+    --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
 ```
 
-Its COPY spells out both options — **always do this**, because setting `NULL`
-without `DELIMITER` silently leaves the delimiter as TAB (rough edge #1):
+Verified output for an 8-row `trades.csv`:
 
-```sql
-COPY trades (ts, sym, px, qty) FROM STDIN WITH
-  (FORMAT csv, HEADER true, DELIMITER ',', NULL '');
+```text
+NOTICE: naive timestamps are stored as written (UTC wall clock); no zone is assumed or converted. Offset policy: reject.
+-- Inferred CREATE TABLE (override with --ddl/--ddl-file):
+CREATE TABLE "trades" (
+  "ts" TIMESTAMP,
+  "sym" SYMBOL,
+  "px" NUMERIC,
+  "qty" BIGINT
+);
+-- Using your --ddl override instead (trusted as written).
+LOADED 8 row(s) into trades (time column: ts, 4 columns).
 ```
 
-`COPY` is atomic: one bad row leaves zero rows. For a partial load, split the
-file on row boundaries first (`split -l 1000000`), or filter with a tool such
-as `awk`/`csvcut`, and COPY each part into the same table. The engine appends;
-it does not replace. If you need to retry a part, delete that day first:
+Price typing is a deliberate choice: the schema above keeps `px` as exact
+`NUMERIC`, which is what §5's verified output shows. If you instead want
+the fast float path, pass a `DOUBLE` version of the `--ddl` above
+*instead of* that load (not after it), and expect §5's `Decimal` results
+to come back as Python floats.
 
-```sql
-DELETE FROM trades WHERE ts >= '2026-01-05' AND ts < '2026-01-06';
-```
+Useful flags (all verified in `scripts/load_csv.py --help`):
 
-Deletes mask rows in place; space is reclaimed by `VACUUM`, `SEAL`, or
-`COMPRESS` (§7). `--copy-chunk-rows 100000` (server default) controls the
-invisible chunk size; it does not weaken COPY's all-or-nothing guarantee.
+- `--time-column ts` — choose the designated timestamp explicitly.
+- `--ddl "..."` / `--ddl-file f.sql` — replace the inferred DDL.
+- `--dry-run` — validate and print the DDL without connecting.
+- `--null NA --null missing` — add NULL spellings (default: empty field).
+- `--delimiter ';' --quote '"'` — non-comma or differently quoted input.
+- `--epoch-unit ms` — numeric epoch timestamps (s/ms/us/ns).
+- `--tz convert-utc` — accept offset/`Z` values and normalise to UTC (default
+  is `reject`: naïve values are stored verbatim, offsets are refused so no
+  zone is ever guessed).
+- `--sample-rows 50000` — widen the type-inference sample.
+- `--max-bad-rows N`, `--chunk-bytes N` — error budget and streaming chunk.
+- `--yes` — skip the confirmation prompt (only prompts on a TTY).
+- `.gz` files are accepted by the same command.
 
-### 4.4 From pandas (optional)
+A bad row aborts the whole load and is reported with its physical CSV line
+number; COPY is all-or-nothing.
 
-pandas is not installed on the verification host, so this recipe is provided
-for users who already have it; it uses the same verified COPY shape as §4.3:
+### 4.3 From pandas (optional)
 
-```python
+This optional recipe is for users who already have pandas; it uses the same verified COPY shape as the large-file loader in §5.1:
+
+```python template
 import io
+import pandas as pd
 import psycopg
+
+DSN = "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
+df = pd.DataFrame(
+    [
+        ("2026-12-11 09:30:00", "AAPL", 100.0, 10),
+        ("2026-12-11 09:31:00", "AAPL", 101.0, 20),
+    ],
+    columns=["ts", "sym", "px", "qty"],
+)
 
 buf = io.StringIO()
 df.to_csv(buf, index=False, header=False, sep=",")
@@ -313,6 +293,49 @@ Verified output (8 trades / 6 quotes, prices inferred as NUMERIC):
 10  recent trades in a time range -> 5 rows, newest first
 ```
 
+### 5.1 Large files: streaming COPY, batching, partial loads
+
+Run this only after §5: the loader below recreates `trades` and `quotes`
+with a `DOUBLE` price schema on the generated dataset, so §5's ten
+queries no longer describe the tiny-CSV results above.
+
+`COPY ... FROM STDIN` streams from the client; server-side file paths are
+refused (`42501`) unless the server is started with `--copy-dir`. psycopg's
+`cur.copy()` is the reliable path. `examples/load_ticks.py` is a complete,
+verified loader that recreates the tables and streams in 1 MiB blocks:
+
+```sh
+python3 examples/gen_ticks.py --out-dir ./tickdata --trades 1000000 --quotes 200000
+python3 examples/load_ticks.py \
+    --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me" \
+    --dir ./tickdata
+```
+
+Its COPY spells out both options — **always do this**, because setting `NULL`
+without `DELIMITER` silently leaves the delimiter as TAB (rough edge #1):
+
+```sql template
+COPY trades (ts, sym, px, qty) FROM STDIN WITH
+  (FORMAT csv, HEADER true, DELIMITER ',', NULL '');
+```
+
+(The block above is the statement the loader issues; it is shown for
+reference — stream data with the loader or a client `copy()` call rather
+than pasting it on its own.)
+
+`COPY` is atomic: one bad row leaves zero rows. For a partial load, split the
+file on row boundaries first (`split -l 1000000`), or filter with a tool such
+as `awk`/`csvcut`, and COPY each part into the same table. The engine appends;
+it does not replace. If you need to retry a part, delete that day first:
+
+```sql
+DELETE FROM trades WHERE ts >= '2026-01-05' AND ts < '2026-01-06';
+```
+
+Deletes mask rows in place; space is reclaimed by `VACUUM`, `SEAL`, or
+`COMPRESS` (§7). `--copy-chunk-rows 100000` (server default) controls the
+invisible chunk size; it does not weaken COPY's all-or-nothing guarantee.
+
 ### Rules that save time
 
 - `SAMPLE BY <n><unit>` (`us|ms|s|m|h|d|M|y`, bare units like `h`/`M`
@@ -364,14 +387,26 @@ Stop the server before offline operations:
 
 ```sh
 kill $(cat server.pid); sleep 1
-./esuyo-server admin backup ./db ./backup-2026-12-15
-./esuyo-server admin verify ./backup-2026-12-15
-./esuyo-server admin restore ./backup-2026-12-15 ./db-restored
+./target/release/esuyo-server admin backup ./db ./backup-2026-12-15
+./target/release/esuyo-server admin verify ./backup-2026-12-15
+./target/release/esuyo-server admin restore ./backup-2026-12-15 ./db-restored
 ```
 
-Verified on this tree: all three printed matching sizes, e.g.
-`BACKUP files=16 bytes=67109524`, `VERIFY files=16 bytes=67109524`,
-`RESTORE files=16 bytes=67109524`. Destinations must not exist or be empty.
+Verified on this tree (after the §5.1 large load): all three printed
+matching sizes, `files=243 bytes=167829226` for `BACKUP`, `VERIFY` and
+`RESTORE` (your counts will differ with your dataset size).
+Destinations must not exist or be empty.
+
+The offline commands above stop the server, so start it again on the same
+data directory before the SQL maintenance below:
+
+```sh
+nohup ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432 \
+    --password-file ./db.password --auth scram \
+    > server.log 2>&1 < /dev/null &
+echo $! > server.pid
+sleep 1
+```
 
 Other maintenance, from SQL (`autocommit=True`):
 
@@ -380,10 +415,11 @@ VACUUM TABLE trades;                         -- reclaim deleted/updated space
 VACUUM TABLE trades FOR DATE '2026-01-05';
 SEAL TABLE trades FOR DATE '2026-01-05';      -- close a day (needs CLUSTER BY)
 COMPRESS TABLE trades FOR DATE '2026-01-05'; -- requires a closed partition
-ALTER TABLE trades SET SORTED ts;             -- only if data is already sorted
 ALTER TABLE trades SET GROUPED sym;           -- build a symbol index
 ```
 
+(`ALTER TABLE trades SET SORTED ts` is not run here: it requires the rows
+to already be sorted by `ts`, which the generated dataset is not.)
 `SEAL`/`COMPRESS` on a plain `CLUSTER BY` table with rows were verified to
 succeed and preserve all rows. For full options see [OPERATIONS.md](OPERATIONS.md)
 and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
@@ -421,15 +457,17 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 ## 10. Running the ten-query example yourself
 
 The example scripts generate a trades/quotes dataset, load it with
-`COPY`, and run the ten queries in §5–§6:
+`COPY`, and run the ten queries in §5–§6. The sizes below (1M trades /
+200k quotes) keep the run to a couple of minutes; drop the size flags
+for the scripts' 10M-trades / 2M-quotes defaults:
 
 ```sh
-python3 examples/gen_ticks.py --out-dir ./tickdata
+python3 examples/gen_ticks.py --out-dir ./tickdata --trades 1000000 --quotes 200000
 python3 examples/load_ticks.py \
-  --dsn "host=127.0.0.1 port=<port> dbname=esuyo user=<user>" \
+  --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me" \
   --dir ./tickdata
 python3 examples/run_queries.py \
-  --dsn "host=127.0.0.1 port=<port> dbname=esuyo user=<user>"
+  --dsn "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me"
 ```
 
 Absolute timings depend on the machine, dataset size and whether

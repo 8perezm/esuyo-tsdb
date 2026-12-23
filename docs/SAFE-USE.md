@@ -9,6 +9,14 @@ but not proven, it says so.
 scope: the server answers `SSLRequest`/`GSSENCRequest` with `N`, so use SCRAM and an
 encrypted transport you provide yourself, or keep the listener on loopback.
 
+Placeholder convention for this guide: `<name>` marks a value you
+substitute before running a command. Blocks fitted with the `template`
+fence label are templates; every other command block runs as-is with
+the values shown. The runnable examples in §1 use `psql` against a
+standalone server on `127.0.0.1:5432` started as in
+[GETTING-STARTED.md](GETTING-STARTED.md) §2 (user `esuyo`, password
+`change-me`).
+
 For the full SQL surface see [USER-GUIDE.md](USER-GUIDE.md); for upgrades
 see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
 [OPERATIONS.md](OPERATIONS.md).
@@ -27,14 +35,29 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   `NUMERIC(p,s)` (including >38 digits), `TIMESTAMP`, `TIMESTAMPTZ`, `DATE`,
   `TIME`, `UUID`, and dictionary text (`SYMBOL`/`VARCHAR`/`TEXT`). Verified here:
 
+  First create the small example tables used below:
+
+  ```sql
+  CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG);
+  INSERT INTO trades VALUES
+    ('2026-12-11 09:30:00','AAPL',100.0,10),
+    ('2026-12-11 09:31:00','AAPL',101.0,20),
+    ('2026-12-11 09:32:00','AAPL',102.0,30),
+    ('2026-12-11 10:05:00','AAPL',110.0,60),
+    ('2026-12-11 09:30:00','MSFT',200.0,5);
+  CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE, ask DOUBLE, bsz LONG, asz LONG);
+  INSERT INTO quotes VALUES
+    ('2026-12-11 09:29:00','AAPL',100.0,101.0,100,100),
+    ('2026-12-11 09:29:00','MSFT',199.0,201.0,100,100);
   ```
-  $ python3 q.py "SHOW esuyo_role"
-  standalone
-  $ python3 q.py "SELECT version()"
-  PostgreSQL 16.0 on esuyo-tsdb 0.1
-  $ python3 q.py "SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym"
-  AAPL | 4 | 120
-  MSFT | 1 | 5
+
+  Then run these `psql` commands:
+
+  ```sh
+  export PGPASSWORD=change-me
+  psql -X -h 127.0.0.1 -p 5432 -U esuyo -d esuyo -c "SHOW esuyo_role"
+  psql -X -h 127.0.0.1 -p 5432 -U esuyo -d esuyo -c "SELECT version()"
+  psql -X -h 127.0.0.1 -p 5432 -U esuyo -d esuyo -c "SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym"
   ```
 
   Note `SUM(bigint)` comes back as a Python `Decimal`, not `int` (exact numeric
@@ -52,16 +75,23 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
   memory, with savepoints and failed-block (`25P02`) semantics. Verified in a
   **single connection** (a new connection per statement is not a transaction):
 
+  ```sh
+  psql -X -h 127.0.0.1 -p 5432 -U esuyo -d esuyo <<'SQL'
+  SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
+  BEGIN;
+  INSERT INTO trades VALUES ('2026-12-11 09:33:00','AAPL',103.0,30);
+  UPDATE trades SET qty = qty + 1 WHERE sym = 'MSFT';
+  ROLLBACK;
+  SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
+  BEGIN;
+  INSERT INTO trades VALUES ('2026-12-11 09:33:00','AAPL',103.0,30);
+  COMMIT;
+  SELECT sym, COUNT(*), SUM(qty) FROM trades GROUP BY sym ORDER BY sym;
+SQL
   ```
-  before: [('AAPL', 4, Decimal('120')), ('MSFT', 1, Decimal('5'))]
-     BEGIN -> BEGIN
-     INSERT INTO trades VALUES ('2026-12-11 09:32:00','AAPL',102.0,30) -> INSERT 0 1
-     UPDATE trades SET qty = qty + 1 WHERE sym = 'MSFT' -> UPDATE 1
-     ROLLBACK -> ROLLBACK
-  after ROLLBACK (must equal before): [('AAPL', 4, Decimal('120')), ('MSFT', 1, Decimal('5'))]
-     COMMIT -> COMMIT
-  after COMMIT (AAPL +1 row): [('AAPL', 5, Decimal('150')), ('MSFT', 1, Decimal('5'))]
-  ```
+
+  The `SELECT` after `ROLLBACK` shows `AAPL | 4 | 120` and `MSFT | 1 | 5`
+  again; after `COMMIT` it shows `AAPL | 5 | 150` and `MSFT | 1 | 5`.
 
   Isolation is **read committed** (`SHOW transaction_isolation` → `read
   committed`). DDL (`CREATE`/`DROP`/`ALTER`/`SEAL`/`COMPRESS`/`VACUUM`) inside a
@@ -69,15 +99,14 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
 
 * **Roles and password policy.** Verified:
 
-  ```
-  $ q.py "CREATE ROLE weak LOGIN PASSWORD 'short'"
-  ERROR 22023: passwords must be at least 12 characters long and contain at least one letter, one digit and one symbol (missing: at least 12 characters, at least one digit, at least one symbol)
-  $ q.py "CREATE ROLE reader LOGIN PASSWORD 'ReaderPassw0rd!'"
-  OK tag=CREATE ROLE rows=-1
-  $ q.py "GRANT SELECT ON trades TO reader"
-  OK tag=GRANT rows=-1
-  reader SELECT count: 6
-  reader INSERT denied: permission denied for table trades
+  ```sh
+  psql -X -v ON_ERROR_STOP=0 -h 127.0.0.1 -p 5432 -U esuyo -d esuyo <<'SQL'
+  CREATE ROLE weak LOGIN PASSWORD 'short';
+  CREATE ROLE reader LOGIN PASSWORD 'ReaderPassw0rd!';
+  GRANT SELECT ON trades TO reader;
+SQL
+  PGPASSWORD='ReaderPassw0rd!' psql -X -v ON_ERROR_STOP=0 -h 127.0.0.1 -p 5432 -U reader -d esuyo -c "SELECT count(*) FROM trades"
+  PGPASSWORD='ReaderPassw0rd!' psql -X -v ON_ERROR_STOP=0 -h 127.0.0.1 -p 5432 -U reader -d esuyo -c "INSERT INTO trades VALUES ('2026-12-11 09:34:00','AAPL',104.0,1)" || true  # expected: permission denied for table trades
   ```
 
 * **Online backup, verify and restore.** Verified end to end (see §4 for the exact
@@ -170,8 +199,8 @@ see [UPGRADING.md](UPGRADING.md) and for backup/restore and monitoring see
 * **Monitoring.** `--metrics-listen` exposes `/health`, `/ready` and `/metrics`;
   verified here:
 
-  ```
-  $ curl -s --max-time 5 http://127.0.0.1:22620/metrics | head -5
+  ```text
+  $ curl -s --max-time 5 http://127.0.0.1:22641/metrics | head -5
   esuyo_up 1
   esuyo_ready 1
   esuyo_data_dir_writable 1
@@ -261,15 +290,20 @@ $ cargo build --release --locked --bin esuyo-server --bin esuyo-gateway
 RC=0
 ```
 
-Start a standalone server (verified; `pw.txt` contains one line,
+Start a standalone server (the password file holds one line,
 `GuidePassw0rd!`, mode `0600`):
 
-```
-$ ./target/release/esuyo-server --data-dir ./guide/data --listen 127.0.0.1:22640 \
+```sh
+mkdir -p ./guide
+printf '%s\n' 'GuidePassw0rd!' > ./guide/pw.txt
+chmod 600 ./guide/pw.txt
+nohup ./target/release/esuyo-server --data-dir ./guide/data --listen 127.0.0.1:22640 \
     --auth scram --password-file ./guide/pw.txt --user esuyo \
-    --wal-sync batch --metrics-listen 127.0.0.1:22641
-esuyo-server metrics listening on 127.0.0.1:22641
-esuyo-server listening on 127.0.0.1:22640 (user esuyo, auth scram, data .../guide/data)
+    --wal-sync batch --metrics-listen 127.0.0.1:22641 \
+    > ./guide/server.log 2>&1 < /dev/null &
+echo $! > ./guide/server.pid
+sleep 1
+curl -s --max-time 5 http://127.0.0.1:22641/health
 ```
 
 Config rules: keep `--listen` on loopback unless you terminate TLS yourself;
@@ -290,33 +324,23 @@ secret material: they contain SCRAM verifiers and the MD5 inner hash.
 
 ### Online backup → verify → restore → verify-data drill (exact commands, verified)
 
-Destination and restore target must not exist. `<dest>` is a **server-side**
-path. Run all four steps while the server is up:
+Destination and restore target must not exist or be empty. `./guide/bk`
+is a **server-side** path. Run all five steps while the server above is up:
 
-```
-$ esuyo-server admin backup --online <dest> --addr 127.0.0.1:22640 \
+```sh
+./target/release/esuyo-server admin backup --online ./guide/bk --addr 127.0.0.1:22640 \
     --user esuyo --password-file ./guide/pw.txt
-BACKUP-ONLINE dest=.../guide/bk wal_seq=0 term=1 files=1 bytes=0
-
-$ esuyo-server admin verify <dest>
-VERIFY files=1 bytes=0 src=.../guide/bk
-
-$ esuyo-server admin verify <dest> --deep
-VERIFY-DEEP files=1 bytes=0 src=.../guide/bk kind=online wal_seq=0 term=1
-
-$ esuyo-server admin restore <dest> <new-empty-dir>
-RESTORE files=1 bytes=0 dest=.../guide/restore
-
-$ esuyo-server admin verify-data <new-dir>
-VERIFY-DATA partitions=0 corrupt=0 root=.../guide/restore
+./target/release/esuyo-server admin verify ./guide/bk
+./target/release/esuyo-server admin verify ./guide/bk --deep
+./target/release/esuyo-server admin restore ./guide/bk ./guide/restore
+./target/release/esuyo-server admin verify-data ./guide/restore
 ```
 
-On a populated live tree the same commands reported real counts, e.g.:
-
-```
-$ esuyo-server admin verify-data <data-dir>
-VERIFY-DATA partitions=4 corrupt=0 root=.../data-single     (rc=0)
-```
+On the empty example tree above `verify-data` prints
+`VERIFY-DATA partitions=0 corrupt=0 unprotected=0 root=./guide/restore`;
+on a populated live tree the same command
+(`./target/release/esuyo-server admin verify-data ./guide/data`) reports
+that tree's real partition count with `corrupt=0`.
 
 Then start a server on the restored directory **on different ports**, compare
 `SELECT COUNT(*)` and `SUM` per table against the source, and only then switch
