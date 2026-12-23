@@ -6165,6 +6165,12 @@ fn execute_delete(
 
     // §6.2 step 2: bitmap files durable before the marker.
     for s in &staged {
+        // #382: honour cancellation between per-partition fsyncs;
+        // pre-marker abort is safe (bitmaps cleaned up below).
+        if let Err(e) = check_token(cancel) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
         if let Some(bm) = &s.bitmap {
             if let Err(e) = write_deleted_bitmap(&s.part_root, txid, bm.as_bytes()) {
                 cleanup_delete_bitmaps(&staged, txid);
@@ -6177,6 +6183,12 @@ fn execute_delete(
     // pointer must imply durable columns up to snapshot_end
     // (recovery hard-refuses snapshot_end past physical rows).
     for s in &staged {
+        // #382: honour cancellation between per-partition fsyncs
+        // (pre-marker abort; bitmaps cleaned up on the error path).
+        if let Err(e) = check_token(cancel) {
+            cleanup_delete_bitmaps(&staged, txid);
+            return Err(e);
+        }
         // Flush writer buffers first (userspace bytes are
         // invisible to a path fsync), then sync the files.
         if let Err(e) = handle.flush_disk_date(s.date) {
@@ -6201,7 +6213,10 @@ fn execute_delete(
     // publish_gate matches the ALTER/INSERT publish paths.
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        let _commit = handle.commit_guard();
+        // #382: cancellable acquisition — pre-marker, so aborting
+        // while queued behind a long publish is safe and releases
+        // the delete guard instead of waiting out the holder.
+        let _commit = handle.commit_guard_cancellable(cancel)?;
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -9016,6 +9031,9 @@ fn execute_update(
     // F7 ordering (see the DELETE twin): sync live column files
     // before patch/pointer files become durable.
     for s in &staged {
+        // #382: honour cancellation between per-partition fsyncs
+        // (pre-marker abort; no patch files written yet).
+        check_token(cancel)?;
         handle.flush_disk_date(s.date)?;
         crate::partition::sync_live_partition(&s.part_root, schema)?;
     }
@@ -9071,7 +9089,8 @@ fn execute_update(
     let table_name = handle.name().to_string();
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        let _commit = handle.commit_guard();
+        // #382: cancellable acquisition (pre-marker; see DELETE).
+        let _commit = handle.commit_guard_cancellable(cancel)?;
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -62614,5 +62633,143 @@ mod tests {
             total, 139,
             "exact row count after DELETE (100 + 20 + 20 - 1)"
         );
+    }
+
+    /// #382: a background seal whose layout fence keeps changing
+    /// (a tombstone landing between every build and its publish)
+    /// must SETTLE after a bounded number of rebuilds instead of
+    /// looping forever — its done signal is what
+    /// `wait_inflight_settled` (DELETE/UPDATE) and explicit `SEAL`
+    /// wait on, so an unbounded rebuild loop stalls every waiter
+    /// until the client statement timeout. Choreography: a helper
+    /// thread continuously lands a fresh tombstone pointer on
+    /// disk (the fence's deleted state, changed every few ms)
+    /// while the test waits on the job's done signal under a
+    /// 60 s watchdog. Every build+publish cycle therefore fails
+    /// its fence check almost surely (the refresh-to-publish
+    /// window spans a whole build). On the pre-fix code the
+    /// worker rebuilds without bound and the watchdog fires; the
+    /// fixed worker settles with an error after its attempt
+    /// budget. N = tombstone landings applied.
+    #[test]
+    fn seal_fence_rebuilds_are_bounded_382() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute(
+                "CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        for base in (1..=20000i64).step_by(2000) {
+            let mut vals = String::new();
+            for i in base..base + 2000 {
+                if !vals.is_empty() {
+                    vals.push(',');
+                }
+                vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+            }
+            engine
+                .execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed");
+        }
+        let handle = engine.lookup_table("t").expect("handle");
+        let date = crate::types::Date::new(2026, 12, 10).expect("date");
+        let part = root.join("2026.12.10").join("t");
+
+        // Helper: keep changing the on-disk deleted state. Started
+        // BEFORE scheduling so landings are already flowing when
+        // the job's fence is taken.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let landings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (stop_h, land_h, part_h) = (Arc::clone(&stop), Arc::clone(&landings), part.clone());
+        let helper = std::thread::spawn(move || {
+            while !stop_h.load(std::sync::atomic::Ordering::Relaxed) {
+                let k = land_h.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let layout = match crate::partition::current_layout_desc(&part_h) {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                let gen = crate::partition::live_generation_name(&part_h);
+                let mut bm = crate::partition::DeletedBitmap::new(20000);
+                for row in 0..(k as usize % 61 + 1) {
+                    bm.set(row);
+                }
+                let txid = 9_000_000 + k;
+                let pointer = crate::partition::DeletedPointer::from_bitmap(txid, gen, layout, &bm);
+                if crate::partition::write_deleted_bitmap(&part_h, txid, bm.as_bytes()).is_ok() {
+                    let _ = pointer.write_atomic(&part_h);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        crate::bg_seal::schedule_handle(Arc::clone(&handle), date, true).expect("schedule seal");
+        // Settled-with-error also counts as settled (the fix's
+        // exhaustion path); only the watchdog timeout does not.
+        let outcome = crate::bg_seal::wait_seal_result(&part, date, Duration::from_secs(60));
+        let settled = match &outcome {
+            Ok(()) => true,
+            Err(e) => !e.to_string().contains("timed out"),
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        helper.join().expect("helper thread");
+        let n = landings.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("SEAL382 settled={settled} outcome={outcome:?} landings={n} N={n}");
+        assert!(
+            settled,
+            "seal job never settled under continuous fence churn \
+             after {n} tombstone landings (#382 unbounded rebuild \
+             loop stalls its waiters)"
+        );
+        assert!(n >= 5, "too few invalidations exercised: N={n}");
+    }
+
+    /// #382 (fix part): `commit_guard_cancellable` must abort
+    /// promptly when the statement token fires while queued
+    /// behind a commit-guard holder — the plain `commit_guard()`
+    /// lock() ignores cancellation, so a DELETE/UPDATE queued
+    /// behind a long seal publish held its delete guard until
+    /// the holder finished. N=2 acquisitions examined (cancelled
+    /// -> Err, free -> Ok).
+    #[test]
+    fn commit_guard_cancellable_aborts_when_cancelled_382() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        let handle = engine.lookup_table("t").expect("handle");
+
+        // Holder keeps the commit guard; waiter must error on cancel.
+        let _holder = handle.commit_guard();
+        let token = Arc::new(crate::sql::cancel::CancelToken::new());
+        let (tx, rx) = mpsc::channel::<bool>();
+        let h2 = Arc::clone(&handle);
+        let tok2 = Arc::clone(&token);
+        let waiter = std::thread::spawn(move || {
+            let ok = h2.commit_guard_cancellable(Some(tok2.as_ref())).is_ok();
+            let _ = tx.send(ok);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        token.cancel();
+        let cancelled_result = rx.recv_timeout(Duration::from_secs(5)).ok();
+        drop(_holder);
+        waiter.join().expect("waiter thread");
+        assert_eq!(
+            cancelled_result,
+            Some(false),
+            "cancellable commit guard must fail after cancellation (N=1)"
+        );
+
+        // Free lock: acquisition succeeds.
+        let guard = handle
+            .commit_guard_cancellable(None)
+            .expect("free commit guard acquires");
+        drop(guard);
+        eprintln!("COMMITCANCEL382 cancelled->Err, free->Ok N=2");
     }
 }

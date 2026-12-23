@@ -3496,6 +3496,37 @@ impl TableHandle {
         }
     }
 
+    /// Commit guard acquired cancellably (#382): same spin as
+    /// [`Self::delete_guard`], for statement threads that already
+    /// hold the delete guard and queue behind a long commit-guard
+    /// holder (a background seal publish). The plain
+    /// [`Self::commit_guard`] `lock()` ignores the statement's
+    /// cancel token entirely, so a DELETE/UPDATE whose statement
+    /// timeout fires while queued on the commit guard cannot
+    /// abort — and releases its delete guard — until the holder
+    /// finishes, however long that takes under IO contention.
+    /// Pre-marker only: callers must use this solely where
+    /// aborting before the commit marker is safe (the layout
+    /// recheck has not run yet).
+    #[track_caller]
+    pub(crate) fn commit_guard_cancellable(
+        &self,
+        cancel: Option<&super::cancel::CancelToken>,
+    ) -> Result<TrackedGuard<'_>> {
+        loop {
+            if let Some(inner) = self.commit_lock.try_lock() {
+                let id = crate::rt_watchdog::register_guard(
+                    "commit",
+                    self.name(),
+                    std::panic::Location::caller(),
+                );
+                return Ok(TrackedGuard { inner, id });
+            }
+            super::cancel::check_token(cancel)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Exclusive publish-gate hold (ALTER/RENAME publish, design
     /// §4.3 step 5/§4.8): blocks NEW snapshot acquisitions on this
     /// handle while generation flips / directory renames land, so a
