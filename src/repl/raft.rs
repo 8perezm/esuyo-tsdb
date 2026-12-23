@@ -420,6 +420,19 @@ pub struct FaultControl {
     /// to a lagging peer as progress for that peer (its `matched`
     /// index does not move until the install lands).
     snapshot_progress_to: Mutex<HashMap<u64, SnapshotProgressTo>>,
+    /// Test-only (#332): delay before this node's follower-side
+    /// AppendEntries handling reaches the Raft core, simulating a
+    /// slow follower append (slow disk/fsyc queue) while the leader
+    /// keeps heartbeating. Persistent while set (0 = off) so every
+    /// AppendEntries arriving in the window is delayed, exactly as
+    /// when the core is busy appending earlier entries.
+    append_processing_delay_ms: AtomicU64,
+    /// Test-only (#332): one-shot delay of the AppendEntries
+    /// *response* after the core has processed the request (the
+    /// follower already holds the entry; only the ack is late).
+    /// Simulates a lost/delayed ack for the last log entry: the
+    /// leader must retry the tail on its own, with no new write.
+    append_response_delay_once_ms: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -622,6 +635,27 @@ impl FaultControl {
     }
     fn snapshot_build_delay(&self) -> Duration {
         Duration::from_millis(self.snapshot_build_delay_ms.load(Ordering::SeqCst))
+    }
+
+    /// Test-only (#332): delay follower-side AppendEntries
+    /// processing (before the Raft core sees the request) by `ms`
+    /// while set; 0 disarms. Persistent, not one-shot: a slow
+    /// append delays every queued AppendEntries behind it.
+    pub fn set_append_processing_delay_ms(&self, ms: u64) {
+        self.append_processing_delay_ms.store(ms, Ordering::SeqCst);
+    }
+    fn append_processing_delay(&self) -> Duration {
+        Duration::from_millis(self.append_processing_delay_ms.load(Ordering::SeqCst))
+    }
+
+    /// Test-only (#332): delay the next AppendEntries response on
+    /// this node by `ms` after core processing (one-shot).
+    pub fn set_append_response_delay_once_ms(&self, ms: u64) {
+        self.append_response_delay_once_ms
+            .store(ms, Ordering::SeqCst);
+    }
+    fn take_append_response_delay_once(&self) -> Duration {
+        Duration::from_millis(self.append_response_delay_once_ms.swap(0, Ordering::SeqCst))
     }
 }
 
@@ -3865,6 +3899,7 @@ impl RaftNetworkFactory<TypeConfig> for RaftNetworkFactoryImpl {
             faults: Arc::clone(&self.faults),
             meta: Arc::clone(&self.meta),
             session: None,
+            ae_session: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -3879,7 +3914,22 @@ pub struct RaftNetworkImpl {
     /// Cached peer session, reused across RPCs (Phase 7f Bug #21).
     /// Returned to the cache only after a fully successful RPC
     /// round trip; dropped on any error so the next call redials.
+    /// Used by the Vote and InstallSnapshot RPCs; AppendEntries uses
+    /// `ae_session` below.
     session: Option<net::ClientSession>,
+    /// AppendEntries session slot (#332): AppendEntries round trips
+    /// run in detached tasks (see `append_entries`) so a caller
+    /// timeout — Openraft wraps every AppendEntries RPC in
+    /// `heartbeat_interval` — cannot destroy the session mid-flight.
+    /// The detached task owns the session until it has read exactly
+    /// one response, then returns it here for the next retry. A
+    /// retry after a lost/delayed ack therefore reuses a live,
+    /// in-sync connection instead of paying a fresh
+    /// connect+handshake inside the same heartbeat budget — the
+    /// retry livelock behind the #332 stall, where every attempt
+    /// timed out at the leader although the follower already held
+    /// the entry. The lock is never held across an await.
+    ae_session: Arc<std::sync::Mutex<Option<net::ClientSession>>>,
 }
 
 type RpcErr = RPCError<u64, BasicNode, RaftError<u64>>;
@@ -3902,6 +3952,62 @@ impl Drop for SnapshotHeartbeatGuard {
 impl RaftNetworkImpl {
     fn unreachable(&self, msg: String) -> RpcErr {
         RPCError::Unreachable(Unreachable::new(&Error::Repl(msg)))
+    }
+
+    /// Dial + handshake a fresh peer session (#332 detached
+    /// AppendEntries tasks own this; see `append_entries`). The
+    /// connect/handshake budget is the caller's TTL widened
+    /// (connect bound below), not the bare heartbeat TTL: a retry
+    /// that must redial under load used to have to fit
+    /// connect+handshake+send+append+reply inside one heartbeat
+    /// interval, so it timed out forever although the follower was
+    /// healthy and already held the entry.
+    async fn dial_peer_session(
+        secret: &Option<Vec<u8>>,
+        self_id: u64,
+        target: u64,
+        addr: &str,
+        ttl: Duration,
+    ) -> std::result::Result<net::ClientSession, RpcErr> {
+        let stream = match tokio::time::timeout(ttl, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(RPCError::Unreachable(Unreachable::new(&e)));
+            }
+            Err(_) => {
+                return Err(RPCError::Timeout(RaftTimeout {
+                    action: RPCTypes::AppendEntries,
+                    id: self_id,
+                    target,
+                    timeout: ttl,
+                }));
+            }
+        };
+        let session = tokio::time::timeout(
+            ttl,
+            net::connect_client_on_stream(secret, &self_id.to_string(), 0, stream),
+        )
+        .await;
+        match session {
+            Ok(Ok(s)) => {
+                if s.welcome_node_id != target.to_string() {
+                    return Err(RPCError::Unreachable(Unreachable::new(&Error::Repl(
+                        format!(
+                            "raft peer {target} answered as node {:?} (wrong node)",
+                            s.welcome_node_id
+                        ),
+                    ))));
+                }
+                Ok(s)
+            }
+            Ok(Err(e)) => Err(RPCError::Unreachable(Unreachable::new(&e))),
+            Err(_) => Err(RPCError::Timeout(RaftTimeout {
+                action: RPCTypes::AppendEntries,
+                id: self_id,
+                target,
+                timeout: ttl,
+            })),
+        }
     }
 
     /// Spawn empty-AppendEntries heartbeats to the snapshot target
@@ -3932,6 +4038,7 @@ impl RaftNetworkImpl {
             faults: Arc::clone(&self.faults),
             meta: Arc::clone(&self.meta),
             session: None,
+            ae_session: Arc::new(std::sync::Mutex::new(None)),
         };
         let handle = tokio::spawn(async move {
             while !stop_task.load(Ordering::Relaxed) {
@@ -4259,25 +4366,155 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
             ));
         }
         let prof_rt = RaftProfileTimer::new();
-        let res: std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RaftError<u64>> =
-            self.roundtrip(
-                net::MSG_RAFT_APPEND_REQ,
-                net::MSG_RAFT_APPEND_RESP,
-                &payload,
-                option.hard_ttl(),
-                RPCTypes::AppendEntries,
-            )
-            .await?;
+        // #332: run the AppendEntries round trip in a detached task
+        // that owns the session until it has read exactly one
+        // response, then recycles it into `ae_session`. Openraft
+        // wraps this call in a `heartbeat_interval` timeout and
+        // cancels the future on expiry; inline, that cancellation
+        // destroyed the session (which the follower may already
+        // have appended + fsynced the entries on), so every retry
+        // paid connect+handshake inside the same small budget and
+        // could time out forever with `matched == last_log - 1` on
+        // the leader while the follower held the tail entry.
+        // Detached, the late response is still consumed (framing
+        // stays in sync, exactly one response per request), the
+        // session is recycled for the retry, and the retry's ack
+        // (follower duplicate fast-path: no re-append, no fsync
+        // wait) lands well within budget. The caller-visible
+        // deadline is unchanged: Openraft's outer timeout still
+        // bounds what this future returns; only the session's
+        // lifetime outlives a cancelled attempt. A Fatal reply (or
+        // any transport error) drops the session in the task, so
+        // the next call redials — as before.
+        let ttl = option.hard_ttl();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let slot = Arc::clone(&self.ae_session);
+        let secret = self.secret.clone();
+        let self_id = self.self_id;
+        let target = self.target;
+        let addr = self.addr.clone();
+        let faults = Arc::clone(&self.faults);
+        tokio::spawn(async move {
+            let unreachable =
+                |msg: String| RPCError::Unreachable(Unreachable::new(&Error::Repl(msg)));
+            let out: std::result::Result<openraft::raft::AppendEntriesResponse<u64>, RpcErr> =
+                (async {
+                    let fault = faults.edge(self_id, target);
+                    if fault.drop {
+                        return Err(unreachable(format!(
+                            "injected fault: edge {self_id}->{target} dropped"
+                        )));
+                    }
+                    if fault.delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(fault.delay_ms)).await;
+                    }
+                    let mut session = {
+                        let taken = slot.lock().ok().and_then(|mut g| g.take());
+                        match taken {
+                            Some(s) => s,
+                            None => {
+                                let bound = ttl
+                                    .checked_mul(4)
+                                    .unwrap_or(Duration::from_secs(2))
+                                    .clamp(Duration::from_millis(500), Duration::from_secs(2));
+                                RaftNetworkImpl::dial_peer_session(
+                                    &secret, self_id, target, &addr, bound,
+                                )
+                                .await?
+                            }
+                        }
+                    };
+                    match session
+                        .send_frame_with_idle_timeout(net::MSG_RAFT_APPEND_REQ, &payload, ttl)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(crate::Error::Io(io)) if io.kind() == std::io::ErrorKind::TimedOut => {
+                            return Err(RPCError::Timeout(RaftTimeout {
+                                action: RPCTypes::AppendEntries,
+                                id: self_id,
+                                target,
+                                timeout: ttl,
+                            }));
+                        }
+                        Err(e) => return Err(unreachable(e.to_string())),
+                    }
+                    // The detached receiver waits past the caller's TTL
+                    // (bounded): the follower may legitimately still be
+                    // fsyncing this batch. Its late response is consumed
+                    // here and discarded by the (already timed-out)
+                    // caller; the recycled session then serves the
+                    // retry. On expiry the session is dropped, never
+                    // reused with a frame possibly outstanding.
+                    let recv_bound = ttl
+                        .checked_mul(8)
+                        .unwrap_or(Duration::from_secs(3))
+                        .clamp(Duration::from_secs(1), Duration::from_secs(3));
+                    let frame = tokio::time::timeout(recv_bound, session.recv_frame()).await;
+                    let body = match frame {
+                        Err(_) => {
+                            return Err(RPCError::Timeout(RaftTimeout {
+                                action: RPCTypes::AppendEntries,
+                                id: self_id,
+                                target,
+                                timeout: ttl,
+                            }));
+                        }
+                        Ok(Err(e)) => return Err(unreachable(e.to_string())),
+                        Ok(Ok(None)) => {
+                            return Err(unreachable("raft peer closed connection".to_string()))
+                        }
+                        Ok(Ok(Some((ty, body)))) => {
+                            if ty == net::MSG_ERROR {
+                                let mut r = net::Reader::new(&body);
+                                let msg =
+                                    r.string().unwrap_or_else(|_| "raft rpc error".to_string());
+                                return Err(unreachable(msg));
+                            }
+                            if ty != net::MSG_RAFT_APPEND_RESP {
+                                return Err(unreachable(format!(
+                                    "raft peer replied with unexpected frame type {ty}"
+                                )));
+                            }
+                            body
+                        }
+                    };
+                    let res: std::result::Result<
+                        openraft::raft::AppendEntriesResponse<u64>,
+                        RaftError<u64>,
+                    > = match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(e) => return Err(unreachable(format!("bad raft rpc response: {e}"))),
+                    };
+                    // Phase 7f: a Fatal reply means the peer's Raft core
+                    // is dead; drop the session (do not recycle a
+                    // corpse) so the next call redials the restarted
+                    // peer.
+                    if matches!(res, Err(RaftError::Fatal(_))) {
+                        return Err(RPCError::RemoteError(RemoteError::new(
+                            target,
+                            res.unwrap_err(),
+                        )));
+                    }
+                    // Fully successful round trip: the stream is in
+                    // sync (exactly one response consumed) — recycle
+                    // the session for the next attempt.
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(session);
+                    }
+                    res.map_err(|e| RPCError::RemoteError(RemoteError::new(target, e)))
+                })
+                .await;
+            let _ = tx.send(out);
+        });
+        let res = match rx.await {
+            Ok(r) => r,
+            Err(_) => Err(self.unreachable(
+                "append-entries round-trip task dropped (runtime shutting down?)".to_string(),
+            )),
+        };
         prof_rt.record(RAFT_PROFILE_RPC_ROUNDTRIP);
-        // Phase 7f: a Fatal reply means the peer's Raft core is dead
-        // (e.g. mid-restart) even though the transport round trip
-        // succeeded and `roundtrip` re-cached the session. Keeping
-        // it would pin every future RPC to the corpse; drop it so
-        // the next call redials the restarted peer.
-        if matches!(res, Err(RaftError::Fatal(_))) {
-            self.session = None;
-        }
-        res.map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))
+        res
     }
 
     async fn vote(
@@ -4483,6 +4720,17 @@ pub struct RaftRuntime {
     /// receive file is a sibling package file, never the live root,
     /// so an aborted/killed transfer leaves no half-installed state.
     snapshot_recv: Mutex<Option<SnapshotRecvState>>,
+    /// Election-suppression depth (#266 snapshot receives, #332
+    /// in-flight AppendEntries appends): while > 0 this node does
+    /// not campaign. A follower whose core is busy appending (and
+    /// fsyncing) an earlier entry must not campaign merely because
+    /// its vote timer aged during the append — the leader is alive
+    /// and its retries are queued behind the append; campaigning
+    /// would inflate the term and depose the leader (#332). The
+    /// counter (not a bool) keeps overlapping suppressions — a
+    /// snapshot receive plus queued AppendEntries — from
+    /// re-enabling elections early; see `election_suppress_begin`.
+    elect_suppress: AtomicU64,
     /// Follower-demand flag (#265), shared with the state machine's
     /// snapshot builder: the watcher sets it while this leader has a
     /// peer behind the snapshot coverage, so builder settle retries
@@ -4531,16 +4779,51 @@ impl RaftRuntime {
     /// the stream (see `send_snapshot_stream`); this suppression is
     /// the belt to that braces, independent of heartbeat arrival.
     fn snapshot_receive_begin(&self) {
-        self.raft.runtime_config().elect(false);
+        self.election_suppress_begin();
     }
 
     /// End a snapshot receive (installed, aborted, or abandoned):
     /// re-enable campaigns unless this node is fenced (the fence
     /// lift on AppendEntries owns re-enabling until then).
     fn snapshot_receive_end(&self) {
-        if !self.meta.snapshot().fenced {
-            self.raft.runtime_config().elect(true);
+        self.election_suppress_end();
+    }
+
+    /// Begin suppressing campaigns (#332): depth-counted so
+    /// overlapping suppressions (snapshot receive + in-flight
+    /// AppendEntries) cannot re-enable elections early. Only the
+    /// 0 -> 1 transition touches the core's elect flag.
+    fn election_suppress_begin(&self) {
+        if self.elect_suppress.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.raft.runtime_config().elect(false);
         }
+    }
+
+    /// End one suppression: on the 1 -> 0 transition re-enable
+    /// campaigns unless this node is fenced (the fence lift on
+    /// AppendEntries owns re-enabling until then).
+    fn election_suppress_end(&self) {
+        loop {
+            let cur = self.elect_suppress.load(Ordering::SeqCst);
+            if cur == 0 {
+                return;
+            }
+            if self
+                .elect_suppress
+                .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if cur == 1 && !self.meta.snapshot().fenced {
+                    self.raft.runtime_config().elect(true);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Whether any election suppression is currently active.
+    fn election_suppressed(&self) -> bool {
+        self.elect_suppress.load(Ordering::SeqCst) > 0
     }
 
     /// #304 follower cluster-identity gate: refuse (retryably,
@@ -5336,8 +5619,31 @@ impl RaftRuntime {
             let leader_commit = rpc.leader_commit;
             // Where this log matches the leader's if the append succeeds.
             let matched = rpc.entries.last().map(|e| e.log_id).or(rpc.prev_log_id);
+            // #332: do not campaign while this AppendEntries is in
+            // flight. The core processing below includes the WAL
+            // append + fsync wait; if that runs past the election
+            // timeout the vote timer ages even though the leader is
+            // alive and retrying (its retries queue behind this
+            // append), and campaigning on completion would inflate
+            // the term and depose the leader. Suppression ends when
+            // the core answers; queued retries then touch the vote
+            // timer before the next tick is processed. The
+            // processing-delay hook (test-only) sits inside the
+            // suppressed window to simulate the slow append.
+            self.election_suppress_begin();
+            let processing_delay = self.faults.append_processing_delay();
+            if !processing_delay.is_zero() {
+                tokio::time::sleep(processing_delay).await;
+            }
             let res = self.raft.append_entries(rpc).await;
+            self.election_suppress_end();
             prof.record(RAFT_PROFILE_RPC_SERVER_HANDLE);
+            // Test-only (#332): late ack after the core already
+            // appended — the leader must retry the tail itself.
+            let response_delay = self.faults.take_append_response_delay_once();
+            if !response_delay.is_zero() {
+                tokio::time::sleep(response_delay).await;
+            }
             if matches!(res, Ok(openraft::raft::AppendEntriesResponse::Success))
                 && self.meta.snapshot().fenced
                 && fence_can_lift(leader_term, leader_commit, matched)
@@ -5348,7 +5654,12 @@ impl RaftRuntime {
                         m.fenced_committed = None;
                     })
                     .map_err(|e| format!("persist fence lift: {e}"))?;
-                self.raft.runtime_config().elect(true);
+                // Another AppendEntries may still be in flight and
+                // suppressing; its suppression end re-enables
+                // elections (the fence is lifted by then).
+                if !self.election_suppressed() {
+                    self.raft.runtime_config().elect(true);
+                }
             }
             let payload = serde_json::to_vec(&res).map_err(|e| e.to_string())?;
             Ok((net::MSG_RAFT_APPEND_RESP, payload))
@@ -7190,6 +7501,7 @@ pub async fn start_raft_node(
         meta: Arc::clone(&meta),
         watcher_iters: Arc::clone(&watcher_iters),
         snapshot_recv: Mutex::new(None),
+        elect_suppress: AtomicU64::new(0),
         snapshot_demand,
         cluster_tag,
     });
