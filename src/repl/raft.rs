@@ -4731,6 +4731,15 @@ pub struct RaftRuntime {
     /// snapshot receive plus queued AppendEntries — from
     /// re-enabling elections early; see `election_suppress_begin`.
     elect_suppress: AtomicU64,
+    /// Whether this runtime currently holds the one snapshot-receive
+    /// suppression counted in `elect_suppress` (#332 round 2): a
+    /// restarted transfer (new offset-0 chunk while a previous
+    /// receive is still counted) must not count twice, and an end
+    /// must not decrement a suppression it does not hold — either
+    /// leak leaves `elect(false)` stuck on forever, so the node can
+    /// never campaign again and a leader loss becomes a permanent
+    /// leaderless cluster (`no leader available` for writes).
+    snapshot_suppress_held: AtomicBool,
     /// Follower-demand flag (#265), shared with the state machine's
     /// snapshot builder: the watcher sets it while this leader has a
     /// peer behind the snapshot coverage, so builder settle retries
@@ -4779,14 +4788,28 @@ impl RaftRuntime {
     /// the stream (see `send_snapshot_stream`); this suppression is
     /// the belt to that braces, independent of heartbeat arrival.
     fn snapshot_receive_begin(&self) {
-        self.election_suppress_begin();
+        // Idempotent (#332 round 2): a restarted transfer sends a
+        // fresh offset-0 chunk while the previous receive is still
+        // counted. Count the snapshot suppression once per runtime,
+        // not once per attempt — a second begin here leaked one
+        // depth level per restart and elect(false) never cleared.
+        if !self.snapshot_suppress_held.swap(true, Ordering::SeqCst) {
+            self.election_suppress_begin();
+        }
     }
 
     /// End a snapshot receive (installed, aborted, or abandoned):
     /// re-enable campaigns unless this node is fenced (the fence
     /// lift on AppendEntries owns re-enabling until then).
     fn snapshot_receive_end(&self) {
-        self.election_suppress_end();
+        // Idempotent (#332 round 2): paired with the held flag so a
+        // double end (handler abort path plus watcher abandonment,
+        // or an abort for a transfer that never began) cannot eat
+        // an unrelated AppendEntries suppression or drive the
+        // depth negative-ward.
+        if self.snapshot_suppress_held.swap(false, Ordering::SeqCst) {
+            self.election_suppress_end();
+        }
     }
 
     /// Begin suppressing campaigns (#332): depth-counted so
@@ -5544,9 +5567,19 @@ impl RaftRuntime {
                 self.snapshot_receive_end();
                 return Err(msg);
             }
-            st.writer
-                .write_all(&data)
-                .map_err(|e| format!("write snapshot chunk: {e}"))?;
+            let write_res = st.writer.write_all(&data);
+            if let Err(e) = write_res {
+                // Abort the receive and release its suppression
+                // (#332 round 2): returning with the state (and the
+                // elect(false) count) held leaked the suppression
+                // until the watcher's 10 s abandonment — or forever
+                // if the leader restarted the transfer (offset 0
+                // overwrote the state and began a second count).
+                *g = None;
+                drop(g);
+                self.snapshot_receive_end();
+                return Err(format!("write snapshot chunk: {e}"));
+            }
             st.offset += data.len() as u64;
             st.last_chunk_at = Instant::now();
             if done {
@@ -7502,6 +7535,7 @@ pub async fn start_raft_node(
         watcher_iters: Arc::clone(&watcher_iters),
         snapshot_recv: Mutex::new(None),
         elect_suppress: AtomicU64::new(0),
+        snapshot_suppress_held: AtomicBool::new(false),
         snapshot_demand,
         cluster_tag,
     });
@@ -7584,6 +7618,64 @@ mod tests {
         let engine = crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
             .expect("engine open");
         (Arc::new(engine), state)
+    }
+
+    /// #332 round 2: a snapshot transfer restarted mid-stream sends a
+    /// fresh offset-0 chunk, which used to count a SECOND election
+    /// suppression while the first was still held. The single end on
+    /// install/abandon then left depth 1 forever: `elect(false)`
+    /// stuck, the node could never campaign again, and losing the
+    /// leader left the cluster with no electable candidate (gateway
+    /// writes rejected `no leader available` long after the
+    /// surviving nodes were up). N=2 begins (one restart) + 1 end
+    /// must leave no suppression; a double end must be a no-op.
+    #[tokio::test]
+    async fn snapshot_receive_suppression_restart_does_not_leak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), Arc::clone(&state), rcfg)
+            .await
+            .expect("raft node starts");
+        // Transfer attempt 1 begins; leader restarts the transfer
+        // (attempt 2 begins again at offset 0); attempt 2 installs.
+        runtime.snapshot_receive_begin();
+        runtime.snapshot_receive_begin();
+        assert!(
+            runtime.election_suppressed(),
+            "suppression must be held during the transfer"
+        );
+        runtime.snapshot_receive_end();
+        assert_eq!(
+            runtime.elect_suppress.load(Ordering::SeqCst),
+            0,
+            "N=2 snapshot begins + 1 end leaked election suppression (depth>0 pins elect(false) forever)"
+        );
+        // A second end (watcher abandonment after the handler already
+        // ended, or an abort for a transfer that never began) is safe.
+        runtime.snapshot_receive_end();
+        assert_eq!(runtime.elect_suppress.load(Ordering::SeqCst), 0);
+        // Normal pairing still suppresses between begin and end.
+        runtime.snapshot_receive_begin();
+        assert!(runtime.election_suppressed());
+        runtime.snapshot_receive_end();
+        assert!(!runtime.election_suppressed());
+        eprintln!("332r2: N=2 begins + 1 end leaves suppression depth 0 (no leak)");
+        runtime.shutdown().await;
     }
 
     fn blank_entry(term: u64, leader: u64, index: u64) -> RaftEntry {
