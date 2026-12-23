@@ -3884,7 +3884,7 @@ impl crate::Engine {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(date),
                 None => crate::tiering::date_root_on_disk(root, date),
-            };
+            }?;
             let part_root = date_root.join(table);
             let live = current_layout_desc(&part_root)?;
             if live != *expected {
@@ -4177,7 +4177,7 @@ impl crate::Engine {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(part.date),
                 None => crate::tiering::date_root_on_disk(root, part.date),
-            };
+            }?;
             let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
@@ -4384,7 +4384,7 @@ impl crate::Engine {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(part.date),
                 None => crate::tiering::date_root_on_disk(root, part.date),
-            };
+            }?;
             let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
@@ -4634,7 +4634,7 @@ impl crate::Engine {
                 let date_root = match handle.tier_registry() {
                     Some(tiers) => tiers.date_root(part.date),
                     None => crate::tiering::date_root_on_disk(root, part.date),
-                };
+                }?;
                 let part_root = date_root.join(handle.name());
                 let live_layout = current_layout_desc(&part_root)?;
                 if live_layout != part.layout {
@@ -4712,7 +4712,7 @@ impl crate::Engine {
                 let date_root = match handle.tier_registry() {
                     Some(tiers) => tiers.date_root(part.date),
                     None => crate::tiering::date_root_on_disk(root, part.date),
-                };
+                }?;
                 let part_root = date_root.join(handle.name());
                 let live_layout = current_layout_desc(&part_root)?;
                 if live_layout != part.layout {
@@ -6937,6 +6937,9 @@ impl crate::Engine {
                 Some(tiers) => tiers.date_root(date),
                 None => crate::tiering::date_root_on_disk(r, date),
             };
+            // #343: unconfigured tier — skip the heal rewrite (never
+            // write a sidecar into the hot tree for a tiered date).
+            let Ok(date_root) = date_root else { return };
             let part = date_root.join(table);
             let storage = crate::partition::resolve_storage_dir(&part);
             if !storage.is_dir() {

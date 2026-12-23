@@ -204,6 +204,75 @@ pub(crate) fn schema_less_partition_is_provably_empty(partition_root: &Path) -> 
     true
 }
 
+/// Whether a partition directory carries storage evidence of data
+/// rows (issue #342): a `CURRENT` generation pointer, a `.layout`
+/// naming body rows (or an unreadable one), tombstone/update overlay
+/// pointers, a `.checksums` sidecar recording non-empty column
+/// files, a compression manifest, a live `gen-*` generation holding
+/// files, or any non-staging column/container file at the partition
+/// root or in its live generation. This is the discovery predicate
+/// for schema-less partitions in verify-data and in backup source
+/// scans: a partition found this way but holding no `.schema` is
+/// corrupt, never skipped. Staging-only entries (`.seg-*`,
+/// `.copy-tmp-*`, `.alter-tmp-*`) and descriptor-only files
+/// (`.attrs`) are not evidence; neither is a directory tree whose
+/// only entries are subdirectories other than generations.
+pub(crate) fn partition_carries_data_evidence(partition_root: &Path) -> bool {
+    if partition_root.join(CURRENT_FILE).is_file()
+        || partition_root.join(DELETED_POINTER_FILE).is_file()
+        || partition_root.join(UPDATED_POINTER_FILE).is_file()
+    {
+        return true;
+    }
+    match LayoutDesc::read_from(partition_root) {
+        Ok(Some(desc)) if desc.body_rows > 0 => return true,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    let storage = resolve_storage_dir(partition_root);
+    if storage.join(crate::compress::MANIFEST_FILE_NAME).is_file() {
+        return true;
+    }
+    // A checksum sidecar recording non-empty column files proves
+    // rows existed even when every column file itself is gone.
+    for dir in [partition_root, storage.as_path()] {
+        if let Ok(bytes) = fs::read(dir.join(CHECKSUMS_FILE)) {
+            match parse_checksums(&bytes) {
+                Ok(entries) if entries.iter().any(|(_, len, _)| *len > 0) => return true,
+                Ok(_) => {}
+                Err(_) => return true,
+            }
+        }
+    }
+    fn dir_has_data_file(dir: &Path) -> bool {
+        fs::read_dir(dir).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !e.path().is_file() {
+                    // A generation subdirectory holding files is
+                    // data evidence even when `CURRENT` is gone.
+                    return e.path().is_dir()
+                        && name.starts_with("gen-")
+                        && dir_has_data_file(&e.path());
+                }
+                if name.starts_with('.')
+                    || name.starts_with(".seg-")
+                    || name.starts_with(".copy-tmp-")
+                    || name.starts_with(".alter-tmp-")
+                    || name.ends_with(".parted")
+                    || name.ends_with(".gidx")
+                    || name.ends_with(".sidx")
+                    || name.ends_with(".tmp")
+                {
+                    return false;
+                }
+                true
+            })
+        })
+    }
+    dir_has_data_file(partition_root) || dir_has_data_file(&storage)
+}
+
 /// fsync a directory best-effort (checkpoint durability of renames /
 /// CURRENT flips / staging creation; unsupported on some platforms,
 /// where the rename is still atomic).
@@ -6641,18 +6710,13 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                 // directory with neither (stray descriptors only)
                 // is not a partition and stays skipped.
                 let storage = resolve_storage_dir(&part_root);
-                let has_current = part_root.join(CURRENT_FILE).is_file();
-                let has_columns = fs::read_dir(&storage).is_ok_and(|rd| {
-                    rd.flatten().any(|e| {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        e.path().is_file()
-                            && !name.starts_with('.')
-                            && !name.ends_with(".parted")
-                            && !name.ends_with(".gidx")
-                            && !name.ends_with(".sidx")
-                    })
-                });
-                if has_current || has_columns {
+                // Issue #342: discovery by storage evidence, not by
+                // `.schema` presence or top-level column files alone —
+                // a schema-less partition whose only traces are a
+                // `.layout` naming rows, a `.checksums` sidecar, or a
+                // `gen-*` generation (no `CURRENT`) is data-bearing
+                // and corrupt, never skipped.
+                if partition_carries_data_evidence(&part_root) {
                     out.push((
                         part_root.clone(),
                         PartitionChecksumReport {
@@ -6666,7 +6730,7 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                             compressed: true,
                             wal_issues: Vec::new(),
                             meta_issues: vec![format!(
-                                "missing .schema: partition {} has CURRENT or column files \
+                                "missing .schema: partition {} carries data files \
                                  but no .schema file",
                                 part_root.display()
                             )],
@@ -7744,7 +7808,7 @@ fn journal_partition_schema_full(
     }
     // Fast path: the journal root's own target partition.
     if let Some(root) = roots.first() {
-        let path = crate::tiering::date_root_on_disk(root, date)
+        let path = crate::tiering::date_root_on_disk(root, date)?
             .join(table)
             .join(".schema");
         if let Some(found) = readable_matching(&path, table, expected_version) {
@@ -7913,7 +7977,7 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
         {
             // Roll forward (design §2.4 step 3, COMMIT).
             for (date, placement, start_row, row_count) in &parts {
-                let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                let part_root = crate::tiering::date_root_on_disk(root, *date)?.join(&table);
                 // Issue #317: resolve the schema at the COMMIT's
                 // version across every tier root. No match refuses
                 // loudly here, before any mutation of this
@@ -8025,7 +8089,7 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
                     ..
                 } = rec
                 {
-                    let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                    let part_root = crate::tiering::date_root_on_disk(root, *date)?.join(&table);
                     if part_root.is_dir() {
                         if let Ok(schema) =
                             journal_partition_schema(&roots, &table, *date, begin_version)
@@ -8037,7 +8101,7 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
             }
             for rec in &mine {
                 if let CopyJournalRecord::Touch { date, .. } = rec {
-                    let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                    let part_root = crate::tiering::date_root_on_disk(root, *date)?.join(&table);
                     delete_tx_staging_in_partition(&part_root, txid);
                 }
             }
@@ -8161,7 +8225,7 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
             // pointer, so a corrupt journal cannot half-publish.
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 if !part_root.is_dir() {
                     return Err(Error::CorruptColumnFile(format!(
                         "DELETE journal commit for tx {txid} ({table} {date}): \
@@ -8175,7 +8239,7 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
             }
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 // A malformed existing pointer is simply overwritten
                 // by the roll-forward; an already-correct one is
                 // left alone (§18 step 3 idempotence).
@@ -8538,7 +8602,7 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
         if let Some(commit) = commit {
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 if !part_root.is_dir() {
                     return Err(Error::CorruptColumnFile(format!(
                         "UPDATE journal commit for tx {txid} ({table} {date}): \
@@ -8552,7 +8616,7 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
             }
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 let existing = UpdatedPointer::read_from(&part_root).ok().flatten();
                 if existing.as_ref() != Some(&part.pointer) {
                     part.pointer.write_atomic(&part_root)?;
