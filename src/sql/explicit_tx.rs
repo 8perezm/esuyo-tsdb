@@ -3801,6 +3801,36 @@ mod tests {
         assert_eq!(normalize_savepoint_name("sp2;"), "sp2");
     }
 
+    /// Wait until no holder keeps `root`'s writer lock (#355; the
+    /// #346/#340 remedy from tests/tiering.rs): dropping an Engine
+    /// does not synchronously release the lock — background holders
+    /// (auto-seal/vacuum keeping `Arc<Database>` alive) can keep it
+    /// past the drop, and an immediate reopen then comes up
+    /// READ-ONLY, in which mode both `Database::open_with_tiers`
+    /// recovery and `recover_txdml_journals` are skipped
+    /// (src/database.rs, `recover_txdml_journals`). Condition wait
+    /// on the lock itself with a generous bound, not a sleep-based
+    /// timing assumption.
+    fn wait_root_unlocked(root: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match crate::Database::lock_data_dir(root) {
+                Ok(guard) => {
+                    drop(guard);
+                    return;
+                }
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "data dir stayed locked: {}",
+                        root.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
     fn txdml_rows(engine: &crate::Engine) -> Vec<Vec<Option<String>>> {
         match engine
             .execute("SELECT id, v FROM t ORDER BY id")
@@ -3867,10 +3897,12 @@ mod tests {
         let journal = journals.remove(0);
         let journal_bytes = std::fs::read(&journal).expect("journal bytes");
         drop(engine);
+        wait_root_unlocked(&root);
 
         // Reopen: recovery replays the journal, applies delete +
         // update + insert together, rebuilds the PK index, removes it.
         let engine = crate::Engine::open(&root).expect("reopen recovers txdml");
+        assert!(!engine.is_read_only(), "reopen must be the writer");
         let expected = vec![
             vec![Some("1".into()), Some("99".into())],
             vec![Some("3".into()), Some("30".into())],
@@ -3883,8 +3915,10 @@ mod tests {
         // Re-write the exact same journal and reopen again: apply is
         // idempotent (duplicate pointer txid skips; overlapping insert
         // verifies and skips), leaving rows unchanged.
+        wait_root_unlocked(&root);
         std::fs::write(&journal, &journal_bytes).expect("rewrite journal");
         let engine = crate::Engine::open(&root).expect("reopen replay");
+        assert!(!engine.is_read_only(), "replay reopen must be the writer");
         assert_eq!(txdml_rows(&engine), expected, "replayed rows unchanged");
         assert!(!journal.exists(), "replayed journal must be removed");
 
@@ -3894,7 +3928,12 @@ mod tests {
         std::fs::write(&torn, [0x10u8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 2])
             .expect("write torn journal");
         drop(engine);
+        wait_root_unlocked(&root);
         let engine = crate::Engine::open(&root).expect("reopen with torn journal");
+        assert!(
+            !engine.is_read_only(),
+            "torn-journal reopen must be the writer"
+        );
         assert_eq!(txdml_rows(&engine), expected, "torn journal must not apply");
         assert!(!torn.exists(), "torn journal must be removed");
     }
@@ -4017,9 +4056,20 @@ mod tests {
             drop(engine);
 
             // Reopen twice: recovery replays any surviving journal,
-            // then a second open proves idempotence.
+            // then a second open proves idempotence. Each reopen
+            // first waits for the previous holder to release the
+            // writer lock (#355): a read-only reopen would skip
+            // journal recovery entirely and could observe the tree
+            // while the dropped engine's background holders are
+            // still settling it.
             for reopen in 1..=2 {
+                wait_root_unlocked(&root);
                 let engine = crate::Engine::open(&root).expect("reopen");
+                assert!(
+                    !engine.is_read_only(),
+                    "seed {seed} reopen {reopen}: reopen must be the writer, \
+                     not a read-only bystander that skips recovery"
+                );
                 assert_eq!(
                     txdml_rows(&engine),
                     expected,

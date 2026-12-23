@@ -1537,9 +1537,19 @@ async fn cancel_forwarding() {
             esuyo_tsdb::release_query_pause();
         }
     }
-    // Engine-keyed arm: sibling clusters' statements in this
-    // process (parallel gateway tests) must not consume it.
-    esuyo_tsdb::arm_query_pause_next_for_engine(&cluster.leader.engine);
+    // Seq-keyed arm (#350): park only this pipeline's
+    // `esuyo_wait_for_seq(999999999, ..)` statement, on whichever
+    // node the gateway routes it to. The previous engine-keyed arm
+    // (leader only) flaked under load: read routing is
+    // read-your-writes with a random pick among eligible replicas
+    // (src/gateway/session.rs `pick`/`choose_read_node`), so when
+    // the snapshot/verify pass routed the pipeline to a replica,
+    // the leader-keyed pause was never reached and the test hit
+    // its 60s deadline below. The seq argument identifies this
+    // statement on any node; sibling-cluster statements and the
+    // gateway's own lag-verification waits (small real seqs) can
+    // never consume it.
+    esuyo_tsdb::arm_query_pause_next_wait_for_seq(999999999);
     let _pause_release = QueryPauseReleaseOnDrop;
     let client_task = tokio::spawn(async move {
         let mut blob: Vec<u8> = Vec::new();
