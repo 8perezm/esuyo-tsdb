@@ -40371,6 +40371,21 @@ fn interp_trunc_i128(a: i128, b: i128, step: i128, total: i128) -> i128 {
     if total <= 0 {
         return a;
     }
+    // Round 2 (#312 speed): hardware i64 division when the whole
+    // weighted sum fits; i128 only on overflow/out-of-range.
+    if let (Ok(a64), Ok(b64), Ok(s64), Ok(t64)) = (
+        i64::try_from(a),
+        i64::try_from(b),
+        i64::try_from(step),
+        i64::try_from(total),
+    ) {
+        if let Some(num) = a64
+            .checked_mul(t64 - s64)
+            .and_then(|x| b64.checked_mul(s64).and_then(|y| x.checked_add(y)))
+        {
+            return i128::from(num / t64);
+        }
+    }
     (a * (total - step) + b * step) / total
 }
 
@@ -40384,6 +40399,30 @@ fn interp_decimal_fill_trunc0(
     step: i128,
     total: i128,
 ) -> Option<Decimal> {
+    // Round 2 (#312 speed): integral scale-0 anchors (every
+    // `sum(LONG)` anchor) take the i64 path and build the result
+    // directly at scale 0 — no `trunc` call on the result.
+    if a.scale() == 0 && b.scale() == 0 && total > 0 {
+        if let (Some(ai), Some(bi)) = (a.coeff_i128(), b.coeff_i128()) {
+            if let (Ok(a64), Ok(b64), Ok(s64), Ok(t64)) = (
+                i64::try_from(ai),
+                i64::try_from(bi),
+                i64::try_from(step),
+                i64::try_from(total),
+            ) {
+                if let Some(num) = a64
+                    .checked_mul(t64 - s64)
+                    .and_then(|x| b64.checked_mul(s64).and_then(|y| x.checked_add(y)))
+                {
+                    return Some(Decimal::from_i64(num / t64));
+                }
+            }
+            let num = ai
+                .checked_mul(total - step)?
+                .checked_add(bi.checked_mul(step)?)?;
+            return Some(Decimal::from_coeff16(num / total, 0));
+        }
+    }
     let s = a.scale().max(b.scale());
     if let (Some(ai), Some(bi)) = (a.coeff_i128_at_scale(s), b.coeff_i128_at_scale(s)) {
         if total <= 0 {

@@ -1273,13 +1273,15 @@ pub(crate) fn linear_int_agg(def: &AggregateDef) -> bool {
 /// flags cover every aggregate, direct or inside a compound
 /// expression.
 pub(crate) fn sample_linear_int_agg_flags(plan: &SelectPlan) -> Vec<bool> {
-    let mut flags = vec![false; plan.aggregates.len()];
+    // Round 2 (#312 speed): no allocation on non-LINEAR plans;
+    // callers read flags through `.get(..).unwrap_or(false)`.
     if !matches!(
         plan.sample_by.as_ref().map(|s| &s.fill),
         Some(FillSpec::Linear)
     ) {
-        return flags;
+        return Vec::new();
     }
+    let mut flags = vec![false; plan.aggregates.len()];
     for (id, def) in plan.aggregates.iter().enumerate() {
         if linear_int_agg(def) {
             flags[id] = true;
