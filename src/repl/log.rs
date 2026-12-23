@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use super::log_index::{IndexEntry, WalIndex};
 use super::record::{decode_payload, encode_payload, kind_byte_of, LogRecord, RecordKind};
 use crate::error::{Error, Result};
 
@@ -338,14 +339,6 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 #[derive(Debug, Clone)]
-struct IndexEntry {
-    term: u64,
-    segment_first: u64,
-    offset: u64,
-    total_len: u64, // including 4-byte length prefix
-}
-
-#[derive(Debug, Clone)]
 struct SegmentInfo {
     first_seq: u64,
     path: PathBuf,
@@ -389,7 +382,7 @@ struct StandbyState {
 struct WalInner {
     dir: PathBuf,
     config: WalConfig,
-    index: BTreeMap<u64, IndexEntry>,
+    index: WalIndex,
     segments: BTreeMap<u64, SegmentInfo>,
     writer: Option<File>,
     active_first: u64, // 0 = none open yet
@@ -512,7 +505,8 @@ fn encode_frame(record: &LogRecord) -> Result<Vec<u8>> {
 }
 
 struct Scanned {
-    records_index: BTreeMap<u64, IndexEntry>,
+    /// `(seq, entry)` of every valid frame, in seq order.
+    records_index: Vec<(u64, IndexEntry)>,
     valid_len: u64,
     last_seq: u64,
 }
@@ -524,7 +518,7 @@ fn scan_segment(
     truncate_torn: bool,
 ) -> Result<Scanned> {
     let bytes = fs::read(path)?;
-    let mut index = BTreeMap::new();
+    let mut index: Vec<(u64, IndexEntry)> = Vec::new();
     let mut off: usize = 0;
     let mut last_seq = 0u64;
     let mut torn_at: Option<usize> = None;
@@ -582,7 +576,7 @@ fn scan_segment(
                 path.display()
             )));
         }
-        if let Some(&prev) = index.keys().last() {
+        if let Some(&(prev, _)) = index.last() {
             if seq != prev + 1 {
                 return Err(corrupt(format!(
                     "segment {} seq gap: {prev} then {seq}",
@@ -590,7 +584,7 @@ fn scan_segment(
                 )));
             }
         }
-        index.insert(
+        index.push((
             seq,
             IndexEntry {
                 term,
@@ -598,7 +592,7 @@ fn scan_segment(
                 offset: start as u64,
                 total_len: (4 + len) as u64,
             },
-        );
+        ));
         last_seq = seq;
         off += 4 + len;
     }
@@ -661,7 +655,7 @@ impl Wal {
         }
         seg_files.sort();
         // Remove zero-length trailing segment files (created but never written).
-        let mut index: BTreeMap<u64, IndexEntry> = BTreeMap::new();
+        let mut index = WalIndex::default();
         let mut segments: BTreeMap<u64, SegmentInfo> = BTreeMap::new();
         let mut removed_empty_segment = false;
         for (i, (first, path)) in seg_files.iter().enumerate() {
@@ -686,7 +680,11 @@ impl Wal {
                     last_seq: last,
                 },
             );
-            index.extend(scanned.records_index);
+            // A seq gap between segments is not pushed; it is reported by
+            // the contiguity check below.
+            for (seq, entry) in scanned.records_index {
+                index.push(seq, entry);
+            }
         }
         if removed_empty_segment {
             crate::partition::sync_dir(&dir)?;
@@ -918,7 +916,7 @@ impl Wal {
     }
 
     pub fn term_at(&self, seq: u64) -> Option<u64> {
-        self.lock().index.get(&seq).map(|e| e.term)
+        self.lock().index.get(seq).map(|e| e.term)
     }
 
     pub fn segment_infos(&self) -> Vec<(u64, u64, u64)> {
@@ -1365,7 +1363,7 @@ impl Wal {
             return Err(Error::Repl("wal is closed".into()));
         }
         if record.seq < g.next_seq {
-            if let Some(e) = g.index.get(&record.seq) {
+            if let Some(e) = g.index.get(record.seq) {
                 if e.term != record.term {
                     return Err(corrupt(format!(
                         "seq {} term mismatch: stored {}, incoming {}",
@@ -1421,7 +1419,9 @@ impl Wal {
         let frame_len = frame.len() as u64;
         let need_rotate = g.active_first != 0
             && g.active_len > 0
-            && g.active_len + frame_len > g.config.segment_bytes;
+            // The index holds 4-byte frame offsets.
+            && (g.active_len + frame_len > g.config.segment_bytes
+                || g.active_len > u64::from(u32::MAX));
         if g.active_first == 0 || need_rotate {
             // Sync & close current before rotating. F-01: a failed
             // rotation sync must fail this append BEFORE the new
@@ -1570,7 +1570,7 @@ impl Wal {
             info.file_len = g.active_len;
             info.last_seq = record.seq;
         }
-        g.index.insert(
+        let indexed = g.index.push(
             record.seq,
             IndexEntry {
                 term: record.term,
@@ -1579,6 +1579,7 @@ impl Wal {
                 total_len: frame_len,
             },
         );
+        debug_assert!(indexed, "wal index gap at seq {}", record.seq);
         g.last_seq = record.seq;
         g.next_seq = record.seq + 1;
         if record.seq < g.first_seq {
@@ -1648,7 +1649,7 @@ impl Wal {
         // fail with EOF ("failed to fill whole buffer") — which Raft
         // storage surfaces as a fatal error.
         let g = self.lock();
-        let (seg_first, offset, total_len) = match g.index.get(&seq) {
+        let (seg_first, offset, total_len) = match g.index.get(seq) {
             Some(e) => (e.segment_first, e.offset, e.total_len),
             None => {
                 if seq < g.first_seq || seq > g.last_seq {
@@ -1689,7 +1690,7 @@ impl Wal {
         if from_seq > to_seq_inclusive {
             return Ok(Vec::new());
         }
-        match g.index.get(&from_seq) {
+        match g.index.get(from_seq) {
             Some(_) => {}
             None => {
                 if from_seq < g.first_seq || from_seq > g.last_seq {
@@ -1705,7 +1706,7 @@ impl Wal {
         let mut runs: Vec<(u64, Vec<(u64, usize)>)> = Vec::new();
         let mut seq = from_seq;
         loop {
-            let Some(e) = g.index.get(&seq) else {
+            let Some(e) = g.index.get(seq) else {
                 // Past the last seq is a normal stop; a hole inside the
                 // retained range is the same LogGap `read_at` raises.
                 if seq <= g.last_seq {
@@ -1775,14 +1776,14 @@ impl Wal {
         let g = self.lock();
         let mut seq = from.max(g.first_seq);
         while seq <= to && seq <= g.last_seq {
-            let seg_first = match g.index.get(&seq) {
+            let seg_first = match g.index.get(seq) {
                 Some(e) => e.segment_first,
                 None => break,
             };
             let path = g.dir.join(segment_name(seg_first));
             let bytes = fs::read(&path)?;
             while seq <= to {
-                let entry = match g.index.get(&seq) {
+                let entry = match g.index.get(seq) {
                     Some(e) if e.segment_first == seg_first => e,
                     _ => break,
                 };
@@ -1920,9 +1921,8 @@ impl Wal {
         // segment that truncate just deleted).
         self.cancel_standby(&mut g, false);
         g.writer.take();
-        let keep_seg = g.index.get(&seq).map(|e| e.segment_first);
-        let new_len_in_keep: Option<u64> = g.index.get(&seq).map(|e| e.offset + e.total_len);
-        let keys: Vec<u64> = g.index.keys().copied().filter(|&k| k > seq).collect();
+        let keep_seg = g.index.get(seq).map(|e| e.segment_first);
+        let new_len_in_keep: Option<u64> = g.index.get(seq).map(|e| e.offset + e.total_len);
         let seg_firsts: Vec<u64> = g.segments.keys().copied().collect();
         let seg_bytes = g.config.segment_bytes;
         let mut io_err: Option<std::io::Error> = None;
@@ -1975,9 +1975,7 @@ impl Wal {
         // error: index, writer, active_len, last_seq and next_seq always
         // agree with what is on disk. Never leave writer=None with stale
         // offsets (F4).
-        for k in &keys {
-            g.index.remove(k);
-        }
+        g.index.truncate_after(seq);
         if let (Some(kf), Some(nl)) = (keep_seg, truncated_len) {
             if let Some(info) = g.segments.get_mut(&kf) {
                 info.file_len = nl;
@@ -2076,15 +2074,7 @@ impl Wal {
         if deleted_any {
             crate::partition::sync_dir(&g.dir)?;
         }
-        let keys: Vec<u64> = g
-            .index
-            .keys()
-            .copied()
-            .filter(|&k| k < before_seq)
-            .collect();
-        for k in &keys {
-            g.index.remove(k);
-        }
+        g.index.remove_before(before_seq);
         if let Some(&f) = g.segments.keys().next() {
             g.first_seq = f;
         } else if before_seq > g.first_seq {
@@ -3133,7 +3123,7 @@ mod tests {
         // Flip a payload byte of seq 2 in place; the index entry stays.
         let (seg_first, offset, total_len) = {
             let g = wal.lock();
-            let e = g.index.get(&2).expect("indexed");
+            let e = g.index.get(2).expect("indexed");
             (e.segment_first, e.offset, e.total_len as usize)
         };
         let path = dir.path().join(segment_name(seg_first));
