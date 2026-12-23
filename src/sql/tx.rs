@@ -113,6 +113,11 @@ struct TxTouchedPart {
     date: Date,
     placement: TxPlacement,
     start_row: u64,
+    /// Segment only: the allocated start exactly as carried by the
+    /// commit record (`TxPartitionCommit::start_row`). The replicated
+    /// rollback legitimizes a missing live column with this record
+    /// value (#287 round 4), never with a `--start` meta file.
+    commit_start_row: Option<u64>,
     row_count: u64,
     /// `CURRENT` content before a `NewPartition` flip (rollback target).
     prev_current: Option<String>,
@@ -1953,6 +1958,7 @@ impl crate::Engine {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: part.start_row,
+                                commit_start_row: None,
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
@@ -1970,6 +1976,7 @@ impl crate::Engine {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: part.start_row,
+                                commit_start_row: None,
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
@@ -1981,26 +1988,59 @@ impl crate::Engine {
                                 .ok_or_else(|| {
                                     Error::Repl("tx commit on a disk table without a root".into())
                                 })?;
-                            let known_start = reg
+                            let registry_start = reg
                                 .txs
                                 .get(&txid)
                                 .and_then(|tx| tx.partitions.get(&part.date))
-                                .and_then(|st| st.allocated_start)
-                                .or_else(|| self.seg_start_read(&part_root, txid));
+                                .and_then(|st| st.allocated_start);
                             // The commit record carries the allocated start
                             // (recorded by the frontend under the mode's
-                            // commit serialization). On a fresh apply/crash
-                            // redo the registry/meta agree with it; on a
-                            // replay after restart both are gone, so the
-                            // record is the only durable source of the
-                            // ORIGINAL start — re-allocating from the current
-                            // visible count would merge the rows twice.
-                            let start = known_start.unwrap_or(part.start_row);
+                            // commit serialization: `commit_parts` for the
+                            // WAL modes, `tx_allocate_segment_start`'s
+                            // return for standalone). It is the durable
+                            // source of the ORIGINAL start — on a replay
+                            // after restart the registry is gone, and
+                            // re-allocating from the current visible count
+                            // would merge the rows twice. The registry's
+                            // standalone allocation, when present, must
+                            // agree with it exactly.
+                            if let Some(registry_start) = registry_start {
+                                if registry_start != part.start_row {
+                                    return Err(Error::CorruptLog(format!(
+                                        "TxCommit Segment tx {txid} partition {}: \
+                                         registry allocated start {registry_start} != \
+                                         commit-record start_row {}",
+                                        part.date, part.start_row
+                                    )));
+                                }
+                            }
+                            let start = part.start_row;
+                            // The allocated-start META is written only on
+                            // the standalone (journal, deferred-sync) path,
+                            // whose frontend already persisted it at
+                            // allocation (`tx_allocate_segment_start`) —
+                            // this read-compare rewrite only repairs a
+                            // missing/torn meta before the merge whose
+                            // rollback legitimizes through it. The
+                            // replicated apply path writes NO meta and
+                            // reads none (#287 round 4): its rollback
+                            // legitimizes through the commit record's
+                            // `start_row` carried in
+                            // `TxTouchedPart::commit_start_row`, so a
+                            // clean replicated commit pays no per-commit
+                            // meta fsync (round 3's replicated write was
+                            // a reproducible COPY regression).
+                            if defer_live_sync
+                                && self.seg_start_read(&part_root, txid) != Some(start)
+                            {
+                                self.seg_start_write(&part_root, txid, start)?;
+                            }
                             let end = start.saturating_add(part.row_count);
                             touched.push(TxTouchedPart {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: start,
+                                commit_start_row: Some(part.start_row),
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
@@ -2111,6 +2151,7 @@ impl crate::Engine {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: part.start_row,
+                                commit_start_row: None,
                                 row_count: part.row_count,
                                 prev_current,
                             });
@@ -2177,7 +2218,8 @@ impl crate::Engine {
             // If rollback itself fails the physical state is
             // uncertain: ban writes until restart.
             if !touched.is_empty() {
-                if let Err(rb) = self.tx_rollback_touched(&handle, txid, &touched) {
+                if let Err(rb) = self.tx_rollback_touched(&handle, txid, &touched, defer_live_sync)
+                {
                     self.ban_writes(format!(
                         "rollback of tx {txid} after commit failure ({e}) failed: {rb}"
                     ));
@@ -2283,6 +2325,7 @@ impl crate::Engine {
         handle: &TableHandle,
         txid: u64,
         touched: &[TxTouchedPart],
+        defer_live_sync: bool,
     ) -> Result<()> {
         let _tier_guards = if handle.is_in_memory() {
             Vec::new()
@@ -2312,7 +2355,33 @@ impl crate::Engine {
                         txid,
                         t.row_count,
                     )?;
-                    handle.truncate_partition_date(t.date, t.start_row)?;
+                    // Thread the rolling-back txid down (#287 round
+                    // 3, evidence source split round 4): at
+                    // start_row == 0 a missing live column is
+                    // legitimized only by THIS txid's complete
+                    // segments plus allocation evidence for THIS
+                    // partition — the `.seg-<txid>--start` meta on the
+                    // standalone (deferred-sync) path, or the commit
+                    // record's recorded start on the replicated path
+                    // (no meta is written or read there), never by
+                    // stale/mixed segments of any other txid.
+                    if defer_live_sync {
+                        handle.truncate_partition_date_for_txid(t.date, t.start_row, Some(txid))?;
+                    } else {
+                        let committed_start = t.commit_start_row.ok_or_else(|| {
+                            Error::CorruptLog(format!(
+                                "TxCommit Segment tx {txid} partition {}: \
+                                     replicated rollback without a commit-record start",
+                                t.date
+                            ))
+                        })?;
+                        handle.truncate_partition_date_for_commit_record(
+                            t.date,
+                            t.start_row,
+                            txid,
+                            committed_start,
+                        )?;
+                    }
                 }
                 TxPlacement::InPlace => {
                     // No-op on disk: landed in-place bytes sit
