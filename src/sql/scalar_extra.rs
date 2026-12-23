@@ -1413,22 +1413,27 @@ fn to_char_ts(ns: i64, fmt: &str) -> Result<Value> {
     super::to_char_temporal::to_char_temporal(&super::to_char_temporal::TcKind::Timestamp(ns), fmt)
 }
 
+// Issue #368: parse mismatches, garbage and field-less formats are
+// `InvalidDate`, which pgwire maps to 22007 (invalid_datetime_format),
+// as PostgreSQL reports. Out-of-range field values stay `TypeError`
+// ("... field value out of range: ...") -> 22008, and unsupported
+// format codes stay `Unsupported` -> 0A000.
 fn parse_digits(input: &str, pos: &mut usize, count: usize) -> Result<i64> {
     let bytes = input.as_bytes();
     if *pos + count > bytes.len() {
-        return Err(Error::TypeError(
+        return Err(Error::InvalidDate(
             "to_date/to_timestamp: input too short".into(),
         ));
     }
     let s = &input[*pos..*pos + count];
     if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::TypeError(format!(
+        return Err(Error::InvalidDate(format!(
             "to_date/to_timestamp: {s:?} is not numeric"
         )));
     }
     *pos += count;
     s.parse::<i64>()
-        .map_err(|e| Error::TypeError(format!("to_date/to_timestamp: {e}")))
+        .map_err(|e| Error::InvalidDate(format!("to_date/to_timestamp: {e}")))
 }
 
 fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Value> {
@@ -1440,6 +1445,10 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
     let mut second = 0.0f64;
     let mut fpos = 0usize;
     let mut ipos = 0usize;
+    // Issue #294: a format with no date fields at all (literal-only
+    // or time-only patterns such as 'hello') must not silently
+    // produce the default epoch date; it is an error.
+    let mut has_date_field = false;
     let fbytes = fmt.as_bytes();
     while fpos < fbytes.len() {
         if fbytes[fpos] == b'"' {
@@ -1449,13 +1458,13 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
                 fpos += 1;
             }
             if fpos >= fbytes.len() {
-                return Err(Error::Unsupported(
+                return Err(Error::InvalidDate(
                     "to_date/to_timestamp: unterminated literal".into(),
                 ));
             }
             let lit = &fmt[start..fpos];
             if !text[ipos..].starts_with(lit) {
-                return Err(Error::TypeError(format!(
+                return Err(Error::InvalidDate(format!(
                     "to_date/to_timestamp: expected literal {lit:?} at position {ipos}"
                 )));
             }
@@ -1465,13 +1474,23 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
         }
         if let Some((tok, len)) = format_token_at(fbytes, fpos) {
             match tok {
-                "YYYY" => year = parse_digits(text, &mut ipos, 4)?,
+                "YYYY" => {
+                    year = parse_digits(text, &mut ipos, 4)?;
+                    has_date_field = true;
+                }
                 "YY" => {
                     let y = parse_digits(text, &mut ipos, 2)?;
                     year = if y >= 70 { 1900 + y } else { 2000 + y };
+                    has_date_field = true;
                 }
-                "MM" => month = parse_digits(text, &mut ipos, 2)?,
-                "DD" => day = parse_digits(text, &mut ipos, 2)?,
+                "MM" => {
+                    month = parse_digits(text, &mut ipos, 2)?;
+                    has_date_field = true;
+                }
+                "DD" => {
+                    day = parse_digits(text, &mut ipos, 2)?;
+                    has_date_field = true;
+                }
                 "HH24" | "HH12" | "HH" => hour = parse_digits(text, &mut ipos, 2)?,
                 "MI" => minute = parse_digits(text, &mut ipos, 2)?,
                 "SS" => second = parse_digits(text, &mut ipos, 2)? as f64,
@@ -1494,7 +1513,7 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
         }
         let ch = fmt[fpos..].chars().next().expect("non-empty slice");
         if !text[ipos..].starts_with(ch) {
-            return Err(Error::TypeError(format!(
+            return Err(Error::InvalidDate(format!(
                 "to_date/to_timestamp: expected {ch:?} at position {ipos}"
             )));
         }
@@ -1502,10 +1521,15 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
         fpos += ch.len_utf8();
     }
     if ipos != text.len() {
-        return Err(Error::TypeError(format!(
+        return Err(Error::InvalidDate(format!(
             "to_date/to_timestamp: trailing input {:?}",
             &text[ipos..]
         )));
+    }
+    if !has_date_field {
+        return Err(Error::InvalidDate(
+            "to_date/to_timestamp: format has no date fields".into(),
+        ));
     }
     if want_midnight {
         hour = 0;

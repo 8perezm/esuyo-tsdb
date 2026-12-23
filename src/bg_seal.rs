@@ -424,7 +424,13 @@ fn pause(point: u32, root: &std::path::Path) {
     while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
-    PAUSE_POINT.store(0, Ordering::SeqCst);
+    // Clear only our own arm (#348 test): a later job's park may
+    // already be armed at a different point/scope (the #348
+    // snapshot-wait test parks seal B at point 3 while seal A is
+    // parked at point 1); clobbering it would lose B's park.
+    if PAUSE_POINT.load(Ordering::SeqCst) == point {
+        PAUSE_POINT.store(0, Ordering::SeqCst);
+    }
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
@@ -1023,6 +1029,38 @@ pub fn wait_all_settled(root: &Path) {
         for signal in &signals {
             let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
         }
+    }
+}
+
+/// Wait only for the seals in flight at call time (#348).
+///
+/// Unlike [`wait_all_settled`], jobs scheduled *while waiting* do
+/// not extend the wait: the signal set is gathered once, up front.
+/// `wait_all_settled`'s re-gather loop can starve indefinitely
+/// under a continuous insert stream that keeps scheduling seals
+/// (each rollover schedules another), and mutation statements
+/// took that wait while holding the per-table delete guard, so
+/// every queued UPDATE/DELETE behind them stalled with them
+/// (exec.rs `execute_update` spinning on `delete_guard`).
+/// Callers that fence on generation/layout at commit (DELETE /
+/// UPDATE) take this snapshot form instead: a seal scheduled
+/// after the snapshot may still publish mid-statement, and the
+/// existing commit recheck rejects the raced statement with a
+/// retryable `SchemaChanged` rather than blocking writers behind
+/// an unbounded settle.
+pub fn wait_inflight_settled(root: &Path) {
+    let signals: Vec<DoneSignal> = {
+        let state = coord().state.lock().expect("bg-seal state");
+        state
+            .slots
+            .iter()
+            .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+            .map(|(_, s)| Arc::clone(&s.done))
+            .filter(|sig| !signal_done(sig))
+            .collect()
+    };
+    for signal in &signals {
+        let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
     }
 }
 

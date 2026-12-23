@@ -363,6 +363,15 @@ pattern's case. A `TIMESTAMPTZ` argument is formatted in the session
 zone (with its abbreviation/offset for `TZ`/`OF`/`TZH`/`TZM`). Both
 `to_timestamp` overloads return `timestamptz` (the 2-argument text form
 reads the parsed wall time in the session zone, as in PostgreSQL).
+An input that does not match the format, or a format with no date
+fields (`YYYY`/`YY`/`MM`/`DD`), is an error — never a default or
+epoch date. Over the wire these parse failures report SQLSTATE
+`22007` (`invalid_datetime_format`), as in PostgreSQL; well-formed
+input whose field values are out of range (month 13, hour 25, ...)
+reports `22008` (`datetime_field_overflow`), and a format code this
+engine does not support for parsing (for example `MON` or `Q` in
+`to_date`/`to_timestamp`; they remain available in `to_char`)
+reports `0A000` (`feature_not_supported`).
 `MILLISECONDS` is **not** a PostgreSQL `to_char` token (tokenization is
 greedy, so `MI` then literal text); a trailing `FM`/`FX` with no token
 after it is ignored, so `to_char(ts, 'FX')` is the empty string. Unknown
@@ -2027,8 +2036,10 @@ and close even after out-of-order ingest, and `first(ts)` /
 `last(ts)` equal `min(ts)` / `max(ts)`. Ties at equal timestamps
 are broken by storage order: `first` takes the earliest-stored
 row, `last` the latest-stored (the same `(time, storage order)`
-rule `WINDOW JOIN` documents). NULL values of `x` are skipped, as
-before. Every execution kernel answers this way, so adding a
+rule `WINDOW JOIN` documents). The extremal row's value is
+returned even when it is NULL: `last(px)` is NULL when the latest
+row's `px` is NULL, never an earlier non-NULL price. Every
+execution kernel answers this way, so adding a
 tautological `WHERE` or an extra aggregate cannot change the
 result. Over a source with no designated timestamp (a join or a
 derived result), `first`/`last` keep storage order.
@@ -2490,9 +2501,12 @@ existing `vwap(price, size)` instead takes the *size* as its second,
 weighting operand). On an empty group every aggregate returns NULL except
 `count_if` and `regr_count`, which return 0. With no qualifying values the
 same holds. NaN/infinite float results are rendered as NULL. Ties in
-`max_by`/`min_by` and `mode` are broken by choosing the smallest value
-(using the engine's normal ordering), never by arrival order, so parallel
-execution cannot change the answer.
+`mode` are broken by choosing the smallest value (using the engine's
+normal ordering), never by arrival order, so parallel execution cannot
+change the answer. `max_by`/`min_by` return the value of the
+extremal-key row even when that value is NULL; rows with a NULL key
+never win, and equal keys keep the value of the row earliest in
+(timestamp, storage) order — the same order `first()` uses.
 
 `twap(ts, px)` uses the **piecewise-constant, previous-observation**
 convention. After sorting the non-NULL `(ts, px)` pairs by `ts`, each price
