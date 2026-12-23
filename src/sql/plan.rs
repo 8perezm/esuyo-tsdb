@@ -4447,7 +4447,7 @@ fn validate_user_function(
                         super::udf::check_volatile_argument(&func.name, i, default, sub.refs[i])?;
                     }
                 }
-                rewrite_tvf_query(&mut q);
+                rewrite_tvf_query(&mut q)?;
                 let planned = plan_query(engine, &q, &body_ctx)?;
                 check_table_function_outputs(&planned, &declared, &func.signature(), true)?;
                 Ok(sub.refs.iter().sum())
@@ -7492,7 +7492,8 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
 /// (possibly aliased) target columns as the predicate, sharing the
 /// `INSERT... RETURNING` planner. Every other DELETE surface
 /// (`USING`, MySQL `ORDER BY`/`LIMIT`, multi-table
-/// lists, joins, `OUTPUT`, hints, `ON CLUSTER`, `ONLY`/inheritance)
+/// lists, joins, `OUTPUT`, hints, `ON CLUSTER`, `*` inheritance marker;
+/// `ONLY` is a no-op because there is no table inheritance)
 /// is [`Error::Unsupported`] — rejected loudly, never approximated.
 fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Result<LogicalPlan> {
     if !del.tables.is_empty() {
@@ -7553,8 +7554,13 @@ fn plan_delete(engine: &crate::Engine, del: &sast::Delete, ctx: &PlanCtx) -> Res
             if args.is_some() {
                 return unsupported("table-valued function as DELETE target");
             }
-            if inheritance.is_some() {
-                return unsupported("DELETE FROM ONLY / inheritance markers");
+            // `ONLY t` is a no-op (no table inheritance, #301); the
+            // `t *` descendants marker is still refused.
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
+                return unsupported("DELETE FROM ONLY (*) / inheritance markers");
             }
             if *with_ordinality
                 || !with_hints.is_empty()
@@ -7712,8 +7718,13 @@ fn plan_update(engine: &crate::Engine, upd: &sast::Update, ctx: &PlanCtx) -> Res
             if args.is_some() {
                 return unsupported("table-valued function as UPDATE target");
             }
-            if inheritance.is_some() {
-                return unsupported("UPDATE ONLY / inheritance markers");
+            // `ONLY t` is a no-op (no table inheritance, #301); the
+            // `t *` descendants marker is still refused.
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
+                return unsupported("UPDATE ONLY (*) / inheritance markers");
             }
             if *with_ordinality
                 || !with_hints.is_empty()
@@ -7918,8 +7929,13 @@ fn parse_plain_table_factor(
             if args.is_some() {
                 return unsupported(format!("table-valued function as {role}"));
             }
-            if inheritance.is_some() {
-                return unsupported(format!("{role} ONLY / inheritance markers"));
+            // `ONLY t` is a no-op (no table inheritance, #301); the
+            // `t *` descendants marker is still refused.
+            if matches!(
+                inheritance,
+                Some(sast::TableInheritance::IncludeDescendants)
+            ) {
+                return unsupported(format!("{role} ONLY (*) / inheritance markers"));
             }
             if *with_ordinality
                 || !with_hints.is_empty()
@@ -10196,7 +10212,7 @@ fn plan_udf_table_factor(
     for (i, arg) in planned_bound.iter().enumerate() {
         super::udf::check_volatile_argument(&cand.name, i, arg, sub.refs[i])?;
     }
-    rewrite_tvf_query(&mut query);
+    rewrite_tvf_query(&mut query)?;
     let mut inner_ctx = ctx.clone();
     inner_ctx.view_depth = ctx.view_depth + 1;
     inner_ctx.udf_depth = ctx.udf_depth + 1;
@@ -10255,7 +10271,7 @@ fn plan_scalar_udf_factor(
     let text = format!("SELECT {quoted}({}) AS {quoted}", args_sql.join(", "));
     let mut query = super::udf::parse_query_body(&text)?;
     let mut stmt = sast::Statement::Query(Box::new(query.clone()));
-    super::pg_compat::rewrite_generate_series(&mut stmt);
+    super::pg_compat::rewrite_generate_series(&mut stmt)?;
     if let sast::Statement::Query(q) = stmt {
         query = *q;
     }
@@ -10288,12 +10304,13 @@ fn plan_scalar_udf_factor(
 /// table-function bodies plan exactly like the same query written
 /// inline (body validation calls `plan_query` directly and would
 /// otherwise miss the rewrite).
-fn rewrite_tvf_query(query: &mut sast::Query) {
+fn rewrite_tvf_query(query: &mut sast::Query) -> Result<()> {
     let mut stmt = sast::Statement::Query(Box::new(query.clone()));
-    super::pg_compat::rewrite_generate_series(&mut stmt);
+    super::pg_compat::rewrite_generate_series(&mut stmt)?;
     if let sast::Statement::Query(q) = stmt {
         *query = *q;
     }
+    Ok(())
 }
 
 /// Plan one table factor (base table, CTE reference, derived table or
@@ -10426,6 +10443,15 @@ fn plan_table_factor(
             sample,
             ..
         } => {
+            // Every FROM tail the parser accepts must be either
+            // implemented here or refused loudly (issues #298/#300: a
+            // tail accepted and ignored returns wrong rows silently).
+            // TABLESAMPLE on a plain table and WITH ORDINALITY on
+            // generate_series/unnest (converted by the TVF rewrite
+            // before planning) are implemented; `ONLY t` is a no-op
+            // (no table inheritance); the rest is refused by the
+            // shared guard, also used by every factor rewrite.
+            super::table_decorations::refuse_dropped_table_decorations(factor)?;
             if args.is_some() {
                 if let Some(r) = plan_udf_table_factor(
                     engine,
@@ -10662,6 +10688,7 @@ fn plan_table_factor(
             // generated SELECT through the normal SELECT planner so
             // types, aggregates and Describe stay identical to hand-
             // written SQL. See `sql/pivot.rs`.
+            super::table_decorations::refuse_dropped_table_decorations(table)?;
             let (_, inner_cols) = plan_table_factor(engine, table, ctx)?;
             let names: Vec<String> = inner_cols.iter().map(|c| c.name.clone()).collect();
             let sql = super::pivot::pivot_sql(
@@ -10704,6 +10731,7 @@ fn plan_table_factor(
             alias,
         } => {
             // UNPIVOT is a UNION ALL over one branch per listed column.
+            super::table_decorations::refuse_dropped_table_decorations(table)?;
             let (_, inner_cols) = plan_table_factor(engine, table, ctx)?;
             let names: Vec<String> = inner_cols.iter().map(|c| c.name.clone()).collect();
             let sql = super::pivot::unpivot_sql(
@@ -19685,7 +19713,6 @@ mod tests {
         // is supported now — see tests/keyed_tables.rs.)
         for sql in [
             "DELETE FROM t, t WHERE n > 1",
-            "DELETE FROM ONLY t WHERE n > 1",
             "DELETE FROM t AS x JOIN t AS y ON x.n = y.n WHERE x.n > 1",
         ] {
             match plan_err(&e, sql) {
