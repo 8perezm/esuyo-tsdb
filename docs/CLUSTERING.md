@@ -8,6 +8,11 @@ scattered across the whole partition. The newest (open) partition
 always stays ts-ordered and append-only, so ingest is never blocked by
 clustering work.
 
+Placeholder convention for this guide: `<name>` marks a value you
+substitute before running a command. Blocks fitted with the `template`
+fence label are templates for a stopped server or a named data
+directory; every other command block runs as-is with the values shown.
+
 ## Declaring and sealing
 
 ```sql
@@ -45,9 +50,10 @@ SEAL TABLE trades FOR DATE '2026-01-02';        -- one partition
 - Offline converter (server stopped, or any time no writer is active
   on the table; see Limitations):
 
-  ```sh
-  ./target/release/esuyo-server admin cluster <data-dir> --table trades [--column sym]
+  ```sh template
+  ./target/release/esuyo-server admin cluster ./db --table trades --column sym
   ```
+
 
   (after `cargo build --release --bin esuyo-server`)
 

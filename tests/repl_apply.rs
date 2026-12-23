@@ -2830,6 +2830,11 @@ fn tx_fault5_mid_segment_rename_redo() {
         part_root.join(".seg-206--sym").exists(),
         "remaining columns still segment files"
     );
+    assert!(
+        !part_root.join(".seg-206--start").exists(),
+        "replicated apply writes no --start meta (#287 round 4): \
+         the commit record's start_row is the allocation evidence"
+    );
     assert_eq!(
         engine.take_tx_outcome(206),
         None,

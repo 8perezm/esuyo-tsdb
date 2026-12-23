@@ -1,5 +1,11 @@
 # Operations runbook: health/metrics endpoints and backup/restore
 
+Placeholder convention for this guide: `<name>` marks a value you
+substitute before running a command (for example your data directory
+for `<data-dir>`). Syntax summaries and blocks fitted with the
+`template` fence label are templates — substitute the values, then
+run them; every other command block runs as-is with the values shown.
+
 This document covers the operability surface of `esuyo-server` and
 `esuyo-gateway`: the optional HTTP `/health` / `/ready` / `/metrics`
 endpoint, and offline backup/restore of a data directory.
@@ -10,17 +16,18 @@ To identify a build, read either binary's `--version` output (also in its startu
 
 Both binaries accept:
 
-```
+```text
 --metrics-listen <addr|off>          # default: off
 --metrics-allow-non-loopback         # explicit opt-in (see below)
 ```
 
-Example:
+Example (template — substitute your own data directory, paths shown
+are illustrative):
 
-```
-esuyo-server --data-dir /var/lib/esuyo/data \
+```sh template
+esuyo-server --data-dir ./db \
              --metrics-listen 127.0.0.1:9187
-esuyo-gateway --listen 127.0.0.1:6543 --node ... \
+esuyo-gateway --listen 127.0.0.1:6543 --node 127.0.0.1:5432@127.0.0.1:5433 \
               --metrics-listen 127.0.0.1:9188
 ```
 
@@ -122,9 +129,10 @@ sanitised to `[a-z0-9_-]` before rendering.
 ## 2. Backup and restore (offline, online, incremental, PITR)
 
 Commands (`backup`/`restore` refuse while a server holds the
-data-dir lock — see below; `verify` is read-only):
+data-dir lock — see below; `verify` is read-only). This is a syntax
+summary (a template), not a copy-paste block:
 
-```
+```text
 esuyo-server admin backup  <data-dir> <dest> [--allow-corrupt]
 esuyo-server admin backup  --online <dest> [--addr host:port] [--user name]
        [--password-file path] [--incremental-from <parent>] [--rate-limit-mb-s <n>]
@@ -392,8 +400,8 @@ target. (Legacy v2 base backups carry neither lineage nor anchor
 and replay unchecked — a documented limitation; new backups always
 carry both.) Then:
 
-```
-esuyo-server admin restore <online-backup> <new-data-dir> --until <wal_seq> --wal-dir <archive>
+```sh template
+esuyo-server admin restore ./backup-online ./db-pitr --until 12345 --wal-dir ./wal-archive
 ```
 
 restores the base backup and replays archived WAL records
@@ -420,7 +428,7 @@ removed afterwards.
 
 A backup is a directory containing:
 
-```
+```text
 <dest>/.esuyo-backup-manifest     # manifest (below)
 <dest>/data/...                   # byte copy of the source tree
 ```
@@ -430,7 +438,7 @@ online/incremental backups write the additive v3 (v1/v2 backups
 still restore and verify in this build; v2 file lines carry no
 SHA-256 and are judged by CRC+size+mtime only):
 
-```
+```text
 esuyo-backup\t1|2|3
 created_unix_ms\t<milliseconds>
 kind\tonline|incremental|offline                  (v2+ only)
@@ -846,7 +854,7 @@ clean, stop and contact support rather than editing files.
    and ask each one for its status over its Raft listener (ports
    as in your usual run commands, see `docs/RAFT.md`):
 
-   ```
+   ```sh template
    ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
    ./target/release/esuyo-server admin --addr 127.0.0.1:26533 --cluster-secret-file secret.txt status
    ```
@@ -858,7 +866,7 @@ clean, stop and contact support rather than editing files.
    lives in the sibling meta file next to each data directory
    (`<data-dir>.raft_meta.json`, outside the data directory):
 
-   ```
+   ```sh template
    grep -o '"fenced":[^,]*' node1.raft_meta.json
    grep -o '"fenced":[^,]*' node2.raft_meta.json
    ```
@@ -886,7 +894,7 @@ confirm the result either way); pick the smaller node id.
    node (§2 runbook), not only of the keeper, so that a wrong
    keeper choice can still be undone. For a two-node example:
 
-   ```
+   ```sh template
    ./target/release/esuyo-server admin backup node1 backup-node1
    ./target/release/esuyo-server admin backup node2 backup-node2
    ```
@@ -900,7 +908,7 @@ confirm the result either way); pick the smaller node id.
    Copy that file too, before you edit or delete anything, for
    every node:
 
-   ```
+   ```sh template
    cp node1.raft_meta.json node1.raft_meta.json.before-recovery
    cp node2.raft_meta.json node2.raft_meta.json.before-recovery
    ```
@@ -916,7 +924,7 @@ confirm the result either way); pick the smaller node id.
    restored nodes **instead of** the originals — never start a
    restored copy beside a live original. For the example above:
 
-   ```
+   ```sh template
    ./target/release/esuyo-server admin restore backup-node1 node1-restored
    ./target/release/esuyo-server admin restore backup-node2 node2-restored
    cp node1.raft_meta.json.before-recovery node1-restored.raft_meta.json
@@ -936,7 +944,7 @@ confirm the result either way); pick the smaller node id.
    only copy of that acknowledged data and log — are lost for
    good. For node2, with node1 as keeper:
 
-   ```
+   ```sh template
    rm -rf node2
    rm node2.raft_meta.json
    ```
@@ -950,7 +958,7 @@ confirm the result either way); pick the smaller node id.
    only, leaving its data, WAL and the rest of the meta file
    untouched:
 
-   ```
+   ```sh template
    sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
    ```
 
@@ -966,7 +974,7 @@ confirm the result either way); pick the smaller node id.
    its caught-up `applied_seq`, not by the first count you see.
    Compare, per table, on each node:
 
-   ```sql
+   ```sql template
    SELECT COUNT(*), SUM(id) FROM your_table;
    ```
 
@@ -1002,7 +1010,7 @@ each data directory still holds its rows.
 2. Stop every node, confirm the processes are gone, and take an
    offline backup of each data directory (§2 runbook):
 
-   ```
+   ```sh template
    ./target/release/esuyo-server admin backup node1 backup-node1
    ./target/release/esuyo-server admin backup node2 backup-node2
    ```
@@ -1013,7 +1021,7 @@ each data directory still holds its rows.
    `node1.raft_meta.json`), so copy that file for every node
    before editing anything:
 
-   ```
+   ```sh template
    cp node1.raft_meta.json node1.raft_meta.json.before-recovery
    cp node2.raft_meta.json node2.raft_meta.json.before-recovery
    ```
@@ -1029,7 +1037,7 @@ each data directory still holds its rows.
 3. With every node still stopped, clear the fence in **every**
    node's meta file:
 
-   ```
+   ```sh template
    sed -i 's/"fenced":true/"fenced":false/' node1.raft_meta.json
    sed -i 's/"fenced":true/"fenced":false/' node2.raft_meta.json
    ```
@@ -1259,10 +1267,10 @@ against your own workload before adopting it.
 by glibc, so an operator who prefers lower RSS over peak throughput
 can opt in, e.g.:
 
-```
-MALLOC_ARENA_MAX=2   esuyo-server ...   # lowest RSS, highest allocation contention
-MALLOC_ARENA_MAX=8   esuyo-server ...   # intermediate
-MALLOC_ARENA_MAX=0   esuyo-server ...   # glibc default/unlimited (the shipped behaviour)
+```sh template
+MALLOC_ARENA_MAX=2   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # lowest RSS, highest allocation contention
+MALLOC_ARENA_MAX=8   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # intermediate
+MALLOC_ARENA_MAX=0   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # glibc default/unlimited (the shipped behaviour)
 ```
 
 `malloc_trim(0)` reclaims only a small part of the retained heap and

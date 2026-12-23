@@ -134,6 +134,15 @@ pub struct SnapshotManifest {
     /// snapshot's. `None` for v1 manifests and when the creator's
     /// WAL no longer retained the base record.
     pub base_record_crc: Option<u32>,
+    /// Cluster identity tag (#304): an HMAC-SHA256 (hex) of a fixed
+    /// label under the cluster secret — never the secret itself —
+    /// stamped by the Raft snapshot builder (the only package
+    /// builder that stamps it; online backups and the manual-mode
+    /// wire path leave it `None`). A follower refuses to install a
+    /// Raft package whose tag differs from its own cluster's tag, so
+    /// a package built by another cluster (different secret) can
+    /// never be installed even when every CRC and seq agrees.
+    pub cluster_tag: Option<String>,
     /// Column files required by visible partitions but absent from
     /// the live tree at capture (round-5 HIGH A), recorded only
     /// when the copy was taken with `allow_missing_columns`
@@ -1259,6 +1268,7 @@ pub fn create_snapshot_opts(
         open_tx: open_tx_section,
         tables: tables_section,
         base_record_crc,
+        cluster_tag: None,
         missing_columns: capture_missing,
     };
     write_manifest_file(dest_dir, &manifest)?;
@@ -1274,6 +1284,9 @@ pub(crate) fn manifest_text(manifest: &SnapshotManifest) -> String {
     let mut body = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
     if let Some(crc) = manifest.base_record_crc {
         body.push_str(&format!("base_crc={crc:08x}\n"));
+    }
+    if let Some(tag) = &manifest.cluster_tag {
+        body.push_str(&format!("cluster_tag={tag}\n"));
     }
     for e in &manifest.entries {
         body.push_str(&format!("file {:08x} {} {}\n", e.crc, e.len, e.path));
@@ -1321,6 +1334,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
     let mut seq = 0u64;
     let mut term = 0u64;
     let mut base_record_crc: Option<u32> = None;
+    let mut cluster_tag: Option<String> = None;
     let mut entries = Vec::new();
     let mut visible = Vec::new();
     let mut open_tx: Vec<SnapshotOpenTx> = Vec::new();
@@ -1342,6 +1356,12 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
                 u32::from_str_radix(v.trim(), 16)
                     .map_err(|_| Error::CorruptLog("bad snapshot base_crc".into()))?,
             );
+        } else if let Some(v) = line.strip_prefix("cluster_tag=") {
+            let v = v.trim();
+            if v.is_empty() || v.len() > 128 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::CorruptLog("bad snapshot cluster_tag".into()));
+            }
+            cluster_tag = Some(v.to_string());
         } else if let Some(rest) = line.strip_prefix("file ") {
             let mut parts = rest.splitn(3, ' ');
             let crc_s = parts.next().unwrap_or("");
@@ -1487,6 +1507,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
         open_tx,
         tables,
         base_record_crc,
+        cluster_tag,
         missing_columns: Vec::new(),
     })
 }
@@ -2126,6 +2147,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            cluster_tag: None,
             missing_columns: Vec::new(),
         };
         assert!(verify_dir_against_manifest(&inside, &manifest).is_err());
@@ -2142,6 +2164,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            cluster_tag: None,
             missing_columns: Vec::new(),
         };
         verify_dir_against_manifest(&inside, &ok).expect("valid manifest verifies");
@@ -2191,6 +2214,7 @@ mod tests {
                 ],
             }],
             base_record_crc: Some(0x1234_5678),
+            cluster_tag: Some("0123456789abcdef".repeat(4)),
             missing_columns: Vec::new(),
             tables: vec![
                 SnapshotTable {
@@ -2224,7 +2248,9 @@ mod tests {
         assert!(manifest.open_tx.is_empty());
         assert!(manifest.tables.is_empty());
         assert_eq!(manifest.base_record_crc, None);
+        assert_eq!(manifest.cluster_tag, None);
         // Malformed section lines are loud, not silently dropped.
+        assert!(parse_manifest("seq=1\nterm=1\ncluster_tag=zz!\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nbase_crc=zz\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\ntable t xyz 1 - 00\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\ntable t 1 1 - zz\n").is_err());

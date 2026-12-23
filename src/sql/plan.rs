@@ -1223,6 +1223,13 @@ pub struct SelectPlan {
     pub sample_by: Option<SamplePlan>,
     /// `LATEST ON` clause, when present.
     pub latest_on: Option<LatestPlan>,
+    /// Column index that orders `first()`/`last()` aggregates by
+    /// `(timestamp, storage order)`: the SAMPLE BY timestamp, or the
+    /// designated timestamp of a legacy single-table source when the
+    /// query carries a first/last aggregate. `None` (joins, derived
+    /// sources without a designated timestamp) keeps storage-order
+    /// first/last semantics.
+    pub fl_ts_idx: Option<usize>,
     /// Window-function registry (ids referenced by [`Expr::Window`]).
     pub windows: Vec<WindowDef>,
     /// `SELECT... FOR UPDATE/SHARE/...` locking clauses (empty for
@@ -9252,6 +9259,9 @@ fn refresh_referenced(plan: &mut SelectPlan) {
         columns.insert(latest.ts_idx);
         columns.extend(latest.key_cols.iter().copied());
     }
+    if let Some(idx) = plan.fl_ts_idx {
+        columns.insert(idx);
+    }
     for def in &plan.windows {
         if let Some(arg) = &def.arg {
             arg.collect_columns(&mut columns);
@@ -9743,6 +9753,7 @@ fn distinct_on_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         is_aggregate: false,
         sample_by: None,
         latest_on: None,
+        fl_ts_idx: None,
         windows: Vec::new(),
         locks: Vec::new(),
     };
@@ -9885,6 +9896,7 @@ fn rollup_rewrite(mut plan: SelectPlan) -> Result<QueryPlan> {
         is_aggregate: false,
         sample_by: None,
         latest_on: None,
+        fl_ts_idx: None,
         windows: Vec::new(),
         locks: Vec::new(),
     };
@@ -12293,6 +12305,32 @@ fn plan_select_inner(
         }
     }
 
+    // First/last ordering column (issue #313): SAMPLE BY always
+    // orders by its bucketing timestamp; a legacy single-table
+    // aggregate orders by the designated timestamp (the first
+    // TIMESTAMP/TIMESTAMPTZ column) when it carries first/last.
+    // Joins/derived sources keep storage order (`None`).
+    let fl_ts_idx = match &sample_by {
+        Some(sample) => Some(sample.ts_idx),
+        None => {
+            if table_name.is_some()
+                && source.is_none()
+                && aggregates
+                    .iter()
+                    .any(|d| matches!(d.func, AggFunc::First | AggFunc::Last))
+            {
+                columns
+                    .iter()
+                    .position(|c| matches!(c.ty, SqlType::Timestamp | SqlType::TimestampTz))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(idx) = fl_ts_idx {
+        referenced_columns.insert(idx);
+    }
+
     let mut plan = SelectPlan {
         table: table_name,
         schema,
@@ -12313,6 +12351,7 @@ fn plan_select_inner(
         is_aggregate,
         sample_by,
         latest_on,
+        fl_ts_idx,
         windows,
         locks: Vec::new(),
     };
@@ -12415,6 +12454,7 @@ fn plan_select_inner(
             is_aggregate: false,
             sample_by: None,
             latest_on: None,
+            fl_ts_idx: None,
             windows: Vec::new(),
             locks: Vec::new(),
         };
