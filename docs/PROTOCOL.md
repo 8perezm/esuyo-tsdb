@@ -192,7 +192,7 @@ text). The checked-in generator is
 fixtures with:
 
 ```sh
-python scripts/generate_pg_catalog.py
+python3 scripts/generate_pg_catalog.py
 ```
 
 Populated catalogs keep a superset schema in header order (rows are
@@ -277,13 +277,15 @@ meta-command coverage list below). `tests/pg_catalog_coverage.rs`
 captured transcripts.
 
 Real-client scripts in `scripts/` were run against a live
-`esuyo-server` (SCRAM, `--log-queries`):
+`esuyo-server` (SCRAM, `--log-queries`). The block below is a
+template: start that server on port 5433 first, and the JDBC half
+also needs a JDK and `postgresql-42.7.4.jar` on your machine.
 
-```sh
-# psycopg 3 (python -m pip install "psycopg[binary]" in a venv; start
+```sh template
+# psycopg 3 (python3 -m pip install "psycopg[binary]" in a venv; start
 # esuyo-server listening on port 5433 first — the script's default DSN
 # targets 127.0.0.1:5433, and any port works if passed in the DSN)
-ESUYO_PASSWORD=esuyo-test-pw python scripts/check_psycopg.py \
+ESUYO_PASSWORD=esuyo-test-pw python3 scripts/check_psycopg.py \
   "host=127.0.0.1 port=5433 dbname=esuyo user=esuyo password=esuyo-test-pw"
 # -> all checks PASS, ending "ALL PSYCOPG CHECKS PASSED"
 # covers: typed %s params, cur.description OIDs (varchar 1043, float8 701),

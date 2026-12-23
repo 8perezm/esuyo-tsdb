@@ -2779,6 +2779,128 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
     }
 }
 
+/// Whether `path` is a complete segment file for `def`: a regular
+/// file decoding to a whole number of rows (partial tail bytes are
+/// not complete), and for the variable tier a companion blob holding
+/// exactly the bytes the segment's final offset claims (the same
+/// completeness the zero-copy merge check applies).
+fn segment_file_is_complete(path: &Path, def: &ColumnDef) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if def.is_var_blob_storage() {
+        if meta.len() < 8 || meta.len() % 8 != 0 {
+            return false;
+        }
+        let rows = meta.len() / 8 - 1;
+        let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+        let Ok(blob_meta) = fs::metadata(&blob_path) else {
+            return false;
+        };
+        var_blob_len_at(path, &blob_path, rows).is_ok_and(|off| off == blob_meta.len())
+    } else {
+        let width = def.width() as u64;
+        width > 0 && meta.len() > 0 && meta.len() % width == 0
+    }
+}
+
+/// #287 (round 3): the COPY-commit rollback shape — every live
+/// column flagged in `missing` (parallel to `schema`) has its
+/// complete segment file `.seg-<txid>--<column>` in the partition
+/// root (the columns not yet renamed into the live generation, or
+/// renamed back by `rollback_segment_rename`) AND that same txid's
+/// allocated-start meta `.seg-<txid>--start` exists. Only the
+/// rolling-back transaction's own txid legitimizes the shape:
+/// stale segments of another txid, segments of mixed txids, and
+/// segments without the start meta never do (round 2 accepted any
+/// txid per column, which let leftover COPY staging silently cut a
+/// torn live generation). Callers without a rolling-back txid
+/// (`None`) get no legitimization at all: any flagged missing
+/// column makes this `false`.
+/// Evidence that the rolling-back transaction allocated its Segment
+/// start in THIS partition (#287 round 4). Two sources, never mixed:
+///
+/// - `MetaFile(txid)`: the standalone (journal-mode) frontend wrote
+///   `.seg-<txid>--start` at allocation time
+///   (`tx_allocate_segment_start`, unchanged). The file must exist in
+///   this partition root.
+/// - `CommitRecord { txid, start_row }`: the replicated apply path
+///   carries the allocated start durably in the Raft/WAL commit
+///   record (`TxPartitionCommit::start_row`, recorded by the frontend
+///   under commit serialization; WAL replay after a restart supplies
+///   the same value from the record). No meta file is written or read
+///   on that path (round 3's per-commit meta fsync was a replicated
+///   COPY speed regression); the proof legitimizes only a rollback to
+///   exactly that recorded start (`start_row == keep_rows`).
+#[derive(Clone, Copy)]
+pub(crate) enum SegmentRollbackProof {
+    MetaFile(u64),
+    CommitRecord { txid: u64, start_row: u64 },
+}
+
+impl SegmentRollbackProof {
+    fn txid(self) -> u64 {
+        match self {
+            SegmentRollbackProof::MetaFile(txid) => txid,
+            SegmentRollbackProof::CommitRecord { txid, .. } => txid,
+        }
+    }
+}
+
+#[allow(dead_code)] // meta-file wrapper: product sites call the _proof form directly; kept for tests/probes mirroring the standalone path
+pub(crate) fn missing_columns_have_complete_segments(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    missing: &[bool],
+    rollback_txid: Option<u64>,
+) -> bool {
+    missing_columns_have_complete_segments_proof(
+        partition_root,
+        schema,
+        missing,
+        rollback_txid.map(SegmentRollbackProof::MetaFile),
+        0,
+    )
+}
+
+pub(crate) fn missing_columns_have_complete_segments_proof(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    missing: &[bool],
+    proof: Option<SegmentRollbackProof>,
+    keep_rows: u64,
+) -> bool {
+    if !missing.iter().any(|m| *m) {
+        return true;
+    }
+    let Some(proof) = proof else {
+        return false;
+    };
+    let txid = proof.txid();
+    let allocated = match proof {
+        SegmentRollbackProof::MetaFile(_) => {
+            partition_root.join(seg_start_file_name(txid)).is_file()
+        }
+        SegmentRollbackProof::CommitRecord { start_row, .. } => start_row == keep_rows,
+    };
+    if !allocated {
+        return false;
+    }
+    for (def, is_missing) in schema.iter().zip(missing.iter()) {
+        if !is_missing {
+            continue;
+        }
+        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        if !segment_file_is_complete(&seg, def) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Truncate every live-generation column file of a partition to at
 /// most `keep_rows` rows (`set_len` + fsync per shortened file).
 /// Returns the row count actually present afterwards (the min
@@ -2793,9 +2915,79 @@ pub fn truncate_partition_tail(
     schema: &[ColumnDef],
     keep_rows: u64,
 ) -> Result<usize> {
+    truncate_partition_tail_for_txid(partition_root, schema, keep_rows, None)
+}
+
+/// `truncate_partition_tail` for a caller that is rolling back one
+/// specific transaction (`rollback_txid = Some(txid)`, the COPY
+/// Segment rollback in `src/sql/tx.rs`): a missing live column at
+/// `keep_rows == 0` is legitimized only by that txid's complete
+/// segments plus its `--start` meta (see
+/// `missing_columns_have_complete_segments`). Every other caller
+/// passes `None` via `truncate_partition_tail` and gets the strict
+/// rule.
+pub(crate) fn truncate_partition_tail_for_txid(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+    rollback_txid: Option<u64>,
+) -> Result<usize> {
+    truncate_partition_tail_inner(
+        partition_root,
+        schema,
+        keep_rows,
+        rollback_txid.map(SegmentRollbackProof::MetaFile),
+    )
+}
+
+/// `truncate_partition_tail_for_txid` for the replicated apply path
+/// (#287 round 4): the allocated start comes from the commit record
+/// (`committed_start`, the `TxPartitionCommit::start_row` the
+/// rollback is undoing), never from a `.seg-<txid>--start` meta file
+/// — the replicated path writes no such meta. Legitimizes only when
+/// `committed_start == keep_rows`; every missing column must still
+/// have that txid's complete segment file.
+#[allow(dead_code)] // product rollback goes through the TableHandle/Table record variant; this tail mirror is exercised by tests/probes
+pub(crate) fn truncate_partition_tail_for_commit_record(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+    txid: u64,
+    committed_start: u64,
+) -> Result<usize> {
+    truncate_partition_tail_inner(
+        partition_root,
+        schema,
+        keep_rows,
+        Some(SegmentRollbackProof::CommitRecord {
+            txid,
+            start_row: committed_start,
+        }),
+    )
+}
+
+fn truncate_partition_tail_inner(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+    proof: Option<SegmentRollbackProof>,
+) -> Result<usize> {
     if !partition_root.is_dir() {
         return Ok(0);
     }
+    // Writer guard (#274 audit): held across resolve + the cut loops
+    // below, the same serialization `Table::truncate_partition_to`
+    // now takes, so the generation resolved here cannot be flipped
+    // away and deleted mid-tail-cut by a concurrent publisher.
+    // Lock order (#286 audit): this is a leaf by-path function — it
+    // takes no `writers` lock (or any other lock) after the guard,
+    // so the guard stays innermost (`tier -> publish_gate ->
+    // writers -> writer_guard`); callers either hold only outer
+    // commit/apply locks (released before the guard is taken here)
+    // or already hold the guard reentrantly (recovery / the live
+    // `open_writer` path, which took `writers -> writer_guard`).
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
     // A compressed generation is immutable whole-file state: cutting
     // a raw tail into it would corrupt encoded columns. Refuse loudly
@@ -2806,18 +2998,56 @@ pub fn truncate_partition_tail(
         ));
     }
     let mut actual = usize::MAX;
+    let mut any_missing = false;
+    let mut any_present = false;
+    let mut missing: Vec<bool> = Vec::with_capacity(schema.len());
     for def in schema {
         let count = match fs::metadata(storage.join(&def.name)) {
             Ok(meta) => {
+                any_present = true;
+                missing.push(false);
                 if def.is_var_blob_storage() {
                     var_rows_and_partial(meta.len()).0
                 } else {
                     (meta.len() / def.width() as u64) as usize
                 }
             }
-            Err(_) => 0,
+            Err(_) => {
+                any_missing = true;
+                missing.push(true);
+                0
+            }
         };
         actual = actual.min(count);
+    }
+    // Missing column files, under the guard (#287, mirrors
+    // `Table::truncate_partition_to`): loud unless the missing shape
+    // is provably not torn. Allowed: every column missing with the
+    // storage dir present (interrupted creation, nothing to cut),
+    // and `keep_rows == 0` where each missing live column has its
+    // complete segment file for the rolling-back txid (plus that
+    // txid's `--start` meta; the COPY-commit partially-renamed
+    // rollback shape: cut the present files to 0). Any other
+    // missing column beside a present file is `CorruptColumnFile`,
+    // same as `recover_partition_dir` refuses a torn generation
+    // beside nonempty columns.
+    let copy_rollback_shape = keep_rows == 0
+        && any_missing
+        && missing_columns_have_complete_segments_proof(
+            partition_root,
+            schema,
+            &missing,
+            proof,
+            keep_rows,
+        );
+    let missing_allowed = storage.is_dir() && (!any_present || copy_rollback_shape);
+    if any_missing && !missing_allowed {
+        return Err(Error::CorruptColumnFile(format!(
+            "truncate_partition_tail: a column file is missing from the live \
+             generation in {} (keep_rows={keep_rows}) while the partition \
+             writer guard is held; refusing to report a cut that did not land",
+            partition_root.display()
+        )));
     }
     let actual = if actual == usize::MAX { 0 } else { actual };
     let keep = (keep_rows as usize).min(actual);
@@ -3551,6 +3781,16 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
             "injected deferred live sync failure",
         )));
     }
+    // Writer guard (#274 audit): held across resolve + the per-file
+    // syncs + the checksum sidecar write, so the sync cannot land on
+    // a generation a concurrent switch has just superseded (which
+    // would leave the new live generation's durability/checksum
+    // contract silently unfulfilled while this call reports Ok).
+    // Lock order (#286 audit): leaf — no `writers` (or other) lock is
+    // taken after the guard; callers hold only outer commit/apply
+    // locks outside it, or re-enter it reentrantly.
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
     if storage.is_dir() {
         for def in schema {
@@ -6436,6 +6676,20 @@ pub(crate) fn merge_segment_into_live(
     on_renamed: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
+    // Writer guard (#274 audit): held across resolve + the
+    // rename/overwrite merge below, so the live generation resolved
+    // here cannot be flipped away and deleted mid-merge by a
+    // concurrent publisher (the merged bytes would land in a
+    // superseded generation and the switch would publish without
+    // them). TX-commit and recovery callers hold only outer locks
+    // (commit/apply order stays outside `writer_guard`, innermost);
+    // the guard is reentrant for a caller already holding it.
+    // Lock order (#286 audit): leaf — the caller drops the cached
+    // writer (`writers` released) before this call, the
+    // `on_renamed` callbacks take no locks (fault checkpoints
+    // only), and nothing here touches `writers` after the guard.
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let storage = resolve_storage_dir(partition_root);
     // A compressed generation is immutable whole-file state: segment
     // bytes must never be renamed/pwritten into it (encoded columns
@@ -7254,55 +7508,103 @@ pub(crate) fn journal_parse_delete(bytes: &[u8]) -> Vec<DeleteCommitRecord> {
 }
 
 fn journal_partition_schema(
-    root: &Path,
+    roots: &[PathBuf],
     table: &str,
     date: crate::types::Date,
+    expected_version: u64,
 ) -> Result<Vec<ColumnDef>> {
-    Ok(journal_partition_schema_full(root, table, date)?.0)
+    Ok(journal_partition_schema_full(roots, table, date, expected_version)?.0)
 }
 
-/// Full journal-recovery schema resolution. Segment landing no
-/// longer writes the partition `.schema` (issue #303: metadata is
-/// written at commit publish, not at land), so a committed journal's
-/// brand-new partition may have no `.schema` of its own yet; fall
-/// back to any other partition of the same table (the epoch
-/// partition always has one). Divergence across partitions is
-/// pre-existing ALTER-lag territory the normal open path repairs.
+/// Full journal-recovery schema resolution (issue #317). Segment
+/// landing no longer writes the partition `.schema` (issue #303:
+/// metadata is written at commit publish, not at land), so a
+/// committed journal's brand-new partition may have no `.schema` of
+/// its own yet. The schema used to roll a COMMIT forward must be
+/// the one whose version EQUALS the journal COMMIT's
+/// `schema_version`, never a lexicographically-first neighbour:
+///
+/// 1. fast path: the target partition itself, when it already holds
+///    a readable `.schema` at that version;
+/// 2. every real partition of the same table under every tier root
+///    (hot/warm/cold), in root order then ascending date;
+/// 3. the table-level schema record — the `1970.01.01` schema-stamp
+///    sentinel partition `CREATE TABLE` materialises and `ALTER`
+///    stamps first — again only at the exact version.
+///
+/// No match anywhere is a loud refusal: the caller leaves the
+/// journal and staged files in place instead of publishing the
+/// committed bytes under a different version's schema.
 fn journal_partition_schema_full(
-    root: &Path,
+    roots: &[PathBuf],
     table: &str,
     date: crate::types::Date,
+    expected_version: u64,
 ) -> Result<(Vec<ColumnDef>, u64, u64)> {
-    let path = crate::tiering::date_root_on_disk(root, date)
-        .join(table)
-        .join(".schema");
-    if let Ok(parsed) = crate::types::read_schema_file_full(&path) {
+    fn readable_matching(
+        path: &Path,
+        table: &str,
+        expected_version: u64,
+    ) -> Option<(Vec<ColumnDef>, u64, u64)> {
+        let parsed = crate::types::read_schema_file_full(path).ok()?;
+        if parsed.version != expected_version {
+            return None;
+        }
         let table_id = parsed
             .table_id
             .unwrap_or_else(|| crate::types::stable_table_id(table));
-        return Ok((parsed.columns, table_id, parsed.version));
+        Some((parsed.columns, table_id, parsed.version))
     }
-    let mut date_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                date_dirs.push(entry.path());
+    // Fast path: the journal root's own target partition.
+    if let Some(root) = roots.first() {
+        let path = crate::tiering::date_root_on_disk(root, date)
+            .join(table)
+            .join(".schema");
+        if let Some(found) = readable_matching(&path, table, expected_version) {
+            return Ok(found);
+        }
+    }
+    // Every tier root, real partitions in ascending date order. The
+    // schema-stamp sentinel is the table-level record (step 3), not
+    // a real partition, so it is skipped here.
+    for root in roots {
+        let mut date_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(dir_date) = crate::types::Date::parse(&name) else {
+                    continue;
+                };
+                if crate::tiering::is_schema_stamp_date(dir_date) {
+                    continue;
+                }
+                if entry.path().is_dir() {
+                    date_dirs.push(entry.path());
+                }
+            }
+        }
+        date_dirs.sort();
+        for dir in date_dirs {
+            let candidate = dir.join(table).join(".schema");
+            if let Some(found) = readable_matching(&candidate, table, expected_version) {
+                return Ok(found);
             }
         }
     }
-    date_dirs.sort();
-    for dir in date_dirs {
-        let candidate = dir.join(table).join(".schema");
-        if let Ok(parsed) = crate::types::read_schema_file_full(&candidate) {
-            let table_id = parsed
-                .table_id
-                .unwrap_or_else(|| crate::types::stable_table_id(table));
-            return Ok((parsed.columns, table_id, parsed.version));
+    // Table-level schema record: the schema-stamp sentinel partition.
+    for root in roots {
+        let candidate = root.join("1970.01.01").join(table).join(".schema");
+        if let Some(found) = readable_matching(&candidate, table, expected_version) {
+            return Ok(found);
         }
     }
-    // Nothing readable anywhere: surface the original path's error.
-    let parsed = crate::types::read_schema_file_full(&path)?;
-    Ok((parsed.columns, 0, parsed.version))
+    Err(Error::CorruptColumnFile(format!(
+        "no partition schema for table {table:?} at journal schema_version \
+         {expected_version} in any tier root (refusing to roll forward with \
+         a different version)"
+    )))
 }
 
 /// Standalone COPY journal recovery (design §2.4 step 3), run by
@@ -7312,7 +7614,34 @@ fn journal_partition_schema_full(
 /// (a short fsynced staging is a hard open error); `BEGIN`-only
 /// journals truncate in-place tails to their recorded starts and
 /// delete staging. Every processed journal file is deleted last.
+///
+/// The single-root entry point also discovers the other tier roots
+/// from the persisted `<root>/.tiers` record, so schema resolution
+/// (issue #317) searches every tier even when only the journal's
+/// own root is handed in.
+#[cfg(test)]
 pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
+    let mut roots = vec![root.to_path_buf()];
+    for (_, tier_root) in crate::tiering::load_persisted_tiers(root) {
+        if !roots.contains(&tier_root) {
+            roots.push(tier_root);
+        }
+    }
+    recover_copy_journals_with_roots(root, &roots)
+}
+
+/// [`recover_copy_journals`] with the caller's known tier roots
+/// (issue #317): the journal lives under `root`, but the schema at
+/// the COMMIT's `schema_version` may hold only in another tier.
+/// `root` is searched first (the fast path), then the rest of
+/// `all_roots` in order.
+pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf]) -> Result<()> {
+    let mut roots = vec![root.to_path_buf()];
+    for tier_root in all_roots {
+        if !roots.contains(tier_root) {
+            roots.push(tier_root.clone());
+        }
+    }
     let tx_dir = root.join(".tx");
     let Ok(entries) = fs::read_dir(&tx_dir) else {
         return Ok(());
@@ -7384,20 +7713,36 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
             None
         } else {
             mine.iter().find_map(|r| match r {
-                CopyJournalRecord::Commit { partitions, .. } => Some(partitions.clone()),
+                CopyJournalRecord::Commit {
+                    schema_version,
+                    partitions,
+                    ..
+                } => Some((*schema_version, partitions.clone())),
                 _ => None,
             })
         };
-        if let (Some((table, _ver)), Some(parts)) = (begin.clone(), commit.clone()) {
+        if let (Some((table, _ver)), Some((commit_version, parts))) =
+            (begin.clone(), commit.clone())
+        {
             // Roll forward (design §2.4 step 3, COMMIT).
             for (date, placement, start_row, row_count) in &parts {
                 let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
-                let schema = journal_partition_schema(root, &table, *date).map_err(|e| {
-                    Error::CorruptColumnFile(format!(
-                        "COPY journal commit for tx {txid} ({table} {date}): \
-                         cannot roll forward, partition schema unreadable: {e}"
-                    ))
-                })?;
+                // Issue #317: resolve the schema at the COMMIT's
+                // version across every tier root. No match refuses
+                // loudly here, before any mutation of this
+                // partition, leaving the journal (deleted only at
+                // the end of a successful pass) and staged files in
+                // place for the operator.
+                let (schema, table_id, version) =
+                    journal_partition_schema_full(&roots, &table, *date, commit_version).map_err(
+                        |e| {
+                            Error::CorruptColumnFile(format!(
+                                "COPY journal commit for tx {txid} ({table} {date} \
+                                 schema_version {commit_version}): \
+                                 cannot roll forward, partition schema unreadable: {e}"
+                            ))
+                        },
+                    )?;
                 match placement {
                     0 => {
                         // InPlace: columns were fsynced before the
@@ -7460,8 +7805,6 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                             if crate::types::schema_file_is_empty(&schema_path)
                                 || !schema_path.exists()
                             {
-                                let (_cols, table_id, version) =
-                                    journal_partition_schema_full(root, &table, *date)?;
                                 crate::types::write_schema_file_with_header(
                                     &schema_path,
                                     &schema,
@@ -7483,7 +7826,7 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 }
                 delete_tx_staging_in_partition(&part_root, txid);
             }
-        } else if let Some((table, _ver)) = begin {
+        } else if let Some((table, begin_version)) = begin {
             // BEGIN only: truncate in-place tails to recorded
             // starts (token exclusivity bounds the cut, §2.3
             // rule (b)), delete staging.
@@ -7497,7 +7840,9 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 {
                     let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
                     if part_root.is_dir() {
-                        if let Ok(schema) = journal_partition_schema(root, &table, *date) {
+                        if let Ok(schema) =
+                            journal_partition_schema(&roots, &table, *date, begin_version)
+                        {
                             truncate_partition_tail(&part_root, &schema, *start_row)?;
                         }
                     }
@@ -8357,6 +8702,17 @@ pub fn cleanup_partition_generations(
         rows
     }
 
+    // Writer guard (#274 audit): held across the live-generation
+    // resolution, any orphan adoption flip, and the superseded/torn
+    // generation deletions below, so the cleanup cannot delete the
+    // generation a concurrent append/truncate is writing to (or
+    // adopt over one being cut). Callers are startup recovery
+    // (uncontended; reentrant when recovery already holds it).
+    // Lock order (#286 audit): leaf — no `writers` lock is taken
+    // after the guard here or in the flip/delete helpers below
+    // (their guard entries are reentrant re-entries).
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     let live = resolve_storage_dir(partition_root);
     let live_name = live
         .file_name()
@@ -8775,6 +9131,19 @@ fn recover_partition_dir_inner(
     if !path.is_dir() {
         return Ok(report);
     }
+    // Writer guard (#274 audit): held across the whole recovery —
+    // storage resolution, generation cleanup/adoption, checksum
+    // verification and the torn-tail trim — so no generation switch
+    // (flip/removal + superseded deletion, all under this guard) can
+    // land between the Phase-A snapshot and the trim loop and leave
+    // the trim writing to (or silently skipping) a superseded
+    // generation. Startup recovery runs uncontended; the live
+    // `open_writer` caller already holds the guard (reentrant here,
+    // having taken it after `writers`, lock order
+    // `tier -> publish_gate -> writers -> writer_guard` unchanged).
+    // Nothing inside recovery takes `writers` after the guard.
+    let writer_guard = writer_guard_entry(path);
+    let _writer_guard_lock = writer_guard.mutex.lock();
     // Variable-tier numeric columns derive their row count from the
     // offsets file (`rows + 1` entries, design §5.4); all other columns
     // divide the file length by their fixed width. Both cases are

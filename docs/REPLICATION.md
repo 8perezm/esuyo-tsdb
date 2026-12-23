@@ -397,9 +397,10 @@ no longer bound by a poll-and-drain cadence.
   make the statement itself idempotent with a keyed upsert such as
   `INSERT … ON CONFLICT (id) DO NOTHING` on a `PRIMARY KEY`/`UNIQUE`
   key (name the conflict target explicitly). Worked example, on a
-  table with `id` as its primary key:
+  table whose primary key is `id`:
 
   ```sql
+  CREATE TABLE trades (ts TIMESTAMP, id LONG, sym SYMBOL, px DOUBLE, PRIMARY KEY (id));
   INSERT INTO trades (id, ts, sym, px) VALUES (42, '2026-12-11', 'ACME', 10.5);
   -- times out with the error above: may or may not have landed
   SELECT count(*) FROM trades WHERE id = 42;  -- 1 means it landed: do not retry
@@ -579,6 +580,11 @@ Over SQL (engine and PostgreSQL wire):
   (`esuyo_role`, `esuyo_term`, `esuyo_applied_seq` too) and sent again
   after each write; also visible via `SHOW esuyo_last_write_seq`.
 
+Placeholder convention for this guide: `<name>` marks a value you
+substitute before running a command. Blocks fitted with the `template`
+fence label need a running replication listener and its cluster
+secret; every other command block runs as-is with the values shown.
+
 Admin commands run over the replication listener (mutually
 HMAC-authenticated handshake plus per-frame MACs under the cluster
 secret; without a secret the listener does not start unless
@@ -586,7 +592,7 @@ secret; without a secret the listener does not start unless
 below then stay refused). After
 `cargo build --release --bin esuyo-server`:
 
-```sh
+```sh template
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt compact
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt promote
