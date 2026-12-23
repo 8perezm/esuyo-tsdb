@@ -241,14 +241,20 @@ fn move_partition_sql_preserves_queries_and_writes() {
         other => panic!("expected no-op MOVE, got {other:?}"),
     }
 
-    // Unknown tier / unknown partition are loud errors, not silent no-ops.
+    // Unknown tier is a loud error; an unknown (nonexistent) date is
+    // a no-op success moving 0 partitions (#307: maintenance on a
+    // date with no partition creates nothing), still validating the
+    // tier name first.
     let err = engine
         .execute("MOVE PARTITION '2026-12-11' TO TIER nope")
         .expect_err("unknown tier must fail");
     assert!(err.to_string().contains("nope"), "{err}");
-    assert!(engine
-        .execute("MOVE PARTITION '1999-01-01' TO TIER warm")
-        .is_err());
+    let res = ok(&engine, "MOVE PARTITION '1999-01-01' TO TIER warm");
+    match res {
+        QueryResult::Command { rows_affected, .. } => assert_eq!(rows_affected, 0),
+        other => panic!("expected no-op MOVE for nonexistent date, got {other:?}"),
+    }
+    assert!(!warm.join("1999.01.01").exists());
     assert_eq!(count_of(&engine), 420 + 9);
 }
 

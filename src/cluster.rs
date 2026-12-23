@@ -768,6 +768,23 @@ pub fn seal_partition_dir(
     let ts_def = schema.iter().find(|c| c.is_timestamp_column());
     let storage = resolve_storage_dir(root);
 
+    // #307: sealing a partition root that does not exist is a no-op
+    // that creates nothing (the caller-facing `Table::seal_partition`
+    // and the bg-seal fence apply the same rule to zero-row
+    // partitions; this direct-entry guard keeps the low-level
+    // builder from materialising a skeleton — `CURRENT` + generation
+    // without `.schema` — for a date that holds no data).
+    if !root.is_dir() {
+        return Ok(SealOutcome {
+            date: None,
+            rows: 0,
+            symbols: 0,
+            generation: String::new(),
+            already_sealed: true,
+            elapsed_ms: 0,
+        });
+    }
+
     // Row count (R1): the manifest count for a compressed source
     // generation, otherwise the common column-file length (recovery
     // equalised all columns; a missing file means an empty partition).

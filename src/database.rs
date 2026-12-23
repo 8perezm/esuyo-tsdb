@@ -1551,6 +1551,11 @@ impl Database {
                     }
                 };
                 if !entry.path().is_dir() || !entry.path().join(".schema").exists() {
+                    // #307/#303: schema-less directories are left
+                    // untouched at boot (orphan-skeleton cleanup is
+                    // owned by the #303 recovery sweep; a provably
+                    // empty one is skipped+removed by ALTER publish
+                    // instead — see `schema_alter::publish_partition`).
                     continue;
                 }
                 if let Ok(table_name) = entry.file_name().into_string() {

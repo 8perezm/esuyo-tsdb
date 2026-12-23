@@ -3000,6 +3000,20 @@ impl TableHandle {
                 })
             }
             TableKind::Disk(disk) => {
+                // #307: sealing a date with no partition (or zero
+                // physical rows) is a no-op that creates nothing,
+                // success with 0 rows — mirroring the in-memory
+                // arm's missing-date no-op above.
+                if self.physical_row_count_for_date(date)? == 0 {
+                    return Ok(crate::cluster::SealOutcome {
+                        date: Some(date),
+                        rows: 0,
+                        symbols: 0,
+                        generation: String::new(),
+                        already_sealed: true,
+                        elapsed_ms: 0,
+                    });
+                }
                 // Vacuum-on-seal accounting (design §9.1): capture
                 // the tombstoned-below-visible count BEFORE the
                 // seal filters those rows out of the body, so the
@@ -3133,6 +3147,18 @@ impl TableHandle {
                 "COMPRESS TABLE requires a disk-backed table".into(),
             )),
             TableKind::Disk(disk) => {
+                // #307: compressing a date with no partition (or
+                // zero physical rows) is a no-op that creates
+                // nothing, success with 0 rows affected.
+                if self.physical_row_count_for_date(date)? == 0 {
+                    return Ok(crate::compression::CompressOutcome {
+                        rows: 0,
+                        generation: String::new(),
+                        codec_crc: 0,
+                        already_compressed: true,
+                        elapsed_ms: 0,
+                    });
+                }
                 // Fence the WHOLE compress (#250): prepare (flush),
                 // the lock-free encode on the returned root and the
                 // publish all run under this guard, so a MOVE can
