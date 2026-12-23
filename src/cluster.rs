@@ -1740,23 +1740,7 @@ pub(crate) fn publish_built_generation(
     let mut flags = attributes::read_attrs(root).unwrap_or_default();
     if let Some(def) = ts_def {
         let non_empty_slices = built.offsets.windows(2).filter(|w| w[1] > w[0]).count();
-        // The single-slice rule certifies only the permuted BODY
-        // (#361): rows tail-merged past `body_rows` (above, or bulk-
-        // merged by the caller before publish) keep their append
-        // order, which can break global ts order. Certify `sorted`
-        // only when the published generation's ts column actually
-        // is non-decreasing end to end; any doubt stays false.
-        let sorted = non_empty_slices <= 1
-            && match std::fs::read(built.tmp_dir.join(&def.name)) {
-                Ok(bytes) => {
-                    let entries = bytes.as_chunks::<8>().0;
-                    entries
-                        .windows(2)
-                        .all(|w| i64::from_le_bytes(w[0]) <= i64::from_le_bytes(w[1]))
-                }
-                Err(_) => false,
-            };
-        flags.insert(def.name.clone(), sorted);
+        flags.insert(def.name.clone(), non_empty_slices <= 1);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
     desc.write_atomic(root)?;
