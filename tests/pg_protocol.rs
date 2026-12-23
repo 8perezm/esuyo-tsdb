@@ -801,6 +801,68 @@ async fn simple_multi_statement_savepoint_and_vacuum_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn simple_multi_statement_syntax_error_runs_nothing() {
+    // PostgreSQL parses the whole Query string first (#385): a
+    // syntax error anywhere runs nothing — no prefix commit, and a
+    // BEGIN earlier in the same string never opens a block.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    let sql = format!(
+        "{}; SELEC 1; {}",
+        trade_insert("SQ5A", "1"),
+        trade_insert("SQ5B", "2")
+    );
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42601"), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(raw_sym_count(&mut stream, "SQ5A").await, "0");
+    assert_eq!(raw_sym_count(&mut stream, "SQ5B").await, "0");
+
+    let sql = format!("BEGIN; {}; SELEC 1", trade_insert("SQ5C", "1"));
+    let msgs = raw_simple(&mut stream, &sql).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42601"), "{msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'), "BEGIN never executed");
+    assert_eq!(raw_sym_count(&mut stream, "SQ5C").await, "0");
+    // No dangling transaction: a plain insert works right after.
+    let msgs = raw_simple(&mut stream, &trade_insert("SQ5D", "1")).await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    assert_eq!(raw_sym_count(&mut stream, "SQ5D").await, "1");
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_multi_statement_over_limit_batch_still_succeeds() {
+    // Issue #386: with a small session query-memory limit, a batch
+    // whose statements each fit the limit but whose cumulative
+    // staged size exceeds it must still succeed (autocommit on main
+    // committed it): the implicit segment flushes the staged chunk
+    // and retries the overflowing statement in a fresh segment.
+    let engine = Engine::in_memory();
+    engine
+        .execute("CREATE TABLE bigt (ts TIMESTAMP, k LONG, s TEXT)")
+        .expect("create bigt");
+    let (addr, handle) = start_server(Arc::new(engine), AuthMode::Trust, None).await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    let msgs = raw_simple(&mut stream, "SET esuyo_query_memory_limit = '400kB'").await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    let text = "x".repeat(12_000);
+    let parts: Vec<String> = (1..=40)
+        .map(|i| format!("INSERT INTO bigt VALUES ('2026-01-01', {i}, '{text}')"))
+        .collect();
+    let msgs = raw_simple(&mut stream, &parts.join("; ")).await;
+    assert!(error_code(&msgs).is_none(), "batch must succeed: {msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    let msgs = raw_simple(&mut stream, "SELECT count(*) FROM bigt").await;
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    let row = msgs.iter().find(|(k, _)| *k == b'D').expect("count row");
+    assert_eq!(decode_text_row(&row.1)[0].as_deref(), Some("40"));
+    let _ = raw_simple(&mut stream, "RESET esuyo_query_memory_limit").await;
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn simple_multi_statement_ddl_boundary_is_documented() {
     // Statements the explicit transaction cannot hold are segment
     // boundaries in an implicit block (documented deviation in

@@ -9641,13 +9641,18 @@ impl CopyHandler for EsuyoCopyHandler {
 /// the implicit-transaction segmentation (issue #378): a string with
 /// two or more statements runs as one implicit transaction block, as
 /// in PostgreSQL, divided by explicit BEGIN/COMMIT/ROLLBACK pieces.
-/// `Boundary` pieces are statements the explicit-transaction
-/// machinery cannot hold (DDL, COPY TO, EXPLAIN, SET ROLE, tier
-/// statements, …): inside an *implicit* segment they commit the
-/// segment first and then run in autocommit exactly as before this
-/// change (a documented deviation from PostgreSQL's transactional
-/// DDL — see `docs/PROTOCOL.md`); inside an *explicit* block they
-/// keep today's publish-first behaviour and no boundary is applied.
+/// `Boundary` pieces are the statements the explicit-transaction
+/// machinery cannot hold, by explicit first-word list (DDL, COPY TO,
+/// EXPLAIN, SET ROLE, tier statements, …): inside an *implicit*
+/// segment they commit the segment first and then run in autocommit
+/// exactly as before this change (a documented deviation from
+/// PostgreSQL's transactional DDL — see `docs/PROTOCOL.md`); inside
+/// an *explicit* block they keep today's publish-first behaviour
+/// and no boundary is applied. Every other piece — including ones
+/// whose first word is not recognized at all — is `Normal` and runs
+/// inside the segment, so an execution error rolls the segment back
+/// (#385); syntax errors are caught earlier still, by the
+/// whole-string pre-parse in `do_query`.
 #[derive(Clone, Copy, PartialEq)]
 enum SimplePieceKind {
     Normal,
@@ -9708,10 +9713,26 @@ fn simple_piece_kind(sql: &str) -> SimplePieceKind {
         SessionCmd::Other => {
             let (word, _) = first_word(strip_leading_comments(sql));
             match word.as_str() {
-                "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" | "TABLE" | "WITH"
-                | "TRUNCATE" => SimplePieceKind::Normal,
                 "VACUUM" => SimplePieceKind::Vacuum,
-                _ => SimplePieceKind::Boundary,
+                // The explicit boundary list: statements the
+                // explicit-transaction machinery cannot hold (the
+                // DDL/layout plan kinds plus EXPLAIN and the
+                // tier/verify admin forms the engine intercepts
+                // before its parser). `SET`/`SHOW` reach this arm
+                // only as SET TIER / SHOW TIERS. Everything else —
+                // known DML and unrecognized first words alike — is
+                // Normal: it runs inside the segment and any error
+                // (unsupported statement, plan failure) rolls the
+                // segment back instead of committing its prefix
+                // (#385). Syntax errors never reach here: the
+                // whole-string pre-parse in `do_query` rejects them
+                // before anything executes.
+                "CREATE" | "DROP" | "ALTER" | "REFRESH" | "SEAL" | "COMPRESS" | "BACKUP"
+                | "EXPLAIN" | "ANALYZE" | "CLUSTER" | "REINDEX" | "GRANT" | "REVOKE"
+                | "COMMENT" | "CALL" | "DO" | "CHECKPOINT" | "VERIFY" | "MOVE" | "SET" | "SHOW" => {
+                    SimplePieceKind::Boundary
+                }
+                _ => SimplePieceKind::Normal,
             }
         }
     }
@@ -10045,6 +10066,71 @@ impl SimpleQueryHandler for Backend {
         } else {
             SimpleSeg::None
         };
+        // PostgreSQL parses the whole Query string before executing
+        // any of it (#385): a syntax error anywhere in the string
+        // runs nothing. Pre-parse every engine (`Other`) piece with
+        // the same parser execution will use (`Engine::parse_one`)
+        // and reject the string up front on the first parse failure.
+        // Session pieces (SET/BEGIN/…) are classified and validated
+        // in this layer; the tier/verify admin forms the engine
+        // intercepts before its parser are validated with the tier
+        // parser instead. Inside an already-open explicit block the
+        // refusal also marks the block aborted, as a statement
+        // error there does in PostgreSQL.
+        if multi {
+            for piece in &pieces {
+                if !matches!(classify(piece), SessionCmd::Other) {
+                    continue;
+                }
+                let (word, rest) = first_word(strip_leading_comments(piece));
+                let (word2, _) = first_word(rest.trim_start());
+                // Forms the engine intercepts before its parser
+                // (`try_role_statement` on the raw SQL: CREATE/ALTER/
+                // DROP ROLE|USER|SEQUENCE, ALTER DEFAULT PRIVILEGES,
+                // GRANT/REVOKE, ALTER … OWNER TO) are validated by
+                // their own lexer at execution; `parse_one` would
+                // reject spellings execution accepts (CREATE ROLE …
+                // LOGIN), breaking batches that work today.
+                let intercepted = matches!(
+                    (word.as_str(), word2.as_str()),
+                    ("CREATE" | "ALTER" | "DROP", "ROLE" | "USER" | "SEQUENCE")
+                        | ("ALTER", "DEFAULT")
+                        | ("GRANT" | "REVOKE", _)
+                ) || (word == "ALTER"
+                    && matches!(word2.as_str(), "TABLE" | "VIEW" | "SEQUENCE" | "FUNCTION")
+                    && piece
+                        .to_ascii_uppercase()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|w| w[0] == "OWNER" && w[1] == "TO"));
+                if intercepted {
+                    continue;
+                }
+                let parse_err = match word.as_str() {
+                    // Intercepted before the parser at execution
+                    // (`try_tier_statement`): validate with the
+                    // tier parser, whose errors are the execution
+                    // errors for these forms.
+                    "MOVE" | "SET" | "SHOW" => match crate::tiering::parse_tier_statement(piece) {
+                        Some(Err(e)) => Some(e),
+                        _ => None,
+                    },
+                    // `VERIFY TABLE <name>` is intercepted whole by
+                    // the engine before its parser; its only syntax
+                    // is the name token, checked at execution.
+                    "VERIFY" => None,
+                    _ => self.inner.engine.parse_one(piece).err(),
+                };
+                if let Some(e) = parse_err {
+                    let sid = lock_session(&session).seq_session_id;
+                    if self.inner.engine.explicit_tx_is_active(sid) {
+                        self.inner.engine.explicit_tx_mark_aborted(sid);
+                    }
+                    return Ok(vec![Response::Error(Box::new(map_engine_error(&e)))]);
+                }
+            }
+        }
         let mut responses = Vec::new();
         for piece in &pieces {
             clear_aborted_for_rollback_to(client, piece);
@@ -10191,7 +10277,42 @@ impl SimpleQueryHandler for Backend {
                         implicit_tx_begin(&self.inner, &session);
                         seg = SimpleSeg::Implicit;
                     }
-                    let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    // Staged bytes already in this implicit segment:
+                    // a `53200` from this piece against a non-empty
+                    // segment is the cumulative staged-bytes bound
+                    // (#386), which autocommit never had (it bound
+                    // each statement individually). Flush the chunk
+                    // staged so far as its own commit and retry the
+                    // piece once in a fresh segment, so a batch that
+                    // succeeded statement-by-statement on main still
+                    // succeeds here; only a later failure then leaves
+                    // the flushed chunk committed (documented
+                    // deviation for over-limit implicit batches).
+                    let was_implicit = seg == SimpleSeg::Implicit;
+                    let bytes_before = if was_implicit {
+                        self.inner
+                            .engine
+                            .explicit_tx_buffer_bytes(lock_session(&session).seq_session_id)
+                    } else {
+                        0
+                    };
+                    let mut resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let over_limit = bytes_before > 0
+                        && matches!(&resp, Response::Error(e) if e.code == "53200");
+                    if over_limit {
+                        seg = SimpleSeg::None;
+                        match implicit_tx_commit(&self.inner, &session, client).await {
+                            Ok(()) => {
+                                implicit_tx_begin(&self.inner, &session);
+                                seg = SimpleSeg::Implicit;
+                                resp = handle_sql(&self.inner, client, piece, None, None).await;
+                            }
+                            Err(info) => {
+                                responses.push(Response::Error(Box::new(info)));
+                                break;
+                            }
+                        }
+                    }
                     let is_error = matches!(resp, Response::Error(_));
                     responses.push(resp);
                     if is_error {
