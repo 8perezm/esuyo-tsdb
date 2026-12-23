@@ -8194,6 +8194,13 @@ fn start_copy_in(
     } else {
         None
     };
+    // #337: enter the wire session so `current_lock_key()` resolves
+    // to this session inside `CopyInState::new` — its RowExclusive
+    // lock wait must honour the session's `lock_timeout` (55P03 via
+    // `acquire_current_lock`), exactly like every other statement.
+    // Without this the thread-hash fallback key misses the session
+    // GUC and COPY waits only for `statement_timeout` (57014).
+    let _session_guard = crate::sql::sequences::enter_session(sid);
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,
@@ -8324,6 +8331,10 @@ where
                 .to_string(),
         ))));
     }
+    // #337: enter the wire session around `CopyInState::new` (see
+    // `start_copy_in`) so the COPY lock wait honours `lock_timeout`.
+    let sid = lock_session(session).seq_session_id;
+    let _session_guard = crate::sql::sequences::enter_session(sid);
     let state = match CopyInState::new(
         inner.engine.clone(),
         spec,

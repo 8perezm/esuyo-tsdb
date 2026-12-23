@@ -426,6 +426,54 @@ impl LockManager {
     }
 }
 
+/// Parse a `lock_timeout` GUC value (bare integer = milliseconds;
+/// `us`/`ms`/`s`/`min`/`h`/`d` suffixes) into milliseconds. `None` =
+/// unparseable/disabled. Mirrors the statement-timeout parser in the
+/// pg layer (kept local: this module must not depend on the wire
+/// layer).
+fn parse_lock_timeout_ms(raw: &str) -> Option<u64> {
+    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    if v.is_empty() || v.starts_with('-') {
+        return None;
+    }
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("microseconds", 0.001),
+        ("microsecond", 0.001),
+        ("milliseconds", 1.0),
+        ("millisecond", 1.0),
+        ("seconds", 1_000.0),
+        ("second", 1_000.0),
+        ("minutes", 60_000.0),
+        ("minute", 60_000.0),
+        ("hours", 3_600_000.0),
+        ("hour", 3_600_000.0),
+        ("days", 86_400_000.0),
+        ("day", 86_400_000.0),
+        ("us", 0.001),
+        ("ms", 1.0),
+        ("secs", 1_000.0),
+        ("sec", 1_000.0),
+        ("mins", 60_000.0),
+        ("min", 60_000.0),
+        ("hrs", 3_600_000.0),
+        ("hr", 3_600_000.0),
+        ("s", 1_000.0),
+        ("h", 3_600_000.0),
+        ("d", 86_400_000.0),
+    ];
+    let (num, mult) = SUFFIXES
+        .iter()
+        .find(|(suf, _)| v.ends_with(suf))
+        .map_or((v.as_str(), 1.0), |(suf, m)| {
+            (v[..v.len() - suf.len()].trim(), *m)
+        });
+    let n: f64 = num.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some((n * mult).round().min(u64::MAX as f64) as u64)
+}
+
 /// Test/fault-inject pause (#237): freezes an autocommit INSERT right
 /// after it has taken its target `RowExclusive` lock in
 /// `execute_plan`, so a test can race DDL against a provably
@@ -782,7 +830,45 @@ impl crate::Engine {
                 sid.min(i32::MAX as u64) as i32
             }
         };
-        self.row_locks.acquire(sid, pid, table, mode, wait, cancel)
+        // `lock_timeout` (#331 decision 1): a session-set lock
+        // timeout bounds the wait independently of the statement
+        // token, expiring as 55P03 (`LockNotAvailable`), exactly as
+        // PostgreSQL. The effective deadline is the earlier of the
+        // lock timeout and the statement token's remaining time;
+        // a statement-token expiry still surfaces as the plain
+        // cancellation (57014) it already was.
+        let lock_timeout_ms = self
+            .session_guc_get(sid, "lock_timeout")
+            .and_then(|raw| parse_lock_timeout_ms(&raw));
+        match lock_timeout_ms {
+            Some(ms) if ms > 0 && matches!(wait, LockWait::Wait) => {
+                let lock_token = CancelToken::with_timeout(Duration::from_millis(ms));
+                let stmt_remaining = cancel.and_then(|c| c.remaining());
+                let effective_ms = match stmt_remaining {
+                    Some(rem) => ms.min(rem.as_millis() as u64),
+                    None => ms,
+                };
+                let effective = CancelToken::with_timeout(Duration::from_millis(effective_ms));
+                match self
+                    .row_locks
+                    .acquire(sid, pid, table, mode, wait, Some(&effective))
+                {
+                    Err(crate::Error::Cancelled(_)) => {
+                        let stmt_fired = cancel.is_some_and(|c| c.is_cancelled());
+                        let _ = lock_token; // deadline source documented above
+                        if stmt_fired {
+                            Err(crate::Error::Cancelled("statement timeout"))
+                        } else {
+                            Err(crate::Error::LockNotAvailable(format!(
+                                "canceling statement due to lock timeout on relation {table:?}"
+                            )))
+                        }
+                    }
+                    other => other,
+                }
+            }
+            _ => self.row_locks.acquire(sid, pid, table, mode, wait, cancel),
+        }
     }
 
     /// Release every lock held by `sid` (transaction end).

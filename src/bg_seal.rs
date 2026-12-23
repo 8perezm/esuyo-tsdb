@@ -1442,6 +1442,19 @@ fn process_job(job: &mut Job) {
             mark_done(&job.done, None);
             return;
         }
+        // #307: a zero-row fence (no partition, or a partition with
+        // no physical rows at the fenced log position) settles as a
+        // no-op that creates nothing. Building it would materialise
+        // a skeleton generation + `CURRENT` flip without `.schema`
+        // (the build creates the partition root), which then
+        // poisoned the next ALTER and refused boot. The fence is
+        // deterministic per record (`target_rows` clamp), so every
+        // node settles identically; the worker releases the seal
+        // watermark clamp on this successful settle.
+        if job.fence.rows == 0 {
+            mark_done(&job.done, None);
+            return;
+        }
         let t0 = Instant::now();
         let built = crate::cluster::build_sealed_generation(
             &job.root,
@@ -1776,6 +1789,23 @@ fn publish(
         } else {
             None
         };
+        // #307 (decision 2): the publish flip below must never point
+        // `CURRENT` at a generation in a partition with no
+        // `.schema`. The zero-row fence no longer reaches here, but
+        // a partition whose schema file is missing/empty while rows
+        // exist (torn creation) gets its schema written — with the
+        // job's fenced table id/version, exactly like
+        // `Table::seal_partition` — before `CURRENT` is published.
+        let schema_file = job.root.join(".schema");
+        if !schema_file.exists() || crate::types::schema_file_is_empty(&schema_file) {
+            crate::types::write_schema_file_with_header(
+                &schema_file,
+                &job.schema,
+                table.table_id(),
+                job.fence.schema_version,
+            )
+            .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+        }
         crate::cluster::publish_built_generation(
             &job.root,
             &job.schema,

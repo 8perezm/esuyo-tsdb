@@ -532,6 +532,9 @@ scenario!(
 
 /// The recorded replay position is held back while a COPY is open, so
 /// protection for a dropped and reused name cannot depend on it alone.
+/// `statements` run while the COPY is still open, so they must not
+/// take AccessExclusive on the COPY's own table (PostgreSQL: that
+/// waits for the COPY — see `copy_target_dropped_and_recreated`).
 async fn restarts_after_changes_during_a_copy(into: &str, statements: &[&str]) {
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, state) = open(dir.path());
@@ -623,7 +626,103 @@ async fn renamed_name_reused_while_a_copy_is_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_target_dropped_and_recreated() {
-    restarts_after_changes_during_a_copy("t", &["DROP TABLE t", CREATE, INSERT_B]).await;
+    // PostgreSQL semantics (#331/#337): a landing COPY holds
+    // RowExclusive on its target table for the whole stream, so DDL
+    // on that same table waits — bounded by `lock_timeout` (55P03).
+    // The DROP therefore runs after the COPY ends; running it
+    // mid-COPY (the pre-#331 shape) deadlocks against the fence.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = open(dir.path());
+    engine.execute(CREATE).expect("create");
+    engine
+        .execute("CREATE TABLE other (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create other");
+    let server = pg_start(
+        Arc::clone(&engine),
+        PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            user: "esuyo".to_string(),
+            password: None,
+            auth: AuthMode::Trust,
+            max_connections: 5,
+            idle_timeout_secs: 0,
+            statement_timeout_ms: 0,
+            max_message_bytes: 16 * 1024 * 1024,
+            log_queries: false,
+            replication: Some(Arc::clone(&state)),
+            copy_chunk_rows: 2,
+            result_memory_limit_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("pg start");
+    let port = server.local_addr().port();
+    let url = format!("host=127.0.0.1 port={port} user=esuyo dbname=esuyo");
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    let connection = tokio::spawn(connection);
+    let sink = client
+        .copy_in::<_, bytes::Bytes>("COPY t FROM STDIN")
+        .await
+        .expect("copy");
+    tokio::pin!(sink);
+    sink.send(bytes::Bytes::from_static(ROWS_A.as_bytes()))
+        .await
+        .expect("send");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while state.blocked_before_seq() == 0 {
+        assert!(Instant::now() < deadline, "the COPY never began");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // DDL on the COPY's own table during the open stream: waits,
+    // then fails 55P03 under lock_timeout; the COPY is unaffected.
+    let (ddl_client, ddl_connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("connect ddl");
+    let ddl_connection = tokio::spawn(ddl_connection);
+    ddl_client
+        .execute("SET lock_timeout = '200ms'", &[])
+        .await
+        .expect("set lock_timeout");
+    let err = ddl_client
+        .execute("DROP TABLE t", &[])
+        .await
+        .expect_err("DROP during open COPY must hit lock_timeout");
+    assert_eq!(
+        err.as_db_error().map(|e| e.code().code()),
+        Some("55P03"),
+        "DDL during COPY must fail lock_timeout: {err:?}"
+    );
+    sink.finish()
+        .await
+        .expect("copy completes after DDL timeout");
+    drop(ddl_client);
+    drop(client);
+    let _ = connection.await;
+    let _ = ddl_connection.await;
+    server.shutdown().await;
+
+    // PostgreSQL order: DDL after the COPY ends.
+    engine.execute("DROP TABLE t").expect("drop after copy");
+    engine.execute(CREATE).expect("recreate");
+    engine.execute(INSERT_B).expect("insert b");
+
+    let tables: Vec<&str> = ["t", "other"]
+        .into_iter()
+        .filter(|t| engine.execute(&format!("SELECT * FROM {t}")).is_ok())
+        .collect();
+    let before = contents(&engine, &tables);
+    drop(state);
+    drop(engine);
+    for _ in 0..2 {
+        let (engine, state) = open(dir.path());
+        assert_eq!(contents(&engine, &tables), before);
+        drop(state);
+        drop(engine);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

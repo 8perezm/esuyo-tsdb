@@ -82,6 +82,128 @@ pub fn partition_dir_has_rows(partition_root: &Path) -> bool {
     }
 }
 
+/// Whether a partition directory without a usable `.schema` is
+/// provably empty: no live tombstone/update overlay, no compression
+/// manifest or encoded containers, and every column-candidate file
+/// in the live generation is empty — with one allowance: a variable
+/// column's offsets file for zero rows is a single all-zero `u64`
+/// (8 bytes), accepted only when a persisted `.layout` descriptor
+/// independently pins `body_rows == 0`. Anything else (a `.layout`
+/// naming rows, a non-empty column file, a subdirectory) is not
+/// provable here and stays a loud error on the access path (#307:
+/// the empty-date SEAL skeleton carries `CURRENT`/`.attrs`/`.layout`
+/// and zero-length column files; a partition holding data without
+/// `.schema` must never be guessed away).
+/// Whether any `.seg-*`, `.copy-tmp-*` or `.alter-tmp-*` staging
+/// entry exists at the top level of the partition root or its live
+/// generation directory (#331, decision 2): live or dead COPY/ALTER
+/// staging is in-flight work (or the #303 boot sweep's job), never
+/// "empty", and never removed by ALTER publish. Top-level scan
+/// only — staging always lands at those two levels.
+pub(crate) fn partition_has_staging_entries(partition_root: &Path) -> bool {
+    partition_has_staging_entries_excluding(partition_root, None)
+}
+
+/// [`partition_has_staging_entries`] ignoring one entry name at the
+/// partition root: ALTER publish passes its own prebuild tmp dir
+/// (`.alter-tmp-<txid>`) so the build artifact of the very publish
+/// being decided does not masquerade as foreign staging (#331).
+pub(crate) fn partition_has_staging_entries_excluding(
+    partition_root: &Path,
+    exclude_name: Option<&str>,
+) -> bool {
+    let has_staging = |dir: &Path, is_root: bool| -> bool {
+        fs::read_dir(dir).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                let binding = e.file_name();
+                let name = binding.to_string_lossy();
+                if is_root && Some(name.as_ref()) == exclude_name {
+                    return false;
+                }
+                name.starts_with(".seg-")
+                    || name.starts_with(".copy-tmp-")
+                    || name.starts_with(".alter-tmp-")
+            })
+        })
+    };
+    has_staging(partition_root, true) || has_staging(&resolve_storage_dir(partition_root), false)
+}
+
+pub(crate) fn schema_less_partition_is_provably_empty(partition_root: &Path) -> bool {
+    // A present, non-empty `.schema` is not schema-less at all.
+    let schema_path = partition_root.join(".schema");
+    if fs::metadata(&schema_path).is_ok_and(|m| m.len() > 0) {
+        return false;
+    }
+    // #331 decision 2: any staging entry (in-flight segment COPY,
+    // half-built ALTER publish) means not provably empty — the
+    // dot-prefix skip below must never classify staged rows away.
+    if partition_has_staging_entries(partition_root) {
+        return false;
+    }
+    if partition_root.join(DELETED_POINTER_FILE).exists()
+        || partition_root.join(UPDATED_POINTER_FILE).exists()
+    {
+        return false;
+    }
+    // Persisted layout descriptor (read-only; a malformed one is not
+    // proof of anything): `body_rows > 0` positively has data.
+    let layout_body_rows_zero = match LayoutDesc::read_from(partition_root) {
+        Ok(Some(desc)) => desc.body_rows == 0,
+        Ok(None) => false,
+        Err(_) => return false,
+    };
+    let storage = resolve_storage_dir(partition_root);
+    if !storage.is_dir() {
+        // No live generation directory to inspect: only a wholly
+        // absent partition root is provably empty; a present root
+        // whose generation vanished stays a loud error.
+        return !partition_root.is_dir();
+    }
+    if storage.join(crate::compress::MANIFEST_FILE_NAME).exists() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&storage) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            return false;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Metadata sidecars carry no row data.
+        if name.starts_with('.')
+            || name.ends_with(".parted")
+            || name.ends_with(".gidx")
+            || name.ends_with(".sidx")
+        {
+            continue;
+        }
+        // Encoded compressed containers: data until proven otherwise.
+        if name.ends_with(".cz") {
+            return false;
+        }
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        if meta.len() == 0 {
+            continue;
+        }
+        // Zero-row variable offsets file: exactly one all-zero u64,
+        // and only with the layout pin above.
+        if layout_body_rows_zero && meta.len() == 8 {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes.iter().all(|b| *b == 0) {
+                    continue;
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
 /// fsync a directory best-effort (checkpoint durability of renames /
 /// CURRENT flips / staging creation; unsupported on some platforms,
 /// where the rename is still atomic).
@@ -6511,6 +6633,71 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
             }
             let schema_path = part_root.join(".schema");
             if !schema_path.is_file() {
+                // #307: a schema-less partition that carries a
+                // `CURRENT` flip or any column file is corrupt — the
+                // server refuses to boot/ALTER such a tree, so the
+                // offline checker must say so (rc=1 via the meta
+                // issue below) instead of skipping it silently. A
+                // directory with neither (stray descriptors only)
+                // is not a partition and stays skipped.
+                let storage = resolve_storage_dir(&part_root);
+                let has_current = part_root.join(CURRENT_FILE).is_file();
+                let has_columns = fs::read_dir(&storage).is_ok_and(|rd| {
+                    rd.flatten().any(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        e.path().is_file()
+                            && !name.starts_with('.')
+                            && !name.ends_with(".parted")
+                            && !name.ends_with(".gidx")
+                            && !name.ends_with(".sidx")
+                    })
+                });
+                if has_current || has_columns {
+                    out.push((
+                        part_root.clone(),
+                        PartitionChecksumReport {
+                            storage,
+                            sidecar: ChecksumsSidecarState::Absent,
+                            columns: Vec::new(),
+                            length_issues: Vec::new(),
+                            // Keeps this synthetic report out of the
+                            // unprotected count (the `.schema` meta
+                            // issue below is the corruption verdict).
+                            compressed: true,
+                            wal_issues: Vec::new(),
+                            meta_issues: vec![format!(
+                                "missing .schema: partition {} has CURRENT or column files \
+                                 but no .schema file",
+                                part_root.display()
+                            )],
+                            meta_warns: Vec::new(),
+                        },
+                    ));
+                } else if partition_has_staging_entries(&part_root) {
+                    // #331 decision 4: staging-only (`.seg-*` COPY
+                    // staging, no `.schema`, no live column files) is
+                    // a partition awaiting COPY commit / #303 boot
+                    // recovery — reported loudly as pending, never
+                    // corrupt and never silent. `meta_warns` prints
+                    // without affecting the exit code.
+                    out.push((
+                        part_root.clone(),
+                        PartitionChecksumReport {
+                            storage,
+                            sidecar: ChecksumsSidecarState::Absent,
+                            columns: Vec::new(),
+                            length_issues: Vec::new(),
+                            compressed: true,
+                            wal_issues: Vec::new(),
+                            meta_issues: Vec::new(),
+                            meta_warns: vec![format!(
+                                "pending COPY recovery: partition {} holds only staging \
+                                 entries (.seg-*/.copy-tmp-*/.alter-tmp-*) and no .schema",
+                                part_root.display()
+                            )],
+                        },
+                    ));
+                }
                 continue;
             }
             let schema = crate::types::read_schema_file(&schema_path)?;

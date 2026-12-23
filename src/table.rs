@@ -1398,7 +1398,11 @@ impl Table {
             // Hot-only registry: placement is always the hot root,
             // so skip the tier lookup (identical result, no locks).
             Some(registry) if !registry.is_hot_only() => registry.date_root(date).join(&self.name),
-            _ => self.root.join(date.to_string()).join(&self.name),
+            Some(_) => self.root.join(date.to_string()).join(&self.name),
+            // No live registry (#339): resolve from the persisted tier
+            // files under the hot root instead of assuming hot placement,
+            // so a partition MOVEd to warm/cold stays reachable.
+            None => crate::tiering::date_root_on_disk(&self.root, date).join(&self.name),
         }
     }
 
@@ -2968,6 +2972,20 @@ impl Table {
                 self.name
             )));
         };
+        // #307: sealing a date with no partition (or a partition
+        // holding zero physical rows) is a no-op that creates
+        // nothing — like VACUUM — instead of materialising a
+        // skeleton partition for a date that holds no data.
+        if !root.is_dir() || crate::partition::live_partition_rows(&root, &self.schema) == 0 {
+            return Ok(SealOutcome {
+                date: Some(date),
+                rows: 0,
+                symbols: 0,
+                generation: String::new(),
+                already_sealed: true,
+                elapsed_ms: 0,
+            });
+        }
         // Flush + drop this date's writer so no handle points at the
         // superseded generation while files are rewritten.
         let was_dirty: bool;

@@ -2082,6 +2082,26 @@ fn seal_dates(
     }
 }
 
+/// #307: drop dates holding no physical rows (no partition, or a
+/// zero-row partition) from a maintenance statement's targets.
+/// SEAL/COMPRESS on such a date create nothing and report success
+/// with 0 rows affected, like VACUUM — sealing/compressing them
+/// materialised a `.schema`-less skeleton that poisoned the next
+/// ALTER. Physical (not visible) rows decide: an all-tombstoned
+/// partition still seals (vacuum-on-seal) and compresses.
+fn dates_with_physical_rows(
+    handle: &TableHandle,
+    dates: Vec<crate::types::Date>,
+) -> Result<Vec<crate::types::Date>> {
+    let mut out = Vec::with_capacity(dates.len());
+    for d in dates {
+        if handle.physical_row_count_for_date(d)? > 0 {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
 /// The count `SEAL TABLE` reports: how many of `dates` hold rows.
 /// `FOR DATE` may name a date without any.
 fn partitions_with_rows(
@@ -2158,7 +2178,7 @@ fn repl_seal(
         )));
     }
     let tname = handle.name().to_string();
-    let dates = seal_dates(engine, table, date)?;
+    let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
@@ -2527,7 +2547,7 @@ fn execute_seal(
             "table {table:?} has no CLUSTER BY column configured"
         )));
     }
-    let dates = seal_dates(engine, table, date)?;
+    let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
     // Layout guard held across build/settle: MOVE must wait until the
     // seal publishes so its copy snapshot is stable (N1/M11 lock
     // order: layout guard before commit guard).
@@ -2624,6 +2644,11 @@ fn compress_plan(
         to_close: Vec::new(),
     };
     for d in &candidates {
+        // #307: no partition / zero physical rows = no-op success
+        // (creates nothing, contributes 0 newly compressed).
+        if handle.physical_row_count_for_date(*d)? == 0 {
+            continue;
+        }
         if handle.partition_is_compressed(*d) {
             continue; // idempotent no-op: contributes 0 newly compressed
         }
@@ -4170,7 +4195,11 @@ fn validate_captured_records(
                                  retry the statement"
                             )));
                         };
-                        let part_root = root.join(part.date.to_string()).join(table);
+                        let date_root = match handle.tier_registry() {
+                            Some(tiers) => tiers.date_root(part.date),
+                            None => crate::tiering::date_root_on_disk(root, part.date),
+                        };
+                        let part_root = date_root.join(table);
                         let live_layout = current_layout_desc(&part_root).map_err(|e| {
                             Error::SchemaChanged(format!(
                                 "table {table:?} partition {} layout unreadable during \

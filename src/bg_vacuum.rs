@@ -508,7 +508,7 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = root.join(date.to_string()).join(table);
+                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
                     state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
                 })
                 .filter(|sig| !signal_done(sig))
