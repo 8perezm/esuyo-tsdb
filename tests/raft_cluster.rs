@@ -448,6 +448,54 @@ impl Cluster {
         }
     }
 
+    /// Execute one mutating statement on whoever is leader right
+    /// now, retrying across leader changes (routine under
+    /// parallel-suite load: the observed leader can step down
+    /// between `leader_idx()` and the propose — issue #341).
+    /// `OutcomeUnknown` is settled against the current leader by
+    /// the `settled` observation before any retry, exactly like a
+    /// real client must; a non-leader error whose effect is already
+    /// observable (e.g. a retried CREATE/ALTER landing twice) also
+    /// settles. Returns the leader index that acked.
+    async fn execute_write_on_leader(&self, sql: &str, settled: impl Fn(&Engine) -> bool) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(idx) = self.leader_idx() {
+                match self.nodes[idx].eng().execute(sql) {
+                    Ok(_) => return idx,
+                    Err(Error::NotLeader(_)) => {}
+                    Err(Error::OutcomeUnknown(_)) => {
+                        let settle = std::time::Instant::now() + Duration::from_secs(3);
+                        while std::time::Instant::now() < settle {
+                            if let Some(lidx) = self.leader_idx() {
+                                if settled(&self.nodes[lidx].eng()) {
+                                    return lidx;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                    Err(e) => {
+                        if settled(&self.nodes[idx].eng()) {
+                            return idx;
+                        }
+                        panic!("execute_write_on_leader({sql:?}): {e:?}");
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "execute_write_on_leader never acked {sql:?}: {}",
+                self.nodes
+                    .iter()
+                    .map(|n| n.diag())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Cut all traffic between node `idx` and every other node
     /// (directed-edge faults in both directions).
     fn partition(&self, idx: usize) {
@@ -867,22 +915,40 @@ async fn loaded_then_idle_and_failover_watcher_does_not_spin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_alter_after_delete_carries_tombstones() {
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
-    let leader = cluster.wait_leader(Duration::from_secs(15)).await;
+    // Every write goes through execute_write_on_leader /
+    // insert_batch_on_leader: under parallel-suite load the leader
+    // observed by wait_leader can step down before the next
+    // statement proposes, so a bare `.expect()` on a fixed leader
+    // flakes with NotLeader (issue #341). The retries are
+    // condition-based (current leader + settled outcome), never
+    // fixed sleeps.
+    cluster
+        .execute_write_on_leader("CREATE TABLE trades (ts TIMESTAMP, n LONG)", |e| {
+            try_count(e).is_some()
+        })
+        .await;
+    let leader = cluster.insert_batch_on_leader(0, 6).await;
     let engine = cluster.nodes[leader].eng();
-    create_table(&engine); // trades(ts, n): no CLUSTER BY
-    insert_batch(&engine, 0, 6).expect("insert");
     assert_eq!(count(&engine), 6);
 
     // Delete every odd n. This leaves 0, 2, 4 visible.
-    engine
-        .execute("DELETE FROM trades WHERE n = 1 OR n = 3 OR n = 5")
-        .expect("delete");
+    let leader = cluster
+        .execute_write_on_leader("DELETE FROM trades WHERE n = 1 OR n = 3 OR n = 5", |e| {
+            try_count(e) == Some(3)
+        })
+        .await;
+    let engine = cluster.nodes[leader].eng();
     assert_eq!(count(&engine), 3);
     let applied_delete = cluster.nodes[leader].applied();
 
-    engine
-        .execute("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7")
-        .expect("alter after delete");
+    let leader = cluster
+        .execute_write_on_leader("ALTER TABLE trades ADD COLUMN qty LONG DEFAULT 7", |e| {
+            matches!(
+                e.execute("SELECT qty FROM trades"),
+                Ok(QueryResult::Rows(_))
+            )
+        })
+        .await;
     let applied_alter = cluster.nodes[leader].applied();
     for (i, node) in cluster.nodes.iter().enumerate() {
         if i != leader {
