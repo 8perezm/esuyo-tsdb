@@ -264,6 +264,24 @@ fn overlap_verify_pause_after_probe() {}
 /// hold must come from appends in this scan, so a partition of
 /// such a table with no append proof at all (the cut took every
 /// append frame, cut-54 shape) is proven to 0 rows by the caller.
+///
+/// #371: the persisted `applied_seq` behind `applied_floor` lags
+/// records the SM already applied physically (the marker is
+/// persisted lazily, see `ReplState::set_applied`), so bounding the
+/// proof by the floor alone understates acked rows — a COPY-only
+/// partition could be proven 0 while holding 5 acked rows under a
+/// live overlay, making the heal's overlay veto reachable in
+/// ordinary crash recovery. The tracked fold therefore also
+/// records, per partition, the absolute end of every append-like
+/// record ABOVE the floor (`above_floor_ends`, in scan order,
+/// cleared by every poison/rewrite exactly like the proof). The
+/// caller extends the floor proof along that chain only as far as
+/// the partition's PHYSICAL row count reaches: physical rows at a
+/// record's absolute end prove the SM landed that record (the SM
+/// applies committed entries only, in log order, at absolute
+/// positions), while a torn or never-applied record stops the
+/// chain at its start and its partial rows are still cut.
+#[cfg(test)]
 fn fold_proven_rows(
     kind: &RecordKind,
     seq: u64,
@@ -273,8 +291,35 @@ fn fold_proven_rows(
     tx_tables: &mut HashMap<u64, String>,
     created_after_coverage: &mut std::collections::HashSet<String>,
 ) {
+    // Compatibility wrapper for the floor-only proof (unit tests);
+    // the startup heal uses the tracked fold directly.
+    let mut discarded = HashMap::new();
+    fold_proven_rows_tracked(
+        kind,
+        seq,
+        applied_floor,
+        coverage_seq,
+        proven,
+        tx_tables,
+        created_after_coverage,
+        &mut discarded,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_proven_rows_tracked(
+    kind: &RecordKind,
+    seq: u64,
+    applied_floor: u64,
+    coverage_seq: u64,
+    proven: &mut HashMap<(String, Date), Option<u64>>,
+    tx_tables: &mut HashMap<u64, String>,
+    created_after_coverage: &mut std::collections::HashSet<String>,
+    above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+) {
     fn note_append(
         proven: &mut HashMap<(String, Date), Option<u64>>,
+        above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
         table: &str,
         date: Date,
         start_row: u64,
@@ -284,6 +329,12 @@ fn fold_proven_rows(
     ) {
         use std::collections::hash_map::Entry;
         let end = start_row.saturating_add(n);
+        if seq > applied_floor {
+            above_floor_ends
+                .entry((table.to_string(), date))
+                .or_default()
+                .push(end);
+        }
         match proven.entry((table.to_string(), date)) {
             Entry::Vacant(e) => {
                 e.insert(Some(if seq <= applied_floor { end } else { start_row }));
@@ -295,17 +346,26 @@ fn fold_proven_rows(
             }
         }
     }
-    fn poison_table(proven: &mut HashMap<(String, Date), Option<u64>>, table: &str) {
+    fn poison_table(
+        proven: &mut HashMap<(String, Date), Option<u64>>,
+        above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+        table: &str,
+    ) {
         for ((t, _), proof) in proven.iter_mut() {
             if t == table {
                 *proof = None;
             }
         }
+        above_floor_ends.retain(|(t, _), _| t != table);
     }
-    fn poison_all(proven: &mut HashMap<(String, Date), Option<u64>>) {
+    fn poison_all(
+        proven: &mut HashMap<(String, Date), Option<u64>>,
+        above_floor_ends: &mut HashMap<(String, Date), Vec<u64>>,
+    ) {
         for proof in proven.values_mut() {
             *proof = None;
         }
+        above_floor_ends.clear();
     }
     match kind {
         RecordKind::Append {
@@ -316,6 +376,7 @@ fn fold_proven_rows(
         } => {
             note_append(
                 proven,
+                above_floor_ends,
                 table,
                 *date,
                 *start_row,
@@ -326,7 +387,7 @@ fn fold_proven_rows(
         }
         RecordKind::Batch { entries } => {
             for entry in entries {
-                fold_proven_rows(
+                fold_proven_rows_tracked(
                     entry,
                     seq,
                     applied_floor,
@@ -334,6 +395,7 @@ fn fold_proven_rows(
                     proven,
                     tx_tables,
                     created_after_coverage,
+                    above_floor_ends,
                 );
             }
         }
@@ -345,6 +407,7 @@ fn fold_proven_rows(
                 for ins in &table.inserts {
                     note_append(
                         proven,
+                        above_floor_ends,
                         &table.table,
                         ins.date,
                         ins.start_row,
@@ -357,12 +420,14 @@ fn fold_proven_rows(
         }
         RecordKind::CreateTable { name, .. } => {
             proven.retain(|(t, _), _| t != name);
+            above_floor_ends.retain(|(t, _), _| t != name);
             if seq > coverage_seq {
                 created_after_coverage.insert(name.clone());
             }
         }
         RecordKind::DropTable { name } => {
             proven.retain(|(t, _), _| t != name);
+            above_floor_ends.retain(|(t, _), _| t != name);
             created_after_coverage.remove(name);
         }
         RecordKind::RenameTable {
@@ -375,6 +440,13 @@ fn fold_proven_rows(
                 .collect();
             proven.retain(|(t, _), _| t != old_name);
             proven.extend(moved);
+            let moved_above: Vec<((String, Date), Vec<u64>)> = above_floor_ends
+                .iter()
+                .filter(|((t, _), _)| t == old_name)
+                .map(|((_, d), v)| ((new_name.clone(), *d), v.clone()))
+                .collect();
+            above_floor_ends.retain(|(t, _), _| t != old_name);
+            above_floor_ends.extend(moved_above);
             if created_after_coverage.remove(old_name) {
                 created_after_coverage.insert(new_name.clone());
             }
@@ -385,19 +457,20 @@ fn fold_proven_rows(
             }
         }
         RecordKind::AlterTable { table, .. } | RecordKind::RepairPartitions { table, .. } => {
-            poison_table(proven, table);
+            poison_table(proven, above_floor_ends, table);
         }
         RecordKind::VacuumPartition { table, date, .. }
         | RecordKind::CompressPartition { table, date, .. } => {
             proven.insert((table.clone(), *date), None);
+            above_floor_ends.remove(&(table.clone(), *date));
         }
         RecordKind::TxBegin { txid, table, .. } => {
             tx_tables.insert(*txid, table.clone());
         }
         RecordKind::TxChunk { txid, .. } | RecordKind::TxAbort { txid } => {
             match tx_tables.get(txid) {
-                Some(table) => poison_table(proven, &table.clone()),
-                None => poison_all(proven),
+                Some(table) => poison_table(proven, above_floor_ends, &table.clone()),
+                None => poison_all(proven, above_floor_ends),
             }
         }
         RecordKind::TxCommit {
@@ -423,6 +496,7 @@ fn fold_proven_rows(
             for part in partitions {
                 note_append(
                     proven,
+                    above_floor_ends,
                     table,
                     part.date,
                     part.start_row,
@@ -6805,9 +6879,14 @@ impl crate::Engine {
     /// physical rows exceed its applied-proven end is truncated
     /// back to that end. Rows above the floor belong to entries
     /// that are either uncommitted on this log (the next leader
-    /// may truncate them) or committed-but-not-yet-applied here
+    /// may truncate them), committed-but-not-yet-applied here
     /// (the SM re-applies them after startup and re-lands their
-    /// rows) — cutting them is safe in both directions, and it
+    /// rows), or applied-but-not-yet-persisted (the persisted
+    /// `applied_seq` lags records the SM already landed; #371 —
+    /// the fold tracks their absolute ends and pass 1 extends the
+    /// proof exactly as far as the physical rows reach, so landed
+    /// rows are proven and only torn/unlanded surplus is cut) —
+    /// cutting the unlanded surplus is safe in both directions, and it
     /// stops the visible watermark (seeded from physical files at
     /// open) from ever exceeding what the applied log proves.
     /// Partitions of a table created above coverage with no
@@ -6846,6 +6925,9 @@ impl crate::Engine {
         // (table, date) -> proven physical end (`Some`), or unknown
         // (`None`): present-but-unknown partitions are never cut.
         let mut proven: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        // #371: absolute ends of above-floor append-like records, in
+        // scan order; resolved against physical rows in pass 1.
+        let mut above_floor_ends: HashMap<(String, Date), Vec<u64>> = HashMap::new();
         let mut tx_tables: HashMap<u64, String> = HashMap::new();
         let mut created_after_coverage: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -6880,7 +6962,7 @@ impl crate::Engine {
             }
             for frame in &frames {
                 match crate::repl::log::decode_frame_bytes(frame) {
-                    Ok(Some(record)) => fold_proven_rows(
+                    Ok(Some(record)) => fold_proven_rows_tracked(
                         &record.kind,
                         record.seq,
                         applied_floor,
@@ -6888,6 +6970,7 @@ impl crate::Engine {
                         &mut proven,
                         &mut tx_tables,
                         &mut created_after_coverage,
+                        &mut above_floor_ends,
                     ),
                     Ok(None) => {
                         scan_complete = false;
@@ -6967,6 +7050,34 @@ impl crate::Engine {
                     );
                     continue;
                 }
+            };
+            // #371: extend the floor proof along the above-floor
+            // chain exactly as far as the physical rows reach. A
+            // record whose absolute end is present physically was
+            // landed by the SM before the crash (applied-but-not-
+            // persisted: the persisted `applied_seq` lags it), so
+            // its rows are proven — including under a live overlay,
+            // which makes the pass-2 veto unreachable for them. The
+            // first end beyond the physical count stops the chain:
+            // that record was torn or never applied, and the proof
+            // stays at the last landed end (or the floor proof), so
+            // its partial rows are still cut below. Ends are in log
+            // order and allocation is monotonic per partition, so
+            // no later end can be landed when an earlier one is not.
+            let proven_rows = match above_floor_ends.get(&(table.clone(), date)) {
+                Some(ends) => {
+                    let mut accepted = proven_rows;
+                    for end in ends {
+                        if *end > physical {
+                            break;
+                        }
+                        if *end >= accepted {
+                            accepted = *end;
+                        }
+                    }
+                    accepted
+                }
+                None => proven_rows,
             };
             plan.push((table, date, proven_rows, physical));
         }
@@ -9158,12 +9269,46 @@ mod tests {
 
         // marker lifecycle: heal with the second Append
         // still in the surviving WAL (keep_seq=3, horizon=3,
-        // floor=2). Catch-up apply of seq 3 ADVANCES the marker
+        // floor=2). #371: the seq-3 append is modelled as TORN
+        // here (partition cut to 3 physical rows, below its
+        // absolute end 4) so its chain entry is not accepted and
+        // the heal still cuts to the floor proof 2 — a fully
+        // landed seq-3 append is now proven exactly and kept
+        // (see `startup_heal_keeps_copy_committed_rows`). Catch-up
+        // apply of seq 3 ADVANCES the marker
         // to (3, 4, 3); the first fresh append (seq 4 > horizon)
         // CLEARS it — full checks from then on.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build(dir.path(), false, 3);
+            // Torn BEFORE open (visible watermark seeds from the
+            // truncated lengths), with the persisted applied at 3
+            // so open-replay does not repair seq 3 back to 4 rows
+            // before the heal sees it; the heal floor is then
+            // rewound to 2.
+            let storage = crate::partition::resolve_storage_dir(
+                &dir.path().join("2026.12.11").join("trades"),
+            );
+            for col in ["ts", "px"] {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(storage.join(col))
+                    .expect("open col");
+                f.set_len(24).expect("torn cut col"); // 3 rows * 8 bytes
+            }
+            let pre = ReplState::new(
+                dir.path().to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "excess-heal".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            pre.set_applied(3).expect("applied 3");
+            pre.mark_synced_to(3).expect("synced 3");
+            drop(pre);
             let (engine, state) = open(dir.path());
             state.force_set_applied_persisted(2).expect("floor");
             engine.heal_excess_rows_beyond_log(0).expect("heal");
@@ -9230,9 +9375,11 @@ mod tests {
     /// restart — that silently dropped acked COPY rows on the
     /// restarted node (seeds 10/22) and, under a live `.updated`
     /// overlay, left a pointer beyond the recovered physical
-    /// rows (seed 13). Edge: with the applied floor BELOW the
-    /// commit seq, the same rows are unproven and ARE cut (the
-    /// SM re-applies the commit after startup in Raft mode).
+    /// rows (seed 13). Edge (#371): with the applied floor BELOW
+    /// the commit seq but the commit landed physically and its
+    /// record survives, the rows are proven exactly by the
+    /// physical chain and kept; only a TORN land (physical below
+    /// the committed end) is still cut to the first-seen start.
     #[test]
     fn startup_heal_keeps_copy_committed_rows() {
         use std::path::Path;
@@ -9367,9 +9514,13 @@ mod tests {
             );
         }
 
-        // Edge: floor below the commit seq — the COPY rows are
-        // above the applied watermark and unproven, so the heal
-        // still cuts them (SM re-apply re-lands them in Raft).
+        // Edge (#371): floor below the commit seq, but the commit
+        // was applied physically before the crash (persisted
+        // `applied_seq` lags it) and its WAL record survives — the
+        // physical rows reach the commit's absolute end, so the
+        // proof is exact and the rows are KEPT (pre-fix they were
+        // proven 0 and cut; under an overlay that cut is what the
+        // veto had to refuse). No heal marker is written.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build(dir.path());
@@ -9377,9 +9528,92 @@ mod tests {
             state.force_set_applied_persisted(2).expect("floor");
             engine.heal_excess_rows_beyond_log(0).expect("heal");
             assert_eq!(
+                rows(&engine),
+                vec![Some("1.5".to_string()), Some("2.5".to_string())],
+                "applied-but-not-persisted COPY rows must survive the heal (#371)"
+            );
+            let proof = crate::partition::read_heal_proof(dir.path());
+            assert!(
+                !proof.contains_key(&("trades".to_string(), "2026.12.11".to_string())),
+                "no heal marker may be written for exactly-proven rows: {proof:?}"
+            );
+        }
+
+        // Torn edge (#371): floor below the commit AND the
+        // partition holds only 1 of the commit's 2 rows (torn
+        // land). The chain entry (end 2) is beyond the physical
+        // count, so the proof stays at the first-seen start (0)
+        // and the torn row is still cut; SM re-apply re-lands
+        // the whole commit in Raft mode.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path());
+            // Torn BEFORE open (visible seeds from truncated
+            // lengths), persisted applied pre-forced to the
+            // commit seq so open-replay does not repair the tear;
+            // heal floor rewound to 2 below.
+            let storage = crate::partition::resolve_storage_dir(
+                &dir.path().join("2026.12.11").join("trades"),
+            );
+            for col in ["ts", "px"] {
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(storage.join(col))
+                    .expect("open col");
+                f.set_len(8).expect("torn cut col"); // 1 row * 8 bytes
+            }
+            let pre = ReplState::new(
+                dir.path().to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "copy-heal".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            pre.set_applied(4).expect("applied 4");
+            pre.mark_synced_to(4).expect("synced 4");
+            drop(pre);
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
                 rows(&engine).len(),
                 0,
-                "rows above the applied floor must still be cut by the heal"
+                "torn above-floor COPY rows must still be cut by the heal"
+            );
+        }
+
+        // Overlay edge (#371, the veto-firing shape): COPY rows
+        // applied-but-not-persisted under a live `.updated`
+        // overlay (snapshot_end=2). The exact proof (2) reaches
+        // the overlay end, so the heal keeps rows AND writes no
+        // marker — the pass-2 veto is not needed. Pre-fix this
+        // proved 0, fired the veto, and still wrote a marker.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path());
+            // Live overlay over both COPY rows, applied through
+            // the normal path (records seq 5.. in the WAL).
+            let (engine0, _state0) = open(dir.path());
+            engine0
+                .execute("UPDATE trades SET px = 9.5 WHERE px = 1.5")
+                .expect("overlay update");
+            drop(engine0);
+            drop(_state0);
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
+                rows(&engine),
+                vec![Some("9.5".to_string()), Some("2.5".to_string())],
+                "overlaid applied COPY rows must survive exactly (#371)"
+            );
+            let proof = crate::partition::read_heal_proof(dir.path());
+            assert!(
+                !proof.contains_key(&("trades".to_string(), "2026.12.11".to_string())),
+                "overlay veto shape must not write a heal marker post-fix: {proof:?}"
             );
         }
     }
@@ -9720,6 +9954,96 @@ mod tests {
             &mut created4,
         );
         assert_eq!(proven4.get(&key), Some(&Some(4)));
+    }
+
+    /// #371: the tracked fold records above-floor absolute ends in
+    /// scan order (the heal extends the floor proof along this
+    /// chain as far as physical rows reach); poisons clear the
+    /// chain exactly like the proof, and a later below-floor
+    /// append re-establishing the proof does not resurrect ends
+    /// recorded before the poison.
+    #[test]
+    fn fold_tracked_above_floor_chain_and_poison_clear() {
+        const FLOOR: u64 = 10;
+        let date = Date::new(2026, 12, 11).expect("date");
+        let key = ("trades".to_string(), date);
+        let mut proven: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        let mut above: HashMap<(String, Date), Vec<u64>> = HashMap::new();
+        let mut tx: HashMap<u64, String> = HashMap::new();
+        let mut created: std::collections::HashSet<String> = Default::default();
+        let app = |start_row: u64, n: usize| RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row,
+            columns: vec![ColumnData::Long(vec![0; n])],
+        };
+        let fold = |kind: &RecordKind,
+                    seq: u64,
+                    proven: &mut HashMap<(String, Date), Option<u64>>,
+                    above: &mut HashMap<(String, Date), Vec<u64>>,
+                    tx: &mut HashMap<u64, String>,
+                    created: &mut std::collections::HashSet<String>| {
+            fold_proven_rows_tracked(kind, seq, FLOOR, 0, proven, tx, created, above);
+        };
+        // Two above-floor appends, first-seen: floor proof is only
+        // the first start_row; the chain carries both ends.
+        fold(
+            &app(0, 5),
+            11,
+            &mut proven,
+            &mut above,
+            &mut tx,
+            &mut created,
+        );
+        fold(
+            &app(5, 2),
+            12,
+            &mut proven,
+            &mut above,
+            &mut tx,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(0)));
+        assert_eq!(
+            above.get(&key).map(|v| v.as_slice()),
+            Some([5, 7].as_slice())
+        );
+        // Vacuum poisons proof and chain together.
+        fold(
+            &RecordKind::VacuumPartition {
+                table: "trades".to_string(),
+                date,
+                source_desc: crate::partition::LayoutDesc::default(),
+                expected_desc: crate::partition::LayoutDesc::default(),
+            },
+            13,
+            &mut proven,
+            &mut above,
+            &mut tx,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&None));
+        assert!(!above.contains_key(&key), "poison must clear the chain");
+        // A below-floor append re-establishes the proof; a new
+        // above-floor append starts a fresh chain.
+        fold(
+            &app(7, 1),
+            8,
+            &mut proven,
+            &mut above,
+            &mut tx,
+            &mut created,
+        );
+        assert_eq!(proven.get(&key), Some(&Some(8)));
+        fold(
+            &app(8, 1),
+            14,
+            &mut proven,
+            &mut above,
+            &mut tx,
+            &mut created,
+        );
+        assert_eq!(above.get(&key).map(|v| v.as_slice()), Some([9].as_slice()));
     }
 
     /// F3 (durability audit): after a checkpoint writes the

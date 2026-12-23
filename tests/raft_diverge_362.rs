@@ -249,6 +249,44 @@ impl Cluster {
         self.start_runtime(idx, &Some(SECRET.to_vec())).await;
     }
 
+    /// #371: cold-restart one node with its PERSISTED applied
+    /// watermark rewound to 0 — the crash-recovery shape where
+    /// the SM applied records physically but the lazy marker
+    /// persist never landed them (kill -9 before any checkpoint).
+    async fn restart_cold_rewound(&mut self, idx: usize) {
+        self.kill(idx).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (root, id) = {
+            let node = &self.nodes[idx];
+            (node.root.clone(), node.id)
+        };
+        {
+            let node = &mut self.nodes[idx];
+            drop(node.engine.take());
+            drop(node.state.take());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let rcfg = ReplConfig {
+                mode: ReplMode::Raft,
+                node_id: id.to_string(),
+                initial_role: Some(Role::Replica),
+                wal_sync: WalSync::Batch,
+                wal_segment_bytes: 1 << 20,
+                ..Default::default()
+            };
+            let st = ReplState::new(root.clone(), rcfg).expect("rewind state");
+            st.force_set_applied_persisted(0).expect("rewind applied");
+            drop(st);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (engine, state) = make_engine(&root, id);
+        let node = &mut self.nodes[idx];
+        node.engine = Some(engine);
+        node.state = Some(state);
+        self.start_runtime(idx, &Some(SECRET.to_vec())).await;
+    }
+
     async fn stop_all(&mut self) {
         for idx in 0..self.nodes.len() {
             self.kill(idx).await;
@@ -464,6 +502,110 @@ async fn raft_copy_only_partition_survives_cold_restart_all_nodes() {
 
     // Shut down and verify-data every node's tree (rc=0 shape:
     // Ok + every partition report clean).
+    let roots: Vec<PathBuf> = cluster.nodes.iter().map(|n| n.root.clone()).collect();
+    cluster.stop_all().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (i, root) in roots.iter().enumerate() {
+        let reports = esuyo_tsdb::verify_data_dir(root)
+            .unwrap_or_else(|e| panic!("verify-data node {} failed: {e}", i + 1));
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "verify-data node {} not clean: {:?}",
+            i + 1,
+            reports
+                .iter()
+                .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Issue #371: with the persisted applied watermark lagging
+/// records the SM already applied physically, the startup heal
+/// must prove those rows EXACTLY (physical chain), not 0. Pre-fix
+/// the heal proved the COPY-only partition 0, wrote a heal-provenance
+/// marker for the understated proof, and only the live-overlay
+/// veto stopped it truncating acked rows under the `.updated`
+/// overlay. Post-fix: no marker for the exactly-proven partitions,
+/// rows exact on every node, verify-data clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_heal_proof_exact_for_applied_not_persisted_371() {
+    use futures::SinkExt;
+
+    let mut cluster = Cluster::start(3).await;
+    let leader = cluster.wait_leader(Duration::from_secs(25)).await;
+    cluster.nodes[leader]
+        .eng()
+        .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+        .expect("create trades");
+    for node in &cluster.nodes {
+        wait_values(node, &[], Duration::from_secs(20)).await;
+    }
+    cluster.start_pg(leader).await;
+    let pg_port = cluster.nodes[leader].pg_addr.expect("pg addr").port();
+    let client = pg_connect(pg_port).await;
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:01:00\t1\n2026-12-11 10:02:00\t2\n\
+              2026-12-12 10:01:00\t3\n",
+        ))
+        .await
+        .expect("send copy rows");
+    let copied = tokio::time::timeout(Duration::from_secs(30), sink.as_mut().finish())
+        .await
+        .expect("COPY finish hung")
+        .expect("COPY must ack");
+    assert_eq!(copied, 3);
+    drop(client);
+    if let Some(pg) = cluster.nodes[leader].pg.take() {
+        pg.shutdown().await;
+        cluster.nodes[leader].pg_addr = None;
+    }
+    for node in &cluster.nodes {
+        wait_values(node, &[1, 2, 3], Duration::from_secs(30)).await;
+    }
+    // Live `.updated` overlay over the COPY-only partition.
+    execute_write_on_leader(&cluster, "UPDATE trades SET n = 33 WHERE n = 3").await;
+    for node in &cluster.nodes {
+        wait_values(node, &[1, 2, 33], Duration::from_secs(30)).await;
+    }
+
+    // Crash-recovery shape: a follower restarts with persisted
+    // applied_seq rewound to 0 although every record above was
+    // applied physically (the lazy persist never landed).
+    let victim = (0..3).find(|&i| i != leader).expect("a follower");
+    let victim_root = cluster.nodes[victim].root.clone();
+    cluster.restart_cold_rewound(victim).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    for node in &cluster.nodes {
+        wait_values(node, &[1, 2, 33], Duration::from_secs(30)).await;
+    }
+
+    // The heal must have proven both partitions exactly: no
+    // heal-provenance marker entry for `trades` may exist on the
+    // victim (pre-fix wrote proven-0 entries and relied on the
+    // overlay veto to avoid the cut).
+    let mut marker_text = String::new();
+    for cand in [
+        victim_root.join("wal").join(".healproof"),
+        victim_root.join(".healproof"),
+    ] {
+        if let Ok(t) = std::fs::read_to_string(&cand) {
+            marker_text.push_str(&t);
+            marker_text.push('\n');
+        }
+    }
+    assert!(
+        !marker_text.lines().any(|l| l.starts_with("trades\t")),
+        "heal must not write an understated proof marker for exactly-proven rows (#371): {marker_text:?}"
+    );
+
     let roots: Vec<PathBuf> = cluster.nodes.iter().map(|n| n.root.clone()).collect();
     cluster.stop_all().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
