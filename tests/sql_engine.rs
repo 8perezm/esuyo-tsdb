@@ -906,8 +906,12 @@ enum NAcc {
     SumF(f64, u64),
     SumI(i128, u64),
     MinMax(Option<Value>, bool),
-    First(Option<Value>),
-    Last(Option<Value>),
+    // Carries the ordering timestamp beside the value: since #313,
+    // first/last pick by (ts, storage order), not raw storage
+    // order. None ts orders as i64::MIN, matching the raw storage
+    // slices the comparison kernels read.
+    First(Option<(i64, Value)>),
+    Last(Option<(i64, Value)>),
 }
 
 fn nfresh(spec: &NAgg) -> NAcc {
@@ -995,14 +999,18 @@ fn nupdate(spec: &NAgg, acc: &mut NAcc, args: &[ArgFn], row: &GenRow) {
         }
         NAgg::First(i) => {
             if let (Some(v), NAcc::First(slot)) = (args[*i](row), acc) {
-                if slot.is_none() {
-                    *slot = Some(v);
+                let key = row.ts.unwrap_or(i64::MIN);
+                if slot.as_ref().is_none_or(|(best, _)| key < *best) {
+                    *slot = Some((key, v));
                 }
             }
         }
         NAgg::Last(i) => {
             if let (Some(v), NAcc::Last(slot)) = (args[*i](row), acc) {
-                *slot = Some(v);
+                let key = row.ts.unwrap_or(i64::MIN);
+                if slot.as_ref().is_none_or(|(best, _)| key >= *best) {
+                    *slot = Some((key, v));
+                }
             }
         }
     }
@@ -1048,15 +1056,17 @@ fn nfinal(spec: &NAgg, acc: &NAcc) -> Value {
             }
         }
         (_, NAcc::MinMax(best, _)) => best.clone().unwrap_or(Value::Null),
-        (_, NAcc::First(slot)) => slot.clone().unwrap_or(Value::Null),
-        (_, NAcc::Last(slot)) => slot.clone().unwrap_or(Value::Null),
+        (_, NAcc::First(slot)) => slot.as_ref().map(|(_, v)| v.clone()).unwrap_or(Value::Null),
+        (_, NAcc::Last(slot)) => slot.as_ref().map(|(_, v)| v.clone()).unwrap_or(Value::Null),
         // Mismatched spec/accumulator pairs never occur (nfresh pairs
         // them); present for exhaustiveness.
         _ => Value::Null,
     }
 }
 
-/// Naive grouped/ungrouped aggregate evaluation in storage order.
+/// Naive grouped/ungrouped aggregate evaluation; first/last
+/// follow (ts, storage order) since #313, everything else is
+/// order-insensitive.
 fn naive_query(
     rows: &[GenRow],
     keep: &dyn Fn(&GenRow) -> bool,

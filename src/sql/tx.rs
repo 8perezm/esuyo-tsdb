@@ -113,6 +113,11 @@ struct TxTouchedPart {
     date: Date,
     placement: TxPlacement,
     start_row: u64,
+    /// Segment only: the allocated start exactly as carried by the
+    /// commit record (`TxPartitionCommit::start_row`). The replicated
+    /// rollback legitimizes a missing live column with this record
+    /// value (#287 round 4), never with a `--start` meta file.
+    commit_start_row: Option<u64>,
     row_count: u64,
     /// `CURRENT` content before a `NewPartition` flip (rollback target).
     prev_current: Option<String>,
@@ -1247,11 +1252,30 @@ impl crate::Engine {
         // anchors for Phase B.
         let (handle, plan): (Arc<TableHandle>, ChunkPlan) = {
             let reg = self.tx_registry_lock();
-            let tx = reg.txs.get(&txid).ok_or_else(|| {
-                Error::LogGap(format!(
-                    "TxChunk for unknown tx {txid} (chunk_seq={chunk_seq})"
-                ))
-            })?;
+            if !reg.txs.contains_key(&txid) {
+                // #338: a chunk whose BEGIN is not in the replayed
+                // set (begin pruned below the replay floor, or the
+                // resolved-outcome cache evicted the discard record
+                // during a long replay) must never fail-stop restart.
+                // Abort/commit apply already tolerate unknown txs
+                // (§5.2: abort deletes staging anywhere, commit
+                // poison-skips); only this path used to LogGap. Skip
+                // the bytes and record the outcome so later
+                // chunks/commit/abort for this tx skip via the
+                // outcome peek above — the whole tx is discarded,
+                // exactly as a schema-changed discard at BEGIN.
+                drop(reg);
+                eprintln!(
+                    "[esuyo] skipping TxChunk for unknown tx {txid} \
+                     (chunk_seq={chunk_seq}): BEGIN not replayed; discarding tx"
+                );
+                self.tx_record_outcome(
+                    txid,
+                    TxOutcome::Failed(format!("TxChunk for unknown tx {txid} skipped at replay")),
+                );
+                return Ok(());
+            }
+            let tx = reg.txs.get(&txid).expect("checked above");
             if chunk_seq < tx.next_chunk_seq {
                 return Ok(()); // duplicate: skip the bytes
             }
@@ -1934,6 +1958,7 @@ impl crate::Engine {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: part.start_row,
+                                commit_start_row: None,
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
@@ -1951,6 +1976,7 @@ impl crate::Engine {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: part.start_row,
+                                commit_start_row: None,
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
@@ -1962,26 +1988,59 @@ impl crate::Engine {
                                 .ok_or_else(|| {
                                     Error::Repl("tx commit on a disk table without a root".into())
                                 })?;
-                            let known_start = reg
+                            let registry_start = reg
                                 .txs
                                 .get(&txid)
                                 .and_then(|tx| tx.partitions.get(&part.date))
-                                .and_then(|st| st.allocated_start)
-                                .or_else(|| self.seg_start_read(&part_root, txid));
+                                .and_then(|st| st.allocated_start);
                             // The commit record carries the allocated start
                             // (recorded by the frontend under the mode's
-                            // commit serialization). On a fresh apply/crash
-                            // redo the registry/meta agree with it; on a
-                            // replay after restart both are gone, so the
-                            // record is the only durable source of the
-                            // ORIGINAL start — re-allocating from the current
-                            // visible count would merge the rows twice.
-                            let start = known_start.unwrap_or(part.start_row);
+                            // commit serialization: `commit_parts` for the
+                            // WAL modes, `tx_allocate_segment_start`'s
+                            // return for standalone). It is the durable
+                            // source of the ORIGINAL start — on a replay
+                            // after restart the registry is gone, and
+                            // re-allocating from the current visible count
+                            // would merge the rows twice. The registry's
+                            // standalone allocation, when present, must
+                            // agree with it exactly.
+                            if let Some(registry_start) = registry_start {
+                                if registry_start != part.start_row {
+                                    return Err(Error::CorruptLog(format!(
+                                        "TxCommit Segment tx {txid} partition {}: \
+                                         registry allocated start {registry_start} != \
+                                         commit-record start_row {}",
+                                        part.date, part.start_row
+                                    )));
+                                }
+                            }
+                            let start = part.start_row;
+                            // The allocated-start META is written only on
+                            // the standalone (journal, deferred-sync) path,
+                            // whose frontend already persisted it at
+                            // allocation (`tx_allocate_segment_start`) —
+                            // this read-compare rewrite only repairs a
+                            // missing/torn meta before the merge whose
+                            // rollback legitimizes through it. The
+                            // replicated apply path writes NO meta and
+                            // reads none (#287 round 4): its rollback
+                            // legitimizes through the commit record's
+                            // `start_row` carried in
+                            // `TxTouchedPart::commit_start_row`, so a
+                            // clean replicated commit pays no per-commit
+                            // meta fsync (round 3's replicated write was
+                            // a reproducible COPY regression).
+                            if defer_live_sync
+                                && self.seg_start_read(&part_root, txid) != Some(start)
+                            {
+                                self.seg_start_write(&part_root, txid, start)?;
+                            }
                             let end = start.saturating_add(part.row_count);
                             touched.push(TxTouchedPart {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: start,
+                                commit_start_row: Some(part.start_row),
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
@@ -2092,6 +2151,7 @@ impl crate::Engine {
                                 date: part.date,
                                 placement: part.placement,
                                 start_row: part.start_row,
+                                commit_start_row: None,
                                 row_count: part.row_count,
                                 prev_current,
                             });
@@ -2158,7 +2218,8 @@ impl crate::Engine {
             // If rollback itself fails the physical state is
             // uncertain: ban writes until restart.
             if !touched.is_empty() {
-                if let Err(rb) = self.tx_rollback_touched(&handle, txid, &touched) {
+                if let Err(rb) = self.tx_rollback_touched(&handle, txid, &touched, defer_live_sync)
+                {
                     self.ban_writes(format!(
                         "rollback of tx {txid} after commit failure ({e}) failed: {rb}"
                     ));
@@ -2264,6 +2325,7 @@ impl crate::Engine {
         handle: &TableHandle,
         txid: u64,
         touched: &[TxTouchedPart],
+        defer_live_sync: bool,
     ) -> Result<()> {
         let _tier_guards = if handle.is_in_memory() {
             Vec::new()
@@ -2293,7 +2355,33 @@ impl crate::Engine {
                         txid,
                         t.row_count,
                     )?;
-                    handle.truncate_partition_date(t.date, t.start_row)?;
+                    // Thread the rolling-back txid down (#287 round
+                    // 3, evidence source split round 4): at
+                    // start_row == 0 a missing live column is
+                    // legitimized only by THIS txid's complete
+                    // segments plus allocation evidence for THIS
+                    // partition — the `.seg-<txid>--start` meta on the
+                    // standalone (deferred-sync) path, or the commit
+                    // record's recorded start on the replicated path
+                    // (no meta is written or read there), never by
+                    // stale/mixed segments of any other txid.
+                    if defer_live_sync {
+                        handle.truncate_partition_date_for_txid(t.date, t.start_row, Some(txid))?;
+                    } else {
+                        let committed_start = t.commit_start_row.ok_or_else(|| {
+                            Error::CorruptLog(format!(
+                                "TxCommit Segment tx {txid} partition {}: \
+                                     replicated rollback without a commit-record start",
+                                t.date
+                            ))
+                        })?;
+                        handle.truncate_partition_date_for_commit_record(
+                            t.date,
+                            t.start_row,
+                            txid,
+                            committed_start,
+                        )?;
+                    }
                 }
                 TxPlacement::InPlace => {
                     // No-op on disk: landed in-place bytes sit
@@ -3018,6 +3106,44 @@ mod tests {
                 ColumnData::Float(vec![9.0; rows]),
             ],
         }
+    }
+
+    /// #338: a TxChunk whose BEGIN never reached the replayed
+    /// registry (pruned below the replay floor, or its discard
+    /// outcome evicted from the bounded cache) is skipped with a
+    /// recorded outcome — never a restart-fatal LogGap. Later
+    /// chunks and the commit skip via the outcome peek. A sequence
+    /// gap for a KNOWN tx still fails loud.
+    #[test]
+    fn tx_chunk_unknown_tx_skipped_at_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+
+        engine
+            .apply_tx_chunk(9999, 0, &[tx_test_chunk(date, 2, 2)])
+            .expect("unknown-tx chunk 0 skipped, not LogGap");
+        engine
+            .apply_tx_chunk(9999, 1, &[tx_test_chunk(date, 4, 2)])
+            .expect("unknown-tx chunk 1 skipped via recorded outcome");
+        let published = engine
+            .apply_tx_commit(9999, "trades", 1, &[])
+            .expect("unknown-tx commit poison-skips");
+        assert!(published.is_empty(), "discarded tx publishes nothing");
+        match engine.take_tx_outcome(9999) {
+            Some(TxOutcome::Failed(msg)) => {
+                assert!(msg.contains("unknown tx"), "outcome names the cause: {msg}");
+            }
+            other => panic!("expected Failed outcome, got {other:?}"),
+        }
+
+        engine.tx_begin_local(7003, "trades", 1).expect("begin");
+        let gap = engine.apply_tx_chunk(7003, 5, &[tx_test_chunk(date, 2, 1)]);
+        assert!(
+            matches!(gap, Err(crate::Error::LogGap(_))),
+            "known-tx sequence gap still fails loud: {gap:?}"
+        );
     }
 
     /// Review item 2: discard must truncate the in-place tail (under

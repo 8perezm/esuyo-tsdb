@@ -3000,6 +3000,20 @@ impl TableHandle {
                 })
             }
             TableKind::Disk(disk) => {
+                // #307: sealing a date with no partition (or zero
+                // physical rows) is a no-op that creates nothing,
+                // success with 0 rows — mirroring the in-memory
+                // arm's missing-date no-op above.
+                if self.physical_row_count_for_date(date)? == 0 {
+                    return Ok(crate::cluster::SealOutcome {
+                        date: Some(date),
+                        rows: 0,
+                        symbols: 0,
+                        generation: String::new(),
+                        already_sealed: true,
+                        elapsed_ms: 0,
+                    });
+                }
                 // Vacuum-on-seal accounting (design §9.1): capture
                 // the tombstoned-below-visible count BEFORE the
                 // seal filters those rows out of the body, so the
@@ -3133,6 +3147,18 @@ impl TableHandle {
                 "COMPRESS TABLE requires a disk-backed table".into(),
             )),
             TableKind::Disk(disk) => {
+                // #307: compressing a date with no partition (or
+                // zero physical rows) is a no-op that creates
+                // nothing, success with 0 rows affected.
+                if self.physical_row_count_for_date(date)? == 0 {
+                    return Ok(crate::compression::CompressOutcome {
+                        rows: 0,
+                        generation: String::new(),
+                        codec_crc: 0,
+                        already_compressed: true,
+                        elapsed_ms: 0,
+                    });
+                }
                 // Fence the WHOLE compress (#250): prepare (flush),
                 // the lock-free encode on the returned root and the
                 // publish all run under this guard, so a MOVE can
@@ -4573,6 +4599,61 @@ impl TableHandle {
     /// truncate their column files; in-memory partitions truncate
     /// their vectors. Returns the row count now present.
     pub fn truncate_partition_date(&self, date: Date, keep_rows: u64) -> Result<usize> {
+        self.truncate_partition_date_for_txid(date, keep_rows, None)
+    }
+
+    /// `truncate_partition_date` for the COPY Segment rollback
+    /// (`src/sql/tx.rs`): `rollback_txid` is the transaction being
+    /// rolled back, passed down so a missing live column at
+    /// `keep_rows == 0` is legitimized only by that txid's complete
+    /// segments plus its `--start` meta (#287 round 3). All other
+    /// callers use `truncate_partition_date` (strict, no txid).
+    /// `truncate_partition_date` for the replicated COPY Segment
+    /// rollback (#287 round 4): allocation evidence is the commit
+    /// record's recorded start for `txid` (`committed_start`), not a
+    /// `--start` meta file. Legitimizes only when
+    /// `committed_start == keep_rows`; txid correlation and segment
+    /// completeness checks are unchanged.
+    pub(crate) fn truncate_partition_date_for_commit_record(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        txid: u64,
+        committed_start: u64,
+    ) -> Result<usize> {
+        match &self.kind {
+            TableKind::Mem(mem) => {
+                mem.truncate_to(&self.schema, date, keep_rows as usize);
+                self.row_count_for_date(date)
+            }
+            TableKind::Disk(disk) => {
+                let _gate = self.publish_gate.write();
+                {
+                    let table = disk.lock();
+                    table.truncate_partition_to_for_commit_record(
+                        date,
+                        keep_rows,
+                        txid,
+                        committed_start,
+                    )?;
+                }
+                let actual = {
+                    let table = disk.lock();
+                    table.row_count(date)?
+                };
+                disk.set_visible_inner(date, actual);
+                disk.invalidate_date(date);
+                Ok(actual)
+            }
+        }
+    }
+
+    pub(crate) fn truncate_partition_date_for_txid(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        rollback_txid: Option<u64>,
+    ) -> Result<usize> {
         match &self.kind {
             TableKind::Mem(mem) => {
                 mem.truncate_to(&self.schema, date, keep_rows as usize);
@@ -4589,7 +4670,12 @@ impl TableHandle {
                 let _gate = self.publish_gate.write();
                 {
                     let table = disk.lock();
-                    table.truncate_partition_to(date, keep_rows)?;
+                    match rollback_txid {
+                        None => table.truncate_partition_to(date, keep_rows)?,
+                        Some(txid) => {
+                            table.truncate_partition_to_for_txid(date, keep_rows, Some(txid))?
+                        }
+                    }
                 }
                 // Watermark follows the ACTUAL post-truncate physical
                 // count (a missing partition truncates to a no-op 0,

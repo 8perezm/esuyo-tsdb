@@ -2082,6 +2082,26 @@ fn seal_dates(
     }
 }
 
+/// #307: drop dates holding no physical rows (no partition, or a
+/// zero-row partition) from a maintenance statement's targets.
+/// SEAL/COMPRESS on such a date create nothing and report success
+/// with 0 rows affected, like VACUUM — sealing/compressing them
+/// materialised a `.schema`-less skeleton that poisoned the next
+/// ALTER. Physical (not visible) rows decide: an all-tombstoned
+/// partition still seals (vacuum-on-seal) and compresses.
+fn dates_with_physical_rows(
+    handle: &TableHandle,
+    dates: Vec<crate::types::Date>,
+) -> Result<Vec<crate::types::Date>> {
+    let mut out = Vec::with_capacity(dates.len());
+    for d in dates {
+        if handle.physical_row_count_for_date(d)? > 0 {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
 /// The count `SEAL TABLE` reports: how many of `dates` hold rows.
 /// `FOR DATE` may name a date without any.
 fn partitions_with_rows(
@@ -2158,7 +2178,7 @@ fn repl_seal(
         )));
     }
     let tname = handle.name().to_string();
-    let dates = seal_dates(engine, table, date)?;
+    let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
@@ -2527,7 +2547,7 @@ fn execute_seal(
             "table {table:?} has no CLUSTER BY column configured"
         )));
     }
-    let dates = seal_dates(engine, table, date)?;
+    let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
     // Layout guard held across build/settle: MOVE must wait until the
     // seal publishes so its copy snapshot is stable (N1/M11 lock
     // order: layout guard before commit guard).
@@ -2624,6 +2644,11 @@ fn compress_plan(
         to_close: Vec::new(),
     };
     for d in &candidates {
+        // #307: no partition / zero physical rows = no-op success
+        // (creates nothing, contributes 0 newly compressed).
+        if handle.physical_row_count_for_date(*d)? == 0 {
+            continue;
+        }
         if handle.partition_is_compressed(*d) {
             continue; // idempotent no-op: contributes 0 newly compressed
         }
@@ -4170,7 +4195,11 @@ fn validate_captured_records(
                                  retry the statement"
                             )));
                         };
-                        let part_root = root.join(part.date.to_string()).join(table);
+                        let date_root = match handle.tier_registry() {
+                            Some(tiers) => tiers.date_root(part.date),
+                            None => crate::tiering::date_root_on_disk(root, part.date),
+                        };
+                        let part_root = date_root.join(table);
                         let live_layout = current_layout_desc(&part_root).map_err(|e| {
                             Error::SchemaChanged(format!(
                                 "table {table:?} partition {} layout unreadable during \
@@ -22393,6 +22422,17 @@ enum GroupKey {
 // Aggregate state
 // ---------------------------------------------------------------------------
 
+/// A `first()`/`last()` candidate value plus, when the source has a
+/// designated timestamp (issue #313), the `(timestamp, storage
+/// sequence)` key it won on. `ord: None` is the storage-order mode
+/// (no designated timestamp, or a kernel whose scan order already
+/// is timestamp order).
+#[derive(Clone)]
+struct FlVal {
+    ord: Option<(i64, u64)>,
+    value: Value,
+}
+
 #[derive(Clone)]
 enum AggKind {
     Count(u64),
@@ -22408,8 +22448,8 @@ enum AggKind {
     /// Exact decimal sum+count for numeric-argument averages.
     AvgDecimal(Decimal, u64),
     MinMax(Option<Value>, bool),
-    First(Option<Value>),
-    Last(Option<Value>),
+    First(Option<FlVal>),
+    Last(Option<FlVal>),
     /// Welford running state `(n, mean, M2)` for stddev/variance;
     /// `sample` selects the n-1 denominator.
     Welford {
@@ -22747,6 +22787,7 @@ fn update_agg(
     args: &[Option<&Value>],
     order_vals: &[Value],
     dict: &SymSnapshot,
+    ord: Option<(i64, u64)>,
 ) -> Result<()> {
     let arg = args.first().copied().flatten();
     match def.func {
@@ -22891,12 +22932,35 @@ fn update_agg(
                     }
                 }
                 (AggKind::First(slot), AggFunc::First) => {
-                    if slot.is_none() {
-                        *slot = Some(value.clone());
+                    // With an ordering key, first() is the value at
+                    // the earliest (ts, seq); ties keep the incumbent
+                    // (earliest stored). Without one, the first
+                    // non-NULL encountered wins (storage order).
+                    let replace = match slot {
+                        None => true,
+                        Some(cur) => matches!((cur.ord, ord), (Some(c), Some(n)) if n < c),
+                    };
+                    if replace {
+                        *slot = Some(FlVal {
+                            ord,
+                            value: value.clone(),
+                        });
                     }
                 }
                 (AggKind::Last(slot), AggFunc::Last) => {
-                    *slot = Some(value.clone());
+                    let replace = match slot {
+                        None => true,
+                        Some(cur) => match (cur.ord, ord) {
+                            (Some(c), Some(n)) => n >= c,
+                            _ => true,
+                        },
+                    };
+                    if replace {
+                        *slot = Some(FlVal {
+                            ord,
+                            value: value.clone(),
+                        });
+                    }
                 }
                 (
                     AggKind::Welford {
@@ -23033,12 +23097,30 @@ fn merge_agg(dst: &mut AggState, src: AggState, dict: &SymSnapshot) -> Result<()
             }
         }
         (AggKind::First(dst_slot), AggKind::First(src_slot)) => {
-            if dst_slot.is_none() {
+            // Partial merge by the same (ts, seq) comparison as the
+            // per-row update, so parallel chunks merge exactly.
+            let replace = match (&dst_slot, &src_slot) {
+                (None, Some(_)) => true,
+                (Some(d), Some(s)) => match (d.ord, s.ord) {
+                    (Some(dc), Some(sc)) => sc < dc,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if replace {
                 *dst_slot = src_slot;
             }
         }
         (AggKind::Last(dst_slot), AggKind::Last(src_slot)) => {
-            if src_slot.is_some() {
+            let replace = match (&dst_slot, &src_slot) {
+                (None, Some(_)) => true,
+                (Some(d), Some(s)) => match (d.ord, s.ord) {
+                    (Some(dc), Some(sc)) => sc >= dc,
+                    _ => true,
+                },
+                _ => false,
+            };
+            if replace {
                 *dst_slot = src_slot;
             }
         }
@@ -23215,7 +23297,9 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
             }
         }
         AggKind::MinMax(best, _) => best.clone().unwrap_or(Value::Null),
-        AggKind::First(slot) | AggKind::Last(slot) => slot.clone().unwrap_or(Value::Null),
+        AggKind::First(slot) | AggKind::Last(slot) => {
+            slot.as_ref().map_or(Value::Null, |f| f.value.clone())
+        }
         AggKind::Welford {
             n,
             mean: _,
@@ -23244,7 +23328,7 @@ fn finalize_agg(state: &AggState, def: &AggregateDef, dict: &SymSnapshot) -> Res
                 seen: None,
             };
             for v in values {
-                update_agg(&mut tmp, def, &[Some(v)], &[], dict)?;
+                update_agg(&mut tmp, def, &[Some(v)], &[], dict, None)?;
             }
             finalize_agg(&tmp, def, dict)?
         }
@@ -23910,6 +23994,16 @@ enum Acc {
     MinMaxB(Option<u8>, bool),
     FirstIdx(Option<usize>),
     LastIdx(Option<usize>),
+    /// Materialized first/last candidate carrying its winning
+    /// `(ts, storage seq)` key (comparison mode, issue #313).
+    FirstVal {
+        ord: (i64, u64),
+        value: Option<Value>,
+    },
+    LastVal {
+        ord: (i64, u64),
+        value: Option<Value>,
+    },
     /// Materialized first/last value (post-chunk-end).
     Val(Option<Value>),
     /// Welford running state `(n, mean, m2)` for stddev/variance.
@@ -24644,6 +24738,9 @@ fn finalize_acc(acc: &Acc, def: &AggregateDef) -> Result<Value> {
             }
         }
         Acc::Val(v) => v.clone().unwrap_or(Value::Null),
+        Acc::FirstVal { value, .. } | Acc::LastVal { value, .. } => {
+            value.clone().unwrap_or(Value::Null)
+        }
         Acc::FirstIdx(_) | Acc::LastIdx(_) => Value::Null,
         Acc::Welford {
             n,
@@ -24796,6 +24893,40 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
             *swv = swv.add(&owv)?;
             *sw = sw.add(&ow)?;
             *n += on;
+        }
+        (
+            Acc::FirstVal {
+                ord: dord,
+                value: d,
+            },
+            Acc::FirstVal {
+                ord: sord,
+                value: s,
+            },
+        ) => {
+            let s_present = s.as_ref().is_some_and(|v| !v.is_null());
+            let d_present = d.as_ref().is_some_and(|v| !v.is_null());
+            if s_present && (!d_present || sord < *dord) {
+                *dord = sord;
+                *d = s;
+            }
+        }
+        (
+            Acc::LastVal {
+                ord: dord,
+                value: d,
+            },
+            Acc::LastVal {
+                ord: sord,
+                value: s,
+            },
+        ) => {
+            let s_present = s.as_ref().is_some_and(|v| !v.is_null());
+            let d_present = d.as_ref().is_some_and(|v| !v.is_null());
+            if s_present && (!d_present || sord >= *dord) {
+                *dord = sord;
+                *d = s;
+            }
         }
         (Acc::Val(d), Acc::Val(s)) => match def.func {
             AggFunc::First => {
@@ -25179,6 +25310,7 @@ fn kern_count_first_last<F: Fn(usize) -> bool>(
     gids: Option<&[u32]>,
     mask: &MaskPred<'_>,
     len: usize,
+    fl_ts: Option<&[i64]>,
 ) -> Result<()> {
     for i in 0..len {
         if !kept(mask, i) || is_null(i) {
@@ -25187,11 +25319,37 @@ fn kern_count_first_last<F: Fn(usize) -> bool>(
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::Count(n) if func == AggFunc::Count => *n += 1,
             Acc::FirstIdx(slot) if func == AggFunc::First => {
-                if slot.is_none() {
+                // Comparison mode (`fl_ts` present): keep the row
+                // with the earliest timestamp; equal timestamps keep
+                // the incumbent (earliest stored, `i` ascending here
+                // is storage order). Positional mode: first wins.
+                let replace = match (*slot, fl_ts) {
+                    (None, _) => true,
+                    (Some(best), Some(ts)) => {
+                        ts.get(i).copied().unwrap_or(i64::MIN)
+                            < ts.get(best).copied().unwrap_or(i64::MAX)
+                    }
+                    (Some(_), None) => false,
+                };
+                if replace {
                     *slot = Some(i);
                 }
             }
-            Acc::LastIdx(slot) if func == AggFunc::Last => *slot = Some(i),
+            Acc::LastIdx(slot) if func == AggFunc::Last => {
+                // Comparison mode: latest timestamp wins, equal
+                // timestamps take the later-stored row (`>=`).
+                let replace = match (*slot, fl_ts) {
+                    (_, None) => true,
+                    (None, Some(_)) => true,
+                    (Some(best), Some(ts)) => {
+                        ts.get(i).copied().unwrap_or(i64::MIN)
+                            >= ts.get(best).copied().unwrap_or(i64::MIN)
+                    }
+                };
+                if replace {
+                    *slot = Some(i);
+                }
+            }
             _ => return Err(internal_err("count/first/last accumulator mismatch")),
         }
     }
@@ -27126,6 +27284,7 @@ fn apply_kernel(
     mask: &MaskPred<'_>,
     len: usize,
     dict: &SymSnapshot,
+    fl_ts: Option<&[i64]>,
 ) -> Result<()> {
     match def.func {
         AggFunc::WAvg | AggFunc::VWap | AggFunc::WeightedSum => match (arg, extra) {
@@ -27170,6 +27329,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::F(c)) => kern_count_first_last(
                 def.func,
@@ -27180,6 +27340,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::B(c)) => kern_count_first_last(
                 def.func,
@@ -27190,6 +27351,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::Sym(s)) => kern_count_first_last(
                 def.func,
@@ -27200,6 +27362,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::Text(s)) => kern_count_first_last(
                 def.func,
@@ -27210,6 +27373,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::Num8(s, _)) => kern_count_first_last(
                 def.func,
@@ -27220,6 +27384,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::Num16(s, _)) => kern_count_first_last(
                 def.func,
@@ -27230,6 +27395,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::NumDec(s)) => kern_count_first_last(
                 def.func,
@@ -27240,6 +27406,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             Some(ArgCol::Any(v)) => kern_count_first_last(
                 def.func,
@@ -27250,6 +27417,7 @@ fn apply_kernel(
                 gids,
                 mask,
                 len,
+                fl_ts,
             ),
             None => Err(internal_err("aggregate argument missing")),
         },
@@ -28358,13 +28526,16 @@ fn compute_gids(
 }
 
 /// Replace first/last row-index accumulators with materialized values
-/// (once per distinct group).
+/// (once per distinct group). In comparison mode the candidate keeps
+/// its `(ts, seq)` key so the cross-chunk merge compares keys
+/// exactly; positional mode keeps the plain value.
 fn materialise_first_last(
     accs: &mut [Acc],
     stride: usize,
     ngroups: usize,
     arg_vecs: &[Option<Vector<'_>>],
     dict: &SymSnapshot,
+    fl: &FlOrd<'_>,
 ) {
     if stride == 0 {
         return;
@@ -28372,8 +28543,9 @@ fn materialise_first_last(
     for g in 0..ngroups {
         for di in 0..stride {
             let idx = g * stride + di;
-            let row = match accs.get(idx) {
-                Some(Acc::FirstIdx(r)) | Some(Acc::LastIdx(r)) => *r,
+            let (row, is_first) = match accs.get(idx) {
+                Some(Acc::FirstIdx(r)) => (*r, true),
+                Some(Acc::LastIdx(r)) => (*r, false),
                 _ => continue,
             };
             let value = row.and_then(|r| {
@@ -28382,8 +28554,30 @@ fn materialise_first_last(
                     .and_then(|o| o.as_ref())
                     .map(|v| v.get_value(r, dict))
             });
+            let ord = row.and_then(|r| fl.key(r));
             if let Some(slot) = accs.get_mut(idx) {
-                *slot = Acc::Val(value);
+                *slot = match ord {
+                    Some(ord) if is_first => Acc::FirstVal { ord, value },
+                    Some(ord) => Acc::LastVal { ord, value },
+                    // Comparison mode with no candidate row in this
+                    // chunk: an absent ord-carrying candidate, so
+                    // cross-chunk merges stay uniform (a present
+                    // candidate always replaces it).
+                    None if !fl.positional && fl.ts.is_some() && value.is_none() => {
+                        if is_first {
+                            Acc::FirstVal {
+                                ord: (i64::MAX, u64::MAX),
+                                value: None,
+                            }
+                        } else {
+                            Acc::LastVal {
+                                ord: (i64::MIN, 0),
+                                value: None,
+                            }
+                        }
+                    }
+                    None => Acc::Val(value),
+                };
             }
         }
     }
@@ -29593,7 +29787,80 @@ fn kern_grouped_runs(
     }
 }
 
-fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<TypedChunk> {
+/// First/last ordering context for one aggregate chunk (issue
+/// #313). `ts` is the chunk's designated-timestamp slice (aligned
+/// with chunk rows) when `plan.fl_ts_idx` names one present in the
+/// chunk; `seq_base` is the global storage sequence of the chunk's
+/// first row. `positional` (every source in the query is known
+/// time-ordered, or no ordering column applies) keeps the old
+/// scan-order kernels: the candidate's `(ts, seq)` key is then
+/// unnecessary because chunk order, merge order, and timestamp
+/// order all agree.
+#[derive(Clone, Copy)]
+struct FlOrd<'a> {
+    ts: Option<&'a [i64]>,
+    positional: bool,
+    seq_base: u64,
+}
+
+impl<'a> FlOrd<'a> {
+    fn none() -> Self {
+        FlOrd {
+            ts: None,
+            positional: true,
+            seq_base: 0,
+        }
+    }
+
+    fn for_chunk(
+        plan: &SelectPlan,
+        chunk: &ChunkView<'a>,
+        positional: bool,
+        seq_base: u64,
+    ) -> Self {
+        let ts = plan.fl_ts_idx.and_then(|idx| chunk_ts_slice(chunk, idx));
+        FlOrd {
+            positional: positional || ts.is_none(),
+            ts,
+            seq_base,
+        }
+    }
+
+    /// Ordering key for chunk row `i`, in comparison mode.
+    fn key(&self, i: usize) -> Option<(i64, u64)> {
+        if self.positional {
+            return None;
+        }
+        self.ts
+            .and_then(|t| t.get(i).copied())
+            .map(|ts| (ts, self.seq_base + i as u64))
+    }
+
+    /// Ts slice for the per-row comparison kernels (comparison
+    /// mode only; `None` keeps their positional fast path).
+    fn kernel_ts(&self) -> Option<&'a [i64]> {
+        if self.positional {
+            None
+        } else {
+            self.ts
+        }
+    }
+}
+
+/// The designated-timestamp storage slice of `chunk` row-aligned
+/// with the chunk, when the column is present as a timestamp slice.
+fn chunk_ts_slice<'a>(chunk: &ChunkView<'a>, idx: usize) -> Option<&'a [i64]> {
+    match chunk.slices.get(idx).and_then(|s| s.as_ref()) {
+        Some(ChunkCol::Storage(ColumnSlice::Timestamp(v))) => Some(v),
+        _ => None,
+    }
+}
+
+fn run_agg_chunk_typed(
+    plan: &SelectPlan,
+    chunk: &ChunkView<'_>,
+    fl: &FlOrd<'_>,
+) -> Result<TypedChunk> {
     let dict = chunk.dict;
     let len = chunk.len;
     let mask = where_mask_pred(plan.where_expr.as_ref(), chunk)?;
@@ -29810,9 +30077,10 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
                 mask_ref,
                 len,
                 dict,
+                fl.kernel_ts(),
             )?;
         }
-        materialise_first_last(&mut accs, stride, 1, &arg_vecs, dict);
+        materialise_first_last(&mut accs, stride, 1, &arg_vecs, dict, fl);
         return Ok(TypedChunk {
             metas: vec![TypedGroupMeta {
                 rep: GroupKey::Empty,
@@ -29999,9 +30267,10 @@ fn run_agg_chunk_typed(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<Typed
             mask_ref,
             len,
             dict,
+            fl.kernel_ts(),
         )?;
     }
-    materialise_first_last(&mut accs, stride, ngroups, &arg_vecs, dict);
+    materialise_first_last(&mut accs, stride, ngroups, &arg_vecs, dict, fl);
 
     // Metadata only: accumulators stay in the one flat array (the
     // old per-group `Vec<Acc>` segment collect allocated once per
@@ -31594,7 +31863,7 @@ fn reduce_direct_chunk_topk(
     })
 }
 
-fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
+fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>, fl: &FlOrd<'_>) -> Result<AggChunk> {
     let dict = chunk.dict;
     let mask = where_mask(plan.where_expr.as_ref(), chunk)?;
 
@@ -31682,7 +31951,7 @@ fn run_agg_chunk(plan: &SelectPlan, chunk: &ChunkView<'_>) -> Result<AggChunk> {
                 .iter()
                 .map(|v| v.get_value(i, dict))
                 .collect();
-            update_agg(state, def, &args, &order_vals, dict)?;
+            update_agg(state, def, &args, &order_vals, dict, fl.key(i))?;
         }
     }
     Ok(result)
@@ -32988,6 +33257,36 @@ fn run_select<'a>(
     } else {
         AggMode::Generic
     };
+    // First/last ordering (issue #313): when the plan carries an
+    // ordering column, chunk kernels keep the positional fast path
+    // only if EVERY source is known time-ordered (the disk
+    // partition sorted attribute). Any other source (in-memory
+    // partition, explicit-tx overlay tail) switches the whole query
+    // to (ts, seq) comparison so partial merges stay exact either
+    // way. `source_offsets` gives each source's global storage
+    // sequence base for tie-breaking.
+    let fl_positional_all = match plan.fl_ts_idx {
+        None => true,
+        Some(fl_idx) => {
+            let ts_name = plan.schema.get(fl_idx).map(|c| c.name.clone());
+            !sources.is_empty()
+                && sources.iter().all(|source| match source {
+                    PartitionSource::Disk { partition, .. } => match &ts_name {
+                        Some(name) => partition.sorted_attr(name).unwrap_or(false),
+                        None => false,
+                    },
+                    _ => false,
+                })
+        }
+    };
+    let mut source_offsets: Vec<u64> = Vec::with_capacity(sources.len());
+    {
+        let mut acc = 0u64;
+        for source in sources {
+            source_offsets.push(acc);
+            acc += source.row_count() as u64;
+        }
+    }
     // Direct column-wise row output (Phase 7c Q11) for plain row
     // queries; DISTINCT keeps the Entry path (dedup needs rows).
     let direct_rows = !plan.is_aggregate && !plan.distinct;
@@ -33043,9 +33342,17 @@ fn run_select<'a>(
             TaskKind::Range(range) => {
                 let chunk = make_chunk(plan, source, range.clone(), dict_ref, now_ns)?;
                 if plan.is_aggregate {
+                    let fl = FlOrd::for_chunk(
+                        plan,
+                        &chunk,
+                        fl_positional_all,
+                        source_offsets[task.source] + range.start as u64,
+                    );
                     Ok(match mode {
-                        AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk)?),
-                        AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
+                        AggMode::Typed => {
+                            TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk, &fl)?)
+                        }
+                        AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk, &fl)?),
                     })
                 } else if direct_rows {
                     let chunk = run_row_chunk_direct(plan, &chunk)?;
@@ -33096,9 +33403,18 @@ fn run_select<'a>(
                     now_ns,
                 };
                 if plan.is_aggregate {
+                    let fl = FlOrd::for_chunk(
+                        plan,
+                        &chunk,
+                        fl_positional_all,
+                        source_offsets[task.source]
+                            + positions.first().copied().unwrap_or(0) as u64,
+                    );
                     Ok(match mode {
-                        AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk)?),
-                        AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
+                        AggMode::Typed => {
+                            TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk, &fl)?)
+                        }
+                        AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk, &fl)?),
                     })
                 } else if direct_rows {
                     let chunk = run_row_chunk_direct(plan, &chunk)?;
@@ -34649,9 +34965,10 @@ fn run_plan_over_relation(
             check_token(cancel)?;
             let chunk = relation_chunk(rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
+                let fl = FlOrd::for_chunk(plan, &chunk, false, range.start as u64);
                 Ok(match mode {
-                    AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk)?),
-                    AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
+                    AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk, &fl)?),
+                    AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk, &fl)?),
                 })
             } else if !plan.distinct {
                 Ok(TaskOutput::Direct(run_row_chunk_direct(plan, &chunk)?))
@@ -38340,7 +38657,9 @@ fn window_exclude_direct(
                 if a.func == AggFunc::Median && matches!(v, Value::Float(f) if f.is_nan()) {
                     continue;
                 }
-                update_agg(&mut st, a, &[Some(v)], &[], dict)?;
+                // Window frames order by the frame's ORDER BY, not
+                // the designated timestamp: storage-order argument.
+                update_agg(&mut st, a, &[Some(v)], &[], dict, None)?;
             }
             result[row] = finalize_agg(&st, a, dict)?;
             continue;
@@ -43655,7 +43974,10 @@ fn try_sample_by_streaming(
                                 // SAMPLE BY path: inline ORDER BY collecting
                                 // aggregates are not expanded here; the
                                 // generic GROUP BY path carries their keys.
-                                update_agg(state, def, &args, &[], dict_ref)?;
+                                // Partitions here are sorted-checked, so
+                                // scan order is timestamp order and the
+                                // positional (None ord) first/last is exact.
+                                update_agg(state, def, &args, &[], dict_ref, None)?;
                             }
                         }
                     }
@@ -44067,16 +44389,10 @@ fn nk_finalize(plan: NkAggPlan, acc: &NkAcc, idx: usize) -> Value {
 /// no cross-partition merge is needed and the result is identical to
 /// the serial BTreeMap/AggState kernel for the supported aggregate
 /// set (Count/First/Last/Min/Max over plain numeric/timestamp
-/// columns, no WHERE). Rows are visited in the same storage order
-/// within each partition as the serial SAMPLE BY kernel, so
-/// First/Last and equal-key Min/Max are bit-identical to it.
-/// NOTE (LOW-2): First/Last here follow scan visit (storage)
-/// order, not timestamp order — identical to the pre-existing
-/// plain SAMPLE BY path, but a differently-shaped query forced
-/// onto another kernel (e.g. a WHERE tautology) may visit rows in
-/// a different order and thus answer First/Last from the other
-/// end when storage order differs from timestamp order. See
-/// USER-GUIDE, "SAMPLE BY... first()/last() visit order".
+/// columns, no WHERE). First/Last track the winning (timestamp,
+/// storage) key per bucket (issue #313), so they answer by
+/// timestamp order with storage tie-breaking exactly like every
+/// other SAMPLE BY kernel.
 /// Cancellation is checked every
 /// `CHUNK_ROWS` rows in each partition. Returns `None` for anything
 /// outside the covered shape so the serial kernel keeps ownership.
@@ -44120,8 +44436,14 @@ fn try_sample_by_nokey_dense_rows(
     // guard; an over-limit charge fails the statement with 53200
     // instead of silently allocating past the configured bound.
     let mem = crate::sql::mem_budget::current();
-    let per_part_bytes: u64 =
-        (slots as u64).saturating_mul(1u64.saturating_add(8u64.saturating_mul(plans.len() as u64)));
+    // First/last winners also carry their best timestamp per slot
+    // (issue #313), one extra i64 lane per first/last plan.
+    let fl_lanes = plans
+        .iter()
+        .filter(|p| matches!(p, NkAggPlan::First(..) | NkAggPlan::Last(..)))
+        .count() as u64;
+    let per_part_bytes: u64 = (slots as u64)
+        .saturating_mul(1u64.saturating_add(8u64.saturating_mul((plans.len() as u64) + fl_lanes)));
     let per_part: Vec<Result<Option<Vec<Vec<Value>>>>> = dates
         .par_iter()
         .zip(sources.par_iter())
@@ -44160,132 +44482,200 @@ fn try_sample_by_nokey_dense_rows(
             }
             let day_start = day_start_ns(date);
             let mut present = vec![0u8; slots];
-            let mut accs: Vec<NkAcc> = plans
-                .iter()
-                .map(|p| match p {
-                    NkAggPlan::CountStar | NkAggPlan::CountArg(..) => NkAcc::C(vec![0; slots]),
-                    NkAggPlan::First(_, k)
-                    | NkAggPlan::Last(_, k)
-                    | NkAggPlan::Min(_, k)
-                    | NkAggPlan::Max(_, k) => match k {
-                        NkColKind::F64 | NkColKind::F32 => NkAcc::F(vec![f64::NAN; slots]),
-                        _ => NkAcc::I(vec![i64::MIN; slots]),
-                    },
-                })
-                .collect();
-            for (i, &ts) in ts_all.iter().take(nrows).enumerate() {
-                if i & (CHUNK_ROWS - 1) == 0 {
-                    check_token(cancel)?;
-                }
-                // NULL timestamps all share the i64::MIN bucket across
-                // partitions; leave that rare shape to the serial
-                // kernel which merges it globally.
-                if ts == i64::MIN {
-                    return Ok(None);
-                }
-                let delta = match ts.checked_sub(day_start) {
-                    Some(d) => d,
-                    None => return Ok(None),
+            // Positional first pass over the partition. If the scan
+            // turns out to be out of timestamp order and the query
+            // carries first/last, redo once in comparison mode
+            // (issue #313); in-order partitions never pay for the
+            // per-row best-timestamp tracking.
+            let mut compare_mode = false;
+            let mut accs: Vec<NkAcc>;
+            let mut fl_best: Vec<Option<Vec<i64>>>;
+            'nk_pass: loop {
+                accs = plans
+                    .iter()
+                    .map(|p| match p {
+                        NkAggPlan::CountStar | NkAggPlan::CountArg(..) => NkAcc::C(vec![0; slots]),
+                        NkAggPlan::First(_, k)
+                        | NkAggPlan::Last(_, k)
+                        | NkAggPlan::Min(_, k)
+                        | NkAggPlan::Max(_, k) => match k {
+                            NkColKind::F64 | NkColKind::F32 => NkAcc::F(vec![f64::NAN; slots]),
+                            _ => NkAcc::I(vec![i64::MIN; slots]),
+                        },
+                    })
+                    .collect();
+                // Winning timestamp per slot for first/last, allocated
+                // only in comparison mode (rows are visited in storage
+                // order, so equal timestamps keep the earliest-stored
+                // for first and take the latest-stored for last via the
+                // `<` / `>=` comparisons below).
+                fl_best = if compare_mode {
+                    plans
+                        .iter()
+                        .map(|p| match p {
+                            NkAggPlan::First(..) => Some(vec![i64::MAX; slots]),
+                            NkAggPlan::Last(..) => Some(vec![i64::MIN; slots]),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
                 };
-                if !(0..crate::sql::value::NS_PER_DAY).contains(&delta) {
-                    return Ok(None);
-                }
-                let bidx = (delta / interval) as usize;
-                present[bidx] = 1;
-                for (pi, acc) in accs.iter_mut().enumerate() {
-                    match (plans[pi], acc) {
-                        (NkAggPlan::CountStar, NkAcc::C(c)) => c[bidx] += 1,
-                        (NkAggPlan::CountArg(_, _), NkAcc::C(c)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if nk_present(col, i) {
-                                c[bidx] += 1;
+                let mut sorted_seen = true;
+                let mut prev_ts = i64::MIN;
+                for (i, &ts) in ts_all.iter().take(nrows).enumerate() {
+                    if i & (CHUNK_ROWS - 1) == 0 {
+                        check_token(cancel)?;
+                    }
+                    // NULL timestamps all share the i64::MIN bucket across
+                    // partitions; leave that rare shape to the serial
+                    // kernel which merges it globally.
+                    if ts == i64::MIN {
+                        return Ok(None);
+                    }
+                    if ts < prev_ts {
+                        sorted_seen = false;
+                    }
+                    prev_ts = ts;
+                    let delta = match ts.checked_sub(day_start) {
+                        Some(d) => d,
+                        None => return Ok(None),
+                    };
+                    if !(0..crate::sql::value::NS_PER_DAY).contains(&delta) {
+                        return Ok(None);
+                    }
+                    let bidx = (delta / interval) as usize;
+                    present[bidx] = 1;
+                    for (pi, acc) in accs.iter_mut().enumerate() {
+                        match (plans[pi], acc) {
+                            (NkAggPlan::CountStar, NkAcc::C(c)) => c[bidx] += 1,
+                            (NkAggPlan::CountArg(_, _), NkAcc::C(c)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if nk_present(col, i) {
+                                    c[bidx] += 1;
+                                }
                             }
-                        }
-                        (NkAggPlan::First(_, _), NkAcc::F(a)) => {
-                            if a[bidx].is_nan() {
+                            (NkAggPlan::First(_, _), NkAcc::F(a)) => {
                                 let Some(col) = cols[pi].as_ref() else {
                                     return Ok(None);
                                 };
                                 if let Some(x) = nk_f(col, i) {
-                                    a[bidx] = x;
+                                    if compare_mode {
+                                        let best = fl_best[pi].as_mut().expect("first best ts");
+                                        if a[bidx].is_nan() || ts < best[bidx] {
+                                            a[bidx] = x;
+                                            best[bidx] = ts;
+                                        }
+                                    } else if a[bidx].is_nan() {
+                                        a[bidx] = x;
+                                    }
                                 }
                             }
-                        }
-                        (NkAggPlan::First(_, _), NkAcc::I(a)) => {
-                            if a[bidx] == i64::MIN {
+                            (NkAggPlan::First(_, _), NkAcc::I(a)) => {
                                 let Some(col) = cols[pi].as_ref() else {
                                     return Ok(None);
                                 };
                                 if let Some(x) = nk_i(col, i) {
-                                    a[bidx] = x;
+                                    if compare_mode {
+                                        let best = fl_best[pi].as_mut().expect("first best ts");
+                                        if a[bidx] == i64::MIN || ts < best[bidx] {
+                                            a[bidx] = x;
+                                            best[bidx] = ts;
+                                        }
+                                    } else if a[bidx] == i64::MIN {
+                                        a[bidx] = x;
+                                    }
                                 }
                             }
-                        }
-                        (NkAggPlan::Last(_, _), NkAcc::F(a)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if let Some(x) = nk_f(col, i) {
-                                a[bidx] = x;
-                            }
-                        }
-                        (NkAggPlan::Last(_, _), NkAcc::I(a)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if let Some(x) = nk_i(col, i) {
-                                a[bidx] = x;
-                            }
-                        }
-                        (NkAggPlan::Min(_, _), NkAcc::F(a)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if let Some(x) = nk_f(col, i) {
-                                let cur = a[bidx];
-                                if cur.is_nan() || x < cur {
-                                    a[bidx] = x;
+                            (NkAggPlan::Last(_, _), NkAcc::F(a)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_f(col, i) {
+                                    if compare_mode {
+                                        let best = fl_best[pi].as_mut().expect("last best ts");
+                                        if a[bidx].is_nan() || ts >= best[bidx] {
+                                            a[bidx] = x;
+                                            best[bidx] = ts;
+                                        }
+                                    } else {
+                                        a[bidx] = x;
+                                    }
                                 }
                             }
-                        }
-                        (NkAggPlan::Min(_, _), NkAcc::I(a)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if let Some(x) = nk_i(col, i) {
-                                let cur = a[bidx];
-                                if cur == i64::MIN || x < cur {
-                                    a[bidx] = x;
+                            (NkAggPlan::Last(_, _), NkAcc::I(a)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_i(col, i) {
+                                    if compare_mode {
+                                        let best = fl_best[pi].as_mut().expect("last best ts");
+                                        if a[bidx] == i64::MIN || ts >= best[bidx] {
+                                            a[bidx] = x;
+                                            best[bidx] = ts;
+                                        }
+                                    } else {
+                                        a[bidx] = x;
+                                    }
                                 }
                             }
-                        }
-                        (NkAggPlan::Max(_, _), NkAcc::F(a)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if let Some(x) = nk_f(col, i) {
-                                let cur = a[bidx];
-                                if cur.is_nan() || x > cur {
-                                    a[bidx] = x;
+                            (NkAggPlan::Min(_, _), NkAcc::F(a)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_f(col, i) {
+                                    let cur = a[bidx];
+                                    if cur.is_nan() || x < cur {
+                                        a[bidx] = x;
+                                    }
                                 }
                             }
-                        }
-                        (NkAggPlan::Max(_, _), NkAcc::I(a)) => {
-                            let Some(col) = cols[pi].as_ref() else {
-                                return Ok(None);
-                            };
-                            if let Some(x) = nk_i(col, i) {
-                                let cur = a[bidx];
-                                if cur == i64::MIN || x > cur {
-                                    a[bidx] = x;
+                            (NkAggPlan::Min(_, _), NkAcc::I(a)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_i(col, i) {
+                                    let cur = a[bidx];
+                                    if cur == i64::MIN || x < cur {
+                                        a[bidx] = x;
+                                    }
                                 }
                             }
+                            (NkAggPlan::Max(_, _), NkAcc::F(a)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_f(col, i) {
+                                    let cur = a[bidx];
+                                    if cur.is_nan() || x > cur {
+                                        a[bidx] = x;
+                                    }
+                                }
+                            }
+                            (NkAggPlan::Max(_, _), NkAcc::I(a)) => {
+                                let Some(col) = cols[pi].as_ref() else {
+                                    return Ok(None);
+                                };
+                                if let Some(x) = nk_i(col, i) {
+                                    let cur = a[bidx];
+                                    if cur == i64::MIN || x > cur {
+                                        a[bidx] = x;
+                                    }
+                                }
+                            }
+                            _ => return Ok(None),
                         }
-                        _ => return Ok(None),
                     }
                 }
+                if sorted_seen || compare_mode || fl_lanes == 0 {
+                    break 'nk_pass;
+                }
+                // Out-of-order partition with first/last aggregates:
+                // redo this partition comparing (ts, storage) keys.
+                compare_mode = true;
+                present.fill(0);
             }
             let mut count = 0usize;
             for &p in present.iter() {
@@ -44484,6 +44874,9 @@ fn try_sample_by_parted_nokey(
         let mut grouped: std::collections::BTreeMap<i64, Vec<AggState>> =
             std::collections::BTreeMap::new();
         let defs = &plan.aggregates;
+        // Global storage sequence across sources, for first/last
+        // tie-breaking (issue #313).
+        let mut seq_base: u64 = 0;
         for source in &sources {
             let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
                 Ok(ColumnSlice::Timestamp(v)) => v,
@@ -44524,12 +44917,20 @@ fn try_sample_by_parted_nokey(
                         }
                         let args = [owned[0].as_ref(), owned[1].as_ref()];
                         if let Some(state) = states.get_mut(j) {
-                            update_agg(state, def, &args, &[], dict_ref)?;
+                            update_agg(
+                                state,
+                                def,
+                                &args,
+                                &[],
+                                dict_ref,
+                                Some((ts, seq_base + (start + i) as u64)),
+                            )?;
                         }
                     }
                 }
                 start = end;
             }
+            seq_base += source.row_count() as u64;
         }
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(grouped.len());
         for (bucket, states) in grouped {
@@ -49434,9 +49835,12 @@ fn stream_join_task(
     );
     let chunk = chunk_from_gathered(&gathered, referenced, pairs.len(), dict, now_ns);
     if plan.is_aggregate {
+        // Join output rows carry no designated timestamp: first/last
+        // keep storage (join-output) order.
+        let fl = FlOrd::none();
         Ok(match agg_mode {
-            AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk)?),
-            AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
+            AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk, &fl)?),
+            AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk, &fl)?),
         })
     } else {
         Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
@@ -51193,8 +51597,8 @@ fn wstate_finalize(
             };
             AggState {
                 kind: match def.func {
-                    AggFunc::Last => AggKind::Last(picked),
-                    _ => AggKind::First(picked),
+                    AggFunc::Last => AggKind::Last(picked.map(|value| FlVal { ord: None, value })),
+                    _ => AggKind::First(picked.map(|value| FlVal { ord: None, value })),
                 },
                 seen: None,
             }
@@ -51214,7 +51618,9 @@ fn wstate_finalize(
                 let mut args: Vec<Option<&Value>> = Vec::with_capacity(1 + extra_vals.len());
                 args.push(Some(&v));
                 args.extend(extra_vals.iter().map(Some));
-                update_agg(&mut state, def, &args, &[], dict)?;
+                // Window-join segments are (time, storage)-sorted:
+                // positional first/last (`None` ord) is exact here.
+                update_agg(&mut state, def, &args, &[], dict, None)?;
             }
             return finalize_agg(&state, def, dict);
         }
@@ -53122,12 +53528,18 @@ impl WjKernel {
             WjKernel::MaxI { dq, .. } | WjKernel::MaxF { dq, .. } => {
                 AggKind::MinMax(dq.front().map(|&(_, v)| wj_value(v)).transpose()?, true)
             }
-            WjKernel::FirstI { q, .. } | WjKernel::FirstF { q, .. } => {
-                AggKind::First(q.front().map(|&(_, v)| wj_value(v)).transpose()?)
-            }
-            WjKernel::LastI { q, .. } | WjKernel::LastF { q, .. } => {
-                AggKind::Last(q.back().map(|&(_, v)| wj_value(v)).transpose()?)
-            }
+            WjKernel::FirstI { q, .. } | WjKernel::FirstF { q, .. } => AggKind::First(
+                q.front()
+                    .map(|&(_, v)| wj_value(v))
+                    .transpose()?
+                    .map(|value| FlVal { ord: None, value }),
+            ),
+            WjKernel::LastI { q, .. } | WjKernel::LastF { q, .. } => AggKind::Last(
+                q.back()
+                    .map(|&(_, v)| wj_value(v))
+                    .transpose()?
+                    .map(|value| FlVal { ord: None, value }),
+            ),
         };
         finalize_agg(&AggState { kind, seen: None }, def, dict)
     }
@@ -55959,9 +56371,12 @@ fn try_execute_asof_streaming_agg(
                 dict: dict_ref,
                 now_ns,
             };
+            // ASOF-join output has no designated timestamp: storage
+            // (join-output) order for first/last.
+            let fl = FlOrd::none();
             let out = match mode {
-                AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk)?),
-                AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
+                AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk, &fl)?),
+                AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk, &fl)?),
             };
             Ok((out, examined))
         })
@@ -56066,9 +56481,10 @@ fn execute_select_complex(
             check_token(cancel_token.as_deref())?;
             let chunk = relation_chunk(&rel, range.clone(), dict_ref, now_ns);
             if plan.is_aggregate {
+                let fl = FlOrd::for_chunk(plan, &chunk, false, range.start as u64);
                 Ok(match mode {
-                    AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk)?),
-                    AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk)?),
+                    AggMode::Typed => TaskOutput::Typed(run_agg_chunk_typed(plan, &chunk, &fl)?),
+                    AggMode::Generic => TaskOutput::Agg(run_agg_chunk(plan, &chunk, &fl)?),
                 })
             } else {
                 Ok(TaskOutput::Rows(run_row_chunk(plan, &chunk)?))
@@ -57411,6 +57827,7 @@ mod tests {
             &none_masked,
             3,
             &dict,
+            None,
         )
         .expect("no kept rows: missing operands accumulate nothing");
         let all_masked = MaskPred::All;
@@ -57425,6 +57842,7 @@ mod tests {
             &all_masked,
             3,
             &dict,
+            None,
         )
         .expect_err("kept rows with missing operands must error");
         let text = err.to_string();

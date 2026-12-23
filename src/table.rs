@@ -714,6 +714,71 @@ fn open_writer_pause_checkpoint(table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn open_writer_pause_checkpoint(_table: &str) {}
 
+// Test-only one-shot pause INSIDE `truncate_partition_to`, after the
+// storage directory resolution and before the `set_len` loop, so a
+// test can flip `CURRENT` to a successor generation (and delete the
+// superseded one) exactly in the resolve->truncate window (#274).
+// Table-scoped, one-shot, 60 s safety timeout, mirroring the open
+// pause above. Tests that arm it hold `writer_guard_test_serial`.
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_TABLE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Arm the one-shot truncate pause for `table`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_truncate_pause_for(table: &str) {
+    TRUNCATE_PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    TRUNCATE_PAUSE_REACHED.store(false, Ordering::SeqCst);
+    *crate::lock(&TRUNCATE_PAUSE_TABLE) = Some(table.to_string());
+    TRUNCATE_PAUSE_ARMED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn truncate_pause_reached() -> bool {
+    TRUNCATE_PAUSE_REACHED.load(Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_truncate_pause() {
+    TRUNCATE_PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn truncate_pause_checkpoint(table: &str) {
+    if !TRUNCATE_PAUSE_ARMED.load(Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&TRUNCATE_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !TRUNCATE_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    TRUNCATE_PAUSE_REACHED.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !TRUNCATE_PAUSE_RELEASE.load(Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    TRUNCATE_PAUSE_REACHED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn truncate_pause_checkpoint(_table: &str) {}
+
 #[cfg(any(test, feature = "fault-inject"))]
 static LAYOUT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
@@ -1333,7 +1398,11 @@ impl Table {
             // Hot-only registry: placement is always the hot root,
             // so skip the tier lookup (identical result, no locks).
             Some(registry) if !registry.is_hot_only() => registry.date_root(date).join(&self.name),
-            _ => self.root.join(date.to_string()).join(&self.name),
+            Some(_) => self.root.join(date.to_string()).join(&self.name),
+            // No live registry (#339): resolve from the persisted tier
+            // files under the hot root instead of assuming hot placement,
+            // so a partition MOVEd to warm/cold stays reachable.
+            None => crate::tiering::date_root_on_disk(&self.root, date).join(&self.name),
         }
     }
 
@@ -2267,17 +2336,103 @@ impl Table {
     /// applied replicated statement on the leader (the WAL record is
     /// truncated away in the same operation; see
     /// `Engine::log_and_apply_locked`). A missing partition is a
-    /// no-op. The next append reopens the writer and re-derives
-    /// sorted/last-ts state from the truncated files.
+    /// no-op; a column file missing from the resolved generation is
+    /// a loud error unless the shape is the all-missing or the
+    /// `keep_rows == 0` COPY segment-rollback shape for the
+    /// rolling-back txid passed to `truncate_partition_to_for_txid`
+    /// (#274/#287), never a silent skip. The next append
+    /// reopens the writer and re-derives sorted/last-ts state from
+    /// the truncated files.
     pub(crate) fn truncate_partition_to(&self, date: Date, keep_rows: u64) -> Result<()> {
+        self.truncate_partition_to_for_txid(date, keep_rows, None)
+    }
+
+    /// `truncate_partition_to` for a caller rolling back one specific
+    /// transaction (`rollback_txid = Some(txid)`, the COPY Segment
+    /// rollback in `src/sql/tx.rs`, threaded through
+    /// `TableHandle::truncate_partition_date_for_txid`): at
+    /// `keep_rows == 0` a missing live column is legitimized only by
+    /// that txid's complete segment file per missing column plus its
+    /// `.seg-<txid>--start` meta (`#287` round 3). Every other caller
+    /// goes through `truncate_partition_to` (`None`) and gets the
+    /// strict rule: any missing column beside a present file is
+    /// `CorruptColumnFile`. Lock order unchanged.
+    pub(crate) fn truncate_partition_to_for_txid(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        rollback_txid: Option<u64>,
+    ) -> Result<()> {
+        self.truncate_partition_to_inner(
+            date,
+            keep_rows,
+            rollback_txid.map(crate::partition::SegmentRollbackProof::MetaFile),
+        )
+    }
+
+    /// `truncate_partition_to_for_txid` for the replicated apply path
+    /// (#287 round 4): allocation evidence is the commit record's
+    /// recorded start (`committed_start`), not a `--start` meta file
+    /// (the replicated path writes none). Legitimizes only when
+    /// `committed_start == keep_rows`; completeness checks unchanged.
+    pub(crate) fn truncate_partition_to_for_commit_record(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        txid: u64,
+        committed_start: u64,
+    ) -> Result<()> {
+        self.truncate_partition_to_inner(
+            date,
+            keep_rows,
+            Some(crate::partition::SegmentRollbackProof::CommitRecord {
+                txid,
+                start_row: committed_start,
+            }),
+        )
+    }
+
+    fn truncate_partition_to_inner(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        proof: Option<crate::partition::SegmentRollbackProof>,
+    ) -> Result<()> {
         truncate_fault_check()?;
         // Fence the by-path truncate (#243): the partition path is
         // resolved once below and files are opened by path, so a
         // MOVE must not relocate/delete the tree mid-truncate.
         let _tier_guard = self.tier_write_guard(date)?;
+        let path = self.partition_path(date);
+        // Lock order (#286): exactly `tier -> publish_gate ->
+        // writers -> writer_guard` (see `src/partition.rs`). Take
+        // `writers` FIRST, then the writer guard inside it — the
+        // same order `append_inner` / `ensure_partition_writer`
+        // use — so no AB-BA cycle against an append is possible
+        // (`writers` is a non-reentrant `std` mutex; the guard's
+        // reentrancy does not protect an inversion). The guard is
+        // acquired while `writers` is held, flush/drop/`take_dirty`
+        // run under both, then `writers` is released and the guard
+        // alone is held across `resolve_storage_dir`, the
+        // pre-flight check and the whole `set_len` + sync loop.
+        // Every generation switch (`flip_current` /
+        // `remove_current` plus superseded-generation deletion)
+        // takes this same guard, so the generation resolved here
+        // cannot be flipped away and deleted between resolve and
+        // cut — the window in which the pre-#274 code silently
+        // skipped every column and returned `Ok(())` with the
+        // rolled-back rows still live in the successor generation.
         let was_dirty;
+        let writer_guard: Arc<crate::partition::WriterGuardEntry>;
+        let _writer_guard_lock;
         {
             let mut writers = crate::lock(&self.writers);
+            writer_guard = writers
+                .map
+                .get(&date)
+                .map(|w| Arc::clone(&w.writer_guard))
+                .unwrap_or_else(|| crate::partition::writer_guard_entry(&path));
+            _writer_guard_lock = writer_guard.mutex.lock();
             if let Some(writer) = writers.map.get_mut(&date) {
                 writer.flush_buffers()?;
             }
@@ -2289,11 +2444,14 @@ impl Table {
             // it leaves the dirty-evicted set either way.
             was_dirty = writers.take_dirty(date);
         }
-        let path = self.partition_path(date);
         if !path.is_dir() {
             return Ok(());
         }
         let storage = resolve_storage_dir(&path);
+        // Test/fault-inject pause in the resolve->truncate window
+        // (#274): a generation switch attempted while parked must
+        // block on the writer guard held above.
+        truncate_pause_checkpoint(&self.name);
         // A compressed generation is immutable whole-file state:
         // truncating its RAW siblings to a smaller row count would
         // corrupt it. Refuse loudly (mirrors `truncate_partition_tail`).
@@ -2302,11 +2460,82 @@ impl Table {
                 "cannot truncate a compressed partition generation".into(),
             ));
         }
+        // Pre-flight (#274, refined #287): under the writer guard
+        // the resolved generation cannot move, so missing column
+        // files are never the silent-skip signature of the pre-#274
+        // bug (every lookup missed the deleted generation, `Ok(())`
+        // was returned, and the caller published the untruncated
+        // physical count over rolled-back rows). Checked BEFORE the
+        // first `set_len` so a loud error never leaves a half-cut
+        // partition behind. Missing files stay loud — mirroring
+        // `recover_partition_dir`'s refusal of a torn generation —
+        // unless the shape is provably not torn:
+        //   * every column missing with the storage dir present
+        //     (interrupted creation: nothing to cut, the physical
+        //     count derives as 0), or
+        //   * `keep_rows == 0`, the caller is rolling back a specific
+        //     txid (`rollback_txid`), that txid's `.seg-<txid>--start`
+        //     meta exists, and each missing live column has its
+        //     complete `.seg-<txid>--<column>` segment file (the
+        //     COPY-commit rollback shape: renamed columns restored
+        //     as empty live placeholders by
+        //     `rollback_segment_rename`, not-yet-renamed columns
+        //     still only in segment files; cut the present files
+        //     to 0).
+        // Any other missing column beside a present file — kept
+        // rows or not, present files empty or not, complete segments
+        // of another/mixed txid or without the start meta aside — is
+        // `CorruptColumnFile`: on a torn live generation
+        // (`recover_partition_dir` refuses the same directory)
+        // `keep_rows == 0` must not silently cut the survivors.
+        let storage_exists = storage.is_dir();
+        let mut metas: Vec<Option<fs::Metadata>> = Vec::with_capacity(self.schema.len());
+        let mut missing_flags: Vec<bool> = Vec::with_capacity(self.schema.len());
+        let mut first_missing: Option<PathBuf> = None;
+        let mut any_present = false;
         for definition in &self.schema {
             let file_path = storage.join(&definition.name);
-            let Ok(meta) = fs::metadata(&file_path) else {
+            match fs::metadata(&file_path) {
+                Ok(meta) => {
+                    any_present = true;
+                    missing_flags.push(false);
+                    metas.push(Some(meta));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if first_missing.is_none() {
+                        first_missing = Some(file_path);
+                    }
+                    missing_flags.push(true);
+                    metas.push(None);
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        if let Some(missing) = &first_missing {
+            let copy_rollback_shape = keep_rows == 0
+                && crate::partition::missing_columns_have_complete_segments_proof(
+                    &path,
+                    &self.schema,
+                    &missing_flags,
+                    proof,
+                    keep_rows,
+                );
+            let missing_allowed = storage_exists && (!any_present || copy_rollback_shape);
+            if !missing_allowed {
+                return Err(Error::CorruptColumnFile(format!(
+                    "truncate_partition_to: column file {} missing from the \
+                     live generation while the partition writer guard is held \
+                     (keep_rows={keep_rows}, storage_exists={storage_exists}); \
+                     refusing to report a rollback that did not cut",
+                    missing.display()
+                )));
+            }
+        }
+        for (definition, meta) in self.schema.iter().zip(metas.iter()) {
+            let Some(meta) = meta else {
                 continue;
             };
+            let file_path = storage.join(&definition.name);
             if definition.is_var_blob_storage() {
                 // Offset pairs: keep `keep_rows + 1` offset entries and
                 // truncate the blob to `offsets[keep_rows]` (design §5.4).
@@ -2743,6 +2972,20 @@ impl Table {
                 self.name
             )));
         };
+        // #307: sealing a date with no partition (or a partition
+        // holding zero physical rows) is a no-op that creates
+        // nothing — like VACUUM — instead of materialising a
+        // skeleton partition for a date that holds no data.
+        if !root.is_dir() || crate::partition::live_partition_rows(&root, &self.schema) == 0 {
+            return Ok(SealOutcome {
+                date: Some(date),
+                rows: 0,
+                symbols: 0,
+                generation: String::new(),
+                already_sealed: true,
+                elapsed_ms: 0,
+            });
+        }
         // Flush + drop this date's writer so no handle points at the
         // superseded generation while files are rewritten.
         let was_dirty: bool;
@@ -3443,6 +3686,13 @@ mod tests {
         }
     }
 
+    struct TruncateReleaseOnDrop;
+    impl Drop for TruncateReleaseOnDrop {
+        fn drop(&mut self) {
+            release_truncate_pause();
+        }
+    }
+
     fn live_ts_values(part_root: &Path) -> Vec<i64> {
         let storage = resolve_storage_dir(part_root);
         let bytes = fs::read(storage.join("ts")).expect("live ts file");
@@ -4124,6 +4374,465 @@ mod tests {
         assert_eq!(table.row_count(date).expect("rc after re-append"), 2);
         table.flush().expect("flush");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #274 deterministic regression: `truncate_partition_to` parked
+    /// between `resolve_storage_dir` and the `set_len` loop must hold
+    /// the partition writer guard, so a generation switch (copy +
+    /// flip + delete-superseded, under the guard) cannot land in that
+    /// window. Fixed tree: the publisher blocks, the cut lands on
+    /// gen-000001, and the switch then publishes the cut body —
+    /// live ts = [1, 2]. Pre-fix tree: the publisher completes while
+    /// parked, every column lookup misses the deleted gen-000001,
+    /// the truncate returns `Ok(())`, and the live gen-000002 keeps
+    /// [1, 2, 3, 4] (the review's PROBE_TRUNCATE shape). Negative
+    /// control: no switch attempted — the cut lands directly.
+    #[test]
+    fn truncate_guard_blocks_generation_switch_mid_truncate() {
+        fn scenario(flip: bool, name: &str) -> (Vec<i64>, bool) {
+            let _serial = writer_guard_test_serial();
+            let (_dir, mut table, date, part_root) = make_gen_table(name);
+            // Seed gen-000001 to [1, 2, 3, 4] (make_gen_table left
+            // [1, 2] there; this append reopens on the live gen).
+            table
+                .append(
+                    date,
+                    crate::types::Batch::new(vec![
+                        ColumnData::Timestamp(vec![3, 4]),
+                        ColumnData::Float(vec![3.0, 4.0]),
+                    ]),
+                )
+                .expect("seed rows 3-4");
+            table.flush_buffers().expect("flush seed");
+            assert_eq!(live_ts_values(&part_root), vec![1, 2, 3, 4], "seed");
+
+            arm_truncate_pause_for(name);
+            let _release = TruncateReleaseOnDrop;
+            let t2 = table.clone();
+            let (tx_trunc, rx_trunc) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx_trunc.send(t2.truncate_partition_to(date, 2));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !truncate_pause_reached() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "truncate pause never reached"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if flip {
+                let (tx_pub, rx_pub) = std::sync::mpsc::channel();
+                let pub_root = part_root.clone();
+                std::thread::spawn(move || {
+                    let entry = crate::partition::writer_guard_entry(&pub_root);
+                    let _guard = entry.mutex.lock();
+                    let r = (|| {
+                        let src = pub_root.join("gen-000001");
+                        let dst = pub_root.join("gen-000002");
+                        fs::create_dir_all(&dst)?;
+                        for col in ["ts", "px"] {
+                            fs::copy(src.join(col), dst.join(col))?;
+                        }
+                        crate::partition::flip_current(&pub_root, "gen-000002")?;
+                        fs::remove_dir_all(&src)?;
+                        Ok::<(), crate::error::Error>(())
+                    })();
+                    let _ = tx_pub.send(r);
+                });
+                // Fixed tree: the publisher is still blocked on the
+                // writer guard the parked truncate holds. Pre-fix it
+                // completes here and `assert_channel_open` panics.
+                assert_channel_open(&rx_pub, "generation-switch publisher");
+                release_truncate_pause();
+                let trunc_res = rx_trunc
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("truncate wedged (deadlock watchdog)");
+                rx_pub
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("publisher wedged (deadlock watchdog)")
+                    .expect("publish after truncate");
+                return (live_ts_values(&part_root), trunc_res.is_ok());
+            }
+            release_truncate_pause();
+            let trunc_res = rx_trunc
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("truncate wedged (deadlock watchdog)");
+            (live_ts_values(&part_root), trunc_res.is_ok())
+        }
+        let (nc_vals, nc_ok) = scenario(false, "truncnc");
+        assert!(nc_ok, "negative control: truncate must succeed");
+        assert_eq!(nc_vals, vec![1, 2], "negative control: cut to 2 rows");
+        let (vals, ok) = scenario(true, "truncflip");
+        assert!(ok, "truncate under the guard must succeed after release");
+        assert_eq!(
+            vals,
+            vec![1, 2],
+            "switch published the cut body (pre-fix: [1, 2, 3, 4] kept)"
+        );
+    }
+
+    /// #274/#287: a column file missing beside present ones is a
+    /// loud error, never a silent skip + `Ok(())` — and the
+    /// pre-flight check leaves every present file untouched (no
+    /// half-cut partition). Pre-fix this returned `Ok(())`; round 1
+    /// also let `keep_rows == 0` silently cut a torn generation
+    /// that `recover_partition_dir` refuses (#287). The only
+    /// `keep_rows == 0` partial-missing shape that stays `Ok` is
+    /// the real COPY-commit rollback shape, called with that
+    /// rolling-back txid: each missing live column has its complete
+    /// segment file for that txid and `.seg-<txid>--start` exists.
+    /// `truncate_partition_tail` mirrors both halves.
+    #[test]
+    fn truncate_missing_column_file_is_loud_error() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, table, date, part_root) = make_gen_table("truncmissing");
+        let gen1 = part_root.join("gen-000001");
+        fs::remove_file(gen1.join("px")).expect("remove px");
+        table.drop_writer_for_date(date).expect("drop writer");
+        let res = table.truncate_partition_to(date, 1);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "missing column file must fail loudly, got {res:?}"
+        );
+        // Pre-flight, not half-cut: ts still holds both seeded rows.
+        assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+
+        // Torn generation at keep_rows=0 (#287): nonempty `ts`
+        // beside missing `px`, no segment file — recovery refuses
+        // this directory, and so must the truncate (no silent cut).
+        let (_dir2, table2, date2, part_root2) = make_gen_table("truncmissing0");
+        let gen1 = part_root2.join("gen-000001");
+        fs::remove_file(gen1.join("px")).expect("remove px");
+        table2.drop_writer_for_date(date2).expect("drop writer");
+        let rec = crate::partition::recover_partition_dir(&part_root2, &table2.schema);
+        assert!(
+            matches!(rec, Err(Error::CorruptColumnFile(_))),
+            "recovery must refuse the torn partition: {rec:?}"
+        );
+        let res = table2.truncate_partition_to(date2, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "keep_rows=0 on a torn partition must fail loudly, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+
+        // An incomplete segment file (partial row bytes) is not the
+        // COPY rollback shape either — still loud, still uncut.
+        let seg = part_root2.join(".seg-424242--px");
+        fs::write(&seg, [0u8; 4]).expect("write partial segment");
+        let res = table2.truncate_partition_to(date2, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "partial segment file must not legitimize the cut, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+
+        // A complete segment alone no longer legitimizes the cut
+        // (#287 round 3): without the rolling-back txid — or with
+        // it but without its `.seg-<txid>--start` meta — the torn
+        // shape stays loud and `ts` is untouched. Only the txid
+        // variant WITH the start meta may cut (the real COPY
+        // rollback shape, via `tx_rollback_touched`).
+        fs::write(&seg, [0u8; 16]).expect("write complete segment");
+        let res = table2.truncate_partition_to(date2, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "complete segment without a rolling-back txid must not legitimize, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+        let res = table2.truncate_partition_to_for_txid(date2, 0, Some(424242));
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "segments without the --start meta must not legitimize, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root2), vec![1, 2]);
+        fs::write(part_root2.join(".seg-424242--start"), b"0").expect("write seg start meta");
+        table2
+            .truncate_partition_to_for_txid(date2, 0, Some(424242))
+            .expect("keep_rows=0 COPY segment-rollback shape (txid + start meta) must succeed");
+        assert_eq!(live_ts_values(&part_root2), Vec::<i64>::new());
+
+        // `truncate_partition_tail` mirrors the rule (#287).
+        let (_dir3, table3, date3, part_root3) = make_gen_table("truncmissingtail");
+        let gen1 = part_root3.join("gen-000001");
+        fs::remove_file(gen1.join("px")).expect("remove px");
+        table3.drop_writer_for_date(date3).expect("drop writer");
+        let res = crate::partition::truncate_partition_tail(&part_root3, &table3.schema, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "tail keep_rows=0 on a torn partition must fail loudly, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
+        fs::write(part_root3.join(".seg-424243--px"), [0u8; 16]).expect("write complete segment");
+        let res = crate::partition::truncate_partition_tail(&part_root3, &table3.schema, 0);
+        assert!(
+            matches!(res, Err(Error::CorruptColumnFile(_))),
+            "tail: complete segment without a txid must not legitimize, got {res:?}"
+        );
+        assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
+        let cut = crate::partition::truncate_partition_tail_for_txid(
+            &part_root3,
+            &table3.schema,
+            0,
+            Some(424243),
+        );
+        assert!(
+            matches!(cut, Err(Error::CorruptColumnFile(_))),
+            "tail: segments without the --start meta must not legitimize, got {cut:?}"
+        );
+        assert_eq!(live_ts_values(&part_root3), vec![1, 2]);
+        fs::write(part_root3.join(".seg-424243--start"), b"0").expect("write seg start meta");
+        let cut = crate::partition::truncate_partition_tail_for_txid(
+            &part_root3,
+            &table3.schema,
+            0,
+            Some(424243),
+        )
+        .expect("tail keep_rows=0 COPY segment-rollback shape (txid + start meta) must succeed");
+        assert_eq!(cut, 0);
+        assert_eq!(live_ts_values(&part_root3), Vec::<i64>::new());
+    }
+
+    /// #287 round 3 (reviewer matrix N=4/N=5): complete segment
+    /// files of a STALE other txid, or of MIXED txids, beside a torn
+    /// live generation must be loud at BOTH truncate sites with the
+    /// live `ts` rows intact — round 2 accepted any txid per column
+    /// and silently cut `ts` to zero. Only the txid variant naming
+    /// the single owning txid, with its `--start` meta present and
+    /// a complete segment for every missing column, may cut.
+    #[test]
+    fn truncate_missing_column_other_and_mixed_txid_segments_is_loud() {
+        let _serial = writer_guard_test_serial();
+        // Three-column table (ts/px/qty), live gen holds only `ts`.
+        let setup3 = |name: &str| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let schema = vec![
+                ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+                ColumnDef::new("px", ColumnType::Float).expect("px"),
+                ColumnDef::new("qty", ColumnType::Long).expect("qty"),
+            ];
+            let db = crate::Database::open(&root).expect("db");
+            let mut table = db.create_table(name, schema).expect("table");
+            let date = Date::new(2026, 1, 5).expect("date");
+            table
+                .append(
+                    date,
+                    crate::types::Batch::new(vec![
+                        ColumnData::Timestamp(vec![1, 2]),
+                        ColumnData::Float(vec![1.0, 2.0]),
+                        ColumnData::Long(vec![7, 8]),
+                    ]),
+                )
+                .expect("seed append");
+            table.flush_buffers().expect("flush seed");
+            let part_root = root.join("2026.01.05").join(name);
+            let gen1 = part_root.join("gen-000001");
+            fs::create_dir_all(&gen1).expect("gen1");
+            for col in ["ts", "px", "qty"] {
+                fs::rename(part_root.join(col), gen1.join(col)).expect("move col");
+            }
+            crate::partition::flip_current(&part_root, "gen-000001").expect("flip1");
+            fs::remove_file(gen1.join("px")).expect("remove px");
+            fs::remove_file(gen1.join("qty")).expect("remove qty");
+            table.drop_writer_for_date(date).expect("drop writer");
+            (dir, table, date, part_root)
+        };
+        let assert_loud_both = |table: &Table,
+                                date: Date,
+                                part_root: &Path,
+                                schema: &[ColumnDef],
+                                txid: Option<u64>,
+                                what: &str| {
+            let res = table.truncate_partition_to_for_txid(date, 0, txid);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "{what}: truncate_partition_to must be loud, got {res:?}"
+            );
+            let res =
+                crate::partition::truncate_partition_tail_for_txid(part_root, schema, 0, txid);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "{what}: truncate_partition_tail must be loud, got {res:?}"
+            );
+            assert_eq!(
+                live_ts_values(part_root),
+                vec![1, 2],
+                "{what}: live ts must be intact after a loud refusal"
+            );
+        };
+
+        // N=4 stale_segment_other_txid: complete `.seg-700--px/qty`
+        // from an unrelated earlier COPY beside torn live `ts`.
+        {
+            let (_dir, table, date, part_root) = setup3("truncstale700");
+            fs::write(part_root.join(".seg-700--px"), [0u8; 16]).expect("seg px 700");
+            fs::write(part_root.join(".seg-700--qty"), [0u8; 16]).expect("seg qty 700");
+            // No txid, and txid 700 without its --start meta: loud.
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                None,
+                "stale700 no-txid",
+            );
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                Some(700),
+                "stale700 no-start",
+            );
+            // Positive control: txid 700 WITH its start meta is the
+            // real rollback shape and may cut.
+            fs::write(part_root.join(".seg-700--start"), b"0").expect("seg start 700");
+            table
+                .truncate_partition_to_for_txid(date, 0, Some(700))
+                .expect("stale700 with start meta + owning txid must succeed");
+            assert_eq!(live_ts_values(&part_root), Vec::<i64>::new());
+        }
+
+        // N=5 mixed_txid_segments: px from 700, qty from 701. Neither
+        // txid owns both columns, so even with both start metas
+        // present every variant stays loud and `ts` survives.
+        {
+            let (_dir, table, date, part_root) = setup3("truncmixed700");
+            fs::write(part_root.join(".seg-700--px"), [0u8; 16]).expect("seg px 700");
+            fs::write(part_root.join(".seg-701--qty"), [0u8; 16]).expect("seg qty 701");
+            fs::write(part_root.join(".seg-700--start"), b"0").expect("seg start 700");
+            fs::write(part_root.join(".seg-701--start"), b"0").expect("seg start 701");
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                None,
+                "mixed no-txid",
+            );
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                Some(700),
+                "mixed txid700 (no qty seg)",
+            );
+            assert_loud_both(
+                &table,
+                date,
+                &part_root,
+                &table.schema,
+                Some(701),
+                "mixed txid701 (no px seg)",
+            );
+        }
+    }
+
+    /// #287 round 4: on the replicated path the allocation evidence
+    /// is the commit record's recorded start, never a `--start` meta
+    /// file (none is written there). With NO meta file present: the
+    /// record variant naming the owning txid and its recorded start
+    /// (== keep_rows) may cut at both sites; a wrong recorded start,
+    /// a wrong txid, and the meta variant (no meta on disk) all stay
+    /// loud with live `ts` intact.
+    #[test]
+    fn truncate_missing_column_commit_record_proof() {
+        let _serial = writer_guard_test_serial();
+        let setup = |name: &str, txid: u64| {
+            let (dir, table, date, part_root) = make_gen_table(name);
+            fs::remove_file(part_root.join("gen-000001/px")).expect("remove px");
+            fs::write(part_root.join(format!(".seg-{txid}--px")), [0u8; 16])
+                .expect("write complete segment");
+            table.drop_writer_for_date(date).expect("drop writer");
+            (dir, table, date, part_root)
+        };
+
+        // Wrong recorded start (5 != keep_rows 0): loud, uncut.
+        {
+            let (_dir, table, date, part_root) = setup("truncrecordwrongstart", 424250);
+            let res = table.truncate_partition_to_for_commit_record(date, 0, 424250, 5);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "record start != keep_rows must be loud, got {res:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+            let cut = crate::partition::truncate_partition_tail_for_commit_record(
+                &part_root,
+                &table.schema,
+                0,
+                424250,
+                5,
+            );
+            assert!(
+                matches!(cut, Err(Error::CorruptColumnFile(_))),
+                "tail: record start != keep_rows must be loud, got {cut:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+        }
+
+        // Wrong txid in the record proof (segments belong to 424251):
+        // loud at both sites, uncut.
+        {
+            let (_dir, table, date, part_root) = setup("truncrecordwrongtxid", 424251);
+            let res = table.truncate_partition_to_for_commit_record(date, 0, 424252, 0);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "record proof of another txid must be loud, got {res:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+            let cut = crate::partition::truncate_partition_tail_for_commit_record(
+                &part_root,
+                &table.schema,
+                0,
+                424252,
+                0,
+            );
+            assert!(
+                matches!(cut, Err(Error::CorruptColumnFile(_))),
+                "tail: record proof of another txid must be loud, got {cut:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+        }
+
+        // Owning txid + recorded start == keep_rows, and NO `--start`
+        // meta anywhere: the replicated rollback shape may cut.
+        {
+            let (_dir, table, date, part_root) = setup("truncrecordok", 424253);
+            assert!(
+                !part_root.join(".seg-424253--start").exists(),
+                "replicated shape must carry no start meta"
+            );
+            // The meta variant stays loud without a meta file (the
+            // standalone evidence source is a different proof).
+            let res = table.truncate_partition_to_for_txid(date, 0, Some(424253));
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "meta variant without a meta file must be loud, got {res:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+            table
+                .truncate_partition_to_for_commit_record(date, 0, 424253, 0)
+                .expect("record proof (owning txid, start == keep_rows) must succeed");
+            assert_eq!(live_ts_values(&part_root), Vec::<i64>::new());
+        }
+
+        // Tail mirror of the positive record proof, again meta-free.
+        {
+            let (_dir, table, _date, part_root) = setup("truncrecordoktail", 424254);
+            let cut = crate::partition::truncate_partition_tail_for_commit_record(
+                &part_root,
+                &table.schema,
+                0,
+                424254,
+                0,
+            )
+            .expect("tail record proof must succeed");
+            assert_eq!(cut, 0);
+            assert_eq!(live_ts_values(&part_root), Vec::<i64>::new());
+        }
     }
 
     /// The cached-writer physical count tracks every successful
