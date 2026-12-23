@@ -2684,8 +2684,8 @@ impl Engine {
             };
             // Tier-aware: the live copy may sit in a warm/cold root.
             let part_root = match self.tier_registry() {
-                Some(tiers) => tiers.date_root(date).join(handle.name()),
-                None => root.join(&partition).join(handle.name()),
+                Some(tiers) => tiers.date_root(date)?.join(handle.name()),
+                None => crate::tiering::date_root_on_disk(root, date)?.join(handle.name()),
             };
             let storage = crate::partition::resolve_storage_dir(&part_root);
             let report =

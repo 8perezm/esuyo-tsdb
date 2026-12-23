@@ -648,13 +648,18 @@ pub fn create_snapshot_opts(
                 // keeps one rel namespace.
                 let (part_root, rel_base) = match engine.tier_registry() {
                     Some(reg) => (
-                        reg.date_root(date).join(handle.name()),
-                        reg.tier_root_of_date(date),
+                        reg.date_root(date)?.join(handle.name()),
+                        reg.tier_root_of_date(date)?,
                     ),
-                    None => (
-                        root.join(date.to_string()).join(handle.name()),
-                        root.to_path_buf(),
-                    ),
+                    // #343: no live registry — resolve through the
+                    // persisted tier files like every other site,
+                    // never assume the hot root. The rel base is the
+                    // resolved tier root (parent of the date dir).
+                    None => {
+                        let date_dir = crate::tiering::date_root_on_disk(&root, date)?;
+                        let rel_base = date_dir.parent().unwrap_or(&root).to_path_buf();
+                        (date_dir.join(handle.name()), rel_base)
+                    }
                 };
                 let storage = crate::partition::resolve_storage_dir(&part_root);
                 let Ok(storage_rel) = storage.strip_prefix(&rel_base) else {
@@ -771,8 +776,13 @@ pub fn create_snapshot_opts(
             if tier == crate::tiering::HOT_TIER {
                 continue;
             }
+            // #343: a located date in an unconfigured tier must fail
+            // the snapshot closed, never silently omit its files.
             let Some(troot) = reg.tier_root(tier) else {
-                continue;
+                return Err(crate::error::Error::TierUnavailable(format!(
+                    "tier {tier:?} (holding partition {date}) is not configured; \
+                     refusing to build an incomplete snapshot"
+                )));
             };
             let ddir = troot.join(date.to_string());
             if !ddir.is_dir() {
