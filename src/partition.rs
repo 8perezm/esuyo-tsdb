@@ -6625,8 +6625,141 @@ pub(crate) fn merge_segment_into_live(
     Ok(())
 }
 
+/// Remove an orphan partition skeleton left by a rolled-back
+/// transaction (issue #303): a partition directory whose only
+/// contents are descriptor files (`.schema`, `.attrs`, `.checksums`)
+/// with NO live column files, NO `CURRENT` generation, NO staging
+/// files of any transaction, and a sidecar (when present) that
+/// certifies zero bytes for every column. Such a directory was
+/// created by segment landing for a COPY that never committed;
+/// leaving it makes `admin verify-data` report `missing-file
+/// recorded_len=0` for every column and refuses the tree as corrupt
+/// even though no committed row was ever lost. Committed partitions
+/// always carry live column files (including the empty epoch
+/// partition created by CREATE TABLE, whose files exist at zero
+/// length), so the predicate below can never match one: any entry
+/// outside the descriptor set — a live column, a var-blob companion,
+/// a generation dir, `CURRENT`, `.closed`, any remaining `.seg-*` /
+/// `.copy-tmp-*` staging — keeps the directory untouched, as does a
+/// sidecar certifying nonzero bytes or an unreadable `.schema`
+/// (evidence of real damage, not a skeleton). Returns true when the
+/// directory was removed.
+pub(crate) fn remove_orphan_partition_skeleton(partition_root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(partition_root) else {
+        return false;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        match entry.file_name().into_string() {
+            Ok(name) => names.push(name),
+            Err(_) => return false,
+        }
+    }
+    if !names.iter().any(|n| n == ".schema")
+        || !names
+            .iter()
+            .all(|n| matches!(n.as_str(), ".schema" | ".attrs" | ".checksums"))
+    {
+        return false;
+    }
+    // Detached DROP trash is the drop sweep's business, never ours.
+    let Some(table_name) = partition_root.file_name() else {
+        return false;
+    };
+    if crate::database::is_drop_trash_name(&table_name.to_string_lossy()) {
+        return false;
+    }
+    // Live-elsewhere guard (FULL-suite regression fix): a torn CREATE
+    // or a partially-deleted table can leave a `.schema`-only epoch
+    // partition that open-time healing / WAL replay is expected to
+    // rebuild in place. Deleting the table's ONLY partition would
+    // make the table vanish (`TableNotFound`). A COPY skeleton, by
+    // contrast, sits in a brand-new day partition while the table's
+    // epoch (or another day) partition carries live column files.
+    // Remove the skeleton only when such a live sibling exists.
+    let live_elsewhere = 'scan: {
+        let Some(root) = partition_root
+            .parent()
+            .and_then(|date_dir| date_dir.parent())
+        else {
+            break 'scan false;
+        };
+        let Ok(date_dirs) = fs::read_dir(root) else {
+            break 'scan false;
+        };
+        for date_dir in date_dirs.flatten() {
+            let candidate = date_dir.path().join(table_name);
+            if candidate == partition_root || !candidate.is_dir() {
+                continue;
+            }
+            let Ok(schema) = crate::types::read_schema_file(&candidate.join(".schema")) else {
+                continue;
+            };
+            let storage = resolve_storage_dir(&candidate);
+            if schema.iter().any(|def| storage.join(&def.name).exists())
+                || CompressionPlan::load(&storage, &schema).is_ok_and(|p| p.is_some())
+            {
+                break 'scan true;
+            }
+        }
+        false
+    };
+    if !live_elsewhere {
+        return false;
+    }
+    if crate::types::read_schema_file(&partition_root.join(".schema")).is_err() {
+        return false;
+    }
+    if names.iter().any(|n| n == ".checksums") {
+        let certifies_bytes = match fs::read(partition_root.join(CHECKSUMS_FILE)) {
+            Ok(bytes) => match parse_checksums(&bytes) {
+                Ok(entries) => entries.iter().any(|(_, len, _)| *len > 0),
+                Err(_) => true,
+            },
+            Err(_) => true,
+        };
+        if certifies_bytes {
+            return false;
+        }
+    }
+    if fs::remove_dir_all(partition_root).is_err() {
+        return false;
+    }
+    if let Some(parent) = partition_root.parent() {
+        sync_dir_best_effort(parent);
+    }
+    true
+}
+
+/// Startup sweep companion to [`remove_orphan_partition_skeleton`]:
+/// remove every skeleton partition under `root` (`<root>/<date>/<table>`).
+/// The predicate requires no staging files to remain, so this is safe
+/// to run before WAL replay decides a transaction's fate — a live or
+/// undecided transaction's seg files keep its partition untouched, and
+/// replay/redo recreates what it still needs.
+pub fn cleanup_orphan_partition_skeletons(root: &Path) {
+    let Ok(date_dirs) = fs::read_dir(root) else {
+        return;
+    };
+    for date_dir in date_dirs.flatten() {
+        if !date_dir.path().is_dir() {
+            continue;
+        }
+        let Ok(tables) = fs::read_dir(date_dir.path()) else {
+            continue;
+        };
+        for table in tables.flatten() {
+            if table.path().is_dir() {
+                let _ = remove_orphan_partition_skeleton(&table.path());
+            }
+        }
+    }
+}
+
 /// Delete one transaction's segment files and staging generation
 /// directory inside a partition root (best-effort; missing is fine).
+/// When the deletion strands a skeleton (the transaction was this
+/// partition's only reason to exist), the skeleton goes too.
 pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
     let Ok(entries) = fs::read_dir(partition_root) else {
         return;
@@ -6640,6 +6773,7 @@ pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
         }
     }
     let _ = fs::remove_dir_all(partition_root.join(copy_tmp_dir_name(txid)));
+    let _ = remove_orphan_partition_skeleton(partition_root);
 }
 
 /// NOTE (owner decision, INSERT priority): the COPY frontend emits
@@ -6684,6 +6818,11 @@ pub fn cleanup_tx_staging(root: &Path, keep_txids: &std::collections::HashSet<u6
                     }
                 }
             }
+            // A partition whose only contents were this (dead) tx's
+            // staging is an orphan skeleton (#303): remove it so the
+            // recovered tree verifies clean. Live partitions carry
+            // column files and never match the predicate.
+            let _ = remove_orphan_partition_skeleton(&table.path());
         }
     }
     Ok(())
@@ -7115,14 +7254,103 @@ pub(crate) fn journal_parse_delete(bytes: &[u8]) -> Vec<DeleteCommitRecord> {
 }
 
 fn journal_partition_schema(
-    root: &Path,
+    roots: &[PathBuf],
     table: &str,
     date: crate::types::Date,
+    expected_version: u64,
 ) -> Result<Vec<ColumnDef>> {
-    let path = crate::tiering::date_root_on_disk(root, date)
-        .join(table)
-        .join(".schema");
-    crate::types::read_schema_file(&path)
+    Ok(journal_partition_schema_full(roots, table, date, expected_version)?.0)
+}
+
+/// Full journal-recovery schema resolution (issue #317). Segment
+/// landing no longer writes the partition `.schema` (issue #303:
+/// metadata is written at commit publish, not at land), so a
+/// committed journal's brand-new partition may have no `.schema` of
+/// its own yet. The schema used to roll a COMMIT forward must be
+/// the one whose version EQUALS the journal COMMIT's
+/// `schema_version`, never a lexicographically-first neighbour:
+///
+/// 1. fast path: the target partition itself, when it already holds
+///    a readable `.schema` at that version;
+/// 2. every real partition of the same table under every tier root
+///    (hot/warm/cold), in root order then ascending date;
+/// 3. the table-level schema record — the `1970.01.01` schema-stamp
+///    sentinel partition `CREATE TABLE` materialises and `ALTER`
+///    stamps first — again only at the exact version.
+///
+/// No match anywhere is a loud refusal: the caller leaves the
+/// journal and staged files in place instead of publishing the
+/// committed bytes under a different version's schema.
+fn journal_partition_schema_full(
+    roots: &[PathBuf],
+    table: &str,
+    date: crate::types::Date,
+    expected_version: u64,
+) -> Result<(Vec<ColumnDef>, u64, u64)> {
+    fn readable_matching(
+        path: &Path,
+        table: &str,
+        expected_version: u64,
+    ) -> Option<(Vec<ColumnDef>, u64, u64)> {
+        let parsed = crate::types::read_schema_file_full(path).ok()?;
+        if parsed.version != expected_version {
+            return None;
+        }
+        let table_id = parsed
+            .table_id
+            .unwrap_or_else(|| crate::types::stable_table_id(table));
+        Some((parsed.columns, table_id, parsed.version))
+    }
+    // Fast path: the journal root's own target partition.
+    if let Some(root) = roots.first() {
+        let path = crate::tiering::date_root_on_disk(root, date)
+            .join(table)
+            .join(".schema");
+        if let Some(found) = readable_matching(&path, table, expected_version) {
+            return Ok(found);
+        }
+    }
+    // Every tier root, real partitions in ascending date order. The
+    // schema-stamp sentinel is the table-level record (step 3), not
+    // a real partition, so it is skipped here.
+    for root in roots {
+        let mut date_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(dir_date) = crate::types::Date::parse(&name) else {
+                    continue;
+                };
+                if crate::tiering::is_schema_stamp_date(dir_date) {
+                    continue;
+                }
+                if entry.path().is_dir() {
+                    date_dirs.push(entry.path());
+                }
+            }
+        }
+        date_dirs.sort();
+        for dir in date_dirs {
+            let candidate = dir.join(table).join(".schema");
+            if let Some(found) = readable_matching(&candidate, table, expected_version) {
+                return Ok(found);
+            }
+        }
+    }
+    // Table-level schema record: the schema-stamp sentinel partition.
+    for root in roots {
+        let candidate = root.join("1970.01.01").join(table).join(".schema");
+        if let Some(found) = readable_matching(&candidate, table, expected_version) {
+            return Ok(found);
+        }
+    }
+    Err(Error::CorruptColumnFile(format!(
+        "no partition schema for table {table:?} at journal schema_version \
+         {expected_version} in any tier root (refusing to roll forward with \
+         a different version)"
+    )))
 }
 
 /// Standalone COPY journal recovery (design §2.4 step 3), run by
@@ -7132,7 +7360,34 @@ fn journal_partition_schema(
 /// (a short fsynced staging is a hard open error); `BEGIN`-only
 /// journals truncate in-place tails to their recorded starts and
 /// delete staging. Every processed journal file is deleted last.
+///
+/// The single-root entry point also discovers the other tier roots
+/// from the persisted `<root>/.tiers` record, so schema resolution
+/// (issue #317) searches every tier even when only the journal's
+/// own root is handed in.
+#[cfg(test)]
 pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
+    let mut roots = vec![root.to_path_buf()];
+    for (_, tier_root) in crate::tiering::load_persisted_tiers(root) {
+        if !roots.contains(&tier_root) {
+            roots.push(tier_root);
+        }
+    }
+    recover_copy_journals_with_roots(root, &roots)
+}
+
+/// [`recover_copy_journals`] with the caller's known tier roots
+/// (issue #317): the journal lives under `root`, but the schema at
+/// the COMMIT's `schema_version` may hold only in another tier.
+/// `root` is searched first (the fast path), then the rest of
+/// `all_roots` in order.
+pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf]) -> Result<()> {
+    let mut roots = vec![root.to_path_buf()];
+    for tier_root in all_roots {
+        if !roots.contains(tier_root) {
+            roots.push(tier_root.clone());
+        }
+    }
     let tx_dir = root.join(".tx");
     let Ok(entries) = fs::read_dir(&tx_dir) else {
         return Ok(());
@@ -7204,20 +7459,36 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
             None
         } else {
             mine.iter().find_map(|r| match r {
-                CopyJournalRecord::Commit { partitions, .. } => Some(partitions.clone()),
+                CopyJournalRecord::Commit {
+                    schema_version,
+                    partitions,
+                    ..
+                } => Some((*schema_version, partitions.clone())),
                 _ => None,
             })
         };
-        if let (Some((table, _ver)), Some(parts)) = (begin.clone(), commit.clone()) {
+        if let (Some((table, _ver)), Some((commit_version, parts))) =
+            (begin.clone(), commit.clone())
+        {
             // Roll forward (design §2.4 step 3, COMMIT).
             for (date, placement, start_row, row_count) in &parts {
                 let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
-                let schema = journal_partition_schema(root, &table, *date).map_err(|e| {
-                    Error::CorruptColumnFile(format!(
-                        "COPY journal commit for tx {txid} ({table} {date}): \
-                         cannot roll forward, partition schema unreadable: {e}"
-                    ))
-                })?;
+                // Issue #317: resolve the schema at the COMMIT's
+                // version across every tier root. No match refuses
+                // loudly here, before any mutation of this
+                // partition, leaving the journal (deleted only at
+                // the end of a successful pass) and staged files in
+                // place for the operator.
+                let (schema, table_id, version) =
+                    journal_partition_schema_full(&roots, &table, *date, commit_version).map_err(
+                        |e| {
+                            Error::CorruptColumnFile(format!(
+                                "COPY journal commit for tx {txid} ({table} {date} \
+                                 schema_version {commit_version}): \
+                                 cannot roll forward, partition schema unreadable: {e}"
+                            ))
+                        },
+                    )?;
                 match placement {
                     0 => {
                         // InPlace: columns were fsynced before the
@@ -7272,6 +7543,21 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                             .iter()
                             .any(|def| part_root.join(seg_file_name(txid, &def.name)).exists());
                         if phys != start_row.saturating_add(*row_count) || segments_remain {
+                            // Segment landing writes no `.schema`
+                            // (#303); the commit roll-forward is the
+                            // publish point, so write it (when missing)
+                            // before the merge creates live files.
+                            let schema_path = part_root.join(".schema");
+                            if crate::types::schema_file_is_empty(&schema_path)
+                                || !schema_path.exists()
+                            {
+                                crate::types::write_schema_file_with_header(
+                                    &schema_path,
+                                    &schema,
+                                    table_id,
+                                    version,
+                                )?;
+                            }
                             merge_segment_into_live(
                                 &part_root,
                                 &schema,
@@ -7286,7 +7572,7 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 }
                 delete_tx_staging_in_partition(&part_root, txid);
             }
-        } else if let Some((table, _ver)) = begin {
+        } else if let Some((table, begin_version)) = begin {
             // BEGIN only: truncate in-place tails to recorded
             // starts (token exclusivity bounds the cut, §2.3
             // rule (b)), delete staging.
@@ -7300,7 +7586,9 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 {
                     let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
                     if part_root.is_dir() {
-                        if let Ok(schema) = journal_partition_schema(root, &table, *date) {
+                        if let Ok(schema) =
+                            journal_partition_schema(&roots, &table, *date, begin_version)
+                        {
                             truncate_partition_tail(&part_root, &schema, *start_row)?;
                         }
                     }
@@ -11649,6 +11937,105 @@ mod tests {
         cleanup_tx_staging(dir.path(), &keep).expect("gc");
         assert!(!dead.exists(), "orphan staging collected");
         assert!(live.exists(), "live tx staging kept");
+    }
+
+    /// Issue #303: discarding a rolled-back COPY's staging must also
+    /// remove the orphan partition skeleton it created in a brand-new
+    /// partition (`.schema` only, no live column files), while never
+    /// touching a partition with committed rows (mixed case) or an
+    /// empty-but-live epoch partition (column files exist at zero
+    /// length). A sidecar certifying nonzero bytes for missing files
+    /// is real damage, not a skeleton, and is kept for verify-data.
+    #[test]
+    fn orphan_skeleton_removed_on_staging_delete_never_live_partition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let zero_sidecar = |part: &std::path::Path| {
+            let mut body = format!("{CHECKSUMS_HEADER}\n");
+            for def in schema() {
+                body.push_str(&format!("{} 0 00000000\n", def.name));
+            }
+            let text = format!("{body}#end {:08x}\n", crc32c_fast(body.as_bytes()));
+            fs::write(part.join(CHECKSUMS_FILE), text).expect("zero sidecar");
+        };
+        let mut n = 0usize;
+
+        // Case A (new day, rolled back): .schema + zero sidecar + seg
+        // staging only. Deleting the tx staging removes the skeleton.
+        // A live epoch sibling exists (as for any real table), which
+        // the live-elsewhere guard requires; without one the dir is
+        // kept for torn-create healing (covered by the FULL suite's
+        // torn-create tests).
+        let _epoch = journal_root(root, Date::new(1970, 1, 1).expect("date"), 1);
+        let date_a = Date::new(2024, 1, 1).expect("date");
+        let part_a = journal_root(root, date_a, 0);
+        for def in schema() {
+            fs::remove_file(part_a.join(&def.name)).expect("drop live placeholder");
+        }
+        zero_sidecar(&part_a);
+        fs::write(part_a.join(seg_file_name(30, "ts")), vec![0u8; 16]).expect("seg");
+        delete_tx_staging_in_partition(&part_a, 30);
+        n += 1;
+        assert!(!part_a.exists(), "case A: orphan skeleton removed");
+
+        // Case B (mixed existing day): committed live rows + a second
+        // tx's seg staging. Deleting staging keeps rows byte-identical.
+        let date_b = Date::new(2024, 1, 2).expect("date");
+        let part_b = journal_root(root, date_b, 2);
+        let live_ts = fs::read(part_b.join("ts")).expect("live ts");
+        fs::write(part_b.join(seg_file_name(31, "ts")), vec![0u8; 16]).expect("seg");
+        delete_tx_staging_in_partition(&part_b, 31);
+        n += 1;
+        assert!(part_b.is_dir(), "case B: committed partition kept");
+        assert_eq!(fs::read(part_b.join("ts")).expect("live ts after"), live_ts);
+
+        // Case C (epoch-style empty live partition): zero-length live
+        // column files exist, so this is a real empty partition.
+        let date_c = Date::new(2024, 1, 3).expect("date");
+        let part_c = journal_root(root, date_c, 0);
+        fs::write(part_c.join(seg_file_name(32, "ts")), vec![0u8; 16]).expect("seg");
+        delete_tx_staging_in_partition(&part_c, 32);
+        n += 1;
+        assert!(
+            part_c.join(".schema").exists(),
+            "case C: empty live partition kept"
+        );
+        assert!(part_c.join("ts").exists(), "case C: live column file kept");
+
+        // Case D (real damage, not a skeleton): sidecar certifies
+        // nonzero bytes but the live files are gone. Kept untouched.
+        let dir_d = tempfile::tempdir().expect("tempdir");
+        let part_d = journal_root(dir_d.path(), date_a, 0);
+        for def in schema() {
+            fs::remove_file(part_d.join(&def.name)).expect("drop live placeholder");
+        }
+        {
+            let mut body = format!("{CHECKSUMS_HEADER}\n");
+            body.push_str("ts 16 00000000\nsym 8 00000000\npx 16 00000000\n");
+            let text = format!("{body}#end {:08x}\n", crc32c_fast(body.as_bytes()));
+            fs::write(part_d.join(CHECKSUMS_FILE), text).expect("nonzero sidecar");
+        }
+        fs::write(part_d.join(seg_file_name(33, "ts")), vec![0u8; 16]).expect("seg");
+        delete_tx_staging_in_partition(&part_d, 33);
+        n += 1;
+        assert!(
+            part_d.join(".schema").exists(),
+            "case D: nonzero sidecar kept"
+        );
+
+        // The surviving tree (cases B+C, A removed) verifies clean:
+        // this is the verify-data rc=0 assertion at unit level.
+        let reports = verify_data_dir(root).expect("verify walk");
+        n += 1;
+        assert!(!reports.is_empty(), "verify walk examined partitions");
+        for (path, report) in &reports {
+            assert!(
+                report.corruption().is_none(),
+                "case A-C tree must verify clean, corruption at {}",
+                path.display()
+            );
+        }
+        eprintln!("orphan skeleton cases examined: N={n}");
     }
 
     // --- Storage-audit regression tests (F-05/F-06/F-10/F-11) ---

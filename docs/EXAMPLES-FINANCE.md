@@ -1,31 +1,36 @@
-# Finance examples — 30 verified queries
+# Finance examples — 37 verified queries
 
-Every query below runs against a synthetic tick dataset (50 symbols,
-20 trading days, 58,389 trades at the correctness scale) and the expected
-results were checked row-for-row against an independent pandas oracle.
+Every query below runs against the small dataset created by the setup
+statements at the top of §1 (run that block first, uncommented, then run
+the remaining blocks in order). The setup creates six tables on an empty
+database:
+
+- `trades(ts, sym, px, qty, venue, side)` — 4 rows
+- `quotes(ts, sym, bid, ask, bsz, asz)` — 3 rows
+- `orders(ts, order_id, sym, side, venue, qty, px)` — 2 rows
+- `fills(ts, order_id, px, qty)` — 3 rows
+- `calendar(ts, is_open)` — 3 rows
+- `corp_actions(ts, sym, kind, factor)` — 2 rows
 
 Conventions: timestamps are UTC wall-clock (`TIMESTAMP`); the trading
 session is 09:30–16:00 `America/New_York`, i.e. 14:30–21:00 UTC in EST and
-13:30–20:00 UTC in EDT. Tables: `trades(ts, sym, px, qty, venue, side)`,
-`quotes(ts, sym, bid, ask, bsz, asz)`, `orders(...)`, `fills(...)`,
-`symbols(ts, sym, sector, base_px)`, `calendar(ts, is_open)`,
-`corp_actions(ts, sym, kind, factor)`, pre-built `bars_1s`/`bars_1m`.
+13:30–20:00 UTC in EDT.
 
 ## 1. Per-symbol aggregates
 
 ```sql
--- setup: CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, venue SYMBOL, side SYMBOL);
--- setup: INSERT INTO trades VALUES ('2026-03-02 14:30:00','AAPL',100.0,10,'XNAS','B'), ('2026-03-02 14:31:00','AAPL',101.0,20,'XNAS','S'), ('2026-03-02 14:30:00','MSFT',200.0,5,'XNYS','B'), ('2026-03-06 14:30:00','AAPL',110.0,7,'XNAS','B');
--- setup: CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE, ask DOUBLE, bsz LONG, asz LONG);
--- setup: INSERT INTO quotes VALUES ('2026-03-02 14:29:30','AAPL',99.0,99.5,100,200), ('2026-03-02 14:31:30','AAPL',100.5,101.0,50,60), ('2026-03-02 14:30:30','MSFT',199.0,199.5,10,10);
--- setup: CREATE TABLE orders (ts TIMESTAMP, order_id LONG, sym SYMBOL, side SYMBOL, venue SYMBOL, qty LONG, px DOUBLE);
--- setup: INSERT INTO orders VALUES ('2026-03-02 14:30:00',1,'AAPL','B','XNAS',100,100.0), ('2026-03-02 14:30:10',2,'AAPL','S','XNYS',50,101.0);
--- setup: CREATE TABLE fills (ts TIMESTAMP, order_id LONG, px DOUBLE, qty LONG);
--- setup: INSERT INTO fills VALUES ('2026-03-02 14:30:05',1,100.0,40), ('2026-03-02 14:30:20',1,100.2,60), ('2026-03-02 14:30:15',2,101.0,50);
--- setup: CREATE TABLE calendar (ts TIMESTAMP, is_open BOOLEAN);
--- setup: INSERT INTO calendar VALUES ('2026-03-02', true), ('2026-03-07', false), ('2026-03-09', true);
--- setup: CREATE TABLE corp_actions (ts TIMESTAMP, sym SYMBOL, kind SYMBOL, factor DOUBLE);
--- setup: INSERT INTO corp_actions VALUES ('2026-03-02','AAPL','SPLIT',2.0), ('2026-03-03','MSFT','SPLIT',3.0);
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, venue SYMBOL, side SYMBOL);
+INSERT INTO trades VALUES ('2026-03-02 14:30:00','AAPL',100.0,10,'XNAS','B'), ('2026-03-02 14:31:00','AAPL',101.0,20,'XNAS','S'), ('2026-03-02 14:30:00','MSFT',200.0,5,'XNYS','B'), ('2026-03-06 14:30:00','AAPL',110.0,7,'XNAS','B');
+CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE, ask DOUBLE, bsz LONG, asz LONG);
+INSERT INTO quotes VALUES ('2026-03-02 14:29:30','AAPL',99.0,99.5,100,200), ('2026-03-02 14:31:30','AAPL',100.5,101.0,50,60), ('2026-03-02 14:30:30','MSFT',199.0,199.5,10,10);
+CREATE TABLE orders (ts TIMESTAMP, order_id LONG, sym SYMBOL, side SYMBOL, venue SYMBOL, qty LONG, px DOUBLE);
+INSERT INTO orders VALUES ('2026-03-02 14:30:00',1,'AAPL','B','XNAS',100,100.0), ('2026-03-02 14:30:10',2,'AAPL','S','XNYS',50,101.0);
+CREATE TABLE fills (ts TIMESTAMP, order_id LONG, px DOUBLE, qty LONG);
+INSERT INTO fills VALUES ('2026-03-02 14:30:05',1,100.0,40), ('2026-03-02 14:30:20',1,100.2,60), ('2026-03-02 14:30:15',2,101.0,50);
+CREATE TABLE calendar (ts TIMESTAMP, is_open BOOLEAN);
+INSERT INTO calendar VALUES ('2026-03-02', true), ('2026-03-07', false), ('2026-03-09', true);
+CREATE TABLE corp_actions (ts TIMESTAMP, sym SYMBOL, kind SYMBOL, factor DOUBLE);
+INSERT INTO corp_actions VALUES ('2026-03-02','AAPL','SPLIT',2.0), ('2026-03-03','MSFT','SPLIT',3.0);
 -- trade count and volume per symbol
 SELECT sym, count(*), sum(qty) FROM trades GROUP BY sym ORDER BY sym;
 
@@ -228,7 +233,7 @@ SELECT sym, exp(sum(ln(factor))) FROM corp_actions
 WHERE kind = 'SPLIT' GROUP BY sym ORDER BY sym;
 ```
 
-## Also verified (not in the 30 above)
+## Also verified (not in the 37 above)
 
 `percentile_disc`, `covar_samp`, `weighted_sum`, `FILL(0)`,
 `ALIGN TO FIRST OBSERVATION`, `LT JOIN`, window-join `FIRST(...)`,
