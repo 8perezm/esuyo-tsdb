@@ -94,10 +94,51 @@ pub fn partition_dir_has_rows(partition_root: &Path) -> bool {
 /// the empty-date SEAL skeleton carries `CURRENT`/`.attrs`/`.layout`
 /// and zero-length column files; a partition holding data without
 /// `.schema` must never be guessed away).
+/// Whether any `.seg-*`, `.copy-tmp-*` or `.alter-tmp-*` staging
+/// entry exists at the top level of the partition root or its live
+/// generation directory (#331, decision 2): live or dead COPY/ALTER
+/// staging is in-flight work (or the #303 boot sweep's job), never
+/// "empty", and never removed by ALTER publish. Top-level scan
+/// only — staging always lands at those two levels.
+pub(crate) fn partition_has_staging_entries(partition_root: &Path) -> bool {
+    partition_has_staging_entries_excluding(partition_root, None)
+}
+
+/// [`partition_has_staging_entries`] ignoring one entry name at the
+/// partition root: ALTER publish passes its own prebuild tmp dir
+/// (`.alter-tmp-<txid>`) so the build artifact of the very publish
+/// being decided does not masquerade as foreign staging (#331).
+pub(crate) fn partition_has_staging_entries_excluding(
+    partition_root: &Path,
+    exclude_name: Option<&str>,
+) -> bool {
+    let has_staging = |dir: &Path, is_root: bool| -> bool {
+        fs::read_dir(dir).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                let binding = e.file_name();
+                let name = binding.to_string_lossy();
+                if is_root && Some(name.as_ref()) == exclude_name {
+                    return false;
+                }
+                name.starts_with(".seg-")
+                    || name.starts_with(".copy-tmp-")
+                    || name.starts_with(".alter-tmp-")
+            })
+        })
+    };
+    has_staging(partition_root, true) || has_staging(&resolve_storage_dir(partition_root), false)
+}
+
 pub(crate) fn schema_less_partition_is_provably_empty(partition_root: &Path) -> bool {
     // A present, non-empty `.schema` is not schema-less at all.
     let schema_path = partition_root.join(".schema");
     if fs::metadata(&schema_path).is_ok_and(|m| m.len() > 0) {
+        return false;
+    }
+    // #331 decision 2: any staging entry (in-flight segment COPY,
+    // half-built ALTER publish) means not provably empty — the
+    // dot-prefix skip below must never classify staged rows away.
+    if partition_has_staging_entries(partition_root) {
         return false;
     }
     if partition_root.join(DELETED_POINTER_FILE).exists()
@@ -6390,6 +6431,30 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                                 part_root.display()
                             )],
                             meta_warns: Vec::new(),
+                        },
+                    ));
+                } else if partition_has_staging_entries(&part_root) {
+                    // #331 decision 4: staging-only (`.seg-*` COPY
+                    // staging, no `.schema`, no live column files) is
+                    // a partition awaiting COPY commit / #303 boot
+                    // recovery — reported loudly as pending, never
+                    // corrupt and never silent. `meta_warns` prints
+                    // without affecting the exit code.
+                    out.push((
+                        part_root.clone(),
+                        PartitionChecksumReport {
+                            storage,
+                            sidecar: ChecksumsSidecarState::Absent,
+                            columns: Vec::new(),
+                            length_issues: Vec::new(),
+                            compressed: true,
+                            wal_issues: Vec::new(),
+                            meta_issues: Vec::new(),
+                            meta_warns: vec![format!(
+                                "pending COPY recovery: partition {} holds only staging \
+                                 entries (.seg-*/.copy-tmp-*/.alter-tmp-*) and no .schema",
+                                part_root.display()
+                            )],
                         },
                     ));
                 }

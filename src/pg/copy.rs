@@ -905,6 +905,15 @@ pub(crate) struct CopyInState {
     /// already typed (kind == target kind), so the loop is skipped
     /// wholesale instead of variant-matching every field per row.
     preparse_tstz_text: bool,
+    /// Session key of the RowExclusive table lock this COPY holds
+    /// (#331 decision 1): a landing (non-staged) COPY takes the same
+    /// RowExclusive lock an autocommit INSERT takes, so a concurrent
+    /// ALTER's AccessExclusive waits for the COPY to commit/abort
+    /// instead of meeting schema-less `.seg-*` staging mid-publish.
+    /// `None` when staged in an explicit block (nothing lands on
+    /// disk during streaming) or when the session already held the
+    /// lock (`preexisting` — not ours to release).
+    copy_lock_sid: Option<u64>,
 }
 
 use std::sync::Arc;
@@ -1057,7 +1066,42 @@ impl CopyInState {
         // query-memory limit (session SET folded over the server
         // flag); it bounds the COPY's retained UNIQUE key set
         // (MED-1) since the data path runs with no statement guard.
-        let tx = CopyTxState::new(&engine, &handle, memory_limit.or(stage_limit))?;
+        // #331 decision 1: a landing COPY holds the table's
+        // RowExclusive lock (the lock an autocommit INSERT takes)
+        // for the whole stream, taken BEFORE the tx begins so no
+        // window exists where staging lands without the fence. The
+        // wait is bounded by the statement token / `lock_timeout`
+        // (55P03) inside `acquire_current_lock`. Staged (explicit
+        // block) COPYs land nothing during streaming and skip it,
+        // exactly like in-block INSERTs. Acquired on the handler
+        // thread, where the session is entered, so the captured
+        // session key is the real one on every release path.
+        let copy_lock_sid = if stage_session.is_none() {
+            let sid = crate::sql::locks::current_lock_key();
+            match engine.acquire_current_lock(
+                handle.name(),
+                crate::sql::locks::LockMode::RowExclusive,
+                crate::sql::locks::LockWait::Wait,
+                Some(&cancel_token),
+            ) {
+                // `preexisting`: the session already held a lock on
+                // this table — not ours to release at COPY end.
+                Ok(crate::sql::locks::AcquireOutcome::Granted { preexisting: false }) => Some(sid),
+                Ok(_) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let tx = match CopyTxState::new(&engine, &handle, memory_limit.or(stage_limit)) {
+            Ok(tx) => tx,
+            Err(e) => {
+                if let Some(sid) = copy_lock_sid {
+                    engine.lock_manager().release(sid, handle.name());
+                }
+                return Err(e);
+            }
+        };
         let parser = match spec.format {
             CopyFormat::Text => CopyParser::Text(TextParser {
                 pending: Vec::new(),
@@ -1108,6 +1152,7 @@ impl CopyInState {
             zone: None,
             tstz_def_count,
             preparse_tstz_text,
+            copy_lock_sid,
         })
     }
 
@@ -1116,6 +1161,15 @@ impl CopyInState {
     pub(crate) fn abort_tx(&mut self) {
         if let Some(tx) = &mut self.tx {
             tx.abort(&self.engine, &self.handle);
+        }
+    }
+
+    /// Release the RowExclusive table lock taken in `new` (#331),
+    /// idempotent: finish (every path), Drop, and the `new` error
+    /// path all funnel here via the taken session key.
+    fn release_copy_lock(&mut self) {
+        if let Some(sid) = self.copy_lock_sid.take() {
+            self.engine.lock_manager().release(sid, self.handle.name());
         }
     }
 
@@ -1347,6 +1401,10 @@ impl CopyInState {
                 self.flush_ns as f64 / 1e6,
             );
         }
+        // Every finish path (commit, abort, parse/cancel failure)
+        // ends the COPY's hold on the table: a waiting ALTER's
+        // AccessExclusive acquisition proceeds from here (#331).
+        self.release_copy_lock();
         self.committed_rows
     }
 }
@@ -1361,6 +1419,7 @@ impl Drop for CopyInState {
         if let Some(tx) = &mut self.tx {
             tx.abort_on_drop(&self.engine, &self.handle);
         }
+        self.release_copy_lock();
     }
 }
 

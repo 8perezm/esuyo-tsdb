@@ -324,6 +324,75 @@ fn defensive_boot_and_alter_skip_empty_schema_less() {
 }
 
 // ---------------------------------------------------------------------------
+// #331: staging entries mean "not provably empty" — ALTER skips and
+// preserves them; verify-data flags the shape corrupt only when a
+// CURRENT/column files are also present without `.schema`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mid_copy_staging_preserved_by_alter_and_flagged_by_verify() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Engine::open(&root).expect("open");
+    seed(&engine);
+
+    // The review's fabricated mid-COPY shape: root-level segment
+    // staging + a copy tmp dir beside an empty CURRENT generation,
+    // no `.schema` (the #303 land shape for a new date).
+    let part = fabricate_empty_skeleton(&root, "2026.04.20");
+    fs::write(part.join(".seg-999--ts"), b"staged-ts").expect(".seg ts");
+    fs::write(part.join(".seg-999--k"), b"staged-k").expect(".seg k");
+    fs::create_dir_all(part.join(".copy-tmp-999")).expect(".copy-tmp dir");
+
+    // ALTER must skip+preserve (never delete staging, never poison).
+    ok(&engine, "ALTER TABLE t1 ADD COLUMN extra LONG DEFAULT 7");
+    assert!(
+        part.join(".seg-999--ts").is_file(),
+        "ALTER must never remove .seg-* staging"
+    );
+    assert!(
+        part.join(".copy-tmp-999").is_dir(),
+        "ALTER must never remove .copy-tmp-*"
+    );
+    assert_eq!(count(&engine), 2);
+    assert_eq!(scalar(&engine, "SELECT SUM(extra) FROM t1"), "14");
+    drop(engine);
+
+    // verify-data: CURRENT + staging but no `.schema` is corrupt.
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify mid-copy shape");
+    let flagged = reports
+        .iter()
+        .find(|(p, _)| p.ends_with("2026.04.20/t1"))
+        .expect("mid-copy shape reported");
+    assert!(!flagged.1.is_clean(), "CURRENT without .schema is corrupt");
+    assert!(
+        flagged.1.meta_issues.iter().any(|i| i.contains(".schema")),
+        "issue must name .schema: {:?}",
+        flagged.1.meta_issues
+    );
+
+    // Staging-only (no CURRENT, no live columns): pending, not corrupt.
+    let seg_part = root.join("2026.04.21").join("t1");
+    fs::create_dir_all(&seg_part).expect("seg-only dir");
+    fs::write(seg_part.join(".seg-42--ts"), b"x").expect(".seg file");
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify staging-only");
+    let pending = reports
+        .iter()
+        .find(|(p, _)| p.ends_with("2026.04.21/t1"))
+        .expect("staging-only reported as pending");
+    assert!(
+        pending
+            .1
+            .meta_warns
+            .iter()
+            .any(|w| w.contains("pending COPY recovery")),
+        "staging-only must be pending COPY recovery: {:?}",
+        pending.1.meta_warns
+    );
+    assert!(pending.1.is_clean(), "staging-only is not corrupt");
+}
+
+// ---------------------------------------------------------------------------
 // verify-data: schema-less partition with CURRENT/column files is corrupt
 // ---------------------------------------------------------------------------
 
@@ -383,15 +452,35 @@ fn verify_data_flags_schema_less_partition() {
         !reports.iter().any(|(p, _)| p.ends_with("2026.04.06/t1")),
         "descriptor-only dir must stay unreported"
     );
-    // #303 shape: a directory holding only `.seg-*` staging files
-    // (uncommitted COPY land) without `.schema` must NOT be flagged.
+    // #303/#331 shape: a directory holding only `.seg-*` staging
+    // files (uncommitted COPY land) without `.schema` is reported
+    // as pending COPY recovery (WARN, not corrupt, rc unaffected) —
+    // never silent, never an error.
     let seg_only = root.join("2026.04.05").join("t1");
     fs::create_dir_all(&seg_only).expect("seg-only dir");
     fs::write(seg_only.join(".seg-1-ts"), b"staged").expect(".seg file");
     let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify seg-only");
+    let pending = reports
+        .iter()
+        .find(|(p, _)| p.ends_with("2026.04.05/t1"))
+        .expect(".seg-*-only staging dir must be reported as pending");
     assert!(
-        !reports.iter().any(|(p, _)| p.ends_with("2026.04.05/t1")),
-        ".seg-*-only staging dir must stay unreported (#303)"
+        pending.1.meta_issues.is_empty(),
+        "staging-only is not corrupt: {:?}",
+        pending.1.meta_issues
+    );
+    assert!(
+        pending
+            .1
+            .meta_warns
+            .iter()
+            .any(|w| w.contains("pending COPY recovery")),
+        "staging-only must print pending COPY recovery: {:?}",
+        pending.1.meta_warns
+    );
+    assert!(
+        pending.1.is_clean(),
+        "pending COPY recovery is not corruption"
     );
     eprintln!(
         "verify-data schema-less cases examined: N={}",
