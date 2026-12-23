@@ -1288,6 +1288,34 @@ fn interp_decimal_oracle(a: &Decimal, b: &Decimal, step: i128, total: i128) -> O
     Some(a.add(&delta).ok()?.round(s))
 }
 
+/// #312 oracle form: integer `Numeric` anchors interpolate
+/// truncated toward zero to scale 0 (mirrors the engine helper).
+fn interp_decimal_trunc_oracle(
+    a: &Decimal,
+    b: &Decimal,
+    step: i128,
+    total: i128,
+) -> Option<Decimal> {
+    let s = a.scale().max(b.scale());
+    if let (Some(ai), Some(bi)) = (a.coeff_i128_at_scale(s), b.coeff_i128_at_scale(s)) {
+        if total <= 0 {
+            return Some(a.trunc(0));
+        }
+        let num = ai
+            .checked_mul(total - step)?
+            .checked_add(bi.checked_mul(step)?)?;
+        return Some(Decimal::from_coeff16(num / total, s).trunc(0));
+    }
+    let delta = b
+        .sub(a)
+        .ok()?
+        .mul(&Decimal::from_i128(step))
+        .ok()?
+        .div(&Decimal::from_i128(total))
+        .ok()?;
+    Some(a.add(&delta).ok()?.trunc(0))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FillKind {
     Null,
@@ -1328,8 +1356,11 @@ fn linear_fill_values(
                     let step = (i128::from(bucket) - i128::from(*pb)) / i128::from(interval);
                     let total = (i128::from(*nb) - i128::from(*pb)) / i128::from(interval);
                     match (pvv, nvv) {
+                        // #312: sum(qty) is the only Numeric column
+                        // here and it is an integer aggregate:
+                        // truncate toward zero to scale 0.
                         (Value::Numeric(a), Value::Numeric(b)) => {
-                            interp_decimal_oracle(a, b, step, total)
+                            interp_decimal_trunc_oracle(a, b, step, total)
                                 .map(Value::Numeric)
                                 .unwrap_or_else(|| pvv.clone())
                         }
@@ -1349,9 +1380,10 @@ fn linear_fill_values(
                         (Value::Numeric(a), Value::Float(b)) => {
                             Value::Float(a.to_f64() + (b - a.to_f64()) * step as f64 / total as f64)
                         }
-                        // W1: integral columns interpolate in float.
-                        (Value::Long(a), Value::Long(b)) => Value::Float(
-                            *a as f64 + (*b as f64 - *a as f64) * step as f64 / total as f64,
+                        // #312: integral columns (counts) stay
+                        // integer; interpolate truncated toward zero.
+                        (Value::Long(a), Value::Long(b)) => Value::Long(
+                            ((*a as i128 * (total - step) + *b as i128 * step) / total) as i64,
                         ),
                         (Value::Float(a), Value::Float(b)) => {
                             Value::Float(a + (b - a) * step as f64 / total as f64)
@@ -1410,8 +1442,9 @@ fn fill_values(
             .map(|(i, pv)| {
                 let nv = next.get(i).cloned().unwrap_or(Value::Null);
                 match (pv, &nv) {
-                    (Value::Long(a), Value::Long(b)) => Value::Float(
-                        *a as f64 + (*b as f64 - *a as f64) * step as f64 / total as f64,
+                    // #312: counts truncate toward zero.
+                    (Value::Long(a), Value::Long(b)) => Value::Long(
+                        ((*a as i128 * (total - step) + *b as i128 * step) / total) as i64,
                     ),
                     (Value::Float(a), Value::Float(b)) => {
                         Value::Float(a + (b - a) * step as f64 / total as f64)
@@ -1467,19 +1500,10 @@ fn template_sample_fill(ds: &Dataset, rng: &mut Rng) -> Query {
     for (sym_keys, mut grows) in per_key {
         let sym = text_of(sym_keys.first().unwrap_or(&Value::Null));
         grows.sort_by_key(|(b, _)| *b);
-        // W1: under LINEAR the count / integer-sum columns are
-        // float8 in the engine, observed rows included.
-        if kind == FillKind::Linear {
-            for (_, vals) in &mut grows {
-                for v in vals.iter_mut() {
-                    match v {
-                        Value::Long(x) => *v = Value::Float(*x as f64),
-                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        // #312: under LINEAR the count / integer-sum columns keep
+        // their integer types, observed rows included; only the
+        // interpolated values truncate toward zero (in
+        // `linear_fill_values`).
         // LINEAR anchors (engine semantics, see README): per
         // aggregate column, observed numeric non-NULL values; a
         // NULL aggregate is "no measurement" and is skipped as an
@@ -3933,16 +3957,18 @@ fn fill_linear_null_endpoint() {
         let aaa = Value::Text("AAA".to_string());
         let bbb = Value::Text("BBB".to_string());
         let iv = |x: f64| Value::Float(x);
-        // W1: count/sum-of-bigint columns are float8 under
-        // FILL(LINEAR) (sum(qty) is exact numeric outside a LINEAR
-        // fill, §11.4).
+        let lg = |x: i64| Value::Long(x);
+        let dv = |x: i64| Value::Numeric(Decimal::from_i64(x));
+        // #312: count columns stay int8 and sum(qty) stays exact
+        // numeric under FILL(LINEAR); interpolated integer values
+        // truncate toward zero (the 0.5 count midpoints render 0).
         let expected: Vec<Vec<Value>> = vec![
             vec![
                 t(0),
                 aaa.clone(),
-                iv(1.0),
-                iv(1.0),
-                iv(1.0),
+                lg(1),
+                lg(1),
+                dv(1),
                 iv(10.0),
                 iv(10.0),
                 iv(10.0),
@@ -3950,9 +3976,9 @@ fn fill_linear_null_endpoint() {
             vec![
                 t(0),
                 bbb.clone(),
-                iv(1.0),
-                iv(0.0),
-                iv(2.0),
+                lg(1),
+                lg(0),
+                dv(2),
                 Value::Null,
                 Value::Null,
                 Value::Null,
@@ -3960,34 +3986,35 @@ fn fill_linear_null_endpoint() {
             vec![
                 t(15),
                 aaa.clone(),
-                iv(1.0),
-                iv(0.0),
-                iv(1.0),
+                lg(1),
+                lg(0),
+                dv(1),
                 Value::Null,
                 Value::Null,
                 Value::Null,
             ],
             // BBB 09:15: only a next anchor (20.0 at 09:30) -> constant.
-            // count(px) interpolates 0 (09:00) -> 1 (09:30) as 0.5.
+            // count(px) interpolates 0 (09:00) -> 1 (09:30): 0.5
+            // truncates toward zero to 0.
             vec![
                 t(15),
                 bbb.clone(),
-                iv(1.0),
-                iv(0.5),
-                iv(2.0),
+                lg(1),
+                lg(0),
+                dv(2),
                 iv(20.0),
                 iv(20.0),
                 iv(20.0),
             ],
             // AAA 09:30: avg interpolates 09:00(10) -> 09:45(40)
             // skipping the NULL 09:15 bucket: 10 + 30*2/3 = 30.
-            // count(px) interpolates 09:15(0) -> 09:45(1) as 0.5.
+            // count(px) interpolates 09:15(0) -> 09:45(1): 0.5 -> 0.
             vec![
                 t(30),
                 aaa.clone(),
-                iv(1.0),
-                iv(0.5),
-                iv(1.0),
+                lg(1),
+                lg(0),
+                dv(1),
                 iv(30.0),
                 iv(30.0),
                 iv(30.0),
@@ -3995,9 +4022,9 @@ fn fill_linear_null_endpoint() {
             vec![
                 t(30),
                 bbb.clone(),
-                iv(1.0),
-                iv(1.0),
-                iv(2.0),
+                lg(1),
+                lg(1),
+                dv(2),
                 iv(20.0),
                 iv(20.0),
                 iv(20.0),
@@ -4005,9 +4032,9 @@ fn fill_linear_null_endpoint() {
             vec![
                 t(45),
                 aaa,
-                iv(1.0),
-                iv(1.0),
-                iv(1.0),
+                lg(1),
+                lg(1),
+                dv(1),
                 iv(40.0),
                 iv(40.0),
                 iv(40.0),
@@ -4021,11 +4048,12 @@ fn fill_linear_null_endpoint() {
     }
 }
 
-/// W1 regression: LINEAR interpolation of integral aggregates is
-/// fractional (counts 1 -> 2 pass through 1.5) and mirror-image gaps
-/// agree. The columns come back float8, observed rows included.
+/// #312 regression: LINEAR interpolation of integral aggregates
+/// truncates toward zero (the 1 -> 2 count midpoint 1.5 renders 1,
+/// in both mirror directions) and the columns keep their plain
+/// result types, observed rows included.
 #[test]
-fn fill_linear_count_interpolates_fractional() {
+fn fill_linear_count_truncates_toward_zero() {
     let mk = |min: i64, sym: &str, qty: i64, id: i64| Row {
         ts: day_start(0) + (9 * 3600 + min * 60) * NS_SEC,
         sym: Some(sym.to_string()),
@@ -4058,21 +4086,23 @@ fn fill_linear_count_interpolates_fractional() {
     let t = |min: i64| Value::Timestamp(day_start(0) + (9 * 3600 + min * 60) * NS_SEC);
     let aaa = Value::Text("AAA".to_string());
     let bbb = Value::Text("BBB".to_string());
-    let iv = |x: f64| Value::Float(x);
+    let lg = |x: i64| Value::Long(x);
+    let dv = |x: i64| Value::Numeric(Decimal::from_i64(x));
     let expected: Vec<Vec<Value>> = vec![
-        // AAA: count 1 -> 2, sum 1 -> 4; midpoint 1.5 / 2.5.
-        vec![t(0), aaa.clone(), iv(1.0), iv(1.0)],
-        vec![t(0), bbb.clone(), iv(2.0), iv(4.0)],
-        // BBB mirror gap: count 2 -> 1 also passes through 1.5
-        // (integer rounding used to render the two gaps as 2 and 1).
-        vec![t(15), aaa.clone(), iv(1.5), iv(2.5)],
-        vec![t(15), bbb.clone(), iv(1.5), iv(3.0)],
-        vec![t(30), aaa, iv(2.0), iv(4.0)],
-        vec![t(30), bbb, iv(1.0), iv(2.0)],
+        // AAA: count 1 -> 2, sum 1 -> 4; midpoints 1.5 / 2.5
+        // truncate toward zero to 1 / 2.
+        vec![t(0), aaa.clone(), lg(1), dv(1)],
+        vec![t(0), bbb.clone(), lg(2), dv(4)],
+        // BBB mirror gap: count 2 -> 1 midpoint 1.5 also renders 1;
+        // sum 4 -> 2 midpoint is exactly 3.
+        vec![t(15), aaa.clone(), lg(1), dv(2)],
+        vec![t(15), bbb.clone(), lg(1), dv(3)],
+        vec![t(30), aaa, lg(2), dv(4)],
+        vec![t(30), bbb, lg(1), dv(2)],
     ];
     assert!(
         rows_eq(&rows, &expected),
-        "W1 fractional LINEAR mismatch:\n{rows:?}\nvs\n{expected:?}"
+        "#312 truncated LINEAR mismatch:\n{rows:?}\nvs\n{expected:?}"
     );
     // Without LINEAR the same columns stay integral.
     let plain = run_query(

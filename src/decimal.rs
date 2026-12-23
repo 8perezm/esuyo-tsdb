@@ -577,6 +577,62 @@ impl Decimal {
             Decimal::NegInf => return "-Infinity".to_string(),
             _ => {}
         }
+        // Fast path (#312 round 2 speed): Small/Wide coefficients
+        // whose arithmetic scale does not exceed the display scale
+        // render straight from the coefficient magnitude — no limb
+        // vectors. Rendering mirrors the general path below.
+        let fast = match self {
+            Decimal::Small {
+                coeff,
+                scale,
+                dscale,
+            } => Some((*coeff < 0, coeff.unsigned_abs() as u128, *scale, *dscale)),
+            Decimal::Wide {
+                coeff,
+                scale,
+                dscale,
+            } => Some((*coeff < 0, coeff.unsigned_abs(), *scale, *dscale)),
+            _ => None,
+        };
+        if let Some((neg, mag, scale, dscale)) = fast {
+            let dsc = i64::from(dscale).max(0);
+            if i64::from(scale) <= dsc && dsc <= 38 && scale >= -38 {
+                if mag == 0 {
+                    let mut out = String::from("0");
+                    if dsc > 0 {
+                        out.push('.');
+                        out.extend(std::iter::repeat_n('0', dsc as usize));
+                    }
+                    return out;
+                }
+                let digits = mag.to_string();
+                let pad = (dsc - i64::from(scale)) as usize;
+                let int_len = digits.len() as i64 - i64::from(scale);
+                let mut out = String::with_capacity(digits.len() + dsc as usize + 2);
+                if neg {
+                    out.push('-');
+                }
+                if int_len <= 0 {
+                    out.push('0');
+                } else if (int_len as usize) <= digits.len() {
+                    out.push_str(&digits[..int_len as usize]);
+                } else {
+                    out.push_str(&digits);
+                    out.extend(std::iter::repeat_n('0', int_len as usize - digits.len()));
+                }
+                if dsc > 0 {
+                    out.push('.');
+                    if int_len < 0 {
+                        out.extend(std::iter::repeat_n('0', (-int_len) as usize));
+                        out.push_str(&digits);
+                    } else if (int_len as usize) < digits.len() {
+                        out.push_str(&digits[int_len as usize..]);
+                    }
+                    out.extend(std::iter::repeat_n('0', pad));
+                }
+                return out;
+            }
+        }
         let p = self.parts();
         let dscale = i64::from(p.dscale).max(0) as usize;
         let digits = mag_digit_bytes(&p.mag); // ASCII, no leading zeros (empty = 0)
