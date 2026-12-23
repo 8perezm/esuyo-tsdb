@@ -23,7 +23,7 @@ development material is not kept here.
    [KDB-PARITY.md](KDB-PARITY.md) — if you think in q: how familiar tasks
    map to SQL here, and a capability-by-capability parity statement
    (what works, what does not).
-6. [EXAMPLES-FINANCE.md](EXAMPLES-FINANCE.md) — 30 verified finance
+6. [EXAMPLES-FINANCE.md](EXAMPLES-FINANCE.md) — 37 verified finance
    queries (VWAP, bars, as-of and window joins) you can adapt.
 
 ## Operate and secure

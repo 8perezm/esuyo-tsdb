@@ -677,6 +677,25 @@ struct RaftMeta {
     /// the local data files actually are that snapshot.
     #[serde(default)]
     snapshot_installed: Option<LogId<u64>>,
+    /// #304: SHA-256 hex digest over every byte of the persisted
+    /// snapshot package file built by THIS node, recorded in the
+    /// same durable meta write that records `snapshot` (the
+    /// snapshot's last log id). The restarted-leader fast path
+    /// serves a persisted package only when this digest AND
+    /// `snapshot_pkg_last_log_id` AND the package file name
+    /// (`snapshot_pkg_id`) all match the recorded identity exactly;
+    /// seq/filename/CRC agreement alone is never trusted, so a
+    /// CRC-valid package from another cluster (or a renamed,
+    /// truncated or bit-flipped copy) is ignored, never served.
+    #[serde(default)]
+    snapshot_pkg_digest: Option<String>,
+    /// #304: the `last_log_id` the digest above was recorded for.
+    #[serde(default)]
+    snapshot_pkg_last_log_id: Option<LogId<u64>>,
+    /// #304: the snapshot id of the persisted package, i.e. the
+    /// file stem of `<root>/.snapshots/<snapshot_pkg_id>.pkg`.
+    #[serde(default)]
+    snapshot_pkg_id: Option<String>,
     /// Damaged-log fence: set by startup reconciliation when the
     /// local WAL/state combination is irreconcilable (see
     /// `reconcile_damaged_log_at_startup`). A fenced node boots
@@ -2128,6 +2147,11 @@ pub struct RaftSM {
     /// Single-flight build slot (#281), shared with every
     /// `SnapshotBuilderImpl` this SM hands out.
     build_flight: SnapshotBuildFlight,
+    /// #304 cluster identity tag (see `cluster_tag_for_secret`):
+    /// stamped into built package manifests and required by the
+    /// persisted-package fast path. Set once at node start from
+    /// the configured cluster secret; `None` when no secret mode.
+    cluster_tag: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -2191,7 +2215,14 @@ impl RaftSM {
             snapshot_settle_cooldown: Arc::new(Mutex::new(SnapshotSettleCooldown::default())),
             snapshot_demand: Arc::new(AtomicBool::new(false)),
             build_flight: new_snapshot_build_flight(),
+            cluster_tag: None,
         }
+    }
+
+    /// #304: install the cluster identity tag derived from the
+    /// configured cluster secret (called once at node start).
+    fn set_cluster_tag(&mut self, tag: Option<String>) {
+        self.cluster_tag = tag;
     }
 
     /// The shared follower-demand flag (see the field): the runtime
@@ -2398,6 +2429,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             snapshot_demand: Arc::clone(&self.snapshot_demand),
             faults: Arc::clone(&self.faults),
             build_flight: Arc::clone(&self.build_flight),
+            cluster_tag: self.cluster_tag.clone(),
         }
     }
 
@@ -2477,6 +2509,16 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 // lift the fence: the leader may have committed past
                 // the snapshot (see `fence_can_lift`).
                 m.snapshot_installed = purged;
+                // #304: the installed package was built by the
+                // leader, not by this node, so any package
+                // identity this node recorded for an older local
+                // build no longer names the installed snapshot's
+                // last_log_id. Clear it (fail-closed): a future
+                // leader fast path on this node rebuilds until it
+                // builds and records a fresh identity of its own.
+                m.snapshot_pkg_digest = None;
+                m.snapshot_pkg_last_log_id = None;
+                m.snapshot_pkg_id = None;
             })
             .map_err(|e| {
                 StorageError::from_io_error(
@@ -2513,11 +2555,13 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         if let Some(root) = self.engine.root().map(|r| r.to_path_buf()) {
             let state = Arc::clone(&self.state);
             let meta = self.meta.snapshot();
-            let loaded =
-                tokio::task::spawn_blocking(move || load_persisted_snapshot(&state, &meta, &root))
-                    .await
-                    .ok()
-                    .flatten();
+            let cluster_tag = self.cluster_tag.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                load_persisted_snapshot(&state, &meta, &root, cluster_tag.as_deref())
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(snap) = loaded {
                 eprintln!(
                     "esuyo-server: raft snapshot serving persisted package {} \
@@ -2558,6 +2602,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             snapshot_demand: Arc::clone(&self.snapshot_demand),
             faults: Arc::clone(&self.faults),
             build_flight: Arc::clone(&self.build_flight),
+            cluster_tag: self.cluster_tag.clone(),
         };
         let mut attempt = 0u32;
         loop {
@@ -2606,6 +2651,8 @@ pub struct SnapshotBuilderImpl {
     /// every other builder instance: concurrent builds collapse to
     /// one execution and one shared result.
     build_flight: SnapshotBuildFlight,
+    /// #304 cluster identity tag stamped into the package manifest.
+    cluster_tag: Option<String>,
 }
 
 impl SnapshotBuilderImpl {
@@ -2675,6 +2722,7 @@ impl SnapshotBuilderImpl {
                 snapshot_demand: Arc::clone(&self.snapshot_demand),
                 faults: Arc::clone(&self.faults),
                 build_flight: Arc::clone(&self.build_flight),
+                cluster_tag: self.cluster_tag.clone(),
             };
             let flight = Arc::clone(&self.build_flight);
             let task_cell = Arc::clone(&cell);
@@ -2828,7 +2876,7 @@ impl SnapshotBuilderImpl {
         // snapshot dir is always cleaned up.
         let mut attempt = 0u32;
         let mut transient_attempts = 0u32;
-        let (manifest, pkg_data) = loop {
+        let (manifest, pkg_data, pkg_digest) = loop {
             attempt += 1;
             let nonce = net::random_nonce().map_err(|e| {
                 io_subject(
@@ -2859,25 +2907,37 @@ impl SnapshotBuilderImpl {
                 settle_bound: Some(settle_bound),
                 ..Default::default()
             };
-            let built: Result<(crate::repl::snapshot::SnapshotManifest, FileSnapshotData)> =
-                tokio::task::spawn_blocking(move || {
-                    let manifest = crate::repl::snapshot::create_snapshot_opts(
-                        &engine_retry,
-                        &state_retry,
-                        &dir_clone,
-                        &copy_opts,
-                    )?;
-                    let len = package_snapshot_file(&dir_clone, &manifest, &pkg_clone)?;
-                    Ok((manifest, FileSnapshotData::from_file(pkg_clone, len)))
-                })
-                .await
-                .map_err(|e| {
-                    io_subject(
-                        openraft::ErrorSubject::Snapshot(None),
-                        openraft::ErrorVerb::Write,
-                        format!("snapshot task failed: {e}"),
-                    )
-                })?;
+            let cluster_tag = self.cluster_tag.clone();
+            let built: Result<(
+                crate::repl::snapshot::SnapshotManifest,
+                FileSnapshotData,
+                String,
+            )> = tokio::task::spawn_blocking(move || {
+                let mut manifest = crate::repl::snapshot::create_snapshot_opts(
+                    &engine_retry,
+                    &state_retry,
+                    &dir_clone,
+                    &copy_opts,
+                )?;
+                // #304: stamp the cluster identity tag before
+                // packaging so it is covered by the manifest CRC
+                // and by the whole-package digest below.
+                manifest.cluster_tag = cluster_tag;
+                let (len, digest) = package_snapshot_file(&dir_clone, &manifest, &pkg_clone)?;
+                Ok((
+                    manifest,
+                    FileSnapshotData::from_file(pkg_clone, len),
+                    digest,
+                ))
+            })
+            .await
+            .map_err(|e| {
+                io_subject(
+                    openraft::ErrorSubject::Snapshot(None),
+                    openraft::ErrorVerb::Write,
+                    format!("snapshot task failed: {e}"),
+                )
+            })?;
             match built {
                 Ok(pair) => {
                     let _ = std::fs::remove_dir_all(&snap_dir);
@@ -2977,6 +3037,46 @@ impl SnapshotBuilderImpl {
                 hex_suffix(&snapshot_nonce)
             ),
         };
+        // Persist the package under its snapshot id (#281):
+        // `<root>/.snapshots/<snapshot_id>.pkg` is the file the
+        // startup sweep keeps and `get_current_snapshot`'s package
+        // path reloads after a restart. A failed rename keeps the
+        // transient name (the in-memory handle still works; the
+        // next build simply rebuilds on demand).
+        // #304: the rename happens BEFORE the durable meta write
+        // below, so the recorded package identity (digest +
+        // last_log_id + snapshot id, one write) only ever names a
+        // file that is already in place under its snapshot id.
+        let (pkg_data, pkg_named) = {
+            let named = root
+                .join(".snapshots")
+                .join(format!("{}.pkg", meta.snapshot_id));
+            let current = pkg_data.path().to_path_buf();
+            if named == current {
+                (pkg_data, true)
+            } else {
+                match std::fs::rename(&current, &named) {
+                    // #304: the renamed file is THE persisted
+                    // package the recorded identity names; its
+                    // handle must never unlink it on drop (cache
+                    // replacement would otherwise delete the
+                    // recorded package). Superseded persisted
+                    // packages are removed by the startup sweep.
+                    Ok(()) => (
+                        FileSnapshotData::from_persisted_file(named, pkg_data.len()),
+                        true,
+                    ),
+                    Err(e) => {
+                        eprintln!(
+                            "esuyo-server: raft snapshot package rename to \
+                             {} failed ({e}); keeping transient name (#281)",
+                            named.display()
+                        );
+                        (pkg_data, false)
+                    }
+                }
+            }
+        };
         if let Some(l) = last_log_id {
             // The snapshot's column files were flushed inside
             // `create_snapshot` at `manifest.seq`; persist that
@@ -2987,35 +3087,21 @@ impl SnapshotBuilderImpl {
             // to the coverage as a third.
             self.state.forget_synced();
             let _ = self.state.set_applied_persisted(manifest.seq);
-            let _ = self.meta.update(|m| m.snapshot = Some(l));
-        }
-        // Persist the package under its snapshot id (#281):
-        // `<root>/.snapshots/<snapshot_id>.pkg` is the file the
-        // startup sweep keeps and `get_current_snapshot`'s package
-        // path reloads after a restart. A failed rename keeps the
-        // transient name (the in-memory handle still works; the
-        // next build simply rebuilds on demand).
-        let pkg_data = {
-            let named = root
-                .join(".snapshots")
-                .join(format!("{}.pkg", meta.snapshot_id));
-            let current = pkg_data.path().to_path_buf();
-            if named == current {
-                pkg_data
-            } else {
-                match std::fs::rename(&current, &named) {
-                    Ok(()) => FileSnapshotData::from_file(named, pkg_data.len()),
-                    Err(e) => {
-                        eprintln!(
-                            "esuyo-server: raft snapshot package rename to \
-                             {} failed ({e}); keeping transient name (#281)",
-                            named.display()
-                        );
-                        pkg_data
-                    }
+            // #304: record the snapshot index AND the persisted
+            // package identity in the same durable write. When the
+            // rename failed the package is not at its snapshot id,
+            // so no identity is recorded for it (the previously
+            // recorded identity, if any, still names its own file).
+            let pkg_id = meta.snapshot_id.clone();
+            let _ = self.meta.update(|m| {
+                m.snapshot = Some(l);
+                if pkg_named {
+                    m.snapshot_pkg_digest = Some(pkg_digest.clone());
+                    m.snapshot_pkg_last_log_id = Some(l);
+                    m.snapshot_pkg_id = Some(pkg_id.clone());
                 }
-            }
-        };
+            });
+        }
         let snap = Snapshot {
             meta,
             snapshot: Box::new(pkg_data),
@@ -3038,6 +3124,90 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilderImpl {
 
 fn hex_suffix(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_full(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// #304: cluster identity tag stamped into every Raft snapshot
+/// package manifest: `HMAC-SHA256(cluster_secret,
+/// "esuyo-snapshot-cluster-tag-v1")` in hex. The secret itself
+/// never appears in the package; only a holder of the same secret
+/// can produce the tag, and a follower refuses any package whose
+/// tag differs from its own cluster's. `None` (no cluster secret
+/// configured, loopback-only mode) stamps no tag, and followers in
+/// the same mode expect none.
+fn cluster_tag_for_secret(secret: Option<&[u8]>) -> Option<String> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let secret = secret?;
+    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac accepts any key length");
+    mac.update(b"esuyo-snapshot-cluster-tag-v1");
+    Some(hex_full(&mac.finalize().into_bytes()))
+}
+
+/// #304: SHA-256 hex digest over a whole package file, streamed in
+/// bounded chunks (used on the persisted-package load path only,
+/// never on the transfer path).
+fn sha256_hex_of_file(path: &Path) -> std::result::Result<String, std::io::Error> {
+    use sha2::Digest as _;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; SNAPSHOT_IO_BUF];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_full(&hasher.finalize()))
+}
+
+/// #304: Ok iff the package at `path` carries exactly `expected`
+/// as its manifest cluster tag (both `None` in no-secret mode).
+/// Free function so the follower gate is unit-testable without a
+/// full `RaftRuntime`.
+fn package_cluster_tag_matches(
+    path: &Path,
+    expected: Option<&str>,
+) -> std::result::Result<(), String> {
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format!("open received snapshot package: {e}"))?;
+    let header = read_package_header(&mut f)
+        .map_err(|e| format!("read received snapshot package header: {e}"))?;
+    if header.manifest.cluster_tag.as_deref() != expected {
+        return Err(format!(
+            "snapshot package cluster tag mismatch (#304): package tag {:?} \
+             != this cluster tag {:?}; refusing install",
+            header.manifest.cluster_tag, expected
+        ));
+    }
+    Ok(())
+}
+
+/// #304: write-through hasher so the package digest is computed
+/// while the package is written — no second read pass over the
+/// bytes on the build path (on-wire snapshot speed unchanged apart
+/// from one SHA-256 update per write).
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: sha2::Sha256,
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest as _;
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 // Snapshot package v2 (snap1), streamed to/from a file:
@@ -3139,13 +3309,16 @@ fn read_package_file_header<R: Read>(f: &mut R) -> Result<(String, u64, u32)> {
 }
 
 /// Stream the staged snapshot tree in `dir` into one package file at
-/// `out_path`, returning the package length. Bounded memory: one
-/// 256 KiB buffer regardless of file sizes.
+/// `out_path`, returning `(package_length, sha256_hex_digest)` where
+/// the digest covers every byte written (computed by a hashing
+/// writer during the write, #304 — no second read pass). Bounded
+/// memory: one 256 KiB buffer regardless of file sizes.
 fn package_snapshot_file(
     dir: &Path,
     manifest: &crate::repl::snapshot::SnapshotManifest,
     out_path: &Path,
-) -> Result<u64> {
+) -> Result<(u64, String)> {
+    use sha2::Digest as _;
     // Shared text encoding (includes the §5.4 visible/open_tx
     // sections; task A4).
     let text = crate::repl::snapshot::manifest_text(manifest);
@@ -3157,7 +3330,10 @@ fn package_snapshot_file(
         std::fs::create_dir_all(parent)?;
     }
     let file = std::fs::File::create(out_path)?;
-    let mut out = std::io::BufWriter::with_capacity(SNAPSHOT_IO_BUF, file);
+    let mut out = HashingWriter {
+        inner: std::io::BufWriter::with_capacity(SNAPSHOT_IO_BUF, file),
+        hasher: sha2::Sha256::new(),
+    };
     out.write_all(SNAPSHOT_PACKAGE_MAGIC)?;
     out.write_all(&SNAPSHOT_PACKAGE_VERSION.to_le_bytes())?;
     out.write_all(&total.to_le_bytes())?;
@@ -3195,8 +3371,9 @@ fn package_snapshot_file(
         }
     }
     out.flush()?;
-    out.get_ref().sync_all()?;
-    Ok(total)
+    out.inner.get_ref().sync_all()?;
+    let digest = hex_full(&out.hasher.clone().finalize());
+    Ok((total, digest))
 }
 
 /// Fully validate a received package file without installing it:
@@ -3298,14 +3475,64 @@ fn ranked_snapshot_packages(dir: &Path) -> Vec<PathBuf> {
     ranked.into_iter().map(|(_, _, p)| p).collect()
 }
 
-/// Startup package sweep (#281): keep exactly the newest valid
-/// package under `<root>/.snapshots/` and delete every other
-/// `*.pkg` (superseded or corrupt/partial) plus all `*.tmp`
-/// partials. Previously every package was deleted, which left a
-/// restarted leader with an empty snapshot cache (the #281
-/// fail-stop); keeping the newest valid package lets
-/// `get_current_snapshot` serve it without a rebuild.
-fn sweep_snapshot_packages(root: &Path) {
+/// #304: does this package carry exactly the identity recorded in
+/// the persisted meta (file name = recorded snapshot id, SHA-256
+/// over every byte = recorded digest, manifest
+/// `seq - 1` = recorded last-log index, cluster tag = this
+/// cluster's tag)? Used by the startup sweep to choose its keeper
+/// and by the fast path as its final gate.
+fn snapshot_package_matches_recorded(
+    path: &Path,
+    meta: &RaftMeta,
+    cluster_tag: Option<&str>,
+) -> bool {
+    let (Some(digest), Some(recorded_lid)) = (
+        meta.snapshot_pkg_digest.as_ref(),
+        meta.snapshot_pkg_last_log_id,
+    ) else {
+        return false;
+    };
+    if let Some(rec_id) = &meta.snapshot_pkg_id {
+        let stem = path.file_stem().and_then(|s| s.to_str());
+        if stem != Some(rec_id.as_str()) {
+            return false;
+        }
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(header) = read_package_header(&mut f) else {
+        return false;
+    };
+    drop(f);
+    if header.manifest.cluster_tag.as_deref() != cluster_tag {
+        return false;
+    }
+    if header.manifest.seq == 0 || header.manifest.seq - 1 != recorded_lid.index {
+        return false;
+    }
+    match sha256_hex_of_file(path) {
+        Ok(actual) => actual == *digest,
+        Err(_) => false,
+    }
+}
+
+/// Startup package sweep (#281, identity-aware since #304): keep
+/// exactly one package under `<root>/.snapshots/` and delete every
+/// other `*.pkg` (superseded or corrupt/partial) plus all `*.tmp`
+/// partials. When the persisted meta records a package identity,
+/// the keeper is the package matching that identity exactly
+/// (digest + last_log_id + snapshot id + cluster tag) — a
+/// CRC-valid foreign package can therefore never evict this
+/// node's own recorded package. With no recorded identity (no
+/// snapshot built yet by this binary) the historical
+/// newest-CRC-valid keeper rule applies; the fast path still
+/// refuses to serve anything without a recorded identity.
+/// Previously every package was deleted, which left a restarted
+/// leader with an empty snapshot cache (the #281 fail-stop);
+/// keeping the recorded package lets `get_current_snapshot`
+/// serve it without a rebuild.
+fn sweep_snapshot_packages(root: &Path, meta: &RaftMeta, cluster_tag: Option<&str>) {
     let dir = root.join(".snapshots");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return;
@@ -3316,9 +3543,32 @@ fn sweep_snapshot_packages(root: &Path) {
             let _ = std::fs::remove_file(&path);
         }
     }
+    let has_recorded_identity =
+        meta.snapshot_pkg_digest.is_some() && meta.snapshot_pkg_last_log_id.is_some();
+    let ranked = ranked_snapshot_packages(&dir);
+    // Keeper preference (#304): the recorded-identity package if
+    // one exists on disk; otherwise the historical newest
+    // CRC-valid package (the fast path still refuses to serve
+    // anything that does not match the recorded identity, so
+    // keeping a non-matching file here can never serve it — it
+    // only preserves the pre-#304 sweep disk behaviour when the
+    // recorded file itself is already gone).
+    let recorded_keeper = if has_recorded_identity {
+        ranked
+            .iter()
+            .find(|p| snapshot_package_matches_recorded(p, meta, cluster_tag))
+            .cloned()
+    } else {
+        None
+    };
     let mut kept: Option<PathBuf> = None;
-    for path in ranked_snapshot_packages(&dir) {
-        if kept.is_none() && validate_package_file(&path).is_ok() {
+    for path in ranked {
+        let is_keeper = match &recorded_keeper {
+            Some(k) => path == *k,
+            None => validate_package_file(&path).is_ok(),
+        };
+        let keep_this = kept.is_none() && is_keeper;
+        if keep_this {
             eprintln!(
                 "esuyo-server: raft snapshot package sweep kept {} (#281)",
                 path.display()
@@ -3335,10 +3585,23 @@ fn sweep_snapshot_packages(root: &Path) {
 /// watermark, coverage/identity agreement with the persisted raft
 /// meta, and membership-at-seq agreement when the persisted
 /// membership sits exactly at the package's last log id.
+///
+/// #304 identity gate (final, after the checks above so their
+/// diagnostics keep precedence): the package is served ONLY when
+/// its file name (recorded snapshot id), its whole-file SHA-256
+/// digest, its computed `last_log_id` and its manifest cluster
+/// tag all equal the identity recorded in the persisted meta /
+/// this cluster exactly. Anything else — a CRC-valid package from
+/// another cluster with an aligned manifest seq, a renamed own
+/// package, a bit-flipped copy whose CRCs were recomputed — is
+/// rejected with a log line naming the file. The file is never
+/// deleted here; the caller falls back to the cache or an
+/// on-demand build.
 fn try_load_persisted_snapshot(
     path: &Path,
     state: &ReplState,
     meta: &RaftMeta,
+    cluster_tag: Option<&str>,
 ) -> Option<Snapshot<TypeConfig>> {
     if let Err(e) = validate_package_file(path) {
         eprintln!(
@@ -3408,6 +3671,70 @@ fn try_load_persisted_snapshot(
             return None;
         }
     }
+    // #304 identity gate: digest + last_log_id + snapshot id +
+    // cluster tag must match the recorded meta exactly.
+    let recorded = (
+        meta.snapshot_pkg_digest.as_ref(),
+        meta.snapshot_pkg_last_log_id,
+        meta.snapshot_pkg_id.as_ref(),
+    );
+    let (Some(recorded_digest), Some(recorded_lid), Some(recorded_id)) = recorded else {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             no recorded snapshot package identity in meta; \
+             seq/filename alone is never trusted (#304)",
+            path.display()
+        );
+        return None;
+    };
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    if stem != Some(recorded_id.as_str()) {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             package name {:?} != recorded snapshot id {recorded_id:?} (#304)",
+            path.display(),
+            stem
+        );
+        return None;
+    }
+    if last_log_id != recorded_lid {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             last_log_id {last_log_id:?} != recorded {recorded_lid:?} (#304)",
+            path.display()
+        );
+        return None;
+    }
+    if manifest.cluster_tag.as_deref() != cluster_tag {
+        eprintln!(
+            "esuyo-server: raft snapshot persisted package {} rejected: \
+             cluster tag {:?} != this cluster's tag {:?} (#304)",
+            path.display(),
+            manifest.cluster_tag,
+            cluster_tag
+        );
+        return None;
+    }
+    match sha256_hex_of_file(path) {
+        Ok(actual) if actual == *recorded_digest => {}
+        Ok(actual) => {
+            eprintln!(
+                "esuyo-server: raft snapshot persisted package {} rejected: \
+                 digest mismatch (recorded {recorded_digest}, actual {actual}); \
+                 ignoring package, falling back to build (#304)",
+                path.display()
+            );
+            return None;
+        }
+        Err(e) => {
+            eprintln!(
+                "esuyo-server: raft snapshot persisted package {} rejected: \
+                 cannot digest package: {e} (#304)",
+                path.display()
+            );
+            return None;
+        }
+    }
     let snapshot_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -3436,13 +3763,16 @@ fn try_load_persisted_snapshot(
 
 /// Load the newest valid persisted snapshot package under
 /// `<root>/.snapshots/` (#281), or `None` when there is none.
+/// (#304: "valid" now includes the recorded-identity gate in
+/// `try_load_persisted_snapshot`.)
 fn load_persisted_snapshot(
     state: &ReplState,
     meta: &RaftMeta,
     root: &Path,
+    cluster_tag: Option<&str>,
 ) -> Option<Snapshot<TypeConfig>> {
     for path in ranked_snapshot_packages(&root.join(".snapshots")) {
-        if let Some(snap) = try_load_persisted_snapshot(&path, state, meta) {
+        if let Some(snap) = try_load_persisted_snapshot(&path, state, meta, cluster_tag) {
             return Some(snap);
         }
     }
@@ -4158,6 +4488,11 @@ pub struct RaftRuntime {
     /// peer behind the snapshot coverage, so builder settle retries
     /// run on the short step instead of the full cooldown.
     snapshot_demand: Arc<AtomicBool>,
+    /// #304 cluster identity tag (see `cluster_tag_for_secret`):
+    /// the expected manifest tag of every incoming snapshot
+    /// package. A package whose tag differs is refused in the
+    /// chunk handler (retryable, never installed, no fail-stop).
+    cluster_tag: Option<String>,
 }
 
 /// Receiver state for one chunked snapshot transfer (snap1).
@@ -4206,6 +4541,23 @@ impl RaftRuntime {
         if !self.meta.snapshot().fenced {
             self.raft.runtime_config().elect(true);
         }
+    }
+
+    /// #304 follower cluster-identity gate: refuse (retryably,
+    /// before any install) a received package whose manifest
+    /// cluster tag differs from this cluster's tag. The leader
+    /// sees a plain RPC error and keeps asking later; nothing is
+    /// installed and the Raft core never fail-stops on it.
+    fn check_snapshot_cluster_tag(&self, path: &Path) -> std::result::Result<(), String> {
+        let res = package_cluster_tag_matches(path, self.cluster_tag.as_deref());
+        if let Err(e) = &res {
+            eprintln!(
+                "esuyo-server: refusing snapshot package {}: {e} (#304); \
+                 not installing",
+                path.display()
+            );
+        }
+        res
     }
 
     pub fn self_id(&self) -> u64 {
@@ -4940,6 +5292,14 @@ impl RaftRuntime {
             return Err(format!(
                 "snapshot package validation failed: {e}; refusing install"
             ));
+        }
+        // #304: a CRC-valid package from another cluster (different
+        // secret) is refused here too — retryable, never installed,
+        // no fail-stop; the leader keeps asking with its own
+        // packages.
+        if let Err(e) = self.check_snapshot_cluster_tag(data_file.path()) {
+            self.snapshot_receive_end();
+            return Err(e);
         }
         let snap_id = meta.snapshot_id.clone();
         let snapshot = Snapshot {
@@ -6650,8 +7010,11 @@ pub async fn start_raft_node(
     // superseded/corrupt packages and `*.tmp` partials. No transfer
     // can be in flight yet (this process owns the root, Raft not
     // started).
+    // #304: this cluster's identity tag, derived once from the
+    // configured secret (never the secret itself).
+    let cluster_tag = cluster_tag_for_secret(cfg.secret.as_deref());
     if let Some(root) = engine.root() {
-        sweep_snapshot_packages(root);
+        sweep_snapshot_packages(root, &meta.snapshot(), cluster_tag.as_deref());
     }
     // Design §2.4 step 4 (Raft form): truncate still-open tx tails
     // above the persisted blocked `applied_seq` before visible
@@ -6748,12 +7111,13 @@ pub async fn start_raft_node(
         meta: Arc::clone(&meta),
     };
     let log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
-    let sm = RaftSM::new(
+    let mut sm = RaftSM::new(
         Arc::clone(&engine),
         Arc::clone(&state),
         Arc::clone(&meta),
         Arc::clone(&cfg.faults),
     );
+    sm.set_cluster_tag(cluster_tag.clone());
     // #265: the watcher (via the runtime below) sets this flag; the
     // snapshot builder (inside the SM) reads it.
     let snapshot_demand = sm.snapshot_demand_flag();
@@ -6785,6 +7149,7 @@ pub async fn start_raft_node(
         watcher_iters: Arc::clone(&watcher_iters),
         snapshot_recv: Mutex::new(None),
         snapshot_demand,
+        cluster_tag,
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -7122,6 +7487,7 @@ mod tests {
             snapshot_demand: Arc::new(AtomicBool::new(false)),
             faults: Arc::clone(faults),
             build_flight: new_snapshot_build_flight(),
+            cluster_tag: None,
         }
     }
 
@@ -7255,6 +7621,182 @@ mod tests {
         assert_eq!(faults.snapshot_builds_started(), 0);
     }
 
+    /// #304: a built package records its whole-file SHA-256 digest,
+    /// last_log_id and snapshot id in the persisted meta (one
+    /// write); a foreign-tagged package at the recorded name/seq,
+    /// a same-tag package with different bytes (digest-only
+    /// mismatch), a renamed own package and a truncated own
+    /// package are each ignored by the fast path (file NOT
+    /// deleted), rebuilt on demand, and the rebuilt snapshot
+    /// covers the same last_log_id. N = 4 tamper cases.
+    #[tokio::test]
+    async fn snapshot304_tampered_persisted_packages_are_ignored_and_rebuilt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        let builder = on_demand_test_builder(&engine, &state, &meta, &faults);
+        let built = builder
+            .build_snapshot_single_flight()
+            .await
+            .expect("initial build");
+        assert_eq!(faults.snapshot_builds_started(), 1);
+        let snap_dir = root.join(".snapshots");
+        let pkg = snap_dir.join(format!("{}.pkg", built.meta.snapshot_id));
+        assert!(pkg.exists(), "persisted package missing");
+        // Decision (1): identity recorded in the persisted meta.
+        let recorded = meta.snapshot();
+        assert_eq!(
+            recorded.snapshot_pkg_digest.as_deref(),
+            Some(sha256_hex_of_file(&pkg).expect("digest own pkg").as_str())
+        );
+        assert_eq!(recorded.snapshot_pkg_last_log_id, built.meta.last_log_id);
+        assert_eq!(
+            recorded.snapshot_pkg_id.as_deref(),
+            Some(built.meta.snapshot_id.as_str())
+        );
+        let own_seq = {
+            let mut f = std::fs::File::open(&pkg).expect("open own pkg");
+            read_package_header(&mut f)
+                .expect("own header")
+                .manifest
+                .seq
+        };
+        meta.update(|m| m.purged = built.meta.last_log_id)
+            .expect("record purged");
+
+        // Foreign package builder: different staged bytes, same
+        // manifest seq/term, caller-chosen cluster tag; written
+        // over the recorded package path (name + seq both match).
+        let write_foreign = |name_dir: &Path, tag: Option<String>, payload: &[u8]| -> PathBuf {
+            let staged = name_dir.to_path_buf();
+            std::fs::create_dir_all(&staged).expect("foreign staged dir");
+            std::fs::write(staged.join("f.bin"), payload).expect("foreign staged file");
+            let mut manifest = snap1_test_manifest(vec![crate::repl::snapshot::SnapshotEntry {
+                path: "f.bin".into(),
+                len: payload.len() as u64,
+                crc: crate::partition::crc32c_fast(payload),
+            }]);
+            manifest.seq = own_seq;
+            manifest.term = 1;
+            manifest.cluster_tag = tag;
+            let out = staged.with_extension("pkg");
+            package_snapshot_file(&staged, &manifest, &out).expect("write foreign pkg");
+            out
+        };
+        let fresh_sm_current = |engine: &Arc<crate::Engine>,
+                                state: &Arc<ReplState>,
+                                meta: &Arc<RaftMetaFile>,
+                                faults: &Arc<FaultControl>| {
+            let engine = Arc::clone(engine);
+            let state = Arc::clone(state);
+            let meta = Arc::clone(meta);
+            let faults = Arc::clone(faults);
+            async move {
+                let mut sm = RaftSM::new(engine, state, meta, faults);
+                sm.get_current_snapshot()
+                    .await
+                    .expect("get_current_snapshot")
+                    .expect("a snapshot must be produced (rebuild)")
+            }
+        };
+
+        // Case 1: foreign cluster tag, same name + seq, CRC-valid.
+        let foreign1 = write_foreign(
+            &dir.path().join("foreign1"),
+            Some("f".repeat(64)),
+            b"other-cluster-payload-1",
+        );
+        std::fs::copy(&foreign1, &pkg).expect("place foreign pkg at recorded name");
+        let got = fresh_sm_current(&engine, &state, &meta, &faults).await;
+        assert_eq!(got.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(faults.snapshot_builds_started(), 2, "case 1 must rebuild");
+        assert!(pkg.exists(), "case 1: ignored file must not be deleted");
+
+        // Case 2: same tag (None == None), same name + seq,
+        // different bytes: only the digest gate can reject it.
+        let pkg2 = snap_dir.join(format!("{}.pkg", got.meta.snapshot_id));
+        let foreign2 = write_foreign(
+            &dir.path().join("foreign2"),
+            None,
+            b"same-tag-different-bytes-2",
+        );
+        std::fs::copy(&foreign2, &pkg2).expect("place digest-mismatch pkg");
+        let got = fresh_sm_current(&engine, &state, &meta, &faults).await;
+        assert_eq!(got.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(faults.snapshot_builds_started(), 3, "case 2 must rebuild");
+        assert!(pkg2.exists(), "case 2: ignored file must not be deleted");
+
+        // Case 3: own package renamed away from its recorded name.
+        let pkg3 = snap_dir.join(format!("{}.pkg", got.meta.snapshot_id));
+        let renamed = snap_dir.join("raft-424242-renamed.pkg");
+        std::fs::rename(&pkg3, &renamed).expect("rename own pkg");
+        let got = fresh_sm_current(&engine, &state, &meta, &faults).await;
+        assert_eq!(got.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(faults.snapshot_builds_started(), 4, "case 3 must rebuild");
+        assert!(renamed.exists(), "case 3: ignored file must not be deleted");
+
+        // Case 4: own package truncated by one byte.
+        let pkg4 = snap_dir.join(format!("{}.pkg", got.meta.snapshot_id));
+        let len = std::fs::metadata(&pkg4).expect("pkg4 meta").len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&pkg4)
+            .expect("open pkg4");
+        f.set_len(len - 1).expect("truncate pkg4");
+        drop(f);
+        let got = fresh_sm_current(&engine, &state, &meta, &faults).await;
+        assert_eq!(got.meta.last_log_id, built.meta.last_log_id);
+        assert_eq!(faults.snapshot_builds_started(), 5, "case 4 must rebuild");
+        assert!(pkg4.exists(), "case 4: ignored file must not be deleted");
+    }
+
+    /// #304: the follower cluster-tag gate accepts a package
+    /// carrying this cluster's tag and refuses (a) a foreign tag
+    /// and (b) a missing tag when one is expected, and derives
+    /// distinct tags from distinct secrets (never the secret).
+    #[test]
+    fn snapshot304_cluster_tag_gate_and_derivation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staged = dir.path().join("staged");
+        std::fs::create_dir_all(&staged).expect("staged dir");
+        std::fs::write(staged.join("f.bin"), b"payload").expect("staged file");
+        let tag_a = cluster_tag_for_secret(Some(b"cluster-a-secret")).expect("tag for secret a");
+        let tag_b = cluster_tag_for_secret(Some(b"cluster-b-secret")).expect("tag for secret b");
+        assert_ne!(tag_a, tag_b);
+        assert!(!tag_a.contains("cluster-a"), "tag must not leak the secret");
+        assert_eq!(cluster_tag_for_secret(None), None);
+        let write_pkg = |name: &str, tag: Option<String>| {
+            let mut manifest = snap1_test_manifest(vec![crate::repl::snapshot::SnapshotEntry {
+                path: "f.bin".into(),
+                len: 7,
+                crc: crate::partition::crc32c_fast(b"payload"),
+            }]);
+            manifest.cluster_tag = tag;
+            let pkg = dir.path().join(name);
+            package_snapshot_file(&staged, &manifest, &pkg).expect("write pkg");
+            pkg
+        };
+        let own = write_pkg("own.pkg", Some(tag_a.clone()));
+        assert!(
+            package_cluster_tag_matches(&own, Some(tag_a.as_str())).is_ok(),
+            "own tag must pass"
+        );
+        assert!(
+            package_cluster_tag_matches(&own, Some(tag_b.as_str())).is_err(),
+            "foreign tag must be refused"
+        );
+        let untagged = write_pkg("untagged.pkg", None);
+        assert!(
+            package_cluster_tag_matches(&untagged, Some(tag_a.as_str())).is_err(),
+            "missing tag must be refused when a tag is expected"
+        );
+        assert!(
+            package_cluster_tag_matches(&untagged, None).is_ok(),
+            "no-secret mode: untagged package passes"
+        );
+    }
+
     /// #281: 3 concurrent demanders share exactly one build.
     #[tokio::test]
     async fn snapshot_single_flight_one_build_for_concurrent_callers() {
@@ -7318,7 +7860,7 @@ mod tests {
         std::fs::write(&partial, b"partial").expect("write tmp");
         let keep = snap_dir.join("keep.txt");
         std::fs::write(&keep, b"keep").expect("write keep");
-        sweep_snapshot_packages(&root);
+        sweep_snapshot_packages(&root, &RaftMeta::default(), None);
         assert!(newest_valid.exists(), "newest valid package kept");
         assert!(!older.exists(), "superseded package deleted");
         assert!(!corrupt.exists(), "corrupt package deleted");
@@ -8848,6 +9390,7 @@ mod tests {
             open_tx: Vec::new(),
             tables: Vec::new(),
             base_record_crc: None,
+            cluster_tag: None,
             missing_columns: Vec::new(),
         }
     }
@@ -8872,7 +9415,7 @@ mod tests {
             },
         ]);
         let pkg = dir.join("pkg.esyosnp2");
-        let total = package_snapshot_file(&staged, &manifest, &pkg).expect("package");
+        let (total, _digest) = package_snapshot_file(&staged, &manifest, &pkg).expect("package");
         assert_eq!(total, std::fs::metadata(&pkg).expect("pkg meta").len());
         pkg
     }
