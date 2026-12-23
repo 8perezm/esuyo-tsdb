@@ -1073,9 +1073,10 @@ impl CopyInState {
         // wait is bounded by the statement token / `lock_timeout`
         // (55P03) inside `acquire_current_lock`. Staged (explicit
         // block) COPYs land nothing during streaming and skip it,
-        // exactly like in-block INSERTs. Acquired on the handler
-        // thread, where the session is entered, so the captured
-        // session key is the real one on every release path.
+        // exactly like in-block INSERTs. The pg callers enter the
+        // wire session around `new` (#337), so `current_lock_key()`
+        // is the real session key (lock_timeout honoured) and every
+        // release path frees the same key.
         let copy_lock_sid = if stage_session.is_none() {
             let sid = crate::sql::locks::current_lock_key();
             match engine.acquire_current_lock(
