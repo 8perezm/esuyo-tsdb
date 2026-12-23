@@ -1194,8 +1194,15 @@ impl crate::Engine {
                 Ok(())
             }
             TxPlacement::Segment => {
+                // No `.schema` at land (issue #303): partition
+                // metadata is written only at commit publish (see
+                // the Segment branch of `apply_tx_commit_inner`).
+                // A kill -9 mid-COPY then leaves a directory holding
+                // only `.seg-*` staging — not a live partition
+                // (discovery and verify-data key on `.schema`) — so
+                // recovery discarding the staging strands nothing.
+                // An existing partition's `.schema` is untouched.
                 std::fs::create_dir_all(&part_root)?;
-                self.ensure_schema_file(&part_root, handle)?;
                 let typed = self.intern_typed_columns(&part.columns, handle.schema())?;
                 for (idx, def) in handle.schema().iter().enumerate() {
                     // Segment files are derived state: the WAL chunk
@@ -1978,6 +1985,15 @@ impl crate::Engine {
                                 row_count: part.row_count,
                                 prev_current: None,
                             });
+                            // Publish point for the partition metadata
+                            // (issue #303): segment landing deliberately
+                            // writes no `.schema`, so a commit that is
+                            // about to merge live bytes in is where a
+                            // brand-new partition gains one. The WAL
+                            // TxCommit record is already durable before
+                            // apply runs, so a crash after this write
+                            // replays the commit and redoes the merge.
+                            self.ensure_schema_file(&part_root, &handle)?;
                             // Zero-copy states (clean, torn mid-rename,
                             // or fully renamed): every live column is
                             // empty or exactly the segment width, and
@@ -3091,6 +3107,113 @@ mod tests {
             })
             .unwrap_or(0);
         assert_eq!(staging_left, 0, "table-gone discard deletes staging");
+    }
+
+    /// Issue #303: a Segment COPY chunk landing in a brand-new
+    /// partition must write NO `.schema` (metadata is a commit-publish
+    /// act), so a tx aborted before commit leaves no skeleton for
+    /// verify-data to flag; committing the same shape writes the
+    /// `.schema` and merges the rows; and aborting a second tx
+    /// against the now-committed day leaves committed rows untouched.
+    #[test]
+    fn segment_land_writes_no_schema_until_commit_and_abort_leaves_no_skeleton() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2024, 1, 1).expect("date");
+        let part_root = root.join(date.to_string()).join("trades");
+        let seg_chunk = |rows: usize| TxPartitionChunk {
+            date,
+            placement: TxPlacement::Segment,
+            start_row: 0,
+            columns: vec![
+                ColumnData::Timestamp(
+                    (0..rows)
+                        .map(|i| 1_704_067_200_000_000_000 + i as i64)
+                        .collect(),
+                ),
+                ColumnData::SymbolStr(vec![Some("NVDA".to_string()); rows]),
+                ColumnData::Float(vec![9.0; rows]),
+            ],
+        };
+
+        // Land into the new day, then abort: no `.schema`, no staging.
+        engine.tx_begin_local(7101, "trades", 1).expect("begin");
+        engine
+            .tx_land_local_chunk(7101, 0, &[seg_chunk(2)])
+            .expect("segment land");
+        assert!(
+            part_root.join(".seg-7101--ts").exists(),
+            "segment bytes landed invisibly"
+        );
+        assert!(
+            !part_root.join(".schema").exists(),
+            "land must not write partition metadata before commit (#303)"
+        );
+        engine.tx_abort_local(7101).expect("abort");
+        assert!(
+            !part_root.join(".seg-7101--ts").exists(),
+            "abort deletes segment staging"
+        );
+        assert!(
+            !part_root.join(".schema").exists(),
+            "abort of an uncommitted new-day COPY leaves no skeleton"
+        );
+
+        // Land again and commit: `.schema` appears at publish and the
+        // rows merge into live files.
+        engine.tx_begin_local(7102, "trades", 1).expect("begin");
+        engine
+            .tx_land_local_chunk(7102, 0, &[seg_chunk(2)])
+            .expect("segment land");
+        engine
+            .apply_tx_commit(
+                7102,
+                "trades",
+                1,
+                &[crate::repl::record::TxPartitionCommit {
+                    date,
+                    placement: TxPlacement::Segment,
+                    start_row: 0,
+                    row_count: 2,
+                }],
+            )
+            .expect("segment commit");
+        assert!(part_root.join(".schema").exists(), "commit writes .schema");
+        let handle = engine.lookup_table("trades").expect("handle");
+        assert_eq!(handle.row_count_for_date(date).expect("rows"), 2);
+
+        // Mixed case: a second tx lands in the same (now committed)
+        // day and aborts; committed rows are never touched.
+        engine.tx_begin_local(7103, "trades", 1).expect("begin");
+        engine
+            .tx_land_local_chunk(7103, 0, &[seg_chunk(1)])
+            .expect("segment land same day");
+        engine.tx_abort_local(7103).expect("abort second tx");
+        assert_eq!(
+            handle.row_count_for_date(date).expect("rows"),
+            2,
+            "committed rows survive a rolled-back same-day COPY"
+        );
+        assert_eq!(
+            std::fs::metadata(part_root.join("ts"))
+                .expect("live ts")
+                .len(),
+            16,
+            "live column bytes untouched by same-day abort"
+        );
+
+        // Whole-tree verify (the verify-data walk) is clean.
+        let reports = crate::partition::verify_data_dir(&root).expect("verify walk");
+        assert!(!reports.is_empty());
+        for (path, report) in &reports {
+            assert!(
+                report.corruption().is_none(),
+                "verify-data must be clean after segment aborts, corruption at {}",
+                path.display()
+            );
+        }
+        eprintln!("segment skeleton cases examined: N=3");
     }
 
     /// KNOWN BUG (DELETE design §1.7, task 5b owns the fix — do not

@@ -29,10 +29,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::partition::{
-    cleanup_partition_generations, cleanup_tx_staging, recover_copy_journals,
-    recover_delete_journals, recover_deleted_pointers, recover_partition_dir,
-    recover_partition_dir_deferred_cleanup, recover_update_journals, recover_updated_pointers,
-    RecoveryReport,
+    cleanup_orphan_partition_skeletons, cleanup_partition_generations, cleanup_tx_staging,
+    recover_copy_journals, recover_delete_journals, recover_deleted_pointers,
+    recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_update_journals,
+    recover_updated_pointers, RecoveryReport,
 };
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
@@ -1647,6 +1647,17 @@ impl Database {
             if !tier_root.join("wal").is_dir() {
                 cleanup_tx_staging(&tier_root, &std::collections::HashSet::new())?;
             }
+        }
+        // Issue #303: orphan partition skeletons of rolled-back COPY
+        // transactions (descriptor files only, no live column files)
+        // would make `admin verify-data`/`backup` report corruption
+        // for a crash that lost no committed data. The predicate
+        // requires no staging files to remain, so replicated roots
+        // are safe here too: undecided staging survives for the
+        // WAL/Raft startup scan, which discards it (with the same
+        // skeleton removal) before serving writes.
+        for tier_root in self.tiers.all_roots() {
+            cleanup_orphan_partition_skeletons(&tier_root);
         }
         Ok(reports)
     }
