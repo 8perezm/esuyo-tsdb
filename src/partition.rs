@@ -3777,27 +3777,60 @@ fn merge_var_segment_in_place(
     );
     new_blob.extend_from_slice(&live_blob_bytes[..base]);
     new_blob.extend_from_slice(seg_bytes);
+    // Blob offset just past the rows the segment replaces: kept-tail
+    // bytes start there (the append-at-end case has
+    // `overwritten_hi == base == live blob length`, so nothing
+    // copies). The rewritten offsets below skip the replaced rows,
+    // so their spans must not be copied either.
+    let overwritten_hi = live_offsets
+        .get(end as usize)
+        .copied()
+        .unwrap_or(base as u64) as usize;
     if def.is_text_var_column() {
         // Live tail records shift by the transformed segment length:
-        // reference records whose target literal sits in the tail
-        // (>= base) are remapped by the same delta; references into
-        // the head are unchanged. Literal/NULL spans copy verbatim.
+        // the blob copy starts at row `end` (the rows the segment
+        // replaces are not copied — the offsets below skip them, so
+        // copying from `start_row` would strand the tail bytes past
+        // dead spans the rewritten offsets do not account for).
+        // Reference records whose target literal sits in the kept
+        // tail (>= the overwritten range's end) are remapped by the
+        // same delta; references into the head are unchanged (the
+        // head prefix keeps its absolute offsets); references into
+        // the overwritten range expand to their literal, read from
+        // the pre-merge blob. Literal/NULL spans copy verbatim.
         let delta = seg_effective_len as u32;
-        for w in live_offsets[(start_row as usize)..].windows(2) {
+        let tail_start = (end as usize).min(live_offsets.len().saturating_sub(1));
+        for w in live_offsets[tail_start..].windows(2) {
             let span = &live_blob_bytes[w[0] as usize..w[1] as usize];
             match crate::types::text_var_ref_parts(span) {
-                Some((target, len)) if target as u64 >= base as u64 => {
+                Some((target, len)) if u64::from(target) >= overwritten_hi as u64 => {
                     crate::types::text_var_encode_ref(
                         target.saturating_add(delta),
                         len,
                         &mut new_blob,
                     );
                 }
+                Some((target, len)) if u64::from(target) >= base as u64 => {
+                    let t = target as usize;
+                    let lit_end = t + 1 + len as usize;
+                    match live_blob_bytes.get(t..lit_end) {
+                        Some(lit) if lit.first() == Some(&crate::types::TEXT_VAR_TAG) => {
+                            new_blob.extend_from_slice(lit);
+                        }
+                        _ => {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: text-var reference target {t} len {len} \
+                                 is not an exact literal in the live blob",
+                                live_blob.display()
+                            )));
+                        }
+                    }
+                }
                 _ => new_blob.extend_from_slice(span),
             }
         }
     } else {
-        new_blob.extend_from_slice(&live_blob_bytes[base..]);
+        new_blob.extend_from_slice(&live_blob_bytes[overwritten_hi..]);
     }
 
     let mut new_offsets = Vec::with_capacity(live_offsets.len().saturating_add(seg_offsets.len()));
