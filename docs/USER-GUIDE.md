@@ -223,8 +223,11 @@ disk tables use a sparse per-session overlay of tombstones, update
 patches and staged inserts, published as one atomic `TxDmlCommit` WAL
 record (kind 38) or standalone `.tx/txdml-<txid>` journal. Disk
 `UPDATE`/`DELETE` take table-granularity locks held to block end
-(a second writer waits and rechecks; INSERT-only transactions keep
-flowing), and commit-time validation returns `40001` / `23505` on
+(a second *writer* waits and rechecks; INSERT-only transactions keep
+flowing). These locks do **not** make DDL from another session wait:
+`ALTER`/`DROP`/`RENAME`/`TRUNCATE` by another session can succeed at
+once while your block is still open (see "DDL and open transactions"
+below), and commit-time validation then returns `40001` / `23505` on
 conflicts. Three behaviours differ from PostgreSQL and are worth
 knowing: (1) **unique/PK enforcement is deferred to `COMMIT`** for
 staged inserts — a duplicate-key `INSERT` inside a block succeeds as a
@@ -243,7 +246,14 @@ the one snapshot-isolated exception, see the design note).
 `COMPRESS`, `VACUUM`, …) still runs immediately inside a block (after
 publishing any staged rows first, preserving statement order) with a
 `WARNING` that it is not covered by the transaction; a later `ROLLBACK`
-repeats a warning listing exactly what remains applied. The one refused
+repeats a warning listing exactly what remains applied. Publishing is
+permanent: rows (including a staged `TRUNCATE`) published in front of
+an in-block DDL statement stay applied — visible to other sessions —
+even if you then `ROLLBACK`. For example,
+`BEGIN; TRUNCATE t; ALTER TABLE t ADD COLUMN c LONG; ROLLBACK;` leaves
+`t` empty: the `ALTER` published the truncate before running. Issue
+DDL in a block only when you are sure you want the earlier staged
+changes committed at that point. The one refused
 shape is `COPY … TO` / `SUBSCRIBE` by the owning session while rows are
 staged/shadowed (`0A000`) — commit first. `COPY FROM` into a keyed
 table remains refused (`0A000`; use `INSERT … ON CONFLICT`), and
@@ -2908,7 +2918,11 @@ still-staged rows. Behaviours to know about: DDL inside the block
 still runs immediately (not covered by the transaction — a `WARNING`
 notice says so, and a later `rollback()` repeats a warning listing
 what remains applied; check `conn.pgconn.notices` / your notice
-handler), and `commit()` of a failed block discards all changes and
+handler). Before that DDL runs, everything staged so far in the block
+is published for good — other sessions can see it and a later
+`rollback()` cannot undo it (that includes a staged `TRUNCATE`:
+`BEGIN; TRUNCATE t; ALTER TABLE t ADD COLUMN c LONG; ROLLBACK;` leaves
+`t` empty). And `commit()` of a failed block discards all changes and
 reports `ROLLBACK`, as in PostgreSQL. See
 the transactions section of this guide.
 
@@ -2999,6 +3013,21 @@ its **target** table for the statement. (Inside an explicit block
 the insert takes no target lock: a concurrent ALTER still succeeds
 mid-block and the block's `COMMIT` then fails with `40001`,
 discarding the staged rows — the block never pins the target.)
+
+**DDL and open transactions.** DDL issued by one session does not
+wait for another session's open transaction, even though that
+transaction's `UPDATE`/`DELETE` locks block other writers. While
+session A holds staged `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE` work,
+session B's `ALTER TABLE`/`DROP TABLE`/`RENAME`/`TRUNCATE` on the
+same table succeeds immediately (in PostgreSQL it would wait, or
+fail with `55P03` under `lock_timeout`). A's block is not silently
+merged into the new shape afterwards: when A issues `COMMIT`, the
+commit fails with SQLSTATE `40001` (serialization failure) and the
+whole transaction is discarded — for a dropped table this `40001`
+is reported for the staged-`INSERT` form and for the
+staged-`UPDATE` form alike. Nothing from A's block is applied.
+Re-stage the work against the current schema and retry; check the
+table still exists and has the columns you expect before doing so.
 The lock conflicts only with the ACCESS EXCLUSIVE lock that
 `DROP TABLE`/`ALTER TABLE`/`RENAME`/`TRUNCATE` take on the same
 table, so concurrent inserts and tuple locks are never blocked by
@@ -4488,9 +4517,12 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   (kind 38), replicated/Raft-applied and recovered from its standalone
   journal; old binaries refuse kind 38. DDL (`CREATE`/`DROP`/`ALTER`/
   `RENAME TABLE`, `SEAL`, `COMPRESS`, `VACUUM`, …) inside a block
-  still runs immediately with a `WARNING` (staged rows publish first;
-  `ROLLBACK` lists what remains applied) — transactional DDL is
-  not yet implemented. `COPY TO`/`SUBSCRIBE` by the owning session
+  still runs immediately with a `WARNING` (staged rows publish first
+  and stay applied after a later `ROLLBACK`; `ROLLBACK` lists what
+  remains applied) — transactional DDL is not yet implemented.
+  DDL from another session does not wait for an open block either:
+  it applies at once, and the open block's `COMMIT` then fails with
+  `40001`, discarding the whole transaction. `COPY TO`/`SUBSCRIBE` by the owning session
   while rows are staged is refused (`0A000`), and `COPY FROM` into
   keyed tables remains unsupported (`0A000`). `BEGIN READ ONLY`
   pinning exists at the gateway, but the engine does not enforce

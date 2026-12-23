@@ -1240,6 +1240,18 @@ fn heal_torn_publish_at(
         .as_ref()
         .map(|d| d.deleted_below(fence.rows))
         .unwrap_or(0);
+    // #359: completing a torn publish is only sound when the live
+    // generation already IS the published seal output (its overlays
+    // were baked/filtered by that publish). A live tombstone or
+    // UPDATE overlay at fence time means the generation still
+    // carries rows/patches the overlay masks — persisting a fresh
+    // descriptor here would make the pointer inert and GC it,
+    // resurrecting the masked rows (the deleted COPY tail row past
+    // a stale sealed body). Refuse and let the job build for real,
+    // which filters/bakes the overlay into the new body.
+    if deleted_below > 0 || fence.updated.is_some() {
+        return false;
+    }
     if parted.body_rows() != fence.rows - deleted_below {
         return false;
     }
@@ -1299,7 +1311,9 @@ fn heal_torn_publish_at(
     //   generation (the publish's intended descriptor, exact);
     // * the live generation's derived descriptor differs from
     //   the root descriptor (root still describes the previous
-    //   body while CURRENT names the new one);
+    //   body while CURRENT names the new one) — only when CURRENT
+    //   advanced past the fenced generation to a non-ALTER build
+    //   (see `advanced_past_fence` below; #359);
     // * generation advanced past the fenced source generation
     //   with the `epoch + 1` numbering a fresh publish produces
     //   (covers a byte-identical new body, where no descriptor
@@ -1332,9 +1346,22 @@ fn heal_torn_publish_at(
         || (!compressed && derived.body_crc != live.body_crc)
         || derived.parted_crc != live.parted_crc
         || derived.codec_crc != live.codec_crc;
+    // The mismatch / generation-number evidence is only sound when
+    // CURRENT advanced past the generation the fence was taken
+    // against (#359): an ALTER publish flips CURRENT to a rebuilt
+    // generation WITHOUT rewriting the root `.layout`, so the
+    // persisted descriptor's body CRC (computed over the pre-ALTER
+    // schema) legitimately disagrees with a derivation over the
+    // widened schema on the very generation the fence names — that
+    // stale pair is a known shape (see `layout_issues`), not a torn
+    // publish. The marker evidence stands alone: flip writers fsync
+    // it inside the new generation before flipping CURRENT, so a
+    // torn publish always carries it, including on restart replay
+    // where the fence already names the new generation.
+    let advanced_past_fence =
+        live_gen_name != fence.generation && !storage.join(".alter-complete").exists();
     let torn = marker_torn
-        || mismatch
-        || (!compressed && gen_number == live.epoch + 1 && live_gen_name != fence.generation);
+        || (advanced_past_fence && (mismatch || (!compressed && gen_number == live.epoch + 1)));
     if !torn {
         return false;
     }
@@ -1360,6 +1387,22 @@ fn heal_torn_publish_at(
         if now.epoch >= expected {
             return true;
         }
+    }
+    // #359, belt and braces: re-check the overlays live, under the
+    // guard, before persisting anything. The fence was taken at
+    // schedule time; a tombstone/UPDATE overlay published against
+    // the live generation since then must never be GC'd by this
+    // heal. A genuine torn publish carries none: its pointer is
+    // bound to the superseded generation and loads inert here.
+    if crate::partition::load_deleted_state(root, fence.rows as u64)
+        .is_ok_and(|d| d.is_some_and(|d| d.deleted_below(fence.rows) > 0))
+    {
+        return false;
+    }
+    if crate::partition::load_updated_state(root, fence.rows as u64, schema)
+        .is_ok_and(|u| u.is_some())
+    {
+        return false;
     }
     // Complete the interrupted publish in the publish's own order:
     // the generation marker first (recovery can then finish the
@@ -2300,5 +2343,74 @@ mod tests {
             .filter(|n| n.starts_with("gen-"))
             .collect();
         assert_eq!(gens, vec![gen_name], "heal must not publish a generation");
+    }
+
+    /// #359: a heal must never fire over a generation that still
+    /// carries a live tombstone (or UPDATE overlay) at fence time.
+    /// Completing the descriptor would make the pointer inert and
+    /// GC it, resurrecting the masked rows — exactly the deleted
+    /// COPY tail row past a stale sealed body. The job must fall
+    /// through to a real build, which filters the rows.
+    #[test]
+    fn heal_torn_publish_at_refuses_live_tombstone_fence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.01.01").join("t");
+        let schema = seal_heal_schema();
+        let syms: Vec<u32> = (0..8u32).map(|i| i % 2).collect();
+        let mut ts = Vec::new();
+        let mut sym = Vec::new();
+        let mut px = Vec::new();
+        for (i, s) in syms.iter().enumerate() {
+            ts.extend_from_slice(&(5000i64 - i as i64 * 10).to_le_bytes());
+            sym.extend_from_slice(&s.to_le_bytes());
+            px.extend_from_slice(&(i as f64).to_le_bytes());
+        }
+        write_heal_col(&root, "ts", &ts);
+        write_heal_col(&root, "sym", &sym);
+        write_heal_col(&root, "px", &px);
+        // Sealed body of 1 row (epoch 1) with a tail row past it,
+        // the #359 shape: descriptor mismatch alone must not heal.
+        let live = LayoutDesc {
+            epoch: 1,
+            body_rows: 1,
+            parted_crc: 0x1111_1111,
+            body_crc: 0x2222_2222,
+            codec_crc: 0,
+        };
+        live.write_atomic(&root).expect("live layout");
+        let storage = crate::partition::resolve_storage_dir(&root);
+        let gen_dir = root.join("gen-000002");
+        std::fs::create_dir_all(&gen_dir).expect("gen dir");
+        std::fs::write(root.join(crate::partition::CURRENT_FILE), "gen-000002\n").expect("CURRENT");
+        for name in ["ts", "sym", "px"] {
+            std::fs::copy(root.join(name), gen_dir.join(name)).expect("copy col");
+        }
+        let parted =
+            crate::attributes::PartedIndex::new(vec![0, 1, 1, 1], 1, 2).expect("valid parted");
+        parted.save(&storage, "sym").expect("save parted");
+
+        // Fence over 2 physical rows with row 1 tombstoned: the
+        // survivor count (1) equals the stale sealed body, which
+        // is precisely the false-positive precondition.
+        let mut bitmap = vec![0u8; 1];
+        bitmap[0] = 0b10;
+        let mut fence = heal_fence("gen-000002", 2, live, 2);
+        fence.deleted = Some(Arc::new(DeletedState {
+            txid: 7,
+            gen_name: "gen-000002".into(),
+            layout: live,
+            snapshot_end: 2,
+            deleted_count: 1,
+            bitmap: Arc::from(bitmap.into_boxed_slice()),
+        }));
+        assert!(
+            !heal_torn_publish_at(&root, "sym", &schema, &fence, 2),
+            "live tombstone at fence time must refuse the heal (#359)"
+        );
+        assert_eq!(
+            crate::partition::current_layout_desc(&root).expect("desc after heal"),
+            live,
+            ".layout must be unchanged when the heal refuses"
+        );
     }
 }
