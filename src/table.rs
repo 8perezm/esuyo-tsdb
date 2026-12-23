@@ -1398,7 +1398,11 @@ impl Table {
             // Hot-only registry: placement is always the hot root,
             // so skip the tier lookup (identical result, no locks).
             Some(registry) if !registry.is_hot_only() => registry.date_root(date).join(&self.name),
-            _ => self.root.join(date.to_string()).join(&self.name),
+            Some(_) => self.root.join(date.to_string()).join(&self.name),
+            // No live registry (#339): resolve from the persisted tier
+            // files under the hot root instead of assuming hot placement,
+            // so a partition MOVEd to warm/cold stays reachable.
+            None => crate::tiering::date_root_on_disk(&self.root, date).join(&self.name),
         }
     }
 

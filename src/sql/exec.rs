@@ -4170,7 +4170,11 @@ fn validate_captured_records(
                                  retry the statement"
                             )));
                         };
-                        let part_root = root.join(part.date.to_string()).join(table);
+                        let date_root = match handle.tier_registry() {
+                            Some(tiers) => tiers.date_root(part.date),
+                            None => crate::tiering::date_root_on_disk(root, part.date),
+                        };
+                        let part_root = date_root.join(table);
                         let live_layout = current_layout_desc(&part_root).map_err(|e| {
                             Error::SchemaChanged(format!(
                                 "table {table:?} partition {} layout unreadable during \
