@@ -451,6 +451,22 @@ the fixture set.
   all-or-nothing). As a last resort, if
   the engine thread has not stopped 30s after cancellation, the
   `57014` is sent and the thread detached.
+- **Idle timeouts**: `idle_in_transaction_session_timeout` (PostgreSQL
+  semantics) terminates a session that sits idle inside a transaction
+  block — waiting for the next message, including the
+  failed-transaction state — longer than the limit: the client gets
+  FATAL `25P03` ("terminating connection due to idle-in-transaction
+  timeout"), the transaction is rolled back (every lock released,
+  every staged write discarded, exactly as on disconnect) and the
+  connection closes. `idle_session_timeout` does the same for a
+  session idle *outside* a transaction block, with FATAL `57P05`.
+  Neither timer runs during a query or a COPY. Both default to `0`
+  (off) via the server flags `--idle-in-transaction-timeout-ms` /
+  `--idle-session-timeout-ms`, and are overridable per session with
+  `SET` (millisecond integers or unit strings such as `'150ms'`,
+  `'2s'`; `0` disables), `RESET`, or a startup `-c name=value`
+  option; `SHOW` reports the effective value. When both are `0` no
+  timer runs.
 - **Message-size cap is handler-level**: pgwire's codec allows ~1 GiB
   frames; `--max-message-bytes` is enforced when the query/parse
   message is handled (`54000` statement-too-complex).

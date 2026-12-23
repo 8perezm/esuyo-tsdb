@@ -488,6 +488,100 @@ pub(crate) fn enter_operator_ceiling_if_absent(limit: u64) -> OperatorCeilingGua
     }
 }
 
+/// Why an idle-timeout GUC value was rejected (#345), mirroring
+/// PostgreSQL 16's two error shapes (both SQLSTATE `22023`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdleTimeoutValueError {
+    /// Unparseable value: PG `invalid value for parameter "...": "..."`.
+    Invalid,
+    /// Outside `0 .. 2147483647` ms: PG `-5 ms is outside the valid
+    /// range for parameter "..." (0 .. 2147483647)` (value in ms,
+    /// rounded as PG rounds).
+    OutOfRange(i64),
+}
+
+/// Parse a PostgreSQL integer-ms timeout value (bare = milliseconds;
+/// suffixes `us`/`ms`/`s`/`min`/`h`/`d` and long forms) for the two
+/// idle-timeout GUCs. Sub-millisecond results round half-to-even
+/// (PG uses `rint`): `500us`→0, `1500us`→2, `2500us`→2.
+fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
+    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    if v.is_empty() {
+        return Err(IdleTimeoutValueError::Invalid);
+    }
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("microseconds", 0.001),
+        ("microsecond", 0.001),
+        ("milliseconds", 1.0),
+        ("millisecond", 1.0),
+        ("seconds", 1_000.0),
+        ("second", 1_000.0),
+        ("minutes", 60_000.0),
+        ("minute", 60_000.0),
+        ("hours", 3_600_000.0),
+        ("hour", 3_600_000.0),
+        ("days", 86_400_000.0),
+        ("day", 86_400_000.0),
+        ("us", 0.001),
+        ("µs", 0.001),
+        ("ms", 1.0),
+        ("secs", 1_000.0),
+        ("sec", 1_000.0),
+        ("mins", 60_000.0),
+        ("min", 60_000.0),
+        ("hrs", 3_600_000.0),
+        ("hr", 3_600_000.0),
+        ("s", 1_000.0),
+        ("h", 3_600_000.0),
+        ("d", 86_400_000.0),
+    ];
+    let (num, mult) = SUFFIXES
+        .iter()
+        .find(|(suf, _)| v.ends_with(suf))
+        .map_or((v.as_str(), 1.0), |(suf, m)| {
+            (v[..v.len() - suf.len()].trim(), *m)
+        });
+    let n: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| IdleTimeoutValueError::Invalid)?;
+    if !n.is_finite() {
+        return Err(IdleTimeoutValueError::Invalid);
+    }
+    let ms = (n * mult).round_ties_even();
+    if ms < 0.0 {
+        return Err(IdleTimeoutValueError::OutOfRange(ms as i64));
+    }
+    if ms > 2_147_483_647.0 {
+        return Err(IdleTimeoutValueError::OutOfRange(
+            ms.min(i64::MAX as f64) as i64
+        ));
+    }
+    Ok(ms as u64)
+}
+
+/// PostgreSQL's SHOW form for an integer-ms timeout: the largest
+/// unit dividing the value evenly (`3661000ms` → `3661s`, not a
+/// compound form), plain `0` for zero.
+fn canonical_timeout_ms(ms: u64) -> String {
+    const DAY: u64 = 86_400_000;
+    const HOUR: u64 = 3_600_000;
+    const MIN: u64 = 60_000;
+    if ms == 0 {
+        "0".to_string()
+    } else if ms.is_multiple_of(DAY) {
+        format!("{}d", ms / DAY)
+    } else if ms.is_multiple_of(HOUR) {
+        format!("{}h", ms / HOUR)
+    } else if ms.is_multiple_of(MIN) {
+        format!("{}min", ms / MIN)
+    } else if ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 impl Engine {
     /// Enter this session's GUC state for one statement (mirrors
     /// `begin_statement_identity`): nested entry reuses the outer
@@ -515,6 +609,27 @@ impl Engine {
         clear(prev);
         // `_ceiling` drops at the end of this call, restoring the
         // operator ceiling entered by the caller (if any).
+    }
+
+    /// Canonicalise an `idle_in_transaction_session_timeout` /
+    /// `idle_session_timeout` value the way PostgreSQL 16 stores and
+    /// SHOWs integer-ms timeout GUCs (#345): parse unit strings
+    /// (bare = ms; sub-ms rounds half-to-even, as PG's `rint`),
+    /// then print the largest unit that divides the millisecond
+    /// value evenly (`0`, `150ms`, `2s`, `1min`, `1h`, `1d`), with
+    /// plain remainder shown in `ms`. `Err(OutOfRange)` mirrors
+    /// PG's valid range `0 .. 2147483647` (milliseconds).
+    pub(crate) fn canonical_idle_timeout_value(
+        &self,
+        raw: &str,
+    ) -> Result<String, IdleTimeoutValueError> {
+        Ok(canonical_timeout_ms(parse_idle_timeout_ms(raw)?))
+    }
+
+    /// Parse an idle-timeout GUC value to milliseconds (truncation
+    /// never happens: PG rounds via `rint`, i.e. half-to-even).
+    pub(crate) fn idle_timeout_ms_value(&self, raw: &str) -> Result<u64, IdleTimeoutValueError> {
+        parse_idle_timeout_ms(raw)
     }
 
     /// One session GUC value by session id (wire `SHOW`/resolvers).
@@ -782,5 +897,56 @@ mod tests {
         store.remove(12);
         assert!(store.existing(11).is_none() && store.existing(12).is_none());
         eprintln!("live176 pinned_survived=2 retained_unpinned={retained_unpinned}");
+    }
+
+    /// #345: idle-timeout canonicalisation must match the
+    /// PostgreSQL 16 oracle (measured on PG 16.16: bare=ms, `rint`
+    /// half-to-even for sub-ms, largest-even-unit SHOW form,
+    /// range `0 .. 2147483647`).
+    #[test]
+    fn idle_timeout_canonical_form_matches_pg16() {
+        let engine = crate::Engine::in_memory();
+        let cases: &[(&str, Result<&str, IdleTimeoutValueError>)] = &[
+            ("150", Ok("150ms")),
+            ("150ms", Ok("150ms")),
+            ("2s", Ok("2s")),
+            ("90s", Ok("90s")),
+            ("1min", Ok("1min")),
+            ("1h", Ok("1h")),
+            ("1d", Ok("1d")),
+            ("7d", Ok("7d")),
+            ("10us", Ok("0")),
+            ("500us", Ok("0")),
+            ("999us", Ok("1ms")),
+            ("1500us", Ok("2ms")),
+            ("2500us", Ok("2ms")),
+            ("1.5s", Ok("1500ms")),
+            ("0s", Ok("0")),
+            ("0", Ok("0")),
+            ("1501ms", Ok("1501ms")),
+            ("2000ms", Ok("2s")),
+            ("120000ms", Ok("2min")),
+            ("3661000ms", Ok("3661s")),
+            ("'150ms'", Ok("150ms")),
+            ("not-a-time", Err(IdleTimeoutValueError::Invalid)),
+            ("10x", Err(IdleTimeoutValueError::Invalid)),
+            ("", Err(IdleTimeoutValueError::Invalid)),
+            ("-5ms", Err(IdleTimeoutValueError::OutOfRange(-5))),
+            (
+                "3000000000ms",
+                Err(IdleTimeoutValueError::OutOfRange(3_000_000_000)),
+            ),
+        ];
+        for (raw, expect) in cases {
+            let got = engine.canonical_idle_timeout_value(raw);
+            let want = expect.clone().map(str::to_string);
+            assert_eq!(got, want, "canonical({raw:?})");
+        }
+        // Resolver parse agrees with the canonical store.
+        assert_eq!(
+            engine.idle_timeout_ms_value("1500us"),
+            Ok(2),
+            "rint half-to-even"
+        );
     }
 }

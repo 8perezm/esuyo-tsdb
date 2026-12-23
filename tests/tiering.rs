@@ -420,8 +420,20 @@ fn crash_case(fault: &'static str, expect_tier: &str) {
         // Engine dropped here WITHOUT cleanup == kill -9 mid-move state.
     }
     // Reopen: recovery must settle the journal (roll back before the
-    // COMMIT point, roll forward after it).
+    // COMMIT point, roll forward after it). Dropping the first engine
+    // does not synchronously release the data-dir writer lock
+    // (background holders keep the guard alive; see
+    // `wait_data_dir_unlocked`): an immediate reopen can come up
+    // READ-ONLY under load, and a read-only open skips recovery, so
+    // the journal would still be there. Wait for the lock to be free
+    // first, like every other reopen in this file (issues #346/#268).
+    wait_data_dir_unlocked(&hot);
     let engine = tiered_engine(&hot, &tiers);
+    assert!(
+        !engine.is_read_only(),
+        "fault {fault}: reopened engine must hold the writer lock \
+         (see wait_data_dir_unlocked above)"
+    );
     assert_eq!(rows_of(&engine), before, "fault {fault}: rows changed");
     assert_eq!(
         tier_of_date(&engine, "2026.12.11"),
@@ -497,7 +509,18 @@ fn recover_moves_removes_stale_atomic_temp_files() {
     for name in strays {
         fs::write(hot.join(name), b"partial").expect("write stray temp");
     }
+    // The first engine was dropped above; an immediate reopen can
+    // come up read-only under load (background holders keep the
+    // writer lock alive a moment longer), and a read-only open
+    // skips the startup sweep. Wait for the lock, like every other
+    // reopen in this file (issues #340/#268).
+    wait_data_dir_unlocked(&hot);
     let engine = tiered_engine(&hot, &[("warm".to_string(), warm.clone())]);
+    assert!(
+        !engine.is_read_only(),
+        "reopened engine must hold the writer lock \
+         (see wait_data_dir_unlocked above)"
+    );
     for name in strays {
         assert!(
             !hot.join(name).exists(),
@@ -871,7 +894,10 @@ fn tier_policy_moves_by_age_and_persists() {
 // ---------------------------------------------------------------------------
 
 fn wait_data_dir_unlocked(dir: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous bound: under full-suite load a descheduled background
+    // holder can keep the previous engine's lock alive for a while;
+    // this is a condition wait, not a timing assumption (#346/#340).
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match Database::lock_data_dir(dir) {
             Ok(guard) => {

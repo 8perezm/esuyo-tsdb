@@ -247,6 +247,11 @@ pub struct RoleDef {
     pub valid_until_ns: Option<i64>,
     pub verifier: Option<String>,
     pub md5_hex: Option<String>,
+    /// Per-role GUC defaults from `ALTER ROLE ... SET` (#318: only
+    /// `idle_in_transaction_session_timeout` / `idle_session_timeout`
+    /// are stored today; other names remain accepted no-ops).
+    /// Persisted as `ROLEGUC` lines in the `.roles` catalog.
+    pub gucs: std::collections::BTreeMap<String, String>,
 }
 
 impl RoleDef {
@@ -263,6 +268,7 @@ impl RoleDef {
             valid_until_ns: None,
             verifier: None,
             md5_hex: None,
+            gucs: std::collections::BTreeMap::new(),
         }
     }
 
@@ -411,6 +417,11 @@ impl RoleCatalog {
                 r.md5_hex.as_deref().unwrap_or("-"),
             ));
         }
+        for r in self.roles.values() {
+            for (guc, value) in &r.gucs {
+                out.push_str(&format!("ROLEGUC\t{}\t{}\t{}\n", r.name, guc, value));
+            }
+        }
         for (member, granted) in &self.memberships {
             for (role, admin) in granted {
                 out.push_str(&format!("MEMBER\t{member}\t{role}\t{}\n", *admin as u8));
@@ -550,6 +561,7 @@ impl RoleCatalog {
                         } else {
                             Some(f[11].to_string())
                         },
+                        gucs: std::collections::BTreeMap::new(),
                     };
                     // R4-8 migration: a legacy catalog could contain a
                     // real role named `__esuyo_public__`, which was
@@ -558,6 +570,14 @@ impl RoleCatalog {
                     // sentinel grantee is migrated to PUBLIC below.
                     if role.name != LEGACY_PUBLIC_GRANTEE {
                         cat.roles.insert(role.name.clone(), role);
+                    }
+                }
+                "ROLEGUC" => {
+                    if f.len() != 4 {
+                        return None;
+                    }
+                    if let Some(role) = cat.roles.get_mut(f[1]) {
+                        role.gucs.insert(f[2].to_string(), f[3].to_string());
                     }
                 }
                 "MEMBER" => {
@@ -2813,6 +2833,15 @@ impl crate::Engine {
     /// Snapshot of the role catalog (cloned; catalogs are small).
     pub fn roles_snapshot(&self) -> RoleCatalog {
         (**self.roles.read().unwrap_or_else(|p| p.into_inner())).clone()
+    }
+
+    /// One per-role GUC default stored by `ALTER ROLE ... SET`
+    /// (#318), if any. Seeded into wire session params at login.
+    pub(crate) fn role_guc_get(&self, user: &str, name: &str) -> Option<String> {
+        self.roles_snapshot_arc()
+            .roles
+            .get(user)
+            .and_then(|r| r.gucs.get(name).cloned())
     }
 
     /// Shared snapshot of the role catalog (O(1); the per-statement
@@ -5687,6 +5716,98 @@ impl crate::Engine {
                         return Err(permission_denied(
                             "permission denied to set parameter \"esuyo_query_memory_limit\"",
                         ));
+                    }
+                }
+            }
+            // #318: the two idle-timeout GUCs ARE stored (as ROLEGUC
+            // catalog rows) and seeded into new wire sessions, unlike
+            // the general no-op above. Forms: `SET <guc> [=|TO]
+            // <value|DEFAULT>`, `RESET <guc>|ALL`. Anything else
+            // (other names, extra tokens, unknown role) keeps the
+            // historic accepted no-op.
+            {
+                const IDLE_GUCS: [&str; 2] = [
+                    "idle_in_transaction_session_timeout",
+                    "idle_session_timeout",
+                ];
+                let is_set = cur.peek_word() == Some("set");
+                let mut probe = Cursor {
+                    toks: cur.toks,
+                    pos: cur.pos,
+                };
+                probe.eat_word(if is_set { "set" } else { "reset" });
+                // action: (guc names to touch, Some(value)=set / None=remove)
+                let action: Option<(Vec<&'static str>, Option<String>)> = (|| {
+                    let gname = probe.ident()?.to_ascii_lowercase();
+                    if !is_set && gname == "all" {
+                        return probe.at_end().then_some((IDLE_GUCS.to_vec(), None));
+                    }
+                    let guc = IDLE_GUCS.iter().find(|g| **g == gname)?;
+                    if !is_set {
+                        return probe.at_end().then_some((vec![guc], None));
+                    }
+                    probe.eat_word("to");
+                    probe.eat_sym('=');
+                    let value = match probe.next()? {
+                        Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => w,
+                        Tok::Sym(_) => return None,
+                    };
+                    if !probe.at_end() || value.is_empty() || value.contains(['\t', '\n', '\r']) {
+                        return None;
+                    }
+                    if value.eq_ignore_ascii_case("default") {
+                        Some((vec![guc], None))
+                    } else {
+                        Some((vec![guc], Some(value)))
+                    }
+                })();
+                if let Some((gucs, value)) = action {
+                    if self.role_def(&name).is_some() || name == ident.bootstrap_user {
+                        // #345: ALTER ROLE shares the canonical
+                        // store: validate + canonicalise before
+                        // storing (22023 via InvalidParameterValue).
+                        let value = match &value {
+                            Some(v) => Some(
+                                self.canonical_idle_timeout_value(v).map_err(|e| {
+                                    use crate::sql::session_guc::IdleTimeoutValueError as E;
+                                    let gname = gucs[0];
+                                    Error::InvalidParameterValue(match e {
+                                        E::Invalid => format!(
+                                            "invalid value for parameter \"{gname}\": \"{v}\""
+                                        ),
+                                        E::OutOfRange(ms) => format!(
+                                            "{ms} ms is outside the valid range for parameter \"{gname}\" (0 .. 2147483647)"
+                                        ),
+                                    })
+                                })?,
+                            ),
+                            None => None,
+                        };
+                        let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
+                            // ensure_real_role returns a clone: mutate
+                            // it, then re-insert (the rename pattern).
+                            let mut role = eng.ensure_real_role(cat, &name)?;
+                            for g in &gucs {
+                                match &value {
+                                    Some(v) => {
+                                        role.gucs.insert(g.to_string(), v.clone());
+                                    }
+                                    None => {
+                                        role.gucs.remove(*g);
+                                    }
+                                }
+                            }
+                            cat.roles.insert(name.clone(), role);
+                            Ok(())
+                        })?;
+                        return crate::sql::exec::commit_role_catalog(
+                            self,
+                            cat,
+                            &base,
+                            ticket,
+                            "ALTER ROLE",
+                            cancel,
+                        );
                     }
                 }
             }
