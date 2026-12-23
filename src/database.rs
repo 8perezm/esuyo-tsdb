@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::error::{Error, Result};
 use crate::partition::{
     cleanup_orphan_partition_skeletons, cleanup_partition_generations, cleanup_tx_staging,
-    recover_copy_journals, recover_delete_journals, recover_deleted_pointers,
+    recover_copy_journals_with_roots, recover_delete_journals, recover_deleted_pointers,
     recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_update_journals,
     recover_updated_pointers, RecoveryReport,
 };
@@ -1574,27 +1574,30 @@ impl Database {
         // Journal roll-forward runs per tier root (hot + every
         // configured tier): a partition's COPY/ALTER/DELETE/UPDATE
         // journals live beside it, in whichever tier holds the date.
-        for tier_root in self.tiers.all_roots() {
+        let all_roots = self.tiers.all_roots();
+        for tier_root in &all_roots {
             // Design §2.4 step 3: standalone COPY journals. COMMIT
             // journals roll forward per placement; BEGIN-only journals
             // truncate in-place tails to their recorded starts. A COMMIT
             // whose fsynced staging is short is a hard open error (the
             // marker was durable, so this is external damage) — unlike
-            // per-partition damage above it propagates.
-            recover_copy_journals(&tier_root)?;
+            // per-partition damage above it propagates. Issue #317:
+            // schema resolution at the COMMIT's version searches every
+            // tier root, not only the journal's own root.
+            recover_copy_journals_with_roots(tier_root, &all_roots)?;
             // Design §2.4 step 3 (ALTER twin): standalone ALTER/RENAME
             // journals roll forward fs-level before generation cleanup
             // below (a publish flip must survive for cleanup to keep).
-            crate::schema_alter::recover_alter_and_rename_journals(&tier_root, self)?;
+            crate::schema_alter::recover_alter_and_rename_journals(tier_root, self)?;
             // Design §18 step 3: standalone DELETE journals. COMMIT
             // journals flip their `.deleted` pointers idempotently (a
             // short committed bitmap is a hard open error, like COPY's);
             // torn/commit-less journals are discarded.
-            recover_delete_journals(&tier_root)?;
+            recover_delete_journals(tier_root)?;
             // UPDATE design §6: standalone UPDATE journals roll forward
             // after DELETE journals (patch files were fsynced before the
             // marker, so a committed journal's flips are idempotent).
-            recover_update_journals(&tier_root)?;
+            recover_update_journals(tier_root)?;
         }
         // Now that journal roll-forward has had its chance to flip
         // renamed generations, superseded-generation cleanup runs.

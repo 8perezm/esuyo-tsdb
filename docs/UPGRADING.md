@@ -4,6 +4,11 @@ This file is the operational contract for moving a database across builds.
 It is a **stop-all upgrade**: every node that shares data or a replication
 stream must run the same build. There is no rolling upgrade and no downgrade.
 
+Placeholder convention for this guide: `<name>` marks a value you
+substitute for your own directory or address. Command blocks in this
+guide use concrete `./db`-style paths; substitute your data directory
+for `./db` where your deployment differs.
+
 ## Version guards
 
 Older builds used earlier replication protocols, fewer WAL record
@@ -218,7 +223,7 @@ After a stop-all upgrade, before resuming writes:
 2. Compare query answers (row counts and a representative ordered
    `SELECT`) with the pre-upgrade snapshot you recorded; they must
    match.
-3. Run `esuyo-server admin verify-data <data-dir>`; it must exit 0.
+3. Run `./target/release/esuyo-server admin verify-data ./db` (where `./db` is the upgraded data directory from step 1); it must exit 0.
 4. In a cluster, confirm `admin status` on every node shows the
    same protocol version and matching applied sequences, and that
    a probe write replicates to all nodes.
