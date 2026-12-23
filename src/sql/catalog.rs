@@ -7522,8 +7522,31 @@ mod tests {
             "no live t dir anywhere before the crash"
         );
         drop(engine); // simulated kill: no cleanup runs
+                      // #355/#346 remedy: wait for the dropped engine's background
+                      // holders to release the writer lock so this reopen is the
+                      // writer — a read-only reopen skips recovery and the
+                      // startup sweep asserted below (condition wait, 60s bound).
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                match crate::Database::lock_data_dir(&hot) {
+                    Ok(guard) => {
+                        drop(guard);
+                        break;
+                    }
+                    Err(_) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "data dir stayed locked"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        }
 
         let engine = drop240_tiered_engine(&hot, &warm);
+        assert!(!engine.is_read_only(), "reopen must be the writer");
         assert!(
             engine.lookup_table("t").is_err(),
             "dropped table not resurrected at reopen"
