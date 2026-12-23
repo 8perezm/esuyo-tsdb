@@ -2359,6 +2359,41 @@ impl Table {
         keep_rows: u64,
         rollback_txid: Option<u64>,
     ) -> Result<()> {
+        self.truncate_partition_to_inner(
+            date,
+            keep_rows,
+            rollback_txid.map(crate::partition::SegmentRollbackProof::MetaFile),
+        )
+    }
+
+    /// `truncate_partition_to_for_txid` for the replicated apply path
+    /// (#287 round 4): allocation evidence is the commit record's
+    /// recorded start (`committed_start`), not a `--start` meta file
+    /// (the replicated path writes none). Legitimizes only when
+    /// `committed_start == keep_rows`; completeness checks unchanged.
+    pub(crate) fn truncate_partition_to_for_commit_record(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        txid: u64,
+        committed_start: u64,
+    ) -> Result<()> {
+        self.truncate_partition_to_inner(
+            date,
+            keep_rows,
+            Some(crate::partition::SegmentRollbackProof::CommitRecord {
+                txid,
+                start_row: committed_start,
+            }),
+        )
+    }
+
+    fn truncate_partition_to_inner(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        proof: Option<crate::partition::SegmentRollbackProof>,
+    ) -> Result<()> {
         truncate_fault_check()?;
         // Fence the by-path truncate (#243): the partition path is
         // resolved once below and files are opened by path, so a
@@ -2474,11 +2509,12 @@ impl Table {
         }
         if let Some(missing) = &first_missing {
             let copy_rollback_shape = keep_rows == 0
-                && crate::partition::missing_columns_have_complete_segments(
+                && crate::partition::missing_columns_have_complete_segments_proof(
                     &path,
                     &self.schema,
                     &missing_flags,
-                    rollback_txid,
+                    proof,
+                    keep_rows,
                 );
             let missing_allowed = storage_exists && (!any_present || copy_rollback_shape);
             if !missing_allowed {
@@ -4674,6 +4710,110 @@ mod tests {
                 Some(701),
                 "mixed txid701 (no px seg)",
             );
+        }
+    }
+
+    /// #287 round 4: on the replicated path the allocation evidence
+    /// is the commit record's recorded start, never a `--start` meta
+    /// file (none is written there). With NO meta file present: the
+    /// record variant naming the owning txid and its recorded start
+    /// (== keep_rows) may cut at both sites; a wrong recorded start,
+    /// a wrong txid, and the meta variant (no meta on disk) all stay
+    /// loud with live `ts` intact.
+    #[test]
+    fn truncate_missing_column_commit_record_proof() {
+        let _serial = writer_guard_test_serial();
+        let setup = |name: &str, txid: u64| {
+            let (dir, table, date, part_root) = make_gen_table(name);
+            fs::remove_file(part_root.join("gen-000001/px")).expect("remove px");
+            fs::write(part_root.join(format!(".seg-{txid}--px")), [0u8; 16])
+                .expect("write complete segment");
+            table.drop_writer_for_date(date).expect("drop writer");
+            (dir, table, date, part_root)
+        };
+
+        // Wrong recorded start (5 != keep_rows 0): loud, uncut.
+        {
+            let (_dir, table, date, part_root) = setup("truncrecordwrongstart", 424250);
+            let res = table.truncate_partition_to_for_commit_record(date, 0, 424250, 5);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "record start != keep_rows must be loud, got {res:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+            let cut = crate::partition::truncate_partition_tail_for_commit_record(
+                &part_root,
+                &table.schema,
+                0,
+                424250,
+                5,
+            );
+            assert!(
+                matches!(cut, Err(Error::CorruptColumnFile(_))),
+                "tail: record start != keep_rows must be loud, got {cut:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+        }
+
+        // Wrong txid in the record proof (segments belong to 424251):
+        // loud at both sites, uncut.
+        {
+            let (_dir, table, date, part_root) = setup("truncrecordwrongtxid", 424251);
+            let res = table.truncate_partition_to_for_commit_record(date, 0, 424252, 0);
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "record proof of another txid must be loud, got {res:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+            let cut = crate::partition::truncate_partition_tail_for_commit_record(
+                &part_root,
+                &table.schema,
+                0,
+                424252,
+                0,
+            );
+            assert!(
+                matches!(cut, Err(Error::CorruptColumnFile(_))),
+                "tail: record proof of another txid must be loud, got {cut:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+        }
+
+        // Owning txid + recorded start == keep_rows, and NO `--start`
+        // meta anywhere: the replicated rollback shape may cut.
+        {
+            let (_dir, table, date, part_root) = setup("truncrecordok", 424253);
+            assert!(
+                !part_root.join(".seg-424253--start").exists(),
+                "replicated shape must carry no start meta"
+            );
+            // The meta variant stays loud without a meta file (the
+            // standalone evidence source is a different proof).
+            let res = table.truncate_partition_to_for_txid(date, 0, Some(424253));
+            assert!(
+                matches!(res, Err(Error::CorruptColumnFile(_))),
+                "meta variant without a meta file must be loud, got {res:?}"
+            );
+            assert_eq!(live_ts_values(&part_root), vec![1, 2]);
+            table
+                .truncate_partition_to_for_commit_record(date, 0, 424253, 0)
+                .expect("record proof (owning txid, start == keep_rows) must succeed");
+            assert_eq!(live_ts_values(&part_root), Vec::<i64>::new());
+        }
+
+        // Tail mirror of the positive record proof, again meta-free.
+        {
+            let (_dir, table, _date, part_root) = setup("truncrecordoktail", 424254);
+            let cut = crate::partition::truncate_partition_tail_for_commit_record(
+                &part_root,
+                &table.schema,
+                0,
+                424254,
+                0,
+            )
+            .expect("tail record proof must succeed");
+            assert_eq!(cut, 0);
+            assert_eq!(live_ts_values(&part_root), Vec::<i64>::new());
         }
     }
 

@@ -2820,19 +2820,73 @@ fn segment_file_is_complete(path: &Path, def: &ColumnDef) -> bool {
 /// torn live generation). Callers without a rolling-back txid
 /// (`None`) get no legitimization at all: any flagged missing
 /// column makes this `false`.
+/// Evidence that the rolling-back transaction allocated its Segment
+/// start in THIS partition (#287 round 4). Two sources, never mixed:
+///
+/// - `MetaFile(txid)`: the standalone (journal-mode) frontend wrote
+///   `.seg-<txid>--start` at allocation time
+///   (`tx_allocate_segment_start`, unchanged). The file must exist in
+///   this partition root.
+/// - `CommitRecord { txid, start_row }`: the replicated apply path
+///   carries the allocated start durably in the Raft/WAL commit
+///   record (`TxPartitionCommit::start_row`, recorded by the frontend
+///   under commit serialization; WAL replay after a restart supplies
+///   the same value from the record). No meta file is written or read
+///   on that path (round 3's per-commit meta fsync was a replicated
+///   COPY speed regression); the proof legitimizes only a rollback to
+///   exactly that recorded start (`start_row == keep_rows`).
+#[derive(Clone, Copy)]
+pub(crate) enum SegmentRollbackProof {
+    MetaFile(u64),
+    CommitRecord { txid: u64, start_row: u64 },
+}
+
+impl SegmentRollbackProof {
+    fn txid(self) -> u64 {
+        match self {
+            SegmentRollbackProof::MetaFile(txid) => txid,
+            SegmentRollbackProof::CommitRecord { txid, .. } => txid,
+        }
+    }
+}
+
+#[allow(dead_code)] // meta-file wrapper: product sites call the _proof form directly; kept for tests/probes mirroring the standalone path
 pub(crate) fn missing_columns_have_complete_segments(
     partition_root: &Path,
     schema: &[ColumnDef],
     missing: &[bool],
     rollback_txid: Option<u64>,
 ) -> bool {
+    missing_columns_have_complete_segments_proof(
+        partition_root,
+        schema,
+        missing,
+        rollback_txid.map(SegmentRollbackProof::MetaFile),
+        0,
+    )
+}
+
+pub(crate) fn missing_columns_have_complete_segments_proof(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    missing: &[bool],
+    proof: Option<SegmentRollbackProof>,
+    keep_rows: u64,
+) -> bool {
     if !missing.iter().any(|m| *m) {
         return true;
     }
-    let Some(txid) = rollback_txid else {
+    let Some(proof) = proof else {
         return false;
     };
-    if !partition_root.join(seg_start_file_name(txid)).is_file() {
+    let txid = proof.txid();
+    let allocated = match proof {
+        SegmentRollbackProof::MetaFile(_) => {
+            partition_root.join(seg_start_file_name(txid)).is_file()
+        }
+        SegmentRollbackProof::CommitRecord { start_row, .. } => start_row == keep_rows,
+    };
+    if !allocated {
         return false;
     }
     for (def, is_missing) in schema.iter().zip(missing.iter()) {
@@ -2877,6 +2931,46 @@ pub(crate) fn truncate_partition_tail_for_txid(
     schema: &[ColumnDef],
     keep_rows: u64,
     rollback_txid: Option<u64>,
+) -> Result<usize> {
+    truncate_partition_tail_inner(
+        partition_root,
+        schema,
+        keep_rows,
+        rollback_txid.map(SegmentRollbackProof::MetaFile),
+    )
+}
+
+/// `truncate_partition_tail_for_txid` for the replicated apply path
+/// (#287 round 4): the allocated start comes from the commit record
+/// (`committed_start`, the `TxPartitionCommit::start_row` the
+/// rollback is undoing), never from a `.seg-<txid>--start` meta file
+/// — the replicated path writes no such meta. Legitimizes only when
+/// `committed_start == keep_rows`; every missing column must still
+/// have that txid's complete segment file.
+#[allow(dead_code)] // product rollback goes through the TableHandle/Table record variant; this tail mirror is exercised by tests/probes
+pub(crate) fn truncate_partition_tail_for_commit_record(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+    txid: u64,
+    committed_start: u64,
+) -> Result<usize> {
+    truncate_partition_tail_inner(
+        partition_root,
+        schema,
+        keep_rows,
+        Some(SegmentRollbackProof::CommitRecord {
+            txid,
+            start_row: committed_start,
+        }),
+    )
+}
+
+fn truncate_partition_tail_inner(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    keep_rows: u64,
+    proof: Option<SegmentRollbackProof>,
 ) -> Result<usize> {
     if !partition_root.is_dir() {
         return Ok(0);
@@ -2939,7 +3033,13 @@ pub(crate) fn truncate_partition_tail_for_txid(
     // beside nonempty columns.
     let copy_rollback_shape = keep_rows == 0
         && any_missing
-        && missing_columns_have_complete_segments(partition_root, schema, &missing, rollback_txid);
+        && missing_columns_have_complete_segments_proof(
+            partition_root,
+            schema,
+            &missing,
+            proof,
+            keep_rows,
+        );
     let missing_allowed = storage.is_dir() && (!any_present || copy_rollback_shape);
     if any_missing && !missing_allowed {
         return Err(Error::CorruptColumnFile(format!(
