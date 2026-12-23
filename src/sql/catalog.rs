@@ -3216,7 +3216,7 @@ impl TableHandle {
         date: Date,
     ) -> Option<(std::path::PathBuf, Vec<ColumnDef>)> {
         let table = self.disk_table_clone()?;
-        Some((table.partition_path_bg(date), self.schema.clone()))
+        Some((table.partition_path_bg(date).ok()?, self.schema.clone()))
     }
 
     /// Waste stats for the auto-vacuum sweep: `(physical, deleted, bytes)`.
@@ -4970,12 +4970,16 @@ impl TableHandle {
                 let (_detached, leftover) = match self.list_dates() {
                     Ok(dates) => {
                         let _layouts = self.tier_registry().map(|t| t.begin_layout_dates(&dates));
+                        // #343: a date in an unconfigured tier has no
+                        // resolvable dir to detach (never the hot
+                        // root); physical deletion never fails DROP.
                         let date_dirs: Vec<std::path::PathBuf> = dates
                             .iter()
                             .map(|date| match self.tier_registry() {
                                 Some(tiers) => tiers.date_root(*date),
                                 None => crate::tiering::date_root_on_disk(root, *date),
                             })
+                            .filter_map(|r| r.ok())
                             .collect();
                         let (detached, leftover) =
                             crate::database::detach_dropped_table_dirs_at(&date_dirs, &self.name);

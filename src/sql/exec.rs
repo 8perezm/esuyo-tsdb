@@ -2497,8 +2497,9 @@ fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<
     for d in dates {
         let date_root = match engine.tier_registry() {
             Some(tiers) => tiers.date_root(*d),
-            None => root.join(d.to_string()),
-        };
+            // #343: persisted-file resolution, never a raw hot join.
+            None => crate::tiering::date_root_on_disk(root, *d),
+        }?;
         let part = date_root.join(table);
         crate::bg_seal::wait_seal_result_settled(&part, *d)?;
     }
@@ -3004,8 +3005,9 @@ fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Resul
     for d in dates {
         let date_root = match engine.tier_registry() {
             Some(tiers) => tiers.date_root(*d),
-            None => root.join(d.to_string()),
-        };
+            // #343: persisted-file resolution, never a raw hot join.
+            None => crate::tiering::date_root_on_disk(root, *d),
+        }?;
         let part = date_root.join(table);
         crate::bg_vacuum::wait_vacuum_result_settled(&part, *d)?;
     }
@@ -4198,7 +4200,7 @@ fn validate_captured_records(
                         let date_root = match handle.tier_registry() {
                             Some(tiers) => tiers.date_root(part.date),
                             None => crate::tiering::date_root_on_disk(root, part.date),
-                        };
+                        }?;
                         let part_root = date_root.join(table);
                         let live_layout = current_layout_desc(&part_root).map_err(|e| {
                             Error::SchemaChanged(format!(
@@ -16035,7 +16037,7 @@ impl CopyTxState {
                     let date_root = match handle.tier_registry() {
                         Some(tiers) => tiers.date_root(part.date),
                         None => crate::tiering::date_root_on_disk(root, part.date),
-                    };
+                    }?;
                     let part_root = date_root.join(&self.table);
                     for def in handle.schema() {
                         let path =
@@ -16247,7 +16249,7 @@ impl CopyTxState {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(*date),
                 None => crate::tiering::date_root_on_disk(root, *date),
-            };
+            }?;
             let part_root = date_root.join(&self.table);
             for def in handle.schema() {
                 let path = part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
@@ -49947,10 +49949,13 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             return None;
         }
         for date in &dates {
+            // #343: an unconfigured tier declines the estimate
+            // (metadata-only read path; never probe the hot root).
             let date_root = match engine.tier_registry() {
                 Some(tiers) => tiers.date_root(*date),
                 None => crate::tiering::date_root_on_disk(root, *date),
-            };
+            }
+            .ok()?;
             let part_root = date_root.join(name);
             let storage = crate::partition::resolve_storage_dir(&part_root);
             if crate::compression::generation_is_compressed(&storage) {

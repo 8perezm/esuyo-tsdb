@@ -7808,7 +7808,7 @@ fn journal_partition_schema_full(
     }
     // Fast path: the journal root's own target partition.
     if let Some(root) = roots.first() {
-        let path = crate::tiering::date_root_on_disk(root, date)
+        let path = crate::tiering::date_root_on_disk(root, date)?
             .join(table)
             .join(".schema");
         if let Some(found) = readable_matching(&path, table, expected_version) {
@@ -7977,7 +7977,7 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
         {
             // Roll forward (design §2.4 step 3, COMMIT).
             for (date, placement, start_row, row_count) in &parts {
-                let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                let part_root = crate::tiering::date_root_on_disk(root, *date)?.join(&table);
                 // Issue #317: resolve the schema at the COMMIT's
                 // version across every tier root. No match refuses
                 // loudly here, before any mutation of this
@@ -8089,7 +8089,7 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
                     ..
                 } = rec
                 {
-                    let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                    let part_root = crate::tiering::date_root_on_disk(root, *date)?.join(&table);
                     if part_root.is_dir() {
                         if let Ok(schema) =
                             journal_partition_schema(&roots, &table, *date, begin_version)
@@ -8101,7 +8101,7 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
             }
             for rec in &mine {
                 if let CopyJournalRecord::Touch { date, .. } = rec {
-                    let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
+                    let part_root = crate::tiering::date_root_on_disk(root, *date)?.join(&table);
                     delete_tx_staging_in_partition(&part_root, txid);
                 }
             }
@@ -8225,7 +8225,7 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
             // pointer, so a corrupt journal cannot half-publish.
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 if !part_root.is_dir() {
                     return Err(Error::CorruptColumnFile(format!(
                         "DELETE journal commit for tx {txid} ({table} {date}): \
@@ -8239,7 +8239,7 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
             }
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 // A malformed existing pointer is simply overwritten
                 // by the roll-forward; an already-correct one is
                 // left alone (§18 step 3 idempotence).
@@ -8602,7 +8602,7 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
         if let Some(commit) = commit {
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 if !part_root.is_dir() {
                     return Err(Error::CorruptColumnFile(format!(
                         "UPDATE journal commit for tx {txid} ({table} {date}): \
@@ -8616,7 +8616,7 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
             }
             for part in &commit.partitions {
                 let part_root =
-                    crate::tiering::date_root_on_disk(root, part.date).join(&commit.table);
+                    crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
                 let existing = UpdatedPointer::read_from(&part_root).ok().flatten();
                 if existing.as_ref() != Some(&part.pointer) {
                     part.pointer.write_atomic(&part_root)?;
