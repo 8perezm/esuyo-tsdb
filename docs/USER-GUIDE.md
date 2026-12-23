@@ -33,6 +33,12 @@ backup/restore.
 
 v1 supports **Linux only**. Windows and macOS are not supported for v1.
 
+Placeholder convention for this guide: `<name>` marks a value you
+substitute before running a command. Blocks fitted with the `template`
+fence label need a differently-started server behind them (a stopped
+server, `--copy-dir`, configured tiers, a running cluster or gateway);
+every other command block runs as-is, in order, with the values shown.
+
 ## Install on Linux from source
 
 You need a checkout of this repository and a Rust toolchain (the
@@ -107,9 +113,10 @@ SELECT version();       -- reports a 16.0-compatible server string
 \d trades               -- for exactly which ones are verified)
 ```
 
-Timestamps over the wire are UTC and are rendered by psql with six
-fractional digits (`2026-12-11 10:00:00.000000`), as in every output
-below.
+Timestamps over the wire are UTC. psql renders a plain `TIMESTAMP`
+without fractional padding when the value has none
+(`2026-12-11 10:00:00`, no `.000000`), as in the outputs below; values
+with a fractional part show it.
 
 ## Create a table and insert data
 
@@ -1407,13 +1414,13 @@ table, so reads are as fast as table scans and the defining query
 runs only when you refresh:
 
 ```sql
-CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL, qty LONG) CLUSTER BY (sym);
-INSERT INTO ticks VALUES ('2026-12-11 10:15:00', 'AAA', 5);
+CREATE TABLE mv_ticks (ts TIMESTAMP, sym SYMBOL, qty LONG) CLUSTER BY (sym);
+INSERT INTO mv_ticks VALUES ('2026-12-11 10:15:00', 'AAA', 5);
 CREATE MATERIALIZED VIEW hourly AS
-  SELECT ts, sym, SUM(qty), COUNT(*) FROM ticks SAMPLE BY 1h;
+  SELECT ts, sym, SUM(qty), COUNT(*) FROM mv_ticks SAMPLE BY 1h;
 
 SELECT * FROM hourly;                 -- reads the stored rows
-INSERT INTO ticks VALUES ('2026-12-11 10:45:00', 'AAA', 7);
+INSERT INTO mv_ticks VALUES ('2026-12-11 10:45:00', 'AAA', 7);
 -- hourly does NOT change yet; REFRESH recomputes + swaps in place:
 REFRESH MATERIALIZED VIEW hourly;
 ```
@@ -1559,13 +1566,26 @@ CREATE TABLE cp (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG);
 ```
 
 ```python
-with cur.copy("COPY cp FROM STDIN WITH (FORMAT csv)") as copy:
-    copy.write("2026-12-11 10:00:00,AAPL,100.0,10\n")
-    copy.write("2026-12-11 10:01:00,AAPL,not-a-number,20\n")
+import psycopg
+
+conn = psycopg.connect(
+    "host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password=change-me",
+    autocommit=True,
+)
+cur = conn.cursor()
+try:
+    with cur.copy("COPY cp FROM STDIN WITH (FORMAT csv)") as copy:
+        copy.write("2026-12-11 10:00:00,AAPL,100.0,10\n")
+        copy.write("2026-12-11 10:01:00,AAPL,not-a-number,20\n")
+except psycopg.Error as e:
+    print(e)
+print(cur.execute("SELECT COUNT(*) FROM cp").fetchall())
 ```
 
 ```text
-42804: line 2: column "px": type error: invalid double literal: "not-a-number"
+line 2: column "px": type error: invalid double literal: "not-a-number"
+CONTEXT:  COPY cp, line 2, column px: "2026-12-11 10:01:00,AAPL,not-a-number,20"
+[(0,)]
 ```
 
 A data error names the 1-based input line (or binary row) and, where it
@@ -1596,8 +1616,9 @@ By default `COPY FROM '<path>'` and `COPY TO '<path>'` are refused with
 enable them (Linux only) by starting the server with a dedicated
 directory:
 
-```sh
-esuyo-server --data-dir /var/lib/esuyo --copy-dir /var/lib/esuyo/import \
+```sh template
+mkdir -p ./import
+./target/release/esuyo-server --data-dir ./db --copy-dir ./import \
   --copy-file-max-bytes 1073741824
 ```
 
@@ -1608,9 +1629,10 @@ must not be the data directory, must not be inside it, and must not
 contain it — this is checked at startup. `:memory:` engines have no data
 directory to conflict with.
 
-With the flag set:
+With the flag set (the file `ticks.csv` sits in the copy directory;
+this block is a template for that server variant):
 
-```sql
+```sql template
 COPY trades FROM 'ticks.csv'
   WITH (FORMAT csv, HEADER match);          -- COPY 3
 COPY trades FROM 'export/ticks.csv' WITH (FORMAT csv);  -- relative to --copy-dir
@@ -1935,11 +1957,11 @@ FROM trades SAMPLE BY 30m ORDER BY ts, sym;
 ```text
         ts        | sym  | avg  | count | sum
 ------------------+------+------|-------+-----
- 2026-12-11 09:30:00.000000 | AAPL | 101 | 3 | 60
- 2026-12-11 09:30:00.000000 | MSFT | 205 | 2 | 11
- 2026-12-11 10:00:00.000000 | AAPL | 110 | 1 | 40
- 2026-12-11 10:00:00.000000 | MSFT | 220 | 1 |  7
- 2026-12-12 09:30:00.000000 | AAPL | 120 | 1 | 50
+ 2026-12-11 09:30:00 | AAPL | 101 | 3 | 60
+ 2026-12-11 09:30:00 | MSFT | 205 | 2 | 11
+ 2026-12-11 10:00:00 | AAPL | 110 | 1 | 40
+ 2026-12-11 10:00:00 | MSFT | 220 | 1 |  7
+ 2026-12-12 09:30:00 | AAPL | 120 | 1 | 50
 (5 rows)
 ```
 
@@ -2032,12 +2054,12 @@ SAMPLE BY 15m FILL(NULL) ORDER BY ts, sym;
 ```text
         ts        | sym  | avg | count | sum
 ------------------+------+-----+-------+-----
- 2026-12-11 09:30:00.000000 | AAPL | 101  | 3 | 60
- 2026-12-11 09:30:00.000000 | MSFT | 200  | 1 |  5
- 2026-12-11 09:45:00.000000 | AAPL |      | 0 |
- 2026-12-11 09:45:00.000000 | MSFT | 210  | 1 |  6
- 2026-12-11 10:00:00.000000 | AAPL | 110  | 1 | 40
- 2026-12-11 10:00:00.000000 | MSFT | 220  | 1 |  7
+ 2026-12-11 09:30:00 | AAPL | 101  | 3 | 60
+ 2026-12-11 09:30:00 | MSFT | 200  | 1 |  5
+ 2026-12-11 09:45:00 | AAPL |      | 0 |
+ 2026-12-11 09:45:00 | MSFT | 210  | 1 |  6
+ 2026-12-11 10:00:00 | AAPL | 110  | 1 | 40
+ 2026-12-11 10:00:00 | MSFT | 220  | 1 |  7
 (6 rows)
 ```
 
@@ -2060,8 +2082,8 @@ LATEST ON ts PARTITION BY sym ORDER BY sym;
 ```text
  sym  |        ts        | px  | qty
 ------+------------------+-----+-----
- AAPL | 2026-12-12 09:30:00.000000 | 120 |  50
- MSFT | 2026-12-11 10:05:00.000000 | 220 |   7
+ AAPL | 2026-12-12 09:30:00 | 120 |  50
+ MSFT | 2026-12-11 10:05:00 | 220 |   7
 (2 rows)
 ```
 
@@ -2101,14 +2123,14 @@ ORDER BY t.ts, t.sym;
 ```text
  sym  |        ts        | px
 ------+------------------+-----
- AAPL | 2026-12-11 09:30:00.000000 |  99
- MSFT | 2026-12-11 09:30:00.000000 | 199
- AAPL | 2026-12-11 09:31:00.000000 | 101.6
- AAPL | 2026-12-11 09:32:00.000000 | 101.6
- MSFT | 2026-12-11 09:45:00.000000 | 199
- AAPL | 2026-12-11 10:05:00.000000 | 109
- MSFT | 2026-12-11 10:05:00.000000 | 215
- AAPL | 2026-12-12 09:30:00.000000 | 109
+ AAPL | 2026-12-11 09:30:00 |  99
+ MSFT | 2026-12-11 09:30:00 | 199
+ AAPL | 2026-12-11 09:31:00 | 101.6
+ AAPL | 2026-12-11 09:32:00 | 101.6
+ MSFT | 2026-12-11 09:45:00 | 199
+ AAPL | 2026-12-11 10:05:00 | 109
+ MSFT | 2026-12-11 10:05:00 | 215
+ AAPL | 2026-12-12 09:30:00 | 109
 (8 rows)
 ```
 
@@ -2183,14 +2205,14 @@ ORDER BY t.ts, t.sym;
 ```text
  sym  |        ts        | n | avg_px
 ------+------------------+---+--------
- AAPL | 2026-12-11 09:30:00.000000 | 3 | 100.7
- MSFT | 2026-12-11 09:30:00.000000 | 1 | 199
- AAPL | 2026-12-11 09:31:00.000000 | 3 | 100.7
- AAPL | 2026-12-11 09:32:00.000000 | 3 | 100.7
- MSFT | 2026-12-11 09:45:00.000000 | 1 | 199
- AAPL | 2026-12-11 10:05:00.000000 | 1 | 109
- MSFT | 2026-12-11 10:05:00.000000 | 1 | 215
- AAPL | 2026-12-12 09:30:00.000000 | 1 | 109
+ AAPL | 2026-12-11 09:30:00 | 3 | 100.7
+ MSFT | 2026-12-11 09:30:00 | 1 | 199
+ AAPL | 2026-12-11 09:31:00 | 3 | 100.7
+ AAPL | 2026-12-11 09:32:00 | 3 | 100.7
+ MSFT | 2026-12-11 09:45:00 | 1 | 199
+ AAPL | 2026-12-11 10:05:00 | 1 | 109
+ MSFT | 2026-12-11 10:05:00 | 1 | 215
+ AAPL | 2026-12-12 09:30:00 | 1 | 109
 (8 rows)
 ```
 
@@ -2316,14 +2338,14 @@ FROM trades ORDER BY sym, ts;
 ```text
  sym  |        ts        | px  | prev_px | rn | px_ma2
 ------+------------------+-----+---------+----+--------
- AAPL | 2026-12-11 09:30:00.000000 | 100 |       |  1 |    100
- AAPL | 2026-12-11 09:31:00.000000 | 101 |   100 |  2 |  100.5
- AAPL | 2026-12-11 09:32:00.000000 | 102 |   101 |  3 |  101.5
- AAPL | 2026-12-11 10:05:00.000000 | 110 |   102 |  4 |    106
- AAPL | 2026-12-12 09:30:00.000000 | 120 |   110 |  5 |    115
- MSFT | 2026-12-11 09:30:00.000000 | 200 |       |  1 |    200
- MSFT | 2026-12-11 09:45:00.000000 | 210 |   200 |  2 |    205
- MSFT | 2026-12-11 10:05:00.000000 | 220 |   210 |  3 |    215
+ AAPL | 2026-12-11 09:30:00 | 100 |       |  1 |    100
+ AAPL | 2026-12-11 09:31:00 | 101 |   100 |  2 |  100.5
+ AAPL | 2026-12-11 09:32:00 | 102 |   101 |  3 |  101.5
+ AAPL | 2026-12-11 10:05:00 | 110 |   102 |  4 |    106
+ AAPL | 2026-12-12 09:30:00 | 120 |   110 |  5 |    115
+ MSFT | 2026-12-11 09:30:00 | 200 |       |  1 |    200
+ MSFT | 2026-12-11 09:45:00 | 210 |   200 |  2 |    205
+ MSFT | 2026-12-11 10:05:00 | 220 |   210 |  3 |    215
 (8 rows)
 ```
 
@@ -2709,7 +2731,7 @@ be **absolute paths**; relative roots are rejected, and symlinked or
 nested roots (including a symlinked ancestor that resolves into the hot
 root) are rejected before anything is created:
 
-```
+```sh template
 esuyo-server --data-dir /data/esuyo \
              --tier warm=/data/warm-esuyo \
              --tier cold=/data/cold-esuyo \
@@ -2730,9 +2752,10 @@ are reported as errors rather than treated as unlimited space. Queries
 against a partition whose directory vanished likewise report the
 missing directory/tier root instead of claiming column-file corruption.
 
-Move partitions with SQL:
+Move partitions with SQL (against a server started with the `warm`
+tier configured above; template):
 
-```sql
+```sql template
 MOVE PARTITION '2026-12-11' TO TIER warm;                    -- one day
 MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm;  -- by age
 MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm TABLE trades;
@@ -2811,7 +2834,7 @@ Verified against a live server by
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
-python -m pip install "psycopg[binary]"
+python3 -m pip install "psycopg[binary]"
 ```
 
 ```python
@@ -3458,9 +3481,11 @@ WAL/transport formats, snapshots, ack modes — are in
 
 All nodes share one long random cluster secret (mutual HMAC
 authentication, protocol v5; every node, gateway and admin client must
-speak protocol v5 — there is no rolling upgrade from v4, v3, v2 or v1):
+speak protocol v5 — there is no rolling upgrade from v4, v3, v2 or v1).
+The two-node start below is a template (two terminals, foreground
+processes):
 
-```sh
+```sh template
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
 
 # terminal 1 — leader
@@ -3491,9 +3516,10 @@ which writes a new record and can duplicate rows. Re-read the effect
 `--wal-segment-bytes 67108864` — see
 [`docs/REPLICATION.md`](REPLICATION.md#cli-flags).
 
-Check and drive the cluster over the replication listener:
+Check and drive the cluster over the replication listener (template,
+against the two-node cluster above):
 
-```sh
+```sh template
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt status
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt compact
 ./target/release/esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file secret.txt promote
@@ -3525,9 +3551,10 @@ A 3-node cluster on one host (ports as in `scripts/raft_chaos.py`).
 Every node lists **all** peers, including itself;
 `--raft-peer <id>=<pg>@<raft>` (the `@pg` part is optional). Omit
 `--raft-peer` entirely for a 1-node cluster. Start node 1 first — on a
-pristine cluster only the smallest-id node bootstraps it:
+pristine cluster only the smallest-id node bootstraps it. This start
+is a template (three foreground processes):
 
-```sh
+```sh template
 printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
 
 # node 1
@@ -3553,9 +3580,10 @@ find it with `SHOW esuyo_raft_state` on each node's port, or
 `admin ... status` against a raft listener. No promote step exists in
 this mode.
 
-Membership is managed, not by editing flags:
+Membership is managed, not by editing flags (template, against the
+3-node cluster above):
 
-```sh
+```sh template
 ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt snapshot
 ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt add-node 4=127.0.0.1:26733
 ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt remove-node 4
@@ -3578,9 +3606,10 @@ elections without restarts or client reconnects), routes writes to the
 leader and reads to lag-eligible replicas, and preserves prepared
 statements, suspended portals and transactions across backends.
 `COPY` is leader-bound and passed through. Details and failure
-semantics: [`docs/GATEWAY.md`](GATEWAY.md).
+semantics: [`docs/GATEWAY.md`](GATEWAY.md). The start below is a
+template (foreground gateway in front of the manual cluster above):
 
-```sh
+```sh template
 ESUYO_PASSWORD='change-me' ESUYO_BACKEND_PASSWORD='change-me' \
 ./target/release/esuyo-gateway --listen 127.0.0.1:6543 \
   --node 127.0.0.1:5432@127.0.0.1:5433 \
@@ -3608,20 +3637,23 @@ There are two backup paths. **Offline** (stop the server first; this is
 enforced — the data-directory lock makes offline `backup`/`restore`
 refuse a directory a running server holds, and a raw file copy of a
 live directory can tear). And **online**: the server keeps running
-while a consistent copy is cut at a recorded WAL sequence.
+while a consistent copy is cut at a recorded WAL sequence. The block
+below is a template: the offline form needs the server stopped, and
+the online form needs it running (destinations are server-side paths
+relative to the server's working directory):
 
-```sh
+```sh template
 # Offline (server stopped):
-./target/release/esuyo-server admin backup  ./db /var/backups/esuyo-2026-12-13
+./target/release/esuyo-server admin backup  ./db ./backup-2026-12-13
 
-# Online (server running; dest is a server-side path):
-./target/release/esuyo-server admin backup --online /var/backups/esuyo-2026-12-14 \
+# Online (server running):
+./target/release/esuyo-server admin backup --online ./backup-2026-12-14 \
   --addr 127.0.0.1:5432 --user esuyo        # password via --password-file or $ESUYO_PASSWORD
-#   add --incremental-from <previous backup> and/or --rate-limit-mb-s <n>
+#   add --incremental-from ./backup-2026-12-13 and/or --rate-limit-mb-s 50
 
-./target/release/esuyo-server admin verify  /var/backups/esuyo-2026-12-13
-./target/release/esuyo-server admin verify  --deep /var/backups/esuyo-2026-12-14
-./target/release/esuyo-server admin restore /var/backups/esuyo-2026-12-13 ./db-restored
+./target/release/esuyo-server admin verify  ./backup-2026-12-13
+./target/release/esuyo-server admin verify  --deep ./backup-2026-12-14
+./target/release/esuyo-server admin restore ./backup-2026-12-13 ./db-restored
 ```
 
 The same online backup is available in SQL, restricted to the admin
@@ -3754,9 +3786,10 @@ With `--metrics-listen <addr>` (off by default, loopback only unless
 `--metrics-allow-non-loopback` is given — there is no authentication on
 it), both binaries serve `GET /health`, `GET /ready` and
 `GET /metrics` (Prometheus text). Adding
-`--metrics-listen 127.0.0.1:9187` to the server command above:
+`--metrics-listen 127.0.0.1:9187` to the server command above
+(template, against that server):
 
-```sh
+```sh template
 curl localhost:9187/health   # 200 ok
 curl localhost:9187/ready    # 200 ready when accepting queries
 ```

@@ -27,7 +27,7 @@ check-quorum; see the limitations below.
 
 ## Architecture
 
-```
+```text
 esuyo-server (--raft-id N)
 ├── engine (SQL, column files, catalog, symbols)
 ├── RaftRuntime (src/repl/raft.rs)
@@ -454,11 +454,13 @@ printf '%s\n' 'replace-with-a-long-random-secret' > secret.txt
 ```
 
 Ports below match `scripts/raft_chaos.py` (PG 26432/26532/26632, raft
-26433/26533/26633, gateway 26732).
+26433/26533/26633, gateway 26732). The node, gateway and admin blocks
+in this section are templates: they are foreground processes that need
+the other nodes (and the secret file above) already running.
 
 Node 1:
 
-```sh
+```sh template
 ./target/release/esuyo-server --data-dir ./node1 --listen 127.0.0.1:26432 --auth trust \
   --raft-id 1 --raft-listen 127.0.0.1:26433 \
   --raft-peer 1=127.0.0.1:26432@127.0.0.1:26433 \
@@ -480,9 +482,9 @@ operator step. A 1-node cluster (`--raft-id 1` only) works the same
 way and survives restarts.
 
 Gateway (unchanged binary and flags; it discovers the Raft leader via
-the mirrored `role`/`raft_state` in admin status):
+the mirrored `role`/`raft_state` in admin status; template):
 
-```sh
+```sh template
 ./target/release/esuyo-gateway --listen 127.0.0.1:26732 --auth trust --backend-auth trust \
   --backend-user esuyo --cluster-secret-file secret.txt \
   --node 127.0.0.1:26432@127.0.0.1:26433 \
@@ -501,9 +503,10 @@ see `docs/GATEWAY.md`), so a write issued during the election is
 acked by the new leader without any client retry
 (`gateway_write_across_leader_kill_no_client_retry`).
 
-Chaos/verification harnesses:
+Chaos/verification harnesses (template — long-running verification
+commands, run from the checkout root):
 
-```sh
+```sh template
 # in-process Rust tests (26 tests: 24 run by default + 2 ignored
 # soaks, incl. pipelining safety tests and failover/heal tests)
 cargo test --test raft_cluster
@@ -516,14 +519,14 @@ cargo test --test raft_membership
 
 # real-process harness: 3 servers + gateway + nemesis proxies,
 # psycopg ingest through the gateway, seeded fault schedule
-python scripts/raft_chaos.py --seed 1        # seeds 1–4 pass
+python3 scripts/raft_chaos.py --seed 1        # seeds 1–4 pass
 
 # psycopg + pgjdbc unchanged through the gateway, raft-backed
-python scripts/real_client_gateway_check.py --raft
+python3 scripts/real_client_gateway_check.py --raft
 
 # network fault injector (asyncio TCP proxy, per directed edge):
 # imported Nemesis class, or standalone JSON-lines control socket
-python scripts/raft_nemesis.py
+python3 scripts/raft_nemesis.py
 ```
 
 > `scripts/raft_chaos.py` inserts through the gateway with per-assertion
@@ -542,9 +545,10 @@ the real raft addresses.
 ## Membership
 
 Admin operations run over the repl listener (HMAC-authenticated when a
-cluster secret is configured), forwarded to the Raft runtime:
+cluster secret is configured), forwarded to the Raft runtime
+(template, against the running 3-node cluster above):
 
-```sh
+```sh template
 ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt status
 ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt snapshot
 ./target/release/esuyo-server admin --addr 127.0.0.1:26433 --cluster-secret-file secret.txt add-node 4=127.0.0.1:26733
