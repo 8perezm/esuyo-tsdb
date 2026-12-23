@@ -3424,12 +3424,26 @@ static QUERY_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
 /// same process can never consume the arm.
 #[cfg(any(test, feature = "fault-inject"))]
 static QUERY_PAUSE_ENGINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `esuyo_wait_for_seq` seq filter for the seq-keyed arm (0 = none):
+/// `arm_query_pause_next_wait_for_seq` parks only a wait_for_seq
+/// statement waiting on exactly this seq, on ANY engine. The
+/// gateway cancel-forwarding test needs this because the gateway's
+/// read routing may execute the pipeline's wait_for_seq on a
+/// replica rather than the leader (random pick among eligible
+/// replicas + a verify pass, src/gateway/session.rs), so an
+/// engine-keyed arm on the leader may never be reached; the seq
+/// argument (999999999) identifies the test's own statement on
+/// whichever node runs it, and no other statement waits on it
+/// (the gateway's own lag-verification waits use real, small seqs).
+#[cfg(any(test, feature = "fault-inject"))]
+static QUERY_PAUSE_WAIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: used by the pause tests
 pub fn arm_query_pause_for_token(token: &CancelToken) {
     QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_WAIT_SEQ.store(0, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_TOKEN.store(
         token as *const CancelToken as usize,
@@ -3465,6 +3479,7 @@ const QUERY_PAUSE_NEXT: usize = usize::MAX;
 pub fn arm_query_pause_next() {
     QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_WAIT_SEQ.store(0, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_TOKEN.store(QUERY_PAUSE_NEXT, std::sync::atomic::Ordering::SeqCst);
 }
@@ -3478,6 +3493,7 @@ pub fn arm_query_pause_next() {
 pub fn arm_query_pause_next_for_engine(engine: &crate::Engine) {
     QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_WAIT_SEQ.store(0, std::sync::atomic::Ordering::SeqCst);
     QUERY_PAUSE_ENGINE.store(
         engine as *const crate::Engine as usize,
         std::sync::atomic::Ordering::SeqCst,
@@ -3485,8 +3501,41 @@ pub fn arm_query_pause_next_for_engine(engine: &crate::Engine) {
     QUERY_PAUSE_TOKEN.store(QUERY_PAUSE_NEXT, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Arm the query pause for the next `esuyo_wait_for_seq(seq, ..)`
+/// statement, on any engine (#350). See `QUERY_PAUSE_WAIT_SEQ`.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: used by the pause tests
+pub fn arm_query_pause_next_wait_for_seq(seq: u64) {
+    QUERY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_ENGINE.store(0, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_WAIT_SEQ.store(seq, std::sync::atomic::Ordering::SeqCst);
+    QUERY_PAUSE_TOKEN.store(QUERY_PAUSE_NEXT, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn park_at_query_pause(cancel: Option<&CancelToken>) {
+    QUERY_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !QUERY_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if cancel.is_some_and(|_| check_token(cancel).is_err()) {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(any(test, feature = "fault-inject"))]
 pub(crate) fn query_pause_at_select_start(cancel: Option<&CancelToken>, engine_ptr: usize) {
+    // A seq-keyed arm parks only at the wait_for_seq intercept
+    // below; ordinary selects must never consume it.
+    if QUERY_PAUSE_WAIT_SEQ.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        return;
+    }
     let armed_for = QUERY_PAUSE_TOKEN.load(std::sync::atomic::Ordering::SeqCst);
     if armed_for == 0 {
         return;
@@ -3505,19 +3554,29 @@ pub(crate) fn query_pause_at_select_start(cancel: Option<&CancelToken>, engine_p
     if QUERY_PAUSE_TOKEN.swap(0, std::sync::atomic::Ordering::SeqCst) != armed_for {
         return;
     }
-    QUERY_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while !QUERY_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
-        if cancel.is_some_and(|_| check_token(cancel).is_err()) {
-            break;
-        }
-        if started.elapsed() > std::time::Duration::from_secs(60) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    QUERY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    park_at_query_pause(cancel);
 }
+
+/// Seq-keyed pause entry for the `esuyo_wait_for_seq` intercept
+/// (src/sql/mod.rs): parks only when the armed seq matches this
+/// statement's seq, whatever engine it runs on (#350).
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn query_pause_at_wait_for_seq(seq: u64, cancel: Option<&CancelToken>) {
+    if QUERY_PAUSE_TOKEN.load(std::sync::atomic::Ordering::SeqCst) != QUERY_PAUSE_NEXT {
+        return;
+    }
+    if QUERY_PAUSE_WAIT_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+        return; // armed for another wait_for_seq; leave the arm
+    }
+    if QUERY_PAUSE_TOKEN.swap(0, std::sync::atomic::Ordering::SeqCst) != QUERY_PAUSE_NEXT {
+        return;
+    }
+    QUERY_PAUSE_WAIT_SEQ.store(0, std::sync::atomic::Ordering::SeqCst);
+    park_at_query_pause(cancel);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+pub(crate) fn query_pause_at_wait_for_seq(_seq: u64, _cancel: Option<&CancelToken>) {}
 
 #[cfg(not(any(test, feature = "fault-inject")))]
 pub(crate) fn query_pause_at_select_start(_cancel: Option<&CancelToken>, _engine_ptr: usize) {}
