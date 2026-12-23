@@ -5763,6 +5763,26 @@ impl crate::Engine {
                 })();
                 if let Some((gucs, value)) = action {
                     if self.role_def(&name).is_some() || name == ident.bootstrap_user {
+                        // #345: ALTER ROLE shares the canonical
+                        // store: validate + canonicalise before
+                        // storing (22023 via InvalidParameterValue).
+                        let value = match &value {
+                            Some(v) => Some(
+                                self.canonical_idle_timeout_value(v).map_err(|e| {
+                                    use crate::sql::session_guc::IdleTimeoutValueError as E;
+                                    let gname = gucs[0];
+                                    Error::InvalidParameterValue(match e {
+                                        E::Invalid => format!(
+                                            "invalid value for parameter \"{gname}\": \"{v}\""
+                                        ),
+                                        E::OutOfRange(ms) => format!(
+                                            "{ms} ms is outside the valid range for parameter \"{gname}\" (0 .. 2147483647)"
+                                        ),
+                                    })
+                                })?,
+                            ),
+                            None => None,
+                        };
                         let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
                             // ensure_real_role returns a clone: mutate
                             // it, then re-insert (the rename pattern).

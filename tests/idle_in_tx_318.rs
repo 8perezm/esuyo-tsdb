@@ -598,3 +598,222 @@ async fn startup_option_sets_timeout() {
     expect_idle_kill(&msgs, closed, "25P03", "idle-in-transaction").await;
     handle.shutdown().await;
 }
+
+/// #344: the idle timer measures idle time *between* statements.
+/// Pauses between CopyData frames of a running COPY FROM STDIN
+/// (longer than the limit) must not fire it; the COPY completes,
+/// and only the idle wait after CopyDone is killed.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn slow_copy_completes_then_kills_after_copydone() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+    let mut a = raw_connect(addr).await;
+    for sql in ["SET idle_in_transaction_session_timeout = '150ms'", "BEGIN"] {
+        let msgs = raw_simple(&mut a, sql).await;
+        assert_eq!(error_code(&msgs), None, "{sql}: {msgs:?}");
+    }
+    a.write_all(&frame(b'Q', &cstr("COPY probe (ts, k, v, s) FROM STDIN")))
+        .await
+        .expect("write COPY");
+    match read_msg(&mut a, Duration::from_secs(10)).await {
+        ReadOutcome::Msg(b'G', _) => {}
+        other => panic!("expected CopyInResponse, got {other:?}"),
+    }
+    // Three CopyData frames with >limit gaps (the #344 probe shape).
+    for row in [
+        "2026-12-11 10:00:02\t7001\t1.5\tX\n",
+        "2026-12-11 10:00:03\t7002\t2.5\tY\n",
+        "2026-12-11 10:00:04\t7003\t3.5\tZ\n",
+    ] {
+        a.write_all(&frame(b'd', row.as_bytes()))
+            .await
+            .expect("write CopyData");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    a.write_all(&frame(b'c', &[]))
+        .await
+        .expect("write CopyDone");
+    let msgs = read_until_ready(&mut a).await;
+    assert_eq!(
+        error_code(&msgs),
+        None,
+        "slow COPY must complete (COPY 3 + Ready), got {msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|(_, p)| p.windows(6).any(|w| w == b"COPY 3")),
+        "COPY 3 tag: {msgs:?}"
+    );
+
+    // Now idle in the transaction: the timer is armed again.
+    let (msgs, closed) = read_until_eof(&mut a, Duration::from_secs(5)).await;
+    expect_idle_kill(&msgs, closed, "25P03", "idle-in-transaction").await;
+
+    // Staged rows of the killed transaction are gone.
+    let mut b = raw_connect(addr).await;
+    let msgs = raw_simple(&mut b, "SELECT COUNT(*) FROM probe WHERE k >= 7001").await;
+    assert_eq!(data_rows(&msgs), vec![vec!["0".to_string()]], "{msgs:?}");
+    handle.shutdown().await;
+}
+
+/// #344: a pause between Bind and Execute of an extended-protocol
+/// cycle (no Sync yet) longer than the limit must not kill; after
+/// Sync the between-statements timer arms again.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn extended_pause_before_sync_not_killed() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+    let mut a = raw_connect(addr).await;
+    for sql in ["SET idle_in_transaction_session_timeout = '150ms'", "BEGIN"] {
+        let msgs = raw_simple(&mut a, sql).await;
+        assert_eq!(error_code(&msgs), None, "{sql}: {msgs:?}");
+    }
+    // Parse + Bind, then pause well past the limit before Execute.
+    let mut parse = Vec::new();
+    parse.extend_from_slice(&cstr(""));
+    parse.extend_from_slice(&cstr("SELECT 1"));
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    a.write_all(&frame(b'P', &parse)).await.expect("Parse");
+    let mut bind = Vec::new();
+    bind.extend_from_slice(&cstr(""));
+    bind.extend_from_slice(&cstr(""));
+    bind.extend_from_slice(&0i16.to_be_bytes()); // param format codes
+    bind.extend_from_slice(&0i16.to_be_bytes()); // parameters
+    bind.extend_from_slice(&0i16.to_be_bytes()); // result format codes
+    a.write_all(&frame(b'B', &bind)).await.expect("Bind");
+    for expect in *b"12" {
+        match read_msg(&mut a, Duration::from_secs(10)).await {
+            ReadOutcome::Msg(k, _) if k == expect => {}
+            other => panic!("expected {expect} msg, got {other:?}"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    //Still alive: Execute + Sync completes the cycle normally.
+    let mut exec = Vec::new();
+    exec.extend_from_slice(&cstr(""));
+    exec.extend_from_slice(&0i32.to_be_bytes());
+    a.write_all(&frame(b'E', &exec)).await.expect("Execute");
+    a.write_all(&frame(b'S', &[])).await.expect("Sync");
+    let msgs = read_until_ready(&mut a).await;
+    assert_eq!(
+        error_code(&msgs),
+        None,
+        "extended cycle after pause must complete: {msgs:?}"
+    );
+    assert!(rows_contain(&msgs, "1"), "SELECT 1 row: {msgs:?}");
+
+    // After Sync, idle in the transaction kills as usual.
+    let (msgs, closed) = read_until_eof(&mut a, Duration::from_secs(5)).await;
+    expect_idle_kill(&msgs, closed, "25P03", "idle-in-transaction").await;
+    handle.shutdown().await;
+}
+
+/// #345: SHOW prints PostgreSQL's canonical form for both GUCs
+/// (oracle values measured on PG 16.16), SET LOCAL shares the
+/// store, and unparseable/out-of-range values are rejected at SET
+/// time with 22023 instead of being stored.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn show_canonical_form_and_set_rejection() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+    let mut a = raw_connect(addr).await;
+
+    async fn show_idle(a: &mut TcpStream) -> String {
+        let msgs = raw_simple(a, "SHOW idle_in_transaction_session_timeout").await;
+        assert_eq!(error_code(&msgs), None, "SHOW: {msgs:?}");
+        data_rows(&msgs)[0][0].clone()
+    }
+
+    for (sql_value, want) in [
+        ("150", "150ms"),
+        ("'150ms'", "150ms"),
+        ("'2s'", "2s"),
+        ("'90s'", "90s"),
+        ("'1min'", "1min"),
+        ("'1h'", "1h"),
+        ("'10us'", "0"),
+        ("'1500us'", "2ms"),
+        ("'2500us'", "2ms"),
+        ("'1.5s'", "1500ms"),
+        ("'0s'", "0"),
+        ("2000", "2s"),
+        ("'3661000ms'", "3661s"),
+    ] {
+        let msgs = raw_simple(
+            &mut a,
+            &format!("SET idle_in_transaction_session_timeout = {sql_value}"),
+        )
+        .await;
+        assert_eq!(error_code(&msgs), None, "SET {sql_value}: {msgs:?}");
+        assert_eq!(show_idle(&mut a).await, want, "SET {sql_value}");
+    }
+    // idle_session_timeout shares the canonical store.
+    let msgs = raw_simple(&mut a, "SET idle_session_timeout = 150").await;
+    assert_eq!(error_code(&msgs), None, "SET idle_session: {msgs:?}");
+    let msgs = raw_simple(&mut a, "SHOW idle_session_timeout").await;
+    assert_eq!(data_rows(&msgs)[0][0], "150ms", "idle_session SHOW");
+
+    // Unparseable -> 22023 at SET time, value not stored.
+    let msgs = raw_simple(
+        &mut a,
+        "SET idle_in_transaction_session_timeout = 'not-a-time'",
+    )
+    .await;
+    let fields = error_fields(&msgs).expect("22023 expected");
+    assert_eq!(
+        fields.get(&b'C').map(String::as_str),
+        Some("22023"),
+        "{fields:?}"
+    );
+    assert!(
+        fields.get(&b'M').is_some_and(|m| m.contains(
+            "invalid value for parameter \"idle_in_transaction_session_timeout\": \"not-a-time\""
+        )),
+        "message: {fields:?}"
+    );
+    assert_eq!(show_idle(&mut a).await, "3661s", "rejected SET not stored");
+
+    // Negative -> PG range error (22023).
+    let msgs = raw_simple(&mut a, "SET idle_in_transaction_session_timeout = '-5ms'").await;
+    let fields = error_fields(&msgs).expect("22023 expected");
+    assert_eq!(
+        fields.get(&b'C').map(String::as_str),
+        Some("22023"),
+        "{fields:?}"
+    );
+    assert!(
+        fields.get(&b'M').is_some_and(|m| m.contains(
+            "-5 ms is outside the valid range for parameter \"idle_in_transaction_session_timeout\" (0 .. 2147483647)"
+        )),
+        "message: {fields:?}"
+    );
+
+    // SET LOCAL canonicalises inside a transaction and reverts.
+    for sql in [
+        "BEGIN",
+        "SET LOCAL idle_in_transaction_session_timeout = 150",
+    ] {
+        let msgs = raw_simple(&mut a, sql).await;
+        assert_eq!(error_code(&msgs), None, "{sql}: {msgs:?}");
+    }
+    assert_eq!(show_idle(&mut a).await, "150ms", "SET LOCAL canonical");
+    let msgs = raw_simple(&mut a, "ROLLBACK").await;
+    assert_eq!(error_code(&msgs), None, "ROLLBACK: {msgs:?}");
+    assert_eq!(show_idle(&mut a).await, "3661s", "SET LOCAL reverted");
+
+    // ALTER ROLE with an invalid value is rejected the same way.
+    let msgs = raw_simple(
+        &mut a,
+        "ALTER ROLE esuyo SET idle_in_transaction_session_timeout = 'bogus'",
+    )
+    .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("22023"),
+        "ALTER ROLE invalid: {msgs:?}"
+    );
+    handle.shutdown().await;
+}
