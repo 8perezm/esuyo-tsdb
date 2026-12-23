@@ -33,7 +33,10 @@ fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
 }
 
 fn all_rows(engine: &Engine) -> Vec<Vec<Option<String>>> {
-    text_rows(engine, "SELECT ts, sym, px, qty, rid, tag FROM t ORDER BY rid")
+    text_rows(
+        engine,
+        "SELECT ts, sym, px, qty, rid, tag FROM t ORDER BY rid",
+    )
 }
 
 async fn start_pg(engine: Arc<Engine>) -> (Client, ServerHandle) {
@@ -71,9 +74,10 @@ async fn rid_tags(client: &Client) -> Vec<(String, String)> {
         .expect("select rid/tag");
     msgs.into_iter()
         .filter_map(|m| match m {
-            tokio_postgres::SimpleQueryMessage::Row(r) => {
-                Some((r.get(0).expect("rid").to_string(), r.get(1).expect("tag").to_string()))
-            }
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some((
+                r.get(0).expect("rid").to_string(),
+                r.get(1).expect("tag").to_string(),
+            )),
             _ => None,
         })
         .collect()
@@ -83,9 +87,17 @@ const CREATE_T: &str = "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, \
     qty LONG, rid LONG, tag TEXT) CLUSTER BY (sym)";
 
 const EXPECTED_TAGS: &[(&str, &str)] = &[
-    ("9", "t9"), ("10", "t10"), ("11", "t11"), ("12", "t12"),
-    ("22", "t9"), ("23", "t10"), ("24", "t11"), ("25", "t12"),
-    ("26", "t0"), ("27", "t1"), ("28", "t2"),
+    ("9", "t9"),
+    ("10", "t10"),
+    ("11", "t11"),
+    ("12", "t12"),
+    ("22", "t9"),
+    ("23", "t10"),
+    ("24", "t11"),
+    ("25", "t12"),
+    ("26", "t0"),
+    ("27", "t1"),
+    ("28", "t2"),
 ];
 
 /// The shrunk seed-69 plan (`hunt356.py replay --plan evidence/shrunk69.json`):
@@ -261,8 +273,7 @@ async fn pitr_restores_text_var_byte_exact_inside_and_after_tx() {
 
     // After the transaction commits: every column byte-exact.
     let pitr_tx = root.join("pitr-after-tx");
-    restore_backup_until(&backup, &pitr_tx, &archive, after_tx_seq)
-        .expect("pitr to after-tx seq");
+    restore_backup_until(&backup, &pitr_tx, &archive, after_tx_seq).expect("pitr to after-tx seq");
     let engine = Engine::open(&pitr_tx).expect("open pitr-after-tx");
     assert_eq!(
         all_rows(&engine),
@@ -273,8 +284,7 @@ async fn pitr_restores_text_var_byte_exact_inside_and_after_tx() {
 
     // After the follow-up plain inserts: still byte-exact.
     let pitr_all = root.join("pitr-all");
-    restore_backup_until(&backup, &pitr_all, &archive, after_seq)
-        .expect("pitr to final seq");
+    restore_backup_until(&backup, &pitr_all, &archive, after_seq).expect("pitr to final seq");
     let engine = Engine::open(&pitr_all).expect("open pitr-all");
     assert_eq!(
         all_rows(&engine),
