@@ -1983,6 +1983,189 @@ async fn concurrent_alter_discards_staged_with_40001() {
     server.shutdown().await;
 }
 
+/// Issue #364 point 3 (disk INSERT form): a table dropped by another
+/// session while this session holds staged INSERTs must fail COMMIT
+/// with the retryable `40001` (schema changed / serialization
+/// failure), NOT `42P01` (undefined table). `42P01` is the code for a
+/// statement that names a table that does not exist; here the table
+/// existed and was modified in this transaction, then disappeared
+/// under it — the whole transaction is discarded and the client may
+/// retry after re-staging, so `40001` is the consistent code (the
+/// same code the UPDATE form and the concurrent-ALTER form already
+/// report). Also pins point 2: the other session's DROP does not
+/// wait for the open transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_during_staged_insert_commit_is_40001_not_42p01() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "CREATE TABLE t_ins (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "INSERT INTO t_ins VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO t_ins VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)",
+    )
+    .await;
+    // Point 2: DDL from another session does not wait for the open
+    // transaction — the DROP succeeds at once.
+    exec_ok(&observer, "DROP TABLE t_ins").await;
+    let code = exec_err_code(&client, "COMMIT").await;
+    assert_eq!(
+        code, "40001",
+        "COMMIT of staged INSERTs after concurrent DROP"
+    );
+    exec_ok(&client, "ROLLBACK").await;
+    // The staged row never landed anywhere: recreate and confirm the
+    // table is empty and the session is usable.
+    exec_ok(
+        &observer,
+        "CREATE TABLE t_ins (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    assert_eq!(
+        count(&client, "t_ins").await,
+        0,
+        "dropped-table row resurrected"
+    );
+    server.shutdown().await;
+}
+
+/// Issue #364 point 3 (disk UPDATE form, the control half): the same
+/// concurrent DROP during an open UPDATE transaction already reports
+/// `40001` at COMMIT. Both forms must agree after the fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_during_staged_update_commit_is_40001() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "CREATE TABLE t_upd (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "INSERT INTO t_upd VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(&client, "UPDATE t_upd SET px = 9.9 WHERE id = 1").await;
+    exec_ok(&observer, "DROP TABLE t_upd").await;
+    let code = exec_err_code(&client, "COMMIT").await;
+    assert_eq!(
+        code, "40001",
+        "COMMIT of staged UPDATE after concurrent DROP"
+    );
+    exec_ok(&client, "ROLLBACK").await;
+    server.shutdown().await;
+}
+
+/// Issue #364 point 3 (in-memory INSERT form): same concurrent DROP
+/// against an in-memory table whose block holds staged/shadowed
+/// writes must also fail COMMIT with `40001`, not `42P01`.
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_during_mem_insert_commit_is_40001_not_42p01() {
+    let (addr, server) = start_server(in_memory_engine()).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 1.0, 1)",
+    )
+    .await;
+    exec_ok(&observer, "DROP TABLE trades").await;
+    let code = exec_err_code(&client, "COMMIT").await;
+    assert_eq!(
+        code, "40001",
+        "COMMIT of in-memory staged INSERT after concurrent DROP"
+    );
+    exec_ok(&client, "ROLLBACK").await;
+    server.shutdown().await;
+}
+
+/// Issue #364 point 1 (documented behaviour, unchanged by the fix):
+/// DDL inside a block publishes the DML staged before it in the same
+/// block, so a later ROLLBACK cannot undo the published rows (nor a
+/// published TRUNCATE). The INSERT+ALTER form leaves the row applied;
+/// the TRUNCATE+ALTER form leaves the table empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn in_tx_ddl_publishes_staged_dml_rollback_cannot_undo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(Engine::open(&root).expect("open disk engine"));
+    let (addr, server) = start_server(engine).await;
+    let client = connect(addr).await;
+    let observer = connect(addr).await;
+
+    exec_ok(
+        &observer,
+        "CREATE TABLE t_pub (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    exec_ok(
+        &observer,
+        "INSERT INTO t_pub VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+    )
+    .await;
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(
+        &client,
+        "INSERT INTO t_pub VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)",
+    )
+    .await;
+    assert_eq!(
+        count(&observer, "t_pub").await,
+        1,
+        "staged row leaked pre-DDL"
+    );
+    // In-transaction ALTER publishes the staged INSERT first.
+    exec_ok(&client, "ALTER TABLE t_pub ADD COLUMN extra LONG DEFAULT 0").await;
+    assert_eq!(
+        count(&observer, "t_pub").await,
+        2,
+        "in-tx ALTER did not publish staged INSERT"
+    );
+    exec_ok(&client, "ROLLBACK").await;
+    assert_eq!(
+        count(&observer, "t_pub").await,
+        2,
+        "ROLLBACK undid the published INSERT"
+    );
+    let rows = simple_rows(&observer, "SELECT extra FROM t_pub ORDER BY id").await;
+    assert_eq!(rows.len(), 2, "published rows after ROLLBACK: {rows:?}");
+
+    // TRUNCATE form: BEGIN; TRUNCATE; ALTER; ROLLBACK leaves t empty.
+    exec_ok(&client, "BEGIN").await;
+    exec_ok(&client, "TRUNCATE t_pub").await;
+    exec_ok(&client, "ALTER TABLE t_pub ADD COLUMN more LONG DEFAULT 0").await;
+    exec_ok(&client, "ROLLBACK").await;
+    assert_eq!(
+        count(&observer, "t_pub").await,
+        0,
+        "ROLLBACK undid the published TRUNCATE"
+    );
+    server.shutdown().await;
+}
+
 /// D1 across a restart (standalone disk): rows staged after an
 /// in-block ALTER and committed survive reopening; rows staged
 /// after an in-block ALTER but never committed vanish with the

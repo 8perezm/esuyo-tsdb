@@ -248,14 +248,16 @@ fn overlap_verify_pause_after_probe() {}
 /// Kinds that rewrite physical rows in ways this fold cannot model
 /// exactly poison their partition(s) to `None` (unknown: never
 /// truncated): vacuum and compression (whole-partition rewrites),
-/// ALTER and repair (whole-table rewrites), and chunked explicit
-/// transactions (staging lands/tail-truncates physical rows on
-/// commit/abort). A later append at seq <= floor re-establishes
-/// an absolute proof after a poison; one above the floor cannot
-/// (the rewrite's output end is unknown). Tombstone deletes and
-/// sparse updates leave the physical end untouched, so they keep
-/// any existing proof. Every other kind has no physical-row
-/// effect.
+/// ALTER and repair (whole-table rewrites), and chunk lands/aborts
+/// of chunked transactions (staging lands/tail-truncates physical
+/// rows on commit/abort). A later append at seq <= floor
+/// re-establishes an absolute proof after a poison; one above the
+/// floor cannot (the rewrite's output end is unknown). A chunked
+/// commit (`TxCommit`) lands at absolute `start_row + row_count`
+/// per partition, so it re-establishes the proof exactly like an
+/// append (#362). Tombstone deletes and sparse updates leave the
+/// physical end untouched, so they keep any existing proof. Every
+/// other kind has no physical-row effect.
 ///
 /// `created_after_coverage` collects tables whose `CreateTable`
 /// sits in the scanned WAL above the coverage seq: every row they
@@ -398,8 +400,37 @@ fn fold_proven_rows(
                 None => poison_all(proven),
             }
         }
-        RecordKind::TxCommit { table, .. } => {
-            poison_table(proven, table);
+        RecordKind::TxCommit {
+            table, partitions, ..
+        } => {
+            // A chunked-tx commit (COPY substrate) lands each
+            // partition at an absolute end: `start_row` is the
+            // leader-allocated segment start (recorded under the
+            // commit serialization) and `row_count` the merged row
+            // count, so `start_row + row_count` proves the physical
+            // end exactly like an `Append` (#362). The preceding
+            // chunks already poisoned the table; this commit
+            // re-establishes the absolute proof — without it, a
+            // partition whose rows arrived ONLY via COPY (no Append
+            // ever touches it) fell into the caller's zero-proof
+            // path and the startup heal truncated acked rows to 0
+            // (and, under a live `.updated` overlay, left a pointer
+            // whose snapshot_end exceeded the recovered physical
+            // rows). A commit apply that discards the tx instead
+            // (schema change / closed partition) leaves physical
+            // rows BELOW this proof, which only ever suppresses a
+            // cut — the safe direction.
+            for part in partitions {
+                note_append(
+                    proven,
+                    table,
+                    part.date,
+                    part.start_row,
+                    part.row_count,
+                    seq,
+                    applied_floor,
+                );
+            }
         }
         // No physical-row effect (or none this fold must model):
         // Noop/TermStart/RaftMembership/SeqAlloc/SeqSetVal, views,
@@ -4870,6 +4901,20 @@ impl crate::Engine {
                         t.table, ins.date, ins.start_row, current
                     )));
                 }
+                // Closed-partition fence (#358), Phase 1: an insert that
+                // would LAND new rows in a closed/compressed partition
+                // is refused here, before any file is written, so the
+                // whole record stays unapplied and a leader can roll its
+                // WAL record back instead of poisoning (see
+                // `rollback_failed_leader_record`). Fully-overlapping
+                // inserts are exempt: their rows are already on disk
+                // (idempotent replay of a landed record whose partition
+                // was closed by a later record).
+                if ins.start_row + rows as u64 > current
+                    && (handle.is_closed(ins.date) || handle.partition_is_compressed(ins.date))
+                {
+                    return Err(Error::PartitionClosed(ins.date));
+                }
                 inserts.push(InsPlan {
                     date: ins.date,
                     start_row: ins.start_row,
@@ -6674,6 +6719,40 @@ impl crate::Engine {
                                 restart = true;
                                 break 'replay;
                             }
+                            // Defence in depth (#358): a TxDmlCommit
+                            // retained in the WAL by a pre-fix build
+                            // whose insert hits a closed partition can
+                            // never apply at its log position. Refuse
+                            // the open naming the exact record instead
+                            // of the bare io error — skipping it silently
+                            // would break the record's cross-partition
+                            // atomicity and every positional successor.
+                            if let Error::PartitionClosed(date) = e {
+                                let is_txdml = match &record.kind {
+                                    RecordKind::TxDmlCommit(_) => true,
+                                    RecordKind::Batch { entries } => entries
+                                        .iter()
+                                        .any(|en| matches!(en, RecordKind::TxDmlCommit(_))),
+                                    _ => false,
+                                };
+                                if is_txdml {
+                                    return Err(Error::CorruptLog(format!(
+                                        "WAL replay refused record seq {} \
+                                         (TxDmlCommit): insert partition {date} \
+                                         is closed (late rows for a \
+                                         closed/compressed date are refused); \
+                                         record retained unshipped by a \
+                                         pre-fix build — refusing to open the \
+                                         data directory; truncate the WAL \
+                                         after seq {} to roll this \
+                                         never-applied transaction back, or \
+                                         restore from backup",
+                                        record.seq,
+                                        record.seq - 1
+                                    )));
+                                }
+                                return Err(Error::PartitionClosed(date));
+                            }
                             return Err(e);
                         }
                     }
@@ -6982,6 +7061,45 @@ impl crate::Engine {
             }
             if !marker_ok {
                 continue;
+            }
+            // Never cut into a live tombstone/update overlay: the
+            // overlay's `snapshot_end` indexes physical rows, so
+            // truncating below it would leave a committed pointer
+            // whose snapshot_end exceeds the recovered physical
+            // rows (the seed-13 `.updated` corruption shape,
+            // #362). The proof fold models every row-landing kind,
+            // so this should be unreachable; if it ever fires, the
+            // surplus stays (loudly logged) instead of corrupting
+            // the partition. A snapshot that cannot even be taken
+            // (e.g. an already-corrupt overlay) likewise vetoes
+            // the cut.
+            if !handle.is_in_memory() {
+                let overlay_end = match handle.disk_snapshot(date) {
+                    Ok(snap) => {
+                        let upd = snap.updated.as_ref().map_or(0, |u| u.snapshot_end);
+                        let del = snap.deleted.as_ref().map_or(0, |d| d.snapshot_end);
+                        Some(upd.max(del) as u64)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[repl] startup heal: table {table:?} partition {date}: \
+                             overlay snapshot probe failed ({e}); skipping truncation"
+                        );
+                        None
+                    }
+                };
+                match overlay_end {
+                    Some(end) if end > proven_rows => {
+                        eprintln!(
+                            "[repl] startup heal: table {table:?} partition {date}: \
+                             {physical} physical rows exceed log-proven {proven_rows} but a \
+                             live overlay indexes {end} rows; skipping truncation"
+                        );
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => continue,
+                }
             }
             match self.sealed_parted_index(&handle, date) {
                 Ok(Some((_, pi))) if (proven_rows as usize) < pi.body_rows() => {
@@ -7440,6 +7558,37 @@ impl crate::Engine {
                     );
                 }
             }
+        }
+        // Closed-partition refusal (#358): a TxDmlCommit (possibly in a
+        // Batch with SeqAlloc/SeqSetVal bookkeeping) whose Phase-1 fence
+        // refused an insert into a closed/compressed partition. Phase 1
+        // validates every partition before any file is written, so
+        // nothing from this record landed; truncate the WAL record and
+        // return the clean PartitionClosed (55000) — never poison, and
+        // never retain a record whose replay at restart would refuse
+        // the whole data directory.
+        let closed_txdml = matches!(orig, Error::PartitionClosed(_))
+            && match &record.kind {
+                RecordKind::TxDmlCommit(_) => true,
+                RecordKind::Batch { entries } => entries
+                    .iter()
+                    .any(|e| matches!(e, RecordKind::TxDmlCommit(_))),
+                _ => false,
+            };
+        if closed_txdml {
+            return match wal.truncate_after(record.seq - 1) {
+                Ok(()) => Err(orig),
+                Err(rb) => poison(
+                    state,
+                    format!("apply failed ({orig}); wal rollback truncate failed ({rb})"),
+                    format!(
+                        "apply failed ({orig}); outcome unknown: WAL rollback truncate \
+                         failed ({rb}); record seq {} retained unshipped; node poisoned \
+                         until restart",
+                        record.seq
+                    ),
+                ),
+            };
         }
         if let RecordKind::CreateTable { name, .. } = &record.kind {
             // Single-table create: remove the half-created table,
@@ -9074,6 +9223,167 @@ mod tests {
         }
     }
 
+    /// #362: rows landed ONLY by a chunked-tx COPY commit
+    /// (`TxBegin`/`TxChunk`/`TxCommit`, Segment placement) are
+    /// log-proven at their committed absolute end. The startup
+    /// heal must NOT truncate them to the zero-proof (0) on
+    /// restart — that silently dropped acked COPY rows on the
+    /// restarted node (seeds 10/22) and, under a live `.updated`
+    /// overlay, left a pointer beyond the recovered physical
+    /// rows (seed 13). Edge: with the applied floor BELOW the
+    /// commit seq, the same rows are unproven and ARE cut (the
+    /// SM re-applies the commit after startup in Raft mode).
+    #[test]
+    fn startup_heal_keeps_copy_committed_rows() {
+        use std::path::Path;
+
+        use crate::repl::record::{TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPurpose};
+        use crate::{ColumnData, ColumnDef, ColumnType, QueryResult};
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let open = |root: &Path| -> (Arc<Engine>, Arc<ReplState>) {
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "copy-heal".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            (engine, state)
+        };
+        let rows = |engine: &Engine| -> Vec<Option<String>> {
+            match engine
+                .execute("SELECT px FROM trades ORDER BY ts")
+                .expect("query")
+            {
+                QueryResult::Rows(rs) => rs
+                    .to_text_rows()
+                    .into_iter()
+                    .map(|r| r.into_iter().next().flatten())
+                    .collect(),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        // Build: Create(1) + TxBegin(2) + TxChunk(3) + TxCommit(4),
+        // all applied through the normal apply path.
+        let build = |root: &Path| {
+            let (engine, state) = open(root);
+            let wal = state.wal().expect("wal open");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("append create");
+            engine.apply_log_record(&create).expect("apply create");
+            let begin = wal
+                .append_no_wait(
+                    RecordKind::TxBegin {
+                        txid: 77,
+                        table: "trades".to_string(),
+                        schema_version: 1,
+                        purpose: TxPurpose::Copy,
+                    },
+                    1,
+                )
+                .expect("append begin");
+            engine.apply_log_record(&begin).expect("apply begin");
+            let chunk = wal
+                .append_no_wait(
+                    RecordKind::TxChunk {
+                        txid: 77,
+                        chunk_seq: 0,
+                        partitions: vec![TxPartitionChunk {
+                            date,
+                            placement: TxPlacement::Segment,
+                            start_row: 0,
+                            columns: vec![
+                                ColumnData::Timestamp(vec![100, 101]),
+                                ColumnData::Float(vec![1.5, 2.5]),
+                            ],
+                        }],
+                    },
+                    1,
+                )
+                .expect("append chunk");
+            engine.apply_log_record(&chunk).expect("apply chunk");
+            let commit = wal
+                .append_no_wait(
+                    RecordKind::TxCommit {
+                        txid: 77,
+                        table: "trades".to_string(),
+                        schema_version: 1,
+                        partitions: vec![TxPartitionCommit {
+                            date,
+                            placement: TxPlacement::Segment,
+                            start_row: 0,
+                            row_count: 2,
+                        }],
+                    },
+                    1,
+                )
+                .expect("append commit");
+            engine.apply_log_record(&commit).expect("apply commit");
+            assert_eq!(rows(&engine).len(), 2, "COPY rows live before restart");
+            drop(wal);
+            drop(engine);
+        };
+
+        // Applied floor covers the commit: COPY rows are proven
+        // and survive the startup heal untouched.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path());
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(4).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
+                rows(&engine),
+                vec![Some("1.5".to_string()), Some("2.5".to_string())],
+                "COPY-committed rows must survive the startup heal (#362)"
+            );
+        }
+
+        // Edge: floor below the commit seq — the COPY rows are
+        // above the applied watermark and unproven, so the heal
+        // still cuts them (SM re-apply re-lands them in Raft).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            build(dir.path());
+            let (engine, state) = open(dir.path());
+            state.force_set_applied_persisted(2).expect("floor");
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            assert_eq!(
+                rows(&engine).len(),
+                0,
+                "rows above the applied floor must still be cut by the heal"
+            );
+        }
+    }
+
     /// `fold_proven_rows`: appends at/below the applied floor set
     /// absolute ends; tombstone deletes keep the proof; rewrites
     /// poison it and only a later at-or-below-floor append
@@ -9310,6 +9620,106 @@ mod tests {
             proven2.keys().all(|(t, _)| t != "newt"),
             "no append proof may exist for the just-created table"
         );
+
+        // #362: a chunked-tx (COPY) commit lands at the absolute
+        // end start_row + row_count per partition. Chunks poison,
+        // the commit re-establishes — a COPY-only partition must
+        // end proven to its committed rows, never zero-proof.
+        let mut proven3: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        let mut tx3: HashMap<u64, String> = HashMap::new();
+        let mut created3: std::collections::HashSet<String> = Default::default();
+        let tx_commit = |start_row: u64, row_count: u64| RecordKind::TxCommit {
+            txid: 42,
+            table: "trades".to_string(),
+            schema_version: 1,
+            partitions: vec![crate::repl::record::TxPartitionCommit {
+                date,
+                placement: crate::repl::record::TxPlacement::Segment,
+                start_row,
+                row_count,
+            }],
+        };
+        fold_proven_rows(
+            &RecordKind::TxBegin {
+                txid: 42,
+                table: "trades".to_string(),
+                schema_version: 1,
+                purpose: TxPurpose::Copy,
+            },
+            1,
+            FLOOR,
+            0,
+            &mut proven3,
+            &mut tx3,
+            &mut created3,
+        );
+        fold_proven_rows(
+            &RecordKind::TxChunk {
+                txid: 42,
+                chunk_seq: 0,
+                partitions: vec![],
+            },
+            2,
+            FLOOR,
+            0,
+            &mut proven3,
+            &mut tx3,
+            &mut created3,
+        );
+        fold_proven_rows(
+            &tx_commit(0, 3),
+            3,
+            FLOOR,
+            0,
+            &mut proven3,
+            &mut tx3,
+            &mut created3,
+        );
+        assert_eq!(
+            proven3.get(&key),
+            Some(&Some(3)),
+            "COPY commit at/below floor proves start_row + row_count"
+        );
+        // A later COPY commit for the same partition extends the
+        // absolute end; a commit above the floor does not.
+        fold_proven_rows(
+            &tx_commit(3, 2),
+            4,
+            FLOOR,
+            0,
+            &mut proven3,
+            &mut tx3,
+            &mut created3,
+        );
+        assert_eq!(proven3.get(&key), Some(&Some(5)));
+        fold_proven_rows(
+            &tx_commit(5, 7),
+            20, // above FLOOR
+            FLOOR,
+            0,
+            &mut proven3,
+            &mut tx3,
+            &mut created3,
+        );
+        assert_eq!(
+            proven3.get(&key),
+            Some(&Some(5)),
+            "commit above the floor must not extend the proof"
+        );
+        // First-seen commit above the floor proves only its start.
+        let mut proven4: HashMap<(String, Date), Option<u64>> = HashMap::new();
+        let mut tx4: HashMap<u64, String> = HashMap::new();
+        let mut created4: std::collections::HashSet<String> = Default::default();
+        fold_proven_rows(
+            &tx_commit(4, 2),
+            20,
+            FLOOR,
+            0,
+            &mut proven4,
+            &mut tx4,
+            &mut created4,
+        );
+        assert_eq!(proven4.get(&key), Some(&Some(4)));
     }
 
     /// F3 (durability audit): after a checkpoint writes the

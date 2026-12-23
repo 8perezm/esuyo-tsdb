@@ -12308,16 +12308,22 @@ fn plan_select_inner(
     // First/last ordering column (issue #313): SAMPLE BY always
     // orders by its bucketing timestamp; a legacy single-table
     // aggregate orders by the designated timestamp (the first
-    // TIMESTAMP/TIMESTAMPTZ column) when it carries first/last.
+    // TIMESTAMP/TIMESTAMPTZ column) when it carries first/last or
+    // arg_max/arg_min (their equal-key tie-break, issue #293).
     // Joins/derived sources keep storage order (`None`).
     let fl_ts_idx = match &sample_by {
         Some(sample) => Some(sample.ts_idx),
         None => {
+            // arg_max/arg_min (max_by/min_by) also need the ordering
+            // column: equal keys are tie-broken by (ts, storage seq)
+            // order (issue #293), which the executor only supplies
+            // when fl_ts_idx is set.
             if table_name.is_some()
                 && source.is_none()
-                && aggregates
-                    .iter()
-                    .any(|d| matches!(d.func, AggFunc::First | AggFunc::Last))
+                && aggregates.iter().any(|d| {
+                    matches!(d.func, AggFunc::First | AggFunc::Last)
+                        || matches!(d.func, AggFunc::Ext(ExtAggFunc::MaxBy | ExtAggFunc::MinBy))
+                })
             {
                 columns
                     .iter()
@@ -17468,7 +17474,19 @@ impl<'a> ExprPlanner<'a> {
             wrap_filter_arg(filter, expr_arg(self, &arg_asts[0])?)
         };
         let second = if func.argc() == 2 {
-            Some(expr_arg(self, &arg_asts[1])?)
+            let key = expr_arg(self, &arg_asts[1])?;
+            // max_by/min_by keep a genuine NULL value at the
+            // extremal key (issue #293), so the FILTER CASE-wrap on
+            // the value alone can no longer reject filtered rows
+            // (they arrive as NULL values).  Wrapping the key too
+            // makes a rejected row carry a NULL key, which never
+            // wins; a genuine NULL value with a passing filter
+            // keeps its key and still competes.
+            if matches!(func, ExtAggFunc::MaxBy | ExtAggFunc::MinBy) {
+                Some(wrap_filter_arg(filter, key))
+            } else {
+                Some(key)
+            }
         } else {
             None
         };
@@ -17838,7 +17856,15 @@ impl<'a> ExprPlanner<'a> {
         // not TRUE (exactly PostgreSQL's FILTER semantics) while keeping
         // genuine NULL inputs. Every other aggregate keeps the CASE wrap.
         let mut filter_extra: Vec<Expr> = Vec::new();
-        let arg = if func == AggFunc::ArrayAgg && filter.is_some() {
+        // first()/last() keep a genuine NULL extremal value (issue
+        // #293), so a FILTER CASE-wrap on the argument cannot
+        // reject filtered rows (they would arrive as NULL values
+        // and wrongly win).  Carry the filter as a trailing flag
+        // operand instead, like array_agg; the generic kernel
+        // skips rows whose flag is not TRUE.
+        let arg = if matches!(func, AggFunc::ArrayAgg | AggFunc::First | AggFunc::Last)
+            && filter.is_some()
+        {
             filter_extra.push(filter.clone().expect("checked above"));
             arg
         } else {
