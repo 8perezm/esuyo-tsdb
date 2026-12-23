@@ -1440,6 +1440,10 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
     let mut second = 0.0f64;
     let mut fpos = 0usize;
     let mut ipos = 0usize;
+    // Issue #294: a format with no date fields at all (literal-only
+    // or time-only patterns such as 'hello') must not silently
+    // produce the default epoch date; it is an error.
+    let mut has_date_field = false;
     let fbytes = fmt.as_bytes();
     while fpos < fbytes.len() {
         if fbytes[fpos] == b'"' {
@@ -1465,13 +1469,23 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
         }
         if let Some((tok, len)) = format_token_at(fbytes, fpos) {
             match tok {
-                "YYYY" => year = parse_digits(text, &mut ipos, 4)?,
+                "YYYY" => {
+                    year = parse_digits(text, &mut ipos, 4)?;
+                    has_date_field = true;
+                }
                 "YY" => {
                     let y = parse_digits(text, &mut ipos, 2)?;
                     year = if y >= 70 { 1900 + y } else { 2000 + y };
+                    has_date_field = true;
                 }
-                "MM" => month = parse_digits(text, &mut ipos, 2)?,
-                "DD" => day = parse_digits(text, &mut ipos, 2)?,
+                "MM" => {
+                    month = parse_digits(text, &mut ipos, 2)?;
+                    has_date_field = true;
+                }
+                "DD" => {
+                    day = parse_digits(text, &mut ipos, 2)?;
+                    has_date_field = true;
+                }
                 "HH24" | "HH12" | "HH" => hour = parse_digits(text, &mut ipos, 2)?,
                 "MI" => minute = parse_digits(text, &mut ipos, 2)?,
                 "SS" => second = parse_digits(text, &mut ipos, 2)? as f64,
@@ -1506,6 +1520,11 @@ fn parse_timestamp_fmt(text: &str, fmt: &str, want_midnight: bool) -> Result<Val
             "to_date/to_timestamp: trailing input {:?}",
             &text[ipos..]
         )));
+    }
+    if !has_date_field {
+        return Err(Error::TypeError(
+            "to_date/to_timestamp: format has no date fields".into(),
+        ));
     }
     if want_midnight {
         hour = 0;

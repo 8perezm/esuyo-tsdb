@@ -22798,7 +22798,7 @@ fn update_agg(
                 // `order_vals` feeds inline ORDER BY inside collecting
                 // aggregates (json_agg/jsonb_agg); other extension states
                 // ignore it.
-                st.update(args, order_vals, dict)?;
+                st.update(args, order_vals, dict, ord)?;
             }
             Ok(())
         }
@@ -22868,7 +22868,21 @@ fn update_agg(
         }
         _ => {
             let Some(value) = arg else { return Ok(()) };
-            if value.is_null() {
+            // first()/last() with FILTER carry the condition as a
+            // trailing flag operand (see the planner): a row whose
+            // flag is not TRUE is rejected outright, unlike a
+            // genuine NULL value which still competes (#293).
+            if matches!(def.func, AggFunc::First | AggFunc::Last) {
+                if let Some(Some(flag)) = args.get(1) {
+                    if !matches!(flag, &Value::Bool(true)) {
+                        return Ok(());
+                    }
+                }
+            }
+            // first()/last() return the extremal row's value even
+            // when it is NULL (issue #293); every other aggregate
+            // here skips NULL inputs.
+            if value.is_null() && !matches!(def.func, AggFunc::First | AggFunc::Last) {
                 return Ok(());
             }
             if let Some(seen) = &mut state.seen {
@@ -22936,8 +22950,9 @@ fn update_agg(
                 (AggKind::First(slot), AggFunc::First) => {
                     // With an ordering key, first() is the value at
                     // the earliest (ts, seq); ties keep the incumbent
-                    // (earliest stored). Without one, the first
-                    // non-NULL encountered wins (storage order).
+                    // (earliest stored). Without one, the first row
+                    // encountered wins (storage order), even when its
+                    // value is NULL (issue #293).
                     let replace = match slot {
                         None => true,
                         Some(cur) => matches!((cur.ord, ord), (Some(c), Some(n)) if n < c),
@@ -24906,8 +24921,11 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
                 value: s,
             },
         ) => {
-            let s_present = s.as_ref().is_some_and(|v| !v.is_null());
-            let d_present = d.as_ref().is_some_and(|v| !v.is_null());
+            // Presence is "a candidate row was seen", not "a
+            // non-NULL value was seen": a NULL extremal value wins
+            // its merge exactly like any other value (#293).
+            let s_present = s.is_some();
+            let d_present = d.is_some();
             if s_present && (!d_present || sord < *dord) {
                 *dord = sord;
                 *d = s;
@@ -24923,8 +24941,8 @@ fn merge_acc(dst: &mut Acc, src: Acc, def: &AggregateDef, dict: &SymSnapshot) ->
                 value: s,
             },
         ) => {
-            let s_present = s.as_ref().is_some_and(|v| !v.is_null());
-            let d_present = d.as_ref().is_some_and(|v| !v.is_null());
+            let s_present = s.is_some();
+            let d_present = d.is_some();
             if s_present && (!d_present || sord >= *dord) {
                 *dord = sord;
                 *d = s;
@@ -25315,7 +25333,9 @@ fn kern_count_first_last<F: Fn(usize) -> bool>(
     fl_ts: Option<&[i64]>,
 ) -> Result<()> {
     for i in 0..len {
-        if !kept(mask, i) || is_null(i) {
+        // COUNT skips NULL arguments; first()/last() do not: the
+        // extremal row wins even when its value is NULL (#293).
+        if !kept(mask, i) || (func == AggFunc::Count && is_null(i)) {
             continue;
         }
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
@@ -28733,6 +28753,16 @@ fn is_textish_key(e: &Expr) -> bool {
 /// wide grouping, and multi-key grouping with a text key.
 fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| d.distinct) {
+        return AggMode::Generic;
+    }
+    // first()/last() with a FILTER flag operand must run on the
+    // generic kernel, which honours the flag (the typed
+    // first/last kernel has no flag input).
+    if plan
+        .aggregates
+        .iter()
+        .any(|d| matches!(d.func, AggFunc::First | AggFunc::Last) && !d.extra_args.is_empty())
+    {
         return AggMode::Generic;
     }
     // Median/array_agg/string_agg and ordered-set percentiles collect
@@ -41973,10 +42003,13 @@ fn parted_direct_agg(
             .collect();
         return match def.func {
             AggFunc::First | AggFunc::Last => {
+                // The extremal row wins even when its value is NULL
+                // (issue #293): pick the first/last row, not the
+                // first/last non-NULL value.
                 let pick = if def.func == AggFunc::First {
-                    vals.iter().find(|v| v.is_some())
+                    vals.first()
                 } else {
-                    vals.iter().rev().find(|v| v.is_some())
+                    vals.last()
                 };
                 Ok(pick
                     .and_then(|v| v.clone())
@@ -42334,9 +42367,10 @@ fn parted_direct_agg(
             }
         }
         AggFunc::First | AggFunc::Last => {
-            // Match the generic/typed semantics: FIRST keeps the first
-            // non-NULL value in scan (ts-ascending slice) order, LAST
-            // keeps the last one. NaN is the float NULL sentinel.
+            // Match the generic/typed semantics: FIRST/LAST keep the
+            // extremal row's value in scan (ts-ascending slice) order
+            // even when it is NULL (issue #293). NaN is the float
+            // NULL sentinel.
             let first = def.func == AggFunc::First;
             let mut out = Value::Null;
             let from_i = |x: i64| -> Value {
@@ -42348,82 +42382,42 @@ fn parted_direct_agg(
             };
             match &view {
                 RunView::F(v) => {
-                    if first {
-                        for &x in v.iter() {
-                            if !x.is_nan() {
-                                out = Value::Float(x);
-                                break;
-                            }
-                        }
-                    } else {
-                        for &x in v.iter() {
-                            if !x.is_nan() {
-                                out = Value::Float(x);
-                            }
+                    let pick = if first { v.first() } else { v.last() };
+                    if let Some(&x) = pick {
+                        if !x.is_nan() {
+                            out = Value::Float(x);
                         }
                     }
                 }
                 RunView::R(v) => {
-                    if first {
-                        for &x in v.iter() {
-                            if !x.is_nan() {
-                                out = Value::Float(f64::from(x));
-                                break;
-                            }
-                        }
-                    } else {
-                        for &x in v.iter() {
-                            if !x.is_nan() {
-                                out = Value::Float(f64::from(x));
-                            }
+                    let pick = if first { v.first() } else { v.last() };
+                    if let Some(&x) = pick {
+                        if !x.is_nan() {
+                            out = Value::Float(f64::from(x));
                         }
                     }
                 }
                 RunView::I(v, null) => {
-                    if first {
-                        for &x in v.iter() {
-                            if x != *null {
-                                out = from_i(x);
-                                break;
-                            }
-                        }
-                    } else {
-                        for &x in v.iter() {
-                            if x != *null {
-                                out = from_i(x);
-                            }
+                    let pick = if first { v.first() } else { v.last() };
+                    if let Some(&x) = pick {
+                        if x != *null {
+                            out = from_i(x);
                         }
                     }
                 }
                 RunView::S(v) => {
-                    if first {
-                        for &x in v.iter() {
-                            if x != SHORT_NULL {
-                                out = from_i(i64::from(x));
-                                break;
-                            }
-                        }
-                    } else {
-                        for &x in v.iter() {
-                            if x != SHORT_NULL {
-                                out = from_i(i64::from(x));
-                            }
+                    let pick = if first { v.first() } else { v.last() };
+                    if let Some(&x) = pick {
+                        if x != SHORT_NULL {
+                            out = from_i(i64::from(x));
                         }
                     }
                 }
                 RunView::I32(v) => {
-                    if first {
-                        for &x in v.iter() {
-                            if x != INT_NULL {
-                                out = from_i(i64::from(x));
-                                break;
-                            }
-                        }
-                    } else {
-                        for &x in v.iter() {
-                            if x != INT_NULL {
-                                out = from_i(i64::from(x));
-                            }
+                    let pick = if first { v.first() } else { v.last() };
+                    if let Some(&x) = pick {
+                        if x != INT_NULL {
+                            out = from_i(i64::from(x));
                         }
                     }
                 }
@@ -42460,7 +42454,8 @@ struct ColStats {
     f_max: Option<f64>,
     i_min: Option<i64>,
     i_max: Option<i64>,
-    /// First/last non-NULL values in scan order (FIRST/LAST).
+    /// Extremal-row values in scan order (FIRST/LAST, issue #293):
+    /// `None` also when the extremal row's value is NULL.
     f_first: Option<f64>,
     f_last: Option<f64>,
     i_first: Option<i64>,
@@ -42472,8 +42467,16 @@ fn col_stats_f(v: &[f64], need_i128: bool, need_sum: bool) -> Result<ColStats> {
     let (mut f_min, mut f_max): (Option<f64>, Option<f64>) = (None, None);
     let (mut i128_sum, mut i_min, mut i_max): (i128, Option<i64>, Option<i64>) = (0, None, None);
     let (mut f_first, mut f_last): (Option<f64>, Option<f64>) = (None, None);
+    // FIRST/LAST track the extremal row even when NULL (#293):
+    // record them for every row, outside the non-NULL guard below.
+    let mut seen_row = false;
     if need_i128 {
         for &x in v.iter() {
+            if !seen_row {
+                f_first = if x.is_nan() { None } else { Some(x) };
+                seen_row = true;
+            }
+            f_last = if x.is_nan() { None } else { Some(x) };
             if !x.is_nan() {
                 if need_sum {
                     acc.push(x);
@@ -42493,14 +42496,15 @@ fn col_stats_f(v: &[f64], need_i128: bool, need_sum: bool) -> Result<ColStats> {
                 if f_max.is_none_or(|c| x > c) {
                     f_max = Some(x);
                 }
-                if f_first.is_none() {
-                    f_first = Some(x);
-                }
-                f_last = Some(x);
             }
         }
     } else {
         for &x in v.iter() {
+            if !seen_row {
+                f_first = if x.is_nan() { None } else { Some(x) };
+                seen_row = true;
+            }
+            f_last = if x.is_nan() { None } else { Some(x) };
             if !x.is_nan() {
                 if need_sum {
                     acc.push(x);
@@ -42512,10 +42516,6 @@ fn col_stats_f(v: &[f64], need_i128: bool, need_sum: bool) -> Result<ColStats> {
                 if f_max.is_none_or(|c| x > c) {
                     f_max = Some(x);
                 }
-                if f_first.is_none() {
-                    f_first = Some(x);
-                }
-                f_last = Some(x);
             }
         }
     }
@@ -42539,8 +42539,15 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool, need_sum: bool) -> ColStats {
     let (mut i_min, mut i_max): (Option<i64>, Option<i64>) = (None, None);
     let (mut i_first, mut i_last): (Option<i64>, Option<i64>) = (None, None);
     let mut acc = CompensatedSum::default();
+    // FIRST/LAST track the extremal row even when NULL (#293).
+    let mut seen_row = false;
     if need_f {
         for &x in v.iter() {
+            if !seen_row {
+                i_first = if x == null { None } else { Some(x) };
+                seen_row = true;
+            }
+            i_last = if x == null { None } else { Some(x) };
             if x != null {
                 i128_sum += i128::from(x);
                 if need_sum {
@@ -42553,14 +42560,15 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool, need_sum: bool) -> ColStats {
                 if i_max.is_none_or(|c| x > c) {
                     i_max = Some(x);
                 }
-                if i_first.is_none() {
-                    i_first = Some(x);
-                }
-                i_last = Some(x);
             }
         }
     } else {
         for &x in v.iter() {
+            if !seen_row {
+                i_first = if x == null { None } else { Some(x) };
+                seen_row = true;
+            }
+            i_last = if x == null { None } else { Some(x) };
             if x != null {
                 i128_sum += i128::from(x);
                 n += 1;
@@ -42570,10 +42578,6 @@ fn col_stats_i(v: &[i64], null: i64, need_f: bool, need_sum: bool) -> ColStats {
                 if i_max.is_none_or(|c| x > c) {
                     i_max = Some(x);
                 }
-                if i_first.is_none() {
-                    i_first = Some(x);
-                }
-                i_last = Some(x);
             }
         }
     }
@@ -43094,6 +43098,7 @@ fn try_sample_by_parted(
     // to the generic SAMPLE BY path.
     let fused_shape = plan.aggregates.iter().all(|d| {
         !d.distinct
+            && d.extra_args.is_empty()
             && matches!(
                 d.func,
                 AggFunc::Count
@@ -44558,6 +44563,12 @@ fn try_sample_by_nokey_dense_rows(
             let mut compare_mode = false;
             let mut accs: Vec<NkAcc>;
             let mut fl_best: Vec<Option<Vec<i64>>>;
+            // Per-slot "a first/last candidate row was seen" flags
+            // (issue #293): the accumulator sentinel (NaN / i64::MIN)
+            // doubles as the NULL value, so positional mode needs
+            // this to keep a NULL extremal row instead of letting a
+            // later non-NULL row win.
+            let mut fl_seen: Vec<Vec<u8>>;
             'nk_pass: loop {
                 accs = plans
                     .iter()
@@ -44589,6 +44600,13 @@ fn try_sample_by_nokey_dense_rows(
                 } else {
                     Vec::new()
                 };
+                fl_seen = plans
+                    .iter()
+                    .map(|p| match p {
+                        NkAggPlan::First(..) => vec![0u8; slots],
+                        _ => Vec::new(),
+                    })
+                    .collect();
                 let mut sorted_seen = true;
                 let mut prev_ts = i64::MIN;
                 for (i, &ts) in ts_all.iter().take(nrows).enumerate() {
@@ -44629,64 +44647,65 @@ fn try_sample_by_nokey_dense_rows(
                                 let Some(col) = cols[pi].as_ref() else {
                                     return Ok(None);
                                 };
-                                if let Some(x) = nk_f(col, i) {
-                                    if compare_mode {
-                                        let best = fl_best[pi].as_mut().expect("first best ts");
-                                        if a[bidx].is_nan() || ts < best[bidx] {
-                                            a[bidx] = x;
-                                            best[bidx] = ts;
-                                        }
-                                    } else if a[bidx].is_nan() {
+                                // Candidate rows count even when the
+                                // value is NULL (#293): nk_f None is
+                                // stored as the NaN sentinel.
+                                let x = nk_f(col, i).unwrap_or(f64::NAN);
+                                if compare_mode {
+                                    let best = fl_best[pi].as_mut().expect("first best ts");
+                                    if ts < best[bidx] {
                                         a[bidx] = x;
+                                        best[bidx] = ts;
                                     }
+                                } else if fl_seen[pi][bidx] == 0 {
+                                    a[bidx] = x;
+                                    fl_seen[pi][bidx] = 1;
                                 }
                             }
                             (NkAggPlan::First(_, _), NkAcc::I(a)) => {
                                 let Some(col) = cols[pi].as_ref() else {
                                     return Ok(None);
                                 };
-                                if let Some(x) = nk_i(col, i) {
-                                    if compare_mode {
-                                        let best = fl_best[pi].as_mut().expect("first best ts");
-                                        if a[bidx] == i64::MIN || ts < best[bidx] {
-                                            a[bidx] = x;
-                                            best[bidx] = ts;
-                                        }
-                                    } else if a[bidx] == i64::MIN {
+                                let x = nk_i(col, i).unwrap_or(i64::MIN);
+                                if compare_mode {
+                                    let best = fl_best[pi].as_mut().expect("first best ts");
+                                    if ts < best[bidx] {
                                         a[bidx] = x;
+                                        best[bidx] = ts;
                                     }
+                                } else if fl_seen[pi][bidx] == 0 {
+                                    a[bidx] = x;
+                                    fl_seen[pi][bidx] = 1;
                                 }
                             }
                             (NkAggPlan::Last(_, _), NkAcc::F(a)) => {
                                 let Some(col) = cols[pi].as_ref() else {
                                     return Ok(None);
                                 };
-                                if let Some(x) = nk_f(col, i) {
-                                    if compare_mode {
-                                        let best = fl_best[pi].as_mut().expect("last best ts");
-                                        if a[bidx].is_nan() || ts >= best[bidx] {
-                                            a[bidx] = x;
-                                            best[bidx] = ts;
-                                        }
-                                    } else {
+                                let x = nk_f(col, i).unwrap_or(f64::NAN);
+                                if compare_mode {
+                                    let best = fl_best[pi].as_mut().expect("last best ts");
+                                    if ts >= best[bidx] {
                                         a[bidx] = x;
+                                        best[bidx] = ts;
                                     }
+                                } else {
+                                    a[bidx] = x;
                                 }
                             }
                             (NkAggPlan::Last(_, _), NkAcc::I(a)) => {
                                 let Some(col) = cols[pi].as_ref() else {
                                     return Ok(None);
                                 };
-                                if let Some(x) = nk_i(col, i) {
-                                    if compare_mode {
-                                        let best = fl_best[pi].as_mut().expect("last best ts");
-                                        if a[bidx] == i64::MIN || ts >= best[bidx] {
-                                            a[bidx] = x;
-                                            best[bidx] = ts;
-                                        }
-                                    } else {
+                                let x = nk_i(col, i).unwrap_or(i64::MIN);
+                                if compare_mode {
+                                    let best = fl_best[pi].as_mut().expect("last best ts");
+                                    if ts >= best[bidx] {
                                         a[bidx] = x;
+                                        best[bidx] = ts;
                                     }
+                                } else {
+                                    a[bidx] = x;
                                 }
                             }
                             (NkAggPlan::Min(_, _), NkAcc::F(a)) => {
@@ -44840,6 +44859,7 @@ fn try_sample_by_parted_nokey(
     // Plain column (or count(*)) aggregates over built-in types only.
     if plan.aggregates.iter().any(|d| {
         d.distinct
+            || !d.extra_args.is_empty()
             || !matches!(
                 d.func,
                 AggFunc::Count
@@ -51535,9 +51555,9 @@ fn wstate_add(
             }
         }
         WState::FirstLast(queue) => {
-            if !arg.is_null(row) {
-                queue.push_back(row);
-            }
+            // Every row queues, NULL-valued rows included: the
+            // extremal row wins even when its value is NULL (#293).
+            queue.push_back(row);
         }
         WState::Fallback => {}
     }
@@ -53239,6 +53259,8 @@ fn wj_transpose_parts(
 enum WjVal {
     I(i128),
     F(f64),
+    /// A NULL-valued row queued by a first/last kernel (#293).
+    Null,
 }
 
 fn wj_val_cmp(a: WjVal, b: WjVal) -> std::cmp::Ordering {
@@ -53259,6 +53281,7 @@ fn wj_value(v: WjVal) -> Result<Value> {
             .map(Value::Long)
             .map_err(|_| Error::Overflow("window join integer value overflowed i64".into())),
         WjVal::F(x) => Ok(float_value(x)),
+        WjVal::Null => Ok(Value::Null),
     }
 }
 
@@ -53517,14 +53540,12 @@ impl WjKernel {
                 }
             }
             WjKernel::FirstI { slot, q } | WjKernel::LastI { slot, q } => {
-                if let Some(v) = vals[*slot] {
-                    q.push_back((seq, v));
-                }
+                // NULL-valued rows queue too (#293): the extremal
+                // row wins even when its value is NULL.
+                q.push_back((seq, vals[*slot].unwrap_or(WjVal::Null)));
             }
             WjKernel::FirstF { slot, q } | WjKernel::LastF { slot, q } => {
-                if let Some(v) = vals[*slot] {
-                    q.push_back((seq, v));
-                }
+                q.push_back((seq, vals[*slot].unwrap_or(WjVal::Null)));
             }
         }
         Ok(())

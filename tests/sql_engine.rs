@@ -997,8 +997,11 @@ fn nupdate(spec: &NAgg, acc: &mut NAcc, args: &[ArgFn], row: &GenRow) {
                 }
             }
         }
+        // Issue #293: every row is a first/last candidate, even
+        // when its argument value is NULL (stored as Value::Null).
         NAgg::First(i) => {
-            if let (Some(v), NAcc::First(slot)) = (args[*i](row), acc) {
+            if let NAcc::First(slot) = acc {
+                let v = args[*i](row).unwrap_or(Value::Null);
                 let key = row.ts.unwrap_or(i64::MIN);
                 if slot.as_ref().is_none_or(|(best, _)| key < *best) {
                     *slot = Some((key, v));
@@ -1006,7 +1009,8 @@ fn nupdate(spec: &NAgg, acc: &mut NAcc, args: &[ArgFn], row: &GenRow) {
             }
         }
         NAgg::Last(i) => {
-            if let (Some(v), NAcc::Last(slot)) = (args[*i](row), acc) {
+            if let NAcc::Last(slot) = acc {
+                let v = args[*i](row).unwrap_or(Value::Null);
                 let key = row.ts.unwrap_or(i64::MIN);
                 if slot.as_ref().is_none_or(|(best, _)| key >= *best) {
                     *slot = Some((key, v));
