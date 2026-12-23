@@ -365,7 +365,13 @@ zone (with its abbreviation/offset for `TZ`/`OF`/`TZH`/`TZM`). Both
 reads the parsed wall time in the session zone, as in PostgreSQL).
 An input that does not match the format, or a format with no date
 fields (`YYYY`/`YY`/`MM`/`DD`), is an error — never a default or
-epoch date.
+epoch date. Over the wire these parse failures report SQLSTATE
+`22007` (`invalid_datetime_format`), as in PostgreSQL; well-formed
+input whose field values are out of range (month 13, hour 25, ...)
+reports `22008` (`datetime_field_overflow`), and a format code this
+engine does not support for parsing (for example `MON` or `Q` in
+`to_date`/`to_timestamp`; they remain available in `to_char`)
+reports `0A000` (`feature_not_supported`).
 `MILLISECONDS` is **not** a PostgreSQL `to_char` token (tokenization is
 greedy, so `MI` then literal text); a trailing `FM`/`FX` with no token
 after it is ignored, so `to_char(ts, 'FX')` is the empty string. Unknown

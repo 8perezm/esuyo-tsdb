@@ -729,3 +729,103 @@ fn seeded_oracle_sweep_first_last_arg() {
     }
     assert!(checked >= 200, "oracle compared only {checked} cells");
 }
+
+// ---------------------------------------------------------------------------
+// Issue #368: pgwire SQLSTATEs for to_date/to_timestamp failures.
+// Parse mismatches, garbage and field-less formats are 22007
+// (invalid_datetime_format, as in PostgreSQL); out-of-range field
+// values stay 22008; unsupported format codes stay 0A000.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "server")]
+mod wire_368 {
+    use std::sync::Arc;
+
+    use esuyo_tsdb::pg::{AuthMode, PgConfig, ServerHandle};
+    use tokio_postgres::{Client, Config, NoTls};
+
+    use super::Engine;
+
+    async fn start_engine(engine: Arc<Engine>) -> ServerHandle {
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            ..Default::default()
+        };
+        esuyo_tsdb::pg::start(engine, cfg).await.expect("start")
+    }
+
+    async fn connect_client(port: u16) -> Client {
+        let mut ccfg = Config::new();
+        ccfg.host("127.0.0.1")
+            .port(port)
+            .user("esuyo")
+            .dbname("esuyo");
+        let (client, connection) = ccfg.connect(NoTls).await.expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
+    async fn code(client: &Client, sql: &str) -> String {
+        let err = client
+            .simple_query(sql)
+            .await
+            .expect_err("expected a wire error");
+        err.code()
+            .map(|c| c.code().to_string())
+            .unwrap_or_else(|| format!("{err:?}"))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn to_date_sqlstates_match_postgresql() {
+        let engine = Arc::new(Engine::in_memory());
+        let server = start_engine(engine).await;
+        let client = connect_client(server.local_addr().port()).await;
+
+        // 22007 invalid_datetime_format: field-less formats, garbage,
+        // literal/separator mismatches, trailing input, short input,
+        // non-numeric fields and an unterminated quoted literal.
+        for sql in [
+            "SELECT to_date('hello', 'hello')",
+            "SELECT to_timestamp('hello', 'hello')",
+            "SELECT to_date('hello', '\"hello\"')",
+            "SELECT to_timestamp('10:20:30', 'HH24:MI:SS')",
+            "SELECT to_date('', '')",
+            "SELECT to_date('hello', 'YYYY-MM-DD')",
+            "SELECT to_timestamp('hello', 'YYYY-MM-DD HH24:MI:SS')",
+            "SELECT to_date('2026-12-11x', 'YYYY-MM-DD')",
+            "SELECT to_date('2026/12/11', 'YYYY-MM-DD')",
+            "SELECT to_date('2026-12', 'YYYY-MM-DD')",
+            "SELECT to_date('2026 hellx', 'YYYY \"hello\"')",
+            "SELECT to_date('2026-12-11', 'YYYY-MM-DD\"x')",
+        ] {
+            assert_eq!(code(&client, sql).await, "22007", "{sql}");
+        }
+
+        // 22008 datetime_field_overflow: well-formed text whose field
+        // values are out of range.
+        for sql in [
+            "SELECT to_date('2026-13-11', 'YYYY-MM-DD')",
+            "SELECT to_timestamp('2026-12-11 25:00:00', 'YYYY-MM-DD HH24:MI:SS')",
+        ] {
+            assert_eq!(code(&client, sql).await, "22008", "{sql}");
+        }
+
+        // 0A000 feature_not_supported: unsupported format codes.
+        for sql in [
+            "SELECT to_date('2026-12-11', 'YYYY-MON-DD')",
+            "SELECT to_date('2026-01', 'YYYY-Q')",
+        ] {
+            assert_eq!(code(&client, sql).await, "0A000", "{sql}");
+        }
+
+        // Valid input still parses over the wire.
+        let rows = client
+            .simple_query("SELECT to_date('2026-12-11', 'YYYY-MM-DD')")
+            .await
+            .expect("valid to_date over pgwire");
+        assert!(!rows.is_empty(), "valid to_date returns a row over pgwire");
+    }
+}
