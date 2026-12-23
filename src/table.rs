@@ -2972,6 +2972,20 @@ impl Table {
                 self.name
             )));
         };
+        // #307: sealing a date with no partition (or a partition
+        // holding zero physical rows) is a no-op that creates
+        // nothing — like VACUUM — instead of materialising a
+        // skeleton partition for a date that holds no data.
+        if !root.is_dir() || crate::partition::live_partition_rows(&root, &self.schema) == 0 {
+            return Ok(SealOutcome {
+                date: Some(date),
+                rows: 0,
+                symbols: 0,
+                generation: String::new(),
+                already_sealed: true,
+                elapsed_ms: 0,
+            });
+        }
         // Flush + drop this date's writer so no handle points at the
         // superseded generation while files are rewritten.
         let was_dirty: bool;
