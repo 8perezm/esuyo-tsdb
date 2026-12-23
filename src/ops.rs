@@ -2795,28 +2795,44 @@ fn sidecar_verdict(path: &Path, recorded_len: u64, recorded_crc: u32) -> OpsResu
 /// Partition storage directories under `root` (dirs holding a
 /// `.schema` file), sorted.
 fn find_partition_dirs(root: &Path) -> OpsResult<Vec<PathBuf>> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> OpsResult<()> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, ancestor_recorded: bool) -> OpsResult<()> {
         let mut entries: Vec<PathBuf> = Vec::new();
         for entry in fs::read_dir(dir)? {
             entries.push(entry?.path());
         }
         entries.sort();
-        // Record after recursing so parents precede children only by
-        // sort order anyway; the caller sorts the final list.
-        if dir.join(".schema").is_file() {
+        // Issue #342: discover partitions by storage evidence, not
+        // `.schema` alone — a schema-less directory carrying data
+        // files (CURRENT/.layout/.checksums/gen-* files) is a
+        // partition the backup source scan must verdict, not skip.
+        // Once a directory is recorded, its descendants (generation
+        // dirs) are not recorded again. Candidates are only
+        // `<date>/<table>`-shaped dirs (parent parses as a date):
+        // the tree root (symbol dictionary) and `wal/` (segment
+        // files) also carry non-dot files and must never be
+        // mistaken for partitions.
+        let parent_is_date = dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| crate::types::Date::parse(&n.to_string_lossy()).is_ok());
+        let recorded = ancestor_recorded
+            || (parent_is_date
+                && (dir.join(".schema").is_file()
+                    || crate::partition::partition_carries_data_evidence(dir)));
+        if recorded && !ancestor_recorded {
             out.push(dir.to_path_buf());
         }
         for path in entries {
             let ft = fs::symlink_metadata(&path)?.file_type();
             if ft.is_dir() {
-                walk(&path, out)?;
+                walk(&path, out, recorded)?;
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
     if root.is_dir() {
-        walk(root, &mut out)?;
+        walk(root, &mut out, false)?;
     }
     out.sort();
     Ok(out)
@@ -2882,6 +2898,10 @@ struct PartitionSourceMeta {
     entries: Vec<(String, u64, u32)>,
     sidecar_present: bool,
     sidecar_malformed: Option<String>,
+    /// Issue #342: the partition carries data files but its
+    /// `.schema` is missing — the source scan marks it corrupt
+    /// instead of verdicting it as an empty placeholder.
+    schema_missing_data_bearing: bool,
 }
 
 /// Collect [`PartitionSourceMeta`] for every partition under `root`
@@ -2916,6 +2936,8 @@ fn collect_partition_metas(root: &Path) -> OpsResult<Vec<PartitionSourceMeta>> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), false, None),
                 Err(e) => return Err(OpsError::Io(e)),
             };
+        let schema_missing_data_bearing = !dir.join(".schema").is_file()
+            && crate::partition::partition_carries_data_evidence(&dir);
         out.push(PartitionSourceMeta {
             part_rel,
             storage_rel,
@@ -2927,6 +2949,7 @@ fn collect_partition_metas(root: &Path) -> OpsResult<Vec<PartitionSourceMeta>> {
             entries,
             sidecar_present,
             sidecar_malformed,
+            schema_missing_data_bearing,
         });
     }
     out.sort_by(|a, b| a.storage_rel.cmp(&b.storage_rel));
@@ -3259,6 +3282,15 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
                 meta.sidecar_rel
             ));
         }
+        if meta.schema_missing_data_bearing {
+            // Issue #342: a data-bearing partition without `.schema`
+            // is corrupt source, never an empty placeholder — strict
+            // backups refuse it here instead of shipping it.
+            check.corrupt.push(format!(
+                "{} (missing .schema but partition carries data files)",
+                slash_rel(&meta.part_rel)
+            ));
+        }
         let storage = root.join(&meta.storage_rel);
         // Data evidence for the schema-presence rule (see
         // `has_data_evidence` — a var offsets sentinel alone is not
@@ -3577,6 +3609,12 @@ pub fn backup_data_dir_allow_corrupt(
             pre_corrupt.push(format!(
                 "{} (malformed .checksums sidecar: {detail})",
                 meta.sidecar_rel
+            ));
+        }
+        if meta.schema_missing_data_bearing {
+            pre_corrupt.push(format!(
+                "{} (missing .schema but partition carries data files)",
+                slash_rel(&meta.part_rel)
             ));
         }
         for (name, len, crc) in &meta.entries {
@@ -4771,6 +4809,75 @@ fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsResult<Vec<St
             }
         }
     }
+    // Issue #342: a manifest-consistent backup can also lose the
+    // `.schema` itself. Discover candidate partitions from the
+    // manifest's own file rels (`<date>/<table>/...`) and flag any
+    // `<date>/<table>` carrying data evidence (CURRENT, a `.layout`
+    // naming rows, a `.checksums` recording bytes, a compression
+    // manifest, or a non-staging data file at the partition root or
+    // in a `gen-*` generation) whose `.schema` is not in the backup.
+    // Staging-only and descriptor-only partitions carry none of this
+    // evidence and stay unflagged (empty placeholders pass).
+    {
+        let mut carrying: BTreeSet<String> = BTreeSet::new();
+        for rel in by_rel.keys() {
+            let parts: Vec<&str> = rel.split('/').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            if crate::types::Date::parse(parts[0]).is_err() {
+                continue;
+            }
+            if parts.iter().any(|c| {
+                c.starts_with(".seg-")
+                    || c.starts_with(".copy-tmp-")
+                    || c.starts_with(".alter-tmp-")
+                    || c.contains(".alter-tmp")
+            }) {
+                continue;
+            }
+            let part = format!("{}/{}", parts[0], parts[1]);
+            let fname = parts[parts.len() - 1];
+            let evidence = match fname {
+                "CURRENT" => true,
+                ".layout" => {
+                    let path = by_rel[rel].1.clone();
+                    match crate::partition::LayoutDesc::read_from(path.parent().unwrap_or(&path)) {
+                        Ok(Some(desc)) => desc.body_rows > 0,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    }
+                }
+                ".checksums" => {
+                    let path = by_rel[rel].1.clone();
+                    match fs::read(&path)
+                        .ok()
+                        .and_then(|b| crate::partition::parse_checksums(&b).ok())
+                    {
+                        Some(entries) => entries.iter().any(|(_, len, _)| *len > 0),
+                        None => true,
+                    }
+                }
+                _ => {
+                    !fname.starts_with('.')
+                        && !fname.ends_with(".parted")
+                        && !fname.ends_with(".gidx")
+                        && !fname.ends_with(".sidx")
+                        && !fname.ends_with(".tmp")
+                }
+            };
+            if evidence {
+                carrying.insert(part);
+            }
+        }
+        for part in carrying {
+            if !by_rel.contains_key(&format!("{part}/.schema")) {
+                missing.push(format!(
+                    "{part}/.schema (missing from backup; partition carries data files)"
+                ));
+            }
+        }
+    }
     missing.sort();
     missing.dedup();
     Ok(missing)
@@ -5546,14 +5653,12 @@ pub fn verify_backup_deep(backup_dir: &Path) -> OpsResult<VerifyReport> {
         )));
     }
     let leaf = read_manifest(backup_dir)?;
-    let scratch_root = std::env::temp_dir().join(format!(
-        "esuyo-deep-verify-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
+    // Unique per call (pid + clock nanos + process counter): two
+    // concurrent deep verifies in one process must never share a
+    // scratch tree (millisecond granularity collided under parallel
+    // test load, one verify deleting the other's tree mid-restore).
+    let scratch_root =
+        std::env::temp_dir().join(format!("esuyo-deep-verify-{}", unique_tmp_suffix()));
     let data = scratch_root.join("data");
     let result = (|| -> OpsResult<()> {
         restore_backup(backup_dir, &data)?;

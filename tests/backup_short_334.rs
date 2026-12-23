@@ -311,6 +311,186 @@ fn deep_verify_and_restore_refuse_short_backup_missing_generation() {
     );
 }
 
+/// Round 2 (#342): copy `good` to `short`, strip every manifest file
+/// line (and on-disk file) matching `strip`, rewrite the manifest
+/// end line consistently, and assert plain verify still passes —
+/// the backup is internally consistent, only semantically short.
+fn strip_backup_files(good: &Path, short: &Path, strip: &dyn Fn(&str) -> bool) -> usize {
+    copy_tree(good, short);
+    let manifest_path = short.join(BACKUP_MANIFEST_NAME);
+    let text = fs::read_to_string(&manifest_path).expect("manifest");
+    let mut body_lines: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let (mut kept_files, mut kept_bytes) = (0usize, 0u64);
+    for line in text.lines() {
+        if line.starts_with("end\t") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let kw = fields.first().copied().unwrap_or("");
+        if (kw == "file" || kw == "reffile") && fields.len() >= 6 {
+            let rel = fields[5];
+            if strip(rel) {
+                removed.push(rel.to_string());
+                continue;
+            }
+            kept_files += 1;
+            kept_bytes += fields[2].parse::<u64>().unwrap_or(0);
+        }
+        body_lines.push(line.to_string());
+    }
+    for rel in &removed {
+        let mut p = short.join(BACKUP_DATA_DIR);
+        for comp in rel.split('/') {
+            p.push(comp);
+        }
+        let _ = fs::remove_file(&p);
+    }
+    let mut body = body_lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    let crc = crc32c(body.as_bytes());
+    let sha = sha256_hex(body.as_bytes());
+    body.push_str(&format!(
+        "end\t{kept_files}\t{kept_bytes}\t{crc:08x}\t{sha}\n"
+    ));
+    fs::write(&manifest_path, body).expect("rewrite manifest");
+    removed.len()
+}
+
+/// Issue #342 shape (a): `.schema` alone removed from a compressed,
+/// sealed partition (manifest rewritten to match). Deep verify and
+/// restore must both refuse; no target tree may be left.
+#[test]
+fn deep_verify_and_restore_refuse_backup_missing_schema() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let warm = tmp.path().join("warm");
+    let leader = repl_leader_tiered(&data, &warm);
+    build_334_shape(&leader);
+    let good = tmp.path().join("backup-good");
+    backup_online(&leader, &good, &OnlineBackupOptions::default()).expect("good backup");
+    verify_backup_deep(&good).expect("good control deep-verifies");
+
+    let short = tmp.path().join("backup-noschema");
+    let n = strip_backup_files(&good, &short, &|rel: &str| rel == "2026.12.11/t/.schema");
+    assert_eq!(n, 1, "fixture strips exactly the .schema");
+    // Plain verify already refuses it (missing-column scan discovers
+    // the partition by data evidence, not by the missing .schema).
+    let err = verify_backup(&short).expect_err("plain verify must refuse missing .schema");
+    assert!(
+        err.to_string().contains(".schema"),
+        "plain refusal must name .schema: {err}"
+    );
+
+    let err = verify_backup_deep(&short).expect_err("deep verify must refuse missing .schema");
+    assert!(
+        err.to_string().contains(".schema"),
+        "deep refusal must name .schema: {err}"
+    );
+    let target = tmp.path().join("restored-noschema");
+    let err = restore_backup(&short, &target).expect_err("restore must refuse missing .schema");
+    assert!(
+        err.to_string().contains(".schema"),
+        "restore refusal must name .schema: {err}"
+    );
+    assert!(!target.exists(), "refused restore leaves no target tree");
+    eprintln!("backup-short-334 #342a cases examined: N=1 crafted missing-.schema backup, deep+restore refused");
+}
+
+/// Issue #342 shape (b), strengthened: `.schema`, `CURRENT` and every
+/// generation file removed, leaving only `.layout` (naming sealed
+/// body rows) as partition evidence. Pre-#307 verify-data skipped
+/// this partition entirely (no CURRENT, no top-level column files);
+/// discovery by storage evidence must still refuse it everywhere.
+#[test]
+fn deep_verify_and_restore_refuse_backup_with_only_layout_evidence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let warm = tmp.path().join("warm");
+    let leader = repl_leader_tiered(&data, &warm);
+    build_334_shape(&leader);
+    let good = tmp.path().join("backup-good");
+    backup_online(&leader, &good, &OnlineBackupOptions::default()).expect("good backup");
+    verify_backup_deep(&good).expect("good control deep-verifies");
+
+    let short = tmp.path().join("backup-layoutonly");
+    let n = strip_backup_files(&good, &short, &|rel: &str| {
+        rel == "2026.12.11/t/.schema"
+            || rel == "2026.12.11/t/CURRENT"
+            || rel.starts_with("2026.12.11/t/gen-")
+    });
+    assert!(n >= 3, "fixture strips schema+CURRENT+gen files ({n})");
+    // The .layout evidence really is still in the crafted backup.
+    assert!(
+        short
+            .join(BACKUP_DATA_DIR)
+            .join("2026.12.11/t/.layout")
+            .is_file(),
+        "fixture keeps .layout as sole evidence"
+    );
+    let err = verify_backup(&short).expect_err("plain verify must refuse layout-only partition");
+    assert!(
+        err.to_string().contains(".schema"),
+        "plain refusal must name .schema: {err}"
+    );
+
+    let err =
+        verify_backup_deep(&short).expect_err("deep verify must refuse layout-only partition");
+    assert!(
+        err.to_string().contains(".schema"),
+        "deep refusal must name .schema: {err}"
+    );
+    let target = tmp.path().join("restored-layoutonly");
+    let err =
+        restore_backup(&short, &target).expect_err("restore must refuse layout-only partition");
+    assert!(
+        err.to_string().contains(".schema"),
+        "restore refusal must name .schema: {err}"
+    );
+    assert!(!target.exists(), "refused restore leaves no target tree");
+    eprintln!("backup-short-334 #342b cases examined: N=1 crafted layout-only backup ({n} files stripped), deep+restore refused");
+}
+
+/// Positive control: a legitimately EMPTY placeholder partition
+/// (`.schema` present, zero-length column files, no rows — the
+/// #307/seal-empty shape) must still back up, deep-verify and
+/// restore cleanly; evidence-based discovery must not refuse it.
+#[test]
+fn empty_placeholder_partition_backups_and_restores_clean() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let warm = tmp.path().join("warm");
+    let leader = repl_leader_tiered(&data, &warm);
+    build_334_shape(&leader);
+    // Fabricate an empty placeholder partition for a third date in
+    // the live tree (schema copied from a real partition).
+    let schema = fs::read(data.join("2026.12.12/t/.schema")).expect("seeded .schema");
+    let placeholder = data.join("2026.12.13/t");
+    fs::create_dir_all(&placeholder).expect("placeholder dir");
+    fs::write(placeholder.join(".schema"), schema).expect("placeholder .schema");
+    for col in ["id", "ts", "sym", "px", "qty"] {
+        fs::write(placeholder.join(col), b"").expect("empty column");
+    }
+    let want = oracle(&leader);
+
+    let backup = tmp.path().join("backup");
+    backup_online(&leader, &backup, &OnlineBackupOptions::default())
+        .expect("backup with empty placeholder partition");
+    verify_backup_deep(&backup).expect("deep verify passes placeholder backup");
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore passes placeholder backup");
+    let reports = verify_data_dir(&restored).expect("verify-data restored");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "restored placeholder tree must verify clean"
+    );
+    let engine = Engine::open(&restored).expect("open restored");
+    assert_eq!(oracle(&engine), want, "oracle unchanged by placeholder");
+    eprintln!("backup-short-334 placeholder cases examined: N=1 empty partition round-trip clean");
+}
+
 fn copy_tree(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).expect("dst dir");
     for entry in fs::read_dir(src).expect("read src") {
