@@ -1399,6 +1399,104 @@ fn merge_tail_var_into(
     ));
     let dst_base = std::fs::metadata(&dst_blob_path).map_or(0, |m| m.len());
 
+    // Text-var tail (#360): a dictionary-reference record carries an
+    // ABSOLUTE offset into the SOURCE blob, but the destination blob
+    // is the permuted seal/vacuum body followed by this tail — the
+    // literal a reference names sits at a different offset (or is not
+    // in the copied range at all), so copying the record verbatim
+    // either points at the wrong literal (silent wrong TEXT values)
+    // or at a non-literal / wrong-length span (torn-record
+    // corruption). Expand every reference to its literal record,
+    // exactly like `write_permuted_var_column` does for the body;
+    // literal and NULL spans copy verbatim. Offsets accumulate over
+    // the expanded bytes, blob first then offsets (crash order).
+    if def.is_text_var_column() {
+        let src_blob_len = std::fs::metadata(&src_blob_path).map_or(0, |m| m.len());
+        let mut src_offsets = std::fs::File::open(&src_offsets_path)?;
+        src_offsets.seek(SeekFrom::Start(from as u64 * 8))?;
+        let read_entry = |file: &mut std::fs::File| -> Result<u64> {
+            let mut buf = [0u8; 8];
+            file.read_exact(&mut buf)?;
+            Ok(u64::from_le_bytes(buf))
+        };
+        let mut lo = read_entry(&mut src_offsets)?;
+        let mut src_blob = std::fs::File::open(&src_blob_path)?;
+        let mut dst_blob = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&dst_blob_path)?;
+        let mut cur = dst_base;
+        let mut entries: Vec<u64> = Vec::with_capacity((to - from) as usize);
+        for _ in (from + 1)..=to {
+            let hi = read_entry(&mut src_offsets)?;
+            if hi < lo || hi > src_blob_len {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: text-var tail span {lo}..{hi} out of blob ({} bytes)",
+                    src_offsets_path.display(),
+                    src_blob_len
+                )));
+            }
+            if hi > lo {
+                let span_len = (hi - lo) as usize;
+                let mut span = vec![0u8; span_len];
+                src_blob.seek(SeekFrom::Start(lo))?;
+                src_blob.read_exact(&mut span)?;
+                match crate::types::text_var_ref_parts(&span) {
+                    Some((target, len)) => {
+                        let t = target as usize;
+                        let lit_end = t
+                            .checked_add(1)
+                            .and_then(|s| s.checked_add(len as usize))
+                            .ok_or_else(|| {
+                                Error::CorruptColumnFile(format!(
+                                    "{}: text-var reference target {t} len {len} overflows",
+                                    src_offsets_path.display()
+                                ))
+                            })?;
+                        if lit_end > src_blob_len as usize
+                            || src_blob.seek(SeekFrom::Start(t as u64)).is_err()
+                        {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: text-var reference target {t} len {len} out of blob",
+                                src_offsets_path.display()
+                            )));
+                        }
+                        let mut lit = vec![0u8; lit_end - t];
+                        src_blob.read_exact(&mut lit)?;
+                        if lit.first() != Some(&crate::types::TEXT_VAR_TAG) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: text-var reference target {t} is not a literal record",
+                                src_offsets_path.display()
+                            )));
+                        }
+                        dst_blob.write_all(&lit)?;
+                        cur += lit.len() as u64;
+                    }
+                    None => {
+                        dst_blob.write_all(&span)?;
+                        cur += span.len() as u64;
+                    }
+                }
+            }
+            entries.push(cur);
+            lo = hi;
+        }
+        dst_blob.flush()?;
+        dst_blob.sync_all()?;
+        drop(dst_blob);
+        let dst_offsets = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&dst_offsets_path)?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 16, dst_offsets.try_clone()?);
+        for entry in &entries {
+            out.write_all(&entry.to_le_bytes())?;
+        }
+        out.flush()?;
+        dst_offsets.sync_all()?;
+        return Ok(());
+    }
+
     // Source offsets for rows [from, to]: entries from..=to.
     let mut src_offsets = std::fs::File::open(&src_offsets_path)?;
     src_offsets.seek(SeekFrom::Start(from as u64 * 8))?;
@@ -1642,7 +1740,23 @@ pub(crate) fn publish_built_generation(
     let mut flags = attributes::read_attrs(root).unwrap_or_default();
     if let Some(def) = ts_def {
         let non_empty_slices = built.offsets.windows(2).filter(|w| w[1] > w[0]).count();
-        flags.insert(def.name.clone(), non_empty_slices <= 1);
+        // The single-slice rule certifies only the permuted BODY
+        // (#361): rows tail-merged past `body_rows` (above, or bulk-
+        // merged by the caller before publish) keep their append
+        // order, which can break global ts order. Certify `sorted`
+        // only when the published generation's ts column actually
+        // is non-decreasing end to end; any doubt stays false.
+        let sorted = non_empty_slices <= 1
+            && match std::fs::read(built.tmp_dir.join(&def.name)) {
+                Ok(bytes) => {
+                    let entries = bytes.as_chunks::<8>().0;
+                    entries
+                        .windows(2)
+                        .all(|w| i64::from_le_bytes(w[0]) <= i64::from_le_bytes(w[1]))
+                }
+                Err(_) => false,
+            };
+        flags.insert(def.name.clone(), sorted);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
     desc.write_atomic(root)?;
@@ -1995,6 +2109,140 @@ mod tests {
         assert_eq!(
             got, want,
             "numeric-var values must follow the seal permutation"
+        );
+    }
+
+    /// Regression (#360): the bg-seal/vacuum tail merge copied
+    /// text-var dictionary-reference records verbatim into the built
+    /// generation, whose blob layout differs from the source — the
+    /// absolute target then named the wrong literal (silent wrong
+    /// TEXT values) or a non-exact span (torn-record corruption).
+    /// The tail merge must expand references against the SOURCE
+    /// blob. N = the 4 tail rows plus 1 corrupt-tail refusal case.
+    #[test]
+    fn merge_tail_expands_text_var_references() {
+        let def = ColumnDef {
+            name: "tag".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        };
+        assert!(def.is_text_var_column());
+        let schema = [def];
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::create_dir_all(&dst).expect("mkdir dst");
+
+        // Source rows: lit t11, lit t12, lit t9, ref(0,3)->t11,
+        // lit t0, NULL, ref(20,2)->t0 (points into the tail itself).
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in ["t11", "t12", "t9"] {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        crate::types::text_var_encode_ref(0, 3, &mut blob);
+        offsets.push(blob.len() as u64);
+        crate::types::text_var_encode(Some("t0"), &mut blob);
+        offsets.push(blob.len() as u64);
+        offsets.push(blob.len() as u64); // NULL row
+        let t0_at = offsets[4] as u32;
+        crate::types::text_var_encode_ref(t0_at, 2, &mut blob);
+        offsets.push(blob.len() as u64);
+        write_col(
+            &src,
+            "tag",
+            &offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(&src, &crate::types::var_blob_file_name("tag"), &blob);
+
+        // Built body: permuted literals t9, t11, t12 (11 bytes).
+        let mut dst_blob: Vec<u8> = Vec::new();
+        for v in ["t9", "t11", "t12"] {
+            crate::types::text_var_encode(Some(v), &mut dst_blob);
+        }
+        let dst_offsets: Vec<u64> = vec![0, 3, 7, 11];
+        write_col(
+            &dst,
+            "tag",
+            &dst_offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(&dst, &crate::types::var_blob_file_name("tag"), &dst_blob);
+
+        merge_tail_into(&src, &dst, &schema, 3, 7).expect("tail merge");
+        let raw_offsets = std::fs::read(dst.join("tag")).expect("dst offsets");
+        let new_offsets: Vec<u64> = raw_offsets
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        let new_blob =
+            std::fs::read(dst.join(crate::types::var_blob_file_name("tag"))).expect("dst blob");
+        assert_eq!(
+            crate::types::text_var_pair_first_bad_row(&new_offsets, &new_blob),
+            None,
+            "merged pair must validate (offsets={new_offsets:?}, blob={new_blob:?})"
+        );
+        let got: Vec<Option<String>> = (0..7)
+            .map(|i| {
+                let span = &new_blob[new_offsets[i] as usize..new_offsets[i + 1] as usize];
+                crate::types::text_var_decode_at(span, &new_blob).expect("decode")
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some("t9".to_string()),
+                Some("t11".to_string()),
+                Some("t12".to_string()),
+                Some("t11".to_string()),
+                Some("t0".to_string()),
+                None,
+                Some("t0".to_string()),
+            ],
+            "tail values must survive the merge byte-exact"
+        );
+
+        // Negative case: a tail reference past the source blob is a
+        // loud refusal, never a verbatim copy.
+        let bad_src = root.path().join("badsrc");
+        let bad_dst = root.path().join("baddst");
+        std::fs::create_dir_all(&bad_src).expect("mkdir badsrc");
+        std::fs::create_dir_all(&bad_dst).expect("mkdir baddst");
+        let mut bad_blob: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("aa"), &mut bad_blob);
+        crate::types::text_var_encode_ref(999, 2, &mut bad_blob);
+        let bad_offsets: Vec<u64> = vec![0, 3, bad_blob.len() as u64];
+        write_col(
+            &bad_src,
+            "tag",
+            &bad_offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        write_col(
+            &bad_src,
+            &crate::types::var_blob_file_name("tag"),
+            &bad_blob,
+        );
+        write_col(&bad_dst, "tag", &0u64.to_le_bytes());
+        write_col(&bad_dst, &crate::types::var_blob_file_name("tag"), &[]);
+        let err = merge_tail_into(&bad_src, &bad_dst, &schema, 1, 2)
+            .expect_err("out-of-blob reference must refuse");
+        assert!(
+            err.to_string().contains("out of blob"),
+            "refusal must name the cause: {err}"
         );
     }
 
