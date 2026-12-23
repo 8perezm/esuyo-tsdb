@@ -266,14 +266,8 @@ fn ref_sample(
                     .filter_map(|&b| {
                         let a = agg(&groups[&(b, sym.clone())]);
                         let v = a.get(j)?.clone();
-                        // W1: integral columns (count, sum(qty)) are
-                        // float8 under LINEAR, observed rows included.
-                        let v = match v {
-                            Value::Long(x) if matches!(fill, Fill::Linear) => {
-                                Value::Float(x as f64)
-                            }
-                            v => v,
-                        };
+                        // #312: integral columns (count, sum(qty))
+                        // keep their integer type under LINEAR.
                         let numeric = match &v {
                             Value::Long(_) => true,
                             Value::Float(f) => !f.is_nan(),
@@ -322,13 +316,6 @@ fn ref_sample(
             }
             let members = &groups[&(b, sym.clone())];
             let a = agg(members);
-            let a: Vec<Value> = a
-                .into_iter()
-                .map(|v| match v {
-                    Value::Long(x) if matches!(fill, Fill::Linear) => Value::Float(x as f64),
-                    v => v,
-                })
-                .collect();
             let mut row = vec![Value::Timestamp(b), Value::Text(sym.clone())];
             row.extend(a.iter().cloned());
             out.push(row);
@@ -389,10 +376,10 @@ fn linear_interp_anchors(
                     let total = ((nb - pb) / interval_ns) as i128;
                     match (pv, nv) {
                         (Value::Long(a), Value::Long(b)) => {
-                            // W1: integral columns interpolate in
-                            // float (1.5 stays 1.5; no integer rounding).
-                            Value::Float(
-                                *a as f64 + (*b as f64 - *a as f64) * step as f64 / total as f64,
+                            // #312: integral columns truncate toward
+                            // zero (1.5 renders 1).
+                            Value::Long(
+                                ((*a as i128 * (total - step) + *b as i128 * step) / total) as i64,
                             )
                         }
                         _ => match (num(pv), num(nv)) {

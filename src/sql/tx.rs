@@ -665,9 +665,11 @@ impl crate::Engine {
     ) -> Result<u64> {
         let _commit = handle.commit_guard();
         let visible = handle.row_count_for_date(date)? as u64;
-        let part_root = self.tx_partition_root(handle.name(), date).ok_or_else(|| {
-            Error::Repl("segment allocation on a disk table without a root".into())
-        })?;
+        let part_root = self
+            .tx_partition_root(handle.name(), date)?
+            .ok_or_else(|| {
+                Error::Repl("segment allocation on a disk table without a root".into())
+            })?;
         std::fs::create_dir_all(&part_root)?;
         self.seg_start_write(&part_root, txid, visible)?;
         {
@@ -695,13 +697,15 @@ impl crate::Engine {
         }
     }
 
-    fn tx_partition_root(&self, table: &str, date: Date) -> Option<PathBuf> {
-        let root = self.root()?;
+    fn tx_partition_root(&self, table: &str, date: Date) -> Result<Option<PathBuf>> {
+        let Some(root) = self.root() else {
+            return Ok(None);
+        };
         let date_root = match self.tier_registry() {
             Some(tiers) => tiers.date_root(date),
             None => crate::tiering::date_root_on_disk(root, date),
-        };
-        Some(date_root.join(table))
+        }?;
+        Ok(Some(date_root.join(table)))
     }
 
     // -----------------------------------------------------------------------
@@ -1162,7 +1166,7 @@ impl crate::Engine {
         prior_rows: u64,
     ) -> Result<()> {
         let part_root = self
-            .tx_partition_root(handle.name(), date)
+            .tx_partition_root(handle.name(), date)?
             .ok_or_else(|| Error::Repl("tx landing on a disk table without a root".into()))?;
         match part.placement {
             TxPlacement::InPlace => {
@@ -1252,11 +1256,30 @@ impl crate::Engine {
         // anchors for Phase B.
         let (handle, plan): (Arc<TableHandle>, ChunkPlan) = {
             let reg = self.tx_registry_lock();
-            let tx = reg.txs.get(&txid).ok_or_else(|| {
-                Error::LogGap(format!(
-                    "TxChunk for unknown tx {txid} (chunk_seq={chunk_seq})"
-                ))
-            })?;
+            if !reg.txs.contains_key(&txid) {
+                // #338: a chunk whose BEGIN is not in the replayed
+                // set (begin pruned below the replay floor, or the
+                // resolved-outcome cache evicted the discard record
+                // during a long replay) must never fail-stop restart.
+                // Abort/commit apply already tolerate unknown txs
+                // (§5.2: abort deletes staging anywhere, commit
+                // poison-skips); only this path used to LogGap. Skip
+                // the bytes and record the outcome so later
+                // chunks/commit/abort for this tx skip via the
+                // outcome peek above — the whole tx is discarded,
+                // exactly as a schema-changed discard at BEGIN.
+                drop(reg);
+                eprintln!(
+                    "[esuyo] skipping TxChunk for unknown tx {txid} \
+                     (chunk_seq={chunk_seq}): BEGIN not replayed; discarding tx"
+                );
+                self.tx_record_outcome(
+                    txid,
+                    TxOutcome::Failed(format!("TxChunk for unknown tx {txid} skipped at replay")),
+                );
+                return Ok(());
+            }
+            let tx = reg.txs.get(&txid).expect("checked above");
             if chunk_seq < tx.next_chunk_seq {
                 return Ok(()); // duplicate: skip the bytes
             }
@@ -1471,7 +1494,7 @@ impl crate::Engine {
     ) -> Result<bool> {
         for part in partitions {
             let end = part.start_row.saturating_add(part.row_count);
-            let Some(part_root) = self.tx_partition_root(handle.name(), part.date) else {
+            let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? else {
                 return Ok(false);
             };
             let storage = partition::resolve_storage_dir(&part_root);
@@ -1502,7 +1525,7 @@ impl crate::Engine {
     }
 
     fn delete_staging_files_for(&self, handle: &TableHandle, txid: u64, date: Date) {
-        if let Some(root) = self.tx_partition_root(handle.name(), date) {
+        if let Ok(Some(root)) = self.tx_partition_root(handle.name(), date) {
             partition::delete_tx_staging_in_partition(&root, txid);
         }
     }
@@ -1555,7 +1578,7 @@ impl crate::Engine {
                 let date_root = match self.tier_registry() {
                     Some(tiers) => tiers.date_root(*date),
                     None => crate::tiering::date_root_on_disk(root, *date),
-                };
+                }?;
                 let part_root = date_root.join(&table);
                 partition::delete_tx_staging_in_partition(&part_root, txid);
             }
@@ -1810,7 +1833,7 @@ impl crate::Engine {
                         // owns this partition: flip-replacing them
                         // would lose those rows.
                         let part_root = self
-                            .tx_partition_root(handle.name(), part.date)
+                            .tx_partition_root(handle.name(), part.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx commit on a disk table without a root".into())
                             })?;
@@ -1837,7 +1860,7 @@ impl crate::Engine {
                     }
                     if !is_mem && part.placement == TxPlacement::Segment {
                         let part_root = self
-                            .tx_partition_root(handle.name(), part.date)
+                            .tx_partition_root(handle.name(), part.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx commit on a disk table without a root".into())
                             })?;
@@ -1965,7 +1988,7 @@ impl crate::Engine {
                         }
                         (false, TxPlacement::Segment) => {
                             let part_root = self
-                                .tx_partition_root(handle.name(), part.date)
+                                .tx_partition_root(handle.name(), part.date)?
                                 .ok_or_else(|| {
                                     Error::Repl("tx commit on a disk table without a root".into())
                                 })?;
@@ -2119,7 +2142,7 @@ impl crate::Engine {
                         }
                         (false, TxPlacement::NewPartition) => {
                             let part_root = self
-                                .tx_partition_root(handle.name(), part.date)
+                                .tx_partition_root(handle.name(), part.date)?
                                 .ok_or_else(|| {
                                     Error::Repl("tx commit on a disk table without a root".into())
                                 })?;
@@ -2284,7 +2307,7 @@ impl crate::Engine {
         };
         if !handle.is_in_memory() {
             for part in partitions {
-                let Some(part_root) = self.tx_partition_root(handle.name(), part.date) else {
+                let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? else {
                     continue;
                 };
                 partition::sync_live_partition(&part_root, handle.schema())?;
@@ -2322,7 +2345,7 @@ impl crate::Engine {
             match t.placement {
                 TxPlacement::Segment => {
                     let part_root =
-                        self.tx_partition_root(handle.name(), t.date)
+                        self.tx_partition_root(handle.name(), t.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx rollback on a disk table without a root".into())
                             })?;
@@ -2380,7 +2403,7 @@ impl crate::Engine {
                 }
                 TxPlacement::NewPartition => {
                     let part_root =
-                        self.tx_partition_root(handle.name(), t.date)
+                        self.tx_partition_root(handle.name(), t.date)?
                             .ok_or_else(|| {
                                 Error::Repl("tx rollback on a disk table without a root".into())
                             })?;
@@ -3087,6 +3110,44 @@ mod tests {
                 ColumnData::Float(vec![9.0; rows]),
             ],
         }
+    }
+
+    /// #338: a TxChunk whose BEGIN never reached the replayed
+    /// registry (pruned below the replay floor, or its discard
+    /// outcome evicted from the bounded cache) is skipped with a
+    /// recorded outcome — never a restart-fatal LogGap. Later
+    /// chunks and the commit skip via the outcome peek. A sequence
+    /// gap for a KNOWN tx still fails loud.
+    #[test]
+    fn tx_chunk_unknown_tx_skipped_at_replay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+
+        engine
+            .apply_tx_chunk(9999, 0, &[tx_test_chunk(date, 2, 2)])
+            .expect("unknown-tx chunk 0 skipped, not LogGap");
+        engine
+            .apply_tx_chunk(9999, 1, &[tx_test_chunk(date, 4, 2)])
+            .expect("unknown-tx chunk 1 skipped via recorded outcome");
+        let published = engine
+            .apply_tx_commit(9999, "trades", 1, &[])
+            .expect("unknown-tx commit poison-skips");
+        assert!(published.is_empty(), "discarded tx publishes nothing");
+        match engine.take_tx_outcome(9999) {
+            Some(TxOutcome::Failed(msg)) => {
+                assert!(msg.contains("unknown tx"), "outcome names the cause: {msg}");
+            }
+            other => panic!("expected Failed outcome, got {other:?}"),
+        }
+
+        engine.tx_begin_local(7003, "trades", 1).expect("begin");
+        let gap = engine.apply_tx_chunk(7003, 5, &[tx_test_chunk(date, 2, 1)]);
+        assert!(
+            matches!(gap, Err(crate::Error::LogGap(_))),
+            "known-tx sequence gap still fails loud: {gap:?}"
+        );
     }
 
     /// Review item 2: discard must truncate the in-place tail (under

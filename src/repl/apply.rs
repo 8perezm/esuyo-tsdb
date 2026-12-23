@@ -3881,7 +3881,11 @@ impl crate::Engine {
             if handle.is_in_memory() || handle.schema_version() != schema_version {
                 return Ok(());
             }
-            let part_root = root.join(date.to_string()).join(table);
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(date),
+                None => crate::tiering::date_root_on_disk(root, date),
+            }?;
+            let part_root = date_root.join(table);
             let live = current_layout_desc(&part_root)?;
             if live != *expected {
                 let reason = format!(
@@ -4173,7 +4177,7 @@ impl crate::Engine {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(part.date),
                 None => crate::tiering::date_root_on_disk(root, part.date),
-            };
+            }?;
             let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root)?;
             if live_layout != part.layout {
@@ -4380,7 +4384,7 @@ impl crate::Engine {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(part.date),
                 None => crate::tiering::date_root_on_disk(root, part.date),
-            };
+            }?;
             let part_root = date_root.join(handle.name());
             let live_layout = current_layout_desc(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
@@ -4554,6 +4558,20 @@ impl crate::Engine {
         let root = self.root().ok_or_else(|| {
             Error::CorruptLog("TxDmlCommit on an engine without a data directory".into())
         })?;
+        // N2 (#339): Phase 2 writes bitmap/patch/pointer files (and
+        // appends) directly into the resolved partitions. Hold tier
+        // write guards from before resolution through the flips so a
+        // concurrent MOVE cannot switch the tier under this apply —
+        // mirroring apply_delete_commit / apply_update_commit. The
+        // guards also fail closed (TierUnavailable) before anything
+        // is written when the holding tier root is missing.
+        let _tier_guards = self.tier_write_guards(commit.tables.iter().flat_map(|t| {
+            t.deletes
+                .iter()
+                .map(|p| p.date)
+                .chain(t.updates.iter().map(|p| p.date))
+                .chain(t.inserts.iter().map(|p| p.date))
+        }))?;
 
         struct DelPlan {
             date: Date,
@@ -4611,7 +4629,13 @@ impl crate::Engine {
                         t.table, part.date
                     )));
                 }
-                let part_root = root.join(part.date.to_string()).join(handle.name());
+                // Tier-aware resolution (#339): a partition moved to
+                // warm/cold does not exist under the hot root.
+                let date_root = match handle.tier_registry() {
+                    Some(tiers) => tiers.date_root(part.date),
+                    None => crate::tiering::date_root_on_disk(root, part.date),
+                }?;
+                let part_root = date_root.join(handle.name());
                 let live_layout = current_layout_desc(&part_root)?;
                 if live_layout != part.layout {
                     let reason = format!(
@@ -4685,7 +4709,11 @@ impl crate::Engine {
                         t.table, part.date
                     )));
                 }
-                let part_root = root.join(part.date.to_string()).join(handle.name());
+                let date_root = match handle.tier_registry() {
+                    Some(tiers) => tiers.date_root(part.date),
+                    None => crate::tiering::date_root_on_disk(root, part.date),
+                }?;
+                let part_root = date_root.join(handle.name());
                 let live_layout = current_layout_desc(&part_root)?;
                 if live_layout != part.layout {
                     let reason = format!(
@@ -6905,7 +6933,14 @@ impl crate::Engine {
         // (byte-identical-tree invariant).
         let rewrite_sidecar = |table: &str, date: Date, handle: &TableHandle| {
             let Some(r) = &root else { return };
-            let part = r.join(date.to_string()).join(table);
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(date),
+                None => crate::tiering::date_root_on_disk(r, date),
+            };
+            // #343: unconfigured tier — skip the heal rewrite (never
+            // write a sidecar into the hot tree for a tiered date).
+            let Ok(date_root) = date_root else { return };
+            let part = date_root.join(table);
             let storage = crate::partition::resolve_storage_dir(&part);
             if !storage.is_dir() {
                 return;
@@ -7348,8 +7383,9 @@ impl crate::Engine {
             };
         }
         // Layout-fenced generated commits (leader rollback): a Batch /
-        // UpdateCommit / DeleteCommit(Marker) whose layout prevalidation
-        // failed raced a seal/vacuum publish before logging. The
+        // UpdateCommit / DeleteCommit(Marker) / TxDmlCommit whose layout
+        // prevalidation (Phase 1 validates every partition before any
+        // file is written) raced a seal/vacuum publish before logging. The
         // prevalidation runs before ANY batch entry applies, so nothing
         // from this record touched disk or memory; drop any chunked
         // DELETE staging named by the marker, truncate the WAL record,
@@ -7361,6 +7397,7 @@ impl crate::Engine {
             Error::CorruptLog(msg)
                 if msg.starts_with("UpdateCommit layout mismatch")
                     || msg.starts_with("DeleteCommit layout mismatch")
+                    || msg.starts_with("TxDmlCommit layout mismatch")
         );
         if layout_fence {
             let retry_msg = match &orig {

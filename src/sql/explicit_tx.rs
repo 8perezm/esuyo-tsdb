@@ -2234,7 +2234,22 @@ impl crate::Engine {
 
             if let Some(o) = ov {
                 for (&date, d) in &o.deleted {
-                    let part_root = root.join(date.to_string()).join(handle.name());
+                    // Tier-aware resolution (#339): the partition may
+                    // live in a warm/cold tier root after a MOVE; the
+                    // hot-root join misses it entirely.
+                    let date_root = match handle.tier_registry() {
+                        Some(tiers) => tiers.date_root(date),
+                        None => crate::tiering::date_root_on_disk(root, date),
+                    }?;
+                    let part_root = date_root.join(handle.name());
+                    if !part_root.is_dir() {
+                        return Err(Error::TierUnavailable(format!(
+                            "table {:?} partition {date} not found at {}; \
+                             whole transaction discarded — retry",
+                            handle.name(),
+                            part_root.display()
+                        )));
+                    }
                     if live_generation_name(&part_root) != d.gen_name
                         || current_layout_desc(&part_root)? != d.layout
                     {
@@ -2264,7 +2279,19 @@ impl crate::Engine {
                     });
                 }
                 for (&date, u) in &o.updated {
-                    let part_root = root.join(date.to_string()).join(handle.name());
+                    let date_root = match handle.tier_registry() {
+                        Some(tiers) => tiers.date_root(date),
+                        None => crate::tiering::date_root_on_disk(root, date),
+                    }?;
+                    let part_root = date_root.join(handle.name());
+                    if !part_root.is_dir() {
+                        return Err(Error::TierUnavailable(format!(
+                            "table {:?} partition {date} not found at {}; \
+                             whole transaction discarded — retry",
+                            handle.name(),
+                            part_root.display()
+                        )));
+                    }
                     if live_generation_name(&part_root) != u.gen_name
                         || current_layout_desc(&part_root)? != u.layout
                     {

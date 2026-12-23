@@ -2043,7 +2043,11 @@ above). Modes: `FILL(NONE)` (the default — omit empties),
 the previous bucket's aggregate values, counts included),
 `FILL(LINEAR)` (interpolate numeric aggregates between the neighbouring
 observed buckets), and `FILL(<constant>)` (use that constant for
-non-count aggregates, counts 0).
+non-count aggregates, counts 0). Under `FILL(LINEAR)` an integer
+aggregate (`count(*)`, and `sum`/`min`/`max`/`first`/`last` over
+integer columns) keeps its integer type in every bucket, observed
+and filled, and its interpolated value is truncated toward zero;
+float and decimal aggregates interpolate exactly.
 
 ```sql
 SELECT ts, sym, AVG(px), COUNT(*), SUM(qty)

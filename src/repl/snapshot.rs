@@ -648,13 +648,18 @@ pub fn create_snapshot_opts(
                 // keeps one rel namespace.
                 let (part_root, rel_base) = match engine.tier_registry() {
                     Some(reg) => (
-                        reg.date_root(date).join(handle.name()),
-                        reg.tier_root_of_date(date),
+                        reg.date_root(date)?.join(handle.name()),
+                        reg.tier_root_of_date(date)?,
                     ),
-                    None => (
-                        root.join(date.to_string()).join(handle.name()),
-                        root.to_path_buf(),
-                    ),
+                    // #343: no live registry — resolve through the
+                    // persisted tier files like every other site,
+                    // never assume the hot root. The rel base is the
+                    // resolved tier root (parent of the date dir).
+                    None => {
+                        let date_dir = crate::tiering::date_root_on_disk(&root, date)?;
+                        let rel_base = date_dir.parent().unwrap_or(&root).to_path_buf();
+                        (date_dir.join(handle.name()), rel_base)
+                    }
                 };
                 let storage = crate::partition::resolve_storage_dir(&part_root);
                 let Ok(storage_rel) = storage.strip_prefix(&rel_base) else {
@@ -771,8 +776,13 @@ pub fn create_snapshot_opts(
             if tier == crate::tiering::HOT_TIER {
                 continue;
             }
+            // #343: a located date in an unconfigured tier must fail
+            // the snapshot closed, never silently omit its files.
             let Some(troot) = reg.tier_root(tier) else {
-                continue;
+                return Err(crate::error::Error::TierUnavailable(format!(
+                    "tier {tier:?} (holding partition {date}) is not configured; \
+                     refusing to build an incomplete snapshot"
+                )));
             };
             let ddir = troot.join(date.to_string());
             if !ddir.is_dir() {
@@ -876,19 +886,31 @@ pub fn create_snapshot_opts(
     // exclusively through `CURRENT`, so superseded generations are
     // never needed in the copy.
     let mut live_gen_dirs: HashSet<String> = HashSet::new();
-    for f in &files {
-        if f.file_name()
+    for (file, rel, _from_hot) in &file_pairs {
+        if file
+            .file_name()
             .is_some_and(|n| n == crate::partition::CURRENT_FILE)
         {
-            if let Some(part_root) = f.parent() {
-                let storage = crate::partition::resolve_storage_dir(part_root);
-                if let Ok(rel) = storage.strip_prefix(&root) {
-                    let rel_s = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    live_gen_dirs.insert(rel_s);
+            // Issue #334: derive the canonical generation rel from
+            // the CURRENT pointer's own canonical rel (`<date>/<table>`
+            // + generation name), NOT by stripping the hot root from
+            // the resolved storage dir: a partition moved to a warm
+            // tier resolves under the TIER root, so the hot-root strip
+            // silently failed and every gen-* file of a tiered
+            // partition was skipped below as "superseded" — the
+            // backup shipped CURRENT/.layout without their generation
+            // files, restoring short with verify-data corrupt.
+            if let Ok(gen) = fs::read_to_string(file) {
+                let gen = gen.trim();
+                if crate::partition::is_generation_name(gen) {
+                    if let Some(parent) = rel.parent() {
+                        let parent_s = parent
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        live_gen_dirs.insert(format!("{parent_s}/{gen}"));
+                    }
                 }
             }
         }

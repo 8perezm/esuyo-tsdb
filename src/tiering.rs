@@ -400,13 +400,19 @@ fn resolve_date_root(
     date: Date,
     locations: &BTreeMap<Date, String>,
     tiers: &BTreeMap<String, PathBuf>,
-) -> PathBuf {
+) -> Result<PathBuf> {
     match locations.get(&date) {
         Some(tier) if tier != HOT_TIER => match tiers.get(tier) {
-            Some(root) => root.join(date.to_string()),
-            None => hot_root.join(date.to_string()),
+            Some(root) => Ok(root.join(date.to_string())),
+            // #343: never silently substitute the hot root for a date
+            // recorded in a tier this engine has no root for.
+            None => Err(tier_unavailable(format!(
+                "tier {tier:?} (holding partition {date}) is not configured; \
+                 refusing to fall back to the hot root {}",
+                hot_root.display()
+            ))),
         },
-        _ => hot_root.join(date.to_string()),
+        _ => Ok(hot_root.join(date.to_string())),
     }
 }
 
@@ -418,7 +424,12 @@ fn resolve_date_root(
 /// disk resolution per append (handles without a live registry)
 /// previously re-opened both files on every append — an ENOENT
 /// open per insert on databases with no tier files at all.
-pub fn date_root_on_disk(hot_root: &Path, date: Date) -> PathBuf {
+///
+/// Fails closed with [`Error::TierUnavailable`] (#343) when the
+/// persisted placement names a tier with no root in the persisted
+/// `.tiers`: resolving to the hot root would silently read/write a
+/// different tree than the one holding the partition.
+pub fn date_root_on_disk(hot_root: &Path, date: Date) -> Result<PathBuf> {
     let gen = DISK_TIER_GEN.load(Ordering::SeqCst);
     {
         let cache = crate::lock(&DISK_TIER_CACHE);
@@ -962,7 +973,7 @@ impl TierRegistry {
                     }
                     crate::partition::sync_dir(root).ok();
                 } else {
-                    return Err(tier_error(format!(
+                    return Err(tier_unavailable(format!(
                         "tier {name:?} root {} is missing (recorded in {}); refusing to open: \
                          partitions placed in this tier would be invisible. Restore the \
                          directory or remove the tier from {} and move its partitions back first",
@@ -976,7 +987,7 @@ impl TierRegistry {
         let locations = load_persisted_locations(hot_root);
         for (date, tier) in &locations {
             if !tiers.contains_key(tier) {
-                return Err(tier_error(format!(
+                return Err(tier_unavailable(format!(
                     "partition {date} is placed in tier {tier:?} but that tier is not \
                      configured in {} (refusing to hide it); configure --tier {tier}=<root> \
                      or restore the tier configuration",
@@ -1197,17 +1208,29 @@ impl TierRegistry {
     }
 
     /// Date-directory root for `date` in its current tier.
-    pub fn date_root(&self, date: Date) -> PathBuf {
-        let tier = self.tier_of(date);
-        self.tier_root(&tier)
-            .unwrap_or_else(|| self.hot_root.clone())
-            .join(date.to_string())
+    ///
+    /// Fails closed with [`Error::TierUnavailable`] (#343) when the
+    /// tier recorded for `date` is not configured in this registry:
+    /// silently returning the hot root would let a write land in the
+    /// hot tree while the partition lives in the named tier. Normal
+    /// opens cannot reach this state ([`Self::load`] refuses a
+    /// placement whose tier is not configured), but a registry
+    /// manipulated programmatically must never fall back to hot.
+    pub fn date_root(&self, date: Date) -> Result<PathBuf> {
+        Ok(self.tier_root_of_date(date)?.join(date.to_string()))
     }
 
     /// Tier root (not the date dir) currently holding `date`.
-    pub fn tier_root_of_date(&self, date: Date) -> PathBuf {
-        self.tier_root(&self.tier_of(date))
-            .unwrap_or_else(|| self.hot_root.clone())
+    /// Same fail-closed rule as [`Self::date_root`].
+    pub fn tier_root_of_date(&self, date: Date) -> Result<PathBuf> {
+        let tier = self.tier_of(date);
+        self.tier_root(&tier).ok_or_else(|| {
+            tier_unavailable(format!(
+                "tier {tier:?} (holding partition {date}) is not configured; \
+                 refusing to fall back to the hot root {}",
+                self.hot_root.display()
+            ))
+        })
     }
 
     /// Per-date location epoch (writer staleness check).
@@ -3572,6 +3595,79 @@ mod tests {
         assert!(
             err.to_string().to_lowercase().contains("tier root"),
             "error must name the tier root: {err}"
+        );
+    }
+
+    #[test]
+    fn date_root_unconfigured_tier_fails_closed_343() {
+        // #343: a date recorded in a tier with no root in this
+        // registry must fail TierUnavailable naming tier + date —
+        // never resolve to the hot root.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hot = tmp.path().join("hot");
+        fs::create_dir_all(&hot).expect("hot");
+        let registry = TierRegistry::load(&hot, &[], true).expect("load hot-only registry");
+        let date = Date::new(2026, 12, 11).expect("date");
+        // Hot-only dates still resolve to the hot root.
+        assert_eq!(
+            registry.date_root(date).expect("hot date_root"),
+            hot.join("2026.12.11")
+        );
+        // Programmatically record the date in an unconfigured tier
+        // (normal opens refuse this state at load; the resolver is
+        // the last line of defence).
+        registry
+            .locations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(date, "cold".to_string());
+        let err = registry
+            .date_root(date)
+            .expect_err("unconfigured tier must fail closed");
+        assert!(
+            matches!(err, Error::TierUnavailable(_)),
+            "expected TierUnavailable, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("cold") && msg.contains("2026.12.11"),
+            "error must name tier and date: {msg}"
+        );
+        let err = registry
+            .tier_root_of_date(date)
+            .expect_err("tier_root_of_date must fail closed");
+        assert!(matches!(err, Error::TierUnavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn date_root_on_disk_unconfigured_tier_fails_closed_343() {
+        // #343 (disk resolver): placement names `cold` but the
+        // persisted `.tiers` has no cold root — fail closed instead
+        // of returning the hot date dir.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hot = tmp.path().join("hot");
+        fs::create_dir_all(&hot).expect("hot");
+        fs::write(
+            hot.join(LOCATIONS_FILE),
+            "# esuyo partition tiers (<date><TAB><tier>)\n2026.12.11\tcold\n",
+        )
+        .expect("write locations");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let err = date_root_on_disk(&hot, date)
+            .expect_err("disk resolver must fail closed for an unconfigured tier");
+        assert!(
+            matches!(err, Error::TierUnavailable(_)),
+            "expected TierUnavailable, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("cold") && err.to_string().contains("2026.12.11"),
+            "error must name tier and date: {err}"
+        );
+        // An unrecorded date still resolves to the hot root.
+        let other = Date::new(2026, 12, 12).expect("date");
+        assert_eq!(
+            date_root_on_disk(&hot, other).expect("hot date_root_on_disk"),
+            hot.join("2026.12.12")
         );
     }
 

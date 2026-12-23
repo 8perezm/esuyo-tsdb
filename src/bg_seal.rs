@@ -230,7 +230,7 @@ pub(crate) fn lookup_handle(part_root: &Path) -> Option<Arc<crate::sql::catalog:
             continue;
         }
         if let Some(table) = h.disk_table_clone() {
-            if table.partition_path_bg(date) == part_root {
+            if matches!(table.partition_path_bg(date), Ok(p) if p == part_root) {
                 return Some(h);
             }
         }
@@ -657,7 +657,9 @@ pub(crate) fn schedule_table(table: &Table, date: Date) {
         },
         None => None,
     };
-    let root = table.partition_path_bg(date);
+    let Ok(root) = table.partition_path_bg(date) else {
+        return;
+    };
     let fence = match fence_of(&root, table, table.schema_version()) {
         Ok(f) => f,
         Err(_) => return, // best-effort auto-seal
@@ -765,7 +767,7 @@ fn schedule_handle_inner(
         }
         None => None,
     };
-    let root = table.partition_path_bg(date);
+    let root = table.partition_path_bg(date)?;
     let mut fence = fence_of(&root, &table, handle.schema_version())?;
     fence.target_rows = target_rows.map(|n| n as usize);
     fence.expected_epoch = expected_epoch;
@@ -860,7 +862,10 @@ pub fn wait_partitions(root: &Path, targets: &[(String, Date)], timeout: Duratio
         targets
             .iter()
             .filter_map(|(table, date)| {
-                let part = crate::tiering::date_root_on_disk(root, *date).join(table);
+                let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+                    return None;
+                };
+                let part = date_dir.join(table);
                 state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
             })
             .collect()
@@ -895,7 +900,10 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
+                    let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+                        return None;
+                    };
+                    let part = date_dir.join(table);
                     state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
                 })
                 .filter(|sig| !signal_done(sig))
@@ -1045,7 +1053,10 @@ pub fn wait_pending_vacuum_cancellable(
             targets
                 .iter()
                 .filter_map(|(table, date)| {
-                    let part = crate::tiering::date_root_on_disk(root, *date).join(table);
+                    let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+                        return None;
+                    };
+                    let part = date_dir.join(table);
                     let slot = state.slots.get(&(part, *date))?;
                     (slot.vacuum > 0).then(|| Arc::clone(&slot.done))
                 })
@@ -1442,6 +1453,19 @@ fn process_job(job: &mut Job) {
             mark_done(&job.done, None);
             return;
         }
+        // #307: a zero-row fence (no partition, or a partition with
+        // no physical rows at the fenced log position) settles as a
+        // no-op that creates nothing. Building it would materialise
+        // a skeleton generation + `CURRENT` flip without `.schema`
+        // (the build creates the partition root), which then
+        // poisoned the next ALTER and refused boot. The fence is
+        // deterministic per record (`target_rows` clamp), so every
+        // node settles identically; the worker releases the seal
+        // watermark clamp on this successful settle.
+        if job.fence.rows == 0 {
+            mark_done(&job.done, None);
+            return;
+        }
         let t0 = Instant::now();
         let built = crate::cluster::build_sealed_generation(
             &job.root,
@@ -1776,6 +1800,23 @@ fn publish(
         } else {
             None
         };
+        // #307 (decision 2): the publish flip below must never point
+        // `CURRENT` at a generation in a partition with no
+        // `.schema`. The zero-row fence no longer reaches here, but
+        // a partition whose schema file is missing/empty while rows
+        // exist (torn creation) gets its schema written — with the
+        // job's fenced table id/version, exactly like
+        // `Table::seal_partition` — before `CURRENT` is published.
+        let schema_file = job.root.join(".schema");
+        if !schema_file.exists() || crate::types::schema_file_is_empty(&schema_file) {
+            crate::types::write_schema_file_with_header(
+                &schema_file,
+                &job.schema,
+                table.table_id(),
+                job.fence.schema_version,
+            )
+            .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;
+        }
         crate::cluster::publish_built_generation(
             &job.root,
             &job.schema,

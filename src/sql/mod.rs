@@ -2525,6 +2525,20 @@ impl Engine {
                 Ok(Some(QueryResult::Rows(rs)))
             }
             crate::tiering::TierStatement::MovePartition { date, tier } => {
+                // #307: moving a date with no partition directory in
+                // any tier is a no-op success (0), creating nothing —
+                // the target tier is still validated first, and the
+                // schema-stamp sentinel keeps its loud refusal in
+                // `move_date` below.
+                let _ = tiers.require_tier(&tier)?;
+                if !crate::tiering::is_schema_stamp_date(date)
+                    && !tiers
+                        .all_roots()
+                        .iter()
+                        .any(|r| r.join(date.to_string()).is_dir())
+                {
+                    return cmd("MOVE", 0);
+                }
                 // Drop cached partition templates first: they hold
                 // reader pins on the source location, which would
                 // defer the source deletion for the cache's lifetime.
@@ -2670,8 +2684,8 @@ impl Engine {
             };
             // Tier-aware: the live copy may sit in a warm/cold root.
             let part_root = match self.tier_registry() {
-                Some(tiers) => tiers.date_root(date).join(handle.name()),
-                None => root.join(&partition).join(handle.name()),
+                Some(tiers) => tiers.date_root(date)?.join(handle.name()),
+                None => crate::tiering::date_root_on_disk(root, date)?.join(handle.name()),
             };
             let storage = crate::partition::resolve_storage_dir(&part_root);
             let report =

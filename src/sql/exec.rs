@@ -97,7 +97,7 @@ pub(crate) fn note_bars_fastpath_hit() {
 }
 
 use super::plan::{
-    sample_linear_float_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
+    sample_linear_int_agg_flags, AggregateDef, AlterPlan, CombinedColumn, FrameBound, InsertPlan,
     InsertSource, JoinType, LogicalPlan, OnConflictActionPlan, OrderItem, ProjectionItem,
     QueryPlan, SamplePlan, SelectPlan, SetOpKind, SetOpPlan, SourcePlan, TableSamplePlan,
     UnionPlan, ValuesPlan, WindowDef, WindowExclude, WindowFrame, WindowFunc, WindowJoinPlan,
@@ -2082,6 +2082,26 @@ fn seal_dates(
     }
 }
 
+/// #307: drop dates holding no physical rows (no partition, or a
+/// zero-row partition) from a maintenance statement's targets.
+/// SEAL/COMPRESS on such a date create nothing and report success
+/// with 0 rows affected, like VACUUM — sealing/compressing them
+/// materialised a `.schema`-less skeleton that poisoned the next
+/// ALTER. Physical (not visible) rows decide: an all-tombstoned
+/// partition still seals (vacuum-on-seal) and compresses.
+fn dates_with_physical_rows(
+    handle: &TableHandle,
+    dates: Vec<crate::types::Date>,
+) -> Result<Vec<crate::types::Date>> {
+    let mut out = Vec::with_capacity(dates.len());
+    for d in dates {
+        if handle.physical_row_count_for_date(d)? > 0 {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
 /// The count `SEAL TABLE` reports: how many of `dates` hold rows.
 /// `FOR DATE` may name a date without any.
 fn partitions_with_rows(
@@ -2158,7 +2178,7 @@ fn repl_seal(
         )));
     }
     let tname = handle.name().to_string();
-    let dates = seal_dates(engine, table, date)?;
+    let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let _gate = rt.lock_write_gate();
@@ -2477,8 +2497,9 @@ fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<
     for d in dates {
         let date_root = match engine.tier_registry() {
             Some(tiers) => tiers.date_root(*d),
-            None => root.join(d.to_string()),
-        };
+            // #343: persisted-file resolution, never a raw hot join.
+            None => crate::tiering::date_root_on_disk(root, *d),
+        }?;
         let part = date_root.join(table);
         crate::bg_seal::wait_seal_result_settled(&part, *d)?;
     }
@@ -2527,7 +2548,7 @@ fn execute_seal(
             "table {table:?} has no CLUSTER BY column configured"
         )));
     }
-    let dates = seal_dates(engine, table, date)?;
+    let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
     // Layout guard held across build/settle: MOVE must wait until the
     // seal publishes so its copy snapshot is stable (N1/M11 lock
     // order: layout guard before commit guard).
@@ -2624,6 +2645,11 @@ fn compress_plan(
         to_close: Vec::new(),
     };
     for d in &candidates {
+        // #307: no partition / zero physical rows = no-op success
+        // (creates nothing, contributes 0 newly compressed).
+        if handle.physical_row_count_for_date(*d)? == 0 {
+            continue;
+        }
         if handle.partition_is_compressed(*d) {
             continue; // idempotent no-op: contributes 0 newly compressed
         }
@@ -2979,8 +3005,9 @@ fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Resul
     for d in dates {
         let date_root = match engine.tier_registry() {
             Some(tiers) => tiers.date_root(*d),
-            None => root.join(d.to_string()),
-        };
+            // #343: persisted-file resolution, never a raw hot join.
+            None => crate::tiering::date_root_on_disk(root, *d),
+        }?;
         let part = date_root.join(table);
         crate::bg_vacuum::wait_vacuum_result_settled(&part, *d)?;
     }
@@ -4170,7 +4197,11 @@ fn validate_captured_records(
                                  retry the statement"
                             )));
                         };
-                        let part_root = root.join(part.date.to_string()).join(table);
+                        let date_root = match handle.tier_registry() {
+                            Some(tiers) => tiers.date_root(part.date),
+                            None => crate::tiering::date_root_on_disk(root, part.date),
+                        }?;
+                        let part_root = date_root.join(table);
                         let live_layout = current_layout_desc(&part_root).map_err(|e| {
                             Error::SchemaChanged(format!(
                                 "table {table:?} partition {} layout unreadable during \
@@ -16006,7 +16037,7 @@ impl CopyTxState {
                     let date_root = match handle.tier_registry() {
                         Some(tiers) => tiers.date_root(part.date),
                         None => crate::tiering::date_root_on_disk(root, part.date),
-                    };
+                    }?;
                     let part_root = date_root.join(&self.table);
                     for def in handle.schema() {
                         let path =
@@ -16218,7 +16249,7 @@ impl CopyTxState {
             let date_root = match handle.tier_registry() {
                 Some(tiers) => tiers.date_root(*date),
                 None => crate::tiering::date_root_on_disk(root, *date),
-            };
+            }?;
             let part_root = date_root.join(&self.table);
             for def in handle.schema() {
                 let path = part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
@@ -40652,6 +40683,87 @@ fn interp_decimal_fill(a: &Decimal, b: &Decimal, step: i128, total: i128) -> Opt
     Some(a.add(&delta).ok()?.round(s))
 }
 
+/// LINEAR interpolation of an integer aggregate (#312): the exact
+/// interpolated value truncated toward zero (`/` on `i128`
+/// truncates toward zero), computed on the whole weighted sum so
+/// negative results truncate toward zero rather than flooring the
+/// adjustment.
+fn interp_trunc_i128(a: i128, b: i128, step: i128, total: i128) -> i128 {
+    if total <= 0 {
+        return a;
+    }
+    // Round 2 (#312 speed): hardware i64 division when the whole
+    // weighted sum fits; i128 only on overflow/out-of-range.
+    if let (Ok(a64), Ok(b64), Ok(s64), Ok(t64)) = (
+        i64::try_from(a),
+        i64::try_from(b),
+        i64::try_from(step),
+        i64::try_from(total),
+    ) {
+        if let Some(num) = a64
+            .checked_mul(t64 - s64)
+            .and_then(|x| b64.checked_mul(s64).and_then(|y| x.checked_add(y)))
+        {
+            return i128::from(num / t64);
+        }
+    }
+    (a * (total - step) + b * step) / total
+}
+
+/// `Numeric` form of #312 integer interpolation: exact coefficient
+/// arithmetic at the anchors' common scale, then truncate toward
+/// zero to scale 0 (the anchors of an integer aggregate are
+/// integral). `None` on overflow (caller holds the previous anchor).
+fn interp_decimal_fill_trunc0(
+    a: &Decimal,
+    b: &Decimal,
+    step: i128,
+    total: i128,
+) -> Option<Decimal> {
+    // Round 2 (#312 speed): integral scale-0 anchors (every
+    // `sum(LONG)` anchor) take the i64 path and build the result
+    // directly at scale 0 — no `trunc` call on the result.
+    if a.scale() == 0 && b.scale() == 0 && total > 0 {
+        if let (Some(ai), Some(bi)) = (a.coeff_i128(), b.coeff_i128()) {
+            if let (Ok(a64), Ok(b64), Ok(s64), Ok(t64)) = (
+                i64::try_from(ai),
+                i64::try_from(bi),
+                i64::try_from(step),
+                i64::try_from(total),
+            ) {
+                if let Some(num) = a64
+                    .checked_mul(t64 - s64)
+                    .and_then(|x| b64.checked_mul(s64).and_then(|y| x.checked_add(y)))
+                {
+                    return Some(Decimal::from_i64(num / t64));
+                }
+            }
+            let num = ai
+                .checked_mul(total - step)?
+                .checked_add(bi.checked_mul(step)?)?;
+            return Some(Decimal::from_coeff16(num / total, 0));
+        }
+    }
+    let s = a.scale().max(b.scale());
+    if let (Some(ai), Some(bi)) = (a.coeff_i128_at_scale(s), b.coeff_i128_at_scale(s)) {
+        if total <= 0 {
+            return Some(a.trunc(0));
+        }
+        let num = ai
+            .checked_mul(total - step)?
+            .checked_add(bi.checked_mul(step)?)?;
+        return Some(Decimal::from_coeff16(num / total, s).trunc(0));
+    }
+    let delta = b
+        .sub(a)
+        .ok()?
+        .mul(&Decimal::from_i128(step))
+        .ok()?
+        .div(&Decimal::from_i128(total))
+        .ok()?;
+    Some(a.add(&delta).ok()?.trunc(0))
+}
+
 fn div_round_i128(num: i128, den: i128) -> i128 {
     if den <= 0 {
         return 0;
@@ -40666,17 +40778,17 @@ fn div_round_i128(num: i128, den: i128) -> i128 {
 /// Apply `FILL` semantics to synthetic SAMPLE BY rows
 /// (`[bucket, keys..., aggregates...]`).
 fn apply_sample_fill(
-    mut rows: Vec<Vec<Value>>,
+    rows: Vec<Vec<Value>>,
     sample: &SamplePlan,
     aggregates: &[AggregateDef],
     dict: &SymSnapshot,
-    linear_float: &[bool],
+    linear_int: &[bool],
 ) -> Result<Vec<Vec<Value>>> {
     // Calendar / offset / FROM-anchored grids step in wall space on
     // their own label sequences (see `apply_sample_fill_generic`);
     // plain fixed-width shapes keep the arithmetic paths below.
     if sample.calendar.is_some() || sample.offset_ns != 0 || sample.from_wall_ns.is_some() {
-        return apply_sample_fill_generic(rows, sample, aggregates, dict, linear_float);
+        return apply_sample_fill_generic(rows, sample, aggregates, dict, linear_int);
     }
     if matches!(sample.fill, FillSpec::None) || rows.is_empty() {
         return Ok(rows);
@@ -40697,27 +40809,10 @@ fn apply_sample_fill(
     };
     let nkeys = sample.key_cols.len();
     let agg_off = 1 + nkeys;
-    // W1: integral-result aggregate columns interpolate in float
-    // under LINEAR (see `sample_linear_float_agg_flags`). Converting
-    // the observed values up front makes the anchors, the synthetic
-    // gap rows and the observed rows agree on `float8` instead of
-    // rounding a fractional interpolation back to an integer.
-    if matches!(sample.fill, FillSpec::Linear) && linear_float.iter().any(|f| *f) {
-        for row in &mut rows {
-            for (j, flag) in linear_float.iter().enumerate() {
-                if !flag {
-                    continue;
-                }
-                if let Some(v) = row.get_mut(agg_off + j) {
-                    match v {
-                        Value::Long(x) => *v = Value::Float(*x as f64),
-                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
+    // #312: integral-result aggregate columns keep their own type
+    // under LINEAR (observed rows untouched); only their
+    // interpolated values are truncated toward zero (see
+    // `sample_linear_int_agg_flags`).
     let mut group_order: Vec<Vec<KeyVal>> = Vec::new();
     let mut groups: HashMap<Vec<KeyVal>, Vec<Vec<Value>>> = HashMap::new();
     for row in rows {
@@ -40844,6 +40939,7 @@ fn apply_sample_fill(
                     .iter()
                     .enumerate()
                     .map(|(j, _)| {
+                        let trunc_int = linear_int.get(j).copied().unwrap_or(false);
                         let pv = prev.get(j).cloned().unwrap_or(Value::Null);
                         let anchors = &linear_anchors[j];
                         let prev_anchor = anchors.iter().rev().find(|(ab, _)| *ab < bucket);
@@ -40894,11 +40990,17 @@ fn apply_sample_fill(
                                 };
                                 match (pa_v, na_v) {
                                     (Value::Long(a), Value::Long(b)) => {
-                                        let adj = div_round_i128(
-                                            (*b as i128 - *a as i128) * step_a,
-                                            total_a,
-                                        );
-                                        let s = *a as i128 + adj;
+                                        let s = if trunc_int {
+                                            interp_trunc_i128(
+                                                *a as i128, *b as i128, step_a, total_a,
+                                            )
+                                        } else {
+                                            let adj = div_round_i128(
+                                                (*b as i128 - *a as i128) * step_a,
+                                                total_a,
+                                            );
+                                            *a as i128 + adj
+                                        };
                                         Value::Long(i64::try_from(s).unwrap_or(if s > 0 {
                                             i64::MAX
                                         } else {
@@ -40916,9 +41018,15 @@ fn apply_sample_fill(
                                         a + (*b as f64 - a) * (step_a as f64) / (total_a as f64),
                                     ),
                                     (Value::Numeric(a), Value::Numeric(b)) => {
-                                        interp_decimal_fill(a, b, step_a, total_a)
-                                            .map(Value::Numeric)
-                                            .unwrap_or_else(|| pa_v.clone())
+                                        if trunc_int {
+                                            interp_decimal_fill_trunc0(a, b, step_a, total_a)
+                                                .map(Value::Numeric)
+                                                .unwrap_or_else(|| pa_v.clone())
+                                        } else {
+                                            interp_decimal_fill(a, b, step_a, total_a)
+                                                .map(Value::Numeric)
+                                                .unwrap_or_else(|| pa_v.clone())
+                                        }
                                     }
                                     (Value::Long(a), Value::Numeric(b)) => interp_decimal_fill(
                                         &Decimal::from_i64(*a),
@@ -41003,11 +41111,15 @@ fn apply_sample_fill(
 /// LINEAR interpolation between two anchor values (shared arms of
 /// the generic calendar-grid fill below; mirrors the interpolation
 /// in `apply_sample_fill`).
-fn interp_anchor_fill(pa: &Value, na: &Value, step: i128, total: i128) -> Value {
+fn interp_anchor_fill(pa: &Value, na: &Value, step: i128, total: i128, trunc_int: bool) -> Value {
     match (pa, na) {
         (Value::Long(a), Value::Long(b)) => {
-            let adj = div_round_i128((*b as i128 - *a as i128) * step, total);
-            let s = *a as i128 + adj;
+            let s = if trunc_int {
+                interp_trunc_i128(*a as i128, *b as i128, step, total)
+            } else {
+                let adj = div_round_i128((*b as i128 - *a as i128) * step, total);
+                *a as i128 + adj
+            };
             Value::Long(i64::try_from(s).unwrap_or(if s > 0 { i64::MAX } else { i64::MIN }))
         }
         (Value::Float(a), Value::Float(b)) => {
@@ -41019,9 +41131,17 @@ fn interp_anchor_fill(pa: &Value, na: &Value, step: i128, total: i128) -> Value 
         (Value::Float(a), Value::Long(b)) => {
             Value::Float(a + (*b as f64 - a) * (step as f64) / (total as f64))
         }
-        (Value::Numeric(a), Value::Numeric(b)) => interp_decimal_fill(a, b, step, total)
-            .map(Value::Numeric)
-            .unwrap_or_else(|| pa.clone()),
+        (Value::Numeric(a), Value::Numeric(b)) => {
+            if trunc_int {
+                interp_decimal_fill_trunc0(a, b, step, total)
+                    .map(Value::Numeric)
+                    .unwrap_or_else(|| pa.clone())
+            } else {
+                interp_decimal_fill(a, b, step, total)
+                    .map(Value::Numeric)
+                    .unwrap_or_else(|| pa.clone())
+            }
+        }
         (Value::Long(a), Value::Numeric(b)) => {
             interp_decimal_fill(&Decimal::from_i64(*a), b, step, total)
                 .map(Value::Numeric)
@@ -41092,7 +41212,7 @@ fn apply_sample_fill_generic(
     sample: &SamplePlan,
     aggregates: &[AggregateDef],
     dict: &SymSnapshot,
-    linear_float: &[bool],
+    linear_int: &[bool],
 ) -> Result<Vec<Vec<Value>>> {
     let fill_cap_err = || {
         Error::Unsupported("SAMPLE BY FILL would generate more than 5000000 buckets".to_string())
@@ -41115,22 +41235,9 @@ fn apply_sample_fill_generic(
         }
         return Ok(rows);
     }
-    if matches!(sample.fill, FillSpec::Linear) && linear_float.iter().any(|f| *f) {
-        for row in &mut rows {
-            for (j, flag) in linear_float.iter().enumerate() {
-                if !flag {
-                    continue;
-                }
-                if let Some(v) = row.get_mut(agg_off + j) {
-                    match v {
-                        Value::Long(x) => *v = Value::Float(*x as f64),
-                        Value::Numeric(d) => *v = Value::Float(d.to_f64()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
+    // #312: no float widening here either — integer columns keep
+    // their type in observed rows; `linear_int` truncates only the
+    // interpolated values in `interp_anchor_fill`.
     if rows.is_empty() {
         if sample.key_cols.is_empty()
             && sample.from_wall_ns.is_some()
@@ -41316,6 +41423,7 @@ fn apply_sample_fill_generic(
                                     nv,
                                     (pos - *pp) as i128,
                                     (*np - *pp) as i128,
+                                    linear_int.get(j).copied().unwrap_or(false),
                                 ),
                                 (Some((_, pv)), None) => pv.clone(),
                                 (None, Some((_, nv))) => nv.clone(),
@@ -41402,19 +41510,8 @@ fn sample_synthetic_parts(
     }
     out_plan.sample_by = None;
     out_plan.windows = Vec::new();
-    // W1: the synthetic output plan reports float8 for the columns
-    // the executor floats under LINEAR, so result construction uses
-    // the same types the wire layer derives from the original plan.
-    let linear_flags = sample_linear_float_agg_flags(plan);
-    if linear_flags.iter().any(|f| *f) {
-        for item in &mut out_plan.projection {
-            if let Expr::Aggregate { id, ty } = &mut item.expr {
-                if linear_flags.get(*id).copied().unwrap_or(false) {
-                    *ty = SqlType::Float;
-                }
-            }
-        }
-    }
+    // #312: the synthetic output plan keeps every aggregate's own
+    // result type under LINEAR, matching the wire layer.
     (ts_name, bucket_expr, group_by, out_plan)
 }
 
@@ -41611,8 +41708,8 @@ fn finish_sample_by(
         }
         observed
     };
-    let linear_float = sample_linear_float_agg_flags(plan);
-    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref, &linear_float)?;
+    let linear_int = sample_linear_int_agg_flags(plan);
+    let rows = apply_sample_fill(observed, sample, &plan.aggregates, dict_ref, &linear_int)?;
     let mut filled_rows = rows;
     // Direct resolvers, computed once: when every projection /
     // ORDER BY item resolves to a group key or aggregate slot,
@@ -49852,10 +49949,13 @@ fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<u64> {
             return None;
         }
         for date in &dates {
+            // #343: an unconfigured tier declines the estimate
+            // (metadata-only read path; never probe the hot root).
             let date_root = match engine.tier_registry() {
                 Some(tiers) => tiers.date_root(*date),
                 None => crate::tiering::date_root_on_disk(root, *date),
-            };
+            }
+            .ok()?;
             let part_root = date_root.join(name);
             let storage = crate::partition::resolve_storage_dir(&part_root);
             if crate::compression::generation_is_compressed(&storage) {

@@ -1328,7 +1328,7 @@ impl Table {
     /// first, then the partition's persisted `.attrs` cluster line),
     /// if any. Unvalidated: callers check it names a symbol column.
     pub(crate) fn seal_column_for_date(&self, date: Date) -> Option<String> {
-        self.seal_column_for(&self.partition_path(date))
+        self.seal_column_for(&self.partition_path(date).ok()?)
     }
 
     /// Hold (or release) the `append`-triggered auto-seal of `date`
@@ -1393,12 +1393,19 @@ impl Table {
         crate::lock(&self.symbols).intern(symbol)
     }
 
-    fn partition_path(&self, date: Date) -> PathBuf {
+    fn partition_path(&self, date: Date) -> Result<PathBuf> {
         match &self.tiers {
             // Hot-only registry: placement is always the hot root,
             // so skip the tier lookup (identical result, no locks).
-            Some(registry) if !registry.is_hot_only() => registry.date_root(date).join(&self.name),
-            _ => self.root.join(date.to_string()).join(&self.name),
+            Some(registry) if !registry.is_hot_only() => {
+                Ok(registry.date_root(date)?.join(&self.name))
+            }
+            Some(_) => Ok(self.root.join(date.to_string()).join(&self.name)),
+            // No live registry (#339): resolve from the persisted tier
+            // files under the hot root instead of assuming hot placement,
+            // so a partition MOVEd to warm/cold stays reachable.
+            // (#343: an unconfigured recorded tier fails closed here.)
+            None => Ok(crate::tiering::date_root_on_disk(&self.root, date)?.join(&self.name)),
         }
     }
 
@@ -1408,7 +1415,7 @@ impl Table {
     }
 
     /// Partition root for the background seal worker.
-    pub(crate) fn partition_path_bg(&self, date: Date) -> PathBuf {
+    pub(crate) fn partition_path_bg(&self, date: Date) -> Result<PathBuf> {
         self.partition_path(date)
     }
 
@@ -1442,7 +1449,9 @@ impl Table {
         // No cached-writer fast path: `Partition::close` seals
         // without dropping this table's writer, so the marker must
         // be statted to answer truthfully (one statx).
-        self.partition_path(date).join(".closed").exists()
+        self.partition_path(date)
+            .map(|p| p.join(".closed").exists())
+            .unwrap_or(false)
     }
 
     /// Physical row count of `date` from its cached writer, if one
@@ -1473,7 +1482,10 @@ impl Table {
     /// `.closed` marker was lost, because creating raw column files
     /// beside `.cz` payloads would corrupt the generation (I7).
     pub(crate) fn partition_generation_is_compressed(&self, date: Date) -> bool {
-        let storage = resolve_storage_dir(&self.partition_path(date));
+        let Ok(part) = self.partition_path(date) else {
+            return false;
+        };
+        let storage = resolve_storage_dir(&part);
         crate::compression::generation_is_compressed(&storage)
     }
 
@@ -1548,7 +1560,7 @@ impl Table {
         if tier_aware {
             if let Some(registry) = &self.tiers {
                 for date in registry.locations().keys() {
-                    if self.partition_path(*date).is_dir() {
+                    if self.partition_path(*date)?.is_dir() {
                         dates.insert(*date);
                     }
                 }
@@ -1743,7 +1755,7 @@ impl Table {
             }
         }
         self.validate_batch(columns)?;
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
@@ -2191,7 +2203,7 @@ impl Table {
     }
 
     fn sync_partition_files_once(&self, date: Date) -> Result<()> {
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         let storage = resolve_storage_dir(&path);
         if !storage.is_dir() {
             return Ok(());
@@ -2258,7 +2270,7 @@ impl Table {
             };
             writer.flush_buffers()?;
             if let (Some(ts_name), sorted) = (writer.ts_col.clone(), writer.ts_sorted) {
-                Self::persist_ts_attr(&self.partition_path(lru), &ts_name, sorted);
+                Self::persist_ts_attr(&self.partition_path(lru)?, &ts_name, sorted);
             }
             writers.mark_dirty(lru);
             if let Some(writer) = writers.remove(lru) {
@@ -2286,7 +2298,7 @@ impl Table {
         // `Partition::close` seals without dropping this table's
         // writer, and this preflight must surface that before the
         // statement is WAL-logged (see `check_appendable`).
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
@@ -2399,7 +2411,7 @@ impl Table {
         // resolved once below and files are opened by path, so a
         // MOVE must not relocate/delete the tree mid-truncate.
         let _tier_guard = self.tier_write_guard(date)?;
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         // Lock order (#286): exactly `tier -> publish_gate ->
         // writers -> writer_guard` (see `src/partition.rs`). Take
         // `writers` FIRST, then the writer guard inside it — the
@@ -2637,7 +2649,7 @@ impl Table {
         columns: &[ColumnData],
         symbol_overrides: &[Option<Vec<u32>>],
     ) -> Result<usize> {
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         append_pause_checkpoint(&self.name);
         let rows = columns.first().map_or(0, ColumnData::len);
         // Phase 7a auto-seal trigger: the first batch landing in a
@@ -2888,7 +2900,9 @@ impl Table {
             if date >= before || holds.contains(&date) || delete_holds.contains(&date) {
                 continue;
             }
-            let root = self.partition_path(date);
+            let Ok(root) = self.partition_path(date) else {
+                continue;
+            };
             if root.join(".closed").exists() {
                 continue;
             }
@@ -2960,7 +2974,7 @@ impl Table {
         // catch-up then mirrors the sealed tree into the target
         // tier. Acquired before the writers lock (lock order).
         let _tier_guard = self.tier_write_guard(date)?;
-        let root = self.partition_path(date);
+        let root = self.partition_path(date)?;
         layout_pause_checkpoint(&self.name, "seal");
         let Some(col) = self.seal_column_for(&root) else {
             return Err(Error::Unsupported(format!(
@@ -2968,6 +2982,20 @@ impl Table {
                 self.name
             )));
         };
+        // #307: sealing a date with no partition (or a partition
+        // holding zero physical rows) is a no-op that creates
+        // nothing — like VACUUM — instead of materialising a
+        // skeleton partition for a date that holds no data.
+        if !root.is_dir() || crate::partition::live_partition_rows(&root, &self.schema) == 0 {
+            return Ok(SealOutcome {
+                date: Some(date),
+                rows: 0,
+                symbols: 0,
+                generation: String::new(),
+                already_sealed: true,
+                elapsed_ms: 0,
+            });
+        }
         // Flush + drop this date's writer so no handle points at the
         // superseded generation while files are rewritten.
         let was_dirty: bool;
@@ -3009,7 +3037,7 @@ impl Table {
         // leader prediction in `compress_entries`); standalone SQL
         // COMPRESS additionally holds layout guards.
         let _tier_guard = self.tier_write_guard(date)?;
-        let root = self.partition_path(date);
+        let root = self.partition_path(date)?;
         layout_pause_checkpoint(&self.name, "compress");
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -3042,7 +3070,7 @@ impl Table {
         // Fence the by-path descriptor read (#250): a MOVE must not
         // switch/delete the source tree between resolve and read.
         let _tier_guard = self.tier_write_guard(date)?;
-        let root = self.partition_path(date);
+        let root = self.partition_path(date)?;
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -3059,7 +3087,7 @@ impl Table {
         self.ensure_writable()?;
         // Fence resolve + flush (#250), as in `prepare_compress`.
         let _tier_guard = self.tier_write_guard(date)?;
-        let root = self.partition_path(date);
+        let root = self.partition_path(date)?;
         layout_pause_checkpoint(&self.name, "vacuum");
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
@@ -3094,7 +3122,7 @@ impl Table {
     )> {
         // Fence the by-path descriptor read (#250).
         let _tier_guard = self.tier_write_guard(date)?;
-        let root = self.partition_path(date);
+        let root = self.partition_path(date)?;
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -3181,7 +3209,7 @@ impl Table {
     ) -> Result<Option<crate::partition::LayoutDesc>> {
         // Fence the by-path descriptor read (#250).
         let _tier_guard = self.tier_write_guard(date)?;
-        let root = self.partition_path(date);
+        let root = self.partition_path(date)?;
         if !root.is_dir() {
             return Err(Error::Unsupported(format!(
                 "partition {} for table {:?} does not exist",
@@ -3198,13 +3226,13 @@ impl Table {
         // Fence the by-path probe (#250): the descriptor must name
         // the live tree, not a tree a MOVE just deleted.
         let _tier_guard = self.tier_write_guard(date)?;
-        crate::compression::partition_has_live_tombstone(&self.partition_path(date), &self.schema)
+        crate::compression::partition_has_live_tombstone(&self.partition_path(date)?, &self.schema)
     }
 
     /// Current layout descriptor of `date`'s partition.
     pub(crate) fn layout_desc_for(&self, date: Date) -> Result<crate::partition::LayoutDesc> {
         let _tier_guard = self.tier_write_guard(date)?;
-        crate::partition::current_layout_desc(&self.partition_path(date))
+        crate::partition::current_layout_desc(&self.partition_path(date)?)
     }
 
     /// Convenience wrapper around [`Table::append`] taking raw column vectors.
@@ -3255,7 +3283,7 @@ impl Table {
         if let Some(mut writer) = writers.remove(date) {
             writer.flush_buffers()?;
         }
-        if self.partition_path(date).is_dir() {
+        if self.partition_path(date)?.is_dir() {
             writers.mark_dirty(date);
         }
         Ok(())
@@ -3355,11 +3383,11 @@ impl Table {
             }
             // Recovery truncates column files without syncing; the
             // next `flush()` owes this partition an fsync.
-            if self.partition_path(date).is_dir() {
+            if self.partition_path(date)?.is_dir() {
                 writers.mark_dirty(date);
             }
         }
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         recover_partition_dir(&path, &self.schema)
     }
 
@@ -3414,7 +3442,7 @@ impl Table {
             // above already synced via `sync_all`).
             self.sync_partition_files(date)?;
         }
-        let path = self.partition_path(date);
+        let path = self.partition_path(date)?;
         layout_pause_checkpoint(&self.name, "close");
         fs::create_dir_all(&path)?;
         let schema_file = path.join(".schema");
@@ -3492,7 +3520,7 @@ impl Table {
                 let (date_dir, pin) = registry.resolve_and_pin(date)?;
                 (date_dir.join(&self.name), Some(pin))
             }
-            None => (self.partition_path(date), None),
+            None => (self.partition_path(date)?, None),
         };
         let schema_path = path.join(".schema");
         // Empty `.schema` = torn create; fall back to this handle's schema.
@@ -4179,7 +4207,7 @@ mod tests {
             .append_columns(date, batch(base_ts, 1.0))
             .expect("append");
         table.flush().expect("flush");
-        let part_root = table.partition_path(date);
+        let part_root = table.partition_path(date).expect("partition_path");
         // Simulate an in-flight background seal build staging its
         // temp generation under the same partition root.
         let tmp_dir = part_root.join(".seal-tmp-gen-000002");
@@ -4218,14 +4246,20 @@ mod tests {
             !crate::lock(&table.writers).contains(dates[0]),
             "first partition should be evicted"
         );
-        let evicted_ts = table.partition_path(dates[0]).join("ts");
+        let evicted_ts = table
+            .partition_path(dates[0])
+            .expect("partition_path")
+            .join("ts");
         set_sync_recording(true);
         let _ = take_synced_files();
         table.flush().expect("flush");
         let synced = take_synced_files();
         set_sync_recording(false);
         for col in ["ts", "sym", "px", "qty"] {
-            let p = table.partition_path(dates[0]).join(col);
+            let p = table
+                .partition_path(dates[0])
+                .expect("partition_path")
+                .join(col);
             assert!(
                 synced.contains(&p),
                 "flush must sync evicted partition file {p:?}; synced={synced:?}"
@@ -4264,7 +4298,10 @@ mod tests {
         let after_append = take_synced_files();
         set_sync_recording(false);
         for col in ["ts", "sym", "px", "qty"] {
-            let p = table.partition_path(date).join(col);
+            let p = table
+                .partition_path(date)
+                .expect("partition_path")
+                .join(col);
             assert!(
                 !after_append.contains(&p),
                 "append must not fsync column file {p:?} (F6: call sync()); synced={after_append:?}"
@@ -4276,7 +4313,10 @@ mod tests {
         let after_sync = take_synced_files();
         set_sync_recording(false);
         for col in ["ts", "sym", "px", "qty"] {
-            let p = table.partition_path(date).join(col);
+            let p = table
+                .partition_path(date)
+                .expect("partition_path")
+                .join(col);
             assert!(
                 after_sync.contains(&p),
                 "sync() must fsync column file {p:?}; synced={after_sync:?}"
@@ -4307,8 +4347,10 @@ mod tests {
         table
             .append_columns(date_at(2), batch(base_ts + 2 * 86_400_000_000_000, 9.0))
             .expect("append d2 evicts d0");
-        let flags = crate::attributes::read_attrs(&table.partition_path(date_at(0)))
-            .expect("eviction must leave .attrs");
+        let flags = crate::attributes::read_attrs(
+            &table.partition_path(date_at(0)).expect("partition_path"),
+        )
+        .expect("eviction must leave .attrs");
         assert_eq!(
             flags.get("ts"),
             Some(&true),
@@ -5000,7 +5042,7 @@ mod tests {
                 .expect("append fixture row");
         }
         table.flush().expect("flush fixture");
-        let part_path = table.partition_path(date);
+        let part_path = table.partition_path(date).expect("partition_path");
         fs::write(part_path.join(".closed"), b"").expect("closed marker");
         let suite = crate::compress::SuiteConfig {
             min_bytes: 16,
