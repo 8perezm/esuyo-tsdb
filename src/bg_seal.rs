@@ -392,6 +392,105 @@ pub fn release_pause() {
     PAUSE_RELEASE.store(true, Ordering::SeqCst);
 }
 
+// #366 test hooks: a "hold stream" that parks every seal job under a
+// partition root at publish (point 3) for as long as it is armed, and
+// a one-shot park inside `wait_inflight_settled` right after its
+// snapshot gather. Together they let a test schedule a held seal
+// *after* a wait's snapshot was gathered but *before* the wait
+// returns, which is the exact window in which `wait_all_settled`'s
+// re-gather loop starves (#348/#366) while the snapshot wait cannot.
+#[cfg(any(test, feature = "fault-inject"))]
+static HOLD_STREAM: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static HOLD_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+/// Serializes the #366 tests, which arm the process-global pause /
+/// hold / gather hooks above (two hook tests arming different roots
+/// would clobber each other's scope).
+#[cfg(any(test, feature = "fault-inject"))]
+static SERIAL366: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn serial366_lock() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL366.lock().unwrap_or_else(|e| e.into_inner())
+}
+#[cfg(any(test, feature = "fault-inject"))]
+static GATHER_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(any(test, feature = "fault-inject"))]
+static GATHER_REACHED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static GATHER_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static GATHER_RELEASES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Arm (#366 test) the publish hold for seal jobs under `root`.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_hold_stream_for_root(on: bool, root: Option<&std::path::Path>) {
+    *HOLD_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
+    HOLD_STREAM.store(on, Ordering::SeqCst);
+}
+
+/// Arm (#366 test) the one-shot gather park in `wait_inflight_settled`
+/// for waits on `root`.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_gather_park_for_root(root: Option<&std::path::Path>) {
+    *GATHER_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
+    GATHER_REACHED.store(false, Ordering::SeqCst);
+    GATHER_COUNT.store(0, Ordering::SeqCst);
+    GATHER_RELEASES.store(0, Ordering::SeqCst);
+}
+
+/// Wait (#366 test) until at least `n` gather parks were reached.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn wait_gather_count(n: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if GATHER_COUNT.load(Ordering::SeqCst) >= n {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+/// Wait (#366 test) until a gather park was reached.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn wait_gather_park(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if GATHER_REACHED.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+/// Release (#366 test) the oldest parked gather.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn release_gather_park() {
+    GATHER_RELEASES.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn gather_checkpoint(root: &std::path::Path) {
+    let scoped = GATHER_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+    let applies = scoped
+        .as_ref()
+        .is_some_and(|t| t == root || root.starts_with(t) || t.starts_with(root));
+    drop(scoped);
+    if !applies {
+        return;
+    }
+    let ticket = GATHER_COUNT.fetch_add(1, Ordering::SeqCst);
+    GATHER_REACHED.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while GATHER_RELEASES.load(Ordering::SeqCst) <= ticket && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn gather_checkpoint(_root: &std::path::Path) {}
+
 /// Inject one ENOSPC-style failure into the next build (retry follows).
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn fail_next_build() {
@@ -410,6 +509,20 @@ fn pause_applies(
 
 #[cfg(any(test, feature = "fault-inject"))]
 fn pause(point: u32, root: &std::path::Path) {
+    // #366 hold stream: park at publish while armed for this root.
+    if point == 3 && HOLD_STREAM.load(Ordering::SeqCst) {
+        let scoped = HOLD_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+        let applies = scoped.as_ref().is_none_or(|t| root.starts_with(t));
+        drop(scoped);
+        if applies {
+            PAUSE_REACHED.store(3, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while HOLD_STREAM.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return;
+        }
+    }
     // Drop the scope guard before parking: holding it would serialize
     // every other seal job in the process behind this one.
     let applies = {
@@ -1059,6 +1172,7 @@ pub fn wait_inflight_settled(root: &Path) {
             .filter(|sig| !signal_done(sig))
             .collect()
     };
+    gather_checkpoint(root);
     for signal in &signals {
         let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
     }

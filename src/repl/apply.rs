@@ -1731,6 +1731,20 @@ impl crate::Engine {
         //
         // Both waits settle fully (no timeout escape): proceeding on
         // a timeout would apply positions against the wrong layout.
+        // The else branch takes the one-shot snapshot form (#366,
+        // the replicated form of #348): apply is serial and, on a
+        // follower, seal/vacuum jobs are scheduled only by applying
+        // earlier log records, so the in-flight set at wait time is
+        // exactly the jobs earlier log positions created — waiting
+        // for that set in full preserves the log-order barrier
+        // deterministically on every node. Jobs scheduled later
+        // belong to later log positions and settle before those
+        // records apply; they cannot publish "between" this record
+        // and its successor on one node only. (`wait_all_settled`'s
+        // re-gather loop could instead be extended indefinitely by a
+        // continuous stream of later seal publications, freezing the
+        // apply thread behind a stream that, by log order, has not
+        // been reached yet.)
         // Append apply never seals by itself on a replicated node:
         // sealing happens only by applying logged SealPartition /
         // ClosePartition records, and every seal-logging path drains
@@ -1754,8 +1768,8 @@ impl crate::Engine {
                 crate::bg_seal::wait_partitions_settled(root, &targets);
                 crate::bg_vacuum::wait_partitions_settled(root, &targets);
             } else {
-                crate::bg_seal::wait_all_settled(root);
-                crate::bg_vacuum::wait_all_settled(root);
+                crate::bg_seal::wait_inflight_settled(root);
+                crate::bg_vacuum::wait_inflight_settled(root);
             }
         }
         // One statement, one log record: entries apply in order
@@ -12470,5 +12484,149 @@ mod tests {
             post,
             "mismatched layout over future DELETE+ALTER must fence",
         );
+    }
+
+    /// #366 mechanism (apply): applying a `SealPartition` record whose
+    /// pre-apply settle snapshot contains seal A must complete while
+    /// seal B — scheduled directly after the snapshot was gathered and
+    /// held at publish — is still parked. Apply is serial, so B
+    /// belongs to a later log position than the record being applied;
+    /// waiting for the snapshot set in full preserves log-order
+    /// determinism without letting B's stream freeze the apply thread.
+    /// On the pre-fix code the else branch re-gathers B in
+    /// `wait_all_settled` and the apply wedges behind the held B.
+    /// N=1 record examined; exact row/seal state asserted after the
+    /// stream is released.
+    #[test]
+    fn apply_else_branch_snapshot_ignores_later_held_seal_366() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _serial = crate::bg_seal::serial366_lock();
+
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                node_id: "a366".into(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("open"),
+        );
+        engine
+            .execute(
+                "CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        // Descending seeding: day11 first, then day10 (no rollover seals).
+        engine
+            .execute(
+                "INSERT INTO t VALUES (201,'2026-12-11T10:00:00','MSFT',2.0),\
+                 (202,'2026-12-11T10:00:01','MSFT',3.0)",
+            )
+            .expect("day11");
+        engine
+            .execute(
+                "INSERT INTO t VALUES (101,'2026-12-10T10:00:00','AAPL',1.0),\
+                 (102,'2026-12-10T10:00:01','AAPL',1.5)",
+            )
+            .expect("day10");
+        let handle = engine.lookup_table("t").expect("handle");
+        let d10 = crate::types::Date::new(2026, 12, 10).expect("d10");
+        let d11 = crate::types::Date::new(2026, 12, 11).expect("d11");
+        let part10 = root.join("2026.12.10").join("t");
+        let part11 = root.join("2026.12.11").join("t");
+        let wal = state.wal().expect("wal");
+        let record = wal
+            .append_no_wait(
+                RecordKind::SealPartition {
+                    table: "t".to_string(),
+                    date: d11,
+                    target_rows: None,
+                    expected_epoch: None,
+                },
+                1,
+            )
+            .expect("append seal record");
+
+        // Park seal A (day10) before build.
+        crate::bg_seal::set_pause_for_root(1, Some(&part10));
+        crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d10).expect("schedule seal A");
+        assert!(
+            crate::bg_seal::wait_pause(1, Duration::from_secs(15)),
+            "seal A never parked"
+        );
+        // Arm the gather park, then start the apply: its snapshot
+        // gather contains {A} and parks inside the checkpoint.
+        crate::bg_seal::set_gather_park_for_root(Some(&root));
+        let (tx, rx) = mpsc::channel::<String>();
+        let eng = Arc::clone(&engine);
+        let rec = record.clone();
+        let applier = std::thread::spawn(move || {
+            let out = match eng.apply_log_record(&rec) {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("err:{e}"),
+            };
+            let _ = tx.send(out);
+        });
+        let gathered = crate::bg_seal::wait_gather_park(Duration::from_secs(20));
+        // Schedule seal B (day11) after the snapshot; B queues behind
+        // the parked A on the single bg-seal worker and parks held at
+        // publish once A is released. (The record being applied is
+        // B's own SealPartition: its scheduling dedups against the
+        // held job when apply resumes.) Collect flags first and
+        // release everything before asserting.
+        crate::bg_seal::set_hold_stream_for_root(true, Some(&part11));
+        crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d11).expect("schedule seal B");
+        // Release gather (snapshot = {A}) and A: A publishes, then B
+        // builds and parks held at publish.
+        crate::bg_seal::release_gather_park();
+        crate::bg_seal::release_pause();
+        let b_parked = crate::bg_seal::wait_pause(3, Duration::from_secs(20));
+        // Apply must complete while B is still held.
+        let first = rx.recv_timeout(Duration::from_secs(6)).ok();
+        crate::bg_seal::set_hold_stream_for_root(false, Some(&part11));
+        crate::bg_seal::release_pause();
+        assert!(
+            gathered,
+            "apply settle snapshot gather never reached (N=1 record)"
+        );
+        assert!(b_parked, "seal B never parked at publish");
+        assert!(applier.join().is_ok(), "apply thread panicked");
+        assert!(
+            first.is_some(),
+            "apply blocked behind held seal B scheduled after its \
+             snapshot (#366 unbounded re-gather; N=1 record)"
+        );
+        assert_eq!(first.expect("checked above"), "ok");
+        assert!(
+            crate::bg_seal::wait_for_seal(&part11, d11, Duration::from_secs(20)),
+            "seal B never settled after release"
+        );
+        assert!(
+            crate::bg_seal::wait_for_seal(&part10, d10, Duration::from_secs(20)),
+            "seal A never settled"
+        );
+        let total = match engine.execute("SELECT COUNT(*) FROM t").expect("count") {
+            crate::QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+                Some(crate::Value::Long(n)) => *n,
+                other => panic!("count shape: {other:?}"),
+            },
+            other => panic!("count result: {other:?}"),
+        };
+        println!("REPL366_APPLY total={total} N=1");
+        assert_eq!(total, 4, "all rows intact after snapshot apply");
     }
 }
