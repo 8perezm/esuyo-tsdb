@@ -1772,6 +1772,25 @@ impl crate::Engine {
         if added_rows == 0 {
             return Ok(0);
         }
+        // Statement-time closed-partition refusal (#358): mirror the
+        // autocommit `append_partitioned` check so a late row into a
+        // closed/compressed partition is refused with 55000 HERE, on
+        // the INSERT/COPY statement, before anything is staged — the
+        // block then enters the failed state and ROLLBACK discards it,
+        // exactly like PostgreSQL. Without this the refusal was only
+        // discovered by apply at COMMIT, after the TxDmlCommit record
+        // had been journalled/logged, poisoning the node.
+        if let Some(handle) = &current_handle {
+            if !handle.is_in_memory() {
+                for (date, cols) in &partitions {
+                    if cols.first().map_or(0, ColumnData::len) > 0
+                        && (handle.is_closed(*date) || handle.partition_is_compressed(*date))
+                    {
+                        return Err(Error::PartitionClosed(*date));
+                    }
+                }
+            }
+        }
         let added_bytes: u64 = partitions
             .iter()
             .map(|(_, cols)| estimate_columns_bytes(cols))
@@ -2373,6 +2392,14 @@ impl crate::Engine {
                             )));
                         }
                     }
+                    // Commit-time fence (#358): a partition may have
+                    // been closed/compressed after the rows were staged
+                    // (concurrent COMPRESS/SEAL). Refuse BEFORE any
+                    // journal/WAL/Raft record is built from this commit,
+                    // so no unapplyable record ever reaches a log.
+                    if handle.is_closed(date) || handle.partition_is_compressed(date) {
+                        return Err(Error::PartitionClosed(date));
+                    }
                     let start_row = handle.physical_row_count_for_date(date)? as u64;
                     inserts.push(TxDmlInsertPartition {
                         date,
@@ -2546,6 +2573,26 @@ impl crate::Engine {
                         }
                         finish_txdml_unlink(&root.join(".tx"));
                         Ok(rows)
+                    }
+                    Err(Error::PartitionClosed(date)) => {
+                        // Defence in depth (#358): apply refused a closed
+                        // partition in Phase 1, so nothing from this
+                        // record was applied and it can never complete.
+                        // Drop the journal (the transaction rolls back
+                        // whole) and report the clean 55000 instead of
+                        // retaining an unbootable journal.
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        {
+                            if !txdml_unlink_should_defer(&path) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                        #[cfg(not(any(test, feature = "fault-inject")))]
+                        {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        finish_txdml_unlink(&root.join(".tx"));
+                        Err(Error::PartitionClosed(date))
                     }
                     Err(e) => Err(Error::OutcomeUnknown(format!(
                         "transaction {} committed in its durable journal but apply \
@@ -2745,7 +2792,28 @@ impl crate::Engine {
                     commit.txid
                 )));
             }
-            self.apply_tx_dml_commit(&commit, 0)?;
+            if let Err(e) = self.apply_tx_dml_commit(&commit, 0) {
+                if let Error::PartitionClosed(date) = e {
+                    // Defence in depth (#358): a journal written by a
+                    // pre-fix build whose inserts hit a closed partition
+                    // can never apply (closed partitions are immutable).
+                    // Refuse the open loudly, naming the txid and the
+                    // journal; deleting that one journal file rolls the
+                    // never-acknowledged transaction back whole. The
+                    // journal is NOT silently skipped: the record is
+                    // atomic across tables/partitions, and silently
+                    // dropping part of a commit would diverge the tree.
+                    return Err(Error::CorruptLog(format!(
+                        "standalone TxDml journal txid {txid} refused at open: \
+                         insert partition {date} is closed (late rows for a \
+                         closed/compressed date are refused); journal retained \
+                         at {}; remove that journal file to roll back this \
+                         never-applied transaction, then reopen",
+                        path.display()
+                    )));
+                }
+                return Err(e);
+            }
             self.rebuild_tx_dml_pk_indexes(&commit);
             let _ = std::fs::remove_file(&path);
             changed = true;
@@ -3897,6 +3965,148 @@ mod tests {
         let engine = crate::Engine::open(&root).expect("reopen with torn journal");
         assert_eq!(txdml_rows(&engine), expected, "torn journal must not apply");
         assert!(!torn.exists(), "torn journal must be removed");
+    }
+
+    #[test]
+    fn standalone_journal_insert_into_closed_partition_refuses_open_named() {
+        // Defence in depth (#358): a journal written by a pre-fix build
+        // whose insert targets a closed partition must refuse the open
+        // naming the txid (never a silent skip, never the bare io
+        // error), and removing that one journal rolls it back whole.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open disk engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, rid LONG)")
+            .expect("create t");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-03-06 10:00:00','AAPL',1.0,1), \
+                 ('2026-03-08 10:00:00','AAPL',2.0,2)",
+            )
+            .expect("seed");
+        let closed = Date::new(2026, 3, 6).expect("date");
+        engine.close_partition("t", closed).expect("close old day");
+        let version = engine.lookup_table("t").expect("handle").schema_version();
+        let commit = crate::repl::record::TxDmlCommit {
+            txid: 358_001,
+            now_ns: 0,
+            tables: vec![crate::repl::record::TxDmlTableCommit {
+                table: "t".to_string(),
+                schema_version: version,
+                deletes: vec![],
+                updates: vec![],
+                inserts: vec![crate::repl::record::TxDmlInsertPartition {
+                    date: closed,
+                    start_row: 1,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![1_772_000_000_000_000]),
+                        ColumnData::SymbolStr(vec![Some("AAPL".to_string())]),
+                        ColumnData::Float(vec![9.0]),
+                        ColumnData::Long(vec![50]),
+                    ],
+                }],
+            }],
+        };
+        let journal = write_txdml_journal(&root, &commit).expect("write journal");
+        drop(engine);
+
+        let err = match crate::Engine::open(&root) {
+            Ok(_) => panic!("closed-partition journal must refuse the open"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            matches!(err, Error::CorruptLog(_)),
+            "expected named CorruptLog refusal, got {err:?}"
+        );
+        assert!(msg.contains("358001"), "txid named: {msg}");
+        assert!(msg.contains("2026.03.06"), "partition named: {msg}");
+        assert!(journal.exists(), "journal retained for the operator");
+
+        std::fs::remove_file(&journal).expect("remove journal");
+        let engine = crate::Engine::open(&root).expect("reopen after rollback");
+        match engine
+            .execute("SELECT rid FROM t ORDER BY rid")
+            .expect("rows")
+        {
+            crate::QueryResult::Rows(rs) => {
+                let rows = rs.to_text_rows();
+                assert_eq!(
+                    rows,
+                    vec![vec![Some("1".to_string())], vec![Some("2".to_string())]],
+                    "only the seed rows survive"
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stage_into_closed_partition_refused_at_statement_time() {
+        // #358 statement-time fence: staging a late row into a closed
+        // partition fails the INSERT itself with PartitionClosed
+        // (55000); nothing is staged, ROLLBACK stays usable, and a
+        // retry into an open date commits.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let sid = 358;
+        let engine = crate::Engine::open(&root).expect("open disk engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, rid LONG)")
+            .expect("create t");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-03-06 10:00:00','AAPL',1.0,1), \
+                 ('2026-03-08 10:00:00','AAPL',2.0,2)",
+            )
+            .expect("seed");
+        engine
+            .close_partition("t", Date::new(2026, 3, 6).expect("date"))
+            .expect("close old day");
+
+        engine.explicit_tx_begin(sid);
+        let err = engine
+            .execute_in_session(
+                "INSERT INTO t VALUES ('2026-03-06 12:00:00','AAPL',9.0,50)",
+                sid,
+            )
+            .expect_err("late staged INSERT must refuse on the statement");
+        assert!(
+            matches!(err, Error::PartitionClosed(_)),
+            "expected PartitionClosed, got {err:?}"
+        );
+        assert!(
+            !engine.explicit_tx_buffer_nonempty(sid),
+            "refused statement must stage nothing"
+        );
+        let effects = engine.explicit_tx_rollback(sid);
+        assert!(effects.is_empty(), "rollback effects: {effects:?}");
+
+        engine.explicit_tx_begin(sid);
+        engine
+            .execute_in_session(
+                "INSERT INTO t VALUES ('2026-03-08 12:00:00','AAPL',9.0,50)",
+                sid,
+            )
+            .expect("open-date staged INSERT");
+        assert_eq!(engine.explicit_tx_commit(sid, None).expect("commit"), 1);
+        match engine
+            .execute("SELECT rid FROM t ORDER BY rid")
+            .expect("rows")
+        {
+            crate::QueryResult::Rows(rs) => {
+                assert_eq!(
+                    rs.to_text_rows(),
+                    vec![
+                        vec![Some("1".to_string())],
+                        vec![Some("2".to_string())],
+                        vec![Some("50".to_string())],
+                    ]
+                );
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
     }
 
     /// #249 regression: a resurrected standalone journal must never
