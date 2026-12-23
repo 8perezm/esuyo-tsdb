@@ -496,6 +496,26 @@ pub fn wait_all_settled(root: &Path) {
     }
 }
 
+/// Wait only for the vacuums in flight at call time (#348): the
+/// signal set is gathered once, so jobs scheduled while waiting
+/// cannot extend the wait indefinitely (see
+/// `bg_seal::wait_inflight_settled` for the starvation shape).
+pub fn wait_inflight_settled(root: &Path) {
+    let signals: Vec<DoneSignal> = {
+        let state = coord().state.lock().expect("bg-vacuum state");
+        state
+            .slots
+            .iter()
+            .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+            .map(|(_, s)| Arc::clone(&s.done))
+            .filter(|sig| !signal_done(sig))
+            .collect()
+    };
+    for signal in &signals {
+        let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+    }
+}
+
 /// Wait until every in-flight vacuum on the specific `(table, date)`
 /// partitions in `targets` has settled (published or failed),
 /// including jobs scheduled while waiting. Mirrors
