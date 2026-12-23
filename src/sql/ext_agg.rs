@@ -5,17 +5,24 @@
 //!
 //! These are "collecting" aggregates: the executor's generic path feeds
 //! them one typed `Value` per argument per row and merges per-chunk states
-//! in task order. Every state here is associative and commutative (ties
-//! are broken by comparing values, never by arrival order), so a query
-//! returns the same answer at every rayon thread count and under any
-//! partitioning. NULL inputs are skipped (PostgreSQL convention); an
-//! empty group returns NULL except for `count_if`/`regr_count` (0).
+//! in task order. Every state here is associative and commutative, so a
+//! query returns the same answer at every rayon thread count and under
+//! any partitioning, with one exception: `max_by`/`min_by` resolve equal
+//! keys in favour of the row earliest in (timestamp, storage) order
+//! (reference-engine-B semantics, mirroring its timestamp-ordered
+//! scan; on sources without a designated timestamp, storage order).
+//! NULL inputs are skipped (PostgreSQL convention),
+//! except that `max_by`/`min_by` keep a NULL value at the extremal
+//! key (issue #293); an empty group returns NULL except for
+//! `count_if`/`regr_count` (0).
 //!
 //! Conventions (also documented in docs/USER-GUIDE.md):
 //! * `bool_and`/`every` = true iff every non-NULL input is true;
 //!   `bool_or` = true iff at least one non-NULL input is true.
 //! * `max_by(v, k)` / `min_by(v, k)` return `v` from the row with the
-//!   largest / smallest key `k`; equal keys pick the smallest `v`.
+//!   largest / smallest key `k`, even when that `v` is NULL (rows
+//!   with a NULL key never win); equal keys keep the `v` of the row
+//!   earliest in (timestamp, storage) order (issue #293).
 //! * `twap(ts, px)` uses the *piecewise-constant, previous-observation*
 //!   convention: after sorting by `ts`, each price `p_i` is weighted by
 //!   `t_i - t_{i-1}` (the first price has weight zero), so
@@ -247,10 +254,13 @@ pub(crate) enum ExtAggState {
         any_false: bool,
         is_and: bool,
     },
-    /// `max_by` / `min_by`: best (value, key) pair so far.
+    /// `max_by` / `min_by`: best (value, key) pair so far, plus
+    /// the winner's first/last ordering key `(ts, storage seq)`
+    /// (issue #293 tie rule; `None` on positional paths).
     ByKey {
         value: Option<Value>,
         key: Option<Value>,
+        ord: Option<(i64, u64)>,
         want_max: bool,
     },
     /// `mode`: value -> frequency.
@@ -302,6 +312,7 @@ impl ExtAggState {
             ExtAggFunc::MaxBy | ExtAggFunc::MinBy => ExtAggState::ByKey {
                 value: None,
                 key: None,
+                ord: None,
                 want_max: func == ExtAggFunc::MaxBy,
             },
             ExtAggFunc::CountIf => {
@@ -367,6 +378,7 @@ impl ExtAggState {
         args: &[Option<&Value>],
         order_vals: &[Value],
         dict: &SymSnapshot,
+        ord: Option<(i64, u64)>,
     ) -> Result<()> {
         let first = args.first().copied().flatten();
         let second = args.get(1).copied().flatten();
@@ -395,33 +407,40 @@ impl ExtAggState {
             ExtAggState::ByKey {
                 value,
                 key,
+                ord: bord,
                 want_max,
             } => {
                 let (Some(v), Some(k)) = (first, second) else {
                     return Ok(());
                 };
-                if v.is_null() || k.is_null() {
+                // A NULL key cannot be extremal and is skipped, but
+                // a NULL value at the extremal key wins and yields
+                // NULL (issue #293, reference-engine-B semantics).
+                if k.is_null() {
                     return Ok(());
                 }
                 let replace = match (value.as_ref(), key.as_ref()) {
-                    (Some(bv), Some(bk)) => {
-                        let ord = compare_values(k, bk, dict);
+                    (Some(_), Some(bk)) => {
+                        let key_ord = compare_values(k, bk, dict);
                         let better = if *want_max {
-                            ord == std::cmp::Ordering::Greater
+                            key_ord == std::cmp::Ordering::Greater
                         } else {
-                            ord == std::cmp::Ordering::Less
+                            key_ord == std::cmp::Ordering::Less
                         };
-                        // A tie is resolved by the value so partial
-                        // states merge identically in any task order.
+                        // Equal keys: the row earliest in the #313
+                        // (ts, storage seq) order wins; on
+                        // positional paths (no ord) the incumbent
+                        // (first encountered) keeps the tie.
                         better
-                            || (ord == std::cmp::Ordering::Equal
-                                && compare_values(v, bv, dict) == std::cmp::Ordering::Less)
+                            || (key_ord == std::cmp::Ordering::Equal
+                                && matches!((*bord, ord), (Some(b), Some(n)) if n < b))
                     }
                     _ => true,
                 };
                 if replace {
                     *value = Some(v.clone());
                     *key = Some(k.clone());
+                    *bord = ord;
                 }
             }
             ExtAggState::Mode(counts) => {
@@ -594,31 +613,40 @@ impl ExtAggState {
                 ExtAggState::ByKey {
                     value,
                     key,
+                    ord: bord,
                     want_max,
                 },
                 ExtAggState::ByKey {
-                    value: ov, key: ok, ..
+                    value: ov,
+                    key: ok,
+                    ord: oo,
+                    ..
                 },
             ) => {
-                if let (Some(bv), Some(bk), Some(v), Some(k)) =
+                if let (Some(_), Some(bk), Some(v), Some(k)) =
                     (value.as_ref(), key.as_ref(), ov.as_ref(), ok.as_ref())
                 {
-                    let ord = compare_values(k, bk, dict);
+                    // Strictly better keys replace; equal keys go
+                    // to the smaller (ts, storage seq) ord, and on
+                    // positional paths to the destination (earlier
+                    // in merge/storage order) row (#293).
+                    let key_ord = compare_values(k, bk, dict);
                     let better = if *want_max {
-                        ord == std::cmp::Ordering::Greater
+                        key_ord == std::cmp::Ordering::Greater
                     } else {
-                        ord == std::cmp::Ordering::Less
+                        key_ord == std::cmp::Ordering::Less
                     };
-                    if better
-                        || (ord == std::cmp::Ordering::Equal
-                            && compare_values(v, bv, dict) == std::cmp::Ordering::Less)
-                    {
+                    let tie_wins = key_ord == std::cmp::Ordering::Equal
+                        && matches!((*bord, oo), (Some(b), Some(n)) if n < b);
+                    if better || tie_wins {
                         *value = Some(v.clone());
                         *key = Some(k.clone());
+                        *bord = oo;
                     }
                 } else if value.is_none() {
                     *value = ov;
                     *key = ok;
+                    *bord = oo;
                 }
             }
             (ExtAggState::Mode(dst), ExtAggState::Mode(src)) => {
