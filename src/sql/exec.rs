@@ -5628,6 +5628,19 @@ fn execute_delete(
     // after the scan without fighting a borrow of `stats`.
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
+    // Layout barrier (#348): settle background seal/vacuum jobs
+    // in flight now, BEFORE taking the delete guard. The old
+    // unbounded `wait_all_settled` ran under `_delete_lock` and
+    // re-gathered jobs scheduled while waiting, so a continuous
+    // insert stream could starve this DELETE — and every UPDATE
+    // queued on the guard behind it — indefinitely. Jobs
+    // scheduled after this snapshot are fenced by the gen/layout
+    // commit recheck below, exactly like an explicit SEAL racing
+    // the scan (§12).
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_inflight_settled(root);
+        crate::bg_vacuum::wait_inflight_settled(root);
+    }
     // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
     // COPY and SELECT never take this lock.
     let _delete_lock = handle.delete_guard(cancel)?;
@@ -5661,26 +5674,10 @@ fn execute_delete(
         return delete_zero_result(engine, schema, returning, now_ns);
     }
 
-    // Layout barrier: a preceding day-roll may have scheduled a
-    // background seal build on this node. Tombstone bitmaps name
-    // physical positions in a specific generation/layout, so the
-    // snapshot below (and the DeleteCommit logged from it) must be
-    // computed against the settled, post-seal layout — deterministically
-    // on the leader and every follower. Only DELETE waits here; INSERT,
-    // COPY and SELECT never do. DELETE is already serialized by
-    // `delete_guard`, and the seal publish takes a different mutex.
-    // The wait settles fully: proceeding on a timeout would compute
-    // bits against a layout the publish is about to replace.
-    if let Some(root) = engine.root() {
-        crate::bg_seal::wait_all_settled(root);
-        // A pending background VACUUM flips the generation and
-        // shrinks physical coordinates exactly like a vacuuming
-        // seal (DELETE §9.5). Without this wait the snapshot below
-        // pins the pre-flip layout and the commit recheck fails
-        // the DELETE with a spurious layout-change error whenever
-        // a vacuum was merely in flight. Settle first, then pin.
-        crate::bg_vacuum::wait_all_settled(root);
-    }
+    // Layout barrier: in-flight-at-call bg seal/vacuum jobs
+    // settled above, before `_delete_lock` (#348); jobs scheduled
+    // since are fenced by the gen/layout commit recheck, exactly
+    // like an explicit SEAL racing the scan.
     // N2: standalone DELETE writes bitmap/pointer/journal files
     // directly into each touched partition. Hold tier write guards for
     // those dates so a MOVE cannot switch tiers/deletes files under the
@@ -8393,6 +8390,16 @@ fn execute_update(
     // Own the token so pruning counters can be recorded after the scan.
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
+    // Settle in-flight bg seal/vacuum jobs BEFORE the delete
+    // guard (#348, parity with `execute_delete`): the old
+    // unbounded wait under `_delete_lock` re-gathered jobs
+    // scheduled while waiting, starving this UPDATE and the
+    // writers queued behind it. Jobs scheduled after this
+    // snapshot are fenced by the gen/layout commit recheck.
+    if let Some(root) = engine.root() {
+        crate::bg_seal::wait_inflight_settled(root);
+        crate::bg_vacuum::wait_inflight_settled(root);
+    }
     // Serialize UPDATE vs UPDATE/DELETE (§5.1); INSERT/COPY/SELECT never take it.
     let _delete_lock = handle.delete_guard(cancel)?;
     check_token(cancel)?;
@@ -8424,17 +8431,7 @@ fn execute_update(
     if dates.is_empty() && staged_tx_partitions.is_empty() {
         return update_zero_result(engine, schema, returning, now_ns);
     }
-    if let Some(root) = engine.root() {
-        crate::bg_seal::wait_all_settled(root);
-        // A pending background VACUUM flips the generation and
-        // bakes/GCs overlays exactly like a vacuuming seal (DELETE
-        // §9.5). Without this wait the snapshot below pins the
-        // pre-flip layout and the commit recheck fails the UPDATE
-        // with a spurious layout-change error whenever a vacuum
-        // was merely in flight. Settle first, then pin (parity
-        // with `execute_delete`).
-        crate::bg_vacuum::wait_all_settled(root);
-    }
+    // (Settle wait moved above `_delete_lock`, #348.)
     // N2: standalone UPDATE writes patch/pointer/journal files directly
     // into each touched partition; hold tier write guards for the dates
     // from before the snapshot through commit/GC. Replicated modes
