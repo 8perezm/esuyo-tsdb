@@ -357,14 +357,25 @@ pub fn unpivot_sql(
     let include_nulls = matches!(null_inclusion, Some(sast::NullInclusion::IncludeNulls));
     let vname = label_of(value_expr, None)?;
     let nname = norm_ident(name_column);
-    let unpivoted: Vec<String> = columns
+    // Each listed item is (source column, emitted name value): an
+    // explicit `col AS alias` alias renames the value written to the
+    // name column (issue #302), spelled as written (`aapl AS A`
+    // emits `A`); without an alias the source column name is emitted.
+    let unpivoted: Vec<(String, String)> = columns
         .iter()
-        .map(|c| match &c.expr {
-            AstExpr::Identifier(i) => norm_ident(i),
-            other => other.to_string().to_ascii_lowercase(),
+        .map(|c| {
+            let src = match &c.expr {
+                AstExpr::Identifier(i) => norm_ident(i),
+                other => other.to_string().to_ascii_lowercase(),
+            };
+            let label = match &c.alias {
+                Some(a) => a.value.clone(),
+                None => src.clone(),
+            };
+            (src, label)
         })
         .collect();
-    for c in &unpivoted {
+    for (c, _) in &unpivoted {
         if !inner_cols.iter().any(|x| x == c) {
             return Err(Error::Unsupported(format!(
                 "UNPIVOT column {c:?} is not in the input (available: {})",
@@ -374,13 +385,13 @@ pub fn unpivot_sql(
     }
     let keep: Vec<&String> = inner_cols
         .iter()
-        .filter(|c| !unpivoted.iter().any(|u| u == *c))
+        .filter(|c| !unpivoted.iter().any(|(u, _)| u == *c))
         .collect();
     let mut branches = Vec::new();
-    for c in &unpivoted {
+    for (c, label) in &unpivoted {
         let mut projection: Vec<String> = keep.iter().map(|k| qi(k)).collect();
         projection.push(format!("{} AS {}", qi(c), qi(&vname)));
-        projection.push(format!("{} AS {}", qs(c), qi(&nname)));
+        projection.push(format!("{} AS {}", qs(label), qi(&nname)));
         let mut branch = format!("SELECT {} FROM {}", projection.join(", "), inner_sql);
         if !include_nulls {
             branch.push_str(&format!(" WHERE {} IS NOT NULL", qi(c)));
