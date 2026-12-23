@@ -6863,12 +6863,54 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         .map(|l| l.index.saturating_add(1))
         .unwrap_or(0);
     let (first_wal, wal_last) = (wal.first_seq(), wal.last_seq());
+    // #314: an empty WAL whose meta claims coverage/snapshot past
+    // the persisted applied watermark is unbacked. The raft meta
+    // is a sibling of the data root, so wiping the data dir (disk
+    // loss, operator rebuild) leaves meta claims (`purged`,
+    // `snapshot`, `snapshot_installed`, `committed`) pointing at
+    // seqs whose column files and `.repl_state` are gone
+    // (`applied_wal == 0`). After a snapshot install
+    // `snapshot == snapshot_installed == coverage` and the tiered
+    // committed persist can sit at exactly that coverage, so every
+    // clause above reads healthy — yet the node then reports the
+    // fabricated coverage as its log state and the leader's next
+    // entry (`seq == coverage + 1`) hits a WAL expecting seq 1:
+    // `replication log gap: expected seq 1, got ...` fail-stops the
+    // node. Treat any such claim as damaged: fence + reset below
+    // makes the node ask the leader for a snapshot instead.
+    let empty_wal_unbacked_claim =
+        wal_last == 0 && (coverage_wal > applied_wal || snapshot_wal > applied_wal);
     let damaged = (first_wal > coverage_wal.saturating_add(1) && wal_last > coverage_wal)
         || (committed_wal > clamped_applied_wal
             && (committed_wal > wal_last || first_wal > clamped_applied_wal.saturating_add(1)))
         || (applied_wal > wal_last && applied_wal > coverage_wal)
-        || (wal_last == 0 && snapshot_wal > coverage_wal && snapshot_wal > snapshot_installed_wal);
+        || (wal_last == 0 && snapshot_wal > coverage_wal && snapshot_wal > snapshot_installed_wal)
+        || empty_wal_unbacked_claim;
     if !damaged {
+        // #314 (installed shape): a snapshot install's
+        // `wal.reset_to(base)` is in-memory only, so a node that
+        // installed a snapshot and stopped before its first
+        // post-install append reopens an empty WAL at seq 1 while
+        // its applied watermark and meta coverage sit at the base.
+        // The leader's next entry is `base + 1`, again a gap fatal.
+        // Restore the floor exactly for the proven shape (manual
+        // mode does the same in `sql/mod.rs`): empty WAL, positive
+        // applied watermark equal to the persisted snapshot base.
+        // Anything else empty is either pristine (applied 0, no
+        // claims) or was fenced above.
+        if wal_last == 0
+            && applied_wal > 0
+            && state
+                .snapshot_base()
+                .is_some_and(|(base_seq, _, _)| base_seq == applied_wal)
+        {
+            eprintln!(
+                "esuyo-server: raft: empty WAL at snapshot base seq {applied_wal}; \
+                 restoring WAL floor (next append seq {})",
+                applied_wal.saturating_add(1)
+            );
+            wal.reset_to(applied_wal)?;
+        }
         return Ok(());
     }
     eprintln!(
@@ -8575,6 +8617,90 @@ mod tests {
         );
         assert_eq!(wal.last_seq(), 0, "wal reset to empty");
         assert_eq!(persisted_applied_seq(&root), 0, "applied zeroed on disk");
+    }
+
+    /// #314: data dir wiped while the sibling raft meta survives
+    /// with `snapshot == snapshot_installed == purged == committed`
+    /// (the post-snapshot-install shape) and an empty WAL. Every
+    /// pre-existing reconcile clause reads healthy (committed sits
+    /// exactly at coverage), but the node would report fabricated
+    /// coverage as its log state and fail-stop on the leader's
+    /// next entry (`expected seq 1, got coverage+1`). The reset
+    /// must fence it instead.
+    #[test]
+    fn empty_wal_with_meta_coverage_past_applied_is_fenced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        assert_eq!(wal.last_seq(), 0, "wiped WAL is empty");
+        assert_eq!(state.applied_seq(), 0, "wiped .repl_state applied is 0");
+        let lid = make_log_id(16, 3, 5316);
+        meta.update(|m| {
+            m.snapshot = Some(lid);
+            m.snapshot_installed = Some(lid);
+            m.purged = Some(lid);
+            m.committed = Some(lid);
+        })
+        .expect("persist meta");
+
+        reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
+
+        let after = meta.snapshot();
+        assert!(after.fenced, "#314: unbacked coverage must fence the node");
+        assert_eq!(after.fenced_committed, Some(lid));
+        assert_eq!(after.snapshot, None);
+        assert_eq!(after.snapshot_installed, None);
+        assert_eq!(after.purged, None);
+        assert_eq!(after.committed, None);
+        assert_eq!(wal.last_seq(), 0, "wal stays empty for leader heal");
+        assert_eq!(wal.next_seq(), 1, "leader snapshot/log heals from seq 1");
+    }
+
+    /// #314 (installed shape): snapshot installed (applied ==
+    /// snapshot base == meta coverage), WAL reset in memory, then
+    /// process stops before any post-install append. On reopen the
+    /// empty WAL floors at seq 1, so the leader's `base + 1` entry
+    /// would gap-fatal. Reconcile must restore the WAL floor to
+    /// the base without fencing the intact node.
+    #[test]
+    fn empty_wal_at_snapshot_base_restores_floor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        let lid = make_log_id(2, 3, 9); // wal seq 10
+        meta.update(|m| {
+            m.snapshot = Some(lid);
+            m.snapshot_installed = Some(lid);
+            m.purged = Some(lid);
+            m.committed = Some(lid);
+        })
+        .expect("persist meta");
+        state
+            .force_set_applied_persisted(10)
+            .expect("applied at base");
+        state.set_snapshot_base(10, 2, None).expect("snapshot base");
+
+        reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
+
+        let after = meta.snapshot();
+        assert!(!after.fenced, "intact installed node must not fence");
+        assert_eq!(after.snapshot_installed, Some(lid), "claims preserved");
+        assert_eq!(wal.first_seq(), 11, "floor restored past the base");
+        assert_eq!(wal.next_seq(), 11);
+        assert_eq!(wal.last_seq(), 10);
+        let rec = LogRecord::new(11, 3, RecordKind::Noop);
+        assert!(
+            wal.append_at(&rec).expect("append at base+1"),
+            "leader's next entry must append, not gap"
+        );
     }
 
     /// Regression (raft_powerloss torn-WAL non-convergence): a

@@ -978,17 +978,17 @@ fn tie_queries_diverge_by_layout_documented() {
     assert_eq!(lag_of(&plain_w, "202"), Some("301".to_string()));
     assert_eq!(lag_of(&sealed_w, "202"), Some("201".to_string()));
 
-    // first()/last() are scan-order aggregates: per-symbol first(px)
-    // is the first inserted AAA row unsealed (301) but the
-    // ts-sorted slice head sealed (101).
+    // Since #313, first()/last() follow (ts, storage order), so the
+    // layouts converge: per-symbol first(px) is the ts-earliest AAA
+    // row (101) on both the unsealed and sealed layouts.
     let q_fl = "SELECT sym, first(px), last(px) FROM trades GROUP BY sym ORDER BY sym";
     let plain_fl = text_rows(&plain, q_fl);
     let sealed_fl = text_rows(&sealed, q_fl);
-    assert_ne!(
+    assert_eq!(
         sealed_fl, plain_fl,
-        "documented divergence gone? update this test when first/last semantics change"
+        "first/last diverged by layout; #313 semantics should converge"
     );
-    assert_eq!(plain_fl[0][1].as_deref(), Some("301"));
+    assert_eq!(plain_fl[0][1].as_deref(), Some("101"));
     assert_eq!(sealed_fl[0][1].as_deref(), Some("101"));
 }
 

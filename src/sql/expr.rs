@@ -93,9 +93,13 @@ pub enum AggFunc {
     Max,
     /// `avg(col)` (numeric only; carried as (sum, count) for merging)
     Avg,
-    /// `first(col)` in storage order (first non-NULL)
+    /// `first(col)`: value at the earliest (designated-timestamp,
+    /// storage order) row of the group; storage order when the
+    /// source has no designated timestamp (first non-NULL)
     First,
-    /// `last(col)` in storage order (last non-NULL)
+    /// `last(col)`: value at the latest (designated-timestamp,
+    /// storage order) row of the group; storage order when the
+    /// source has no designated timestamp (last non-NULL)
     Last,
     /// `stddev_samp(col)` / `stddev(col)` (sample, n-1 denominator)
     StddevSamp,
