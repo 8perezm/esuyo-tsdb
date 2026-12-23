@@ -4484,9 +4484,35 @@ impl TableHandle {
                 let (appended, first_for_date) = {
                     let mut table = disk.lock();
                     let first_for_date = !table.has_writer(date);
+                    // #381: pre-append physical rows, so a failure of
+                    // the flush AFTER a successful append (the
+                    // append's own bytes already reached the files)
+                    // rolls the partition back to exactly its
+                    // pre-statement lengths instead of leaving an
+                    // unpublished tail that later appends splice
+                    // onto. `Table::append_inner` already rolls back
+                    // its own write/flush failures; this covers the
+                    // second flush (symbol dictionary + buffers).
+                    let pre_rows = table
+                        .writer_row_count(date)
+                        .map(|n| n as u64)
+                        .or_else(|| table.row_count(date).ok().map(|n| n as u64))
+                        .unwrap_or(0);
                     let a = table.append(date, Batch::new(columns))?;
-                    table.flush_partition_buffers_and_symbols(date)?;
-                    (a, first_for_date)
+                    match table.flush_partition_buffers_and_symbols(date) {
+                        Ok(()) => (a, first_for_date),
+                        Err(fe) => {
+                            let rolled = table.truncate_partition_to(date, pre_rows);
+                            drop(table);
+                            disk.invalidate_date(date);
+                            return match rolled {
+                                Ok(()) => Err(fe),
+                                Err(rb) => Err(Error::OutcomeUnknown(format!(
+                                    "append flushed-partition rollback to {pre_rows} rows failed ({rb}) after flush error ({fe}); outcome unknown"
+                                ))),
+                            };
+                        }
+                    }
                 };
                 // `Table::append` may have auto-sealed older
                 // partitions below the catalog; a vacuum-filtering
@@ -4545,9 +4571,29 @@ impl TableHandle {
                 let (appended, first_for_date) = {
                     let mut table = disk.lock();
                     let first_for_date = !table.has_writer(date);
+                    // #381: see `append_columns_data` — roll the
+                    // physical append back on a post-append flush
+                    // failure so no unpublished tail survives.
+                    let pre_rows = table
+                        .writer_row_count(date)
+                        .map(|n| n as u64)
+                        .or_else(|| table.row_count(date).ok().map(|n| n as u64))
+                        .unwrap_or(0);
                     let a = table.append_borrowed(date, columns)?;
-                    table.flush_partition_buffers_and_symbols(date)?;
-                    (a, first_for_date)
+                    match table.flush_partition_buffers_and_symbols(date) {
+                        Ok(()) => (a, first_for_date),
+                        Err(fe) => {
+                            let rolled = table.truncate_partition_to(date, pre_rows);
+                            drop(table);
+                            disk.invalidate_date(date);
+                            return match rolled {
+                                Ok(()) => Err(fe),
+                                Err(rb) => Err(Error::OutcomeUnknown(format!(
+                                    "append flushed-partition rollback to {pre_rows} rows failed ({rb}) after flush error ({fe}); outcome unknown"
+                                ))),
+                            };
+                        }
+                    }
                 };
                 if first_for_date {
                     self.reconcile_auto_sealed_visible(date);
