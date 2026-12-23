@@ -6510,6 +6510,46 @@ fn wal_append_behind_issues(
 ) -> HashMap<PathBuf, Vec<String>> {
     use crate::repl::RecordKind;
     let watermark = state.applied_seq.max(state.synced_seq);
+    // Issue #363: the physical files on disk belong to ONE incarnation
+    // per table name — the last applied CREATE TABLE not ended by a
+    // DROP (or superseded by a rename). Append records carry no
+    // incarnation id, so the chronological sweep below would judge a
+    // dropped incarnation's appends (met BEFORE the DROP in log order)
+    // against the recreated table's shorter files. Pre-compute each
+    // name's on-disk generation start from the whole retained log and
+    // only judge appends at/after it; appends of earlier incarnations
+    // are stale by construction (restart replay skips them the same
+    // way). A name whose final generation is unapplied (create past
+    // the watermark) or dropped maps to `None`: nothing is judged,
+    // which is conservative (never a false "ahead of rows" verdict).
+    let mut final_gen_starts: HashMap<String, Option<u64>> = HashMap::new();
+    for record in records {
+        let seq = record.seq;
+        let entries: &[RecordKind] = match &record.kind {
+            RecordKind::Batch { entries } => entries.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for kind in entries {
+            match kind {
+                RecordKind::CreateTable { name, .. } => {
+                    final_gen_starts.insert(
+                        name.clone(),
+                        if seq <= watermark { Some(seq) } else { None },
+                    );
+                }
+                RecordKind::DropTable { name } => {
+                    final_gen_starts.insert(name.clone(), None);
+                }
+                RecordKind::RenameTable {
+                    old_name, new_name, ..
+                } => {
+                    final_gen_starts.insert(old_name.clone(), None);
+                    final_gen_starts.insert(new_name.clone(), None);
+                }
+                _ => {}
+            }
+        }
+    }
     let mut gen_create: HashMap<String, Option<u64>> = HashMap::new();
     let mut unsafe_tables: std::collections::HashSet<String> = Default::default();
     let mut unsafe_parts: std::collections::HashSet<(String, String)> = Default::default();
@@ -6566,6 +6606,14 @@ fn wal_append_behind_issues(
                     };
                     if seq < create_seq {
                         continue;
+                    }
+                    // Only appends of the incarnation that owns the
+                    // on-disk files are judged against them (#363):
+                    // an append from before the final DROP+CREATE (or
+                    // rename) boundary belongs to a dead incarnation.
+                    match final_gen_starts.get(table).copied().flatten() {
+                        Some(start) if seq >= start => {}
+                        _ => continue,
                     }
                     let date_s = date.to_string();
                     if unsafe_tables.contains(table)
@@ -14728,6 +14776,79 @@ mod tests {
             reports[0].1
         );
         assert!(reports[0].1.is_clean(), "{:?}", reports[0].1);
+    }
+
+    /// Issue #363: DROP TABLE + CREATE TABLE of the same name. WAL
+    /// appends of the dropped incarnation (start_row counted against
+    /// the OLD partition) must not be judged against the new
+    /// incarnation's physical files. The new incarnation's own
+    /// appends still are: truncating a column file of the live
+    /// partition must still fail verification (negative control).
+    #[test]
+    fn verify_data_dir_ignores_dropped_incarnation_appends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let part = root.join("1970.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        write_raw_partition(&part); // 2 physical rows (new incarnation)
+        crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+        write_partition_checksums(&part, &schema()).expect("sidecar");
+        write_repl_state(&root, 6, 6);
+        let drop_rec = crate::repl::LogRecord::new(
+            4,
+            1,
+            crate::repl::RecordKind::DropTable {
+                name: "t".to_string(),
+            },
+        );
+        // Old incarnation: create@1, appends start_row 5 and 19.
+        // Drop@4, recreate@5, new append start_row=0 (within 2 rows).
+        write_wal_frames(
+            &root,
+            &[
+                create_rec(1, "t"),
+                append_rec(2, "t", 5),
+                append_rec(3, "t", 19),
+                drop_rec,
+                create_rec(5, "t"),
+                append_rec(6, "t", 0),
+            ],
+        );
+
+        let reports = verify_data_dir(&root).expect("verify");
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0].1;
+        assert!(
+            report.wal_issues.is_empty(),
+            "dropped-incarnation appends must not be judged against the new \
+             partition: {:?}",
+            report.wal_issues
+        );
+        assert!(report.is_clean(), "{report:?}");
+
+        // Negative control: real damage to the CURRENT incarnation is
+        // still caught — truncate one row from the px column file.
+        let px_path = part.join("px");
+        let len = std::fs::metadata(&px_path).expect("px meta").len();
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&px_path)
+            .expect("open px");
+        f.set_len(len - 8).expect("truncate px by one row");
+        drop(f);
+        let reports = verify_data_dir(&root).expect("verify after truncate");
+        let report = &reports[0].1;
+        assert!(
+            !report.is_clean(),
+            "truncated current-incarnation column must still fail: {report:?}"
+        );
+        assert!(
+            !report.length_issues.is_empty()
+                || report.columns.iter().any(|(_, s)| {
+                    matches!(s, ColumnChecksumStatus::ShorterThanRecorded { .. })
+                }),
+            "expected a length/short-file finding after truncation: {report:?}"
+        );
     }
 
     /// F3 (round 2): the startup heal's provenance marker makes

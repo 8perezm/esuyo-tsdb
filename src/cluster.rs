@@ -1577,6 +1577,61 @@ fn validate_sealed_generation(
     Ok(())
 }
 
+/// True when the raw timestamp tail in `path` (rows `[body_rows, total)`)
+/// continues the sealed body's non-decreasing order: internally
+/// non-decreasing and its first value >= the body's last value. The
+/// sealed body itself is sorted by the slice-triviality caller (at most
+/// one non-empty parted slice, per-slice ts order), so body+tail is
+/// globally sorted iff this holds. Any doubt (missing/short/non-multiple
+/// file, unreadable tail) is conservative `false` — a missing claim only
+/// loses the fast path, a false claim makes queries miss rows.
+pub(crate) fn ts_tail_continues_sorted(path: &Path, body_rows: usize) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return body_rows == 0;
+    };
+    if meta.len() % 8 != 0 {
+        return false;
+    }
+    let total = (meta.len() / 8) as usize;
+    if total < body_rows {
+        return false;
+    }
+    if total == body_rows {
+        return true;
+    }
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut prev: Option<i64> = None;
+    if body_rows > 0 {
+        if f.seek(SeekFrom::Start((body_rows as u64 - 1) * 8)).is_err() {
+            return false;
+        }
+        let mut b = [0u8; 8];
+        if f.read_exact(&mut b).is_err() {
+            return false;
+        }
+        prev = Some(i64::from_le_bytes(b));
+        if f.seek(SeekFrom::Start(body_rows as u64 * 8)).is_err() {
+            return false;
+        }
+    }
+    let mut buf = [0u8; 8];
+    for _ in body_rows..total {
+        if f.read_exact(&mut buf).is_err() {
+            return false;
+        }
+        let v = i64::from_le_bytes(buf);
+        if prev.is_some_and(|p| p > v) {
+            return false;
+        }
+        prev = Some(v);
+    }
+    true
+}
+
 /// Short publish of a built generation: optional late-row tail merge,
 /// atomic `CURRENT` flip, descriptor writes and old-generation cleanup.
 /// Callers must hold the partition's commit guard so no writer is live.
@@ -1641,8 +1696,22 @@ pub(crate) fn publish_built_generation(
     }
     let mut flags = attributes::read_attrs(root).unwrap_or_default();
     if let Some(def) = ts_def {
+        // Certify `sorted` over the PUBLISHED generation (body + every
+        // merged tail row, bulk-merged by the caller before this
+        // publish as well as the `tail` merged above), read from
+        // `gen_dir` AFTER the rename: slice-triviality
+        // (`non_empty_slices <= 1`) only proves the sealed body, so an
+        // out-of-order tail row would otherwise publish a false
+        // `sorted ts 1` claim (issue #361; fix/text-var-360's attempt
+        // at this site reads `built.tmp_dir` after renaming it away
+        // and always writes 0 — #372). The body is sorted by the
+        // per-slice order when at most one slice is non-empty, so
+        // body+tail is sorted iff the tail continues it
+        // (`ts_tail_continues_sorted`); any doubt stays false.
         let non_empty_slices = built.offsets.windows(2).filter(|w| w[1] > w[0]).count();
-        flags.insert(def.name.clone(), non_empty_slices <= 1);
+        let sorted = non_empty_slices <= 1
+            && ts_tail_continues_sorted(&gen_dir.join(&def.name), built.body_rows);
+        flags.insert(def.name.clone(), sorted);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
     desc.write_atomic(root)?;
@@ -2086,6 +2155,126 @@ mod tests {
             6 * 8,
             "var-numeric offsets hold rows+1 entries"
         );
+    }
+
+    /// Issue #361 (remaining-producer side): the torn-publish heal in
+    /// bg_seal certifies `sorted` from the live parted offsets; with a
+    /// post-seal tail present it must also cover the tail bytes via
+    /// `ts_tail_continues_sorted`. (The publish-site certification in
+    /// `publish_built_generation` uses the same predicate.) Direct
+    /// cases for the tail predicate:
+    /// boundary descent, internal tail descent, in-order tail, no tail,
+    /// and doubt (short file) all behave conservatively.
+    #[test]
+    fn ts_tail_continues_sorted_cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ts");
+        let case = |vals: &[i64], body_rows: usize| {
+            write_col(dir.path(), "ts", &le_i64(vals));
+            ts_tail_continues_sorted(&path, body_rows)
+        };
+        // Body [1000,2000,3000], tail first value below body last.
+        assert!(!case(&[1000, 2000, 3000, 500], 3));
+        // In-order tail keeps the claim available.
+        assert!(case(&[1000, 2000, 3000, 3000, 4000], 3));
+        // Tail internally descending after a valid boundary.
+        assert!(!case(&[1000, 3000, 4000, 3500], 1));
+        // No tail: trivially continues.
+        assert!(case(&[1000, 2000, 3000], 3));
+        assert!(case(&[], 0));
+        // Doubt: claimed body longer than the file.
+        assert!(!case(&[1000, 2000], 3));
+        // Empty body with an unsorted tail segment.
+        assert!(!case(&[3000, 1000], 0));
+        assert!(case(&[1000, 3000], 0));
+    }
+
+    /// Issue #361: rows appended after the build fence are merged as a
+    /// physical tail by `publish_built_generation` (explicit `tail` or
+    /// the earlier bulk merge in bg-seal). The published `.attrs`
+    /// sorted claim must cover body + tail: an out-of-order tail row
+    /// (ts below the sealed body's last ts) must publish
+    /// `sorted ts 0`, an in-order tail must publish `sorted ts 1`
+    /// (both directions certified, #372). A false `1` makes offline
+    /// verify flag the server's own tree and lets live queries
+    /// trusting the claim (binary-search range scans, as-of/window
+    /// joins) miss or invent rows.
+    #[test]
+    fn publish_tail_merge_recomputes_sorted_claim_over_body_and_tail() {
+        // (tail_ts, bulk_merge_before_publish, want_sorted)
+        let cases: [(i64, bool, bool); 3] =
+            [(500, false, false), (500, true, false), (4000, false, true)];
+        for (case, &(tail_ts, bulk, want_sorted)) in cases.iter().enumerate() {
+            let schema = [
+                ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+                ColumnDef::new("sym", ColumnType::Symbol).unwrap(),
+                ColumnDef::new("px", ColumnType::Float).unwrap(),
+            ];
+            let root = tempfile::tempdir().expect("tempdir");
+            let part = root.path().join("2026.01.01").join("t");
+            std::fs::create_dir_all(&part).expect("mkdir");
+            // One symbol only: the sealed body is a single slice, so the
+            // slice-triviality rule alone would claim sorted=true.
+            write_col(&part, "ts", &le_i64(&[3000, 1000, 2000]));
+            write_col(&part, "sym", &le_u32(&[0, 0, 0]));
+            write_col(&part, "px", &le_f64(&[3.0, 1.0, 2.0]));
+
+            let built = build_sealed_generation(&part, &schema, "sym", 3, false).expect("build");
+            // Late append lands in the live generation after the fence.
+            {
+                use std::io::Write as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.append(true).write(true);
+                for (name, bytes) in [
+                    ("ts", le_i64(&[tail_ts])),
+                    ("sym", le_u32(&[0])),
+                    ("px", le_f64(&[9.0])),
+                ] {
+                    let mut f = opts.open(part.join(name)).expect("open tail");
+                    f.write_all(&bytes).expect("append tail");
+                }
+            }
+            let tail_arg = if bulk {
+                merge_tail(&built, &schema, 3, 4).expect("bulk tail merge");
+                None
+            } else {
+                Some((3usize, 4usize))
+            };
+            publish_built_generation(&part, &schema, "sym", built, tail_arg, false)
+                .expect("publish");
+
+            let storage = resolve_storage_dir(&part);
+            let ts_bytes = std::fs::read(storage.join("ts")).expect("published ts");
+            let ts: Vec<i64> = ts_bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
+                .collect();
+            assert_eq!(ts, vec![1000, 2000, 3000, tail_ts], "case {case}");
+            let recorded = attributes::read_attrs(&part)
+                .and_then(|f| f.get("ts").copied())
+                .expect("sorted flag recorded");
+            assert_eq!(
+                recorded,
+                attributes::is_sorted(&ts),
+                "case {case}: .attrs sorted claim must be true of the published \
+                 body+tail bytes (ts={ts:?})"
+            );
+            assert_eq!(recorded, want_sorted, "case {case}");
+            let date = Date::parse("2026.01.01").expect("date");
+            let partition = crate::partition::Partition::new(
+                part.clone(),
+                date,
+                "t".to_string(),
+                schema.to_vec(),
+            );
+            assert_eq!(
+                partition.sorted_attr("ts").expect("sorted_attr"),
+                want_sorted,
+                "case {case}: live sorted_attr must not claim a false sorted column"
+            );
+        }
     }
 
     #[test]

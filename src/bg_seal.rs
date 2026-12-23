@@ -1376,8 +1376,17 @@ fn heal_torn_publish_at(
     let _ = crate::partition::sync_dir(&storage);
     let mut flags = crate::attributes::read_attrs(root).unwrap_or_default();
     if let Some(def) = schema.iter().find(|c| c.is_timestamp_column()) {
+        // Slice-triviality proves only the sealed body; appends may
+        // have landed as a tail past `body_rows` between the publish
+        // and this heal, so the claim must cover body + live tail
+        // (issue #361, same rule as `publish_built_generation`).
         let non_empty_slices = parted.offsets().windows(2).filter(|w| w[1] > w[0]).count();
-        flags.insert(def.name.clone(), non_empty_slices <= 1);
+        let sorted = non_empty_slices <= 1
+            && crate::cluster::ts_tail_continues_sorted(
+                &storage.join(&def.name),
+                parted.body_rows(),
+            );
+        flags.insert(def.name.clone(), sorted);
     }
     if let Err(e) = crate::attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col)) {
         eprintln!(
@@ -2300,5 +2309,92 @@ mod tests {
             .filter(|n| n.starts_with("gen-"))
             .collect();
         assert_eq!(gens, vec![gen_name], "heal must not publish a generation");
+    }
+
+    /// Issue #361 (remaining producer): a torn seal publish over a
+    /// single-symbol body heals `.attrs` from the parted offsets
+    /// (slice-triviality => `sorted ts 1`), but appends that landed
+    /// as a tail past `body_rows` between the flip and the heal can
+    /// break global ts order. The heal must certify body + live tail,
+    /// so an out-of-order tail row clears the claim. (The publish-site
+    /// certification in `publish_built_generation` uses the same rule.)
+    #[test]
+    fn heal_torn_publish_at_tail_append_clears_sorted_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.01.01").join("t");
+        let schema = seal_heal_schema();
+        // One symbol only; descending ts input (seal sorts the slice).
+        let mut ts = Vec::new();
+        let mut sym = Vec::new();
+        let mut px = Vec::new();
+        for i in 0..8i64 {
+            ts.extend_from_slice(&(8000i64 - i * 100).to_le_bytes());
+            sym.extend_from_slice(&0u32.to_le_bytes());
+            px.extend_from_slice(&(i as f64).to_le_bytes());
+        }
+        write_heal_col(&root, "ts", &ts);
+        write_heal_col(&root, "sym", &sym);
+        write_heal_col(&root, "px", &px);
+        let pre = LayoutDesc {
+            epoch: 1,
+            body_rows: 0,
+            parted_crc: 0,
+            body_crc: 0,
+            codec_crc: 0,
+        };
+        pre.write_atomic(&root).expect("pre-seal layout");
+
+        let built = crate::cluster::build_sealed_generation(&root, &schema, "sym", 8, false)
+            .expect("build");
+        let marker = crate::cluster::layout_desc_for_body(
+            &root,
+            2,
+            &built.offsets,
+            built.body_rows,
+            built.body_crc,
+        );
+        let gen_name = built.gen_name.clone();
+        let gen_dir = root.join(&gen_name);
+        std::fs::rename(&built.tmp_dir, &gen_dir).expect("flip generation into place");
+        std::fs::write(
+            root.join(crate::partition::CURRENT_FILE),
+            format!("{gen_name}\n"),
+        )
+        .expect("flip CURRENT");
+        marker.write_atomic(&gen_dir).expect("generation marker");
+        drop(built);
+
+        // Tail row appended to the live (torn) generation before the
+        // heal runs: ts=0 is below the sealed body's last ts (8000).
+        {
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true).write(true);
+            for (name, bytes) in [
+                ("ts", 0i64.to_le_bytes().to_vec()),
+                ("sym", 0u32.to_le_bytes().to_vec()),
+                ("px", 9.0f64.to_le_bytes().to_vec()),
+            ] {
+                let mut f = opts.open(gen_dir.join(name)).expect("open tail");
+                f.write_all(&bytes).expect("append tail");
+            }
+        }
+
+        let fence = heal_fence("", 8, pre, 2);
+        assert!(
+            heal_torn_publish_at(&root, "sym", &schema, &fence, 2),
+            "torn raw publish must heal"
+        );
+        let flags = crate::attributes::read_attrs(&root).expect(".attrs after heal");
+        assert_eq!(
+            flags.get("ts"),
+            Some(&false),
+            "heal must not claim sorted over an out-of-order tail (flags={flags:?})"
+        );
+        assert_eq!(
+            crate::attributes::read_cluster(&root).as_deref(),
+            Some("sym"),
+            "heal keeps the cluster line"
+        );
     }
 }
