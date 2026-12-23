@@ -7441,55 +7441,103 @@ pub(crate) fn journal_parse_delete(bytes: &[u8]) -> Vec<DeleteCommitRecord> {
 }
 
 fn journal_partition_schema(
-    root: &Path,
+    roots: &[PathBuf],
     table: &str,
     date: crate::types::Date,
+    expected_version: u64,
 ) -> Result<Vec<ColumnDef>> {
-    Ok(journal_partition_schema_full(root, table, date)?.0)
+    Ok(journal_partition_schema_full(roots, table, date, expected_version)?.0)
 }
 
-/// Full journal-recovery schema resolution. Segment landing no
-/// longer writes the partition `.schema` (issue #303: metadata is
-/// written at commit publish, not at land), so a committed journal's
-/// brand-new partition may have no `.schema` of its own yet; fall
-/// back to any other partition of the same table (the epoch
-/// partition always has one). Divergence across partitions is
-/// pre-existing ALTER-lag territory the normal open path repairs.
+/// Full journal-recovery schema resolution (issue #317). Segment
+/// landing no longer writes the partition `.schema` (issue #303:
+/// metadata is written at commit publish, not at land), so a
+/// committed journal's brand-new partition may have no `.schema` of
+/// its own yet. The schema used to roll a COMMIT forward must be
+/// the one whose version EQUALS the journal COMMIT's
+/// `schema_version`, never a lexicographically-first neighbour:
+///
+/// 1. fast path: the target partition itself, when it already holds
+///    a readable `.schema` at that version;
+/// 2. every real partition of the same table under every tier root
+///    (hot/warm/cold), in root order then ascending date;
+/// 3. the table-level schema record — the `1970.01.01` schema-stamp
+///    sentinel partition `CREATE TABLE` materialises and `ALTER`
+///    stamps first — again only at the exact version.
+///
+/// No match anywhere is a loud refusal: the caller leaves the
+/// journal and staged files in place instead of publishing the
+/// committed bytes under a different version's schema.
 fn journal_partition_schema_full(
-    root: &Path,
+    roots: &[PathBuf],
     table: &str,
     date: crate::types::Date,
+    expected_version: u64,
 ) -> Result<(Vec<ColumnDef>, u64, u64)> {
-    let path = crate::tiering::date_root_on_disk(root, date)
-        .join(table)
-        .join(".schema");
-    if let Ok(parsed) = crate::types::read_schema_file_full(&path) {
+    fn readable_matching(
+        path: &Path,
+        table: &str,
+        expected_version: u64,
+    ) -> Option<(Vec<ColumnDef>, u64, u64)> {
+        let parsed = crate::types::read_schema_file_full(path).ok()?;
+        if parsed.version != expected_version {
+            return None;
+        }
         let table_id = parsed
             .table_id
             .unwrap_or_else(|| crate::types::stable_table_id(table));
-        return Ok((parsed.columns, table_id, parsed.version));
+        Some((parsed.columns, table_id, parsed.version))
     }
-    let mut date_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                date_dirs.push(entry.path());
+    // Fast path: the journal root's own target partition.
+    if let Some(root) = roots.first() {
+        let path = crate::tiering::date_root_on_disk(root, date)
+            .join(table)
+            .join(".schema");
+        if let Some(found) = readable_matching(&path, table, expected_version) {
+            return Ok(found);
+        }
+    }
+    // Every tier root, real partitions in ascending date order. The
+    // schema-stamp sentinel is the table-level record (step 3), not
+    // a real partition, so it is skipped here.
+    for root in roots {
+        let mut date_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let Ok(dir_date) = crate::types::Date::parse(&name) else {
+                    continue;
+                };
+                if crate::tiering::is_schema_stamp_date(dir_date) {
+                    continue;
+                }
+                if entry.path().is_dir() {
+                    date_dirs.push(entry.path());
+                }
+            }
+        }
+        date_dirs.sort();
+        for dir in date_dirs {
+            let candidate = dir.join(table).join(".schema");
+            if let Some(found) = readable_matching(&candidate, table, expected_version) {
+                return Ok(found);
             }
         }
     }
-    date_dirs.sort();
-    for dir in date_dirs {
-        let candidate = dir.join(table).join(".schema");
-        if let Ok(parsed) = crate::types::read_schema_file_full(&candidate) {
-            let table_id = parsed
-                .table_id
-                .unwrap_or_else(|| crate::types::stable_table_id(table));
-            return Ok((parsed.columns, table_id, parsed.version));
+    // Table-level schema record: the schema-stamp sentinel partition.
+    for root in roots {
+        let candidate = root.join("1970.01.01").join(table).join(".schema");
+        if let Some(found) = readable_matching(&candidate, table, expected_version) {
+            return Ok(found);
         }
     }
-    // Nothing readable anywhere: surface the original path's error.
-    let parsed = crate::types::read_schema_file_full(&path)?;
-    Ok((parsed.columns, 0, parsed.version))
+    Err(Error::CorruptColumnFile(format!(
+        "no partition schema for table {table:?} at journal schema_version \
+         {expected_version} in any tier root (refusing to roll forward with \
+         a different version)"
+    )))
 }
 
 /// Standalone COPY journal recovery (design §2.4 step 3), run by
@@ -7499,7 +7547,34 @@ fn journal_partition_schema_full(
 /// (a short fsynced staging is a hard open error); `BEGIN`-only
 /// journals truncate in-place tails to their recorded starts and
 /// delete staging. Every processed journal file is deleted last.
+///
+/// The single-root entry point also discovers the other tier roots
+/// from the persisted `<root>/.tiers` record, so schema resolution
+/// (issue #317) searches every tier even when only the journal's
+/// own root is handed in.
+#[cfg(test)]
 pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
+    let mut roots = vec![root.to_path_buf()];
+    for (_, tier_root) in crate::tiering::load_persisted_tiers(root) {
+        if !roots.contains(&tier_root) {
+            roots.push(tier_root);
+        }
+    }
+    recover_copy_journals_with_roots(root, &roots)
+}
+
+/// [`recover_copy_journals`] with the caller's known tier roots
+/// (issue #317): the journal lives under `root`, but the schema at
+/// the COMMIT's `schema_version` may hold only in another tier.
+/// `root` is searched first (the fast path), then the rest of
+/// `all_roots` in order.
+pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf]) -> Result<()> {
+    let mut roots = vec![root.to_path_buf()];
+    for tier_root in all_roots {
+        if !roots.contains(tier_root) {
+            roots.push(tier_root.clone());
+        }
+    }
     let tx_dir = root.join(".tx");
     let Ok(entries) = fs::read_dir(&tx_dir) else {
         return Ok(());
@@ -7571,20 +7646,36 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
             None
         } else {
             mine.iter().find_map(|r| match r {
-                CopyJournalRecord::Commit { partitions, .. } => Some(partitions.clone()),
+                CopyJournalRecord::Commit {
+                    schema_version,
+                    partitions,
+                    ..
+                } => Some((*schema_version, partitions.clone())),
                 _ => None,
             })
         };
-        if let (Some((table, _ver)), Some(parts)) = (begin.clone(), commit.clone()) {
+        if let (Some((table, _ver)), Some((commit_version, parts))) =
+            (begin.clone(), commit.clone())
+        {
             // Roll forward (design §2.4 step 3, COMMIT).
             for (date, placement, start_row, row_count) in &parts {
                 let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
-                let schema = journal_partition_schema(root, &table, *date).map_err(|e| {
-                    Error::CorruptColumnFile(format!(
-                        "COPY journal commit for tx {txid} ({table} {date}): \
-                         cannot roll forward, partition schema unreadable: {e}"
-                    ))
-                })?;
+                // Issue #317: resolve the schema at the COMMIT's
+                // version across every tier root. No match refuses
+                // loudly here, before any mutation of this
+                // partition, leaving the journal (deleted only at
+                // the end of a successful pass) and staged files in
+                // place for the operator.
+                let (schema, table_id, version) =
+                    journal_partition_schema_full(&roots, &table, *date, commit_version).map_err(
+                        |e| {
+                            Error::CorruptColumnFile(format!(
+                                "COPY journal commit for tx {txid} ({table} {date} \
+                                 schema_version {commit_version}): \
+                                 cannot roll forward, partition schema unreadable: {e}"
+                            ))
+                        },
+                    )?;
                 match placement {
                     0 => {
                         // InPlace: columns were fsynced before the
@@ -7647,8 +7738,6 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                             if crate::types::schema_file_is_empty(&schema_path)
                                 || !schema_path.exists()
                             {
-                                let (_cols, table_id, version) =
-                                    journal_partition_schema_full(root, &table, *date)?;
                                 crate::types::write_schema_file_with_header(
                                     &schema_path,
                                     &schema,
@@ -7670,7 +7759,7 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 }
                 delete_tx_staging_in_partition(&part_root, txid);
             }
-        } else if let Some((table, _ver)) = begin {
+        } else if let Some((table, begin_version)) = begin {
             // BEGIN only: truncate in-place tails to recorded
             // starts (token exclusivity bounds the cut, §2.3
             // rule (b)), delete staging.
@@ -7684,7 +7773,9 @@ pub(crate) fn recover_copy_journals(root: &Path) -> Result<()> {
                 {
                     let part_root = crate::tiering::date_root_on_disk(root, *date).join(&table);
                     if part_root.is_dir() {
-                        if let Ok(schema) = journal_partition_schema(root, &table, *date) {
+                        if let Ok(schema) =
+                            journal_partition_schema(&roots, &table, *date, begin_version)
+                        {
                             truncate_partition_tail(&part_root, &schema, *start_row)?;
                         }
                     }
