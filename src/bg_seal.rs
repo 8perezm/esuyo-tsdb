@@ -1579,8 +1579,11 @@ fn heal_torn_publish_at(
         Ok(()) => {
             // Completing the layout write also makes any overlay
             // pointer bound to the pre-heal generation/layout stale;
-            // GC it here (no staging-temp cleanup: this path does not
-            // hold the writers guard).
+            // GC it here (no staging-temp cleanup). #435: the sweep
+            // takes the partition writer guard itself, so this
+            // unguarded caller is serialized against concurrent
+            // DELETE/UPDATE publishes exactly like the seal/vacuum
+            // callers that already hold it.
             crate::partition::gc_inert_overlay_artifacts(root, false);
             eprintln!(
                 "[repl] healed torn seal publish at {}: completed .layout \
