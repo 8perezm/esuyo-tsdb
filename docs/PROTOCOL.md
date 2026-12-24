@@ -54,7 +54,9 @@ answered `N` (no TLS — see deviations).
   ReadyForQuery with transaction status byte (`I`/`T`/`E`).
 - Simple query protocol: multiple `;`-separated statements in one `Q`
   message each produce their own result (splitting respects strings,
-  quoted identifiers, line/block comments and dollar-quoting);
+  quoted identifiers, line/block comments and dollar-quoting) and run
+  as one implicit transaction block, as in PostgreSQL — see the
+  implicit-transaction deviation note below for the exact rules;
   `EmptyQueryResponse` for empty queries; errors carry SQLSTATEs
   (syntax `42601`, undefined table `42P01`, undefined column `42703`,
   division by zero `22012`, overflow `22003`, type mismatch `42804`,
@@ -416,6 +418,44 @@ the fixture set.
   are staged is refused `0A000`. Staged bytes are bounded by the
   query memory limit (`53200`). Autocommit statements take the
   unchanged fast path.
+- **Simple Query strings are implicit transactions** (issue #378):
+  a `Query` message holding two or more statements runs them in one
+  implicit transaction built on the explicit-transaction machinery
+  above, so a failure midway rolls the whole string back and the
+  connection reports idle, exactly as in PostgreSQL. Dividing
+  pieces behave as in PostgreSQL: `BEGIN` converts the implicit
+  block into an explicit one (rows staged before it belong to the
+  block), `COMMIT`/`ROLLBACK` end the current block, and statements
+  after them start a fresh implicit block; a string that arrives
+  inside an explicit block runs inside it unchanged (an error
+  leaves it aborted). `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` inside an
+  implicit block are refused `25P01` (rolling the block back), and
+  `VACUUM` inside an implicit block is refused `25001`, both as in
+  PostgreSQL. The whole string is parsed before anything executes
+  (as in PostgreSQL), so a syntax error anywhere in it runs
+  nothing. A single-statement `Query` takes the unchanged
+  autocommit path. **Deviation:** statements the explicit
+  transaction cannot hold end the implicit segment instead —
+  `CREATE`/`DROP`/`ALTER`/`REFRESH` (including `CREATE INDEX` and
+  materialized-view DDL), `GRANT`/`REVOKE`/`COMMENT`/`CALL`/`DO`/
+  `CHECKPOINT`/`ANALYZE`/`CLUSTER`/`REINDEX`, `SEAL`, `COMPRESS`,
+  `BACKUP`, `EXPLAIN`, `COPY TO`, `SET ROLE`/`SET SESSION
+  AUTHORIZATION`, `VERIFY TABLE` and the `SET/SHOW TIER*` /
+  `MOVE PARTITION*` statements: the segment before such a statement
+  commits, the statement runs as before, and following statements
+  form a new segment, so atomicity does not span them (PostgreSQL
+  would roll them back with the string). Unrecognized statements
+  are not boundaries: they run inside the segment and roll it back
+  on error. Inside an explicit `BEGIN` block these statements keep
+  the publish-first behaviour described above; in-memory
+  `TRUNCATE` likewise keeps its publish-first fallback inside any
+  block. Staged bytes in an implicit segment are bounded by
+  `esuyo_query_memory_limit` as in an explicit block; a statement
+  that would exceed the bound against a non-empty segment flushes
+  the segment staged so far as its own commit and retries in a
+  fresh segment, so a batch that succeeded statement-by-statement
+  in autocommit still succeeds — with the same chunking caveat for
+  a later failure in an over-limit batch.
 - **Microsecond timestamps**: engine nanoseconds are truncated toward
   −∞ to µs on the wire (text always shows six fractional digits;
   binary is µs since 2000-01-01).

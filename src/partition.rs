@@ -3242,6 +3242,11 @@ fn truncate_partition_tail_inner(
     }
     let actual = if actual == usize::MAX { 0 } else { actual };
     let keep = (keep_rows as usize).min(actual);
+    // #388: remember whether this cut actually shortened any
+    // certified file, so the sidecar can be rewritten by this
+    // (trusted) operation below instead of a later checkpoint
+    // having to bless unexplained shrinkage.
+    let mut cut_any = false;
     for def in schema {
         let file_path = storage.join(&def.name);
         if def.is_var_blob_storage() {
@@ -3254,6 +3259,7 @@ fn truncate_partition_tail_inner(
                     let file = OpenOptions::new().write(true).open(&file_path)?;
                     file.set_len(desired)?;
                     file.sync_all()?;
+                    cut_any = true;
                 }
                 // Trim the blob to the surviving prefix. Read the
                 // offset from the (possibly just-truncated) file
@@ -3266,6 +3272,7 @@ fn truncate_partition_tail_inner(
                             let file = OpenOptions::new().write(true).open(&blob_path)?;
                             file.set_len(blob_len)?;
                             file.sync_all()?;
+                            cut_any = true;
                         }
                     }
                 }
@@ -3277,9 +3284,18 @@ fn truncate_partition_tail_inner(
                     let file = OpenOptions::new().write(true).open(&file_path)?;
                     file.set_len(desired)?;
                     file.sync_all()?;
+                    cut_any = true;
                 }
             }
         }
+    }
+    // #388: this operation just made the cut under the writer
+    // guard; rewrite an existing sidecar from the surviving
+    // bytes now (trusted provenance = this cut), so the next
+    // checkpoint's verify-before-re-certify sees a sidecar that
+    // matches the bytes instead of refusing the shrinkage.
+    if cut_any && storage.join(CHECKSUMS_FILE).exists() {
+        write_partition_checksums_trusted(&storage, schema)?;
     }
     Ok(keep)
 }
@@ -5954,26 +5970,179 @@ fn run_checksums_pause_hook(storage: &Path) {
     }
 }
 
+/// CRC32C of the first `len` bytes of `path`, plus — when
+/// `prefix_len` is given — the CRC of its first `prefix_len` bytes,
+/// from ONE streaming pass split at the prefix boundary (the
+/// checkpoint verify-first rule below needs both values; a second
+/// pass would double the checkpoint read cost). A short read
+/// (file shrank underfoot) errors like [`crc32c_of_prefix`].
+fn crc32c_full_and_prefix(
+    path: &Path,
+    len: u64,
+    prefix_len: Option<u64>,
+) -> Result<(Option<u32>, u32)> {
+    use std::io::Read as _;
+    let mut f = File::open(path)?;
+    let mut hasher = Crc32cStream::new();
+    let mut prefix_crc = if prefix_len == Some(0) {
+        Some(hasher.finish())
+    } else {
+        None
+    };
+    let mut seen: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    while seen < len {
+        let mut want = (len - seen).min(buf.len() as u64) as usize;
+        if let Some(pl) = prefix_len {
+            if seen < pl {
+                want = want.min((pl - seen) as usize);
+            }
+        }
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "file {} shrank below recorded length {len} during checksum",
+                    path.display()
+                ),
+            )));
+        }
+        hasher.update(&buf[..n]);
+        seen += n as u64;
+        if prefix_crc.is_none() {
+            if let Some(pl) = prefix_len {
+                if seen == pl {
+                    prefix_crc = Some(hasher.finish());
+                }
+            }
+        }
+    }
+    Ok((prefix_crc, hasher.finish()))
+}
+
 /// (Re)write a storage directory's `.checksums` sidecar from the
 /// current column-file bytes: temp + fsync + rename + dir fsync,
 /// so a crash leaves the old or the new sidecar, never a torn one.
 /// Files that do not exist are omitted (their absence is
 /// recovery's missing-file logic, not the sidecar's business).
+///
+/// #388 verify-before-re-certify: when a sidecar already exists,
+/// every already-certified prefix must still match its recorded
+/// CRC in the bytes on disk before the new sidecar publishes —
+/// a checkpoint certifies the extension it just synced, never
+/// bytes it cannot account for. A prefix mismatch, a malformed
+/// existing sidecar, a recorded file that shrank or vanished
+/// all refuse (old sidecar left untouched, so recovery /
+/// `verify-data` / online backup still see the corruption
+/// instead of the checkpoint blessing it). Engine operations
+/// that deliberately rewrite or shorten certified bytes (heal,
+/// recovery truncation, rollback cuts) use
+/// [`write_partition_checksums_trusted`] at the moment they make
+/// the change — provenance is the operation itself, not this
+/// re-read.
 pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) -> Result<()> {
+    write_partition_checksums_inner(storage, schema, false)
+}
+
+/// Trusted form of [`write_partition_checksums`] for the engine
+/// operation that itself just wrote, truncated or proved the
+/// column bytes (startup heal cuts, recovery truncation,
+/// rollback tail cuts): computes the sidecar from current bytes
+/// without demanding the previous sidecar still verify — the
+/// bytes changed *by this operation*, under the WAL/proof that
+/// justified the change. Checkpoint paths must never call this.
+pub(crate) fn write_partition_checksums_trusted(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Result<()> {
+    write_partition_checksums_inner(storage, schema, true)
+}
+
+fn write_partition_checksums_inner(
+    storage: &Path,
+    schema: &[ColumnDef],
+    trusted: bool,
+) -> Result<()> {
     use std::io::Write as _;
     if !storage.is_dir() {
         return Ok(());
     }
     let dir_identity = storage_dir_identity(storage);
+    // #388: load the previously certified lengths/CRCs up front.
+    // A malformed existing sidecar is itself corruption: refuse
+    // rather than overwrite it with a fresh certification over
+    // whatever bytes are on disk now.
+    let recorded: HashMap<String, (u64, u32)> = if trusted {
+        HashMap::new()
+    } else {
+        match fs::read(storage.join(CHECKSUMS_FILE)) {
+            Ok(bytes) => match parse_checksums(&bytes) {
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|(n, len, crc)| (n, (len, crc)))
+                    .collect(),
+                Err(detail) => {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: checksum sidecar corrupt: {detail} — refusing to re-certify partition bytes over a corrupt sidecar (#388)",
+                        storage.display()
+                    )));
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(Error::Io(e)),
+        }
+    };
     let mut content = String::from(CHECKSUMS_HEADER);
     content.push('\n');
     for name in column_sidecar_files(schema) {
         let path = storage.join(&name);
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // #388: a file the old sidecar certified is gone.
+                // Omitting it from the new sidecar would bless the
+                // loss; refuse (unless the whole storage was
+                // superseded mid-walk, the publisher's concern).
+                if !trusted && recorded.contains_key(&name) {
+                    if storage_superseded(storage, dir_identity) {
+                        return Ok(());
+                    }
+                    let (rec_len, rec_crc) = recorded[&name];
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: column file recorded in .checksums ({rec_len} bytes, crc {rec_crc:#010x}) is missing — refusing to re-certify its absence (#388)",
+                        path.display()
+                    )));
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
-        let crc = match crc32c_of_prefix(&path, meta.len()) {
-            Ok(crc) => crc,
+        let rec = if trusted {
+            None
+        } else {
+            recorded.get(&name).copied()
+        };
+        if let Some((rec_len, _)) = rec {
+            if meta.len() < rec_len {
+                if storage_superseded(storage, dir_identity) {
+                    return Ok(());
+                }
+                // #388: a certified file shrank. A CRC over the
+                // surviving prefix cannot be checked against the
+                // recorded CRC over the longer length, and blindly
+                // re-certifying the shorter bytes would bless a
+                // truncated/corrupted file. Engine truncations
+                // rewrite the sidecar themselves (trusted form)
+                // when they cut; anything else stays refused.
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: column file shorter than recorded in .checksums ({rec_len} bytes) — refusing to re-certify shrunk bytes (#388)",
+                    path.display()
+                )));
+            }
+        }
+        let (prefix_crc, crc) = match crc32c_full_and_prefix(&path, meta.len(), rec.map(|r| r.0)) {
+            Ok(pair) => pair,
             Err(e) => {
                 // The column file vanished under the CRC read: a
                 // generation publish (or DROP) superseded this
@@ -5991,6 +6160,28 @@ pub(crate) fn write_partition_checksums(storage: &Path, schema: &[ColumnDef]) ->
                 return Err(e);
             }
         };
+        // #388: the already-certified prefix must still CRC-match
+        // the recorded value. On mismatch refuse WITHOUT
+        // publishing: the old sidecar stays in place so recovery,
+        // `verify-data` and online backup keep reporting the
+        // corruption instead of this checkpoint blessing it.
+        if let Some((rec_len, rec_crc)) = rec {
+            match prefix_crc {
+                Some(computed) if computed == rec_crc => {}
+                Some(computed) => {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: column file checksum mismatch over {rec_len} bytes (recorded crc {rec_crc:#010x}, computed {computed:#010x}) — refusing to re-certify corrupted checkpointed bytes (#388)",
+                        path.display()
+                    )));
+                }
+                None => {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: column file shorter than recorded in .checksums ({rec_len} bytes) — refusing to re-certify shrunk bytes (#388)",
+                        path.display()
+                    )));
+                }
+            }
+        }
         // Append-only growth past the recorded length is fine (the
         // CRC covers the recorded prefix), but a SHRINK means a
         // rollback/truncate rewrote the bytes under the CRC read:
@@ -9752,6 +9943,12 @@ fn recover_partition_dir_inner(
     // files still untouched. No sidecar (pre-F3 directory) reads
     // as unverified and recovery proceeds exactly as before.
     verify_partition_checksums(&storage, schema)?;
+    // #388: remember whether a sidecar exists before recovery
+    // truncates anything, so a recovery cut can rewrite it
+    // (trusted) below instead of leaving a stale longer sidecar
+    // that a later checkpoint would have to refuse or bless.
+    let sidecar_existed = storage.join(CHECKSUMS_FILE).exists();
+    let mut recovery_changed_any = false;
     let min_rows = row_counts.iter().copied().min().unwrap_or(0);
     report.row_count = min_rows;
     let mut rows_dropped_total: usize = 0;
@@ -9763,6 +9960,7 @@ fn recover_partition_dir_inner(
     if implausible {
         for (column, &rows) in schema.iter().zip(row_counts.iter()) {
             if rows > min_rows {
+                recovery_changed_any = true;
                 let desired = column_desired_len(column, min_rows);
                 let q = quarantine_suffix(&storage.join(&column.name), desired)?;
                 report.quarantined_files.push(q);
@@ -9788,6 +9986,7 @@ fn recover_partition_dir_inner(
             if meta.len() != desired {
                 let file = OpenOptions::new().write(true).open(&file_path)?;
                 file.set_len(desired)?;
+                recovery_changed_any = true;
                 // F-06: sync each truncation so it is durable as a
                 // unit with the `.attrs` repair it justifies below;
                 // an unsynced set_len can revert on power loss
@@ -9807,10 +10006,46 @@ fn recover_partition_dir_inner(
                         let file = OpenOptions::new().write(true).open(&blob_path)?;
                         file.set_len(blob_len)?;
                         file.sync_all()?;
+                        recovery_changed_any = true;
                     }
                 }
             }
         }
+    }
+    // #388: recovery itself just truncated/quarantined bytes
+    // whose checkpointed prefix it verified above
+    // (`verify_partition_checksums` gate). Rewrite an existing
+    // sidecar from the surviving bytes now, under that trusted
+    // provenance, so the next checkpoint verifies against the
+    // post-recovery lengths instead of refusing the shrinkage
+    // (or blessing unverified bytes). Absent sidecar stays
+    // absent (no new file appears in recover-only contexts).
+    // The second condition completes the crash window of an
+    // engine cut that landed but crashed before its own sidecar
+    // rewrite (heal phase C: files already shorter than the
+    // recorded sidecar, nothing left for recovery to cut): the
+    // stale-short shape is exactly the F3 "skipped until the
+    // next checkpoint rewrites it" state, and completing it
+    // here — after the gate above, with all column lengths
+    // reconciled — is idempotent with the heal completion,
+    // instead of the replay-end checkpoint refusing to open.
+    let sidecar_stale_short = if sidecar_existed {
+        match fs::read(storage.join(CHECKSUMS_FILE))
+            .ok()
+            .and_then(|b| parse_checksums(&b).ok())
+        {
+            Some(entries) => entries.iter().any(|(name, len, _)| {
+                fs::metadata(storage.join(name))
+                    .map(|m| m.len() < *len)
+                    .unwrap_or(false)
+            }),
+            None => false,
+        }
+    } else {
+        false
+    };
+    if (recovery_changed_any || sidecar_stale_short) && sidecar_existed {
+        write_partition_checksums_trusted(&storage, schema)?;
     }
     // Repair a stale `.attrs` WITHOUT reading column data on the
     // healthy path: the ts column is only scanned when this recovery
@@ -14674,6 +14909,290 @@ mod tests {
             matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
             "{err:?}"
         );
+    }
+
+    /// #388: a checkpoint must NOT re-certify already-certified
+    /// bytes that no longer match the recorded CRC. Flipping one
+    /// byte in a checkpointed column, then running any checkpoint
+    /// path (`write_partition_checksums`, the strict
+    /// `write_all_partition_checksums` behind
+    /// `checkpoint_applied`, `sync_live_partition` on the
+    /// standalone commit path), must refuse and leave the old
+    /// sidecar untouched so verify/recovery/backup still fail.
+    #[test]
+    fn checkpoint_refuses_to_recertify_flipped_prefix_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("t");
+        let part = write_raw_partition(&root);
+        let schema = schema();
+        crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema file");
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read seed sidecar");
+
+        flip_file_byte(&part.join("px"), 0);
+
+        // N=3 checkpoint paths, same refusal reason on each.
+        let err = write_partition_checksums(&part, &schema)
+            .expect_err("checkpoint must refuse corrupted prefix (#388)");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch") && m.contains("px")),
+            "{err:?}"
+        );
+        let err = write_all_partition_checksums(dir.path())
+            .expect_err("strict write_all (#388) must refuse");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+            "{err:?}"
+        );
+        let err = sync_live_partition(&part, &schema)
+            .expect_err("standalone sync_live (#388) must refuse");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+            "{err:?}"
+        );
+        // Best-effort (detached periodic) writes nothing for the
+        // corrupt partition instead of blessing it.
+        let written = write_all_partition_checksums_best_effort(dir.path());
+        assert_eq!(
+            written, 0,
+            "best-effort checkpoint must skip corrupt partition"
+        );
+
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE))
+                .expect("read sidecar after refused checkpoints"),
+            sidecar_before,
+            "refused checkpoints must leave the old sidecar untouched"
+        );
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            matches!(
+                column_status(&report, "px"),
+                ColumnChecksumStatus::Mismatch { .. }
+            ),
+            "verify must still report the corruption: {report:?}"
+        );
+
+        // Appending a fresh row must not launder the flipped
+        // prefix into a new certification either.
+        OpenOptions::new()
+            .append(true)
+            .open(part.join("px"))
+            .expect("px open")
+            .write_all(&3.5f64.to_le_bytes())
+            .expect("append px row");
+        let err = write_partition_checksums(&part, &schema)
+            .expect_err("appended tail must not launder flipped prefix (#388)");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+            sidecar_before,
+            "still untouched after append+checkpoint attempt"
+        );
+        eprintln!(
+            "checkpoint_refuses_to_recertify_flipped_prefix_byte: N=4 checkpoint attempts refused"
+        );
+    }
+
+    /// #388: the same refusal for a flipped byte in a variable
+    /// blob (`<col>~var`, text-var storage), which the sidecar
+    /// covers alongside the offsets column file.
+    #[test]
+    fn checkpoint_refuses_to_recertify_flipped_var_blob_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        let schema = vec![
+            ColumnDef {
+                name: "ts".to_string(),
+                ty: ColumnType::Timestamp,
+                id: 0,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "txt".to_string(),
+                ty: ColumnType::Symbol,
+                id: 0,
+                default: None,
+                typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+            },
+        ];
+        assert!(schema[1].is_text_var_column());
+        let mut blob: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("aa"), &mut blob);
+        crate::types::text_var_encode(Some("bb"), &mut blob);
+        let offsets: Vec<u8> = [0u64, 3, 6].iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(
+            part.join("ts"),
+            [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+        )
+        .expect("ts file");
+        std::fs::write(part.join("txt"), &offsets).expect("offsets file");
+        std::fs::write(part.join("txt~var"), &blob).expect("blob file");
+
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar");
+        assert!(
+            String::from_utf8_lossy(&sidecar_before).contains("txt~var"),
+            "sidecar must cover the var blob"
+        );
+
+        flip_file_byte(&part.join("txt~var"), 1);
+        let err = write_partition_checksums(&part, &schema)
+            .expect_err("checkpoint must refuse flipped var blob (#388)");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch") && m.contains("txt~var")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after"),
+            sidecar_before,
+            "var-blob refusal must leave the old sidecar untouched"
+        );
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            matches!(
+                column_status(&report, "txt~var"),
+                ColumnChecksumStatus::Mismatch { .. }
+            ),
+            "{report:?}"
+        );
+        eprintln!("checkpoint_refuses_to_recertify_flipped_var_blob_byte: N=1 case refused");
+    }
+
+    /// #388: malformed sidecars, shrink below the recorded
+    /// length, and a recorded file gone missing must also refuse
+    /// re-certification (the old sidecar stays byte-for-byte, so
+    /// the damage remains visible to verify/backup). Engine
+    /// truncations are not affected: they rewrite the sidecar
+    /// themselves (see `engine_truncation_rewrites_sidecar`).
+    #[test]
+    fn checkpoint_refuses_malformed_sidecar_shrink_and_missing() {
+        // Malformed existing sidecar.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("t"));
+        let schema = schema();
+        std::fs::write(part.join(CHECKSUMS_FILE), b"garbage\n").expect("corrupt sidecar");
+        let err = write_partition_checksums(&part, &schema)
+            .expect_err("malformed sidecar must refuse re-certify (#388)");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+            b"garbage\n",
+            "malformed sidecar must not be overwritten by a checkpoint"
+        );
+
+        // Shrink below the recorded length.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("t"));
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar");
+        let f = OpenOptions::new()
+            .write(true)
+            .open(part.join("px"))
+            .expect("px open");
+        f.set_len(8).expect("truncate px");
+        drop(f);
+        let err = write_partition_checksums(&part, &schema)
+            .expect_err("shrunk certified file must refuse re-certify (#388)");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("shorter than recorded")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+            sidecar_before
+        );
+
+        // Recorded file missing.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("t"));
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar");
+        std::fs::remove_file(part.join("px")).expect("remove px");
+        let err = write_partition_checksums(&part, &schema)
+            .expect_err("missing recorded file must refuse re-certify (#388)");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("missing")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+            sidecar_before
+        );
+        eprintln!("checkpoint_refuses_malformed_sidecar_shrink_and_missing: N=3 cases refused");
+    }
+
+    /// #388 happy paths (must keep working): append growth past
+    /// the recorded prefix certifies the extension; an engine
+    /// rollback cut (`truncate_partition_tail`) rewrites the
+    /// sidecar itself so the next checkpoint verifies clean; a
+    /// recovery truncation (torn append) likewise leaves a
+    /// sidecar the next checkpoint accepts.
+    #[test]
+    fn checkpoint_certifies_append_growth_and_engine_cuts() {
+        // Append growth.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("t"));
+        let schema = schema();
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        OpenOptions::new()
+            .append(true)
+            .open(part.join("px"))
+            .expect("px open")
+            .write_all(&3.5f64.to_le_bytes())
+            .expect("append px row");
+        write_partition_checksums(&part, &schema)
+            .expect("append growth over a verified prefix must certify (#388)");
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            matches!(column_status(&report, "px"), ColumnChecksumStatus::Ok),
+            "extended sidecar must cover the full file: {report:?}"
+        );
+
+        // Engine rollback cut rewrites the sidecar (trusted).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("t"));
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let kept = truncate_partition_tail(&part, &schema, 1).expect("engine cut");
+        assert_eq!(kept, 1);
+        write_partition_checksums(&part, &schema)
+            .expect("checkpoint after an engine cut must succeed (#388)");
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            report
+                .columns
+                .iter()
+                .all(|(_, s)| *s == ColumnChecksumStatus::Ok),
+            "post-cut sidecar must verify Ok: {report:?}"
+        );
+
+        // Recovery truncation of a torn append.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("t"));
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        OpenOptions::new()
+            .append(true)
+            .open(part.join("px"))
+            .expect("px open")
+            .write_all(&[0xEEu8; 5])
+            .expect("append torn bytes");
+        recover_partition_dir(&part, &schema).expect("recover torn append");
+        write_partition_checksums(&part, &schema)
+            .expect("checkpoint after recovery truncation must succeed (#388)");
+        let report = verify_partition_checksums_report(&part, &schema).expect("report");
+        assert!(
+            report.is_clean(),
+            "post-recovery sidecar must verify clean: {report:?}"
+        );
+        eprintln!("checkpoint_certifies_append_growth_and_engine_cuts: N=3 happy paths");
     }
 
     /// Perf-fix guard: CRC-ing a recorded prefix longer than the
