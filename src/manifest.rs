@@ -1,8 +1,10 @@
-//! Per-partition manifest and per-table removal records (#397 Step 1a).
+//! Per-partition manifest and per-table removal records (#397 Steps 1a/1b).
 //!
-//! These are the format and types only: no code path reads or writes
-//! these records yet (Steps 1b/1c wire the checkpoint writer and the
-//! boot cut). The formats follow `recovery-record-397.md` §4.1 and
+//! Step 1b added the checkpoint writer (`crate::manifest_writer`):
+//! checkpoint paths now write `.manifest` per dirty partition.
+//! Recovery still does not read these records — the boot cut and
+//! piece-skip are Step 1c, the heal replacement Step 2a. The formats
+//! follow `recovery-record-397.md` §4.1 and
 //! §5.3: canonical text lines plus a CRC-32C trailer line
 //! (`crc=<8 lowercase hex>` over every preceding byte), like
 //! `.layout`/`.checksums` precedent but strictly canonical — parsing

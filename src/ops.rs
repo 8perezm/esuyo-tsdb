@@ -6192,6 +6192,11 @@ pub fn restore_backup_until_allow_corrupt(
         state
             .force_set_applied_persisted(base_seq)
             .map_err(|e| OpsError::Invalid(format!("pitr: cannot set base seq: {e}")))?;
+        // #397 Step 1b (plan §4.2 rule 6): PITR is replay — no
+        // manifest certification while archived records apply (the
+        // restored tree's manifests are the backup's seeds; Step 2b
+        // owns PITR manifest handling).
+        let _replay_guard = state.begin_replay();
         let mut last_term = resolved.leaf.term.unwrap_or(1);
         let mut last_crc = resolved.leaf.base_crc;
         for seq in (base_seq + 1)..=until_seq {
@@ -6237,6 +6242,7 @@ pub fn restore_backup_until_allow_corrupt(
                 "point-in-time recovery: background vacuum failed during replay: {e}"
             )));
         }
+        drop(_replay_guard);
         drop(engine);
         drop(state);
         // Leave a plain data tree (like an offline restore): the

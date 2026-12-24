@@ -4467,7 +4467,7 @@ fn heal_proof_paths(root: &Path) -> [PathBuf; 2] {
 }
 
 /// Sidecar header line (format version 1).
-const CHECKSUMS_HEADER: &str = "# esuyo-checksums v1";
+pub(crate) const CHECKSUMS_HEADER: &str = "# esuyo-checksums v1";
 
 /// Per-file verdict of [`verify_partition_checksums_report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4642,7 +4642,7 @@ fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
 
 /// CRC32C of the first `len` bytes of `path` (streaming; stops
 /// early if the file shrank underfoot).
-fn crc32c_of_prefix(path: &Path, len: u64) -> Result<u32> {
+pub(crate) fn crc32c_of_prefix(path: &Path, len: u64) -> Result<u32> {
     use std::io::Read as _;
     let mut f = File::open(path)?;
     let mut hasher = Crc32cStream::new();
@@ -6375,7 +6375,7 @@ fn run_checksums_pause_hook(storage: &Path) {
 /// checkpoint verify-first rule below needs both values; a second
 /// pass would double the checkpoint read cost). A short read
 /// (file shrank underfoot) errors like [`crc32c_of_prefix`].
-fn crc32c_full_and_prefix(
+pub(crate) fn crc32c_full_and_prefix(
     path: &Path,
     len: u64,
     prefix_len: Option<u64>,
@@ -6427,6 +6427,7 @@ fn crc32c_full_and_prefix(
 /// tolerance as [`write_all_partition_checksums`]). The scoped
 /// checkpoint syncs only the returned sidecar plus files whose
 /// stamps changed since the last certified checkpoint.
+#[allow(dead_code)] // Step 1b: checkpoint paths certify manifests now; kept for tests/Stage-3 deletion
 pub(crate) fn write_partition_checksums_at(part_root: &Path) -> Result<Option<std::path::PathBuf>> {
     let schema_path = part_root.join(".schema");
     if !schema_path.is_file() {
@@ -6941,9 +6942,16 @@ pub(crate) fn is_checksums_staging_name(name: &str) -> bool {
 /// backup/snapshot: they are unpublished staging under exactly the
 /// same discipline as `.checksums` staging.
 pub(crate) fn is_manifest_staging_name(name: &str) -> bool {
-    let rest = name
-        .strip_prefix(".manifest.tmp-")
-        .or_else(|| name.split_once(".durable.tmp-").map(|(_, r)| r));
+    // `<table>.durable.tmp-<pid>-<n>` requires a non-empty table
+    // prefix (review-manifest-397-1a-r2 note N6).
+    let durable_ok = name
+        .split_once(".durable.tmp-")
+        .is_some_and(|(prefix, _)| !prefix.is_empty());
+    let rest = name.strip_prefix(".manifest.tmp-").or_else(|| {
+        durable_ok
+            .then(|| name.split_once(".durable.tmp-").map(|(_, r)| r))
+            .flatten()
+    });
     let Some(rest) = rest else { return false };
     // Staging names are `<file>.tmp-<pid>-<n>` (no trailing `.tmp`).
     let Some((pid, n)) = rest.split_once('-') else {
@@ -6953,6 +6961,20 @@ pub(crate) fn is_manifest_staging_name(name: &str) -> bool {
         && pid.bytes().all(|b| b.is_ascii_digit())
         && !n.is_empty()
         && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Writer pid of a manifest-record staging temp
+/// (`.manifest.tmp-<pid>-<n>` or `<table>.durable.tmp-<pid>-<n>`,
+/// non-empty table prefix), for the sweep's dead-writer fast path.
+fn manifest_staging_pid(name: &str) -> Option<u32> {
+    if !is_manifest_staging_name(name) {
+        return None;
+    }
+    let rest = name
+        .strip_prefix(".manifest.tmp-")
+        .or_else(|| name.split_once(".durable.tmp-").map(|(_, r)| r))?;
+    let (pid, _) = rest.split_once('-')?;
+    pid.parse::<u32>().ok()
 }
 
 /// Whether `pid` names a live process (unix `kill(pid, 0)`; EPERM
@@ -7016,7 +7038,11 @@ pub(crate) fn sweep_orphan_checksums_temps(root: &Path) {
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_string();
-        let dead_writer = match checksums_staging_pid(&name) {
+        // Dead-pid fast path covers `.checksums` staging and, since
+        // Step 1b (review note N5), manifest-record staging too
+        // (`.manifest.tmp-<pid>-<n>`, `<table>.durable.tmp-<pid>-<n>`).
+        let staging_pid = checksums_staging_pid(&name).or_else(|| manifest_staging_pid(&name));
+        let dead_writer = match staging_pid {
             Some(pid) => pid != ours && !pid_alive(pid),
             None => false, // legacy fixed name: age rule only
         };
@@ -7085,6 +7111,7 @@ pub(crate) fn write_all_partition_checksums(root: &Path) -> Result<usize> {
 /// verifies at recovery and its newer tail is WAL-reconciled).
 /// Genuine walk failures (root unreadable) still return Ok(0):
 /// the periodic checkpoint is a replay-tail bound, never a gate.
+#[allow(dead_code)] // Step 1b: checkpoint paths certify manifests now; kept for tests/Stage-3 deletion
 pub(crate) fn write_all_partition_checksums_best_effort(root: &Path) -> usize {
     let mut written = 0usize;
     let Ok(date_dirs) = fs::read_dir(root) else {
@@ -12644,12 +12671,22 @@ mod tests {
             ".manifest.tmp-1",
             "trades.durable.tmp-x-y",
             "durable.tmp-1-2",
+            // N6 (review-manifest-397-1a-r2): an empty table prefix
+            // is not a real `<table>.durable` staging name.
+            ".durable.tmp-1-2",
         ] {
             assert!(
                 !is_manifest_staging_name(name),
                 "{name} must not be manifest staging"
             );
         }
+        // N5: the sweep's dead-pid fast path parses manifest staging
+        // writer pids (and refuses the empty-prefix shape).
+        assert_eq!(manifest_staging_pid(".manifest.tmp-4242-3"), Some(4242));
+        assert_eq!(manifest_staging_pid("trades.durable.tmp-77-1"), Some(77));
+        assert_eq!(manifest_staging_pid(".durable.tmp-77-1"), None);
+        assert_eq!(manifest_staging_pid("trades.durable"), None);
+        eprintln!("staging predicates: N=4 positive + N=7 negative + N=4 pid checks");
     }
 
     fn schema() -> Vec<ColumnDef> {

@@ -1,0 +1,1226 @@
+//! #397 Step 1b: the checkpoint writer for per-partition manifests.
+//!
+//! Implements `recovery-record-397.md` §5.1 (per-partition certification
+//! replacing `write_all_partition_checksums` in the checkpoint paths)
+//! and the writer-side rules of §4.2 that a checkpoint can honour
+//! before Step 1c switches recovery over:
+//!
+//! * **Data before manifest** (rule 1): column files, overlay payloads
+//!   and pointer files, `.schema`, `.attrs`, `.closed`, `.layout` and
+//!   the hot `<data-root>/sym` dictionary are fsynced (files, then the
+//!   storage and partition directories) before the `.manifest` temp
+//!   file is written. The dictionary watermark (`sym_len`/`sym_crc`)
+//!   is sampled once per checkpoint round by the caller from the HOT
+//!   root only (§4.1/§5.1: a tier-root `sym` is never sampled, review
+//!   note N1), at a complete-entry boundary of the dictionary file.
+//! * **Verify before re-certify** (#388 discipline carried over): when
+//!   a previous manifest (or, failing that, a previous `.checksums`
+//!   sidecar) recorded a column file, the already-certified prefix
+//!   must still CRC-match before the extension is certified. A
+//!   mismatch, a shrunk file or a vanished recorded file refuses in
+//!   strict mode and skips the partition in best-effort mode; the old
+//!   manifest and sidecar stay untouched either way — a checkpoint
+//!   never blesses bytes it cannot account for.
+//! * **Capture / fsync / re-verify** (rule 5): candidate fields are
+//!   captured under the per-partition writer guard
+//!   (`writer_guard_entry`, the lock order the append and publish
+//!   paths already use), column CRCs are computed off-lock from the
+//!   captured lengths (single streaming pass: prefix verify plus the
+//!   extension CRC — the §5.1 CRC-extension rule without a second
+//!   read), files are fsynced off-lock, then the guard is re-acquired
+//!   and every captured identity field (generation, schema bytes,
+//!   layout, rows, per-file inode+length, overlay pointer bytes,
+//!   `.closed`, `.attrs`) must still match, else this partition's
+//!   certification aborts and keeps its old manifest. The manifest
+//!   rename and the sidecar-cache publish happen inside that second
+//!   guard hold, so no publish can flip the generation between the
+//!   re-verification and the rename (rule 2's guard discipline for
+//!   the checkpoint path; publish-time `CURRENT` rewrites are Step 2b).
+//! * **Never rows beyond `lsn`; nothing during replay** (rule 6 and
+//!   the leader's Step 1b note): capture and re-verification also
+//!   hold the engine repl write lock (reentrant; lock order
+//!   write → writer guard) and sample `(applied, blocked_before,
+//!   pending-seal cap, replaying)` under it. The effective `lsn` is
+//!   `min(applied, pending cap)` sampled there (the caller's lsn is a hint),, so
+//!   the captured rows are exactly the records reflected at that
+//!   `lsn` (apply holds the write lock across append + applied
+//!   advance; a capture racing either sees neither or both). If a
+//!   transaction is open at capture (`blocked_before > 0`) the round
+//!   certifies nothing — the next checkpoint after it settles
+//!   certifies in full. If the sample's pending-seal cap drops below
+//!   the effective `lsn` by re-verification, or replay began, the
+//!   partition aborts. While a `replay_wal` loop is in progress no
+//!   manifest advances at all; the single end-of-replay checkpoint
+//!   (after the loop, replay-written bytes only) certifies.
+//! * **Generation/schema/layout change aborts** (the #413 guard): a
+//!   checkpoint certifies append-only progress of the generation the
+//!   previous manifest names. If the live generation, schema or
+//!   layout changed since then, the partition is skipped — the
+//!   publish that flipped it owns its certification (Step 2b), and a
+//!   checkpoint between a publish and its WAL proof can never bless
+//!   the new generation (or refresh its `.checksums` sidecar) past
+//!   the fence. The new incarnation case (table identity changed) is
+//!   the exception: the stale manifest is ignored and the live
+//!   partition certifies from scratch.
+//! * **Uncertain publish** (rule 8): a directory-fsync failure after
+//!   the manifest rename surfaces as [`Error::UncertainPublish`]; the
+//!   writer re-reads the target and, if the candidate bytes are not
+//!   in place, retries the publish idempotently instead of assuming
+//!   the old manifest stands.
+//!
+//! The `.checksums` sidecar is still maintained from the same CRC
+//! pass (plan §3: caches stay maintained during Stage 1–2; recovery
+//! keeps reading it until Step 1c/2a switch over, and deleting its
+//! writers is Stage 3). A partition whose manifest certification is
+//! skipped never gets its sidecar refreshed either.
+//!
+//! Nothing here is read by recovery yet: Step 1c (boot cut +
+//! piece-skip) and Step 2a (heal replacement) consume these records.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::{Error, Result};
+use crate::manifest::{
+    ManifestColumn, ManifestColumnKind, ManifestOverlay, ManifestState, PartitionManifest,
+};
+use crate::partition::{
+    crc32c_fast, crc32c_full_and_prefix, crc32c_of_prefix, current_layout_desc, is_generation_name,
+    live_partition_rows, parse_checksums, resolve_storage_dir, sync_dir, writer_guard_entry,
+    LayoutDesc, CHECKSUMS_FILE, CHECKSUMS_HEADER, DELETED_POINTER_FILE, LEGACY_GEN_NAME,
+    UPDATED_POINTER_FILE,
+};
+use crate::types::{ColumnDef, DISK_FORMAT_VERSION};
+
+/// Strict (synchronous checkpoint: corruption refuses the whole
+/// checkpoint, as the sidecar writer did) or best-effort (detached
+/// periodic checkpoint / retention sync: the partition is skipped
+/// this round and the WAL still owns everything above its manifest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CertifyMode {
+    Strict,
+    BestEffort,
+}
+
+/// Hot-root symbol dictionary watermark sampled once per checkpoint
+/// round (§5.1 step 2): `len` is a complete-entry boundary of
+/// `<hot-root>/sym` and `crc` is CRC-32C over that prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SymWatermark {
+    pub len: u64,
+    pub crc: u32,
+}
+
+/// Sample the hot-root dictionary watermark: the complete-entry
+/// prefix of `<hot_root>/sym` (a torn dictionary tail is excluded,
+/// never certified). A missing dictionary is the empty watermark.
+pub(crate) fn sample_sym_watermark(hot_root: &Path) -> Result<SymWatermark> {
+    let path = hot_root.join("sym");
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SymWatermark { len: 0, crc: 0 });
+        }
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let parsed = crate::symbol::parse_sym_bytes(&bytes)?;
+    let complete = parsed.complete_len.min(bytes.len());
+    Ok(SymWatermark {
+        len: complete as u64,
+        crc: if complete == 0 {
+            0
+        } else {
+            crate::repl::log::crc32c(&bytes[..complete])
+        },
+    })
+}
+
+/// Consistent `(applied, blocked_before, pending-seal cap,
+/// replaying, term)` sample taken under the repl write lock (see
+/// the module docs). The certification ceiling is taken from THIS
+/// sample — taken in the same lock hold as the row capture — never
+/// from a caller candidate sampled before the lock (#431).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LockSample {
+    pub applied: u64,
+    pub blocked_before: u64,
+    pub pending_cap: Option<u64>,
+    pub replaying: bool,
+    pub term: u64,
+}
+
+/// Build a [`LockSample`] from a replication state (called only
+/// under the repl write lock by the writer).
+pub(crate) fn lock_sample_of(state: &crate::repl::ReplState) -> LockSample {
+    LockSample {
+        applied: state.applied_seq_now(),
+        blocked_before: state.blocked_before_seq(),
+        pending_cap: state.pending_seal_cap(),
+        replaying: state.replay_in_progress(),
+        term: state.term(),
+    }
+}
+
+/// One partition certification request. `lsn`/`has_pending_seal` are
+/// computed by the caller (the engine samples `durable(g)` and the
+/// pending-seal clamp as the round candidate, §5.1 step 2 / rule 5)
+/// and drive `certify_all`'s dirty-skip only. The EFFECTIVE lsn is
+/// taken from the lock sample at capture (`sample1`), in the same
+/// write-lock hold as the row capture (#431): capping at the
+/// pre-lock candidate certified rows from records beyond the
+/// recorded lsn when an append landed between candidate sampling
+/// and capture. Without a write lock (and its sample) no
+/// certification is possible — the rows-at-`lsn` proof needs the
+/// lock — so such requests skip.
+pub(crate) struct CertifyRequest<'a> {
+    /// Data root holding the hot `sym` dictionary and `.repl_state`.
+    pub hot_root: &'a Path,
+    /// `<root>/<date>/<table>` (hot-local or tier-resident).
+    pub part_root: &'a Path,
+    /// Candidate manifest `lsn` (already capped by the caller).
+    /// Round hint only (#431): the effective lsn is taken from the
+    /// lock sample at capture; retained so callers thread one
+    /// candidate through `certify_all`'s dirty-skip and the request.
+    #[allow(dead_code)]
+    pub lsn: u64,
+    /// Term of the record at `lsn` (Raft term, or the node term).
+    #[allow(dead_code)]
+    pub lsn_term: u64,
+    /// Catalog table id for the partition's table name (`0` = derive
+    /// from `.schema` `#table`, else the stable name hash).
+    pub table_id: u64,
+    /// `name_epoch` seq for the table name (0 when none is known).
+    pub name_epoch_seq: u64,
+    /// A seal/vacuum/close publish is registered but not yet landed.
+    pub has_pending_seal: bool,
+    /// Round dictionary watermark (see [`sample_sym_watermark`]).
+    pub sym: SymWatermark,
+    pub mode: CertifyMode,
+    /// Engine repl write lock (reentrant): held (with the writer
+    /// guard, innermost last) at capture and re-verification.
+    pub write_lock: Option<&'a parking_lot::ReentrantMutex<()>>,
+    /// Lock-consistent state sample (called only under `write_lock`).
+    pub sample: &'a dyn Fn() -> LockSample,
+}
+
+/// Outcome of one partition certification attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CertifyOutcome {
+    /// Manifest (and sidecar cache) published this round.
+    Written {
+        manifest_path: PathBuf,
+        sidecar_path: Option<PathBuf>,
+        /// The rename landed but its directory fsync failed; the
+        /// candidate bytes were re-read in place (rule 8).
+        uncertain: bool,
+    },
+    /// The candidate bytes equal the manifest already on disk; the
+    /// sidecar cache was verified (and rewritten only if it drifted).
+    Unchanged {
+        manifest_path: PathBuf,
+        sidecar_path: Option<PathBuf>,
+    },
+    /// Nothing was published; the old manifest (if any) stands. The
+    /// reason is recorded for tests/diagnostics.
+    Skipped(String),
+}
+
+impl CertifyOutcome {
+    /// The `.checksums` sidecar path to stamp/sync after a successful
+    /// certification, when one is present.
+    pub(crate) fn sidecar_path(&self) -> Option<&Path> {
+        match self {
+            CertifyOutcome::Written { sidecar_path, .. } => sidecar_path.as_deref(),
+            CertifyOutcome::Unchanged { sidecar_path, .. } => sidecar_path.as_deref(),
+            CertifyOutcome::Skipped(_) => None,
+        }
+    }
+}
+
+/// `(dev, ino, len)` identity of a file for capture/re-verify; inode
+/// and device are 0 on non-unix platforms (length-only there).
+fn file_identity(path: &Path) -> Option<(u64, u64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino(), meta.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &meta;
+        Some((0, 0, meta.len()))
+    }
+}
+
+struct CapturedColumn {
+    col: ManifestColumn,
+    file: PathBuf,
+    /// Live-generation file name (for the sidecar cache; `.cz`
+    /// containers are excluded there, mirroring the old writer).
+    sidecar_name: Option<String>,
+    identity: Option<(u64, u64, u64)>,
+}
+
+struct CapturedOverlay {
+    overlay: ManifestOverlay,
+    payload_path: Option<PathBuf>,
+    pointer_path: PathBuf,
+}
+
+struct Captured {
+    table: String,
+    date: crate::types::Date,
+    schema_bytes: Vec<u8>,
+    schema_crc: u32,
+    schema_version: u64,
+    schema_table_id: Option<u64>,
+    generation: Option<String>,
+    storage: PathBuf,
+    layout: LayoutDesc,
+    rows: u64,
+    columns: Vec<CapturedColumn>,
+    deleted: Option<CapturedOverlay>,
+    updated: Option<CapturedOverlay>,
+    closed: bool,
+    sorted_attrs: BTreeMap<String, bool>,
+    grouped_attrs: BTreeMap<String, bool>,
+    cluster_col: Option<String>,
+    attrs_bytes: Option<Vec<u8>>,
+    attrs_torn: bool,
+}
+
+/// Identity fields the re-verification compares (schema, generation,
+/// layout, rows, closed flag, attrs bytes) — everything the candidate
+/// depends on; CRCs are computed off-lock last.
+type IdentityKey = (
+    Vec<u8>,
+    Option<String>,
+    LayoutDesc,
+    u64,
+    bool,
+    Option<Vec<u8>>,
+);
+
+/// Per-column identity compared by the re-verification.
+type ColumnKey = (String, ManifestColumnKind, Option<(u64, u64, u64)>);
+
+impl Captured {
+    fn identity_key(&self) -> IdentityKey {
+        (
+            self.schema_bytes.clone(),
+            self.generation.clone(),
+            self.layout,
+            self.rows,
+            self.closed,
+            self.attrs_bytes.clone(),
+        )
+    }
+
+    fn column_keys(&self) -> Vec<ColumnKey> {
+        self.columns
+            .iter()
+            .map(|c| (c.col.name.clone(), c.col.kind, c.identity))
+            .collect()
+    }
+
+    fn overlay_keys(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        (
+            self.deleted
+                .as_ref()
+                .map(|o| o.overlay.pointer_bytes.clone()),
+            self.updated
+                .as_ref()
+                .map(|o| o.overlay.pointer_bytes.clone()),
+        )
+    }
+}
+
+/// Capture the cheap identity fields of one partition. Caller holds
+/// the writer guard. `Ok(None)` = nothing certifiable here (no
+/// readable `.schema` or no storage dir — the vanished-partition
+/// tolerance the old scoped writer had).
+fn capture(part_root: &Path) -> Result<Option<Captured>> {
+    let table = match part_root.file_name().and_then(|n| n.to_str()) {
+        Some(t) => t.to_string(),
+        None => return Ok(None),
+    };
+    let date_text = part_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let date = match crate::types::Date::parse(&date_text) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
+    let schema_path = part_root.join(".schema");
+    let schema_bytes = match fs::read(&schema_path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    if schema_bytes.is_empty() {
+        return Ok(None);
+    }
+    let schema_text = match std::str::from_utf8(&schema_bytes) {
+        Ok(t) => t,
+        Err(_) => return Ok(None),
+    };
+    let parsed = match crate::types::parse_schema_file_text(schema_text) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let schema: &[ColumnDef] = &parsed.columns;
+    let storage = resolve_storage_dir(part_root);
+    if !storage.is_dir() {
+        return Ok(None);
+    }
+    let generation = if storage != part_root {
+        let name = storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if is_generation_name(&name) {
+            Some(name)
+        } else {
+            return Ok(None);
+        }
+    } else {
+        None
+    };
+    let layout = current_layout_desc(part_root)?;
+    let rows = live_partition_rows(part_root, schema) as u64;
+    let compressed = layout.codec_crc != 0;
+    let mut columns = Vec::new();
+    for def in schema {
+        if def.is_var_blob_storage() {
+            let off_path = storage.join(&def.name);
+            columns.push(CapturedColumn {
+                identity: file_identity(&off_path),
+                col: ManifestColumn {
+                    name: def.name.clone(),
+                    kind: ManifestColumnKind::VarOffset,
+                    len: fs::metadata(&off_path).map(|m| m.len()).unwrap_or(0),
+                    crc: 0,
+                },
+                file: off_path,
+                sidecar_name: Some(def.name.clone()),
+            });
+            let blob_name = crate::types::var_blob_file_name(&def.name);
+            let blob_path = storage.join(&blob_name);
+            columns.push(CapturedColumn {
+                identity: file_identity(&blob_path),
+                col: ManifestColumn {
+                    name: blob_name.clone(),
+                    kind: ManifestColumnKind::VarBlob,
+                    len: fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0),
+                    crc: 0,
+                },
+                file: blob_path,
+                sidecar_name: Some(blob_name),
+            });
+        } else {
+            let cz_path = storage.join(crate::compress::cz_file_name(&def.name));
+            let (file, sidecar_name) = if compressed && cz_path.is_file() {
+                (cz_path, None)
+            } else {
+                (storage.join(&def.name), Some(def.name.clone()))
+            };
+            columns.push(CapturedColumn {
+                identity: file_identity(&file),
+                col: ManifestColumn {
+                    name: def.name.clone(),
+                    kind: ManifestColumnKind::Fixed,
+                    len: fs::metadata(&file).map(|m| m.len()).unwrap_or(0),
+                    crc: 0,
+                },
+                file,
+                sidecar_name,
+            });
+        }
+    }
+    let expected_gen = generation
+        .clone()
+        .unwrap_or_else(|| LEGACY_GEN_NAME.to_string());
+    let deleted = capture_deleted(part_root, &expected_gen, &layout)?;
+    let updated = capture_updated(part_root, &expected_gen, &layout)?;
+    // `.attrs`: a present-but-torn file skips certification this round
+    // (the old manifest stands); absent certifies the canonical empty
+    // rendering. A well-formed file must re-render byte-identically
+    // from its parsed flags (the manifest embeds the flags, so this
+    // is the recovery-rebuild equality of §5.2 step 3).
+    let attrs_path = part_root.join(".attrs");
+    let (attrs_bytes, sorted_attrs, grouped_attrs, cluster_col, attrs_torn) =
+        match fs::read(&attrs_path) {
+            Ok(bytes) => {
+                let well_formed = crate::attributes::read_attrs(part_root).is_some();
+                if well_formed {
+                    let sorted = crate::attributes::read_attrs(part_root).unwrap_or_default();
+                    let grouped = crate::attributes::read_grouped(part_root).unwrap_or_default();
+                    let cluster = crate::attributes::read_cluster(part_root);
+                    let rendered =
+                        crate::attributes::format_attrs_full(&sorted, &grouped, cluster.as_deref());
+                    if rendered.as_bytes() != bytes.as_slice() {
+                        (Some(bytes), sorted, grouped, cluster, true)
+                    } else {
+                        (Some(bytes), sorted, grouped, cluster, false)
+                    }
+                } else {
+                    (Some(bytes), BTreeMap::new(), BTreeMap::new(), None, true)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (None, BTreeMap::new(), BTreeMap::new(), None, false)
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+    Ok(Some(Captured {
+        table,
+        date,
+        schema_crc: crate::repl::log::crc32c(&schema_bytes),
+        schema_bytes,
+        schema_version: parsed.version,
+        schema_table_id: parsed.table_id,
+        generation,
+        storage,
+        layout,
+        rows,
+        columns,
+        deleted,
+        updated,
+        closed: part_root.join(".closed").exists(),
+        sorted_attrs,
+        grouped_attrs,
+        cluster_col,
+        attrs_bytes,
+        attrs_torn,
+    }))
+}
+
+fn capture_deleted(
+    part_root: &Path,
+    expected_gen: &str,
+    layout: &LayoutDesc,
+) -> Result<Option<CapturedOverlay>> {
+    let pointer_path = part_root.join(DELETED_POINTER_FILE);
+    let bytes = match fs::read(&pointer_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Error::CorruptColumnFile("manifest writer: .deleted pointer is not UTF-8".to_string())
+    })?;
+    let ptr = crate::partition::DeletedPointer::parse_line(text)?;
+    if ptr.gen_name != expected_gen || ptr.layout != *layout {
+        // Inert (superseded generation/layout): the manifest records
+        // no overlay; recovery sweeps the pointer at the Soak cut.
+        return Ok(None);
+    }
+    let payload_path = if ptr.bitmap_len > 0 {
+        Some(ptr.bitmap_path(part_root))
+    } else {
+        None
+    };
+    Ok(Some(CapturedOverlay {
+        overlay: ManifestOverlay {
+            txid: ptr.txid,
+            gen_name: ptr.gen_name.clone(),
+            snapshot_end: ptr.snapshot_end,
+            pointer_bytes: bytes,
+            payload_len: ptr.bitmap_len,
+            payload_crc: ptr.crc32c,
+        },
+        payload_path,
+        pointer_path,
+    }))
+}
+
+fn capture_updated(
+    part_root: &Path,
+    expected_gen: &str,
+    layout: &LayoutDesc,
+) -> Result<Option<CapturedOverlay>> {
+    let pointer_path = part_root.join(UPDATED_POINTER_FILE);
+    let bytes = match fs::read(&pointer_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        Error::CorruptColumnFile("manifest writer: .updated pointer is not UTF-8".to_string())
+    })?;
+    let ptr = crate::partition::UpdatedPointer::parse_line(text)?;
+    if ptr.gen_name != expected_gen || ptr.layout != *layout {
+        return Ok(None);
+    }
+    Ok(Some(CapturedOverlay {
+        overlay: ManifestOverlay {
+            txid: ptr.txid,
+            gen_name: ptr.gen_name.clone(),
+            snapshot_end: ptr.snapshot_end,
+            pointer_bytes: bytes,
+            payload_len: ptr.file_len,
+            payload_crc: ptr.crc32c,
+        },
+        payload_path: Some(ptr.patch_path(part_root)),
+        pointer_path,
+    }))
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    match fs::OpenOptions::new().read(true).open(path) {
+        Ok(f) => f.sync_all().map_err(Error::Io),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// Publish `<storage>/.checksums` from already-computed entries
+/// (temp + fsync + rename + dir fsync, the old sidecar discipline).
+/// Returns the sidecar path. A no-change sidecar is left untouched.
+fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Option<PathBuf>> {
+    let mut content = String::from(CHECKSUMS_HEADER);
+    content.push('\n');
+    for (name, len, crc) in entries {
+        content.push_str(&format!("{name} {len} {crc:08x}\n"));
+    }
+    let trailer = crc32c_fast(content.as_bytes());
+    content.push_str(&format!("#end {trailer:08x}\n"));
+    let target = storage.join(CHECKSUMS_FILE);
+    if let Ok(existing) = fs::read(&target) {
+        if existing == content.as_bytes() {
+            return Ok(Some(target));
+        }
+    }
+    static SIDECAR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let tmp = storage.join(format!(
+        ".checksums-{}-{}.tmp",
+        std::process::id(),
+        SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_tmp = || -> Result<()> {
+        let mut f = fs::File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.sync_all().map_err(|e| crate::error::io_path(e, &tmp))?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(crate::error::io_path(e, &target));
+    }
+    if let Err(e) = sync_dir(storage) {
+        // Renamed but not journaled: re-read; if our bytes are in
+        // place the publish landed (rule 8 for the cache as well).
+        match fs::read(&target) {
+            Ok(bytes) if bytes == content.as_bytes() => return Ok(Some(target)),
+            _ => return Err(e),
+        }
+    }
+    Ok(Some(target))
+}
+
+/// Write the candidate manifest with the rule-8 uncertain-publish
+/// discipline: on [`Error::UncertainPublish`] (rename landed, dir
+/// fsync failed) re-read the target; retry idempotently when the
+/// candidate bytes are not in place. Returns `uncertain = true`
+/// when the first attempt landed uncertainly.
+fn write_manifest_idempotent(part_root: &Path, candidate: &PartitionManifest) -> Result<bool> {
+    match candidate.write_atomic(part_root) {
+        Ok(()) => Ok(false),
+        Err(Error::UncertainPublish(_)) => match PartitionManifest::read_from(part_root) {
+            Ok(Some(current)) if &current == candidate => Ok(true),
+            _ => {
+                candidate.write_atomic(part_root)?;
+                Ok(true)
+            }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Certify one partition (see the module docs for the protocol).
+/// Never panics on bad on-disk state: corruption is an `Err` in
+/// strict mode and a [`CertifyOutcome::Skipped`] in best-effort mode.
+pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutcome> {
+    let strict = req.mode == CertifyMode::Strict;
+    let fail = |msg: String| -> Result<CertifyOutcome> {
+        if strict {
+            Err(Error::CorruptColumnFile(msg))
+        } else {
+            Ok(CertifyOutcome::Skipped(msg))
+        }
+    };
+    let entry = writer_guard_entry(req.part_root);
+    let Some(write_lock) = req.write_lock else {
+        return Ok(CertifyOutcome::Skipped(
+            "no repl write-lock sample available (rows-at-lsn unprovable)".to_string(),
+        ));
+    };
+
+    // ---- Phase 1 (under write lock + writer guard): sample, capture.
+    // The write lock makes applied/blocked/pending/replay consistent
+    // with the captured rows (apply holds it across append +
+    // applied-advance). The effective lsn is taken from THIS sample
+    // (#431): the caller's pre-lock candidate (`req.lsn`) may lag
+    // records whose rows the capture below already sees, and
+    // certifying those rows at the stale candidate recorded rows
+    // beyond the manifest lsn. `req.lsn` remains only the dirty-skip
+    // hint for `certify_all`.
+    let _write_guard = write_lock.lock();
+    let sample1 = (req.sample)();
+    if sample1.replaying {
+        return Ok(CertifyOutcome::Skipped(
+            "replay in progress: no certification during replay (rule 6)".to_string(),
+        ));
+    }
+    if sample1.blocked_before > 0 {
+        return Ok(CertifyOutcome::Skipped(format!(
+            "open transaction (blocked_before={}): deferring certification",
+            sample1.blocked_before
+        )));
+    }
+    let eff_lsn = sample1.applied.min(sample1.pending_cap.unwrap_or(u64::MAX));
+    let (mut cap, prev_manifest, sidecar_recorded) = {
+        let _guard = entry.mutex.lock();
+        let cap = match capture(req.part_root) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return Ok(CertifyOutcome::Skipped(
+                    "no readable .schema/storage (vanished partition)".to_string(),
+                ));
+            }
+            Err(e) => {
+                return if strict {
+                    Err(e)
+                } else {
+                    Ok(CertifyOutcome::Skipped(format!("capture failed: {e}")))
+                };
+            }
+        };
+        let prev = match PartitionManifest::read_from(req.part_root) {
+            Ok(p) => p,
+            Err(e) => {
+                return if strict {
+                    Err(e)
+                } else {
+                    Ok(CertifyOutcome::Skipped(format!(
+                        "existing manifest unreadable: {e}"
+                    )))
+                };
+            }
+        };
+        let sidecar: std::collections::HashMap<String, (u64, u32)> = match fs::read(
+            cap.storage.join(CHECKSUMS_FILE),
+        ) {
+            Ok(bytes) => match parse_checksums(&bytes) {
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|(n, len, crc)| (n, (len, crc)))
+                    .collect(),
+                Err(detail) => {
+                    return if strict {
+                        Err(Error::CorruptColumnFile(format!(
+                                "{}: checksum sidecar corrupt: {detail} — refusing to re-certify partition bytes over a corrupt sidecar (#388)",
+                                cap.storage.display()
+                            )))
+                    } else {
+                        Ok(CertifyOutcome::Skipped(format!(
+                            "corrupt sidecar: {detail}"
+                        )))
+                    };
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        (cap, prev, sidecar)
+    };
+    drop(_write_guard);
+
+    // Table identity (final): request id wins, then `.schema`
+    // `#table`, then the stable name hash (the backfill convention).
+    let table_id = if req.table_id != 0 {
+        req.table_id
+    } else if let Some(id) = cap.schema_table_id {
+        id
+    } else {
+        crate::types::stable_table_id(&cap.table)
+    };
+    if req.table_id != 0 {
+        if let Some(schema_id) = cap.schema_table_id {
+            if schema_id != req.table_id {
+                return Ok(CertifyOutcome::Skipped(format!(
+                    "identity mismatch: .schema #table {schema_id} != catalog table_id {}",
+                    req.table_id
+                )));
+            }
+        }
+    }
+    let lineage = String::new();
+    let same_incarnation = prev_manifest.as_ref().is_some_and(|p| {
+        p.table_id == table_id
+            && p.name_epoch_seq == req.name_epoch_seq
+            && p.lineage == lineage
+            && p.table == cap.table
+    });
+    let prev = if same_incarnation {
+        prev_manifest.as_ref()
+    } else {
+        None
+    };
+    if cap.attrs_torn {
+        return Ok(CertifyOutcome::Skipped(
+            ".attrs present but torn/non-canonical".to_string(),
+        ));
+    }
+    if let Some(prev) = prev {
+        if eff_lsn < prev.lsn {
+            return Ok(CertifyOutcome::Skipped(format!(
+                "candidate lsn {} below existing manifest lsn {}",
+                eff_lsn, prev.lsn
+            )));
+        }
+        if prev.generation != cap.generation
+            || prev.schema_version != cap.schema_version
+            || prev.schema_crc != cap.schema_crc
+            || prev.layout != cap.layout
+        {
+            return Ok(CertifyOutcome::Skipped(
+                "generation/schema/layout changed since last manifest (publish owns certification, Step 2b)"
+                    .to_string(),
+            ));
+        }
+    } else if req.has_pending_seal && (cap.layout.body_rows > 0 || cap.layout.codec_crc != 0) {
+        return Ok(CertifyOutcome::Skipped(
+            "sealed/compressed generation with a seal publish still pending".to_string(),
+        ));
+    }
+
+    // ---- Phase 2 (off-lock): per-column CRCs with prefix verify.
+    let prev_cols: std::collections::HashMap<String, (u64, u32)> = prev
+        .map(|p| {
+            p.columns
+                .iter()
+                .map(|c| (c.name.clone(), (c.len, c.crc)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut manifest_columns: Vec<ManifestColumn> = Vec::new();
+    let mut sidecar_entries: Vec<(String, u64, u32)> = Vec::new();
+    for col in cap.columns.iter_mut() {
+        let name = col.col.name.clone();
+        let recorded_manifest = prev_cols.get(&name).copied();
+        let recorded_sidecar = sidecar_recorded.get(&name).copied();
+        let Some(identity) = col.identity else {
+            // File absent at capture.
+            if recorded_manifest.is_some() || recorded_sidecar.is_some() {
+                return fail(format!(
+                    "{}: column file recorded in manifest/sidecar is missing — refusing to re-certify its absence (#388)",
+                    col.file.display()
+                ));
+            }
+            continue;
+        };
+        let (len, crc) =
+            match compute_column_crc(&col.file, identity, recorded_manifest, recorded_sidecar) {
+                Ok(pair) => pair,
+                Err(ColumnCrcError::Skip(reason)) => {
+                    return Ok(CertifyOutcome::Skipped(reason));
+                }
+                Err(ColumnCrcError::Corrupt(msg)) => {
+                    return fail(msg);
+                }
+            };
+        col.col.len = len;
+        col.col.crc = crc;
+        manifest_columns.push(col.col.clone());
+        if let Some(sidecar_name) = &col.sidecar_name {
+            sidecar_entries.push((sidecar_name.clone(), len, crc));
+        }
+    }
+    // Overlay payloads must match their pointers before certifying.
+    for overlay in [&cap.deleted, &cap.updated] {
+        let Some(overlay) = overlay else { continue };
+        if let Some(path) = &overlay.payload_path {
+            let bytes = match fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    return fail(format!(
+                        "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
+                        path.display(),
+                        overlay.overlay.txid
+                    ));
+                }
+            };
+            if bytes.len() as u64 != overlay.overlay.payload_len
+                || crc32c_fast(&bytes) != overlay.overlay.payload_crc
+            {
+                return fail(format!(
+                    "{}: overlay payload checksum mismatch (recorded len {} crc {:08x}) — refusing to certify (#397 Step 1b)",
+                    path.display(),
+                    overlay.overlay.payload_len,
+                    overlay.overlay.payload_crc
+                ));
+            }
+        }
+        if overlay.overlay.snapshot_end > cap.rows {
+            return fail(format!(
+                "overlay snapshot_end {} exceeds captured rows {} — refusing to certify (#397 Step 1b)",
+                overlay.overlay.snapshot_end, cap.rows
+            ));
+        }
+    }
+
+    let attrs_rendered = crate::attributes::format_attrs_full(
+        &cap.sorted_attrs,
+        &cap.grouped_attrs,
+        cap.cluster_col.as_deref(),
+    );
+    let candidate = PartitionManifest {
+        table: cap.table.clone(),
+        table_id,
+        lineage: lineage.clone(),
+        name_epoch_seq: req.name_epoch_seq,
+        disk_format: DISK_FORMAT_VERSION,
+        date: cap.date,
+        lsn: eff_lsn,
+        // Term from the same lock sample as `eff_lsn` (#431): the
+        // pair must describe the capture instant, not the caller's
+        // earlier candidate sample.
+        lsn_term: sample1.term,
+        state: ManifestState::Live,
+        generation: cap.generation.clone(),
+        schema_version: cap.schema_version,
+        schema_crc: cap.schema_crc,
+        cluster_col: cap.cluster_col.clone(),
+        attrs_crc: crc32c_fast(attrs_rendered.as_bytes()),
+        layout: cap.layout,
+        rows: cap.rows,
+        closed: cap.closed,
+        sym_len: req.sym.len,
+        sym_crc: req.sym.crc,
+        sorted_attrs: cap.sorted_attrs.clone(),
+        grouped_attrs: cap.grouped_attrs.clone(),
+        columns: manifest_columns,
+        deleted: cap.deleted.as_ref().map(|o| o.overlay.clone()),
+        updated: cap.updated.as_ref().map(|o| o.overlay.clone()),
+    };
+    if let Err(e) = candidate.validate() {
+        return Ok(CertifyOutcome::Skipped(format!(
+            "candidate manifest invalid: {e}"
+        )));
+    }
+    let manifest_path = req.part_root.join(crate::manifest::PARTITION_MANIFEST_FILE);
+    if let Ok(Some(existing)) = PartitionManifest::read_from(req.part_root) {
+        if existing == candidate {
+            // Unchanged: still keep the sidecar cache honest (it may
+            // have been deleted/drifted since the manifest landed).
+            let _guard = entry.mutex.lock();
+            let sidecar_path = match ensure_sidecar(&cap.storage, &sidecar_entries) {
+                Ok(p) => p,
+                Err(e) => {
+                    return if strict {
+                        Err(e)
+                    } else {
+                        Ok(CertifyOutcome::Skipped(format!(
+                            "sidecar publish failed: {e}"
+                        )))
+                    };
+                }
+            };
+            return Ok(CertifyOutcome::Unchanged {
+                manifest_path,
+                sidecar_path,
+            });
+        }
+    }
+
+    // ---- Phase 3 (off-lock): fsync everything the manifest names.
+    for col in &cap.columns {
+        if col.identity.is_some() {
+            sync_file(&col.file)?;
+        }
+    }
+    for o in [&cap.deleted, &cap.updated].into_iter().flatten() {
+        sync_file(&o.pointer_path)?;
+        if let Some(p) = &o.payload_path {
+            sync_file(p)?;
+        }
+    }
+    sync_file(&req.part_root.join(".schema"))?;
+    if cap.attrs_bytes.is_some() {
+        sync_file(&req.part_root.join(".attrs"))?;
+    }
+    if cap.closed {
+        sync_file(&req.part_root.join(".closed"))?;
+    }
+    if req.part_root.join(".layout").exists() {
+        sync_file(&req.part_root.join(".layout"))?;
+    }
+    {
+        let gen_layout = cap.storage.join(".layout");
+        if gen_layout.exists() {
+            sync_file(&gen_layout)?;
+        }
+    }
+    sync_file(&req.hot_root.join("sym"))?;
+    // #397 r2 F5: the hot root directory itself must be synced
+    // before the manifest rename certifies the dictionary entry
+    // (§5.1 step 3: fsync the hot root holding the dictionary).
+    // `sym` is usually created long before the first manifest, but
+    // the ordering rule is unconditional.
+    sync_dir(req.hot_root)?;
+    sync_dir(&cap.storage)?;
+    sync_dir(req.part_root)?;
+
+    // ---- Phase 4 (under write lock + guard): re-verify, publish.
+    // The sample is re-taken under the write lock and held through
+    // the rename: replay starting, a seal pending at/below the
+    // candidate, or an open transaction whose durable floor fell
+    // below the candidate all abort this partition (retry next
+    // round); records applied meanwhile that did not touch this
+    // partition leave the identity compare below unchanged and the
+    // candidate remains exactly the reflected prefix.
+    let _write_guard = write_lock.lock();
+    let sample2 = (req.sample)();
+    if sample2.replaying {
+        return Ok(CertifyOutcome::Skipped(
+            "replay began during certification (rule 6)".to_string(),
+        ));
+    }
+    if eff_lsn > sample2.pending_cap.unwrap_or(u64::MAX) {
+        return Ok(CertifyOutcome::Skipped(
+            "pending seal at/below candidate appeared during certification".to_string(),
+        ));
+    }
+    if sample2.blocked_before > 0 && eff_lsn > sample2.blocked_before - 1 {
+        return Ok(CertifyOutcome::Skipped(
+            "open transaction floor fell below candidate during certification".to_string(),
+        ));
+    }
+    let _guard = entry.mutex.lock();
+    let now = match capture(req.part_root) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Ok(CertifyOutcome::Skipped(
+                "partition vanished before publish".to_string(),
+            ));
+        }
+        Err(e) => {
+            return if strict {
+                Err(e)
+            } else {
+                Ok(CertifyOutcome::Skipped(format!(
+                    "re-verify capture failed: {e}"
+                )))
+            };
+        }
+    };
+    if now.identity_key() != cap.identity_key()
+        || now.column_keys() != cap.column_keys()
+        || now.overlay_keys() != cap.overlay_keys()
+        || now.storage != cap.storage
+    {
+        return Ok(CertifyOutcome::Skipped(
+            "partition changed during certification (retry next round)".to_string(),
+        ));
+    }
+    let uncertain = write_manifest_idempotent(req.part_root, &candidate)?;
+    let sidecar_path = match ensure_sidecar(&cap.storage, &sidecar_entries) {
+        Ok(p) => p,
+        Err(e) => {
+            if strict {
+                return Err(e);
+            }
+            // The manifest is published; a failed cache refresh is
+            // reported as written-but-uncertain-cache rather than
+            // failing a detached checkpoint.
+            return Ok(CertifyOutcome::Written {
+                manifest_path,
+                sidecar_path: None,
+                uncertain: true,
+            });
+        }
+    };
+    Ok(CertifyOutcome::Written {
+        manifest_path,
+        sidecar_path,
+        uncertain,
+    })
+}
+
+enum ColumnCrcError {
+    Skip(String),
+    Corrupt(String),
+}
+
+/// CRC one captured column file off-lock: verify its identity still
+/// matches the capture, verify any recorded prefix (previous
+/// manifest first, then the sidecar cache when its length differs),
+/// and return `(len, full_crc)` over exactly the captured length.
+fn compute_column_crc(
+    file: &Path,
+    identity: (u64, u64, u64),
+    recorded_manifest: Option<(u64, u32)>,
+    recorded_sidecar: Option<(u64, u32)>,
+) -> std::result::Result<(u64, u32), ColumnCrcError> {
+    let now = file_identity(file).ok_or_else(|| {
+        ColumnCrcError::Skip(format!(
+            "{} vanished during certification (retry next round)",
+            file.display()
+        ))
+    })?;
+    if now != identity {
+        return Err(ColumnCrcError::Skip(format!(
+            "{} changed during certification (retry next round)",
+            file.display()
+        )));
+    }
+    let len = identity.2;
+    // Lengths recorded by a previous certification must not exceed
+    // the captured length, and a second differing recorded length
+    // (sidecar ahead of / behind the manifest) is verified too.
+    let checks: Vec<(u64, u32, &str)> = [
+        recorded_manifest.map(|(l, c)| (l, c, "manifest")),
+        recorded_sidecar
+            .filter(|(l, _)| Some(*l) != recorded_manifest.map(|(m, _)| m))
+            .map(|(l, c)| (l, c, "sidecar")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (rec_len, _rec_crc, _src) in &checks {
+        if *rec_len > len {
+            return Err(ColumnCrcError::Corrupt(format!(
+                "{}: column file shorter than recorded ({rec_len} bytes) — refusing to re-certify shrunk bytes (#388)",
+                file.display()
+            )));
+        }
+    }
+    let primary = checks.first().map(|(l, c, _)| (*l, *c));
+    let (prefix_crc, full_crc) = crc32c_full_and_prefix(file, len, primary.map(|(l, _)| l))
+        .map_err(|e| {
+            ColumnCrcError::Corrupt(format!("{}: checksum failed: {e}", file.display()))
+        })?;
+    if let Some((rec_len, rec_crc)) = primary {
+        match prefix_crc {
+            Some(computed) if computed == rec_crc => {}
+            _ => {
+                return Err(ColumnCrcError::Corrupt(format!(
+                    "{}: column file checksum mismatch over {rec_len} bytes (recorded crc {rec_crc:#010x}) — refusing to re-certify corrupted checkpointed bytes (#388)",
+                    file.display()
+                )));
+            }
+        }
+    }
+    // The full-pass above already produced the full CRC; when a
+    // second recorded prefix (sidecar) differs, verify it with a
+    // prefix-only pass (the common equal-length case is one pass).
+    if checks.len() > 1 {
+        let (rec_len, rec_crc, _) = checks[1];
+        let computed = crc32c_of_prefix(file, rec_len).map_err(|e| {
+            ColumnCrcError::Corrupt(format!("{}: checksum failed: {e}", file.display()))
+        })?;
+        if computed != rec_crc {
+            return Err(ColumnCrcError::Corrupt(format!(
+                "{}: column file checksum mismatch over {rec_len} bytes (recorded crc {rec_crc:#010x}) — refusing to re-certify corrupted checkpointed bytes (#388)",
+                file.display()
+            )));
+        }
+    }
+    Ok((len, full_crc))
+}
+
+/// Certify every partition under `roots` (`<root>/<date>/<table>`).
+/// `identity(table)` returns `(table_id, name_epoch_seq)` (0/0 when
+/// unknown). Returns the number of partitions written or verified
+/// unchanged. In best-effort mode a partition whose manifest `lsn`
+/// already reaches the candidate is skipped without a CRC pass
+/// (the detached checkpoint's dirty-by-lsn set, §5.1 step 1); in
+/// strict mode the first corruption error propagates. `write_lock`
+/// + `sample` are threaded into every per-partition request (see
+///   [`CertifyRequest`]); `None` certifies nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn certify_all(
+    roots: &[PathBuf],
+    hot_root: &Path,
+    lsn: u64,
+    lsn_term: u64,
+    has_pending_seal: bool,
+    sym: SymWatermark,
+    mode: CertifyMode,
+    write_lock: Option<&parking_lot::ReentrantMutex<()>>,
+    sample: &dyn Fn() -> LockSample,
+    identity: &dyn Fn(&str) -> (u64, u64),
+) -> Result<usize> {
+    let mut written = 0usize;
+    for root in roots {
+        let Ok(date_dirs) = fs::read_dir(root) else {
+            continue;
+        };
+        for date_entry in date_dirs.flatten() {
+            let date_path = date_entry.path();
+            if !date_path.is_dir() {
+                continue;
+            }
+            let Ok(table_dirs) = fs::read_dir(&date_path) else {
+                continue;
+            };
+            for table_entry in table_dirs.flatten() {
+                let part_root = table_entry.path();
+                if !part_root.is_dir() || !part_root.join(".schema").is_file() {
+                    continue;
+                }
+                if mode == CertifyMode::BestEffort {
+                    match PartitionManifest::read_from(&part_root) {
+                        Ok(Some(existing)) if existing.lsn >= lsn => continue,
+                        Ok(_) => {}
+                        Err(_) => continue,
+                    }
+                }
+                let table = part_root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let (table_id, name_epoch_seq) = identity(&table);
+                let req = CertifyRequest {
+                    hot_root,
+                    part_root: &part_root,
+                    lsn,
+                    lsn_term,
+                    table_id,
+                    name_epoch_seq,
+                    has_pending_seal,
+                    sym,
+                    mode,
+                    write_lock,
+                    sample,
+                };
+                match certify_partition(&req) {
+                    Ok(CertifyOutcome::Written { .. }) | Ok(CertifyOutcome::Unchanged { .. }) => {
+                        written += 1;
+                    }
+                    Ok(CertifyOutcome::Skipped(_)) => {}
+                    Err(e) => {
+                        if mode == CertifyMode::Strict {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(written)
+}
