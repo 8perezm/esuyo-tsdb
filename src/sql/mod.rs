@@ -1023,7 +1023,7 @@ impl Engine {
     /// (atomic temp-file + rename + fsync, like `.primarykey`).
     pub(crate) fn store_view(&self, name: &str, query_sql: &str) -> Result<()> {
         if let Some(dir) = self.views_dir() {
-            std::fs::create_dir_all(&dir)?;
+            crate::partition::create_dir_all_synced(&dir)?;
             let path = dir.join(format!("{name}.sql"));
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
@@ -1171,7 +1171,7 @@ impl Engine {
         def: &indexes::IndexDef,
     ) -> Result<Arc<indexes::SecondaryIndex>> {
         if let Some(dir) = self.indexes_dir() {
-            std::fs::create_dir_all(&dir)?;
+            crate::partition::create_dir_all_synced(&dir)?;
             let path = dir.join(format!("{}.sql", def.name));
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");

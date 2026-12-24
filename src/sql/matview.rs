@@ -890,7 +890,7 @@ impl crate::Engine {
     /// this is registry-only.
     pub(crate) fn store_matview_def(&self, def: &MatViewDef) -> Result<()> {
         if let Some(dir) = self.matviews_dir() {
-            std::fs::create_dir_all(&dir)?;
+            crate::partition::create_dir_all_synced(&dir)?;
             let path = dir.join(format!("{}.meta", def.name.to_ascii_lowercase()));
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
@@ -906,7 +906,7 @@ impl crate::Engine {
                 f.sync_all()?;
             }
             std::fs::rename(&tmp, &path)?;
-            crate::partition::sync_dir_best_effort(&dir);
+            crate::partition::sync_dir(&dir)?;
         }
         self.matviews
             .write()
