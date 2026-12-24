@@ -203,10 +203,15 @@ fn current_disk_format_marker_roundtrips() {
     // materialized views (kinds 34-36); v5 length-prefixes the symbol
     // dictionary so TEXT values may contain newlines (issue #214);
     // v6 moves declared TEXT/VARCHAR columns out of the dictionary
-    // into per-partition offsets+blob storage (issue #226). An
-    // older binary refuses a directory written by this build (see the
-    // fence test below), and this build refuses older marked dirs.
-    assert_eq!(DISK_FORMAT_VERSION, 8);
+    // into per-partition offsets+blob storage (issue #226); v7 adds
+    // in-blob dictionary-reference text records (issue #226 round 2);
+    // v8 gives the dictionary per-entry CRC32C (format v3, issues
+    // #390/#395); v9 reserves the per-partition `.manifest` and
+    // per-table `<table>.durable` records (issue #397). An older
+    // binary refuses a directory written by this build (see the fence
+    // test below), and this build refuses older marked dirs (v7 and
+    // v8 alike — `older_disk_format_markers_are_refused`).
+    assert_eq!(DISK_FORMAT_VERSION, 9);
 }
 
 #[test]
@@ -251,6 +256,24 @@ fn future_disk_format_is_refused_with_clear_message() {
         "{msg}"
     );
     assert!(msg.contains("upgrade all binaries"), "{msg}");
+}
+
+#[test]
+fn older_disk_format_markers_are_refused() {
+    // #397 Step 1a: format 9 (8 is taken by another branch). A marked
+    // v7/v8 directory is refused exactly like a future one — no
+    // conversion, no guessing (WORKER-RULES v4.12).
+    for marked in [7u32, 8] {
+        let text = format!(
+            "ESUYO-FORMAT-{marked}-REQUIRES-V{marked}-OR-NEWER\n#version 1\nts:timestamp\npx:float\n"
+        );
+        let err = parse_schema_file_text(&text).expect_err("older format must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("unsupported on-disk format"), "{msg}");
+        assert!(msg.contains(&format!("version {marked}")), "{msg}");
+        assert!(msg.contains("version 9 exactly"), "{msg}");
+    }
+    eprintln!("older-marker cases examined: N=2 (v7, v8)");
 }
 
 #[test]
