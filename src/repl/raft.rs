@@ -767,12 +767,16 @@ impl RaftMeta {
 pub(crate) struct RaftMetaFile {
     path: PathBuf,
     inner: Mutex<RaftMeta>,
-    /// Serializes disk persists. The fsync wave in
-    /// `persist_locked` runs WITHOUT `inner` held (see
-    /// `persist_latest`); this lock only orders persisters against
-    /// each other so a stale snapshot can never overwrite a newer
-    /// meta file.
-    persist_mu: Mutex<()>,
+    /// Group-commit state for disk persists (#332 round 3): the
+    /// fsync wave in `persist_locked` runs WITHOUT `inner` held
+    /// (see `persist_through`); concurrent updaters coalesce onto
+    /// one wave instead of queueing a full fsync+rename+dir-sync
+    /// each — under io saturation a single wave parks for seconds
+    /// in D-state, and serial per-caller waves parked every
+    /// core-awaited storage join (vote/term-leader/commit persists)
+    /// behind N sequential waves, freezing election ticks.
+    persist_state: Mutex<PersistState>,
+    persist_cond: std::sync::Condvar,
     counter: std::sync::atomic::AtomicU64,
     /// `save_committed` calls since the last durable persist (tiered
     /// persistence, Phase 7b): committed index advances on every
@@ -794,6 +798,24 @@ static TEST_PERSIST_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 #[cfg(test)]
 static TEST_PERSIST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Group-commit bookkeeping for `RaftMetaFile` persists: seqs are
+/// assigned in `persist_through` call order; a wave snapshots the
+/// in-memory meta at wave start and, on completion, advances
+/// `done` to the requested seq it covered and records that wave's
+/// outcome for waiters.
+#[derive(Default)]
+struct PersistState {
+    requested: u64,
+    done: u64,
+    /// Highest wave seq whose persist SUCCEEDED (#332 round 4):
+    /// waiters covered by a successful wave return Ok from this
+    /// alone, never from a shared `last_error` a later wave may
+    /// have overwritten after their wave completed.
+    persisted_through: u64,
+    active: bool,
+    last_error: Option<String>,
+}
+
 /// Test-only count of blocking-pool submissions made by
 /// `save_committed`. A not-due commit must not submit at all.
 #[cfg(test)]
@@ -813,7 +835,8 @@ impl RaftMetaFile {
         Ok(Arc::new(RaftMetaFile {
             path,
             inner: Mutex::new(meta),
-            persist_mu: Mutex::new(()),
+            persist_state: Mutex::new(PersistState::default()),
+            persist_cond: std::sync::Condvar::new(),
             counter: std::sync::atomic::AtomicU64::new(0),
             committed_since_persist: std::sync::atomic::AtomicU64::new(0),
         }))
@@ -885,35 +908,114 @@ impl RaftMetaFile {
     }
 
     /// Persist the latest meta WITHOUT holding `inner` across the
-    /// fsync wave: under io saturation the
-    /// `sync_all` + rename + dir-sync in `persist_locked` can park
-    /// in D-state (`jbd2_log_wait_commit`) for minutes, and every
-    /// `snapshot()` / `committed_index()` / storage caller then
-    /// convoys behind the meta mutex — observed cluster-wide
-    /// applied freeze with all tokio workers futex-parked.
-    /// Persists are serialized by `persist_mu`, and each persister
-    /// re-snapshots under it, so the file always ends with the
-    /// newest meta any completed callers produced; a caller still
-    /// only returns `Ok` after a persist covering its own update
-    /// has completed (its update was applied before it snapshot).
+    /// fsync wave, group-committed (#332 round 3): under io
+    /// saturation the `sync_all` + rename + dir-sync in
+    /// `persist_locked` can park in D-state (`jbd2_log_wait_commit`)
+    /// for seconds-to-minutes. Previously every `update()` caller
+    /// waited for its OWN serialized wave behind `persist_mu`, so
+    /// a burst of vote/term-leader/commit persists parked each
+    /// core-awaited storage join behind N sequential waves and
+    /// starved election ticks cluster-wide (round-3 trace: single
+    /// waves measured 0.8–10.4 s on dev-02). Now the first caller
+    /// becomes the persister for one wave; concurrent callers take
+    /// a seq and wait on `persist_cond` for a wave covering it.
+    /// One wave snapshots the newest in-memory meta, so the file
+    /// always ends with the newest meta any completed caller
+    /// produced, and a caller still only returns `Ok` after a
+    /// persist covering its own update has completed (its update
+    /// was applied under `inner` before it took its seq, and the
+    /// covering wave snapshots `inner` after that seq was issued).
     fn persist_latest(&self) -> std::io::Result<()> {
-        let _p = match self.persist_mu.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+        let my_seq = {
+            let mut s = match self.persist_state.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            s.requested += 1;
+            s.requested
         };
-        // Test-only injected persist latency:
-        // simulates a minutes-long fsync park so the regression
-        // tests can prove readers/writers do not block behind it.
-        // Zero in every non-test build (the symbol does not compile).
-        #[cfg(test)]
-        {
-            let ms = TEST_PERSIST_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
-            if ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+        self.persist_through(my_seq)
+    }
+
+    /// Wait until a persist wave covering `my_seq` has completed,
+    /// becoming the persister if no wave is active. Surfacing the
+    /// covering wave's error preserves the old contract: a failed
+    /// fsync/dir-sync fails every caller it covered, and the next
+    /// update retries with a fresh wave.
+    fn persist_through(&self, my_seq: u64) -> std::io::Result<()> {
+        loop {
+            let wave_seq = {
+                let mut s = match self.persist_state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if s.persisted_through >= my_seq {
+                    return Ok(());
+                }
+                if s.done >= my_seq {
+                    return match &s.last_error {
+                        None => Ok(()),
+                        Some(m) => Err(std::io::Error::other(m.clone())),
+                    };
+                }
+                if s.active {
+                    s = match self.persist_cond.wait(s) {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    continue;
+                }
+                s.active = true;
+                s.requested
+            };
+            // Persister: if this thread panics mid-wave, release
+            // the active flag so waiters retry as the next
+            // persister instead of hanging on the condvar forever.
+            struct PersistActiveGuard<'a>(&'a RaftMetaFile);
+            impl Drop for PersistActiveGuard<'_> {
+                fn drop(&mut self) {
+                    let mut s = match self.0.persist_state.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    s.active = false;
+                    drop(s);
+                    self.0.persist_cond.notify_all();
+                }
+            }
+            let _guard = PersistActiveGuard(self);
+            // Test-only injected latency simulates a
+            // minutes-long fsync park (0 in non-test builds).
+            #[cfg(test)]
+            {
+                let ms = TEST_PERSIST_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            let meta = self.snapshot();
+            let res = self.persist_locked(&meta);
+            let err_msg = match &res {
+                Ok(()) => None,
+                Err(e) => Some(e.to_string()),
+            };
+            {
+                let mut s = match self.persist_state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                s.done = wave_seq;
+                if err_msg.is_none() {
+                    s.persisted_through = s.persisted_through.max(wave_seq);
+                }
+                s.last_error = err_msg;
+                s.active = false;
+            }
+            self.persist_cond.notify_all();
+            if wave_seq >= my_seq {
+                return res;
             }
         }
-        let meta = self.snapshot();
-        self.persist_locked(&meta)
     }
 
     fn update<F: FnOnce(&mut RaftMeta)>(&self, f: F) -> std::io::Result<()> {
@@ -8616,6 +8718,73 @@ mod tests {
             purged.index
         );
         assert_eq!(purged.index, 199, "last update must win (no lost update)");
+    }
+
+    /// #332 round 3: a burst of concurrent meta updates coalesces
+    /// onto few fsync waves instead of one serialized wave per
+    /// caller. With a 400 ms injected persist latency, N=8 updates
+    /// serialized would take >= 3.2 s; group-committed they take
+    /// at most ~2 waves. Each caller must also find its OWN update
+    /// durable in the file the moment its `update()` returns
+    /// (durability-before-return semantics preserved).
+    #[test]
+    fn meta_persist_group_commit_coalesces_burst() {
+        let _gate = TEST_PERSIST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (_engine, state) = make_engine_and_state(&root, 1);
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let _delay = PersistDelayGuard::set(400);
+        const N: u64 = 8;
+        let t0 = std::time::Instant::now();
+        let mut joins = Vec::new();
+        for idx in 0..N {
+            let m = Arc::clone(&meta);
+            let st = Arc::clone(&state);
+            joins.push(std::thread::spawn(move || {
+                let term = 1000 + idx;
+                m.update(|mm| {
+                    mm.term_leaders.insert(term, idx + 1);
+                })
+                .expect("group update");
+                // Durability-before-return: our own entry is in
+                // the persisted file now.
+                let on_disk = RaftMetaFile::open(&st)
+                    .expect("reopen")
+                    .snapshot()
+                    .term_leaders
+                    .get(&term)
+                    .copied();
+                assert_eq!(
+                    on_disk,
+                    Some(idx + 1),
+                    "update {idx} returned before its wave persisted it"
+                );
+            }));
+        }
+        for j in joins {
+            j.join().expect("writer");
+        }
+        let elapsed = t0.elapsed();
+        let snap = RaftMetaFile::open(&state).expect("reopen").snapshot();
+        for idx in 0..N {
+            assert_eq!(
+                snap.term_leaders.get(&(1000 + idx)),
+                Some(&(idx + 1)),
+                "burst update {idx} lost"
+            );
+        }
+        eprintln!(
+            "332r3: N={N} concurrent meta updates coalesced in {:?} (injected wave 400 ms; serialized would be >= {:?})",
+            elapsed,
+            Duration::from_millis(400 * N)
+        );
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "N={N} updates took {elapsed:?}; serialized waves would be >= {:?}, group commit must coalesce",
+            Duration::from_millis(400 * N)
+        );
     }
 
     /// Regression (c): `save_vote` on a current-thread

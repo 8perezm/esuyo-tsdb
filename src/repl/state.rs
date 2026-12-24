@@ -183,6 +183,15 @@ pub struct ReplicaInfo {
     pub last_seen_ms: u128,
 }
 
+/// File-stamp map of the last certified synchronous checkpoint
+/// (#332 round 4 scoped checkpoint, hardened round 5): path ->
+/// `(dev, ino, len, mtime_s, mtime_ns, ctime_s, ctime_ns)`. The
+/// `(dev, ino)` component catches same-length replacement files
+/// (generation publishes rename a new inode over the old path)
+/// even if their mtime is restored to the previous file's.
+pub(crate) type CheckpointStamps =
+    std::collections::HashMap<std::path::PathBuf, (u64, u64, u64, i64, u32, i64, u32)>;
+
 struct Inner {
     mode: ReplMode,
     role: Role,
@@ -376,6 +385,14 @@ pub struct ReplState {
     /// Last wall-clock ms a throttled checkpoint was claimed (see
     /// `claim_checkpoint_due`).
     last_checkpoint_ms: std::sync::atomic::AtomicU64,
+    /// File stamps `(len, mtime_s, mtime_ns, ctime_s, ctime_ns)` as
+    /// of the last successful synchronous `checkpoint_applied`
+    /// (#332 round 4 scoped checkpoint): the next checkpoint stats
+    /// the tree and only re-checksums/re-syncs files whose stamp
+    /// changed, instead of sweeping the whole tree per positional
+    /// commit. Taken out (emptied) while a checkpoint runs, so a
+    /// concurrent checkpoint sees an empty map and sweeps fully.
+    checkpoint_stamps: Mutex<CheckpointStamps>,
     /// A detached throttled checkpoint is currently running for
     /// this state (see `Engine::spawn_throttled_checkpoint`); a
     /// claim while set lapses instead of stacking syncs.
@@ -534,6 +551,7 @@ impl ReplState {
             persisted_seal_synced_mirror: Default::default(),
             poison_mirror: Default::default(),
             last_checkpoint_ms: Default::default(),
+            checkpoint_stamps: Default::default(),
             checkpoint_in_flight: Default::default(),
             last_checkpoint_seq: Default::default(),
             pipeline_submit_lock: parking_lot::Mutex::new(()),
@@ -1486,6 +1504,15 @@ impl ReplState {
             .store(0, std::sync::atomic::Ordering::Relaxed);
         self.persisted_seal_synced_mirror
             .store(0, std::sync::atomic::Ordering::Relaxed);
+        // The discarded tree's checkpoint stamps describe files
+        // that no longer exist (or new files reusing old paths):
+        // drop them so the next checkpoint certifies the new
+        // tree from scratch instead of trusting stale stamps
+        // (#332 round 5).
+        match self.checkpoint_stamps.lock() {
+            Ok(mut m) => m.clear(),
+            Err(p) => p.into_inner().clear(),
+        }
     }
 
     /// Up to which record the data was already on disk at startup.
@@ -2109,6 +2136,29 @@ impl ReplState {
         self.last_checkpoint_seq
             .store(applied, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// Take the file-stamp map of the last certified synchronous
+    /// checkpoint (#332 round 4 scoped checkpoint), leaving it
+    /// empty while the taker works; store the new map back with
+    /// [`Self::store_checkpoint_stamps`] on success (or the taken
+    /// map back on failure, so the retry redoes the work).
+    pub(crate) fn take_checkpoint_stamps(&self) -> CheckpointStamps {
+        let mut g = match self.checkpoint_stamps.lock() {
+            Ok(m) => m,
+            Err(p) => p.into_inner(),
+        };
+        std::mem::take(&mut *g)
+    }
+
+    /// Store the file-stamp map of a completed scoped checkpoint
+    /// (see [`Self::take_checkpoint_stamps`]).
+    pub(crate) fn store_checkpoint_stamps(&self, m: CheckpointStamps) {
+        let mut g = match self.checkpoint_stamps.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *g = m;
     }
 
     /// Begin a pipeline barrier: take the submit lock, then wait

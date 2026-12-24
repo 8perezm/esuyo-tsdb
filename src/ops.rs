@@ -6114,6 +6114,29 @@ pub fn restore_backup_until_allow_corrupt(
                 OpsError::Invalid(format!("pitr: archived WAL seq {seq} does not apply: {e}"))
             })?;
         }
+        // #332 round 5: replaying SealPartition/VacuumPartition only
+        // SCHEDULES the background job; it may still be building or
+        // publishing when this loop ends. Dropping the engine and
+        // deleting the scaffolding (wal/.repl_state) while that
+        // publish is in flight lets the generation flip land
+        // mid-teardown/verify, producing a torn restored tree
+        // (.layout vs live generation mismatch — the text_var_360
+        // PITR failures). Settle every replay-scheduled job first,
+        // and fail the restore if any of them failed: certifying a
+        // tree whose seal never published would silently diverge
+        // from the WAL position it claims.
+        crate::bg_seal::wait_all_settled(dest);
+        crate::bg_vacuum::wait_all_settled(dest);
+        if let Some(e) = crate::bg_seal::settled_error(dest) {
+            return Err(corrupt(format!(
+                "point-in-time recovery: background seal failed during replay: {e}"
+            )));
+        }
+        if let Some(e) = crate::bg_vacuum::settled_error(dest) {
+            return Err(corrupt(format!(
+                "point-in-time recovery: background vacuum failed during replay: {e}"
+            )));
+        }
         drop(engine);
         drop(state);
         // Leave a plain data tree (like an offline restore): the

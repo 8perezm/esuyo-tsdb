@@ -1049,6 +1049,26 @@ fn settled_ok(signal: &DoneSignal) -> bool {
     done.done && done.error.is_none()
 }
 
+/// Recorded error of the newest settled-failed seal under `root`,
+/// if any (#332 round 5: PITR restore waits for settles, then
+/// refuses to certify a tree whose replay-scheduled seal failed).
+pub fn settled_error(root: &Path) -> Option<String> {
+    let state = coord().state.lock().expect("bg-seal state");
+    for ((_, _), s) in state
+        .slots
+        .iter()
+        .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+    {
+        let done = s.done.0.lock().expect("bg-seal done");
+        if done.done {
+            if let Some((kind, msg)) = &done.error {
+                return Some(format!("{kind:?}: {msg}"));
+            }
+        }
+    }
+    None
+}
+
 /// Wait until `signal` settles (the worker always marks it — including
 /// on failure and on a caught panic), in bounded slices so a `check`
 /// closure (cancellation) is honoured between wakes. Returns the

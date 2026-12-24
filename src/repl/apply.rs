@@ -2085,7 +2085,7 @@ impl crate::Engine {
             if c.tables
                 .iter()
                 .any(|t| !t.deletes.is_empty() || !t.updates.is_empty()));
-        if !is_vacuum_record
+        let need_checkpoint = !is_vacuum_record
             && (removes_a_table_name(&record.kind)
                 || matches!(
                     &record.kind,
@@ -2095,8 +2095,14 @@ impl crate::Engine {
                 )
                 || txdml_positional
                 || !delete_markers.is_empty()
-                || vacuumed)
-        {
+                || vacuumed);
+        // #332 round 4: the checkpoint stays SYNCHRONOUS per
+        // positional entry (round-3 time-window coalescing broke
+        // snapshot/replay fidelity deterministically — see report);
+        // its cost is scoped to files dirtied since the last
+        // certified seq (see `checkpoint_applied`), which is where
+        // the per-entry O(tree) sweep/sync park came from.
+        if need_checkpoint {
             self.checkpoint_applied()?;
         }
         // Release each applied chunked-DELETE staging anchor only now
@@ -2105,10 +2111,12 @@ impl crate::Engine {
         // persist stops a concurrent checkpoint from writing an
         // applied_seq ahead of those floors).
         let mut unblocked_markers = false;
-        for txid in delete_markers {
-            if self.peek_delete_staging(txid).is_some() {
-                self.finish_delete_staging(txid);
-                unblocked_markers = true;
+        if need_checkpoint {
+            for txid in &delete_markers {
+                if self.peek_delete_staging(*txid).is_some() {
+                    self.finish_delete_staging(*txid);
+                    unblocked_markers = true;
+                }
             }
         }
         if unblocked_markers && !epoch_marker_fault_armed() {
@@ -2139,25 +2147,43 @@ impl crate::Engine {
             return Ok(());
         };
         if let Some(root) = self.root() {
-            // F3: refresh every partition's checksum sidecar BEFORE
-            // the sync + watermark below certify these bytes as the
-            // checkpointed state that recovery verifies against.
-            // Hold the seal-publish guard across the walk so a
-            // background publish/deferred cleanup cannot remove a
-            // generation directory mid-walk (the rename then fails
-            // with ENOENT and this synchronous checkpoint would
-            // fail-stop the node out of apply). Lock order matches
-            // snapshot creation (repl write lock, then this guard);
-            // publish paths never take the repl lock, so no cycle.
-            // The vanished-storage tolerance in
-            // `write_partition_checksums` covers publishers that
-            // already passed the guard (deferred cleanup runs lock
-            // free) and the detached periodic checkpoint.
+            // F3: refresh each DIRTY partition's checksum sidecar
+            // BEFORE the sync + watermark below certify these bytes
+            // as the checkpointed state that recovery verifies
+            // against. Scoped (#332 round 4): stat-diff the tree
+            // against the stamps of the last certified checkpoint
+            // and only re-checksum/re-sync files whose stamp
+            // changed (plus ancestor dirs of changed/deleted
+            // files) — the pre-round-4 form swept+synced the whole
+            // tree per positional commit, parking SM apply for
+            // seconds under io saturation (round-3 trace). The
+            // certification semantics are unchanged: every file
+            // that differs from the last certified state is synced
+            // and its partition's sidecar rewritten before
+            // `mark_synced` advances the watermark; unchanged
+            // files were already synced+checksummed by the
+            // checkpoint that stamped them. Hold the seal-publish
+            // guard across the walk so a background publish/
+            // deferred cleanup cannot remove a generation
+            // directory mid-walk. Lock order matches snapshot
+            // creation (repl write lock, then this guard).
+            #[cfg(unix)]
+            {
+                let saved = state.take_checkpoint_stamps();
+                match self.scoped_checkpoint_sync(root, &saved) {
+                    Ok(stamps) => state.store_checkpoint_stamps(stamps),
+                    Err(e) => {
+                        state.store_checkpoint_stamps(saved);
+                        return Err(e);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
             {
                 let _seal_pub = crate::cluster::seal_publish_guard();
                 crate::partition::write_all_partition_checksums(root)?;
+                sync_filesystem(root)?;
             }
-            sync_filesystem(root)?;
         }
         if epoch_marker_fault_armed() {
             // A crash before marker persistence must not let a later
@@ -2166,6 +2192,132 @@ impl crate::Engine {
             return Ok(());
         }
         state.mark_synced()
+    }
+
+    /// Scoped body of [`Self::checkpoint_applied`] (unix): stat-diff
+    /// the tree against `saved` stamps, rewrite sidecars of dirty
+    /// partitions, sync changed files + ancestor dirs of
+    /// changed/deleted paths, and return the new stamp map to
+    /// store. Errors propagate (caller restores `saved` stamps and
+    /// does not advance the watermark).
+    #[cfg(unix)]
+    fn scoped_checkpoint_sync(
+        &self,
+        root: &std::path::Path,
+        saved: &crate::repl::state::CheckpointStamps,
+    ) -> Result<crate::repl::state::CheckpointStamps> {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+        type Stamp = (u64, u64, u64, i64, u32, i64, u32);
+        fn stamp_of(p: &std::path::Path) -> Option<Stamp> {
+            let m = std::fs::metadata(p).ok()?;
+            Some((
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec() as u32,
+                m.ctime(),
+                m.ctime_nsec() as u32,
+            ))
+        }
+        let _seal_pub = crate::cluster::seal_publish_guard();
+        // Stat walk (metadata only; no reads, no fsyncs).
+        let root_meta = std::fs::symlink_metadata(root)?;
+        if !root_meta.is_dir() {
+            return Err(Error::Io(std::io::Error::new(
+                ErrorKind::NotADirectory,
+                format!("sync root {} is not a directory", root.display()),
+            )));
+        }
+        let mut now: std::collections::HashMap<std::path::PathBuf, Stamp> =
+            std::collections::HashMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries.flatten() {
+                let Ok(ty) = entry.file_type() else { continue };
+                let path = entry.path();
+                if ty.is_dir() {
+                    stack.push(path);
+                } else if ty.is_file() {
+                    if let Some(s) = stamp_of(&path) {
+                        now.insert(path, s);
+                    }
+                }
+            }
+        }
+        let changed: Vec<&std::path::PathBuf> = now
+            .iter()
+            .filter(|(p, s)| saved.get(*p) != Some(*s))
+            .map(|(p, _)| p)
+            .collect();
+        let deleted: Vec<&std::path::PathBuf> =
+            saved.keys().filter(|p| !now.contains_key(*p)).collect();
+        // Dirty partitions: `<root>/<date>/<table>` of changed files.
+        let mut dirty_parts: std::collections::BTreeSet<std::path::PathBuf> =
+            std::collections::BTreeSet::new();
+        for p in &changed {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let mut comps = rel.components();
+                if let (Some(d), Some(t)) = (comps.next(), comps.next()) {
+                    dirty_parts.insert(root.join(d.as_os_str()).join(t.as_os_str()));
+                }
+            }
+        }
+        let mut sync_files: Vec<std::path::PathBuf> =
+            changed.iter().map(|p| (*p).clone()).collect();
+        for part in &dirty_parts {
+            if let Some(sidecar) = crate::partition::write_partition_checksums_at(part)? {
+                // Stamp the sidecar as written below (post-write
+                // stat), and sync it with the changed set.
+                if let Some(s) = stamp_of(&sidecar) {
+                    now.insert(sidecar.clone(), s);
+                }
+                sync_files.push(sidecar);
+            }
+        }
+        for path in &sync_files {
+            match std::fs::OpenOptions::new().read(true).open(path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Sync ancestor dirs of changed/deleted paths, deepest first.
+        let mut dirs: std::collections::BTreeSet<std::path::PathBuf> =
+            std::collections::BTreeSet::new();
+        let mut add_ancestors = |p: &std::path::Path| {
+            let mut cur = p.parent();
+            while let Some(d) = cur {
+                dirs.insert(d.to_path_buf());
+                if d == root {
+                    break;
+                }
+                cur = d.parent();
+            }
+        };
+        for p in &sync_files {
+            add_ancestors(p);
+        }
+        for p in &deleted {
+            add_ancestors(p);
+        }
+        dirs.insert(root.to_path_buf());
+        let mut dirs: Vec<std::path::PathBuf> = dirs.into_iter().collect();
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for path in &dirs {
+            match std::fs::File::open(path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(now)
     }
 
     /// Throttled form of [`Self::checkpoint_applied`] for the leader
@@ -11263,6 +11415,288 @@ mod tests {
         let state = make_state(&root, "split-watermark");
         let engine = open_engine(&root, &state);
         assert_eq!(ids(&engine), ["1", "3"]);
+    }
+
+    /// #332 round 4: the synchronous apply checkpoint is scoped
+    /// to files dirtied since the last certified seq (stat-diff),
+    /// instead of sweeping+syncing the whole tree per positional
+    /// commit (round-3 time-window coalescing broke snapshot/
+    /// replay fidelity). A delete touching only t1 must rewrite
+    /// t1's `.checksums` sidecar and advance the synced floor,
+    /// while t2's sidecar (unchanged files) is NOT rewritten.
+    /// Chunked-delete marker staging finishes synchronously at
+    /// its checkpoint (no deferral). N = 2 partitions examined.
+    #[test]
+    fn apply_checkpoint_scoped_to_dirty_partitions() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-scoped-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine open"),
+        );
+        engine
+            .execute("CREATE TABLE t1 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create t1");
+        engine
+            .execute("CREATE TABLE t2 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create t2");
+        engine
+            .execute(
+                "INSERT INTO t1 VALUES \
+                 (1,'2026-12-11 10:00:00','AAA',1.5), \
+                 (2,'2026-12-11 10:00:01','BBB',2.5)",
+            )
+            .expect("insert t1");
+        engine
+            .execute(
+                "INSERT INTO t2 VALUES \
+                 (1,'2026-12-11 10:00:00','AAA',1.5), \
+                 (2,'2026-12-11 10:00:01','BBB',2.5)",
+            )
+            .expect("insert t2");
+        let synced_field = |engine_root: &std::path::Path| -> u64 {
+            let text =
+                std::fs::read_to_string(engine_root.join(".repl_state")).expect("read state file");
+            text.lines()
+                .find_map(|l| l.strip_prefix("synced_seq="))
+                .and_then(|v| v.trim().parse().ok())
+                .expect("synced_seq field")
+        };
+        let sidecar = |table: &str| -> (String, Option<(u64, i64, u32)>) {
+            let p = root.join("2026.12.11").join(table).join(".checksums");
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            let stamp = std::fs::metadata(&p).ok().map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                (m.len(), m.mtime(), m.mtime_nsec() as u32)
+            });
+            (text, stamp)
+        };
+        // Baseline: a positional delete on t2 certifies both
+        // partitions' then-current state.
+        engine
+            .execute("DELETE FROM t2 WHERE id = 2")
+            .expect("baseline delete t2");
+        let (t1_before, t1_stamp_before) = sidecar("t1");
+        let (t2_before, t2_stamp_before) = sidecar("t2");
+        assert!(
+            !t1_before.is_empty() && !t2_before.is_empty(),
+            "both sidecars must exist after baseline checkpoint"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Delete on t1 only: t1 sidecar rewritten + synced floor
+        // advances past the marker; t2 sidecar untouched.
+        engine
+            .execute("DELETE FROM t1 WHERE id = 2")
+            .expect("delete t1");
+        let seq = state.applied_seq();
+        let rec = state
+            .wal()
+            .expect("wal")
+            .read_at(seq)
+            .expect("read marker")
+            .expect("marker record");
+        let txid = match rec.kind {
+            RecordKind::DeleteCommitMarker { txid, .. } => txid,
+            other => panic!("expected marker at {seq}, got {other:?}"),
+        };
+        assert!(
+            engine.peek_delete_staging(txid).is_none(),
+            "marker staging must finish synchronously at its checkpoint (no deferral)"
+        );
+        assert_eq!(
+            synced_field(&root),
+            seq,
+            "synced floor must cover the delete"
+        );
+        let (t1_after, t1_stamp_after) = sidecar("t1");
+        let (t2_after, t2_stamp_after) = sidecar("t2");
+        // t1's sidecar must be REWRITTEN (stamp moves). Its
+        // content may legitimately be byte-identical: a positional
+        // delete can leave column bytes unchanged (tombstone-free
+        // size-stable rewrite), so only the stamp proves the
+        // rewrite happened.
+        let _ = t1_before;
+        let _ = &t1_after;
+        assert_ne!(
+            t1_stamp_after, t1_stamp_before,
+            "t1 sidecar must be rewritten (stamp must move)"
+        );
+        assert_eq!(t2_after, t2_before, "t2 sidecar content must be untouched");
+        assert_eq!(
+            t2_stamp_after, t2_stamp_before,
+            "t2 sidecar must NOT be rewritten by a t1-only checkpoint (scoped checkpoint)"
+        );
+        eprintln!("332r4: N=2 partitions examined (t1 rewritten, t2 untouched)");
+    }
+
+    /// #332 round 5: the scoped checkpoint must detect a file
+    /// REPLACED (new inode) with same-length content and restored
+    /// mtime — the advisor's check case for the `(dev, ino)` stamp
+    /// component. Generation publishes rename new files over old
+    /// paths; if the stamp missed the replacement, the partition
+    /// sidecar would keep certifying the OLD bytes' CRCs. Two
+    /// partitions are replaced; both sidecars must be rewritten
+    /// (CRC changes) by the next checkpoint. N=2 files examined.
+    #[test]
+    fn apply_checkpoint_detects_replaced_file_same_size_restored_mtime() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-replaced-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine open"),
+        );
+        for t in ["t1", "t2"] {
+            engine
+                .execute(&format!(
+                    "CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"
+                ))
+                .expect("create table");
+            engine
+                .execute(&format!(
+                    "INSERT INTO {t} VALUES \
+                     (1,'2026-12-11 10:00:00','AAA',1.5), \
+                     (2,'2026-12-11 10:00:01','BBB',2.5)"
+                ))
+                .expect("insert rows");
+        }
+        // Baseline checkpoint certifies the current files.
+        engine
+            .execute("DELETE FROM t2 WHERE id = 2")
+            .expect("baseline delete t2");
+        engine.checkpoint_applied().expect("baseline checkpoint");
+        let sidecar_text = |table: &str| -> String {
+            std::fs::read_to_string(root.join("2026.12.11").join(table).join(".checksums"))
+                .unwrap_or_default()
+        };
+        fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                } else if entry.file_name() == name {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        let mut replaced = 0usize;
+        for t in ["t1", "t2"] {
+            let before = sidecar_text(t);
+            assert!(!before.is_empty(), "sidecar must exist for {t}");
+            // First data line of the sidecar names a column file.
+            let colname = before
+                .lines()
+                .find(|l| !l.starts_with('#') && !l.is_empty())
+                .and_then(|l| l.split_whitespace().next())
+                .expect("column name in sidecar")
+                .to_string();
+            let part = root.join("2026.12.11").join(t);
+            let path = find_file(&part, &colname)
+                .unwrap_or_else(|| panic!("column file {colname} for {t}"));
+            let bytes = std::fs::read(&path).expect("read column file");
+            assert!(!bytes.is_empty(), "column file must be non-empty");
+            let (mtime_s, mtime_ns) = {
+                use std::os::unix::fs::MetadataExt;
+                let m = std::fs::metadata(&path).expect("metadata");
+                (m.mtime(), m.mtime_nsec())
+            };
+            let mut flipped = bytes.clone();
+            flipped[0] ^= 0xFF;
+            let tmp = path.with_extension("tmp-repl");
+            std::fs::write(&tmp, &flipped).expect("write replacement");
+            std::fs::rename(&tmp, &path).expect("rename replacement over original");
+            // Restore the ORIGINAL mtime (same size, same mtime:
+            // only dev/ino/ctime can tell this file apart).
+            let when = format!("@{mtime_s}.{mtime_ns:09}");
+            let st = std::process::Command::new("touch")
+                .args(["-d", &when])
+                .arg(&path)
+                .status()
+                .expect("run touch");
+            assert!(st.success(), "touch -d to restore mtime failed");
+            // Certify: the checkpoint must notice the replacement.
+            engine
+                .checkpoint_applied()
+                .expect("checkpoint after replace");
+            let after = sidecar_text(t);
+            assert_ne!(
+                after, before,
+                "sidecar for {t} must be rewritten after same-size replacement with restored mtime"
+            );
+            replaced += 1;
+        }
+        assert_eq!(replaced, 2, "both partitions replaced");
+        eprintln!("332r5: N=2 replaced files detected (same size, restored mtime)");
+    }
+
+    /// #332 round 5: `forget_synced` (data dir/log replaced) must
+    /// clear checkpoint stamps: they describe the discarded tree
+    /// and must never certify files in the replacement tree.
+    /// N=2 checks (stored map, then empty after forget).
+    #[test]
+    fn forget_synced_clears_checkpoint_stamps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "forget-stamps-test".to_string(),
+                initial_role: Some(Role::Replica),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let mut stamps: crate::repl::state::CheckpointStamps = std::collections::HashMap::new();
+        stamps.insert(
+            root.join("2026.12.11").join("t1").join("id"),
+            (0, 0, 0, 0, 0, 0, 0),
+        );
+        state.store_checkpoint_stamps(stamps);
+        state.forget_synced();
+        assert!(
+            state.take_checkpoint_stamps().is_empty(),
+            "forget_synced must clear checkpoint stamps"
+        );
+        eprintln!("332r5: N=2 stamp checks (cleared by forget_synced)");
     }
 
     #[test]
