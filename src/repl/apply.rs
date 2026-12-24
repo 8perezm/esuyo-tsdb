@@ -2225,7 +2225,21 @@ impl crate::Engine {
     /// is empty and certification is byte-for-byte the old path.
     fn refresh_sync_roots(&self, state: &crate::repl::ReplState) {
         if let Some(reg) = self.tier_registry() {
-            let roots: Vec<std::path::PathBuf> = reg.tiers().into_iter().map(|(_, p)| p).collect();
+            // #399: union with roots already registered on the state
+            // (e.g. via set_sync_roots) instead of replacing them.
+            // Replacing silently dropped a registered tier tree from
+            // the checkpoint walk, so checkpoint_applied fsynced and
+            // certified it without the #388 verify-before-certify
+            // the hot root received. Tier roots are fixed at open
+            // (persisted), so union cannot resurrect a deregistered
+            // tier in production; explicit set_sync_roots calls
+            // remain the way to clear a manual registration.
+            let mut roots = state.sync_roots_list();
+            for (_, p) in reg.tiers() {
+                if !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
             state.set_sync_roots(roots);
         }
     }
@@ -2684,8 +2698,21 @@ impl crate::Engine {
                         },
                     );
                 }
+                // #399: best-effort manifest certification skips
+                // partitions it cannot certify (and partitions
+                // already at the candidate lsn without a CRC pass),
+                // so gate the watermark on a verify-only pass over
+                // the hot root + every registered tier root: a
+                // corrupted recorded prefix certifies nothing this
+                // round (the next claim retries; the WAL owns the
+                // bytes above the old watermark meanwhile).
+                let mut verify_roots = vec![root.clone()];
+                verify_roots.extend(_clear.0.sync_roots_list());
+                let verified =
+                    crate::manifest_writer::verify_recorded_prefixes(&verify_roots).is_ok();
                 // #392 S5: certify only if the tier trees synced too.
-                if sync_filesystem(&root).is_ok() && _clear.0.sync_extra_roots().is_ok() {
+                if verified && sync_filesystem(&root).is_ok() && _clear.0.sync_extra_roots().is_ok()
+                {
                     let _ = _clear.0.mark_synced_to(upto);
                 }
             });
@@ -11816,6 +11843,307 @@ mod tests {
             .checkpoint_applied()
             .expect("checkpoint recovers once tier root is back");
         assert!(state.persisted_synced_seq() > synced_ok);
+    }
+
+    // ---- #399: checkpoint_applied must verify-before-certify
+    // tier-resident bytes (both certification records), not only the
+    // hot root. Each case corrupts one recorded byte of a tiered
+    // partition before the checkpoint and expects a refusal with the
+    // synced watermark and both certification records untouched.
+    fn tier399_open(
+        root: &std::path::Path,
+        tier: Option<&std::path::Path>,
+    ) -> (Arc<Engine>, Arc<ReplState>) {
+        use crate::repl::state::{ReplConfig, ReplMode};
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "tier-verify-399".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let tiers: Vec<(String, std::path::PathBuf)> = match tier {
+            Some(t) => vec![("cold".to_string(), t.to_path_buf())],
+            None => Vec::new(),
+        };
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    tiers,
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        (engine, state)
+    }
+
+    /// Baseline: create + insert + hot checkpoint, then move the
+    /// 2026.12.11 date to the cold tier (real MOVE) and checkpoint
+    /// once on the tier so stamps + both records live under the tier.
+    fn tier399_setup_tiered(
+        root: &std::path::Path,
+        tier: &std::path::Path,
+    ) -> (Arc<Engine>, Arc<ReplState>) {
+        let (engine, state) = tier399_open(root, Some(tier));
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5), \
+                 ('2026-12-11T10:00:01', 2.5)",
+            )
+            .expect("insert");
+        engine
+            .checkpoint_applied()
+            .expect("baseline hot checkpoint");
+        engine
+            .execute("MOVE PARTITION '2026-12-11' TO TIER cold")
+            .expect("move date to cold tier");
+        assert!(
+            tier.join("2026.12.11").join("trades").is_dir(),
+            "partition must be tier-resident after MOVE"
+        );
+        engine.checkpoint_applied().expect("tier checkpoint");
+        (engine, state)
+    }
+
+    fn tier399_find_col_file(part_root: &std::path::Path) -> std::path::PathBuf {
+        let sidecar = std::fs::read_to_string(part_root.join(".checksums")).expect("tier sidecar");
+        let colname = sidecar
+            .lines()
+            .find(|l| !l.starts_with('#') && !l.is_empty())
+            .and_then(|l| l.split_whitespace().next())
+            .expect("column name in tier sidecar")
+            .to_string();
+        fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find(&path, name) {
+                        return Some(found);
+                    }
+                } else if entry.file_name() == name {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        // The sidecar may already be deleted (manifest-only case):
+        // fall back to the first schema column file name.
+        find(part_root, &colname).unwrap_or_else(|| {
+            find(part_root, "ts")
+                .unwrap_or_else(|| panic!("column file {colname} under {part_root:?}"))
+        })
+    }
+
+    fn tier399_flip_first_byte(path: &std::path::Path) {
+        let mut bytes = std::fs::read(path).expect("read tier column");
+        assert!(!bytes.is_empty(), "column file must be non-empty");
+        bytes[0] ^= 0xFF;
+        std::fs::write(path, &bytes).expect("write corrupted column");
+    }
+
+    #[test]
+    fn checkpoint_applied_refuses_corrupt_tier_bytes_399() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = tier399_setup_tiered(&root, &tier);
+        let part = tier.join("2026.12.11").join("trades");
+        let synced_before = state.persisted_synced_seq();
+        assert!(synced_before > 0, "tier checkpoint must certify");
+        let sidecar_before = std::fs::read(part.join(".checksums")).expect("tier sidecar before");
+        let manifest_before = std::fs::read(part.join(".manifest")).expect("tier manifest before");
+        let victim = tier399_find_col_file(&part);
+        tier399_flip_first_byte(&victim);
+        let err = engine
+            .checkpoint_applied()
+            .expect_err("checkpoint must refuse corrupted tier-resident bytes (#399)");
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "expected #388/#399 checksum-mismatch refusal, got: {err}"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "refused checkpoint must not advance synced_seq"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".checksums")).expect("tier sidecar after"),
+            sidecar_before,
+            "refused checkpoint must leave tier sidecar untouched"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".manifest")).expect("tier manifest after"),
+            manifest_before,
+            "refused checkpoint must leave tier manifest untouched"
+        );
+        eprintln!("tier399: N=1 configured-tier corrupt byte refused");
+    }
+
+    #[test]
+    fn checkpoint_applied_refuses_corrupt_tier_bytes_399_manual_root() {
+        // The exact registration mechanism of the #399 report:
+        // partition moved under a tier root registered with
+        // set_sync_roots, bytes corrupted, then checkpoint_applied.
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = tier399_open(&root, None);
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5), \
+                 ('2026-12-11T10:00:01', 2.5)",
+            )
+            .expect("insert");
+        engine
+            .checkpoint_applied()
+            .expect("baseline hot checkpoint");
+        let synced_before = state.persisted_synced_seq();
+        assert!(synced_before > 0);
+        std::fs::rename(root.join("2026.12.11"), tier.join("2026.12.11"))
+            .expect("move date dir to tier root");
+        state.set_sync_roots(vec![tier.clone()]);
+        let part = tier.join("2026.12.11").join("trades");
+        let sidecar_before = std::fs::read(part.join(".checksums")).expect("tier sidecar before");
+        let manifest_before = std::fs::read(part.join(".manifest")).expect("tier manifest before");
+        let victim = tier399_find_col_file(&part);
+        tier399_flip_first_byte(&victim);
+        let err = engine
+            .checkpoint_applied()
+            .expect_err("checkpoint must refuse corrupted tier bytes under a manually registered sync root (#399)");
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "expected #388/#399 checksum-mismatch refusal, got: {err}"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "refused checkpoint must not advance synced_seq"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".checksums")).expect("tier sidecar after"),
+            sidecar_before,
+            "refused checkpoint must leave tier sidecar untouched"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".manifest")).expect("tier manifest after"),
+            manifest_before,
+            "refused checkpoint must leave tier manifest untouched"
+        );
+        eprintln!("tier399: N=1 manual-root corrupt byte refused");
+    }
+
+    #[test]
+    fn checkpoint_applied_refuses_corrupt_tier_sidecar_only_399() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = tier399_setup_tiered(&root, &tier);
+        let part = tier.join("2026.12.11").join("trades");
+        let synced_before = state.persisted_synced_seq();
+        let sidecar_before = std::fs::read(part.join(".checksums")).expect("tier sidecar before");
+        let victim = tier399_find_col_file(&part);
+        std::fs::remove_file(part.join(".manifest")).expect("drop tier manifest");
+        tier399_flip_first_byte(&victim);
+        let err = engine.checkpoint_applied().expect_err(
+            "checkpoint must refuse corrupted tier bytes on sidecar record alone (#399)",
+        );
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "expected #388/#399 checksum-mismatch refusal, got: {err}"
+        );
+        assert_eq!(state.persisted_synced_seq(), synced_before);
+        assert_eq!(
+            std::fs::read(part.join(".checksums")).expect("tier sidecar after"),
+            sidecar_before
+        );
+        assert!(
+            !part.join(".manifest").exists(),
+            "refused checkpoint must not publish a manifest over corrupt bytes"
+        );
+        eprintln!("tier399: N=1 sidecar-only corrupt byte refused");
+    }
+
+    #[test]
+    fn checkpoint_applied_refuses_corrupt_tier_manifest_only_399() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = tier399_setup_tiered(&root, &tier);
+        let part = tier.join("2026.12.11").join("trades");
+        let synced_before = state.persisted_synced_seq();
+        let manifest_before = std::fs::read(part.join(".manifest")).expect("tier manifest before");
+        let victim = tier399_find_col_file(&part);
+        std::fs::remove_file(part.join(".checksums")).expect("drop tier sidecar");
+        tier399_flip_first_byte(&victim);
+        let err = engine.checkpoint_applied().expect_err(
+            "checkpoint must refuse corrupted tier bytes on manifest record alone (#399)",
+        );
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "expected #388/#399 checksum-mismatch refusal, got: {err}"
+        );
+        assert_eq!(state.persisted_synced_seq(), synced_before);
+        assert_eq!(
+            std::fs::read(part.join(".manifest")).expect("tier manifest after"),
+            manifest_before
+        );
+        assert!(
+            !part.join(".checksums").exists(),
+            "refused checkpoint must not publish a sidecar over corrupt bytes"
+        );
+        eprintln!("tier399: N=1 manifest-only corrupt byte refused");
+    }
+
+    #[test]
+    fn sync_and_mark_synced_refuses_corrupt_tier_bytes_399() {
+        // Retention-sync certification (sync_and_mark_synced_to)
+        // fsyncs tier roots and advances synced_seq the same way;
+        // it must refuse over corrupted tier bytes too.
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = tier399_setup_tiered(&root, &tier);
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11T10:05:00', 9.5)")
+            .expect("append past tier checkpoint");
+        let synced_before = state.persisted_synced_seq();
+        let applied = state.applied_seq_now();
+        assert!(applied > synced_before, "append must be uncertified");
+        let part = tier.join("2026.12.11").join("trades");
+        let victim = tier399_find_col_file(&part);
+        tier399_flip_first_byte(&victim);
+        assert!(
+            !state.sync_and_mark_synced_to(applied),
+            "retention sync must refuse to certify corrupted tier bytes (#399)"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "refused retention sync must not advance synced_seq"
+        );
+        eprintln!("tier399: N=1 retention-sync corrupt byte refused");
     }
 
     /// #412/#397 Step 1b: a checkpoint sampled while a transaction is

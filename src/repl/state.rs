@@ -1222,10 +1222,10 @@ impl ReplState {
     }
 
     /// Sync the data tree and certify records up to `upto` as
-    /// data-synced (issue #234): refresh partition checksum
-    /// sidecars (best-effort, exactly like the detached periodic
-    /// checkpoint — a concurrent publish may vanish a generation
-    /// mid-walk), sync the whole tree, then
+    /// data-synced (issue #234): verify-before-certify every
+    /// recorded manifest/sidecar prefix under the hot root and
+    /// every registered tier root (#399 — on mismatch nothing is
+    /// certified and `false` is returned), sync the whole tree, then
     /// `mark_synced_to(upto)`, which persists the advanced
     /// watermarks. Records applied after `upto` stay uncertified
     /// even though their bytes may ride the same sync. Returns
@@ -1258,7 +1258,15 @@ impl ReplState {
         if self.root.as_os_str().is_empty() {
             // Memory-only certification, unless tier roots were
             // registered anyway: those are real trees and must be
-            // synced before certifying (failure certifies nothing).
+            // verified + synced before certifying (failure certifies
+            // nothing). #399: the verify covers the tier trees the
+            // same way the refresh path below covers hot + tier.
+            if refresh_sidecars {
+                let roots = self.sync_roots_list();
+                if crate::manifest_writer::verify_recorded_prefixes(&roots).is_err() {
+                    return false;
+                }
+            }
             if self.sync_extra_roots().is_err() {
                 return false;
             }
@@ -1266,40 +1274,20 @@ impl ReplState {
         }
         let root = self.root.clone();
         if refresh_sidecars {
-            // #397 Step 1b: certify per-partition manifests (which now
-            // also maintain each `.checksums` cache from the same CRC
-            // pass) instead of the whole-tree sidecar sweep. The
-            // candidate is capped exactly like `mark_synced_to(upto)`
-            // below: at most `upto`, below any open transaction
-            // (`durable`), and below the lowest pending seal publish.
-            let cand = upto
-                .min(self.durable_applied_seq())
-                .min(self.pending_seal_cap().unwrap_or(u64::MAX));
-            if let Ok(sym) = crate::manifest_writer::sample_sym_watermark(&root) {
-                let mut roots = vec![root.clone()];
-                roots.extend(self.sync_roots_list());
-                let term = self.term();
-                let has_pending = self.lowest_pending_seal_seq().is_some();
-                // No engine write lock is available on this path, so
-                // the writer certifies nothing (its rows-at-lsn proof
-                // needs the lock-sampled capture): the retention sync
-                // below still fsyncs the trees and advances the
-                // legacy watermark exactly as before Step 1b.
-                let _ = crate::manifest_writer::certify_all(
-                    &roots,
-                    &root,
-                    cand,
-                    term,
-                    has_pending,
-                    sym,
-                    crate::manifest_writer::CertifyMode::BestEffort,
-                    None,
-                    &|| crate::manifest_writer::LockSample::default(),
-                    &|table| match self.name_epoch(table) {
-                        Some((seq, id)) => (id, seq),
-                        None => (0, 0),
-                    },
-                );
+            // #397 Step 1b / #399: no engine write lock is available
+            // on this path, so the manifest writer cannot publish
+            // (its rows-at-lsn proof needs the lock-sampled capture;
+            // before #399 this branch certified nothing at all and
+            // still advanced the watermark). Verify-only gate
+            // instead: every partition under the hot root AND every
+            // registered tier root must still reproduce its recorded
+            // manifest/sidecar prefix CRCs. On any mismatch nothing
+            // is synced or certified (watermarks unchanged, callers
+            // keep clamping to the old floor and retry next round).
+            let mut roots = vec![root.clone()];
+            roots.extend(self.sync_roots_list());
+            if crate::manifest_writer::verify_recorded_prefixes(&roots).is_err() {
+                return false;
             }
         }
         if super::apply::sync_filesystem(&root).is_err() {

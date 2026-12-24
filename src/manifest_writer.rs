@@ -1224,3 +1224,145 @@ pub(crate) fn certify_all(
     }
     Ok(written)
 }
+
+/// Verify-before-certify gate for checkpoint paths that hold no
+/// engine repl write lock and therefore cannot publish manifests
+/// (retention sync in `ReplState::sync_and_mark_synced_to`, the
+/// detached throttled checkpoint): every partition under `roots`
+/// (hot + registered tier roots, #399) must still reproduce the
+/// prefix CRCs its manifest and/or `.checksums` sidecar recorded.
+/// Nothing is written. Any mismatch, malformed record, missing
+/// recorded file, or file that changed under the verify is an
+/// `Err` — the caller must not advance `synced_seq` this round
+/// (the WAL still owns the bytes; the next checkpoint retries).
+///
+/// Manifest records superseded by a generation/schema/layout
+/// change are skipped exactly as in [`certify_partition`] (the
+/// publish owns the new generation; its sidecar, written at the
+/// flip, is still verified). Vanished partitions (no readable
+/// `.schema`/storage) are skipped, as the certify walk tolerates
+/// them. Cost: one streaming read of each recorded prefix — the
+/// same bytes a sidecar refresh read before Step 1b, no writes.
+pub(crate) fn verify_recorded_prefixes(roots: &[PathBuf]) -> Result<usize> {
+    let mut verified = 0usize;
+    for root in roots {
+        let Ok(date_dirs) = fs::read_dir(root) else {
+            continue;
+        };
+        for date_entry in date_dirs.flatten() {
+            let date_path = date_entry.path();
+            if !date_path.is_dir() {
+                continue;
+            }
+            let Ok(table_dirs) = fs::read_dir(&date_path) else {
+                continue;
+            };
+            for table_entry in table_dirs.flatten() {
+                let part_root = table_entry.path();
+                if !part_root.is_dir() || !part_root.join(".schema").is_file() {
+                    continue;
+                }
+                let Some(cap) = capture(&part_root)? else {
+                    continue;
+                };
+                let prev_manifest = PartitionManifest::read_from(&part_root)?;
+                let manifest_applies = prev_manifest.as_ref().is_some_and(|p| {
+                    p.table == cap.table
+                        && p.date == cap.date
+                        && p.generation == cap.generation
+                        && p.schema_version == cap.schema_version
+                        && p.schema_crc == cap.schema_crc
+                        && p.layout == cap.layout
+                });
+                let prev_cols: std::collections::HashMap<String, (u64, u32)> = if manifest_applies {
+                    prev_manifest
+                        .as_ref()
+                        .map(|p| {
+                            p.columns
+                                .iter()
+                                .map(|c| (c.name.clone(), (c.len, c.crc)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let sidecar_recorded: std::collections::HashMap<String, (u64, u32)> =
+                    match fs::read(cap.storage.join(CHECKSUMS_FILE)) {
+                        Ok(bytes) => parse_checksums(&bytes)
+                            .map(|entries| {
+                                entries
+                                    .into_iter()
+                                    .map(|(n, len, crc)| (n, (len, crc)))
+                                    .collect()
+                            })
+                            .map_err(|detail| {
+                                Error::CorruptColumnFile(format!(
+                                    "{}: checksum sidecar corrupt: {detail} — refusing to certify partition bytes over a corrupt sidecar (#388/#399)",
+                                    cap.storage.display()
+                                ))
+                            })?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                        Err(e) => return Err(Error::Io(e)),
+                    };
+                for col in &cap.columns {
+                    let recorded_manifest = prev_cols.get(&col.col.name).copied();
+                    let recorded_sidecar = if col.sidecar_name.is_some() {
+                        sidecar_recorded.get(&col.col.name).copied()
+                    } else {
+                        None
+                    };
+                    let Some(identity) = col.identity else {
+                        if recorded_manifest.is_some() || recorded_sidecar.is_some() {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: column file recorded in manifest/sidecar is missing — refusing to certify its absence (#388/#399)",
+                                col.file.display()
+                            )));
+                        }
+                        continue;
+                    };
+                    match compute_column_crc(
+                        &col.file,
+                        identity,
+                        recorded_manifest,
+                        recorded_sidecar,
+                    ) {
+                        Ok(_) => {}
+                        Err(ColumnCrcError::Corrupt(msg)) => {
+                            return Err(Error::CorruptColumnFile(msg));
+                        }
+                        Err(ColumnCrcError::Skip(reason)) => {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{reason} — refusing to certify unverified partition bytes (#399)"
+                            )));
+                        }
+                    }
+                }
+                for overlay in [&cap.deleted, &cap.updated] {
+                    let Some(overlay) = overlay else { continue };
+                    if let Some(path) = &overlay.payload_path {
+                        let bytes = fs::read(path).map_err(|e| {
+                            Error::CorruptColumnFile(format!(
+                                "{}: overlay payload {} unreadable: {e} — refusing to certify (#399)",
+                                path.display(),
+                                overlay.overlay.txid
+                            ))
+                        })?;
+                        if bytes.len() as u64 != overlay.overlay.payload_len
+                            || crc32c_fast(&bytes) != overlay.overlay.payload_crc
+                        {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: overlay payload checksum mismatch (recorded len {} crc {:08x}) — refusing to certify (#399)",
+                                path.display(),
+                                overlay.overlay.payload_len,
+                                overlay.overlay.payload_crc
+                            )));
+                        }
+                    }
+                }
+                verified += 1;
+            }
+        }
+    }
+    Ok(verified)
+}
