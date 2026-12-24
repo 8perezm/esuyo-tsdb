@@ -33,7 +33,7 @@ dictionary-reference records inside that per-partition blob: while a
 partition column holds at most 16,384 distinct values, repeats are
 stored as 9-byte references to the first-occurrence literal (the local
 dictionary lives in the blob itself); past the threshold writers store
-literals only. No global dictionary is ever used for these columns. Disk format v9 (issue #397; version 8 is taken by another branch) adds the per-partition `.manifest` and per-table `<table>.durable` records. There is no backwards compatibility and no conversion: this
+literals only. No global dictionary is ever used for these columns. Disk format v9 adds the per-partition `.manifest` and per-table `<table>.durable` records. There is no backwards compatibility and no conversion: this
 build refuses any other marked format version with a clear error, so a
 v5 (or older) data directory must be recreated — stop every node,
 upgrade all binaries, and reload the data. Disk format v4 is the standalone

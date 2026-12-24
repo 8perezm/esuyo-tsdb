@@ -111,6 +111,13 @@ pub enum Error {
     #[error("corrupt column file: {0}")]
     CorruptColumnFile(String),
 
+    /// An atomic publish renamed the new bytes into place but the
+    /// follow-up directory fsync failed (#416): the publish may or may
+    /// not be durable — it is **not** a clean "not published" outcome.
+    /// Callers must re-read the target and retry idempotently.
+    #[error("uncertain atomic publish: {0}")]
+    UncertainPublish(String),
+
     /// SQL text could not be parsed.
     #[error("parse error: {0}")]
     Parse(String),

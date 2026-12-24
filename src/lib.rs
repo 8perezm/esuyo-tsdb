@@ -110,8 +110,8 @@ pub use decimal::Decimal;
 pub use delete_sched::advance_delete_sched_clock_ms;
 pub use error::{Error, Result};
 pub use manifest::{
-    ManifestColumn, ManifestOverlay, ManifestState, PartitionManifest, PartitionRemoval,
-    TableDurableRecord, PARTITION_MANIFEST_FILE,
+    ManifestColumn, ManifestColumnKind, ManifestOverlay, ManifestState, PartitionManifest,
+    PartitionRemoval, TableDurableRecord, PARTITION_MANIFEST_FILE,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use ops::set_backup_sync_fault;
