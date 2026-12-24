@@ -1491,11 +1491,19 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// are the local dictionary; past 16,384 distinct values writers emit
 /// literals only). Exact-version refusal as above; no migration.
 ///
+/// v8 (issues #390/#395) gives the shared symbol dictionary a
+/// per-entry CRC32C (format v3 in `crate::symbol`) so a same-length
+/// flip inside a symbol name is detected at open, by `verify-data`
+/// and by both backup paths. The dictionary file itself is migrated
+/// in place on the first writer open (legacy/v2 -> v3, indexes
+/// preserved, crash-safe rename); the version marker still refuses
+/// older directories outright, exactly as above.
+///
 /// v9 (issue #397 Step 1a) reserves the per-partition `.manifest` and
 /// per-table `<table>.durable` records (format/types only in 1a; the
-/// checkpoint writer and boot cut land in later steps). Version 8 is
-/// taken by another branch. Exact-version refusal as above; no
-/// migration — a v7-or-older marked directory is refused loudly.
+/// checkpoint writer and boot cut land in later steps). Exact-version
+/// refusal as above; no migration — a v8-or-older marked directory is
+/// refused loudly.
 pub const DISK_FORMAT_VERSION: u32 = 9;
 
 /// First token of the on-disk format marker line.

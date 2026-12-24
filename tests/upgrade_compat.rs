@@ -111,11 +111,13 @@ fn legacy_sym_file_migrates_and_accepts_multiline_values() {
         assert_eq!(db.symbol(SYMBOL_NULL), None);
     }
 
-    // The file on disk is now the v2 length-prefixed format.
+    // The file on disk is now the v3 length-prefixed CRC format
+    // (disk format v8, issue #390: legacy migration lands directly in
+    // the per-entry-CRC format instead of CRC-less v2).
     let bytes = fs::read(root.join("sym")).expect("read migrated sym");
     assert!(
-        bytes.starts_with(b"\xffESUYO-SYM\x02\x00"),
-        "sym migrated to v2 magic"
+        bytes.starts_with(b"\xffESUYO-SYM\x03\x00"),
+        "sym migrated to v3 CRC magic"
     );
 
     // Reopen: identical data, multi-line value round-trips.
@@ -201,9 +203,14 @@ fn current_disk_format_marker_roundtrips() {
     // materialized views (kinds 34-36); v5 length-prefixes the symbol
     // dictionary so TEXT values may contain newlines (issue #214);
     // v6 moves declared TEXT/VARCHAR columns out of the dictionary
-    // into per-partition offsets+blob storage (issue #226). An
-    // older binary refuses a directory written by this build (see the
-    // fence test below), and this build refuses older marked dirs.
+    // into per-partition offsets+blob storage (issue #226); v7 adds
+    // in-blob dictionary-reference text records (issue #226 round 2);
+    // v8 gives the dictionary per-entry CRC32C (format v3, issues
+    // #390/#395); v9 reserves the per-partition `.manifest` and
+    // per-table `<table>.durable` records (issue #397). An older
+    // binary refuses a directory written by this build (see the fence
+    // test below), and this build refuses older marked dirs (v7 and
+    // v8 alike — `older_disk_format_markers_are_refused`).
     assert_eq!(DISK_FORMAT_VERSION, 9);
 }
 

@@ -23,6 +23,19 @@ use esuyo_tsdb::{
     RecordKind, ReplConfig, ReplState, ResultColumn, Value,
 };
 
+/// A complete CRC-valid `.attrs` rendering (header + records + `#end`
+/// trailer), as every current writer emits (issues #390/#395: readers
+/// distrust trailer-less files).
+fn attrs_text(sorted_ts: bool, cluster: &str) -> String {
+    let mut s = format!(
+        "# esuyo-tsdb partition attributes v1\nsorted ts {}\ncluster {cluster}\n",
+        if sorted_ts { 1 } else { 0 }
+    );
+    let crc = esuyo_tsdb::ops::crc32c(s.as_bytes());
+    s.push_str(&format!("#end {crc:08x}\n"));
+    s
+}
+
 fn repl_engine(root: &std::path::Path, role: Role, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
     let rcfg = ReplConfig {
         node_id: node.to_string(),
@@ -233,11 +246,7 @@ fn seal_with_persisted_cluster_line_validates_and_seals() {
         // Simulate an offline conversion marking this partition
         // clustered by `sym` (its own persisted cluster line).
         let attrs = root.join("2026.12.11").join("plain").join(".attrs");
-        std::fs::write(
-            &attrs,
-            "# esuyo-tsdb partition attributes v1\nsorted ts 0\ncluster sym\n",
-        )
-        .expect("write .attrs");
+        std::fs::write(&attrs, attrs_text(false, "sym")).expect("write .attrs");
         // Seal that partition specifically: the empty epoch
         // partition every created table carries has no `.attrs`
         // line, so `SEAL TABLE plain` (all dates) still fails on
@@ -436,11 +445,7 @@ fn failed_close_partition_neither_logs_nor_bricks() {
         // Corrupt the persisted cluster line, then close must fail
         // pre-log (apply would otherwise seal by `nope` and fail).
         let attrs = root.join("2026.12.11").join("plain").join(".attrs");
-        std::fs::write(
-            &attrs,
-            "# esuyo-tsdb partition attributes v1\nsorted ts 1\ncluster nope\n",
-        )
-        .expect("write .attrs");
+        std::fs::write(&attrs, attrs_text(true, "nope")).expect("write .attrs");
         assert!(engine.close_partition("plain", date).is_err());
         wal_last = state.wal().expect("wal").last_seq();
     }
