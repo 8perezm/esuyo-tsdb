@@ -9637,6 +9637,208 @@ impl CopyHandler for EsuyoCopyHandler {
     }
 }
 
+/// How one piece of a multi-statement simple Query participates in
+/// the implicit-transaction segmentation (issue #378): a string with
+/// two or more statements runs as one implicit transaction block, as
+/// in PostgreSQL, divided by explicit BEGIN/COMMIT/ROLLBACK pieces.
+/// `Boundary` pieces are the statements the explicit-transaction
+/// machinery cannot hold, by explicit first-word list (DDL, COPY TO,
+/// EXPLAIN, SET ROLE, tier statements, …): inside an *implicit*
+/// segment they commit the segment first and then run in autocommit
+/// exactly as before this change (a documented deviation from
+/// PostgreSQL's transactional DDL — see `docs/PROTOCOL.md`); inside
+/// an *explicit* block they keep today's publish-first behaviour
+/// and no boundary is applied. Every other piece — including ones
+/// whose first word is not recognized at all — is `Normal` and runs
+/// inside the segment, so an execution error rolls the segment back
+/// (#385); syntax errors are caught earlier still, by the
+/// whole-string pre-parse in `do_query`.
+#[derive(Clone, Copy, PartialEq)]
+enum SimplePieceKind {
+    Normal,
+    Boundary,
+    Vacuum,
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+}
+
+/// The transaction segment a multi-statement simple Query is
+/// currently inside: nothing (autocommit), an implicit segment we
+/// opened for this string (committed at the string's end or at a
+/// dividing piece, rolled back on error), or an explicit block
+/// (opened by a BEGIN piece in this string, converted from an
+/// implicit segment by BEGIN, or already open when the string
+/// arrived — left open/aborted for the client to end, as in
+/// PostgreSQL).
+#[derive(Clone, Copy, PartialEq)]
+enum SimpleSeg {
+    None,
+    Implicit,
+    Explicit,
+}
+
+fn simple_piece_kind(sql: &str) -> SimplePieceKind {
+    match classify(sql) {
+        SessionCmd::Begin => SimplePieceKind::Begin,
+        SessionCmd::Commit => SimplePieceKind::Commit,
+        SessionCmd::Rollback => SimplePieceKind::Rollback,
+        SessionCmd::Savepoint(_)
+        | SessionCmd::ReleaseSavepoint(_)
+        | SessionCmd::RollbackToSavepoint(_) => SimplePieceKind::Savepoint,
+        SessionCmd::CopyOut(_) | SessionCmd::RoleSet(_) => SimplePieceKind::Boundary,
+        // COPY FROM in a multi-statement string is rejected before
+        // the loop (existing wire limitation); Boundary is defensive.
+        SessionCmd::CopyIn(_) => SimplePieceKind::Boundary,
+        SessionCmd::Set(_)
+        | SessionCmd::SetLocal(_)
+        | SessionCmd::Reset(_)
+        | SessionCmd::Show(_)
+        | SessionCmd::ShowAll
+        | SessionCmd::LockTable { .. }
+        | SessionCmd::DiscardAll
+        | SessionCmd::DiscardOther(_)
+        | SessionCmd::Deallocate(_)
+        | SessionCmd::Declare { .. }
+        | SessionCmd::Fetch { .. }
+        | SessionCmd::Move { .. }
+        | SessionCmd::Close(_)
+        | SessionCmd::Listen(_)
+        | SessionCmd::Unlisten(_)
+        | SessionCmd::Notify { .. }
+        | SessionCmd::ListenBad(_)
+        | SessionCmd::CopyBad(..)
+        | SessionCmd::Unsupported(_) => SimplePieceKind::Normal,
+        SessionCmd::Other => {
+            let (word, _) = first_word(strip_leading_comments(sql));
+            match word.as_str() {
+                "VACUUM" => SimplePieceKind::Vacuum,
+                // The explicit boundary list: statements the
+                // explicit-transaction machinery cannot hold (the
+                // DDL/layout plan kinds plus EXPLAIN and the
+                // tier/verify admin forms the engine intercepts
+                // before its parser). `SET`/`SHOW` reach this arm
+                // only as SET TIER / SHOW TIERS. Everything else —
+                // known DML and unrecognized first words alike — is
+                // Normal: it runs inside the segment and any error
+                // (unsupported statement, plan failure) rolls the
+                // segment back instead of committing its prefix
+                // (#385). Syntax errors never reach here: the
+                // whole-string pre-parse in `do_query` rejects them
+                // before anything executes.
+                "CREATE" | "DROP" | "ALTER" | "REFRESH" | "SEAL" | "COMPRESS" | "BACKUP"
+                | "EXPLAIN" | "ANALYZE" | "CLUSTER" | "REINDEX" | "GRANT" | "REVOKE"
+                | "COMMENT" | "CALL" | "DO" | "CHECKPOINT" | "VERIFY" | "MOVE" | "SET" | "SHOW" => {
+                    SimplePieceKind::Boundary
+                }
+                _ => SimplePieceKind::Normal,
+            }
+        }
+    }
+}
+
+/// Open an implicit segment for this simple Query string: the same
+/// session bookkeeping as the BEGIN arm (parameter snapshot for
+/// transactional SET, savepoint/local state cleared), then the
+/// engine staging buffer. No wire response is produced for the
+/// implicit open itself.
+fn implicit_tx_begin(inner: &Arc<ServerInner>, session: &Arc<std::sync::Mutex<SessionState>>) {
+    let sid = {
+        let mut guard = lock_session(session);
+        guard.tx_params_snapshot = Some(guard.params.clone());
+        guard.savepoint_params.clear();
+        guard.tx_local_params.clear();
+        guard.tx_local_saved.clear();
+        guard.wrote_in_tx = false;
+        guard.seq_session_id
+    };
+    inner.engine.explicit_tx_begin(sid);
+}
+
+/// Commit an implicit segment through the same atomic publish as
+/// COMMIT, with the COMMIT arm's session cleanup. On failure the
+/// staged rows are already discarded by the failed publish (the
+/// engine ends the block either way), so the session parameters
+/// restore to the segment snapshot exactly as a rollback would.
+async fn implicit_tx_commit<C>(
+    inner: &Arc<ServerInner>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    client: &mut C,
+) -> Result<(), ErrorInfo>
+where
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::PortalStore: PortalStore,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    drop_cursors_at_commit(session);
+    let sid = lock_session(session).seq_session_id;
+    let timeout_ms = resolve_statement_timeout(inner, session);
+    let arming = arm_query_cancel(client, timeout_ms).await;
+    let tok = arming.token.clone();
+    let engine = inner.engine.clone();
+    let outcome = spawn_engine_blocking(true, move || {
+        engine.explicit_tx_commit(sid, Some(tok.as_ref()))
+    })
+    .await;
+    arming.abort();
+    lock_session(session).wrote_in_tx = false;
+    match outcome {
+        Ok(Ok(_)) => {
+            end_tx_params(session, false);
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            drop_all_cursors(session);
+            end_tx_params(session, true);
+            Err(map_engine_error(&e))
+        }
+        Err(_) => {
+            drop_all_cursors(session);
+            end_tx_params(session, true);
+            Err(err_info(
+                "XX000",
+                "internal error during COMMIT".to_string(),
+            ))
+        }
+    }
+}
+
+/// Roll back an implicit segment (statement error or a piece that
+/// cannot run inside the implicit block): staged rows are discarded
+/// invisibly, session parameters restore, cursors die, and any
+/// publish-first effects a piece inside the segment nevertheless
+/// applied are reported in a WARNING exactly as the ROLLBACK arm
+/// reports them for an explicit block.
+async fn implicit_tx_rollback<C>(
+    inner: &Arc<ServerInner>,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+    client: &mut C,
+) where
+    C: Sink<PgWireBackendMessage> + Unpin,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    drop_all_cursors(session);
+    let sid = lock_session(session).seq_session_id;
+    let effects = inner.engine.explicit_tx_rollback(sid);
+    lock_session(session).wrote_in_tx = false;
+    end_tx_params(session, true);
+    if !effects.is_empty() {
+        send_notice(
+            client,
+            "01000",
+            &format!(
+                "ROLLBACK discarded all staged changes. The following \
+                 changes remain applied and were NOT rolled back: {}",
+                effects.join("; ")
+            ),
+        )
+        .await;
+    }
+}
+
 #[async_trait]
 impl SimpleQueryHandler for Backend {
     /// Replicate pgwire's `_on_query` (which runs `do_query` and
@@ -9741,7 +9943,20 @@ impl SimpleQueryHandler for Backend {
                             client
                                 .feed(PgWireBackendMessage::ErrorResponse((*e).into()))
                                 .await?;
-                            transaction_status = transaction_status.to_error_state();
+                            // PostgreSQL reports the aborted state
+                            // ('E') only while a transaction block is
+                            // open; an error that ended an autocommit
+                            // statement or an implicit simple-Query
+                            // segment (rolled back inside `do_query`)
+                            // reports idle ('I') — the engine state at
+                            // response time decides (issue #378).
+                            let session = session_state(client, &self.inner.engine);
+                            let sid = lock_session(&session).seq_session_id;
+                            transaction_status = if self.inner.engine.explicit_tx_is_active(sid) {
+                                transaction_status.to_error_state()
+                            } else {
+                                transaction_status.to_idle_state()
+                            };
                         }
                         Response::CopyIn(result) => {
                             pgwire::api::copy::send_copy_in_response(client, result).await?;
@@ -9826,14 +10041,299 @@ impl SimpleQueryHandler for Backend {
                     .to_string(),
             )))]);
         }
+        // A string holding two or more statements runs as one
+        // implicit transaction block, as in PostgreSQL (issue #378):
+        // an implicit segment commits at the end of the string or at
+        // a dividing COMMIT/ROLLBACK piece, is rolled back whole on
+        // any error inside it, and a BEGIN piece converts it into an
+        // explicit block (rows staged before that BEGIN belong to the
+        // block). A single-statement string takes exactly the
+        // autocommit path below, untouched. Measured against
+        // PostgreSQL 18.7 (`sq378.py` cases C1-C22): the segment
+        // rules, the SAVEPOINT refusal inside an implicit segment
+        // (25P01) and the VACUUM refusal (25001) all match; the only
+        // divergence kept is implicit segments ending at a `Boundary`
+        // piece (see `SimplePieceKind`).
+        let multi = pieces.len() > 1;
+        let session = session_state(client, &self.inner.engine);
+        let mut seg = if multi
+            && self
+                .inner
+                .engine
+                .explicit_tx_is_active(lock_session(&session).seq_session_id)
+        {
+            SimpleSeg::Explicit
+        } else {
+            SimpleSeg::None
+        };
+        // PostgreSQL parses the whole Query string before executing
+        // any of it (#385): a syntax error anywhere in the string
+        // runs nothing. Pre-parse every engine (`Other`) piece with
+        // the same parser execution will use (`Engine::parse_one`)
+        // and reject the string up front on the first parse failure.
+        // Session pieces (SET/BEGIN/…) are classified and validated
+        // in this layer; the tier/verify admin forms the engine
+        // intercepts before its parser are validated with the tier
+        // parser instead. Inside an already-open explicit block the
+        // refusal also marks the block aborted, as a statement
+        // error there does in PostgreSQL.
+        if multi {
+            for piece in &pieces {
+                if !matches!(classify(piece), SessionCmd::Other) {
+                    continue;
+                }
+                let (word, rest) = first_word(strip_leading_comments(piece));
+                let (word2, _) = first_word(rest.trim_start());
+                // Forms the engine intercepts before its parser
+                // (`try_role_statement` on the raw SQL: CREATE/ALTER/
+                // DROP ROLE|USER|SEQUENCE, ALTER DEFAULT PRIVILEGES,
+                // GRANT/REVOKE, ALTER … OWNER TO) are validated by
+                // their own lexer at execution; `parse_one` would
+                // reject spellings execution accepts (CREATE ROLE …
+                // LOGIN), breaking batches that work today.
+                let intercepted = matches!(
+                    (word.as_str(), word2.as_str()),
+                    ("CREATE" | "ALTER" | "DROP", "ROLE" | "USER" | "SEQUENCE")
+                        | ("ALTER", "DEFAULT")
+                        | ("GRANT" | "REVOKE", _)
+                ) || (word == "ALTER"
+                    && matches!(word2.as_str(), "TABLE" | "VIEW" | "SEQUENCE" | "FUNCTION")
+                    && piece
+                        .to_ascii_uppercase()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|w| w[0] == "OWNER" && w[1] == "TO"));
+                if intercepted {
+                    continue;
+                }
+                let parse_err = match word.as_str() {
+                    // Intercepted before the parser at execution
+                    // (`try_tier_statement`): validate with the
+                    // tier parser, whose errors are the execution
+                    // errors for these forms.
+                    "MOVE" | "SET" | "SHOW" => match crate::tiering::parse_tier_statement(piece) {
+                        Some(Err(e)) => Some(e),
+                        _ => None,
+                    },
+                    // `VERIFY TABLE <name>` is intercepted whole by
+                    // the engine before its parser; its only syntax
+                    // is the name token, checked at execution.
+                    "VERIFY" => None,
+                    _ => self.inner.engine.parse_one(piece).err(),
+                };
+                if let Some(e) = parse_err {
+                    let sid = lock_session(&session).seq_session_id;
+                    if self.inner.engine.explicit_tx_is_active(sid) {
+                        self.inner.engine.explicit_tx_mark_aborted(sid);
+                    }
+                    return Ok(vec![Response::Error(Box::new(map_engine_error(&e)))]);
+                }
+            }
+        }
         let mut responses = Vec::new();
-        for piece in pieces {
-            clear_aborted_for_rollback_to(client, &piece);
-            let resp = handle_sql(&self.inner, client, &piece, None, None).await;
-            let is_error = matches!(resp, Response::Error(_));
-            responses.push(resp);
-            if is_error {
-                break;
+        for piece in &pieces {
+            clear_aborted_for_rollback_to(client, piece);
+            if !multi {
+                let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                let is_error = matches!(resp, Response::Error(_));
+                responses.push(resp);
+                if is_error {
+                    break;
+                }
+                continue;
+            }
+            match simple_piece_kind(piece) {
+                SimplePieceKind::Begin => {
+                    if seg == SimpleSeg::Implicit {
+                        // PostgreSQL: BEGIN inside the implicit block
+                        // converts it into the explicit block instead
+                        // of committing the rows staged so far (they
+                        // roll back with the block if it later
+                        // aborts). The session snapshot, engine
+                        // staging buffer and GUC/role captures are
+                        // already in place from the implicit open.
+                        seg = SimpleSeg::Explicit;
+                        responses.push(Response::TransactionStart(Tag::new("BEGIN")));
+                        continue;
+                    }
+                    let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let is_error = matches!(resp, Response::Error(_));
+                    responses.push(resp);
+                    if is_error {
+                        break;
+                    }
+                    seg = SimpleSeg::Explicit;
+                }
+                SimplePieceKind::Commit => {
+                    let was_implicit = seg == SimpleSeg::Implicit;
+                    // For an implicit segment the COMMIT arm finds the
+                    // engine block open (ours) and publishes it; for
+                    // explicit/None it keeps its existing behaviour
+                    // (publish, or the no-transaction notice).
+                    let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let is_error = matches!(resp, Response::Error(_));
+                    responses.push(resp);
+                    if was_implicit {
+                        seg = SimpleSeg::None;
+                        if is_error {
+                            // The failed publish already discarded the
+                            // staged rows and ended the block; restore
+                            // the session snapshot now (an implicit
+                            // segment has no later ROLLBACK piece to
+                            // do it, unlike an explicit block).
+                            end_tx_params(&session, true);
+                            lock_session(&session).wrote_in_tx = false;
+                        }
+                    } else if seg == SimpleSeg::Explicit {
+                        seg = SimpleSeg::None;
+                    }
+                    if is_error {
+                        break;
+                    }
+                }
+                SimplePieceKind::Rollback => {
+                    // Discards an implicit segment's staged rows (or
+                    // ends an explicit block) through the existing
+                    // arm; the next piece starts a fresh segment.
+                    let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let is_error = matches!(resp, Response::Error(_));
+                    responses.push(resp);
+                    seg = SimpleSeg::None;
+                    if is_error {
+                        break;
+                    }
+                }
+                SimplePieceKind::Savepoint => {
+                    if seg == SimpleSeg::Implicit {
+                        // PostgreSQL refuses savepoints inside the
+                        // implicit block (25P01) and the refusal
+                        // aborts the whole implicit segment.
+                        implicit_tx_rollback(&self.inner, &session, client).await;
+                        seg = SimpleSeg::None;
+                        let what = match classify(piece) {
+                            SessionCmd::ReleaseSavepoint(_) => "RELEASE SAVEPOINT",
+                            SessionCmd::RollbackToSavepoint(_) => "ROLLBACK TO SAVEPOINT",
+                            _ => "SAVEPOINT",
+                        };
+                        responses.push(Response::Error(Box::new(err_info(
+                            "25P01",
+                            format!("{what} can only be used in transaction blocks"),
+                        ))));
+                        break;
+                    }
+                    let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let is_error = matches!(resp, Response::Error(_));
+                    responses.push(resp);
+                    if is_error {
+                        break;
+                    }
+                }
+                SimplePieceKind::Boundary => {
+                    if seg == SimpleSeg::Implicit {
+                        seg = SimpleSeg::None;
+                        if let Err(info) = implicit_tx_commit(&self.inner, &session, client).await {
+                            responses.push(Response::Error(Box::new(info)));
+                            break;
+                        }
+                    }
+                    // Explicit segments keep today's behaviour (the
+                    // engine publish-firsts inside the block); no
+                    // segment is open after an implicit commit.
+                    let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let is_error = matches!(resp, Response::Error(_));
+                    responses.push(resp);
+                    if is_error {
+                        break;
+                    }
+                }
+                SimplePieceKind::Vacuum => {
+                    if seg == SimpleSeg::Explicit {
+                        // Inside an explicit block VACUUM keeps the
+                        // existing publish-first + WARNING behaviour.
+                        let resp = handle_sql(&self.inner, client, piece, None, None).await;
+                        let is_error = matches!(resp, Response::Error(_));
+                        responses.push(resp);
+                        if is_error {
+                            break;
+                        }
+                    } else {
+                        // PostgreSQL: VACUUM cannot run inside a
+                        // transaction block — an implicit segment is
+                        // one, so the refusal aborts the segment.
+                        if seg == SimpleSeg::Implicit {
+                            implicit_tx_rollback(&self.inner, &session, client).await;
+                            seg = SimpleSeg::None;
+                        }
+                        responses.push(Response::Error(Box::new(err_info(
+                            "25001",
+                            "VACUUM cannot run inside a transaction block".to_string(),
+                        ))));
+                        break;
+                    }
+                }
+                SimplePieceKind::Normal => {
+                    if seg == SimpleSeg::None {
+                        implicit_tx_begin(&self.inner, &session);
+                        seg = SimpleSeg::Implicit;
+                    }
+                    // Staged bytes already in this implicit segment:
+                    // a `53200` from this piece against a non-empty
+                    // segment is the cumulative staged-bytes bound
+                    // (#386), which autocommit never had (it bound
+                    // each statement individually). Flush the chunk
+                    // staged so far as its own commit and retry the
+                    // piece once in a fresh segment, so a batch that
+                    // succeeded statement-by-statement on main still
+                    // succeeds here; only a later failure then leaves
+                    // the flushed chunk committed (documented
+                    // deviation for over-limit implicit batches).
+                    let was_implicit = seg == SimpleSeg::Implicit;
+                    let bytes_before = if was_implicit {
+                        self.inner
+                            .engine
+                            .explicit_tx_buffer_bytes(lock_session(&session).seq_session_id)
+                    } else {
+                        0
+                    };
+                    let mut resp = handle_sql(&self.inner, client, piece, None, None).await;
+                    let over_limit = bytes_before > 0
+                        && matches!(&resp, Response::Error(e) if e.code == "53200");
+                    if over_limit {
+                        seg = SimpleSeg::None;
+                        match implicit_tx_commit(&self.inner, &session, client).await {
+                            Ok(()) => {
+                                implicit_tx_begin(&self.inner, &session);
+                                seg = SimpleSeg::Implicit;
+                                resp = handle_sql(&self.inner, client, piece, None, None).await;
+                            }
+                            Err(info) => {
+                                responses.push(Response::Error(Box::new(info)));
+                                break;
+                            }
+                        }
+                    }
+                    let is_error = matches!(resp, Response::Error(_));
+                    responses.push(resp);
+                    if is_error {
+                        if seg == SimpleSeg::Implicit {
+                            implicit_tx_rollback(&self.inner, &session, client).await;
+                            seg = SimpleSeg::None;
+                        }
+                        // An explicit segment stays open and aborted
+                        // for the client's COMMIT/ROLLBACK, as today.
+                        break;
+                    }
+                }
+            }
+        }
+        if multi && seg == SimpleSeg::Implicit {
+            // End of the string commits the implicit segment. A
+            // failed publish (e.g. a deferred key conflict) surfaces
+            // as the string's error after the statement responses,
+            // exactly like a failed COMMIT piece.
+            if let Err(info) = implicit_tx_commit(&self.inner, &session, client).await {
+                responses.push(Response::Error(Box::new(info)));
             }
         }
         if responses.is_empty() {
