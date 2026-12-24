@@ -2692,6 +2692,10 @@ impl Table {
         // Cut EVERY planned file even when one cut/sync fails: the
         // lengths must move together or the partition is torn.
         // Report the first failure after the last attempt.
+        // #388: track real shrinkage so a successful cut can
+        // rewrite an existing sidecar under this operation's own
+        // provenance (see `write_partition_checksums_trusted`).
+        let shrank_any = cuts.iter().any(|c| c.actual > c.desired);
         let mut cut_err: Option<Error> = None;
         for cut in &cuts {
             let step: Result<()> = (|| {
@@ -2720,7 +2724,12 @@ impl Table {
             }
         }
         match cut_err {
-            None => Ok(()),
+            None => {
+                if shrank_any && storage.join(crate::partition::CHECKSUMS_FILE).exists() {
+                    crate::partition::write_partition_checksums_trusted(&storage, &self.schema)?;
+                }
+                Ok(())
+            }
             Some(e) => Err(e),
         }
     }
