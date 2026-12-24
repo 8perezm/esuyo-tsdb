@@ -1793,13 +1793,11 @@ fn main() -> ExitCode {
     // Periodic heap trim (#335): glibc keeps freed transient peaks
     // (seals, DELETEs, query materialisations) in anonymous RSS.
     // A `malloc_trim(0)` every 10 s hands the free heap top back to
-    // the OS; on the #335 constant-volume harness this keeps
-    // anonymous RSS clearly below the untrimmed server at no
-    // measured throughput cost (see docs/OPERATIONS.md §5). The
-    // thread only sleeps and trims; it never touches engine state.
-    // Capping arenas with mallopt was measured too and rejected: it
-    // serialises allocation across worker threads and slowed the
-    // query paths badly in ABBA cells.
+    // the OS. It lowers the retained level, not the growth rate
+    // (#335; see docs/OPERATIONS.md §5). The thread only sleeps and
+    // trims; it never touches engine state. An arena cap
+    // (`MALLOC_ARENA_MAX=2`) was measured and rejected: queries
+    // were much slower.
     #[cfg(target_os = "linux")]
     {
         std::thread::spawn(|| loop {

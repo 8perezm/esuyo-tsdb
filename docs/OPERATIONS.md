@@ -1256,19 +1256,21 @@ silently skipped.
 
 Arena retention is real: glibc keeps a heap of freed pages per
 concurrently allocating thread, so anonymous RSS can stay well
-above the live working set after a peak — on the constant-volume
-#335 harness most of the post-seal anonymous growth was free pages
+above the live working set after a peak — in constant-volume
+tests most of the post-seal anonymous growth was free pages
 stranded in arenas while live data stayed flat. To counter that,
 `esuyo-server` and `esuyo-gateway` run a small housekeeping thread
 on Linux that calls `malloc_trim(0)` every 10 seconds, handing the
-free heap top back to the OS; on that harness the trimmed server sat
-clearly below the untrimmed one in anonymous RSS. Column-file
+free heap top back to the OS; in those tests the trimmed server sat
+below the untrimmed one in anonymous RSS. This lowers the retained
+level only: anonymous RSS can still grow under a steady load, so keep
+monitoring it. Column-file
 pages are file-backed (mmap), count in RSS but are reclaimable,
 and are not part of this effect.
 
 Capping arenas (for example `MALLOC_ARENA_MAX=2`) also lowers
 retained RSS, but it serialises allocation across the many
-concurrently running threads: in the #335 ABBA speed cells the
+concurrently running threads: in speed tests the
 capped build was far slower on the query paths, so no cap is
 applied by default. Operators on allocation-light workloads may
 still set it:
