@@ -112,9 +112,10 @@ fn symbol_dictionary_persists_and_dedups_across_reopen() -> Result<()> {
         db.flush()?;
         drop(db);
     }
-    // On disk the dictionary is the v2 length-prefixed format; read it
-    // back semantically through the public read-only opener.
-    assert!(fs::read(root.join("sym"))?.starts_with(b"\xffESUYO-SYM\x02\x00"));
+    // On disk the dictionary is the v3 length-prefixed CRC format
+    // (disk format v8, issue #390); read it back semantically through
+    // the public read-only opener.
+    assert!(fs::read(root.join("sym"))?.starts_with(b"\xffESUYO-SYM\x03\x00"));
     {
         let dict = esuyo_tsdb::SymbolDictionary::open_read_only(&root)?;
         assert_eq!(dict.symbols(), ["AAPL", "MSFT", "BAD\nSYM", "BAD\rSYM"]);

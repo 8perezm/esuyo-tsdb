@@ -349,6 +349,7 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     {
         sync_dir_best_effort(dir);
     }
+    crate::table::record_synced_file(dir);
     Ok(())
 }
 
@@ -4779,6 +4780,7 @@ pub(crate) fn metadata_issues(
     let mut issues = Vec::new();
     let mut warns = Vec::new();
     attrs_issues(part_root, storage, schema, &mut issues);
+    compression_manifest_issues(storage, schema, &mut issues);
     layout_issues(part_root, storage, schema, &mut issues, &mut warns);
     schema_header_issues(part_root, accepted_table_ids, &mut issues);
     for def in schema.iter().filter(|d| d.ty == ColumnType::Symbol) {
@@ -4809,10 +4811,27 @@ pub(crate) fn metadata_issues(
     (issues, warns)
 }
 
+/// `.compression` manifest audit (issues #390/#395): when a manifest
+/// file exists it must strict-parse (header CRC + canonical text) and
+/// validate against the schema — the same `CompressionPlan::load` the
+/// engine runs at open. `verify-data`, offline backup (via
+/// `metadata_issues`) and online backup (via the staged-tree scan in
+/// `ops`) therefore all refuse a byte-flipped manifest instead of
+/// shipping it. Absent manifest = raw generation, never flagged.
+fn compression_manifest_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<String>) {
+    if !storage.join(crate::compress::MANIFEST_FILE_NAME).is_file() {
+        return;
+    }
+    if let Err(e) = CompressionPlan::load(storage, schema) {
+        issues.push(format!(".compression manifest invalid: {e}"));
+    }
+}
+
 /// `.attrs` audit: strict record shapes, no duplicate records, every
 /// named column must exist (cluster column must be a symbol column),
-/// the `#end` CRC trailer (when present — pre-trailer files are
-/// accepted, the engine ignores the trailer) must match, and a
+/// the `#end` CRC trailer (required since issue #390 — pre-trailer
+/// files are flagged here and distrusted by the readers at open) must
+/// match, and a
 /// `sorted=1` flag on the timestamp column must be true of the raw
 /// timestamp file (the engine trusts it on untouched open partitions;
 /// recovery repairs it on sealed ones, which is exactly why the
@@ -4928,18 +4947,29 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
         }
         offset += line.len();
     }
-    if let Some((at, hex)) = trailer {
-        let want = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 8);
-        match want {
-            None => issues.push(format!(".attrs `#end` trailer is malformed: {hex:?}")),
-            Some(want) if crc32c_fast(&bytes[..at]) != want => {
-                issues.push(
-                    ".attrs `#end` trailer CRC mismatch (file contents were altered \
-                     after the flags were written)"
-                        .to_string(),
-                );
+    // The `#end` CRC trailer is required (issue #390): every writer
+    // emits it, so a missing trailer is a pre-CRC file or a truncated
+    // tail — the readers distrust both shapes at open, and the audit
+    // must not silently accept what open refuses to trust.
+    match trailer {
+        None => issues.push(
+            ".attrs has no `#end` CRC trailer (missing or truncated; \
+             every current writer emits one)"
+                .to_string(),
+        ),
+        Some((at, hex)) => {
+            let want = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 8);
+            match want {
+                None => issues.push(format!(".attrs `#end` trailer is malformed: {hex:?}")),
+                Some(want) if crc32c_fast(&bytes[..at]) != want => {
+                    issues.push(
+                        ".attrs `#end` trailer CRC mismatch (file contents were altered \
+                         after the flags were written)"
+                            .to_string(),
+                    );
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -5483,18 +5513,18 @@ fn parted_and_coverage_issues(
     }
 }
 
-/// Audit a v2 (length-prefixed) dictionary file: a torn final entry
-/// (incomplete length or payload) is an issue the writer open truncates;
-/// duplicate entries can never be produced by interning.
+/// Audit a length-prefixed dictionary file (v2, or v3 with per-entry
+/// CRCs since issue #390): a torn final entry (incomplete length,
+/// payload or CRC) is an issue the writer open truncates; a complete
+/// entry with a wrong CRC never parses (the error above); duplicate
+/// entries can never be produced by interning.
 fn sym_dictionary_audit_v2(bytes: &[u8]) -> (Option<usize>, Vec<String>) {
     let parsed = match crate::symbol::parse_sym_bytes(bytes) {
         Ok(p) => p,
         Err(e) => {
             return (
                 None,
-                vec![format!(
-                    "symbol dictionary `sym` is corrupt in the v2 format: {e}"
-                )],
+                vec![format!("symbol dictionary `sym` is corrupt: {e}")],
             )
         }
     };
@@ -5502,7 +5532,8 @@ fn sym_dictionary_audit_v2(bytes: &[u8]) -> (Option<usize>, Vec<String>) {
     if parsed.complete_len < bytes.len() {
         issues.push(
             "symbol dictionary `sym` has a torn final entry \
-             (incomplete length or payload; the server truncates it on open)"
+             (incomplete length, payload or entry CRC, or a zero-filled \
+             partial-sector tail; the server truncates it on open)"
                 .to_string(),
         );
     }
@@ -5537,8 +5568,23 @@ pub(crate) fn sym_dictionary_audit(root: &Path) -> (Option<usize>, Vec<String>) 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, Vec::new()),
         Err(e) => return (None, vec![format!("symbol dictionary unreadable: {e}")]),
     };
-    if crate::symbol::sym_is_new_format(&bytes) {
+    if crate::symbol::sym_is_crc_format(&bytes) {
         return sym_dictionary_audit_v2(&bytes);
+    }
+    if crate::symbol::sym_is_new_format(&bytes) {
+        // v2 length-prefixed but CRC-less (issue #390): the writer
+        // open migrates it to v3, so a stopped tree still carrying v2
+        // has no damage detection on its dictionary bytes — flag it
+        // (and keep the shape checks below) instead of auditing blind.
+        let (len, mut issues) = sym_dictionary_audit_v2(&bytes);
+        issues.insert(
+            0,
+            "symbol dictionary `sym` is in the pre-CRC v2 format with no \
+             checksum coverage (open it with a writer to migrate to the \
+             CRC-protected format)"
+                .to_string(),
+        );
+        return (len, issues);
     }
     let text = match std::str::from_utf8(&bytes) {
         Ok(t) => t,
@@ -5583,6 +5629,18 @@ pub(crate) fn sym_dictionary_audit(root: &Path) -> (Option<usize>, Vec<String>) 
             "symbol dictionary `sym` contains {dups} duplicate entries (first: {first_dup:?}); \
              interning can never produce duplicates"
         ));
+    }
+    if !bytes.is_empty() {
+        // Legacy line format carries no checksum coverage at all
+        // (issue #390): flag it like the v2 shape above; the writer
+        // open migrates it to the CRC-protected v3 format.
+        issues.insert(
+            0,
+            "symbol dictionary `sym` is in the legacy line format with no \
+             checksum coverage (open it with a writer to migrate to the \
+             CRC-protected format)"
+                .to_string(),
+        );
     }
     (Some(text.lines().count()), issues)
 }
@@ -13671,7 +13729,12 @@ mod tests {
         );
         // Sealed cluster column: derived from the .parted offsets.
         let parted = PartedIndex::new(vec![0, 2, 5], 5, 1).expect("parted");
-        fs::write(dir.path().join(".attrs"), "cluster sym\n").expect("attrs");
+        // CRC-valid `.attrs` (readers distrust trailer-less files, #390).
+        fs::write(
+            dir.path().join(".attrs"),
+            attributes::format_attrs_full(&BTreeMap::new(), &BTreeMap::new(), Some("sym")),
+        )
+        .expect("attrs");
         parted.save(dir.path(), "sym").expect("save parted");
         let mut offset_bytes = Vec::new();
         for o in [0u64, 2, 5] {
@@ -15328,8 +15391,14 @@ mod tests {
             format!("mode=manual\nrole=leader\nterm=1\nnode_id=t\napplied_seq={applied}\nsynced_seq={synced}\n"),
         )
         .expect("repl state");
-        // Dictionary covering `write_raw_partition`'s symbol ids 0..2.
-        std::fs::write(root.join("sym"), b"A\nB\n").expect("sym dictionary");
+        // Dictionary covering `write_raw_partition`'s symbol ids 0..2
+        // (writer-written so it carries the v3 per-entry CRCs, #390).
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(root).expect("dict open");
+            dict.intern("A").expect("intern A");
+            dict.intern("B").expect("intern B");
+            dict.flush().expect("flush");
+        }
     }
 
     fn write_wal_frames(root: &Path, records: &[crate::repl::LogRecord]) {
@@ -15747,8 +15816,15 @@ mod tests {
         );
         put("nvar~var", vec![1, 2, 3, 4, 5, 6, 7]);
         crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema file");
-        // Root symbol dictionary covering ids 0..3 (metadata audit).
-        std::fs::write(dir.path().join("sym"), b"A\nB\nC\n").expect("dict");
+        // Root symbol dictionary covering ids 0..3 (metadata audit;
+        // writer-written v3 CRC format, #390).
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(dir.path()).expect("dict open");
+            for s in ["A", "B", "C"] {
+                dict.intern(s).expect("intern");
+            }
+            dict.flush().expect("flush");
+        }
         let root = dir.path().to_path_buf();
 
         let mut n = 0usize;
@@ -15893,9 +15969,15 @@ mod tests {
         )
         .expect("compress");
         let data_root = dir.path().to_path_buf();
-        // Root dictionary covering the fixture's ids 0..50 (metadata audit).
-        let dict: String = (0..50).map(|i| format!("S{i}\n")).collect();
-        std::fs::write(data_root.join("sym"), dict).expect("dict");
+        // Root dictionary covering the fixture's ids 0..50 (metadata
+        // audit; writer-written v3 CRC format, #390).
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(&data_root).expect("dict open");
+            for i in 0..50 {
+                dict.intern(&format!("S{i}")).expect("intern");
+            }
+            dict.flush().expect("flush");
+        }
         let storage = resolve_storage_dir(&root);
 
         let mut n = 0usize;
@@ -16006,6 +16088,111 @@ mod tests {
     /// (each is a shape the load paths refuse, silently misread, or
     /// silently repair away from the operator's knowledge), while a
     /// healthy sealed+clustered tree passes clean.
+    /// Issue #390: a same-length flip inside a symbol-dictionary entry
+    /// (still valid UTF-8) must be flagged by `verify_data_dir`, and a
+    /// trailer-less `.attrs` must be flagged rather than accepted. On
+    /// the base tree both shapes audit clean (the dictionary had no
+    /// checksum at all; the trailer was optional).
+    #[test]
+    fn verify_data_dir_flags_flipped_sym_entry_and_trailerless_attrs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let mk = |name: &str, ty: ColumnType| ColumnDef {
+            name: name.to_string(),
+            ty,
+            id: 0,
+            default: None,
+            typmod: -1,
+        };
+        let schema = vec![
+            mk("ts", ColumnType::Timestamp),
+            mk("sym", ColumnType::Symbol),
+            mk("px", ColumnType::Float),
+        ];
+        let part = root.join("2026.01.02").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        let ts = [10i64, 20, 30, 40];
+        std::fs::write(
+            part.join("ts"),
+            ts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+        .expect("ts");
+        std::fs::write(
+            part.join("sym"),
+            [0u32, 1, 0, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("sym");
+        std::fs::write(
+            part.join("px"),
+            [1f64, 2f64, 3f64, 4f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("px");
+        crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema");
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict open");
+            dict.intern("AAPL").expect("intern");
+            dict.intern("MSFT").expect("intern");
+            dict.flush().expect("flush");
+        }
+        let issues_of = |root: &Path| -> Vec<String> {
+            verify_data_dir(root)
+                .expect("verify")
+                .iter()
+                .flat_map(|(_, r)| {
+                    r.meta_issues
+                        .iter()
+                        .cloned()
+                        .chain(r.wal_issues.iter().cloned())
+                })
+                .collect()
+        };
+        let healthy = issues_of(&root);
+        assert!(
+            healthy
+                .iter()
+                .all(|i| !i.contains("CRC") && !i.contains("checksum coverage")),
+            "healthy dictionary must not be flagged: {healthy:?}"
+        );
+        // Flip one payload byte (`AAPL` -> `@APL`, same length).
+        let mut bytes = std::fs::read(root.join("sym")).expect("read dict");
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"AAPL")
+            .expect("AAPL payload");
+        bytes[at] = b'@';
+        std::fs::write(root.join("sym"), &bytes).expect("write flipped dict");
+        let issues = issues_of(&root);
+        assert!(
+            issues.iter().any(|i| i.contains("CRC")),
+            "flipped dictionary entry must be CRC-flagged (N=1 flip): {issues:?}"
+        );
+        // Trailer-less `.attrs` (pre-CRC shape) is flagged.
+        {
+            let dict = crate::symbol::SymbolDictionary::open(&root);
+            assert!(dict.is_err(), "writer open refuses the flipped dictionary");
+        }
+        // Restore a CRC-valid dictionary via a fresh writer file.
+        let _ = std::fs::remove_file(root.join("sym"));
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict reopen");
+            dict.intern("AAPL").expect("intern");
+            dict.intern("MSFT").expect("intern");
+            dict.flush().expect("flush");
+        }
+        std::fs::write(part.join(".attrs"), "sorted ts 1\n").expect("trailerless attrs");
+        let issues = issues_of(&root);
+        assert!(
+            issues.iter().any(|i| i.contains("no `#end` CRC trailer")),
+            "trailer-less .attrs must be flagged (N=1 file): {issues:?}"
+        );
+    }
+
     #[test]
     fn verify_data_dir_flags_metadata_damage() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -16056,9 +16243,19 @@ mod tests {
         )
         .expect("px");
         crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema");
-        // Dictionary, cluster config, repl state.
-        let dict_orig = b"AAA\nBBB\nCCC\n".to_vec();
-        std::fs::write(root.join("sym"), &dict_orig).expect("dict");
+        // Dictionary, cluster config, repl state. The dictionary is
+        // written through the writer open so it carries the v3
+        // per-entry CRCs (#390) — a legacy-format fixture would now
+        // audit-flag as unprotected.
+        let dict_orig = {
+            let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict open");
+            for s in ["AAA", "BBB", "CCC"] {
+                dict.intern(s).expect("intern");
+            }
+            dict.flush().expect("flush");
+            drop(dict);
+            std::fs::read(root.join("sym")).expect("read dict")
+        };
         std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg");
         // The `name_epoch` line (`74` = hex for "t") records t's
         // identity in the epoch map: it is the offline redundancy the
@@ -16605,7 +16802,12 @@ needs_snapshot_reason=\nname_epoch=75\t9\t{}\n",
         let gen = part.join("gen-000001");
         std::fs::create_dir_all(&gen).expect("mkdir gen");
         std::fs::write(part.join("CURRENT"), b"gen-000001\n").expect("current");
-        std::fs::write(root.join("sym"), b"AAA\nBBB\n").expect("dictionary");
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict open");
+            dict.intern("AAA").expect("intern AAA");
+            dict.intern("BBB").expect("intern BBB");
+            dict.flush().expect("flush");
+        }
         // Live generation files (pre-DROP column set still on disk).
         std::fs::write(
             gen.join("ts"),

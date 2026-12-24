@@ -3271,6 +3271,17 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
     use rayon::prelude::*;
     let mut check = SourceCheck::default();
     let metas = collect_partition_metas(root)?;
+    // Metadata audit (issues #390/#395): the staged tree must pass the
+    // same descriptor gate the offline path applies pre-copy —
+    // symbol-dictionary CRC/shape, `.attrs` strict shape + trailer,
+    // `.compression` manifest strict parse, `.layout`/`.parted` and
+    // `.schema` identity — instead of shipping damaged metadata
+    // because only column files were sidecar-checked. The staged
+    // snapshot is self-consistent at its cut seq, so these checks
+    // fire only on genuinely damaged descriptors.
+    let (dict_len, sym_issues) = crate::partition::sym_dictionary_audit(root);
+    check.corrupt.extend(sym_issues);
+    let accepted_by_table = crate::partition::accepted_table_ids_by_table(root);
     let mut jobs: Vec<SourceFileJob> = Vec::new();
     for meta in &metas {
         if !meta.sidecar_present {
@@ -3310,6 +3321,48 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
         let gen_replaced = live_generation_replaced(meta, root, live_root);
         if let Some(c) = sealed_all_zero_columns_corrupt(root, meta, has_evidence, gen_replaced) {
             check.corrupt.push(c);
+        }
+        if !meta.schema.is_empty() {
+            let part_root = root.join(&meta.part_rel);
+            let cluster_cfg = meta
+                .part_rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|t| crate::partition::read_cluster_config(root, t));
+            let accepted_fallback;
+            let accepted_ids: &[u64] = match meta
+                .part_rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|t| accepted_by_table.get(t))
+            {
+                Some(ids) => ids,
+                None => {
+                    let table = meta
+                        .part_rel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    accepted_fallback = vec![crate::types::stable_table_id(table)];
+                    &accepted_fallback
+                }
+            };
+            let (meta_issues, _warns) = crate::partition::metadata_issues(
+                &part_root,
+                &storage,
+                &meta.schema,
+                dict_len,
+                cluster_cfg.as_deref(),
+                accepted_ids,
+            );
+            for issue in meta_issues {
+                let where_ = if meta.rel_dir.is_empty() {
+                    ".".to_string()
+                } else {
+                    meta.rel_dir.clone()
+                };
+                check.corrupt.push(format!("{where_} ({issue})"));
+            }
         }
         let entry_map: std::collections::HashMap<&str, (u64, u32)> = meta
             .entries
@@ -3367,7 +3420,7 @@ fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResult<SourceCh
 fn refuse_corrupt_source(check: &SourceCheck, allow_corrupt: bool) -> OpsResult<()> {
     if !allow_corrupt && !check.corrupt.is_empty() {
         return Err(corrupt(format!(
-            "backup refused: {} source column file(s) failed their .checksums sidecar check \
+            "backup refused: {} source file(s) failed their .checksums sidecar / metadata check \
              ({}); re-run with --allow-corrupt (SQL: ALLOW CORRUPT) to ship a backup \
              explicitly marked source_corrupt instead",
             check.corrupt.len(),
@@ -5490,11 +5543,32 @@ pub fn backup_online(
         // Per-table logical stats from the static staging tree.
         let table_names: Vec<String> = snap.tables.iter().map(|t| t.name.clone()).collect();
         let tables = {
-            let staging_engine = crate::Engine::open(&staging)
-                .map_err(|e| invalid(format!("online backup: cannot open snapshot tree: {e}")))?;
-            let stats = table_stats_for(&staging_engine, &table_names, false)?;
-            drop(staging_engine);
-            stats
+            // `ALLOW CORRUPT` ships a marked backup even when the
+            // staged tree no longer opens (e.g. a CRC-damaged symbol
+            // dictionary, #390): record empty stats for every table
+            // instead of failing — the `source_corrupt` marks above
+            // already carry the damage, and deep verify refuses
+            // marked backups anyway. Strict mode keeps the loud error.
+            match crate::Engine::open(&staging) {
+                Ok(staging_engine) => {
+                    let stats = table_stats_for(&staging_engine, &table_names, false)?;
+                    drop(staging_engine);
+                    stats
+                }
+                Err(_e) if opts.allow_corrupt => table_names
+                    .iter()
+                    .map(|name| TableStat {
+                        name: name.clone(),
+                        rows: 0,
+                        crc: crc32c(b""),
+                    })
+                    .collect(),
+                Err(e) => {
+                    return Err(invalid(format!(
+                        "online backup: cannot open snapshot tree: {e}"
+                    )));
+                }
+            }
         };
 
         let (dirs, staging_files) = collect_tree(&staging)?;
@@ -6368,7 +6442,14 @@ mod tests {
     fn write_tree(root: &Path) {
         fs::create_dir_all(root.join("2026.12.11/trades")).unwrap();
         fs::create_dir_all(root.join("empty-dir")).unwrap();
-        fs::write(root.join("sym"), b"AAPL\nMSFT\n").unwrap();
+        // Writer-written dictionary (v3 per-entry CRCs, #390): a
+        // legacy-format fixture would now audit-flag as unprotected.
+        {
+            let mut dict = crate::symbol::SymbolDictionary::open(root).unwrap();
+            dict.intern("AAPL").unwrap();
+            dict.intern("MSFT").unwrap();
+            dict.flush().unwrap();
+        }
         fs::write(
             root.join("2026.12.11/trades/.schema"),
             b"ts:timestamp\nsym:symbol\n",
@@ -6863,7 +6944,11 @@ mod tests {
             b"lock state",
             "the pre-existing restore-target lock file stays"
         );
-        assert_eq!(fs::read(rlock.join("sym")).unwrap(), b"AAPL\nMSFT\n");
+        assert_eq!(
+            fs::read(rlock.join("sym")).unwrap(),
+            fs::read(src.join("sym")).unwrap(),
+            "restored dictionary is byte-identical to the source"
+        );
 
         // Restore into a non-empty directory: refused, untouched,
         // and the lock file the attempt created is removed again.

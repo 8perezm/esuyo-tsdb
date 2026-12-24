@@ -1490,7 +1490,15 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// inside the same per-partition text blob (first-occurrence literals
 /// are the local dictionary; past 16,384 distinct values writers emit
 /// literals only). Exact-version refusal as above; no migration.
-pub const DISK_FORMAT_VERSION: u32 = 7;
+///
+/// v8 (issues #390/#395) gives the shared symbol dictionary a
+/// per-entry CRC32C (format v3 in `crate::symbol`) so a same-length
+/// flip inside a symbol name is detected at open, by `verify-data`
+/// and by both backup paths. The dictionary file itself is migrated
+/// in place on the first writer open (legacy/v2 -> v3, indexes
+/// preserved, crash-safe rename); the version marker still refuses
+/// older directories outright, exactly as above.
+pub const DISK_FORMAT_VERSION: u32 = 8;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -2669,8 +2677,8 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 7);
-        assert!(disk_format_marker_line().contains("FORMAT-7"));
+        assert_eq!(DISK_FORMAT_VERSION, 8);
+        assert!(disk_format_marker_line().contains("FORMAT-8"));
     }
 
     #[test]
