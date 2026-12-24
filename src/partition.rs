@@ -2357,41 +2357,106 @@ pub(crate) fn derive_layout_desc(partition_root: &Path) -> Result<LayoutDesc> {
 /// would resurrect acked deletions). `physical_rows` is the
 /// recovered physical row count the pointer's `snapshot_end` is
 /// checked against.
+/// Test / fault-injection pause inside [`load_deleted_state`] and
+/// [`load_updated_state`], fired after the pointer's generation/layout
+/// check and before the artifact file is read, scoped to one partition
+/// root so parallel tests cannot consume each other's hook. Lets a
+/// test publish a successor pointer and garbage-collect the superseded
+/// artifact in exactly the window where a reader of the old pointer
+/// would otherwise fail with a spurious `CorruptColumnFile` (#391).
+#[cfg(any(test, feature = "fault-inject"))]
+type OverlayLoadPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static OVERLAY_LOAD_PAUSE_HOOK: Mutex<Option<OverlayLoadPauseHook>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: armed by tests
+pub fn set_overlay_load_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *crate::lock(&OVERLAY_LOAD_PAUSE_HOOK) = Some((path, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_overlay_load_pause_hook(partition_root: &Path) {
+    let hook = {
+        let mut slot = crate::lock(&OVERLAY_LOAD_PAUSE_HOOK);
+        match slot.as_ref() {
+            Some((p, _)) if p.as_path() == partition_root => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 pub(crate) fn load_deleted_state(
     partition_root: &Path,
     physical_rows: u64,
 ) -> Result<Option<Arc<DeletedState>>> {
-    let Some(pointer) = DeletedPointer::read_from(partition_root)? else {
-        return Ok(None);
-    };
-    let live_gen = live_generation_name(partition_root);
-    let layout = current_layout_desc(partition_root)?;
-    if pointer.gen_name != live_gen || pointer.layout != layout {
-        return Ok(None);
-    }
-    let bitmap = if pointer.bitmap_len == 0 {
-        Vec::new()
-    } else {
-        fs::read(pointer.bitmap_path(partition_root)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                deleted_corrupt(format!(
-                    "tx {} bitmap file {} missing for live pointer in generation {live_gen}",
-                    pointer.txid,
-                    deleted_bitmap_file_name(pointer.txid)
-                ))
-            } else {
-                Error::Io(e)
-            }
-        })?
-    };
-    match validate_deleted_pointer(&pointer, &bitmap, &live_gen, &layout, physical_rows)? {
-        DeletedPointerState::Live => Ok(Some(Arc::new(DeletedState::from_validated(
-            &pointer, bitmap,
-        )))),
-        DeletedPointerState::InertGenMismatch | DeletedPointerState::InertLayoutMismatch => {
-            Ok(None)
+    // #391: a successor publish (DELETE flip, seal/vacuum GC) can
+    // supersede the pointer this call just read and unlink its bitmap
+    // before the `fs::read` below opens it. A missing bitmap is then
+    // not corruption -- the pointer it belonged to is gone -- so
+    // re-read the pointer and retry when it changed or vanished (or
+    // its generation/layout moved on, making it inert). A bitmap
+    // still missing under the SAME live pointer is genuine corruption
+    // and stays a hard `CorruptColumnFile`. Bounded retries: each
+    // retry needs a whole new publish+GC to land in the same tiny
+    // window again.
+    for attempt in 0..8 {
+        let Some(pointer) = DeletedPointer::read_from(partition_root)? else {
+            return Ok(None);
+        };
+        let live_gen = live_generation_name(partition_root);
+        let layout = current_layout_desc(partition_root)?;
+        if pointer.gen_name != live_gen || pointer.layout != layout {
+            return Ok(None);
         }
+        #[cfg(any(test, feature = "fault-inject"))]
+        run_overlay_load_pause_hook(partition_root);
+        let bitmap = if pointer.bitmap_len == 0 {
+            Vec::new()
+        } else {
+            match fs::read(pointer.bitmap_path(partition_root)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match DeletedPointer::read_from(partition_root)? {
+                        None => continue,
+                        Some(current) if current != pointer => continue,
+                        Some(_) => {
+                            let now_gen = live_generation_name(partition_root);
+                            let now_layout = current_layout_desc(partition_root)?;
+                            if pointer.gen_name != now_gen || pointer.layout != now_layout {
+                                return Ok(None);
+                            }
+                            if attempt + 1 >= 8 {
+                                return Err(deleted_corrupt(format!(
+                                    "tx {} bitmap file {} missing for live pointer in generation {live_gen}",
+                                    pointer.txid,
+                                    deleted_bitmap_file_name(pointer.txid)
+                                )));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        };
+        return match validate_deleted_pointer(&pointer, &bitmap, &live_gen, &layout, physical_rows)?
+        {
+            DeletedPointerState::Live => Ok(Some(Arc::new(DeletedState::from_validated(
+                &pointer, bitmap,
+            )))),
+            DeletedPointerState::InertGenMismatch | DeletedPointerState::InertLayoutMismatch => {
+                Ok(None)
+            }
+        };
     }
+    Err(deleted_corrupt(
+        ".deleted pointer kept changing during load; retry the statement".into(),
+    ))
 }
 
 /// [`load_deleted_state`] with a pointer-compare fast path for
@@ -3089,44 +3154,69 @@ pub(crate) fn load_updated_state(
     physical_rows: u64,
     schema: &[ColumnDef],
 ) -> Result<Option<Arc<UpdatedState>>> {
-    let Some(pointer) = UpdatedPointer::read_from(partition_root)? else {
-        return Ok(None);
-    };
-    let live_gen = live_generation_name(partition_root);
-    let layout = current_layout_desc(partition_root)?;
-    if pointer.gen_name != live_gen || pointer.layout != layout {
-        return Ok(None);
-    }
-    let bytes = fs::read(pointer.patch_path(partition_root)).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            updated_corrupt(format!(
-                "tx {} patch file {} missing for live pointer in generation {live_gen}",
-                pointer.txid,
-                updated_patch_file_name(pointer.txid)
-            ))
-        } else {
-            Error::Io(e)
-        }
-    })?;
-    match validate_updated_pointer(&pointer, &bytes, &live_gen, &layout, physical_rows)? {
-        UpdatedPointerState::Live => {}
-        UpdatedPointerState::InertGenMismatch | UpdatedPointerState::InertLayoutMismatch => {
+    // #391 (updated twin): same publish+GC race as
+    // `load_deleted_state` -- a missing patch file under a superseded
+    // pointer is not corruption; retry against the successor. Still
+    // missing under the same live pointer stays a hard error.
+    for attempt in 0..8 {
+        let Some(pointer) = UpdatedPointer::read_from(partition_root)? else {
+            return Ok(None);
+        };
+        let live_gen = live_generation_name(partition_root);
+        let layout = current_layout_desc(partition_root)?;
+        if pointer.gen_name != live_gen || pointer.layout != layout {
             return Ok(None);
         }
+        #[cfg(any(test, feature = "fault-inject"))]
+        run_overlay_load_pause_hook(partition_root);
+        let bytes = match fs::read(pointer.patch_path(partition_root)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match UpdatedPointer::read_from(partition_root)? {
+                    None => continue,
+                    Some(current) if current != pointer => continue,
+                    Some(_) => {
+                        let now_gen = live_generation_name(partition_root);
+                        let now_layout = current_layout_desc(partition_root)?;
+                        if pointer.gen_name != now_gen || pointer.layout != now_layout {
+                            return Ok(None);
+                        }
+                        if attempt + 1 >= 8 {
+                            return Err(updated_corrupt(format!(
+                                "tx {} patch file {} missing for live pointer in generation {live_gen}",
+                                pointer.txid,
+                                updated_patch_file_name(pointer.txid)
+                            )));
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        match validate_updated_pointer(&pointer, &bytes, &live_gen, &layout, physical_rows)? {
+            UpdatedPointerState::Live => {}
+            UpdatedPointerState::InertGenMismatch | UpdatedPointerState::InertLayoutMismatch => {
+                return Ok(None);
+            }
+        }
+        let patches = decode_updated_patches(&bytes, pointer.snapshot_end)?;
+        if patches.len() as u64 != pointer.patch_count {
+            return Err(updated_corrupt(format!(
+                "tx {} patch file holds {} patches but pointer patch_count is {}",
+                pointer.txid,
+                patches.len(),
+                pointer.patch_count
+            )));
+        }
+        validate_updated_patches_against_schema(&patches, schema)?;
+        return Ok(Some(Arc::new(UpdatedState::from_validated(
+            &pointer, patches,
+        ))));
     }
-    let patches = decode_updated_patches(&bytes, pointer.snapshot_end)?;
-    if patches.len() as u64 != pointer.patch_count {
-        return Err(updated_corrupt(format!(
-            "tx {} patch file holds {} patches but pointer patch_count is {}",
-            pointer.txid,
-            patches.len(),
-            pointer.patch_count
-        )));
-    }
-    validate_updated_patches_against_schema(&patches, schema)?;
-    Ok(Some(Arc::new(UpdatedState::from_validated(
-        &pointer, patches,
-    ))))
+    Err(updated_corrupt(
+        ".updated pointer kept changing during load; retry the statement".into(),
+    ))
 }
 
 /// [`load_updated_state`] with a pointer-compare fast path for
@@ -14088,6 +14178,34 @@ mod tests {
             load_deleted_state(dir.path(), 4),
             Err(Error::CorruptColumnFile(_))
         ));
+    }
+
+    #[test]
+    fn load_deleted_state_retries_when_bitmap_gc_races_pointer() {
+        // #391: a reader that read pointer tx31 passes the gen/layout
+        // check, then (paused here) a successor DELETE publishes tx32
+        // and GCs the tx31 bitmap -- the exact exec.rs publish+GC
+        // order. On the unfixed code the bitmap open fails ENOENT and
+        // surfaces as a spurious CorruptColumnFile; the fixed loader
+        // re-reads the pointer, sees it was superseded, and loads tx32.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 31, 10, &[1]);
+        let root = dir.path().to_path_buf();
+        let hook_root = root.clone();
+        set_overlay_load_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                write_tombstone(&hook_root, 32, 10, &[1, 2]);
+                let _ = fs::remove_file(hook_root.join(deleted_bitmap_file_name(31)));
+            }),
+        );
+        eprintln!("churn391 race cases N=1");
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("superseded bitmap GC must not surface as corrupt")
+            .expect("live successor state");
+        assert_eq!(state.txid, 32, "loader must return the successor pointer");
+        assert!(state.is_deleted(1) && state.is_deleted(2) && !state.is_deleted(0));
     }
 
     #[test]
