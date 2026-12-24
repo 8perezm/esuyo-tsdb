@@ -2827,7 +2827,13 @@ impl crate::Engine {
                 let _commit = handle.commit_guard();
                 for (date, start) in &scan.inplace {
                     if !handle.is_in_memory() {
-                        handle.truncate_partition_date(*date, *start)?;
+                        // Startup tx scan (#414 boot-shaped): runs
+                        // at engine open before this incarnation
+                        // serves readers; the visible map may have
+                        // seeded from physical lengths including
+                        // the open tx's tail, so cutting to the
+                        // tx start goes through the boot variant.
+                        handle.truncate_partition_date_at_boot(*date, *start)?;
                     }
                 }
                 for date in &scan.dates {
