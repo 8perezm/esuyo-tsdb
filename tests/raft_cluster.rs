@@ -912,8 +912,14 @@ async fn loaded_then_idle_and_failover_watcher_does_not_spin() {
 /// tombstones must ride through the ALTER generation flip on the
 /// leader AND on every follower: no deleted row may reappear and no
 /// live row may vanish, including after a cold leader restart.
+#[allow(clippy::await_holding_lock)] // test-wide ALTER serialization, intentional
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_alter_after_delete_carries_tombstones() {
+    // This test's ALTER must not run while another test in this
+    // binary has the process-global ALTER fault armed (#410): it
+    // would consume the fault and fail with "injected ALTER fault".
+    #[cfg(feature = "fault-inject")]
+    let _g = raft_alter_test_lock();
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
     // Every write goes through execute_write_on_leader /
     // insert_batch_on_leader: under parallel-suite load the leader
@@ -1157,8 +1163,13 @@ async fn raft_update_converges_and_survives_leader_restart() {
 /// the same exact decimals and materialise byte-identical offset/blob
 /// pairs (the same determinism contract the manual follower test
 /// checks).
+#[allow(clippy::await_holding_lock)] // test-wide ALTER serialization, intentional
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_variable_numeric_retype_all_nodes_agree() {
+    // See raft_alter_after_delete_carries_tombstones (#410): no
+    // ALTER in this binary may run under another test's armed fault.
+    #[cfg(feature = "fault-inject")]
+    let _g = raft_alter_test_lock();
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
     let leader = cluster.wait_leader(Duration::from_secs(15)).await;
     let engine = cluster.nodes[leader].eng();
@@ -6606,8 +6617,13 @@ async fn raft_delete_copy_racing_scan_survives() {
 /// Review issue 1: serial columns are refused with 0A000 on a real Raft
 /// cluster, both at CREATE/CREATE OR REPLACE/ALTER and after a leader
 /// change — so there is no serial state for a new leader to reissue.
+#[allow(clippy::await_holding_lock)] // test-wide ALTER serialization, intentional
 #[tokio::test(flavor = "multi_thread")]
 async fn raft_refuses_serial_ddl_before_and_after_leader_change() {
+    // See raft_alter_after_delete_carries_tombstones (#410): this
+    // test issues an ALTER, so it takes the same serialization.
+    #[cfg(feature = "fault-inject")]
+    let _g = raft_alter_test_lock();
     let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, None).await;
     let leader = cluster.wait_leader(Duration::from_secs(15)).await;
     let engine = cluster.nodes[leader].eng();
