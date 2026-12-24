@@ -2390,6 +2390,38 @@ fn run_overlay_load_pause_hook(partition_root: &Path) {
     }
 }
 
+/// Test pause inside [`gc_inert_overlay_artifacts`], fired after the
+/// pointer reads and before the directory sweep, scoped to one
+/// partition root. Lets a test race a successor publish into exactly
+/// the window #435 describes (the sweep has fixed its keep-set from a
+/// pointer snapshot that a concurrent DELETE/UPDATE publish then
+/// supersedes).
+#[cfg(any(test, feature = "fault-inject"))]
+type OverlayGcPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static OVERLAY_GC_PAUSE_HOOK: Mutex<Option<OverlayGcPauseHook>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: armed by tests
+pub fn set_overlay_gc_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *crate::lock(&OVERLAY_GC_PAUSE_HOOK) = Some((path, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_overlay_gc_pause_hook(partition_root: &Path) {
+    let hook = {
+        let mut slot = crate::lock(&OVERLAY_GC_PAUSE_HOOK);
+        match slot.as_ref() {
+            Some((p, _)) if p.as_path() == partition_root => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 pub(crate) fn load_deleted_state(
     partition_root: &Path,
     physical_rows: u64,
@@ -9434,7 +9466,25 @@ pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDe
 /// failure of a pointer leaves that overlay family untouched for
 /// recovery to report; `clean_temps` controls removal of staging
 /// `.tmp` files independently of pointer GC.
+///
+/// #435 lock contract: the whole sweep (pointer reads, keep-set,
+/// directory unlink) runs under the partition's writer guard
+/// ([`writer_guard_entry`], reentrant, so the seal/vacuum callers
+/// that already hold it are unaffected), and every publisher of a
+/// `.deleted`/`.updated` artifact holds the same guard from the
+/// artifact-file rename until its pointer flip completes. A pointer
+/// published after this sweep read its snapshot — or an artifact
+/// written by such a publisher whose pointer has not flipped yet —
+/// therefore cannot be swept as an orphan: the sweep and the publish
+/// are mutually exclusive per partition. Lock order (never inverted;
+/// see [`WriterGuardEntry`]): tier write guards / delete -> commit ->
+/// seal_publish -> publish_gate -> writers -> writer_guard. The
+/// writer guard is innermost: nothing under it may take any of those
+/// locks (publishers flush/sync BEFORE taking it; inside the window
+/// they only write artifact/pointer files and fsync).
 pub(crate) fn gc_inert_overlay_artifacts(partition_root: &Path, clean_temps: bool) {
+    let _writer_entry = writer_guard_entry(partition_root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let mut gc_deleted = true;
     let mut gc_updated = true;
     let mut keep_deleted: Option<u64> = None;
@@ -9513,6 +9563,8 @@ pub(crate) fn gc_inert_overlay_artifacts(partition_root: &Path, clean_temps: boo
         gc_updated = false;
     }
 
+    #[cfg(any(test, feature = "fault-inject"))]
+    run_overlay_gc_pause_hook(partition_root);
     let Ok(entries) = fs::read_dir(partition_root) else {
         if removed_any {
             sync_dir_best_effort(partition_root);
@@ -14523,6 +14575,237 @@ mod tests {
         assert!(dir.path().join(".del-77.bm").exists());
         assert!(!dir.path().join(".deleted.tmp").exists());
         assert!(!dir.path().join(".upd-77.bin").exists());
+    }
+
+    // #435 regression tests. The publisher threads below follow the
+    // patched publisher discipline (writer guard held across the
+    // artifact rename -> pointer flip); the sweep must be serialized
+    // against them by the same guard. On the pre-fix tree the sweep
+    // takes no guard, the publisher completes inside the window, and
+    // each test fails with a live pointer whose artifact was swept.
+    fn write_valid_live_updated(dir: &std::path::Path, txid: u64) {
+        let bytes = encode_updated_patches(&[]);
+        write_updated_patch_file(dir, txid, &bytes).expect("write patch");
+        let ptr = UpdatedPointer::from_patches(
+            txid,
+            live_generation_name(dir),
+            current_layout_desc(dir).expect("layout"),
+            0,
+            &[],
+            &bytes,
+        );
+        ptr.write_atomic(dir).expect("write pointer");
+    }
+
+    // The GC pause hook is a single process-wide slot, so the four
+    // race tests below must not run concurrently with each other
+    // (a parallel test would overwrite another's hook). Assertions
+    // are unchanged; this only serializes the interception point.
+    static GC_SWEEP_RACE_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn wait_flag(flag: &std::sync::atomic::AtomicBool, dur: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + dur;
+        while std::time::Instant::now() < deadline {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn gc_sweep_keeps_deleted_successor_published_after_pointer_read() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 80, 10, &[1]);
+        let root = dir.path().to_path_buf();
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_root = root.clone();
+        let hook_published = std::sync::Arc::clone(&published);
+        set_overlay_gc_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let done = std::sync::Arc::clone(&hook_published);
+                std::thread::spawn(move || {
+                    let entry = writer_guard_entry(&hook_root);
+                    let _g = entry.mutex.lock();
+                    write_tombstone(&hook_root, 81, 10, &[1, 2]);
+                    let _ = fs::remove_file(hook_root.join(deleted_bitmap_file_name(80)));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                // Pre-fix: the publisher finishes inside the window.
+                // Fixed: it blocks on the writer guard the sweep
+                // holds, so this wait simply times out.
+                let _ = wait_flag(&hook_published, std::time::Duration::from_secs(2));
+            }),
+        );
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(
+            wait_flag(&published, std::time::Duration::from_secs(5)),
+            "publisher thread never published"
+        );
+        assert!(
+            dir.path().join(deleted_bitmap_file_name(81)).exists(),
+            "sweep unlinked the successor bitmap (#435)"
+        );
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 81);
+    }
+
+    #[test]
+    fn gc_sweep_keeps_updated_successor_published_after_pointer_read() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_valid_live_updated(dir.path(), 90);
+        let root = dir.path().to_path_buf();
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_root = root.clone();
+        let hook_published = std::sync::Arc::clone(&published);
+        set_overlay_gc_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let done = std::sync::Arc::clone(&hook_published);
+                std::thread::spawn(move || {
+                    let entry = writer_guard_entry(&hook_root);
+                    let _g = entry.mutex.lock();
+                    write_valid_live_updated(&hook_root, 91);
+                    let _ = fs::remove_file(hook_root.join(updated_patch_file_name(90)));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _ = wait_flag(&hook_published, std::time::Duration::from_secs(2));
+            }),
+        );
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(
+            wait_flag(&published, std::time::Duration::from_secs(5)),
+            "publisher thread never published"
+        );
+        assert!(
+            dir.path().join(updated_patch_file_name(91)).exists(),
+            "sweep unlinked the successor patch (#435)"
+        );
+        let state = load_updated_state(dir.path(), 10, &schema())
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 91);
+    }
+
+    #[test]
+    fn gc_sweep_keeps_deleted_artifact_written_before_pointer_flip() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 80, 10, &[1]);
+        let root = dir.path().to_path_buf();
+        let artifact_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flipped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_root = root.clone();
+        let pub_written = std::sync::Arc::clone(&artifact_written);
+        let pub_release = std::sync::Arc::clone(&release);
+        let pub_flipped = std::sync::Arc::clone(&flipped);
+        let publisher = std::thread::spawn(move || {
+            let entry = writer_guard_entry(&pub_root);
+            let _g = entry.mutex.lock();
+            // Artifact renamed, pointer not yet flipped: the window
+            // a lock-free sweep would unlink .del-81.bm in.
+            let bytes = fs::read(pub_root.join(deleted_bitmap_file_name(80))).expect("read bm");
+            write_deleted_bitmap(&pub_root, 81, &bytes).expect("write bm 81");
+            pub_written.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(wait_flag(&pub_release, std::time::Duration::from_secs(30)));
+            let mut ptr = DeletedPointer::read_from(&pub_root)
+                .expect("read ptr")
+                .expect("ptr");
+            ptr.txid = 81;
+            ptr.write_atomic(&pub_root).expect("flip pointer");
+            pub_flipped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(
+            wait_flag(&artifact_written, std::time::Duration::from_secs(5)),
+            "publisher never wrote the artifact"
+        );
+        let gc_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gc_root = root.clone();
+        let gc_flag = std::sync::Arc::clone(&gc_done);
+        let gc_thread = std::thread::spawn(move || {
+            gc_inert_overlay_artifacts(&gc_root, true);
+            gc_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        // Fixed: the sweep blocks on the writer guard until the
+        // publisher flips. Pre-fix: it completes and unlinks the
+        // staged artifact inside the window.
+        let sweep_blocked = !wait_flag(&gc_done, std::time::Duration::from_secs(2));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher.join().expect("publisher panicked");
+        gc_thread.join().expect("gc panicked");
+        assert!(flipped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            dir.path().join(deleted_bitmap_file_name(81)).exists(),
+            "sweep unlinked staged artifact before its flip (#435); sweep_blocked={sweep_blocked}"
+        );
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 81);
+    }
+
+    #[test]
+    fn gc_sweep_keeps_updated_artifact_written_before_pointer_flip() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_valid_live_updated(dir.path(), 90);
+        let root = dir.path().to_path_buf();
+        let artifact_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_root = root.clone();
+        let pub_written = std::sync::Arc::clone(&artifact_written);
+        let pub_release = std::sync::Arc::clone(&release);
+        let publisher = std::thread::spawn(move || {
+            let entry = writer_guard_entry(&pub_root);
+            let _g = entry.mutex.lock();
+            let bytes = fs::read(pub_root.join(updated_patch_file_name(90))).expect("read patch");
+            write_updated_patch_file(&pub_root, 91, &bytes).expect("write patch 91");
+            pub_written.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(wait_flag(&pub_release, std::time::Duration::from_secs(30)));
+            let ptr = UpdatedPointer::from_patches(
+                91,
+                live_generation_name(&pub_root),
+                current_layout_desc(&pub_root).expect("layout"),
+                0,
+                &[],
+                &bytes,
+            );
+            ptr.write_atomic(&pub_root).expect("flip pointer");
+        });
+        assert!(
+            wait_flag(&artifact_written, std::time::Duration::from_secs(5)),
+            "publisher never wrote the artifact"
+        );
+        let gc_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gc_root = root.clone();
+        let gc_flag = std::sync::Arc::clone(&gc_done);
+        let gc_thread = std::thread::spawn(move || {
+            gc_inert_overlay_artifacts(&gc_root, true);
+            gc_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let sweep_blocked = !wait_flag(&gc_done, std::time::Duration::from_secs(2));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher.join().expect("publisher panicked");
+        gc_thread.join().expect("gc panicked");
+        assert!(
+            dir.path().join(updated_patch_file_name(91)).exists(),
+            "sweep unlinked staged patch before its flip (#435); sweep_blocked={sweep_blocked}"
+        );
+        let state = load_updated_state(dir.path(), 10, &schema())
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 91);
     }
 
     fn write_delete_journal(

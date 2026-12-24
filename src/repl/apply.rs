@@ -4571,6 +4571,14 @@ impl crate::Engine {
             // invisible to a path fsync.
             handle.flush_disk_date(date)?;
             crate::partition::sync_live_partition(&part_root, handle.schema())?;
+            // #435: the flush above took writers -> writer_guard
+            // transiently; now hold the writer guard itself across
+            // the artifact rename -> pointer flip window so the
+            // orphan sweep (same guard across read+unlink) cannot
+            // unlink this bitmap before the flip. Tier write guards
+            // are already held (tier -> ... -> writer_guard order).
+            let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+            let _writer_guard = _writer_entry.mutex.lock();
             if !bitmap_bytes.is_empty() {
                 write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
             }
@@ -4819,6 +4827,10 @@ impl crate::Engine {
             crate::partition::sync_live_partition(&part_root, handle.schema()).map_err(|e| {
                 crate::error::with_ctx(e, format!("sync_live_partition({})", part_root.display()))
             })?;
+            // #435: hold the writer guard across patch rename ->
+            // pointer flip (see apply_delete_commit).
+            let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+            let _writer_guard = _writer_entry.mutex.lock();
             let bytes = encode_updated_patches(&patches);
             write_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
                 crate::error::with_ctx(
@@ -5251,6 +5263,10 @@ impl crate::Engine {
                     bitmap_bytes,
                     previous,
                 } = d;
+                // #435: hold the writer guard across artifact
+                // rename -> pointer flip (see apply_delete_commit).
+                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                let _writer_guard = _writer_entry.mutex.lock();
                 if !bitmap_bytes.is_empty() {
                     write_deleted_bitmap(&part_root, commit.txid, &bitmap_bytes)?;
                 }
@@ -5289,6 +5305,10 @@ impl crate::Engine {
                     patches,
                     previous,
                 } = u;
+                // #435: hold the writer guard across patch rename
+                // -> pointer flip (see apply_delete_commit).
+                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                let _writer_guard = _writer_entry.mutex.lock();
                 let bytes = encode_updated_patches(&patches);
                 write_updated_patch_file(&part_root, commit.txid, &bytes)?;
                 pointer.write_atomic(&part_root)?;

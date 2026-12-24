@@ -6163,32 +6163,16 @@ fn execute_delete(
         return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
-    // §6.2 step 2: bitmap files durable before the marker.
-    for s in &staged {
-        if let Some(bm) = &s.bitmap {
-            if let Err(e) = write_deleted_bitmap(&s.part_root, txid, bm.as_bytes()) {
-                cleanup_delete_bitmaps(&staged, txid);
-                return Err(e);
-            }
-        }
-    }
-    // F7 ordering: sync live column files before the journal
-    // marker below can become durable — a durable tombstone
-    // pointer must imply durable columns up to snapshot_end
-    // (recovery hard-refuses snapshot_end past physical rows).
-    for s in &staged {
-        // Flush writer buffers first (userspace bytes are
-        // invisible to a path fsync), then sync the files.
-        if let Err(e) = handle.flush_disk_date(s.date) {
-            cleanup_delete_bitmaps(&staged, txid);
-            return Err(e);
-        }
-        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
-            cleanup_delete_bitmaps(&staged, txid);
-            return Err(e);
-        }
-    }
-    delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
+    // §6.2 step 2 (bitmap files durable before the marker) and the
+    // F7 column sync now run INSIDE the commit closure below, under
+    // commit_guard + the per-partition writer guards (#435): the
+    // orphan sweep holds the writer guard across its pointer read +
+    // unlink, so an artifact renamed before its pointer flip is
+    // only safe from the sweep while the publisher holds that guard
+    // across both. The durable order (columns synced, bitmaps
+    // durable, then the journal marker, then flips) is unchanged;
+    // a pre-marker failure still lands in the closure's
+    // `!marker_durable` cleanup below.
 
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("DELETE requires a disk-backed engine".to_string()))?;
@@ -6237,6 +6221,44 @@ fn execute_delete(
         // Last pre-marker cancellation point (§2.5): past the
         // fsynced journal the statement commits regardless.
         check_token(cancel)?;
+
+        // F7 ordering: sync live column files before the journal
+        // marker below can become durable — a durable tombstone
+        // pointer must imply durable columns up to snapshot_end
+        // (recovery hard-refuses snapshot_end past physical rows).
+        // Flush writer buffers first (userspace bytes are invisible
+        // to a path fsync), then sync the files. This runs BEFORE
+        // the writer guards: flushing takes writers -> writer_guard
+        // transiently, and no lock outside the writer guard may be
+        // taken while holding it (#435 lock contract).
+        for s in &staged {
+            handle.flush_disk_date(s.date)?;
+            crate::partition::sync_live_partition(&s.part_root, schema)?;
+        }
+        // #435: hold every staged partition's writer guard (in
+        // part_root order, after commit_guard — the documented
+        // order delete -> commit -> ... -> writers -> writer_guard)
+        // from the bitmap renames below until the pointer flips.
+        // The orphan sweep takes the same guard across its whole
+        // read+unlink, so it can never unlink a staged bitmap whose
+        // pointer has not flipped yet, nor a successor bitmap
+        // published after its pointer snapshot.
+        let mut guard_roots: Vec<std::path::PathBuf> =
+            staged.iter().map(|s| s.part_root.clone()).collect();
+        guard_roots.sort();
+        guard_roots.dedup();
+        let guard_entries: Vec<_> = guard_roots
+            .iter()
+            .map(|r| crate::partition::writer_guard_entry(r))
+            .collect();
+        let _writer_guards: Vec<_> = guard_entries.iter().map(|e| e.mutex.lock()).collect();
+        // §6.2 step 2: bitmap files durable before the marker.
+        for s in &staged {
+            if let Some(bm) = &s.bitmap {
+                write_deleted_bitmap(&s.part_root, txid, bm.as_bytes())?;
+            }
+        }
+        delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 
         let tx_dir = root.join(".tx");
         crate::partition::create_dir_all_synced(&tx_dir)?;
@@ -9001,6 +9023,10 @@ fn execute_update(
         state: UpdatedState,
         part_root: std::path::PathBuf,
         prev_txid: Option<u64>,
+        // Encoded patch image; the file write itself is deferred
+        // into the commit closure (#435: artifact rename -> pointer
+        // flip must run under the partition writer guard).
+        bytes: Vec<u8>,
     }
     let mut staged_files: Vec<StagedFiles> = Vec::with_capacity(staged.len());
     let cleanup_files = |staged_files: &[StagedFiles], staged: &[StagedUpdate]| {
@@ -9042,10 +9068,6 @@ fn execute_update(
             }
         }
         let bytes = encode_updated_patches(&patches);
-        if let Err(e) = write_updated_patch_file(&s.part_root, txid, &bytes) {
-            cleanup_files(&staged_files, &staged);
-            return Err(e);
-        }
         let pointer = UpdatedPointer::from_patches(
             txid,
             s.gen_name.clone(),
@@ -9059,12 +9081,13 @@ fn execute_update(
             pointer,
             part_root: s.part_root.clone(),
             prev_txid: s.prev_txid,
+            bytes,
         });
     }
-    if let Err(e) = update_fault_checkpoint(UPDATE_FAULT_AFTER_STAGING) {
-        cleanup_files(&staged_files, &staged);
-        return Err(e);
-    }
+    // The patch-file writes + UPDATE_FAULT_AFTER_STAGING checkpoint
+    // moved into the commit closure below (#435, DELETE twin): a
+    // pre-marker failure there still hits the `!marker_durable`
+    // cleanup_files path, exactly as the old out-of-line error arms.
 
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("UPDATE requires a disk-backed engine".to_string()))?;
@@ -9113,6 +9136,27 @@ fn execute_update(
             let _ = i;
         }
         check_token(cancel)?;
+        // #435 (DELETE twin): hold every staged partition's writer
+        // guard (part_root order, after commit_guard) from the
+        // patch-file renames below until the pointer flips, so the
+        // orphan sweep — which holds the same guard across its
+        // pointer read + unlink — can never unlink a staged patch
+        // whose pointer has not flipped yet. The F7 flush/sync loop
+        // above ran before this closure, so no writers-lock traffic
+        // happens under the writer guard.
+        let mut guard_roots: Vec<std::path::PathBuf> =
+            staged_files.iter().map(|f| f.part_root.clone()).collect();
+        guard_roots.sort();
+        guard_roots.dedup();
+        let guard_entries: Vec<_> = guard_roots
+            .iter()
+            .map(|r| crate::partition::writer_guard_entry(r))
+            .collect();
+        let _writer_guards: Vec<_> = guard_entries.iter().map(|e| e.mutex.lock()).collect();
+        for f in &staged_files {
+            write_updated_patch_file(&f.part_root, txid, &f.bytes)?;
+        }
+        update_fault_checkpoint(UPDATE_FAULT_AFTER_STAGING)?;
         let tx_dir = root.join(".tx");
         crate::partition::create_dir_all_synced(&tx_dir)?;
         let journal_path = tx_dir.join(format!("update-{txid}"));
