@@ -7041,7 +7041,13 @@ impl crate::Engine {
             if !storage.join(crate::partition::CHECKSUMS_FILE).exists() {
                 return;
             }
-            if let Err(e) = crate::partition::write_partition_checksums(&storage, handle.schema()) {
+            // #388: trusted form — this heal just cut (or verified
+            // already-cut) bytes against its WAL proof above, so
+            // the sidecar rewrite is this operation's own
+            // provenance, not a checkpoint re-certifying disk bytes.
+            if let Err(e) =
+                crate::partition::write_partition_checksums_trusted(&storage, handle.schema())
+            {
                 eprintln!(
                     "[repl] startup heal: table {table:?} partition {date}: \
                      post-heal sidecar rewrite failed ({e}); will retry next startup"
