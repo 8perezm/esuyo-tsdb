@@ -3527,6 +3527,14 @@ fn truncate_partition_tail_inner(
             }
         }
     }
+    // #434: a cut that actually shortened a live column file is a
+    // non-append mutation — bump the writer-guard epoch under the
+    // guard so a `#382` pre-sync watermark recorded before the cut
+    // can never cover bytes regrown over the cut without an fsync
+    // (`live_partition_covered` requires an exact epoch match).
+    if cut_any {
+        writer_guard.epoch.fetch_add(1, Ordering::SeqCst);
+    }
     // #388: this operation just made the cut under the writer
     // guard; rewrite an existing sidecar from the surviving
     // bytes now (trusted provenance = this cut), so the next
@@ -4164,6 +4172,21 @@ pub(crate) fn rollback_segment_rename(
     if matches!(CompressionPlan::load(&storage, schema), Ok(Some(_))) {
         return Ok(());
     }
+    // Writer guard (#434): held across the rename-back loop below —
+    // renaming a live column file out to its segment name and
+    // restoring an empty placeholder is a non-append mutation of
+    // live bytes, so it must serialize with appends/publishers like
+    // every other live mutation, and the epoch bump after a rename
+    // invalidates any `#382` pre-sync watermark recorded before the
+    // rollback (the restored placeholder is shorter than the
+    // recorded lengths, and a later regrow must not re-cover).
+    // Lock order: leaf (innermost), as in `merge_segment_into_live`;
+    // the sole caller (`tx_rollback_touched`) holds only outer
+    // tier/commit guards here and takes `writers -> writer_guard`
+    // afterwards in the truncate that follows.
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
+    let mut renamed_any = false;
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
         let live = storage.join(&def.name);
@@ -4183,6 +4206,7 @@ pub(crate) fn rollback_segment_rename(
                 }
             }
             rename_replace(&live, &seg)?;
+            renamed_any = true;
             // Restore the empty live placeholder the rename replaced.
             if def.is_var_blob_storage() {
                 let mut f = OpenOptions::new().create(true).append(true).open(&live)?;
@@ -4197,6 +4221,10 @@ pub(crate) fn rollback_segment_rename(
                 let _ = OpenOptions::new().create(true).append(true).open(&live);
             }
         }
+    }
+    // #434: invalidate earlier pre-sync watermarks (see above).
+    if renamed_any {
+        writer_guard.epoch.fetch_add(1, Ordering::SeqCst);
     }
     // F5: strict — rollback renames decide the pre-transaction
     // shape a crash must restore; a lost rename would resurrect
@@ -4418,6 +4446,25 @@ pub(crate) fn presync_live_partition(
 /// no longer the bytes on disk, so the caller syncs as before).
 /// Cheap metadata only — no reads, no fsyncs. The writer guard is
 /// held across the check so a generation flip cannot interleave.
+///
+/// #434 soundness contract: the length term alone would wrongly
+/// cover bytes rewritten in place or truncated-and-regrown to the
+/// recorded length, so EVERY product path that mutates live column
+/// bytes non-append must bump the writer-guard epoch under the
+/// guard (then the exact-epoch term rejects the stale watermark):
+/// `truncate_partition_tail_inner` and recovery's torn-tail trim
+/// here, `merge_segment_into_live` (in-place pwrite / zero-copy
+/// rename-over) and `rollback_segment_rename` here,
+/// `Table::truncate_partition_to_inner` (the replicated TxCommit
+/// rollback cut in `sql/tx.rs`) and the failed-append rollback cut
+/// in `append_inner` (table.rs), plus `flip_current` /
+/// `remove_current` for generation switches (seal / ALTER / vacuum
+/// / compression publish). Append-only writes never bump (they
+/// extend beyond the recorded lengths; rows beyond `snapshot_end`
+/// stay outside the pointer's durable claim). Staging/segment and
+/// symbol-dictionary files are not live schema columns and are
+/// outside this watermark. A tier MOVE changes the canonical
+/// partition path key, so the old entry simply does not match.
 pub(crate) fn live_partition_covered(
     partition_root: &Path,
     schema: &[ColumnDef],
@@ -7726,6 +7773,16 @@ pub(crate) fn merge_segment_into_live(
             "cannot merge a segment into a compressed partition generation".into(),
         ));
     }
+    // #434: the merge rewrites live column bytes in place (pwrite)
+    // or renames segment files over them — a non-append mutation.
+    // Bump the writer-guard epoch under the guard BEFORE any byte
+    // moves, so a `#382` pre-sync watermark recorded earlier (same
+    // generation/layout/rows/lengths afterwards) can no longer be
+    // treated as covering the merged bytes when `sync_live` is
+    // false (reviewer case 2). Callers already drop cached writers
+    // before merging, so the stale-writer reopen this can trigger
+    // on the next append is the designed path.
+    writer_guard.epoch.fetch_add(1, Ordering::SeqCst);
     // Final timestamp sorted flag, computed BEFORE any byte moves
     // (prefix still intact, segment still in place). Persisted
     // after the merge succeeds; a stale-true flag would corrupt
@@ -10514,6 +10571,14 @@ fn recover_partition_dir_inner(
                 }
             }
         }
+    }
+    // #434: recovery cuts above are non-append live mutations
+    // (torn-tail trim / quarantine) — bump the writer-guard epoch
+    // under the guard held for the whole recovery so no `#382`
+    // pre-sync watermark recorded before recovery in this process
+    // (live `open_writer` healing) can cover regrown bytes.
+    if recovery_changed_any {
+        writer_guard.epoch.fetch_add(1, Ordering::SeqCst);
     }
     // #388: recovery itself just truncated/quarantined bytes
     // whose checkpointed prefix it verified above
@@ -15562,6 +15627,93 @@ mod tests {
         assert!(
             !live_partition_covered(&part, &schema, "-", &layout, 2),
             "shrunk column file is not covered"
+        );
+    }
+
+    /// #434 reviewer case 2 through the product path: an in-place
+    /// segment merge (`merge_segment_into_live` with
+    /// `sync_live=false`, the standalone deferred-sync shape)
+    /// rewrites covered bytes at identical file lengths. The
+    /// pre-fix length-only watermark still reported covered; the
+    /// merge's writer-epoch bump must invalidate it. (A raw pwrite
+    /// bypassing every product function is outside the writer
+    /// model — all product writers hold the writer guard.)
+    #[test]
+    fn presync_watermark_invalidated_by_segment_merge_382() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("t");
+        let part = write_raw_partition(&root);
+        let schema = schema();
+        let layout = LayoutDesc::default();
+        presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+        assert!(
+            live_partition_covered(&part, &schema, "-", &layout, 2),
+            "recorded sync covers its apply"
+        );
+        // Segment txid 9: one replacement row (values differ from
+        // the live row 1), merged in place at start_row=1 with NO
+        // live sync — exactly the deferred-sync standalone shape.
+        std::fs::write(part.join(".seg-9--ts"), 99i64.to_le_bytes()).expect("seg ts");
+        std::fs::write(part.join(".seg-9--sym"), 7u32.to_le_bytes()).expect("seg sym");
+        std::fs::write(part.join(".seg-9--px"), 9.5f64.to_le_bytes()).expect("seg px");
+        let mut noop = || Ok(());
+        merge_segment_into_live(&part, &schema, 9, 1, 1, false, &mut noop).expect("merge");
+        // Sanity: the rewrite really landed at identical lengths.
+        let px = std::fs::read(part.join("px")).expect("read px in");
+        assert_eq!(px.len(), 16, "in-place merge keeps lengths");
+        assert_eq!(&px[8..16], &9.5f64.to_le_bytes(), "row 1 rewritten");
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 2),
+            "#434 case 2: in-place rewritten bytes must not be covered \
+             by the pre-merge watermark"
+        );
+    }
+
+    /// #434 reviewer case 3 through the product cut: presync,
+    /// then `truncate_partition_tail` (the by-path rollback cut)
+    /// below the recorded lengths, then an extend-only regrow —
+    /// the INSERT append shape — back to exactly the recorded
+    /// lengths, still unsynced. The pre-fix length-only watermark
+    /// reported covered again; the cut's writer-epoch bump must
+    /// keep it invalidated. The `Table` twin of this cut (the
+    /// replicated TxCommit rollback in `sql/tx.rs`) is pinned in
+    /// table.rs (`presync_watermark_invalidated_by_rollback_truncate_and_append`).
+    #[test]
+    fn presync_watermark_invalidated_by_truncate_and_regrow_382() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("t");
+        let part = write_raw_partition(&root);
+        let schema = schema();
+        let layout = LayoutDesc::default();
+        presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+        assert!(
+            live_partition_covered(&part, &schema, "-", &layout, 2),
+            "recorded sync covers its apply"
+        );
+        let kept = truncate_partition_tail(&part, &schema, 1).expect("rollback cut");
+        assert_eq!(kept, 1, "cut to one row");
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 2),
+            "shrunk below recorded lengths: not covered"
+        );
+        // Extend-only regrow to the original lengths (new values,
+        // no fsync) — the shape a later INSERT append produces.
+        for (name, bytes) in [
+            ("ts", 99i64.to_le_bytes().to_vec()),
+            ("sym", 7u32.to_le_bytes().to_vec()),
+            ("px", 9.5f64.to_le_bytes().to_vec()),
+        ] {
+            OpenOptions::new()
+                .append(true)
+                .open(part.join(name))
+                .expect("regrow open")
+                .write_all(&bytes)
+                .expect("regrow append");
+        }
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 2),
+            "#434 case 3: truncate-then-regrow to the recorded lengths \
+             must not resurrect coverage"
         );
     }
 
