@@ -255,6 +255,18 @@ fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, 
 }
 
 fn main() -> ExitCode {
+    // Periodic heap trim (#335), as in esuyo-server: hand the free
+    // glibc heap top back to the OS every 10 s (see there).
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            // SAFETY: glibc `malloc_trim(0)` on Linux (see server).
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        });
+    }
     // `--version` is answered before any runtime setup so it works on
     // a bare invocation (no --node, no password).
     if matches!(
