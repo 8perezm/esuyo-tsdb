@@ -629,6 +629,26 @@ fn settled_ok(signal: &DoneSignal) -> bool {
     done.done && done.error.is_none()
 }
 
+/// Recorded error of the newest settled-failed vacuum under
+/// `root`, if any (#332 round 5, PITR restore; see
+/// `bg_seal::settled_error`).
+pub fn settled_error(root: &Path) -> Option<String> {
+    let state = coord().state.lock().expect("bg-vacuum state");
+    for ((_, _), s) in state
+        .slots
+        .iter()
+        .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+    {
+        let done = s.done.0.lock().expect("bg-vacuum done");
+        if done.done {
+            if let Some((kind, msg)) = &done.error {
+                return Some(format!("{kind:?}: {msg}"));
+            }
+        }
+    }
+    None
+}
+
 fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
     for mut job in rx {
         let tx_ref = &tx;
