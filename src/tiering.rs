@@ -858,6 +858,18 @@ pub struct TierRegistry {
     /// out inert guards (see its doc comment).
     hot_only: bool,
     mover_started: AtomicBool,
+    /// #433: set by `stop_mover_bounded` to ask the background mover
+    /// thread to exit after its current pass (its scan sleep is
+    /// sliced so the flag is noticed within ~50 ms, not after a
+    /// whole `scan_secs` interval).
+    mover_stop: AtomicBool,
+    /// #433: set as the mover thread's last action before returning.
+    mover_finished: AtomicBool,
+    /// #433: whether a policy pass is executing right now.
+    mover_pass_active: AtomicBool,
+    /// #433: the mover thread, kept so shutdown can join it (bounded
+    /// by polling `mover_finished`, never an unbounded join).
+    mover_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     move_seq: AtomicU64,
 }
 
@@ -1017,6 +1029,10 @@ impl TierRegistry {
             writable: AtomicBool::new(writable),
             hot_only,
             mover_started: AtomicBool::new(false),
+            mover_stop: AtomicBool::new(false),
+            mover_finished: AtomicBool::new(false),
+            mover_pass_active: AtomicBool::new(false),
+            mover_handle: Mutex::new(None),
             move_seq: AtomicU64::new(0),
         });
         if writable {
@@ -2350,24 +2366,103 @@ impl TierRegistry {
     /// loop checks `inserts_active` and the append fence never blocks
     /// dates other than the one moving).
     pub fn ensure_mover_started(self: &Arc<Self>, scan_secs: u64, rate: u64) {
-        if self
-            .mover_started
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
+        let mut slot = crate::lock(&self.mover_handle);
+        if slot.is_some() {
+            if !self.mover_finished.load(Ordering::SeqCst) {
+                return; // mover thread alive (started is implied)
+            }
+            // Previous mover exited (stop requested and honoured):
+            // join it (returns at once) and fall through to respawn.
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+            self.mover_started.store(false, Ordering::SeqCst);
         }
+        self.mover_stop.store(false, Ordering::SeqCst);
+        self.mover_finished.store(false, Ordering::SeqCst);
+        self.mover_started.store(true, Ordering::SeqCst);
         let registry = Arc::clone(self);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("esuyo-tier-mover".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(scan_secs.max(1)));
-                if registry.policy().is_empty() {
-                    continue;
+            .spawn(move || {
+                let scan = Duration::from_secs(scan_secs.max(1));
+                loop {
+                    // Interruptible scan sleep (#433): slice it so a
+                    // shutdown stop is noticed within ~50 ms instead
+                    // of after a whole scan interval.
+                    let mut remaining = scan;
+                    while remaining > Duration::ZERO && !registry.mover_stop.load(Ordering::SeqCst)
+                    {
+                        let slice = remaining.min(Duration::from_millis(50));
+                        std::thread::sleep(slice);
+                        remaining -= slice;
+                    }
+                    if registry.mover_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if registry.policy().is_empty() {
+                        continue;
+                    }
+                    registry.mover_pass_active.store(true, Ordering::SeqCst);
+                    let _ = registry.run_policy_pass(today_date(), rate);
+                    registry.mover_pass_active.store(false, Ordering::SeqCst);
                 }
-                let _ = registry.run_policy_pass(today_date(), rate);
-            })
-            .ok();
+                registry.mover_finished.store(true, Ordering::SeqCst);
+            });
+        match spawned {
+            Ok(handle) => *slot = Some(handle),
+            Err(_) => {
+                // No thread will ever set `mover_finished`; mark it
+                // so a later stop reports the mover as down instead
+                // of waiting out its bound for a thread that does
+                // not exist.
+                self.mover_finished.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// #433: ask the background mover to stop and wait (bounded) for
+    /// the thread to finish its current pass and exit. Returns
+    /// `true` when no mover thread remains (never started, already
+    /// stopped, or stopped within `bound`); `false` when the bound
+    /// elapsed with the thread still alive/passing — the caller
+    /// (Raft shutdown) must surface that loudly, never as silent
+    /// success. A pass in flight is never interrupted mid-MOVE; it
+    /// finishes, then the loop notices the stop flag. After a
+    /// successful stop, `ensure_mover_started` may respawn the mover
+    /// (SET TIER POLICY on a live engine).
+    pub fn stop_mover_bounded(&self, bound: Duration) -> bool {
+        if !self.mover_started.load(Ordering::SeqCst) && crate::lock(&self.mover_handle).is_none() {
+            return true;
+        }
+        self.mover_stop.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            if self.mover_finished.load(Ordering::SeqCst) {
+                if let Some(handle) = crate::lock(&self.mover_handle).take() {
+                    let _ = handle.join();
+                }
+                self.mover_started.store(false, Ordering::SeqCst);
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(
+                Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+            );
+        }
+    }
+
+    /// #433: whether a tier policy pass is executing right now.
+    pub fn mover_pass_in_progress(&self) -> bool {
+        self.mover_pass_active.load(Ordering::SeqCst)
+    }
+
+    /// #433: whether the background mover thread is currently alive.
+    pub fn mover_running(&self) -> bool {
+        self.mover_started.load(Ordering::SeqCst) && !self.mover_finished.load(Ordering::SeqCst)
     }
 
     /// One policy sweep against reference date `today`: every known
@@ -3860,6 +3955,41 @@ mod tests {
                 assert!(!is_tier_state_rel(rel), "{rel} must be copied");
             }
         }
+    }
+
+    /// #433: the background mover can be stopped (bounded) and the
+    /// registry reports it down; a stopped mover does not run
+    /// passes, and `ensure_mover_started` respawns it afterwards
+    /// (SET TIER POLICY on a live engine after a stop).
+    #[test]
+    fn mover_stop_bounded_stops_thread_and_ensure_respawns_433() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = registry_with_warm(dir.path());
+        // Never started: stop is an immediate success.
+        assert!(
+            registry.stop_mover_bounded(Duration::from_secs(1)),
+            "stop before start must succeed at once"
+        );
+        assert!(!registry.mover_running());
+        registry.ensure_mover_started(3600, 0);
+        assert!(registry.mover_running(), "mover thread must be running");
+        let t0 = std::time::Instant::now();
+        assert!(
+            registry.stop_mover_bounded(Duration::from_secs(5)),
+            "mover sleeping in its scan must stop well within the bound"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "interruptible sleep: stop took {:?}",
+            t0.elapsed()
+        );
+        assert!(!registry.mover_running(), "mover must be down after stop");
+        assert!(!registry.mover_pass_in_progress());
+        // Respawn after stop works (live-engine SET POLICY path).
+        registry.ensure_mover_started(3600, 0);
+        assert!(registry.mover_running(), "mover must respawn after stop");
+        assert!(registry.stop_mover_bounded(Duration::from_secs(5)));
+        assert!(!registry.mover_running());
     }
 
     fn registry_with_warm(tmp: &Path) -> Arc<TierRegistry> {

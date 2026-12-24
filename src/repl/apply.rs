@@ -6221,7 +6221,11 @@ impl crate::Engine {
                             format!("verify_overlapping_prefix({table:?},{date})"),
                         ));
                     }
-                    handle.truncate_partition_date(date, start_row)?;
+                    // Boot/replay heal (#414): startup replay only
+                    // (`torn_tail_healable`), previous incarnation
+                    // drained — the one live-replay shape allowed
+                    // to cut below the published watermark.
+                    handle.truncate_partition_date_at_boot(date, start_row)?;
                     replay_verify_invalidate(&handle, date);
                     eprintln!(
                         "[repl] healed torn Append tail on {table:?} at {date} \
@@ -7722,7 +7726,11 @@ impl crate::Engine {
                     continue;
                 }
             }
-            match handle.truncate_partition_date(date, proven_rows) {
+            // Boot heal (#414 exempt): runs at node start, after
+            // the previous incarnation drained on shutdown, so
+            // cutting below the seeded published-looking physical
+            // count strands no mapping.
+            match handle.truncate_partition_date_at_boot(date, proven_rows) {
                 Ok(actual) => {
                     eprintln!(
                         "[repl] startup heal: table {table:?} partition {date}: truncated \

@@ -2406,18 +2406,22 @@ pub struct TableHandle {
     /// watermark map. Held only for map/cache bookkeeping — never
     /// across appends, flushes or scans.
     ///
-    /// F-08 (deferred, storage audit): the read hold ends when a
-    /// `DiskSnapshot` is built, so a concurrent rollback truncate
-    /// (`truncate_partition_date`, write hold) can shorten column
+    /// F-08 / #414: the read hold ends when a `DiskSnapshot` is
+    /// built, so a concurrent rollback truncate
+    /// (`truncate_partition_date`, write hold) could shorten column
     /// files under mmaps an in-flight query still holds via
     /// `Arc<Mmap>` — the SIGBUS-class window the audit describes.
-    /// Holding the read gate inside `DiskSnapshot` for the
-    /// snapshot's lifetime would close it, but would serialize
+    /// Closed without copy-on-write by the #414 invariant: a live
+    /// cut refuses `keep_rows < W` (the published watermark, see
+    /// `check_live_cut_above_published`), and published readers
+    /// only touch bytes below `W`; the one cut shape that goes
+    /// below `W` (boot heal / torn-tail replay) runs only at node
+    /// start, after the previous incarnation fully drained its
+    /// in-flight applies (`RaftRuntime::shutdown`), so no mapping
+    /// from that incarnation exists. Holding the read gate inside
+    /// `DiskSnapshot` for its lifetime would instead serialize
     /// every publish/rollback behind long scans, violating
-    /// live-INSERT priority. The proper fix is copy-on-write
-    /// truncate (build a new generation, flip `CURRENT`, as seals
-    /// do) — too large/contested for the storage-fix pass, so
-    /// this remains a known, documented window, not a silent one.
+    /// live-INSERT priority.
     publish_gate: PublishGate,
     /// Subscription cursor watermark (PUBSUB design §5.1). Advanced
     /// *inside* the publish gate write hold that makes rows visible,
@@ -2567,6 +2571,44 @@ impl Drop for TrackedGuard<'_> {
     fn drop(&mut self) {
         crate::rt_watchdog::unregister_guard(self.id);
     }
+}
+
+/// #414 live-cut invariant (see `TableHandle::truncate_partition_date`):
+/// refuse `keep_rows < W`, where `W` is this handle's published
+/// (visible) row count for `date` when one has been published.
+/// An absent entry means no reader ever snapshot this partition
+/// through this handle, so there is no published watermark to
+/// strand; the lazy-load in `visible_count` would only restate
+/// the physical length, which a legitimate rollback of an
+/// unpublished tail is exactly entitled to cut below.
+///
+/// This is a returned error, deliberately NOT a panic (#414
+/// production-hit review): a panic here unwinds through rollback
+/// cleanup that callers only complete on the `Err` path
+/// (auto-seal holds, WAL poison/outcome-unknown handling) and
+/// kills the connection or SM-apply task; the locks themselves
+/// would survive (`crate::lock` recovers poison, the publish
+/// gate guard drops cleanly), but the torn caller state would
+/// not. `Err` keeps the refusal loud (callers poison/log) with
+/// the partition untouched — the check runs before any cut.
+fn check_live_cut_above_published(
+    disk: &DiskTable,
+    table: &str,
+    date: Date,
+    keep_rows: u64,
+) -> Result<()> {
+    if let Some(w) = crate::lock(&disk.visible).get(&date).copied() {
+        if keep_rows < w as u64 {
+            return Err(Error::CorruptColumnFile(format!(
+                "#414: live cut to {keep_rows} rows goes below the published \
+                 row count {w} for table {table:?} partition {date}; cuts below \
+                 the published watermark are boot-only (previous incarnation \
+                 drained, no mapping exists) and must use \
+                 truncate_partition_date_at_boot"
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl TableHandle {
@@ -4644,6 +4686,22 @@ impl TableHandle {
     /// rollback of a partially applied statement). Disk partitions
     /// truncate their column files; in-memory partitions truncate
     /// their vectors. Returns the row count now present.
+    ///
+    /// #414 invariant: a LIVE cut never goes below the published
+    /// row count `W` (the visible watermark readers snapshot
+    /// against). Readers only touch bytes below `W`, so cutting to
+    /// `keep_rows >= W` cannot strand a pinned mmap; every live
+    /// caller here is a rollback to the pre-append/pre-tx start,
+    /// which is exactly `W`. Cuts below `W` are boot-only (startup
+    /// heal, torn-tail replay), where no mapping from a previous
+    /// incarnation can exist once that incarnation has drained
+    /// (`RaftRuntime::shutdown`); they go through
+    /// [`Self::truncate_partition_date_at_boot`]. Tx Segment
+    /// rollbacks (`_for_txid` / `_for_commit_record`) are exempt
+    /// from the visible-map check: there `keep_rows` is the tx's
+    /// allocated start (proven by the txid/commit-record evidence),
+    /// i.e. exactly the pre-tx watermark, while the visible map
+    /// already counts the tx's own tail.
     pub fn truncate_partition_date(&self, date: Date, keep_rows: u64) -> Result<usize> {
         self.truncate_partition_date_for_txid(date, keep_rows, None)
     }
@@ -4674,6 +4732,14 @@ impl TableHandle {
             }
             TableKind::Disk(disk) => {
                 let _gate = self.publish_gate.write();
+                // No visible-map check here (#414): this is a tx
+                // rollback to the tx's allocated start recorded in
+                // the commit record (`committed_start == keep_rows`
+                // is enforced by the proof checks below), and the
+                // visible map at this point includes the tx's own
+                // segment-merged tail — the pre-tx watermark the
+                // invariant names is `keep_rows` itself, by
+                // construction of the proof, not the current map.
                 {
                     let table = disk.lock();
                     table.truncate_partition_to_for_commit_record(
@@ -4700,6 +4766,43 @@ impl TableHandle {
         keep_rows: u64,
         rollback_txid: Option<u64>,
     ) -> Result<usize> {
+        // Tx Segment rollback (`Some(txid)`): exempt from the
+        // visible-map assert for the same reason as the
+        // commit-record variant — `keep_rows` is the tx's allocated
+        // start (the pre-tx watermark), while the visible map
+        // already counts this tx's merged tail. The strict
+        // statement-rollback path (`None`) keeps the assert.
+        let allow_below_published = rollback_txid.is_some();
+        self.truncate_partition_date_for_txid_inner(
+            date,
+            keep_rows,
+            rollback_txid,
+            allow_below_published,
+        )
+    }
+
+    /// Boot-only cut below the published watermark (#414): startup
+    /// heal and torn-tail replay, run before this incarnation
+    /// serves readers and after the previous incarnation has fully
+    /// drained (`RaftRuntime::shutdown` waits for its in-flight
+    /// applies), so no pinned mapping from a previous incarnation
+    /// can exist. Live rollbacks must use
+    /// [`Self::truncate_partition_date`] (refuses `keep_rows < W`).
+    pub(crate) fn truncate_partition_date_at_boot(
+        &self,
+        date: Date,
+        keep_rows: u64,
+    ) -> Result<usize> {
+        self.truncate_partition_date_for_txid_inner(date, keep_rows, None, true)
+    }
+
+    fn truncate_partition_date_for_txid_inner(
+        &self,
+        date: Date,
+        keep_rows: u64,
+        rollback_txid: Option<u64>,
+        allow_below_published: bool,
+    ) -> Result<usize> {
         match &self.kind {
             TableKind::Mem(mem) => {
                 mem.truncate_to(&self.schema, date, keep_rows as usize);
@@ -4714,6 +4817,9 @@ impl TableHandle {
                 // absolutely (not monotonic publish): physical rows
                 // were just cut to `keep_rows`.
                 let _gate = self.publish_gate.write();
+                if !allow_below_published {
+                    check_live_cut_above_published(disk, &self.name, date, keep_rows)?;
+                }
                 {
                     let table = disk.lock();
                     match rollback_txid {
@@ -4725,9 +4831,10 @@ impl TableHandle {
                 }
                 // Watermark follows the ACTUAL post-truncate physical
                 // count (a missing partition truncates to a no-op 0,
-                // never to `keep_rows`). F-08: see the deferred
-                // copy-on-write-truncate note on `publish_gate` —
-                // this in-place cut is the known mmap window.
+                // never to `keep_rows`). F-08/#414: live cuts refuse
+                // `keep_rows < W` above, so this in-place cut never
+                // strands a published reader's mmap (see the note on
+                // `publish_gate`); boot cuts use the exempt variant.
                 let actual = {
                     let table = disk.lock();
                     table.row_count(date)?
@@ -6819,9 +6926,15 @@ mod tests {
             "cached writer count must bump per append"
         );
         // Rollback-style truncate: writer dropped, count must
-        // reflect the truncated files, not the stale cache.
+        // reflect the truncated files, not the stale cache. This
+        // manual cut to 1 goes below the published count (3), which
+        // #414 reserves for boot heals — production live rollbacks
+        // cut to the pre-append watermark — so it uses the boot
+        // variant explicitly.
         assert_eq!(
-            handle.truncate_partition_date(date, 1).expect("truncate"),
+            handle
+                .truncate_partition_date_at_boot(date, 1)
+                .expect("truncate"),
             1
         );
         assert_eq!(
@@ -6838,6 +6951,60 @@ mod tests {
             "reopened writer reseeds from the truncated files"
         );
         assert_eq!(handle.row_count_for_date(date).expect("visible"), 2);
+    }
+
+    /// #414 invariant: a LIVE cut below the published watermark
+    /// `W` is refused with an error (readers pin mmaps up to `W`;
+    /// a panic here would unwind through rollback cleanup, see
+    /// `check_live_cut_above_published`); the boot variant is the
+    /// only sanctioned below-`W` cut. N=1 partition, published 3
+    /// rows: cut to W=3 succeeds, live cut to 1 returns Err and
+    /// leaves rows intact, boot cut to 1 succeeds.
+    #[test]
+    fn live_cut_below_published_watermark_refused_414() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let date = Date::new(2026, 12, 11).expect("date");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11 10:00:00', 1), ('2026-12-11 10:00:01', 2), \
+                 ('2026-12-11 10:00:02', 3)",
+            )
+            .expect("insert 3 published");
+        assert_eq!(handle.row_count_for_date(date).expect("visible W"), 3);
+        // Live rollback shape first: cut to W itself is allowed
+        // (no-op at the watermark) — proves the refusal is about
+        // going BELOW W, not about cutting at all.
+        assert_eq!(
+            handle.truncate_partition_date(date, 3).expect("cut to W"),
+            3
+        );
+        // Live cut below W: returned error, nothing cut, no panic.
+        let err = handle
+            .truncate_partition_date(date, 1)
+            .expect_err("live cut below W must be refused (#414)");
+        let text = err.to_string();
+        assert!(
+            text.contains("#414: live cut to 1 rows goes below the published"),
+            "refusal must name the invariant, got: {text}"
+        );
+        assert_eq!(
+            handle.row_count_for_date(date).expect("visible intact"),
+            3,
+            "refused live cut leaves published rows intact"
+        );
+        // Boot variant is the sanctioned below-W cut.
+        assert_eq!(
+            handle
+                .truncate_partition_date_at_boot(date, 1)
+                .expect("boot cut below W"),
+            1
+        );
     }
 
     /// Public write-path audit (A1 continuation): every catalog write

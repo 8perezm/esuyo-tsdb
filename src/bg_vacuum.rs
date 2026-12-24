@@ -140,6 +140,21 @@ pub fn register_engine(engine: &Arc<crate::Engine>) {
     st.engines.push(Arc::downgrade(engine));
 }
 
+/// #433: drop every registration whose engine root is `root`, so the
+/// periodic sweep thread can no longer schedule vacuum work for a
+/// shutting-down incarnation after its settle check. Dead weak refs
+/// are pruned at the same time. Called by `RaftRuntime::shutdown`
+/// before the bounded vacuum settle; re-registering is the next
+/// incarnation's engine-open path.
+pub fn unregister_engine_for_root(root: &Path) {
+    let mut st = coord().state.lock().expect("bg-vacuum state");
+    st.engines.retain(|w| {
+        w.upgrade()
+            .and_then(|e| e.root().map(|r| r != root))
+            .unwrap_or(false)
+    });
+}
+
 // Fault hooks (mirror bg_seal): 1 = before build, 2 = after build, 3 = before publish.
 #[cfg(any(test, feature = "fault-inject"))]
 static PAUSE_POINT: AtomicU32 = AtomicU32::new(0);
