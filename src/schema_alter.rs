@@ -2727,12 +2727,22 @@ struct BuiltPartition {
     #[allow(dead_code)]
     live_gen: String,
     linked: Vec<bool>,
+    /// True when the build's end-of-build syncs of the linked
+    /// column files + sidecars completed (fresh builds set it
+    /// directly; reuse reads the marker's `linked_synced=1` line,
+    /// appended only after those syncs returned). Publish may
+    /// skip its re-sync of those files when no rows were appended
+    /// since the build snapshot (#402): the bytes are already
+    /// durable, and re-syncing them under the commit guard is
+    /// pure latency under disk saturation.
+    linked_synced: bool,
     tmp: PathBuf,
 }
 
-/// Parse a `.alter-built` marker (`rows0=`/`gen=`/`linked=` lines).
-fn parse_built_marker(text: &str) -> Option<(usize, String, Vec<bool>)> {
-    let (mut rows0, mut gen, mut linked) = (None, None, None);
+/// Parse a `.alter-built` marker (`rows0=`/`gen=`/`linked=` lines,
+/// plus the optional `linked_synced=1` completion line).
+fn parse_built_marker(text: &str) -> Option<(usize, String, Vec<bool>, bool)> {
+    let (mut rows0, mut gen, mut linked, mut linked_synced) = (None, None, None, false);
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("rows0=") {
             rows0 = v.trim().parse().ok();
@@ -2746,9 +2756,21 @@ fn parse_built_marker(text: &str) -> Option<(usize, String, Vec<bool>)> {
                     .map(|s| s.trim() == "1")
                     .collect(),
             );
+        } else if line.trim() == "linked_synced=1" {
+            linked_synced = true;
         }
     }
-    Some((rows0?, gen?, linked?))
+    Some((rows0?, gen?, linked?, linked_synced))
+}
+
+/// Fsync one file and, under test/fault-inject sync recording,
+/// note it (the publish-path sync count is the #402 regression
+/// signal: under disk saturation every sync under the commit
+/// guard costs a journal commit).
+fn sync_recorded(path: &Path) -> Result<()> {
+    OpenOptions::new().write(true).open(path)?.sync_all()?;
+    crate::table::record_synced_file(path);
+    Ok(())
 }
 
 /// Append the converted/copied/filled bytes for rows
@@ -3209,7 +3231,7 @@ fn build_partition(
         let reusable = (|| -> Option<BuiltPartition> {
             let marker = fs::read_to_string(tmp.join(".alter-built")).ok()?;
             let schema_ok = fs::read_to_string(tmp.join(".alter-schema")).ok()? == final_text;
-            let (rows0, gen, linked) = parse_built_marker(&marker)?;
+            let (rows0, gen, linked, linked_synced) = parse_built_marker(&marker)?;
             if schema_ok
                 && gen == live_gen
                 && rows0 <= live_rows
@@ -3219,6 +3241,7 @@ fn build_partition(
                     rows0,
                     live_gen: gen,
                     linked,
+                    linked_synced,
                     tmp: tmp.clone(),
                 })
             } else {
@@ -3473,7 +3496,7 @@ fn build_partition(
         if linked[i] {
             let path = tmp.join(&fdef.name);
             if path.exists() {
-                OpenOptions::new().write(true).open(&path)?.sync_all()?;
+                sync_recorded(&path)?;
             }
         }
     }
@@ -3484,9 +3507,23 @@ fn build_partition(
                 .extension()
                 .is_some_and(|e| e == "gidx" || e == "parted");
             if is_sidecar && path.is_file() {
-                OpenOptions::new().write(true).open(&path)?.sync_all()?;
+                sync_recorded(&path)?;
             }
         }
+    }
+    // Record that the linked-file syncs above completed, so a
+    // later publish (possibly after a crash, reusing this tmp)
+    // may skip re-syncing them when no rows were appended since
+    // the snapshot (#402). Appending to the marker and fsyncing
+    // it makes the claim durable only together with the syncs:
+    // a crash before this point leaves the marker without the
+    // line and publish re-syncs conservatively.
+    {
+        let mut m = OpenOptions::new()
+            .append(true)
+            .open(tmp.join(".alter-built"))?;
+        m.write_all(b"linked_synced=1\n")?;
+        m.sync_all()?;
     }
     // F5: strict — the generation must be durable before the
     // publish flip (strict CURRENT sync) points readers at it.
@@ -3500,6 +3537,7 @@ fn build_partition(
         rows0,
         live_gen,
         linked,
+        linked_synced: true,
         tmp,
     })
 }
@@ -3866,8 +3904,14 @@ fn publish_partition(
     }
     // Refresh the staged-symbols marker with any symbols the delta
     // copy materialised, so the renamed generation carries the full
-    // pending list its files reference.
-    write_alter_symbols_marker(&built.tmp, &ctx.interner)?;
+    // pending list its files reference. With no delta rows the
+    // staged list is exactly the one the build persisted beside
+    // its tmp (fresh build) or restored from that marker (reuse),
+    // so the rewrite would only re-fsync identical bytes (#402).
+    let delta_empty = r1 == built.rows0;
+    if !delta_empty {
+        write_alter_symbols_marker(&built.tmp, &ctx.interner)?;
+    }
     // Completion marker INSIDE the tmp gen (it travels with the
     // rename, so a flipped-but-schema-pending partition is
     // recognisable after a crash — see the branch above). The
@@ -3914,44 +3958,60 @@ fn publish_partition(
     // writeback already happened at build end (unlocked); this
     // loop flushes only the append tail since then.
     {
+        // Linked files (and their sidecars) were fsynced at build
+        // end — `linked_synced` proves it, including across a
+        // crash-reuse via the marker line. The only bytes that
+        // can have landed since are appends through the shared
+        // inode, i.e. delta rows; with none, re-syncing them here
+        // (under commit_lock + publish gate + writer guard) only
+        // re-pays journal commits the build already paid (#402).
+        // Variable-blob pair files were not covered by the
+        // build-end syncs, so they are always synced here.
+        let skip_linked_syncs = delta_empty && built.linked_synced;
         let mut entries: Vec<PathBuf> = Vec::new();
         for (i, fdef) in spec.final_schema.iter().enumerate() {
             if built.linked[i] {
                 let path = built.tmp.join(&fdef.name);
                 if path.exists() {
-                    entries.push(path.clone());
                     if fdef.is_var_blob_storage() {
+                        if !skip_linked_syncs {
+                            entries.push(path.clone());
+                        }
                         let blob = PathBuf::from(crate::types::var_blob_file_name(
                             &path.to_string_lossy(),
                         ));
                         if blob.exists() {
                             entries.push(blob);
                         }
+                    } else if !skip_linked_syncs {
+                        entries.push(path.clone());
                     }
                 }
             }
         }
-        if let Ok(rd) = fs::read_dir(&built.tmp) {
-            for entry in rd.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && path
-                        .extension()
-                        .is_some_and(|e| e == "gidx" || e == "parted")
-                {
-                    entries.push(path);
+        if !skip_linked_syncs {
+            if let Ok(rd) = fs::read_dir(&built.tmp) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|e| e == "gidx" || e == "parted")
+                    {
+                        entries.push(path);
+                    }
                 }
             }
         }
         entries.sort();
         entries.dedup();
         for path in &entries {
-            let file = OpenOptions::new().write(true).open(path)?;
-            file.sync_all()?;
+            sync_recorded(path)?;
         }
-        // The rename below is the commit point; its entries must be
-        // durable first, so surface a failed directory sync.
-        crate::partition::sync_dir(&built.tmp)?;
+        // No second `sync_dir(tmp)` here: the completion-marker
+        // sync above already journaled every entry the rename
+        // carries (delta sidecars are written before it), and
+        // the file syncs just done create no entries (#402).
     }
 
     let fsync_elapsed = seg.elapsed();
@@ -6888,6 +6948,95 @@ mod tombstone_carry_tests {
                 vec![vec![Some("7".into())]]
             );
         }
+    }
+
+    /// #402: an ALTER publish must not re-fsync linked column
+    /// files the build already synced when no rows were appended
+    /// since the build snapshot (delta empty). Under disk
+    /// saturation each such sync under the commit guard costs a
+    /// journal commit; seed 1144's retype held the guard >90 s.
+    /// Counts recorded syncs of the tmp generation's linked
+    /// files across the whole ALTER (prebuild + publish): the
+    /// build-end sync is the only one they may need. On the
+    /// pre-fix code each linked file is synced twice (build end
+    /// + publish segment) and the tmp dir three times.
+    #[test]
+    fn alter_publish_skips_linked_resync_when_no_delta() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = crate::Engine::open(&root).expect("open");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, rid LONG)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5, 1, 1), \
+                 ('2026-12-11 11:00:00', 'B', 2.5, 2, 2)",
+            )
+            .expect("insert");
+
+        crate::table::set_sync_recording(true);
+        let _ = crate::table::take_synced_files();
+        engine
+            .execute("ALTER TABLE t ALTER COLUMN qty SET DATA TYPE DOUBLE")
+            .expect("retype");
+        crate::table::set_sync_recording(false);
+        let synced = crate::table::take_synced_files();
+
+        // Keyed by full path: the same column name in two
+        // partitions is two files, each synced at its own build.
+        let mut per_file: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut tmp_dir_syncs: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for p in &synced {
+            let s = p.to_string_lossy();
+            if !s.contains(".alter-tmp-") {
+                continue;
+            }
+            let base = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if base.starts_with(".alter-tmp-") {
+                // The tmp directory itself (recorded by sync_dir
+                // with the pre-rename path).
+                *tmp_dir_syncs.entry(s.into_owned()).or_insert(0) += 1;
+            } else {
+                *per_file.entry(s.into_owned()).or_insert(0) += 1;
+            }
+        }
+        eprintln!(
+            "alter402 sync counts per tmp file: {per_file:?} tmp_dir_syncs={tmp_dir_syncs:?} \
+             (recorded N={})",
+            synced.len()
+        );
+        for linked in ["ts", "sym", "px", "rid"] {
+            for (path, n) in &per_file {
+                if path.ends_with(&format!("/{linked}")) {
+                    assert!(
+                        *n <= 1,
+                        "linked file {path} synced {n} times in one ALTER with no \
+                         delta (expected <= 1)"
+                    );
+                }
+            }
+        }
+        for (dir, n) in &tmp_dir_syncs {
+            assert!(
+                *n <= 2,
+                "tmp dir {dir} synced {n} times (expected <= 2 per partition: \
+                 build end + completion marker)"
+            );
+        }
+        assert_eq!(
+            text_rows(&engine, "SELECT sym, rid FROM t ORDER BY rid"),
+            vec![
+                vec![Some("A".into()), Some("1".into())],
+                vec![Some("B".into()), Some("2".into())],
+            ],
+            "rows intact across the retype"
+        );
     }
 
     /// H12: a torn standalone ALTER journal (bad trailing frame) is

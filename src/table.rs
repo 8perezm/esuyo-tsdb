@@ -469,7 +469,7 @@ pub fn take_synced_files() -> Vec<PathBuf> {
     SYNCED_FILES.with(|v| std::mem::take(&mut *v.borrow_mut()))
 }
 
-fn record_synced_file(path: &Path) {
+pub(crate) fn record_synced_file(path: &Path) {
     #[cfg(any(test, feature = "fault-inject"))]
     {
         if SYNC_RECORDING.with(|c| c.get()) {
