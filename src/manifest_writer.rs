@@ -41,7 +41,7 @@
 //!   hold the engine repl write lock (reentrant; lock order
 //!   write → writer guard) and sample `(applied, blocked_before,
 //!   pending-seal cap, replaying)` under it. The effective `lsn` is
-//!   `min(caller candidate, applied, pending cap)` sampled there, so
+//!   `min(applied, pending cap)` sampled there (the caller's lsn is a hint),, so
 //!   the captured rows are exactly the records reflected at that
 //!   `lsn` (apply holds the write lock across append + applied
 //!   advance; a capture racing either sees neither or both). If a
