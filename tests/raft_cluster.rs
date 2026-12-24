@@ -685,6 +685,11 @@ fn assert_prefix(vals: &[i64], expected_len: usize) {
 /// Recursive digest of every state-machine file under an engine root
 /// (WAL, snapshots and repl-state bookkeeping excluded: those are
 /// node-local metadata, not state machine contents).
+/// `#397 Step 1b oracle change:` the per-partition `.manifest` is
+/// also excluded — its `lsn`/trailer CRC certify at each node's own
+/// checkpoint-sample times, so byte equality across nodes is not a
+/// valid oracle for it (its column CRCs still mirror `.checksums`,
+/// which IS compared).
 fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, base: &Path, map: &mut BTreeMap<String, Vec<u8>>) {
         let entries = match std::fs::read_dir(dir) {
@@ -699,7 +704,7 @@ fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
                     continue;
                 }
                 walk(&path, base, map);
-            } else if name != ".repl_state" && name != "snapshot.manifest" {
+            } else if name != ".repl_state" && name != "snapshot.manifest" && name != ".manifest" {
                 let rel = path
                     .strip_prefix(base)
                     .expect("rel")
@@ -5256,7 +5261,9 @@ fn clustered_layout_bytes(node_root: &Path, table: &str, date: &str) -> BTreeMap
         .filter(|(k, _)| k.starts_with(&prefix))
         .filter(|(k, _)| {
             let name = k.rsplit('/').next().unwrap_or("");
-            !name.ends_with(".attrs") && !name.starts_with(".del")
+            // `.manifest` excluded (#397 Step 1b): node-local
+            // certification mark (lsn sampled per node), like `.attrs`.
+            !name.ends_with(".attrs") && !name.starts_with(".del") && name != ".manifest"
         })
         .collect()
 }

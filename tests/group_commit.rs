@@ -1079,7 +1079,9 @@ fn concurrent_older_newer_inserts_over_tombstone_exact_count() {
 
 /// Partition files that define the physical layout (live generation
 /// columns, CURRENT, `.layout`/`.parted`): everything under the date
-/// dir except node-local `.attrs` caches and tombstone bookkeeping.
+/// dir except node-local `.attrs` caches, tombstone bookkeeping and
+/// the `#397 Step 1b` `.manifest` certification mark (its lsn is the
+/// certifying checkpoint's sample, not layout).
 fn partition_files(
     root: &std::path::Path,
     date: &str,
@@ -1095,7 +1097,7 @@ fn partition_files(
             let name = entry.file_name().to_string_lossy().to_string();
             if path.is_dir() {
                 walk(&path, base, out);
-            } else if name != ".attrs" && !name.starts_with(".del") {
+            } else if name != ".attrs" && !name.starts_with(".del") && name != ".manifest" {
                 let rel = path
                     .strip_prefix(base)
                     .expect("rel")

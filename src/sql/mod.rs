@@ -327,7 +327,11 @@ pub struct Engine {
     backend: Backend,
     options: EngineOptions,
     /// Serializes leader log+apply per statement (and follower apply).
-    repl_write_lock: parking_lot::Mutex<()>,
+    /// Reentrant since #397 Step 1b: the manifest checkpoint writer
+    /// samples applied/blocked state under this lock at capture and
+    /// re-verify time, including from synchronous checkpoints that
+    /// already hold it (apply paths) — nesting must not deadlock.
+    repl_write_lock: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
     /// Opens the WAL at most once (explicit `init_replication` or lazily).
     repl_init: std::sync::Once,
     /// Raft runtime (Phase 6), attached after engine creation by
@@ -495,7 +499,7 @@ impl Engine {
                 symbols: Arc::new(MemSymbols::new()),
             },
             options,
-            repl_write_lock: parking_lot::Mutex::new(()),
+            repl_write_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             repl_init: std::sync::Once::new(),
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
@@ -564,7 +568,7 @@ impl Engine {
             indexes: RwLock::new(BTreeMap::new()),
             backend: Backend::Disk { db },
             options,
-            repl_write_lock: parking_lot::Mutex::new(()),
+            repl_write_lock: std::sync::Arc::new(parking_lot::ReentrantMutex::new(())),
             repl_init: std::sync::Once::new(),
             #[cfg(feature = "server")]
             raft_runtime: RwLock::new(None),
@@ -1389,8 +1393,14 @@ impl Engine {
         Arc::clone(&self.metrics)
     }
 
-    pub(crate) fn repl_write_lock(&self) -> &parking_lot::Mutex<()> {
-        &self.repl_write_lock
+    pub(crate) fn repl_write_lock(&self) -> &parking_lot::ReentrantMutex<()> {
+        self.repl_write_lock.as_ref()
+    }
+
+    /// Owned handle to the repl write lock, for handing to detached
+    /// threads (#397 Step 1b checkpoint worker).
+    pub(crate) fn repl_write_lock_arc(&self) -> std::sync::Arc<parking_lot::ReentrantMutex<()>> {
+        std::sync::Arc::clone(&self.repl_write_lock)
     }
 
     /// Raft runtime attached to this engine, if in Raft mode.

@@ -2185,6 +2185,18 @@ impl crate::Engine {
             if let Some(s) = &state {
                 s.persist_state()?;
             }
+            // #397 Step 1b: the checkpoint above ran with
+            // `blocked_before` still pinned to the delete's Begin, so
+            // the manifest writer deferred certification entirely
+            // (rows on disk may include the delete's overlays beyond
+            // the capped lsn — certifying them at the cap would
+            // poison the Step 1c cut). Now that the staging anchor is
+            // released, checkpoint again: the skipped partitions kept
+            // their saved stamps, so this pass certifies exactly them
+            // at the unblocked applied seq. The CRC pass runs once
+            // (the blocked pass skipped before capture); the extra
+            // cost is one stat-diff walk on the DELETE path.
+            self.checkpoint_applied()?;
         }
         // heal-marker lifecycle: rewrite records
         // (vacuum/seal/compress/close) expire the partition's
@@ -2218,6 +2230,17 @@ impl crate::Engine {
         };
         self.refresh_sync_roots(&state);
         if let Some(root) = self.root() {
+            // #392 S5 + #397 Step 1b §5.1 step 3: fsync the tier trees
+            // BEFORE any manifest rename certifies tier-resident
+            // bytes; a missing tier root fails the checkpoint here
+            // (watermark and manifests unchanged) instead of after.
+            state.sync_extra_roots()?;
+            // Candidate manifest lsn, sampled once for this round:
+            // never above `durable(g)` (below any open transaction,
+            // the #412 cap) and below the lowest pending seal publish.
+            let cand_lsn = state
+                .durable_applied_seq()
+                .min(state.pending_seal_cap().unwrap_or(u64::MAX));
             // F3: refresh each DIRTY partition's checksum sidecar
             // BEFORE the sync + watermark below certify these bytes
             // as the checkpointed state that recovery verifies
@@ -2241,7 +2264,7 @@ impl crate::Engine {
             #[cfg(unix)]
             {
                 let saved = state.take_checkpoint_stamps();
-                match self.scoped_checkpoint_sync(root, &saved) {
+                match self.scoped_checkpoint_sync(root, &saved, cand_lsn) {
                     Ok(stamps) => state.store_checkpoint_stamps(stamps),
                     Err(e) => {
                         state.store_checkpoint_stamps(saved);
@@ -2252,7 +2275,25 @@ impl crate::Engine {
             #[cfg(not(unix))]
             {
                 let _seal_pub = crate::cluster::seal_publish_guard();
-                crate::partition::write_all_partition_checksums(root)?;
+                let mut roots = vec![root.to_path_buf()];
+                roots.extend(state.sync_roots_list());
+                let sym = crate::manifest_writer::sample_sym_watermark(root)?;
+                let st = Arc::clone(&state);
+                crate::manifest_writer::certify_all(
+                    &roots,
+                    root,
+                    cand_lsn,
+                    state.term(),
+                    state.lowest_pending_seal_seq().is_some(),
+                    sym,
+                    crate::manifest_writer::CertifyMode::Strict,
+                    Some(self.repl_write_lock()),
+                    &move || crate::manifest_writer::lock_sample_of(&st),
+                    &|table| match state.name_epoch(table) {
+                        Some((seq, id)) => (id, seq),
+                        None => (0, 0),
+                    },
+                )?;
                 sync_filesystem(root)?;
             }
             // #392 S5 (main): tier-resident trees are outside
@@ -2274,16 +2315,19 @@ impl crate::Engine {
     }
 
     /// Scoped body of [`Self::checkpoint_applied`] (unix): stat-diff
-    /// the tree against `saved` stamps, rewrite sidecars of dirty
-    /// partitions, sync changed files + ancestor dirs of
-    /// changed/deleted paths, and return the new stamp map to
-    /// store. Errors propagate (caller restores `saved` stamps and
-    /// does not advance the watermark).
+    /// the trees (hot root + registered tier roots, #397 Step 1b)
+    /// against `saved` stamps, certify a manifest per dirty partition
+    /// (§5.1; the writer also maintains each `.checksums` cache from
+    /// the same CRC pass), sync changed files + ancestor dirs of
+    /// changed/deleted paths, and return the new stamp map to store.
+    /// Errors propagate (caller restores `saved` stamps and does not
+    /// advance the watermark).
     #[cfg(unix)]
     fn scoped_checkpoint_sync(
         &self,
         root: &std::path::Path,
         saved: &crate::repl::state::CheckpointStamps,
+        cand_lsn: u64,
     ) -> Result<crate::repl::state::CheckpointStamps> {
         use std::io::ErrorKind;
         use std::os::unix::fs::MetadataExt;
@@ -2301,17 +2345,28 @@ impl crate::Engine {
             ))
         }
         let _seal_pub = crate::cluster::seal_publish_guard();
-        // Stat walk (metadata only; no reads, no fsyncs).
-        let root_meta = std::fs::symlink_metadata(root)?;
-        if !root_meta.is_dir() {
-            return Err(Error::Io(std::io::Error::new(
-                ErrorKind::NotADirectory,
-                format!("sync root {} is not a directory", root.display()),
-            )));
+        let Some(state) = self.replication() else {
+            return Ok(saved.clone());
+        };
+        let mut roots = vec![root.to_path_buf()];
+        roots.extend(state.sync_roots_list());
+        let sym = crate::manifest_writer::sample_sym_watermark(root)?;
+        let lsn_term = state.term();
+        let has_pending_seal = state.lowest_pending_seal_seq().is_some();
+        // Stat walk (metadata only; no reads, no fsyncs) over the hot
+        // root and every registered tier root.
+        for r in &roots {
+            let root_meta = std::fs::symlink_metadata(r)?;
+            if !root_meta.is_dir() {
+                return Err(Error::Io(std::io::Error::new(
+                    ErrorKind::NotADirectory,
+                    format!("sync root {} is not a directory", r.display()),
+                )));
+            }
         }
         let mut now: std::collections::HashMap<std::path::PathBuf, Stamp> =
             std::collections::HashMap::new();
-        let mut stack = vec![root.to_path_buf()];
+        let mut stack: Vec<std::path::PathBuf> = roots.to_vec();
         while let Some(dir) = stack.pop() {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(rd) => rd,
@@ -2337,15 +2392,24 @@ impl crate::Engine {
             .collect();
         let deleted: Vec<&std::path::PathBuf> =
             saved.keys().filter(|p| !now.contains_key(*p)).collect();
-        // Dirty partitions: `<root>/<date>/<table>` of changed files.
+        // Dirty partitions: `<root>/<date>/<table>` of changed files
+        // (under whichever registered root holds the file).
+        let part_of = |p: &std::path::Path| -> Option<std::path::PathBuf> {
+            for r in &roots {
+                if let Ok(rel) = p.strip_prefix(r) {
+                    let mut comps = rel.components();
+                    if let (Some(d), Some(t)) = (comps.next(), comps.next()) {
+                        return Some(r.join(d.as_os_str()).join(t.as_os_str()));
+                    }
+                }
+            }
+            None
+        };
         let mut dirty_parts: std::collections::BTreeSet<std::path::PathBuf> =
             std::collections::BTreeSet::new();
         for p in &changed {
-            if let Ok(rel) = p.strip_prefix(root) {
-                let mut comps = rel.components();
-                if let (Some(d), Some(t)) = (comps.next(), comps.next()) {
-                    dirty_parts.insert(root.join(d.as_os_str()).join(t.as_os_str()));
-                }
+            if let Some(part) = part_of(p) {
+                dirty_parts.insert(part);
             }
         }
         // #332 send-back (leader decision): a recorded file that
@@ -2362,23 +2426,66 @@ impl crate::Engine {
         // by a publish GC also land here; their partition's live
         // sidecar rewrite verifies clean against the live files.
         for p in &deleted {
-            if let Ok(rel) = p.strip_prefix(root) {
-                let mut comps = rel.components();
-                if let (Some(d), Some(t)) = (comps.next(), comps.next()) {
-                    dirty_parts.insert(root.join(d.as_os_str()).join(t.as_os_str()));
-                }
+            if let Some(part) = part_of(p) {
+                dirty_parts.insert(part);
             }
         }
         let mut sync_files: Vec<std::path::PathBuf> =
             changed.iter().map(|p| (*p).clone()).collect();
+        // Partitions whose certification was skipped this round
+        // (blocked transaction, replay, generation change, concurrent
+        // change) keep their saved stamps below, so the next
+        // checkpoint retries them instead of treating their files as
+        // certified (#397 Step 1b; the stamp map is the dirty set).
+        let mut skipped_parts: Vec<std::path::PathBuf> = Vec::new();
         for part in &dirty_parts {
-            if let Some(sidecar) = crate::partition::write_partition_checksums_at(part)? {
+            // #397 Step 1b: certify the partition's manifest (the
+            // writer maintains the `.checksums` cache from the same
+            // CRC pass). Strict: a prefix mismatch / missing recorded
+            // file refuses the checkpoint (#388), exactly as the
+            // scoped sidecar rewrite did; a generation/schema/layout
+            // change skips (Step 2b publishes own that certification).
+            let table = part
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let (table_id, name_epoch_seq) = match state.name_epoch(&table) {
+                Some((seq, id)) => (id, seq),
+                None => (0, 0),
+            };
+            let st = Arc::clone(&state);
+            let sample = move || crate::manifest_writer::lock_sample_of(&st);
+            let req = crate::manifest_writer::CertifyRequest {
+                hot_root: root,
+                part_root: part,
+                lsn: cand_lsn,
+                lsn_term,
+                table_id,
+                name_epoch_seq,
+                has_pending_seal,
+                sym,
+                mode: crate::manifest_writer::CertifyMode::Strict,
+                write_lock: Some(self.repl_write_lock()),
+                sample: &sample,
+            };
+            let outcome = crate::manifest_writer::certify_partition(&req)?;
+            if let crate::manifest_writer::CertifyOutcome::Skipped(_) = &outcome {
+                skipped_parts.push(part.clone());
+            }
+            if let Some(sidecar) = outcome.sidecar_path() {
                 // Stamp the sidecar as written below (post-write
                 // stat), and sync it with the changed set.
-                if let Some(s) = stamp_of(&sidecar) {
-                    now.insert(sidecar.clone(), s);
+                if let Some(s) = stamp_of(sidecar) {
+                    now.insert(sidecar.to_path_buf(), s);
                 }
-                sync_files.push(sidecar);
+                sync_files.push(sidecar.to_path_buf());
+            }
+            if let crate::manifest_writer::CertifyOutcome::Written { manifest_path, .. } = &outcome
+            {
+                if let Some(s) = stamp_of(manifest_path) {
+                    now.insert(manifest_path.clone(), s);
+                }
             }
         }
         for path in &sync_files {
@@ -2395,7 +2502,7 @@ impl crate::Engine {
             let mut cur = p.parent();
             while let Some(d) = cur {
                 dirs.insert(d.to_path_buf());
-                if d == root {
+                if roots.iter().any(|r| r == d) {
                     break;
                 }
                 cur = d.parent();
@@ -2416,6 +2523,12 @@ impl crate::Engine {
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+        }
+        // Skipped partitions keep their saved stamps: drop their
+        // current stamps from the returned map so the next checkpoint
+        // re-dirties and retries them (see skipped_parts above).
+        if !skipped_parts.is_empty() {
+            now.retain(|p, _| !skipped_parts.iter().any(|part| p.starts_with(part)));
         }
         Ok(now)
     }
@@ -2486,8 +2599,10 @@ impl crate::Engine {
     }
 
     /// Detached periodic-checkpoint worker: sample `applied_seq`,
-    /// refresh `.checksums` sidecars (best-effort per partition),
-    /// sync the data tree, then certify AT MOST the sampled seq.
+    /// certify per-partition manifests best-effort (#397 Step 1b;
+    /// the writer maintains each `.checksums` cache from the same
+    /// CRC pass), sync the data tree, then certify AT MOST the
+    /// sampled seq.
     /// Records applied after the sample are not certified by this
     /// sync (their bytes reach disk before the next checkpoint);
     /// records at/below the sample had their column buffers flushed
@@ -2506,15 +2621,23 @@ impl crate::Engine {
             state.clear_checkpoint_in_flight();
             return;
         };
+        let write_lock = self.repl_write_lock_arc();
         let spawned = std::thread::Builder::new()
             .name("esuyo-checkpoint".to_string())
             .spawn(move || {
                 let _clear = CheckpointInFlightGuard(state);
                 let upto = _clear.0.applied_seq_now();
-                let _ = crate::partition::write_all_partition_checksums_best_effort(&root);
+                // Manifest candidate sampled with `upto`: at most the
+                // sampled applied seq, below any open transaction
+                // (`durable`, the #412 cap) and below pending seals.
+                let cand = upto
+                    .min(_clear.0.durable_applied_seq())
+                    .min(_clear.0.pending_seal_cap().unwrap_or(u64::MAX));
                 if epoch_marker_fault_armed() {
                     // Test fault: a crash here must leave the marker
-                    // lagging (see `checkpoint_applied`).
+                    // lagging (see `checkpoint_applied`). The gate now
+                    // precedes certification, so an armed fault also
+                    // publishes no manifests this round.
                     return;
                 }
                 // Test-only pause between sampling and certifying
@@ -2524,6 +2647,27 @@ impl crate::Engine {
                 // is immune to the process-global fault flag.
                 #[cfg(any(test, feature = "fault-inject"))]
                 run_checkpoint_pause_hook(&root);
+                if let Ok(sym) = crate::manifest_writer::sample_sym_watermark(&root) {
+                    let mut roots = vec![root.clone()];
+                    roots.extend(_clear.0.sync_roots_list());
+                    let st = _clear.0.clone();
+                    let st2 = _clear.0.clone();
+                    let _ = crate::manifest_writer::certify_all(
+                        &roots,
+                        &root,
+                        cand,
+                        st.term(),
+                        st.lowest_pending_seal_seq().is_some(),
+                        sym,
+                        crate::manifest_writer::CertifyMode::BestEffort,
+                        Some(write_lock.as_ref()),
+                        &move || crate::manifest_writer::lock_sample_of(&st2),
+                        &move |table| match st.name_epoch(table) {
+                            Some((seq, id)) => (id, seq),
+                            None => (0, 0),
+                        },
+                    );
+                }
                 // #392 S5: certify only if the tier trees synced too.
                 if sync_filesystem(&root).is_ok() && _clear.0.sync_extra_roots().is_ok() {
                     let _ = _clear.0.mark_synced_to(upto);
@@ -5733,6 +5877,30 @@ impl crate::Engine {
     /// appended. All position arithmetic is PHYSICAL: intra-record
     /// appends to the same partition (physical but unpublished)
     /// must chain, and overlap verification reads physical rows.
+    /// Feed the checkpoint byte-bound trigger (#397 Step 1b, plan
+    /// §8): approximate the on-disk bytes this append landed and add
+    /// them to the state's dirty-bytes counter. O(columns) in
+    /// vector lengths (plus symbol string lengths), never per-row IO.
+    fn record_append_dirty(&self, columns: &[ColumnData]) {
+        let Some(state) = self.replication() else {
+            return;
+        };
+        let mut bytes: u64 = 0;
+        for col in columns {
+            let width = col.width() as u64;
+            bytes += (col.len() as u64) * if width == 0 { 24 } else { width };
+            if let ColumnData::SymbolStr(values) = col {
+                bytes += values
+                    .iter()
+                    .map(|v| v.as_ref().map_or(0, |s| s.len() as u64))
+                    .sum::<u64>();
+            }
+        }
+        if bytes > 0 {
+            state.record_checkpoint_dirty_bytes(bytes);
+        }
+    }
+
     pub(crate) fn apply_append(
         &self,
         table: &str,
@@ -6031,12 +6199,14 @@ impl crate::Engine {
                         format!("append_columns_data_borrowed({table:?},{date})"),
                     )
                 })?;
+            self.record_append_dirty(columns);
             replay_verify_invalidate(&handle, date);
         } else {
             let to_append = slice_columns_tail(columns, skip);
             if to_append.is_empty() || row_count_of(&to_append) == 0 {
                 return Ok(None);
             }
+            self.record_append_dirty(&to_append);
             handle
                 .append_columns_data(date, to_append, mem_symbols.as_deref())
                 .map_err(|e| {
@@ -6877,6 +7047,13 @@ impl crate::Engine {
             None => return Ok(0),
         };
         let _lock = self.repl_write_lock().lock();
+        // #397 Step 1b (plan §4.2 rule 6): no manifest certification
+        // while this loop applies records — replayed pieces may be
+        // shape-skipped/converted against a newer generation, and
+        // certifying them would poison the Step 1c cut. The guard
+        // clears just before the single end-of-replay checkpoint
+        // below, which certifies replay-written bytes only.
+        let _replay_guard = state.begin_replay();
         // Cut the landed rows of unresolved txs first: visible counts
         // load from file lengths, and the replay below re-lands them.
         self.recover_open_txs_from_wal()?;
@@ -7064,6 +7241,10 @@ impl crate::Engine {
         if applied > state.applied_seq() {
             state.set_applied(applied)?;
         }
+        // End of replay: certification resumes for the bytes replay
+        // itself wrote/verified (rule 6), still subject to the
+        // writer's generation-change abort and prefix verify.
+        drop(_replay_guard);
         if count > 0 {
             // Once per startup replay, not per record. The data goes to
             // disk before the state says it did.
@@ -11458,11 +11639,27 @@ mod tests {
         assert_eq!(count(&engine), 4, "both TxDmlCommit inserts landed");
 
         // The replay-end certification still works on demand:
-        // checkpoint_applied writes the sidecar and certifies the
+        // checkpoint_applied certifies the partition manifest (#397
+        // Step 1b) and its `.checksums` cache, and certifies the
         // applied prefix (startup replay calls it once at the end).
+        // (Oracle note: before Step 1b this asserted only the
+        // sidecar; the manifest is now the certification record and
+        // the sidecar remains its Stage-1 cache — see the Step 1b
+        // report §"Oracle changes".)
         engine.checkpoint_applied().expect("checkpoint");
         assert_eq!(synced(&root), last_seq);
         assert!(sidecar.exists(), "checkpoint must write the sidecar");
+        let manifest_path = sidecar.with_file_name(".manifest");
+        assert!(
+            manifest_path.exists(),
+            "checkpoint must write the partition manifest (#397 Step 1b)"
+        );
+        let manifest =
+            crate::manifest::PartitionManifest::read_from(&root.join("2026.12.11").join("trades"))
+                .expect("read manifest")
+                .expect("manifest present");
+        assert_eq!(manifest.rows, 4, "manifest certifies all landed rows");
+        assert_eq!(manifest.lsn, last_seq, "manifest lsn = certified applied");
         let _ = &state_path;
     }
 
@@ -11603,6 +11800,198 @@ mod tests {
             .checkpoint_applied()
             .expect("checkpoint recovers once tier root is back");
         assert!(state.persisted_synced_seq() > synced_ok);
+    }
+
+    /// #412/#397 Step 1b: a checkpoint sampled while a transaction is
+    /// open (the open-COPY window: `blocked_before_seq` pinned) must
+    /// certify NO rows beyond the recorded lsn — the writer defers
+    /// certification entirely while blocked (rows on disk may include
+    /// the open transaction's uncommitted tail), and the persisted
+    /// `.repl_state` applied seq stops at durable while synced keeps
+    /// its uncapped replay-floor value (#412 floor-tolerant
+    /// invariant). Clearing the block lets the next checkpoint
+    /// certify in full at the applied seq, and a restart in the
+    /// blocked window reloads the floor pair whose next
+    /// certification does not trip the invariant.
+    /// (Oracle note: an earlier Step 1b draft certified at the capped
+    /// lsn with live rows; the leader's rows-beyond-lsn note replaced
+    /// that with deferral — this test pins the stronger semantics.)
+    #[test]
+    fn checkpoint_manifest_caps_lsn_below_blocked_before_412() {
+        use crate::repl::state::{ReplConfig, ReplMode};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-412-cap".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5), ('2026-12-11T10:01:00', 2.5)")
+            .expect("insert");
+        let applied = state.applied_seq_now();
+        assert!(applied >= 2, "create+insert applied, got {applied}");
+        let part_root = root.join("2026.12.11").join("trades");
+        // Open-transaction window: durable stops at applied-1.
+        state.set_blocked_before(applied);
+        engine.checkpoint_applied().expect("checkpoint under block");
+        let manifest =
+            crate::manifest::PartitionManifest::read_from(&part_root).expect("read manifest");
+        assert!(
+            manifest.is_none(),
+            "no manifest rows may be certified while a transaction is open (#412): {manifest:?}"
+        );
+        // Persisted applied stops at durable (below the block); the
+        // persisted synced watermark intentionally runs uncapped —
+        // it is the restart replay/heal floor (#412 floor-tolerant
+        // invariant; see `mark_synced_to`).
+        assert_eq!(
+            state.persisted_applied_seq(),
+            applied - 1,
+            "persisted applied capped below the open transaction"
+        );
+        {
+            let (synced, inmem_applied, floor) = state.synced_applied_floors();
+            assert!(
+                synced <= inmem_applied.max(floor),
+                "in-memory pair synced {synced} <= max(applied {inmem_applied}, floor {floor})"
+            );
+        }
+        // Restart view of the pair (the #412 panic shape): the
+        // loaded synced floor exceeds the capped applied seq;
+        // certification after reopen must not trip the invariant.
+        drop(engine);
+        drop(state);
+        let reopened = ReplState::new(root.clone(), ReplConfig::default()).expect("reopen");
+        {
+            let (synced, inmem_applied, floor) = reopened.synced_applied_floors();
+            assert!(
+                synced <= inmem_applied.max(floor),
+                "reopened pair synced {synced} <= max(applied {inmem_applied}, floor {floor})"
+            );
+            assert_eq!(floor, synced, "replay floor is the loaded synced");
+        }
+        reopened
+            .mark_synced_to(u64::MAX)
+            .expect("certification after restart must not trip the invariant");
+        drop(reopened);
+        // Block clears on a fresh open (blocked_before is in-memory
+        // only): the next checkpoint certifies in full.
+        let (engine, state) = {
+            let state = ReplState::new(
+                root.clone(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "ckpt-412-cap".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("reopen state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    &root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("reopen engine"),
+            );
+            (engine, state)
+        };
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint after block clears");
+        let manifest = crate::manifest::PartitionManifest::read_from(&part_root)
+            .expect("read manifest")
+            .expect("manifest certified after block clears");
+        assert_eq!(manifest.rows, 2);
+        assert_eq!(
+            manifest.lsn,
+            state.applied_seq_now(),
+            "full certification at the applied seq once unblocked"
+        );
+        eprintln!("412-cap: deferred-under-block + persisted-pair + reopen + full-after-clear N=4");
+    }
+
+    /// #397 Step 1b (plan §4.2 rule 6): while a replay loop is in
+    /// progress a checkpoint must certify NO manifest (replayed
+    /// pieces may be shape-skipped against a newer generation);
+    /// after the replay guard clears, the end-of-replay checkpoint
+    /// certifies replay-written bytes normally. N=2 checks (during,
+    /// after).
+    #[test]
+    fn checkpoint_during_replay_certifies_nothing_397() {
+        use crate::repl::state::{ReplConfig, ReplMode};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-replay-guard".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5)")
+            .expect("insert");
+        let part_root = root.join("2026.12.11").join("trades");
+        {
+            let _guard = state.begin_replay();
+            engine
+                .checkpoint_applied()
+                .expect("checkpoint during replay");
+            let manifest =
+                crate::manifest::PartitionManifest::read_from(&part_root).expect("read manifest");
+            assert!(
+                manifest.is_none(),
+                "no manifest may be certified during replay (rule 6): {manifest:?}"
+            );
+        }
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint after replay");
+        let manifest = crate::manifest::PartitionManifest::read_from(&part_root)
+            .expect("read manifest")
+            .expect("manifest certified after replay guard clears");
+        assert_eq!(manifest.rows, 1);
+        eprintln!("replay-guard: N=2 checks (during replay, after replay)");
     }
 
     /// Merge safety (integ/safety1): the detached periodic
@@ -14027,6 +14416,42 @@ mod tests {
             err.to_string().contains("CompressPartition"),
             "expected a CompressPartition fence, got: {err}"
         );
+    }
+
+    /// #413/#397 Step 1b: a checkpoint between generation publish
+    /// and WAL proof must not turn the compress fence into a
+    /// checksum mismatch. With the `.compression` manifest deleted
+    /// and one surviving column byte flipped (bytes no longer
+    /// proven), a checkpoint runs first; the compress replay must
+    /// still fence as `CompressPartition` (never accepted, never a
+    /// sidecar/manifest-blessed pass). N=1 case examined.
+    #[test]
+    fn checkpoint_between_compress_publish_and_proof_still_fences_413() {
+        let (_dir, root, engine, date, t_post) = compress_replay_setup_two_tables(false);
+        let pt = root.join("2026.01.05").join("t");
+        let gt = pt.join(
+            std::fs::read_to_string(pt.join("CURRENT"))
+                .expect("CURRENT")
+                .trim(),
+        );
+        std::fs::remove_file(gt.join(".compression")).expect("delete manifest");
+        let i_path = gt.join("i");
+        let mut bytes = std::fs::read(&i_path).expect("read i");
+        bytes[0] ^= 0xff;
+        std::fs::write(&i_path, &bytes).expect("flip i");
+        // The checkpoint under test: whatever it decides about the
+        // flipped bytes (refuse on prefix verify, or skip the
+        // generation-change partition), it must not bless them past
+        // the fence below.
+        let ckpt = engine.checkpoint_applied();
+        eprintln!("413: checkpoint between publish and proof outcome: {ckpt:?}");
+        let err = replay_first_compress_t(&engine, date, t_post)
+            .expect_err("byte-flipped missing-manifest shape must fence after checkpoint");
+        assert!(
+            err.to_string().contains("CompressPartition"),
+            "expected a CompressPartition fence, got: {err}"
+        );
+        eprintln!("413: checkpoint-does-not-bless case examined: N=1");
     }
 
     /// Positive control: the genuine seal-heal supersession — the

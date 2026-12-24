@@ -514,6 +514,8 @@ fn assert_prefix(vals: &[i64], expected_len: usize) {
 /// Recursive digest of every state-machine file under an engine root
 /// (WAL, snapshots and repl-state bookkeeping excluded: those are
 /// node-local metadata, not state machine contents).
+/// `#397 Step 1b oracle change:` `.manifest` excluded for the same
+/// reason (per-node certification lsn; see raft_cluster.rs).
 fn state_digest(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, base: &Path, map: &mut std::collections::BTreeMap<String, Vec<u8>>) {
         let entries = match std::fs::read_dir(dir) {
@@ -528,7 +530,7 @@ fn state_digest(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                     continue;
                 }
                 walk(&path, base, map);
-            } else if name != ".repl_state" && name != "snapshot.manifest" {
+            } else if name != ".repl_state" && name != "snapshot.manifest" && name != ".manifest" {
                 let rel = path
                     .strip_prefix(base)
                     .expect("rel")
