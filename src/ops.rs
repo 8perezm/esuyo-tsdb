@@ -6188,28 +6188,31 @@ pub fn restore_backup_until_allow_corrupt(
                 OpsError::Invalid(format!("pitr: archived WAL seq {seq} does not apply: {e}"))
             })?;
         }
-        // Issue #403: replaying a SealPartition record only SCHEDULES
-        // its background build; the publish (CURRENT flip, root
-        // `.layout` write, superseded-generation deletion) lands
-        // asynchronously on the bg-seal worker. Dropping the engine
-        // and verifying immediately raced that publish: verify-data
-        // could observe the root `.layout` of the new generation
-        // against the superseded generation (or watch it deleted
-        // mid-scan) and refuse a tree whose rows were already exact.
-        // Settle every replay-scheduled seal/vacuum for `dest`
-        // before the tree is touched again — the same barrier the
-        // snapshot copy takes before capturing files (see
-        // `repl::snapshot`). No apply lock is held here (each
-        // `apply_log_record` released it), so the worker can publish.
+        // #332 round 5: replaying SealPartition/VacuumPartition only
+        // SCHEDULES the background job; it may still be building or
+        // publishing when this loop ends. Dropping the engine and
+        // deleting the scaffolding (wal/.repl_state) while that
+        // publish is in flight lets the generation flip land
+        // mid-teardown/verify, producing a torn restored tree
+        // (.layout vs live generation mismatch — the text_var_360
+        // PITR failures). Settle every replay-scheduled job first,
+        // and fail the restore if any of them failed: certifying a
+        // tree whose seal never published would silently diverge
+        // from the WAL position it claims.
         crate::bg_seal::wait_all_settled(dest);
         crate::bg_vacuum::wait_all_settled(dest);
+        if let Some(e) = crate::bg_seal::settled_error(dest) {
+            return Err(corrupt(format!(
+                "point-in-time recovery: background seal failed during replay: {e}"
+            )));
+        }
+        if let Some(e) = crate::bg_vacuum::settled_error(dest) {
+            return Err(corrupt(format!(
+                "point-in-time recovery: background vacuum failed during replay: {e}"
+            )));
+        }
         drop(engine);
         drop(state);
-        // Dropping the engine must not leave a late job publishing
-        // under the verify below either: settle once more (a no-op
-        // when nothing was scheduled by the drop).
-        crate::bg_seal::wait_all_settled(dest);
-        crate::bg_vacuum::wait_all_settled(dest);
         // Leave a plain data tree (like an offline restore): the
         // replay scaffolding WAL is removed, and the seeded
         // `.repl_state` the plain restore wrote is replaced with
