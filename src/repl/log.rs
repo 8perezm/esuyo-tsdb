@@ -658,6 +658,7 @@ impl Wal {
         let mut index = WalIndex::default();
         let mut segments: BTreeMap<u64, SegmentInfo> = BTreeMap::new();
         let mut removed_empty_segment = false;
+        let mut prev_scanned: Option<u64> = None;
         for (i, (first, path)) in seg_files.iter().enumerate() {
             let is_last = i + 1 == seg_files.len();
             let meta_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -681,9 +682,21 @@ impl Wal {
                 },
             );
             // A seq gap between segments is not pushed; it is reported by
-            // the contiguity check below.
+            // the contiguity check below. Any other refusal (a record
+            // that follows its predecessor but does not fit the index)
+            // is corruption, not a gap: fail the open loudly instead
+            // of serving a WAL whose index silently lacks records
+            // (#389).
             for (seq, entry) in scanned.records_index {
-                index.push(seq, entry);
+                let follows = prev_scanned.is_none_or(|prev| seq == prev + 1);
+                let bad_offset = entry.offset;
+                let pushed = index.push(seq, entry);
+                if follows && !pushed {
+                    return Err(corrupt(format!(
+                        "wal segment {first} record {seq} refused by index at offset {bad_offset}"
+                    )));
+                }
+                prev_scanned = Some(seq);
             }
         }
         if removed_empty_segment {
@@ -1516,6 +1529,32 @@ impl Wal {
         }
         let seg_first = g.active_first;
         let offset = g.active_len;
+        let entry = IndexEntry {
+            term: record.term,
+            segment_first: seg_first,
+            offset,
+            total_len: frame_len,
+        };
+        // Refuse before writing if the index cannot take this record
+        // (#389): in release builds a silently ignored `push` refusal
+        // would ack a frame the index then lacks, so reads would meet
+        // a hole where an acked record should be. This is an internal
+        // invariant (seq follows the last indexed one, the offset
+        // follows the segment's last frame -- or starts a new segment
+        // -- and fits the index's 4-byte offsets, all checked above),
+        // so a refusal here means the in-memory state has diverged
+        // from disk; fail-stop like the other invariant breaks
+        // instead of writing an unindexable frame. Reopen rescans the
+        // segment and rebuilds a consistent index.
+        if !g.index.can_push(record.seq, entry) {
+            let msg = format!(
+                "wal index would refuse seq {} at offset {offset} in segment {seg_first}",
+                record.seq
+            );
+            g.fail_kind = Some(std::io::ErrorKind::InvalidData);
+            g.broken = Some(msg.clone());
+            return Err(corrupt(msg));
+        }
         let write_res = (|| -> std::io::Result<()> {
             let w = g
                 .writer
@@ -1570,16 +1609,21 @@ impl Wal {
             info.file_len = g.active_len;
             info.last_seq = record.seq;
         }
-        let indexed = g.index.push(
-            record.seq,
-            IndexEntry {
-                term: record.term,
-                segment_first: seg_first,
-                offset,
-                total_len: frame_len,
-            },
-        );
-        debug_assert!(indexed, "wal index gap at seq {}", record.seq);
+        let indexed = g.index.push(record.seq, entry);
+        if !indexed {
+            // Unreachable while `can_push` above mirrors `push`, but
+            // never silently continue in release builds either (the
+            // debug_assert this replaces was compiled out): the frame
+            // is on disk but unindexed, so fail-stop and let a reopen
+            // rescan rebuild the index (#389).
+            let msg = format!(
+                "wal index refused seq {} at offset {offset} in segment {seg_first}",
+                record.seq
+            );
+            g.fail_kind = Some(std::io::ErrorKind::InvalidData);
+            g.broken = Some(msg.clone());
+            return Err(corrupt(msg));
+        }
         g.last_seq = record.seq;
         g.next_seq = record.seq + 1;
         if record.seq < g.first_seq {
@@ -1702,18 +1746,12 @@ impl Wal {
             }
         }
         // Collect the contiguous present prefix, grouped into runs of
-        // one segment in file order.
+        // one segment in file order, walking the index cursor so each
+        // record costs one length decode instead of a fresh segment
+        // search plus a whole-block re-decode per record (#389).
         let mut runs: Vec<(u64, Vec<(u64, usize)>)> = Vec::new();
-        let mut seq = from_seq;
-        loop {
-            let Some(e) = g.index.get(seq) else {
-                // Past the last seq is a normal stop; a hole inside the
-                // retained range is the same LogGap `read_at` raises.
-                if seq <= g.last_seq {
-                    return Err(Error::LogGap(format!("seq {seq} missing from wal index")));
-                }
-                break;
-            };
+        let mut last_yielded: Option<u64> = None;
+        for (seq, e) in g.index.cursor(from_seq, to_seq_inclusive) {
             let total_len = usize::try_from(e.total_len)
                 .map_err(|_| corrupt(format!("seq {seq} frame length overflow")))?;
             match runs.last_mut() {
@@ -1722,10 +1760,20 @@ impl Wal {
                 }
                 _ => runs.push((e.segment_first, vec![(e.offset, total_len)])),
             }
-            if seq == to_seq_inclusive {
-                break;
+            last_yielded = Some(seq);
+        }
+        // The cursor stops at `to_seq_inclusive`, past the last seq,
+        // or at a hole. Past the last seq is a normal stop; a hole
+        // inside the retained range is the same LogGap `read_at`
+        // raises. (The initial `get(from_seq)` above guarantees at
+        // least the first record is present.)
+        if let Some(last) = last_yielded {
+            if last < to_seq_inclusive && last < g.last_seq {
+                return Err(Error::LogGap(format!(
+                    "seq {} missing from wal index",
+                    last + 1
+                )));
             }
-            seq += 1;
         }
         let mut out: Vec<Vec<u8>> = Vec::new();
         for (seg_first, items) in &runs {
@@ -1774,31 +1822,30 @@ impl Wal {
         F: FnMut(LogRecord),
     {
         let g = self.lock();
-        let mut seq = from.max(g.first_seq);
-        while seq <= to && seq <= g.last_seq {
-            let seg_first = match g.index.get(seq) {
-                Some(e) => e.segment_first,
-                None => break,
-            };
-            let path = g.dir.join(segment_name(seg_first));
-            let bytes = fs::read(&path)?;
-            while seq <= to {
-                let entry = match g.index.get(seq) {
-                    Some(e) if e.segment_first == seg_first => e,
-                    _ => break,
-                };
-                let start = entry.offset as usize;
-                let end = start.saturating_add(entry.total_len as usize);
-                if end > bytes.len() {
-                    return Err(corrupt(format!(
-                        "wal segment {} truncated at seq {seq}",
-                        path.display()
-                    )));
-                }
-                if let Some(rec) = decode_frame(&bytes[start..end])? {
-                    visit(rec);
-                }
-                seq += 1;
+        // Walk the index cursor (one length decode per record, one
+        // segment search per segment) instead of a `get` per record,
+        // and read each segment file once, as before (#389). A hole
+        // or the end of the retained range stops the scan quietly,
+        // exactly as the per-record `get` loop did.
+        let mut cur_seg: Option<u64> = None;
+        let mut path = PathBuf::new();
+        let mut bytes: Vec<u8> = Vec::new();
+        for (seq, entry) in g.index.cursor(from.max(g.first_seq), to) {
+            if cur_seg != Some(entry.segment_first) {
+                path = g.dir.join(segment_name(entry.segment_first));
+                bytes = fs::read(&path)?;
+                cur_seg = Some(entry.segment_first);
+            }
+            let start = entry.offset as usize;
+            let end = start.saturating_add(entry.total_len as usize);
+            if end > bytes.len() {
+                return Err(corrupt(format!(
+                    "wal segment {} truncated at seq {seq}",
+                    path.display()
+                )));
+            }
+            if let Some(rec) = decode_frame(&bytes[start..end])? {
+                visit(rec);
             }
         }
         Ok(())
