@@ -550,6 +550,9 @@ pub fn is_tier_state_rel(rel: &str) -> bool {
                 || c == ".attrs.tmp"
                 || c.ends_with(".cluster.tmp")
                 || c.ends_with(".primarykey.tmp")
+                // Manifest-record staging orphans (#416 A6): partition
+                // owns the predicate (shared with backup walks).
+                || crate::partition::is_checksums_staging_name(c)
         })
 }
 
@@ -3838,12 +3841,16 @@ mod tests {
             "2026.12.11/t/.attrs.tmp",
             "t.cluster.tmp",
             "t.primarykey.tmp",
+            "2026.12.11/t/.manifest.tmp-1234-0",
+            "trades.durable.tmp-1234-0",
         ] {
             assert!(is_tier_state_rel(rel), "{rel} must be skipped");
         }
         for rel in [
             "2026.12.11/t/uq_t_a.sidx",
             "2026.12.11/t/a",
+            "2026.12.11/t/.manifest",
+            "trades.durable",
             ".tier-move-1.journal",
             ".tier-locations",
         ] {

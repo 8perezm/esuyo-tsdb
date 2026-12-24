@@ -127,7 +127,10 @@ fn tree_map(root: &Path) -> BTreeMap<String, Vec<u8>> {
 /// its fd briefly — so a backup taken right after drop can find
 /// the directory still locked; poll until it is really free.
 fn wait_data_dir_unlocked(dir: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous under FULL-suite load (#398): a lingering holder's
+    // release thread can be starved well past 10 s of wall time when
+    // the host is oversubscribed; the poll itself is cheap.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match esuyo_tsdb::Database::lock_data_dir(dir) {
             Ok(guard) => {
@@ -517,8 +520,32 @@ fn offline_backup_refuses_unequal_column_lengths() {
     assert_eq!(bytes.len(), 16, "px holds 2 rows");
     fs::write(&victim, &bytes[..8]).unwrap();
 
+    // Re-wait for the writer lock before this second backup (#398):
+    // the healthy backup above took and dropped the same lock, and
+    // under FULL-suite load its release can still be in flight when
+    // this call runs, so it can refuse with "locked by another
+    // process" instead of reaching the length audit. A lock refusal
+    // is a test-synchronisation transient here (no server is
+    // running), so re-wait and retry it; the length refusal itself
+    // is never retried or softened — the assertion below still
+    // requires it verbatim.
     let refused = tmp.path().join("backup-refused");
-    let err = backup_data_dir(&data, &refused).unwrap_err();
+    let err = {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            wait_data_dir_unlocked(&data);
+            match backup_data_dir(&data, &refused) {
+                Ok(_) => panic!("backup of truncated tree unexpectedly succeeded"),
+                Err(e)
+                    if e.to_string().contains("is locked by another process") && attempt < 20 =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => break e,
+            }
+        }
+    };
     assert!(
         err.to_string().contains("unequal row counts"),
         "backup refusal must name the length problem: {err}"

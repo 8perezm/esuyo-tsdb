@@ -6737,7 +6737,29 @@ fn checksums_staging_pid(name: &str) -> Option<u32> {
 /// `.checksums-<pid>-<n>.tmp` or the legacy fixed `.checksums.tmp`).
 /// Such files are never snapshot/backup data.
 pub(crate) fn is_checksums_staging_name(name: &str) -> bool {
-    name == ".checksums.tmp" || checksums_staging_pid(name).is_some()
+    name == ".checksums.tmp"
+        || checksums_staging_pid(name).is_some()
+        || is_manifest_staging_name(name)
+}
+
+/// Whether `name` is a manifest-record write-staging temp
+/// (`.manifest.tmp-<pid>-<n>` or `<table>.durable.tmp-<pid>-<n>`,
+/// #397/#416 A6). Such crash orphans must never travel into a
+/// backup/snapshot: they are unpublished staging under exactly the
+/// same discipline as `.checksums` staging.
+pub(crate) fn is_manifest_staging_name(name: &str) -> bool {
+    let rest = name
+        .strip_prefix(".manifest.tmp-")
+        .or_else(|| name.split_once(".durable.tmp-").map(|(_, r)| r));
+    let Some(rest) = rest else { return false };
+    // Staging names are `<file>.tmp-<pid>-<n>` (no trailing `.tmp`).
+    let Some((pid, n)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `pid` names a live process (unix `kill(pid, 0)`; EPERM
@@ -12387,6 +12409,35 @@ impl Partition {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn manifest_staging_names_are_recognised() {
+        // #416 A6: manifest-record staging orphans are staging for the
+        // backup/snapshot walks; the published names are not.
+        for name in [
+            ".manifest.tmp-1234-0",
+            ".manifest.tmp-42-17",
+            "trades.durable.tmp-1234-0",
+            "trades.durable.tmp-7-99",
+        ] {
+            assert!(is_checksums_staging_name(name), "{name} must be staging");
+            assert!(is_manifest_staging_name(name), "{name} must be staging");
+        }
+        for name in [
+            ".manifest",
+            "trades.durable",
+            ".manifest.tmp",
+            ".manifest.tmp-abc",
+            ".manifest.tmp-1",
+            "trades.durable.tmp-x-y",
+            "durable.tmp-1-2",
+        ] {
+            assert!(
+                !is_manifest_staging_name(name),
+                "{name} must not be manifest staging"
+            );
+        }
+    }
 
     fn schema() -> Vec<ColumnDef> {
         vec![

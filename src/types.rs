@@ -1498,7 +1498,13 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// in place on the first writer open (legacy/v2 -> v3, indexes
 /// preserved, crash-safe rename); the version marker still refuses
 /// older directories outright, exactly as above.
-pub const DISK_FORMAT_VERSION: u32 = 8;
+///
+/// v9 (issue #397 Step 1a) reserves the per-partition `.manifest` and
+/// per-table `<table>.durable` records (format/types only in 1a; the
+/// checkpoint writer and boot cut land in later steps). Exact-version
+/// refusal as above; no migration — a v8-or-older marked directory is
+/// refused loudly.
+pub const DISK_FORMAT_VERSION: u32 = 9;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -2677,8 +2683,8 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 8);
-        assert!(disk_format_marker_line().contains("FORMAT-8"));
+        assert_eq!(DISK_FORMAT_VERSION, 9);
+        assert!(disk_format_marker_line().contains("FORMAT-9"));
     }
 
     #[test]

@@ -147,15 +147,21 @@ fn next_pos(rows: &[Vec<String>]) -> (u64, u64) {
     (seq_of(last), ord_of(last) + 1)
 }
 
-async fn subscribe_from(client: &Client, sql: &str) -> CopyStream {
-    let stmt = client.prepare(sql).await.expect("prepare subscribe");
-    // Producer permits are process-global; dropped producers linger
-    // until their next flush, so a parallel test may transiently see
-    // "too many concurrent subscriptions". Retry briefly.
+/// `copy_out` with the process-global producer-permit shortage
+/// retried briefly (#417): dropped producers linger until their next
+/// flush, so under parallel load a subscribe can transiently see
+/// "too many concurrent subscriptions" even though the subscribe
+/// itself is valid. Only that one transient message is retried;
+/// every other error (e.g. a generation mismatch) returns at once,
+/// so callers asserting on a specific error still see exactly it.
+async fn copy_out_retry_too_many(
+    client: &Client,
+    stmt: &tokio_postgres::Statement,
+) -> Result<CopyStream, tokio_postgres::Error> {
     let mut waited = Duration::ZERO;
     loop {
-        match client.copy_out(&stmt).await {
-            Ok(s) => return Box::pin(s),
+        match client.copy_out(stmt).await {
+            Ok(s) => return Ok(Box::pin(s)),
             Err(e)
                 if e.as_db_error()
                     .is_some_and(|d| d.message().contains("too many concurrent"))
@@ -164,8 +170,16 @@ async fn subscribe_from(client: &Client, sql: &str) -> CopyStream {
                 waited += Duration::from_millis(100);
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            Err(e) => panic!("copy_out: {e:?}"),
+            Err(e) => return Err(e),
         }
+    }
+}
+
+async fn subscribe_from(client: &Client, sql: &str) -> CopyStream {
+    let stmt = client.prepare(sql).await.expect("prepare subscribe");
+    match copy_out_retry_too_many(client, &stmt).await {
+        Ok(s) => s,
+        Err(e) => panic!("copy_out: {e:?}"),
     }
 }
 
@@ -265,7 +279,7 @@ async fn wal_bool_numeric_filter_and_resume_validation() {
         )
         .await
         .expect("prepare");
-    match sub3.copy_out(&stmt).await {
+    match copy_out_retry_too_many(&sub3, &stmt).await {
         Err(e) => {
             let msg = e
                 .as_db_error()
@@ -420,7 +434,11 @@ async fn drop_recreate_generation_guard() {
         ))
         .await
         .expect("prepare");
-    match sub2.copy_out(&stmt).await {
+    // Retry the transient global producer-permit shortage (#417):
+    // under parallel load the first answer can be "too many
+    // concurrent subscriptions" from lingering producers of other
+    // tests, which must not mask the generation error asserted here.
+    match copy_out_retry_too_many(&sub2, &stmt).await {
         Err(e) => {
             let msg = e
                 .as_db_error()
