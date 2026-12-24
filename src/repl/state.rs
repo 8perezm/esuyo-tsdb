@@ -1249,48 +1249,48 @@ impl ReplState {
     /// stale sidecar describes a checkpointed prefix that
     /// appends never rewrite, so it still verifies as
     /// prefix-only (partition.rs F3 gate); the synced watermark
-    /// — not the sidecar — is what replay trusts.
+    /// — not the sidecar — is what replay trusts. #439: the
+    /// verify-before-certify gate still applies here (it writes
+    /// nothing, so byte-identity is preserved); only the refresh
+    /// (writes) is skipped.
     pub(crate) fn sync_tree_and_mark_synced_to(&self, upto: u64) -> bool {
         self.sync_and_mark_synced_to_inner(upto, false)
     }
 
-    fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
-        if self.root.as_os_str().is_empty() {
-            // Memory-only certification, unless tier roots were
-            // registered anyway: those are real trees and must be
-            // verified + synced before certifying (failure certifies
-            // nothing). #399: the verify covers the tier trees the
-            // same way the refresh path below covers hot + tier.
-            if refresh_sidecars {
-                let roots = self.sync_roots_list();
-                if crate::manifest_writer::verify_recorded_prefixes(&roots).is_err() {
-                    return false;
-                }
-            }
-            if self.sync_extra_roots().is_err() {
-                return false;
-            }
-            return self.mark_synced_to(upto).is_ok();
+    /// Verify-before-certify core (#399/#439): every partition under
+    /// the hot root and every registered tier root must still
+    /// reproduce the prefix CRCs its manifest and/or `.checksums`
+    /// sidecar recorded. Writes nothing. This is the single
+    /// verification every `synced_seq` advancement is gated on:
+    /// [`Self::verify_and_mark_synced_to`] below, the synchronous
+    /// `checkpoint_applied` (after its Strict scoped certify), and
+    /// the detached throttled checkpoint (via
+    /// `verify_and_mark_synced_to`) all pass through here.
+    pub(crate) fn verify_checkpoint_prefixes(&self) -> Result<()> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if !self.root.as_os_str().is_empty() {
+            roots.push(self.root.clone());
         }
-        let root = self.root.clone();
-        if refresh_sidecars {
-            // #397 Step 1b / #399: no engine write lock is available
-            // on this path, so the manifest writer cannot publish
-            // (its rows-at-lsn proof needs the lock-sampled capture;
-            // before #399 this branch certified nothing at all and
-            // still advanced the watermark). Verify-only gate
-            // instead: every partition under the hot root AND every
-            // registered tier root must still reproduce its recorded
-            // manifest/sidecar prefix CRCs. On any mismatch nothing
-            // is synced or certified (watermarks unchanged, callers
-            // keep clamping to the old floor and retry next round).
-            let mut roots = vec![root.clone()];
-            roots.extend(self.sync_roots_list());
-            if crate::manifest_writer::verify_recorded_prefixes(&roots).is_err() {
-                return false;
-            }
+        roots.extend(self.sync_roots_list());
+        crate::manifest_writer::verify_recorded_prefixes(&roots).map(|_| ())
+    }
+
+    /// The one verify-then-certify entry point for paths that hold
+    /// no engine write lock (#439): verify every recorded prefix
+    /// under the hot + tier roots, sync those trees, then
+    /// `mark_synced_to(upto)`. Any failure returns `false` with
+    /// watermarks unchanged — no path may advance `synced_seq`
+    /// without this verification. Callers: retention sync
+    /// (`sync_and_mark_synced_to_inner`, both refresh modes — the
+    /// verify writes nothing, so the Raft purge path's
+    /// byte-identical-tree argument is preserved), the post-vacuum
+    /// checkpoint (`bg_seal::checkpoint_after_vacuum`), and the
+    /// detached throttled checkpoint.
+    pub(crate) fn verify_and_mark_synced_to(&self, upto: u64) -> bool {
+        if self.verify_checkpoint_prefixes().is_err() {
+            return false;
         }
-        if super::apply::sync_filesystem(&root).is_err() {
+        if !self.root.as_os_str().is_empty() && super::apply::sync_filesystem(&self.root).is_err() {
             return false;
         }
         // #392 S5: tier-resident column files live OUTSIDE `root`;
@@ -1301,6 +1301,17 @@ impl ReplState {
             return false;
         }
         self.mark_synced_to(upto).is_ok()
+    }
+
+    fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
+        // #439: both modes verify before certifying. The historical
+        // refresh distinction gated *writes* (sidecar refresh, then
+        // a no-op manifest certify since 1b); verification writes
+        // nothing, so the purge path (`refresh_sidecars = false`)
+        // verifies without creating sidecars/manifests its snapshot
+        // does not carry. Kept as a parameter for caller clarity.
+        let _ = refresh_sidecars;
+        self.verify_and_mark_synced_to(upto)
     }
 
     /// Register the extra roots (tier trees) every checkpoint must

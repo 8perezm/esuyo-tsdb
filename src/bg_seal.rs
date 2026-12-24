@@ -264,24 +264,22 @@ pub fn register_repl_state(root: PathBuf, state: &Arc<crate::repl::state::ReplSt
 /// not yet durable). Standalone engines have no registered
 /// state and skip this.
 pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
-    if let Some((engine_root, repl)) = repl_state_for_part_root(part_root) {
+    if let Some((_engine_root, repl)) = repl_state_for_part_root(part_root) {
         // Sample the applied sequence BEFORE the sync: this runs on the
         // background worker without the repl write lock, so appends to
         // other partitions keep applying while the sync runs and are not
         // certified by it. And certify nothing if the sync failed.
         let upto = repl.applied_seq_now();
-        // #392 S5: the tier roots registered on the state (refreshed
-        // at checkpoint/heal/replay-scope entry points) must sync
-        // too before the watermark certifies tier-resident bytes.
-        match crate::repl::apply::sync_filesystem(&engine_root)
-            .and_then(|()| repl.sync_extra_roots())
-        {
-            Ok(()) => {
-                let _ = repl.mark_synced_to(upto);
-            }
-            Err(e) => {
-                eprintln!("esuyo: post-vacuum checkpoint sync failed ({e}); watermark not advanced")
-            }
+        // #392 S5 + #439: verify-before-certify over the hot root
+        // and every registered tier root, then sync those trees,
+        // then advance the watermark — the single
+        // `verify_and_mark_synced_to` entry point every
+        // certification path shares. A mismatched recorded prefix
+        // (or a failed sync) certifies nothing this round.
+        if !repl.verify_and_mark_synced_to(upto) {
+            eprintln!(
+                "esuyo: post-vacuum checkpoint verification/sync failed (#439); watermark not advanced"
+            )
         }
     }
 }

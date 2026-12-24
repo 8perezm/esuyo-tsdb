@@ -2336,6 +2336,14 @@ impl crate::Engine {
             // restart to replay from.
             return Ok(());
         }
+        // #439: the Strict certify above verified every *dirty*
+        // partition; gate the watermark on the same
+        // verify-before-certify core every other certification path
+        // uses, so no advancement happens over an unverified
+        // recorded prefix (hot or tier-resident). Cost: one reread
+        // of recorded prefixes per synchronous checkpoint (these
+        // are schema-epoch/delete/drop frequency, not per-insert).
+        state.verify_checkpoint_prefixes()?;
         state.mark_synced()
     }
 
@@ -2698,23 +2706,16 @@ impl crate::Engine {
                         },
                     );
                 }
-                // #399: best-effort manifest certification skips
+                // #399/#439: best-effort manifest certification skips
                 // partitions it cannot certify (and partitions
                 // already at the candidate lsn without a CRC pass),
-                // so gate the watermark on a verify-only pass over
-                // the hot root + every registered tier root: a
-                // corrupted recorded prefix certifies nothing this
-                // round (the next claim retries; the WAL owns the
-                // bytes above the old watermark meanwhile).
-                let mut verify_roots = vec![root.clone()];
-                verify_roots.extend(_clear.0.sync_roots_list());
-                let verified =
-                    crate::manifest_writer::verify_recorded_prefixes(&verify_roots).is_ok();
-                // #392 S5: certify only if the tier trees synced too.
-                if verified && sync_filesystem(&root).is_ok() && _clear.0.sync_extra_roots().is_ok()
-                {
-                    let _ = _clear.0.mark_synced_to(upto);
-                }
+                // so certify through the shared verify-then-mark
+                // entry point: a corrupted recorded prefix certifies
+                // nothing this round (the next claim retries; the
+                // WAL owns the bytes above the old watermark
+                // meanwhile). The entry point also syncs the tier
+                // trees (#392 S5) before advancing.
+                let _ = _clear.0.verify_and_mark_synced_to(upto);
             });
         if spawned.is_err() {
             // The guard never constructed: clear via a fresh claim
@@ -12152,6 +12153,79 @@ mod tests {
             "refused retention sync must not advance synced_seq"
         );
         eprintln!("tier399: N=1 retention-sync corrupt byte refused");
+    }
+
+    /// #439 (review probe rev399_a): the post-vacuum checkpoint
+    /// (`bg_seal::checkpoint_after_vacuum`) must verify-before-certify
+    /// exactly like `checkpoint_applied`: clean bytes advance
+    /// synced_seq, a corrupted tier-resident recorded byte refuses on
+    /// both paths. Also prints the vacuum-path verification cost
+    /// (ms + tier bytes reread) for the report.
+    #[test]
+    fn checkpoint_after_vacuum_refuses_corrupt_tier_bytes_439() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = tier399_setup_tiered(&root, &tier);
+        fn tier399_walk_bytes(p: &std::path::Path) -> u64 {
+            if let Ok(md) = std::fs::metadata(p) {
+                if md.is_file() {
+                    return md.len();
+                }
+            }
+            if let Ok(rd) = std::fs::read_dir(p) {
+                return rd.flatten().map(|e| tier399_walk_bytes(&e.path())).sum();
+            }
+            0
+        }
+        // Hot partition for the vacuum path to resolve its engine.
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12T10:00:00', 3.5)")
+            .expect("hot insert");
+        engine.checkpoint_applied().expect("hot checkpoint");
+        let clean_before = state.persisted_synced_seq();
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12T10:00:01', 4.5)")
+            .expect("hot insert 2");
+        let applied_clean = state.applied_seq_now();
+        assert!(applied_clean > clean_before, "clean control needs progress");
+        let vac_root = root.join("2026.12.12").join("trades");
+        let t0 = std::time::Instant::now();
+        crate::bg_seal::checkpoint_after_vacuum(&vac_root);
+        let vac_ms = t0.elapsed().as_millis();
+        let clean_after = state.persisted_synced_seq();
+        let tier_bytes = tier399_walk_bytes(&tier);
+        eprintln!(
+            "tier439: N=1 clean vacuum synced {clean_before}->{clean_after} applied={applied_clean} \
+             vacuum_ms={vac_ms} tier_bytes={tier_bytes}"
+        );
+        assert!(
+            clean_after > clean_before,
+            "clean post-vacuum checkpoint must advance synced_seq"
+        );
+        // Corrupt tier bytes; both certification paths must refuse.
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12T10:00:02', 5.5)")
+            .expect("hot insert 3");
+        let synced_before = state.persisted_synced_seq();
+        let applied = state.applied_seq_now();
+        assert!(applied > synced_before);
+        let part = tier.join("2026.12.11").join("trades");
+        let victim = tier399_find_col_file(&part);
+        tier399_flip_first_byte(&victim);
+        assert!(
+            engine.checkpoint_applied().is_err(),
+            "checkpoint_applied must refuse corrupt tier bytes (#439 control)"
+        );
+        crate::bg_seal::checkpoint_after_vacuum(&vac_root);
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "post-vacuum checkpoint certified corrupt tier bytes (#439)"
+        );
+        eprintln!("tier439: N=1 post-vacuum corrupt byte refused, synced unchanged");
     }
 
     /// #412/#397 Step 1b: a checkpoint sampled while a transaction is
