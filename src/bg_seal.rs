@@ -270,7 +270,12 @@ pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
         // other partitions keep applying while the sync runs and are not
         // certified by it. And certify nothing if the sync failed.
         let upto = repl.applied_seq_now();
-        match crate::repl::apply::sync_filesystem(&engine_root) {
+        // #392 S5: the tier roots registered on the state (refreshed
+        // at checkpoint/heal/replay-scope entry points) must sync
+        // too before the watermark certifies tier-resident bytes.
+        match crate::repl::apply::sync_filesystem(&engine_root)
+            .and_then(|()| repl.sync_extra_roots())
+        {
             Ok(()) => {
                 let _ = repl.mark_synced_to(upto);
             }
@@ -1725,11 +1730,31 @@ fn process_job(job: &mut Job) {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 // Late DELETE / ALTER / another seal / truncation:
                 // rebuild from the live state (redo, never drop rows).
+                // Bounded (#382): a fence that keeps changing (a
+                // sustained tombstone/layout stream landing between
+                // every build and its publish) must not keep this
+                // job — and every waiter on its done signal
+                // (`wait_inflight_settled`, explicit `SEAL`) —
+                // blocked forever. After the same attempt budget
+                // the IO arm uses, settle with an error instead:
+                // the publish simply does not land, the seal
+                // watermark clamp stays (restart replay redoes it),
+                // and waiters fence on the layout recheck as they
+                // already do for a raced publish.
                 stats_add(|s| s.rebuilds += 1);
-                if refresh_fence(job) {
+                job.attempts += 1;
+                if job.attempts < 5 && refresh_fence(job) {
                     continue;
                 }
-                mark_done(&job.done, None);
+                mark_done(
+                    &job.done,
+                    Some((
+                        std::io::ErrorKind::Other,
+                        "background seal: layout fence kept changing \
+                         (rebuild attempts exhausted)"
+                            .into(),
+                    )),
+                );
                 return;
             }
             Err(PublishError::Io(kind, msg)) => {
