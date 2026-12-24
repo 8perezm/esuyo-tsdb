@@ -417,6 +417,16 @@ pub struct ReplState {
     /// Last wall-clock ms a retention sweep ran (throttle for
     /// `maybe_apply_retention` on the leader write path).
     last_retention_ms: std::sync::atomic::AtomicU64,
+    /// Extra filesystem roots a checkpoint must fsync before it may
+    /// certify `synced_seq` (#392 S5): tier roots outside the engine
+    /// root. Column files for tier-resident partitions live under
+    /// these roots, so a checkpoint that only walks `root` never
+    /// fsyncs them — yet `synced_seq` (and the startup heal floor
+    /// that trusts it) certifies them as durable. Refreshed from the
+    /// engine's tier registry at every checkpoint/heal entry point
+    /// (see `Engine::refresh_sync_roots`); empty in the common
+    /// single-root case, where certification is unchanged.
+    sync_roots: RwLock<Vec<PathBuf>>,
 }
 
 /// RAII guard for a manual-pipeline barrier (see
@@ -558,6 +568,7 @@ impl ReplState {
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
             last_retention_ms: std::sync::atomic::AtomicU64::new(0),
+            sync_roots: RwLock::new(Vec::new()),
         });
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
@@ -1182,6 +1193,12 @@ impl ReplState {
 
     fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
         if self.root.as_os_str().is_empty() {
+            // Memory-only certification, unless tier roots were
+            // registered anyway: those are real trees and must be
+            // synced before certifying (failure certifies nothing).
+            if self.sync_extra_roots().is_err() {
+                return false;
+            }
             return self.mark_synced_to(upto).is_ok();
         }
         let root = self.root.clone();
@@ -1191,7 +1208,50 @@ impl ReplState {
         if super::apply::sync_filesystem(&root).is_err() {
             return false;
         }
+        // #392 S5: tier-resident column files live OUTSIDE `root`;
+        // certifying `synced_seq` without fsyncing their trees would
+        // claim durability the bytes never got. A failed extra sync
+        // certifies nothing (watermarks unchanged, as for the root).
+        if self.sync_extra_roots().is_err() {
+            return false;
+        }
         self.mark_synced_to(upto).is_ok()
+    }
+
+    /// Register the extra roots (tier trees) every checkpoint must
+    /// fsync before certifying `synced_seq` (#392 S5). Duplicates and
+    /// the engine root itself are dropped. Called by the engine from
+    /// its tier registry at checkpoint/heal entry points, so the set
+    /// tracks tier (de)configuration without a callback into this
+    /// type.
+    pub(crate) fn set_sync_roots(&self, roots: Vec<PathBuf>) {
+        let mut deduped: Vec<PathBuf> = Vec::new();
+        for r in roots {
+            if r.as_os_str().is_empty() || r == self.root || deduped.contains(&r) {
+                continue;
+            }
+            deduped.push(r);
+        }
+        *self
+            .sync_roots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = deduped;
+    }
+
+    /// Fsync every registered extra (tier) root. An error — including
+    /// a registered root that has vanished — fails the checkpoint:
+    /// certifying without it would repeat the #392 S5 gap. No roots
+    /// registered is an immediate `Ok` (the common case).
+    pub(crate) fn sync_extra_roots(&self) -> Result<()> {
+        let roots = self
+            .sync_roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for r in &roots {
+            super::apply::sync_filesystem(r)?;
+        }
+        Ok(())
     }
 
     /// [`Self::sync_and_mark_synced_to`] up to the currently
@@ -1360,6 +1420,11 @@ impl ReplState {
             let mut g = self.lock_inner();
             g.applied_seq = seq;
             g.blocked_before_seq = 0;
+            // Keep the mark_synced_to invariant locally: the install
+            // path zeroes synced via `forget_synced` before this call,
+            // but never let a wholesale applied reset persist a
+            // synced watermark above it.
+            g.synced_seq = g.synced_seq.min(seq);
             self.persist_locked(&g)?;
         }
         self.applied_mirror
@@ -1418,10 +1483,37 @@ impl ReplState {
     }
 
     /// Like [`ReplState::mark_synced`] but certifies at most `upto`.
+    ///
+    /// Invariant (#371/#392 round 4): `synced_seq` never exceeds the
+    /// in-memory `applied_seq`. This is the ONLY advance path (the
+    /// `max` below is capped by `applied`, and `synced_seq` is reset
+    /// to 0 by every wholesale log/tree replacement —
+    /// `forget_synced`, `force_set_applied_persisted`,
+    /// `rewind_applied_for_recovery` sets it to the rewound applied
+    /// value). In Raft mode the in-memory applied seq only advances
+    /// on SM-delivered committed entries (`set_applied*` from the
+    /// Raft apply path) or at snapshot install (which zeroes synced
+    /// first, then sets applied to the snapshot's committed seq);
+    /// manual-mode local applies never feed a Raft heal (mode
+    /// discipline refuses a Raft open on a manual data dir). So a
+    /// persisted `synced_seq` never names an entry this node has not
+    /// applied from the committed log — the property the startup
+    /// heal floor (`heal_excess_rows_beyond_log`) relies on when it
+    /// raises its floor to `persisted_synced_seq()`. The
+    /// `debug_assert` below guards future edits to that property;
+    /// experiment B (instrumented suites, round 4) found no
+    /// execution where persisted synced exceeded the highest
+    /// SM-committed seq.
     pub(crate) fn mark_synced_to(&self, upto: u64) -> Result<()> {
         let mut g = self.lock_inner();
         let applied = g.applied_seq.min(upto);
         g.synced_seq = g.synced_seq.max(applied);
+        debug_assert!(
+            g.synced_seq <= g.applied_seq,
+            "synced_seq {} must never exceed in-memory applied_seq {}",
+            g.synced_seq,
+            g.applied_seq
+        );
         let ceiling = g
             .pending_seal_seqs
             .iter()

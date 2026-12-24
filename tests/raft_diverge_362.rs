@@ -249,6 +249,82 @@ impl Cluster {
         self.start_runtime(idx, &Some(SECRET.to_vec())).await;
     }
 
+    /// #371/#383: cold-restart one node in the blocked-clamp crash
+    /// shape — persisted `applied_seq` rewound to 0 while the
+    /// persisted SYNCED watermark still covers every record the SM
+    /// applied (a checkpoint fsynced + certified `synced_seq`
+    /// while an open tx's blocked watermark clamped the durable
+    /// applied value at persist time). The startup heal floor must
+    /// include synced: on main's applied-only floor the heal cut
+    /// the synced-window rows and replay then skipped their
+    /// re-delivery as on-disk, losing acked rows permanently.
+    /// The blocked=1 input below is a disclosed stand-in (see the
+    /// construction); the pair it persists is the reachable
+    /// blocked-clamp file shape.
+    async fn restart_cold_rewound(&mut self, idx: usize) {
+        self.kill(idx).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (root, id) = {
+            let node = &self.nodes[idx];
+            (node.root.clone(), node.id)
+        };
+        let applied_now = self.nodes[idx].st().applied_seq();
+        assert!(applied_now > 0, "victim must have applied records");
+        {
+            let node = &mut self.nodes[idx];
+            drop(node.engine.take());
+            drop(node.state.take());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let rcfg = ReplConfig {
+                mode: ReplMode::Raft,
+                node_id: id.to_string(),
+                initial_role: Some(Role::Replica),
+                wal_sync: WalSync::Batch,
+                wal_segment_bytes: 1 << 20,
+                ..Default::default()
+            };
+            let st = ReplState::new(root.clone(), rcfg).expect("rewind state");
+            st.force_set_applied_persisted(0).expect("rewind applied");
+            drop(st);
+            // Round 4 (#392): this external test crate cannot call
+            // the crate-private `mark_synced_to`, so the two synced
+            // lines are rewritten to exactly what `persist_locked`
+            // writes for the blocked-clamp shape (in-memory applied
+            // N, blocked_before=1: synced=N, seal_synced=N,
+            // applied=0). Disclosed stand-in: this cluster's WAL has
+            // no TxBegin at seq 1, so blocked=1 cannot arise here
+            // literally; the reachable form (TxBegin at k>1, pair
+            // (k-1, N), produced by the real persist path) is
+            // unit-covered in `startup_heal_synced_floor_proof_383`.
+            // The heal reads only the persisted pair, which is
+            // byte-identical either way.
+            let state_path = root.join(".repl_state");
+            let text = std::fs::read_to_string(&state_path).expect("read .repl_state");
+            let rewritten = text
+                .lines()
+                .map(|l| {
+                    if l.starts_with("synced_seq=") {
+                        format!("synced_seq={applied_now}")
+                    } else if l.starts_with("seal_synced_seq=") {
+                        format!("seal_synced_seq={applied_now}")
+                    } else {
+                        l.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&state_path, rewritten + "\n").expect("rewrite synced");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (engine, state) = make_engine(&root, id);
+        let node = &mut self.nodes[idx];
+        node.engine = Some(engine);
+        node.state = Some(state);
+        self.start_runtime(idx, &Some(SECRET.to_vec())).await;
+    }
+
     async fn stop_all(&mut self) {
         for idx in 0..self.nodes.len() {
             self.kill(idx).await;
@@ -464,6 +540,117 @@ async fn raft_copy_only_partition_survives_cold_restart_all_nodes() {
 
     // Shut down and verify-data every node's tree (rc=0 shape:
     // Ok + every partition report clean).
+    let roots: Vec<PathBuf> = cluster.nodes.iter().map(|n| n.root.clone()).collect();
+    cluster.stop_all().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (i, root) in roots.iter().enumerate() {
+        let reports = esuyo_tsdb::verify_data_dir(root)
+            .unwrap_or_else(|e| panic!("verify-data node {} failed: {e}", i + 1));
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "verify-data node {} not clean: {:?}",
+            i + 1,
+            reports
+                .iter()
+                .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Issue #371/#383: with the persisted applied watermark lagging
+/// the persisted SYNCED watermark (blocked-clamp crash shape),
+/// the startup heal must prove the synced-covered rows EXACTLY,
+/// not 0. On main's applied-only floor the heal proved the
+/// COPY-only partition 0, wrote a heal-provenance marker for the
+/// understated proof, cut the rows — and replay then skipped
+/// their re-delivery (seq <= synced replay floor), losing acked
+/// rows permanently; only the live-overlay veto stopped the cut
+/// from truncating under the `.updated` overlay. Post-fix (heal
+/// floor includes `persisted_synced_seq`): no marker for the
+/// exactly-proven partitions, rows exact on every node,
+/// verify-data clean. Round 1/2 instead extended the proof by
+/// physical/payload chain matching above the floor — removed in
+/// round 3 because it also kept uncommitted rows (#383).
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_heal_proof_exact_for_applied_not_persisted_371() {
+    use futures::SinkExt;
+
+    let mut cluster = Cluster::start(3).await;
+    let leader = cluster.wait_leader(Duration::from_secs(25)).await;
+    cluster.nodes[leader]
+        .eng()
+        .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+        .expect("create trades");
+    for node in &cluster.nodes {
+        wait_values(node, &[], Duration::from_secs(20)).await;
+    }
+    cluster.start_pg(leader).await;
+    let pg_port = cluster.nodes[leader].pg_addr.expect("pg addr").port();
+    let client = pg_connect(pg_port).await;
+    let stmt = client
+        .prepare("COPY trades FROM STDIN")
+        .await
+        .expect("prepare copy");
+    let sink = client.copy_in(&stmt).await.expect("copy_in sink");
+    tokio::pin!(sink);
+    sink.as_mut()
+        .send(bytes::Bytes::from_static(
+            b"2026-12-11 10:01:00\t1\n2026-12-11 10:02:00\t2\n\
+              2026-12-12 10:01:00\t3\n",
+        ))
+        .await
+        .expect("send copy rows");
+    let copied = tokio::time::timeout(Duration::from_secs(30), sink.as_mut().finish())
+        .await
+        .expect("COPY finish hung")
+        .expect("COPY must ack");
+    assert_eq!(copied, 3);
+    drop(client);
+    if let Some(pg) = cluster.nodes[leader].pg.take() {
+        pg.shutdown().await;
+        cluster.nodes[leader].pg_addr = None;
+    }
+    for node in &cluster.nodes {
+        wait_values(node, &[1, 2, 3], Duration::from_secs(30)).await;
+    }
+    // Live `.updated` overlay over the COPY-only partition.
+    execute_write_on_leader(&cluster, "UPDATE trades SET n = 33 WHERE n = 3").await;
+    for node in &cluster.nodes {
+        wait_values(node, &[1, 2, 33], Duration::from_secs(30)).await;
+    }
+
+    // Crash-recovery shape: a follower restarts with persisted
+    // applied_seq rewound to 0 while persisted synced_seq covers
+    // every applied record (blocked-clamp persist shape).
+    let victim = (0..3).find(|&i| i != leader).expect("a follower");
+    let victim_root = cluster.nodes[victim].root.clone();
+    cluster.restart_cold_rewound(victim).await;
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    for node in &cluster.nodes {
+        wait_values(node, &[1, 2, 33], Duration::from_secs(30)).await;
+    }
+
+    // The heal must have proven both partitions exactly: no
+    // heal-provenance marker entry for `trades` may exist on the
+    // victim (main's applied-only floor wrote proven-0 entries,
+    // relied on the overlay veto to avoid the cut, and lost the
+    // non-overlaid partition's rows to the on-disk replay skip).
+    let mut marker_text = String::new();
+    for cand in [
+        victim_root.join("wal").join(".healproof"),
+        victim_root.join(".healproof"),
+    ] {
+        if let Ok(t) = std::fs::read_to_string(&cand) {
+            marker_text.push_str(&t);
+            marker_text.push('\n');
+        }
+    }
+    assert!(
+        !marker_text.lines().any(|l| l.starts_with("trades\t")),
+        "heal must not write an understated proof marker for exactly-proven rows (#371): {marker_text:?}"
+    );
+
     let roots: Vec<PathBuf> = cluster.nodes.iter().map(|n| n.root.clone()).collect();
     cluster.stop_all().await;
     tokio::time::sleep(Duration::from_millis(300)).await;

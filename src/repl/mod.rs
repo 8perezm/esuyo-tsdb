@@ -3,6 +3,7 @@
 
 pub mod apply;
 pub mod log;
+mod log_index;
 pub mod record;
 pub mod state;
 

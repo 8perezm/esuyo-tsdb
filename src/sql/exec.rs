@@ -62615,4 +62615,95 @@ mod tests {
             "exact row count after DELETE (100 + 20 + 20 - 1)"
         );
     }
+
+    /// #382: a background seal whose layout fence keeps changing
+    /// (a tombstone landing between every build and its publish)
+    /// must SETTLE after a bounded number of rebuilds instead of
+    /// looping forever — its done signal is what
+    /// `wait_inflight_settled` (DELETE/UPDATE) and explicit `SEAL`
+    /// wait on, so an unbounded rebuild loop stalls every waiter
+    /// until the client statement timeout. Choreography: a helper
+    /// thread continuously lands a fresh tombstone pointer on
+    /// disk (the fence's deleted state, changed every few ms)
+    /// while the test waits on the job's done signal under a
+    /// 60 s watchdog. Every build+publish cycle therefore fails
+    /// its fence check almost surely (the refresh-to-publish
+    /// window spans a whole build). On the pre-fix code the
+    /// worker rebuilds without bound and the watchdog fires; the
+    /// fixed worker settles with an error after its attempt
+    /// budget. N = tombstone landings applied.
+    #[test]
+    fn seal_fence_rebuilds_are_bounded_382() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().to_path_buf();
+        let engine = repl_test_engine(&root);
+        engine
+            .execute(
+                "CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        for base in (1..=20000i64).step_by(2000) {
+            let mut vals = String::new();
+            for i in base..base + 2000 {
+                if !vals.is_empty() {
+                    vals.push(',');
+                }
+                vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+            }
+            engine
+                .execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("seed");
+        }
+        let handle = engine.lookup_table("t").expect("handle");
+        let date = crate::types::Date::new(2026, 12, 10).expect("date");
+        let part = root.join("2026.12.10").join("t");
+
+        // Helper: keep changing the on-disk deleted state. Started
+        // BEFORE scheduling so landings are already flowing when
+        // the job's fence is taken.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let landings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (stop_h, land_h, part_h) = (Arc::clone(&stop), Arc::clone(&landings), part.clone());
+        let helper = std::thread::spawn(move || {
+            while !stop_h.load(std::sync::atomic::Ordering::Relaxed) {
+                let k = land_h.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let layout = match crate::partition::current_layout_desc(&part_h) {
+                    Ok(l) => l,
+                    Err(_) => continue,
+                };
+                let gen = crate::partition::live_generation_name(&part_h);
+                let mut bm = crate::partition::DeletedBitmap::new(20000);
+                for row in 0..(k as usize % 61 + 1) {
+                    bm.set(row);
+                }
+                let txid = 9_000_000 + k;
+                let pointer = crate::partition::DeletedPointer::from_bitmap(txid, gen, layout, &bm);
+                if crate::partition::write_deleted_bitmap(&part_h, txid, bm.as_bytes()).is_ok() {
+                    let _ = pointer.write_atomic(&part_h);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        crate::bg_seal::schedule_handle(Arc::clone(&handle), date, true).expect("schedule seal");
+        // Settled-with-error also counts as settled (the fix's
+        // exhaustion path); only the watchdog timeout does not.
+        let outcome = crate::bg_seal::wait_seal_result(&part, date, Duration::from_secs(60));
+        let settled = match &outcome {
+            Ok(()) => true,
+            Err(e) => !e.to_string().contains("timed out"),
+        };
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        helper.join().expect("helper thread");
+        let n = landings.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("SEAL382 settled={settled} outcome={outcome:?} landings={n} N={n}");
+        assert!(
+            settled,
+            "seal job never settled under continuous fence churn \
+             after {n} tombstone landings (#382 unbounded rebuild \
+             loop stalls its waiters)"
+        );
+        assert!(n >= 5, "too few invalidations exercised: N={n}");
+    }
 }
