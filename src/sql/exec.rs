@@ -6165,12 +6165,6 @@ fn execute_delete(
 
     // §6.2 step 2: bitmap files durable before the marker.
     for s in &staged {
-        // #382: honour cancellation between per-partition fsyncs;
-        // pre-marker abort is safe (bitmaps cleaned up below).
-        if let Err(e) = check_token(cancel) {
-            cleanup_delete_bitmaps(&staged, txid);
-            return Err(e);
-        }
         if let Some(bm) = &s.bitmap {
             if let Err(e) = write_deleted_bitmap(&s.part_root, txid, bm.as_bytes()) {
                 cleanup_delete_bitmaps(&staged, txid);
@@ -6183,12 +6177,6 @@ fn execute_delete(
     // pointer must imply durable columns up to snapshot_end
     // (recovery hard-refuses snapshot_end past physical rows).
     for s in &staged {
-        // #382: honour cancellation between per-partition fsyncs
-        // (pre-marker abort; bitmaps cleaned up on the error path).
-        if let Err(e) = check_token(cancel) {
-            cleanup_delete_bitmaps(&staged, txid);
-            return Err(e);
-        }
         // Flush writer buffers first (userspace bytes are
         // invisible to a path fsync), then sync the files.
         if let Err(e) = handle.flush_disk_date(s.date) {
@@ -6213,10 +6201,7 @@ fn execute_delete(
     // publish_gate matches the ALTER/INSERT publish paths.
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        // #382: cancellable acquisition — pre-marker, so aborting
-        // while queued behind a long publish is safe and releases
-        // the delete guard instead of waiting out the holder.
-        let _commit = handle.commit_guard_cancellable(cancel)?;
+        let _commit = handle.commit_guard();
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -9031,9 +9016,6 @@ fn execute_update(
     // F7 ordering (see the DELETE twin): sync live column files
     // before patch/pointer files become durable.
     for s in &staged {
-        // #382: honour cancellation between per-partition fsyncs
-        // (pre-marker abort; no patch files written yet).
-        check_token(cancel)?;
         handle.flush_disk_date(s.date)?;
         crate::partition::sync_live_partition(&s.part_root, schema)?;
     }
@@ -9089,8 +9071,7 @@ fn execute_update(
     let table_name = handle.name().to_string();
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        // #382: cancellable acquisition (pre-marker; see DELETE).
-        let _commit = handle.commit_guard_cancellable(cancel)?;
+        let _commit = handle.commit_guard();
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -62724,52 +62705,5 @@ mod tests {
              loop stalls its waiters)"
         );
         assert!(n >= 5, "too few invalidations exercised: N={n}");
-    }
-
-    /// #382 (fix part): `commit_guard_cancellable` must abort
-    /// promptly when the statement token fires while queued
-    /// behind a commit-guard holder — the plain `commit_guard()`
-    /// lock() ignores cancellation, so a DELETE/UPDATE queued
-    /// behind a long seal publish held its delete guard until
-    /// the holder finished. N=2 acquisitions examined (cancelled
-    /// -> Err, free -> Ok).
-    #[test]
-    fn commit_guard_cancellable_aborts_when_cancelled_382() {
-        use std::sync::mpsc;
-        let dir = tempfile::tempdir().expect("dir");
-        let root = dir.path().to_path_buf();
-        let engine = repl_test_engine(&root);
-        engine
-            .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
-            .expect("create");
-        let handle = engine.lookup_table("t").expect("handle");
-
-        // Holder keeps the commit guard; waiter must error on cancel.
-        let _holder = handle.commit_guard();
-        let token = Arc::new(crate::sql::cancel::CancelToken::new());
-        let (tx, rx) = mpsc::channel::<bool>();
-        let h2 = Arc::clone(&handle);
-        let tok2 = Arc::clone(&token);
-        let waiter = std::thread::spawn(move || {
-            let ok = h2.commit_guard_cancellable(Some(tok2.as_ref())).is_ok();
-            let _ = tx.send(ok);
-        });
-        std::thread::sleep(Duration::from_millis(200));
-        token.cancel();
-        let cancelled_result = rx.recv_timeout(Duration::from_secs(5)).ok();
-        drop(_holder);
-        waiter.join().expect("waiter thread");
-        assert_eq!(
-            cancelled_result,
-            Some(false),
-            "cancellable commit guard must fail after cancellation (N=1)"
-        );
-
-        // Free lock: acquisition succeeds.
-        let guard = handle
-            .commit_guard_cancellable(None)
-            .expect("free commit guard acquires");
-        drop(guard);
-        eprintln!("COMMITCANCEL382 cancelled->Err, free->Ok N=2");
     }
 }
