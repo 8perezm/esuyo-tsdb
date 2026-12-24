@@ -6137,6 +6137,29 @@ fn crc32c_full_and_prefix(
     Ok((prefix_crc, hasher.finish()))
 }
 
+/// Scoped-checkpoint entry (#332 round 4): refresh ONE partition's
+/// sidecar (the `<root>/<date>/<table>` dir holding `.schema`) and
+/// return the sidecar path written, or `None` when the partition
+/// has no readable schema/storage (vanished mid-walk — the same
+/// tolerance as [`write_all_partition_checksums`]). The scoped
+/// checkpoint syncs only the returned sidecar plus files whose
+/// stamps changed since the last certified checkpoint.
+pub(crate) fn write_partition_checksums_at(part_root: &Path) -> Result<Option<std::path::PathBuf>> {
+    let schema_path = part_root.join(".schema");
+    if !schema_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(schema) = crate::types::read_schema_file(&schema_path) else {
+        return Ok(None);
+    };
+    let storage = resolve_storage_dir(part_root);
+    if !storage.is_dir() {
+        return Ok(None);
+    }
+    write_partition_checksums(&storage, &schema)?;
+    Ok(Some(storage.join(".checksums")))
+}
+
 /// (Re)write a storage directory's `.checksums` sidecar from the
 /// current column-file bytes: temp + fsync + rename + dir fsync,
 /// so a crash leaves the old or the new sidecar, never a torn one.
@@ -6707,6 +6730,10 @@ pub(crate) fn sweep_orphan_checksums_temps(root: &Path) {
 /// (`<root>/<date>/<table>` with a readable `.schema`). Partitions
 /// that vanish mid-walk are skipped; genuine IO errors propagate
 /// (a checkpoint must not certify bytes it could not checksum).
+/// On unix the apply checkpoint uses the scoped per-partition
+/// form; this whole-tree form remains for non-unix fallback and
+/// other callers.
+#[allow(dead_code)]
 pub(crate) fn write_all_partition_checksums(root: &Path) -> Result<usize> {
     let mut written = 0usize;
     let Ok(date_dirs) = fs::read_dir(root) else {
