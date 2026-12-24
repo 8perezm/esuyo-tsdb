@@ -83,6 +83,7 @@ pub mod delete_sched;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
+pub mod manifest;
 pub mod ops;
 mod partition;
 #[cfg(feature = "server")]
@@ -108,6 +109,10 @@ pub use decimal::Decimal;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use delete_sched::advance_delete_sched_clock_ms;
 pub use error::{Error, Result};
+pub use manifest::{
+    ManifestColumn, ManifestOverlay, ManifestState, PartitionManifest, PartitionRemoval,
+    TableDurableRecord, PARTITION_MANIFEST_FILE,
+};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use ops::set_backup_sync_fault;
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
