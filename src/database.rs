@@ -917,24 +917,30 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
 /// nothing has been created in it yet).
 fn create_root_synced(root: &Path) -> Result<()> {
     let created = !root.exists() || crate::partition::entry_unproven(root);
-    fs::create_dir_all(root)?;
+    // #430: creation plus both syncs are one proven unit — register
+    // before creating so a failure at ANY step (including a
+    // partially-failing `create_dir_all`) leaves the root unproven
+    // for the retry instead of trusted-because-it-exists.
     if created {
-        let res = (|| -> Result<()> {
-            if let Some(parent) = root.parent() {
-                if !parent.as_os_str().is_empty() {
-                    crate::partition::sync_dir(parent)?;
-                }
-            }
-            crate::partition::sync_dir(root)
-        })();
-        match res {
-            Ok(()) => crate::partition::clear_entry_unproven(root),
-            Err(e) => {
-                crate::partition::mark_entry_unproven(root);
-                let _ = fs::remove_dir(root);
-                return Err(e);
+        crate::partition::mark_entry_unproven(root);
+    }
+    if let Err(e) = fs::create_dir_all(root) {
+        if created {
+            let _ = fs::remove_dir(root);
+        }
+        return Err(e.into());
+    }
+    if created {
+        let mut dirs = Vec::new();
+        if let Some(parent) = root.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.push(parent.to_path_buf());
             }
         }
+        dirs.push(root.to_path_buf());
+        crate::partition::prove_entry_unit(root, &dirs, || {
+            let _ = fs::remove_dir(root);
+        })?;
     }
     Ok(())
 }
@@ -1820,6 +1826,41 @@ impl Database {
 mod tests {
     use super::*;
     use crate::types::{ColumnData, ColumnType, Date};
+
+    /// Issue #430 (table test): creating a new DB root has 2 sync
+    /// steps (0 = parent, 1 = root). Injecting the fault at EACH
+    /// step must fail, leave the root absent or registered
+    /// unproven, fail again on an armed retry, and succeed cleanly
+    /// once disarmed.
+    #[test]
+    fn create_root_synced_fails_at_every_step_and_retry_resyncs() {
+        let mut cases = 0u32;
+        for step in 0..2u64 {
+            cases += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("db");
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res = create_root_synced(&root);
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res.is_err(), "step {step}: first call must fail");
+            assert!(
+                !root.exists() || crate::partition::entry_unproven(&root),
+                "step {step}: root exists but is not registered unproven"
+            );
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res2 = create_root_synced(&root);
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res2.is_err(), "step {step}: armed retry must fail");
+            create_root_synced(&root).expect("clean retry");
+            assert!(root.is_dir(), "step {step}: root after clean retry");
+            assert!(
+                !crate::partition::entry_unproven(&root),
+                "step {step}: root still unproven after clean retry"
+            );
+        }
+        eprintln!("create_root_synced step cases examined: N={cases}");
+        assert_eq!(cases, 2);
+    }
 
     fn seed_db(path: &Path) {
         let db = Database::open(path).expect("seed open");

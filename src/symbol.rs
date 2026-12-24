@@ -582,10 +582,11 @@ impl SymbolDictionary {
         if path.exists() {
             // #426: a `sym` file left unproven by an earlier failed
             // creation sync in this process must be re-synced on
-            // retry, not trusted because it now exists.
+            // retry, not trusted because it now exists. No rollback
+            // here: the file pre-dates this attempt, and a failed
+            // re-sync leaves the mark for the next retry.
             if crate::partition::entry_unproven(&path) && !root.as_os_str().is_empty() {
-                crate::partition::sync_dir(root)?;
-                crate::partition::clear_entry_unproven(&path);
+                crate::partition::prove_entry_unit(&path, &[root.to_path_buf()], || {})?;
             }
             let parsed = parse_sym_bytes(&fs::read(&path)?)?;
             symbols = parsed.symbols;
@@ -593,16 +594,23 @@ impl SymbolDictionary {
                 migrate_sym_file(root, &symbols)?;
             }
         } else {
-            fs::write(&path, SYM_MAGIC_V3)?;
+            // #430: register BEFORE writing, so a failure inside
+            // `fs::write` after the file was created (the reviewer
+            // noted this window) — like a failed root sync — leaves
+            // the file unproven instead of trusted on retry.
+            crate::partition::mark_entry_unproven(&path);
+            if let Err(e) = fs::write(&path, SYM_MAGIC_V3) {
+                let _ = fs::remove_file(&path);
+                return Err(e.into());
+            }
             // F-09: journal the new dictionary file's entry once,
             // at creation (per-append ordering already fsyncs the
             // dictionary before column writes that reference it).
             if !root.as_os_str().is_empty() {
-                if let Err(e) = crate::partition::sync_dir(root) {
-                    crate::partition::mark_entry_unproven(&path);
+                crate::partition::prove_entry_unit(&path, &[root.to_path_buf()], || {
                     let _ = fs::remove_file(&path);
-                    return Err(e);
-                }
+                })?;
+            } else {
                 crate::partition::clear_entry_unproven(&path);
             }
         }
@@ -790,6 +798,41 @@ impl SymbolDictionary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #430 (table test): creating `sym` has 1 sync step
+    /// (sync the root after the write). The fault there must fail
+    /// the open, leave the file absent or registered unproven,
+    /// fail again on an armed retry, and succeed once disarmed.
+    #[test]
+    fn sym_open_fails_at_every_sync_step_and_retry_resyncs() {
+        let mut cases = 0u32;
+        for step in 0..1u64 {
+            cases += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let path = root.join("sym");
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res = SymbolDictionary::open(root);
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res.is_err(), "step {step}: first open must fail");
+            assert!(
+                !path.exists() || crate::partition::entry_unproven(&path),
+                "step {step}: sym file exists but is not registered unproven"
+            );
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res2 = SymbolDictionary::open(root);
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res2.is_err(), "step {step}: armed retry must fail");
+            drop(SymbolDictionary::open(root).expect("clean retry"));
+            assert!(path.exists(), "step {step}: sym after clean retry");
+            assert!(
+                !crate::partition::entry_unproven(&path),
+                "step {step}: sym still unproven after clean retry"
+            );
+        }
+        eprintln!("sym_open step cases examined: N={cases}");
+        assert_eq!(cases, 1);
+    }
 
     #[test]
     fn intern_dedups_and_persists() {

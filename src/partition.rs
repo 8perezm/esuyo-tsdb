@@ -293,6 +293,8 @@ pub(crate) fn sync_dir_best_effort(dir: &Path) {
 thread_local! {
     static SYNC_DIR_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STAGING_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SYNC_DIR_FAIL_AT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static SYNC_DIR_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Arm/disarm the directory-sync fault on the calling thread: strict
@@ -301,6 +303,27 @@ thread_local! {
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_sync_dir_fault(on: bool) {
     SYNC_DIR_FAULT.with(|c| c.set(on));
+}
+
+/// Arm a directory-sync fault that fails ONLY the `call`-th (0-based)
+/// strict [`sync_dir`] call on this thread from now, so a test can
+/// inject a failure at one chosen sync step of a multi-sync creation
+/// sequence (issue #430 table tests). Arming resets the call counter.
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_sync_dir_fault_on_call(call: u64) {
+    SYNC_DIR_CALLS.with(|c| c.set(0));
+    SYNC_DIR_FAIL_AT.with(|c| c.set(Some(call)));
+}
+
+/// Disarm every directory-sync fault armed on this thread (the
+/// fail-all fault and any on-call fault).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn disarm_sync_dir_faults() {
+    SYNC_DIR_FAULT.with(|c| c.set(false));
+    SYNC_DIR_FAIL_AT.with(|c| c.set(None));
+    SYNC_DIR_CALLS.with(|c| c.set(0));
 }
 
 /// Arm/disarm the staging-file sync fault on the calling thread
@@ -334,11 +357,22 @@ pub fn set_deferred_sync_fault(on: bool) {
 /// (v1 is Linux-only; see `azure-pipelines.yml`).
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
-    if SYNC_DIR_FAULT.with(|c| c.get()) {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::StorageFull,
-            "injected directory sync failure",
-        )));
+    {
+        let fail_at = SYNC_DIR_FAIL_AT.with(|c| c.get());
+        let on_call = match fail_at {
+            Some(_) => {
+                let idx = SYNC_DIR_CALLS.with(|c| c.get());
+                SYNC_DIR_CALLS.with(|c| c.set(idx + 1));
+                fail_at == Some(idx)
+            }
+            None => false,
+        };
+        if SYNC_DIR_FAULT.with(|c| c.get()) || on_call {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected directory sync failure",
+            )));
+        }
     }
     #[cfg(unix)]
     {
@@ -405,6 +439,38 @@ fn rollback_unproven(comps_deepest_first: &[PathBuf]) {
     }
 }
 
+/// Prove one created entry durable by syncing `dirs` in order as
+/// ONE unit (issues #426/#430): `entry` is registered unproven
+/// BEFORE the first sync and cleared only after the LAST sync
+/// succeeds, so a failure at ANY step — not just the last one —
+/// leaves it registered for the next attempt to re-sync. On failure
+/// `rollback` runs best-effort (callers remove the just-created
+/// entry empty-only where safe) and the error propagates; the mark
+/// stays even if rollback cannot remove the entry. Callers build
+/// `dirs` only when the entry was just created or is already
+/// registered unproven; an empty `dirs` is a no-op (entry already
+/// proven). This replaces per-site mark/rollback/clear sequences,
+/// whose error branches historically missed early sync steps
+/// (e.g. `Wal::open`'s inner sync, #430).
+pub(crate) fn prove_entry_unit<F: FnOnce()>(
+    entry: &Path,
+    dirs: &[PathBuf],
+    rollback: F,
+) -> Result<()> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    mark_entry_unproven(entry);
+    for dir in dirs {
+        if let Err(e) = sync_dir(dir) {
+            rollback();
+            return Err(e);
+        }
+    }
+    clear_entry_unproven(entry);
+    Ok(())
+}
+
 /// `create_dir_all` plus a strict sync of the parent directory of
 /// every component it created (issue #418), and of every existing
 /// component a previous failed attempt in this process left
@@ -438,14 +504,19 @@ pub(crate) fn create_dir_all_synced(path: &Path) -> Result<()> {
         chain.push(p.to_path_buf());
         cur = p.parent();
     }
+    // Register the whole chain unproven BEFORE creating anything
+    // (issue #430): a failure at any step below — including a
+    // partially-failing `create_dir_all` — then leaves every
+    // not-yet-synced component registered, instead of only the
+    // suffix a later error branch happens to mark. Each component
+    // is cleared individually once its own parent sync succeeds.
+    for comp in &chain {
+        mark_entry_unproven(comp);
+    }
     if let Err(e) = fs::create_dir_all(path) {
-        // Partial creation: whatever now exists of the chain is
-        // unproven (its parents were never synced).
-        for comp in &chain {
-            if comp.exists() {
-                mark_entry_unproven(comp);
-            }
-        }
+        // Partial creation: the chain was registered above, so
+        // whatever now exists of it is unproven (its parents were
+        // never synced); rollback removes what it can empty-only.
         rollback_unproven(&chain);
         return Err(e.into());
     }
@@ -13379,6 +13450,70 @@ mod tests {
             res.is_err(),
             "close must fail when the .closed dir sync fails"
         );
+    }
+
+    /// Issue #430 (table test): `create_dir_all_synced` on a
+    /// 3-component chain has 3 parent-sync steps (sync root for
+    /// `a`, sync `a` for `b`, sync `b` for `c`). Injecting the
+    /// fault at EACH step must fail the call, leave every
+    /// not-yet-proven component absent or registered unproven,
+    /// fail again on an armed retry, and succeed cleanly once
+    /// disarmed.
+    #[test]
+    fn create_dir_all_synced_fails_at_every_step_and_retry_resyncs() {
+        let mut cases = 0u32;
+        for step in 0..3u64 {
+            cases += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let a = root.join("a");
+            let b = a.join("b");
+            let c = b.join("c");
+            arm_sync_dir_fault_on_call(step);
+            let res = create_dir_all_synced(&c);
+            disarm_sync_dir_faults();
+            assert!(
+                res.is_err(),
+                "step {step}: first call must fail, got {res:?}"
+            );
+            // The failed component (shallow order a,b,c) and every
+            // deeper one must be absent or unproven; shallower
+            // components already synced this call legitimately exist
+            // proven.
+            let comps = [&a, &b, &c];
+            for comp in &comps[step as usize..] {
+                assert!(
+                    !comp.exists() || entry_unproven(comp),
+                    "step {step}: {} exists but is not registered unproven",
+                    comp.display()
+                );
+            }
+            // Armed retry: fail ALL syncs. (Arming the same step
+            // index would not map: shallower components stay proven,
+            // so the retry's sync sequence is shorter by design.)
+            set_sync_dir_fault(true);
+            let res2 = create_dir_all_synced(&c);
+            set_sync_dir_fault(false);
+            assert!(
+                res2.is_err(),
+                "step {step}: armed retry must fail, got {res2:?}"
+            );
+            create_dir_all_synced(&c).expect("clean retry");
+            for comp in [&a, &b, &c] {
+                assert!(
+                    comp.is_dir(),
+                    "step {step}: {} after clean retry",
+                    comp.display()
+                );
+                assert!(
+                    !entry_unproven(comp),
+                    "step {step}: {} still unproven after clean retry",
+                    comp.display()
+                );
+            }
+        }
+        eprintln!("create_dir_all_synced step cases examined: N={cases}");
+        assert_eq!(cases, 3);
     }
 
     // --- DELETE tombstone plumbing (design §4, task 1) ---

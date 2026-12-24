@@ -630,28 +630,40 @@ impl Wal {
         let dir = dir.as_ref().to_path_buf();
         let segment_bytes = config.segment_bytes;
         let existed = dir.exists();
-        fs::create_dir_all(&dir)?;
+        // #430: creation plus ALL of its syncs are one proven unit.
+        // A wal dir that is new — or was left unproven by an earlier
+        // failed attempt in this process — is registered unproven
+        // before creation and cleared only after BOTH the inner
+        // sync (`dir` itself) and the parent sync succeed; a
+        // failure at either step (the inner sync was the #430 hole:
+        // it returned before any marking, so the retry skipped the
+        // parent sync) leaves the mark for the retry to re-sync.
+        let needs_prove = !existed || crate::partition::entry_unproven(&dir);
+        if needs_prove {
+            crate::partition::mark_entry_unproven(&dir);
+        }
+        if let Err(e) = fs::create_dir_all(&dir) {
+            if needs_prove {
+                let _ = fs::remove_dir(&dir);
+            }
+            return Err(e.into());
+        }
         // F-02: the directory (and a newly created parent entry for
         // it) must be synced before any segment creation inside it
         // can be acked durable; otherwise power loss can make the
         // whole WAL directory vanish while callers believed records
         // were synced.
-        crate::partition::sync_dir(&dir)?;
-        // #426: a wal dir left unproven by an earlier failed parent
-        // sync in this process must be re-synced on retry, not
-        // trusted because it now exists.
-        if !existed || crate::partition::entry_unproven(&dir) {
+        let mut dirs = vec![dir.clone()];
+        if needs_prove {
             if let Some(parent) = dir.parent() {
                 if !parent.as_os_str().is_empty() {
-                    if let Err(e) = crate::partition::sync_dir(parent) {
-                        crate::partition::mark_entry_unproven(&dir);
-                        let _ = fs::remove_dir(&dir);
-                        return Err(e);
-                    }
-                    crate::partition::clear_entry_unproven(&dir);
+                    dirs.push(parent.to_path_buf());
                 }
             }
         }
+        crate::partition::prove_entry_unit(&dir, &dirs, || {
+            let _ = fs::remove_dir(&dir);
+        })?;
         // Discover segments.
         let mut seg_files: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&dir)? {
@@ -2432,6 +2444,66 @@ mod tests {
                 "crc mismatch at len {len}"
             );
         }
+    }
+
+    /// Issue #430 (table test): a first `Wal::open` of a NEW wal
+    /// dir has 2 sync steps (0 = inner `sync_dir(wal)`, 1 =
+    /// `sync_dir(parent)`). Injecting the fault at EACH step must
+    /// fail the open, leave the dir absent or registered unproven,
+    /// fail again on an armed retry, and succeed once disarmed.
+    /// Plus the #430 regression case: after the INNER sync failed
+    /// first, the retry must still attempt the parent sync
+    /// (arming step 1 of the retry must fail it) — pre-fix the
+    /// retry skipped the parent sync and opened Ok.
+    #[test]
+    fn wal_open_fails_at_every_sync_step_and_retry_resyncs() {
+        let cfg = || WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::Always,
+        };
+        let mut cases = 0u32;
+        for step in 0..2u64 {
+            cases += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = dir.path().join("wal");
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res = Wal::open(&wal, cfg());
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res.is_err(), "step {step}: first open must fail");
+            assert!(
+                !wal.exists() || crate::partition::entry_unproven(&wal),
+                "step {step}: wal dir exists but is not registered unproven"
+            );
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res2 = Wal::open(&wal, cfg());
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res2.is_err(), "step {step}: armed retry must fail");
+            drop(Wal::open(&wal, cfg()).expect("clean retry"));
+            assert!(wal.is_dir(), "step {step}: wal dir after clean retry");
+            assert!(
+                !crate::partition::entry_unproven(&wal),
+                "step {step}: wal dir still unproven after clean retry"
+            );
+        }
+        // #430 regression case.
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = dir.path().join("wal");
+        crate::partition::arm_sync_dir_fault_on_call(0);
+        assert!(
+            Wal::open(&wal, cfg()).is_err(),
+            "#430: first open must fail at the inner sync"
+        );
+        crate::partition::arm_sync_dir_fault_on_call(1);
+        let res = Wal::open(&wal, cfg());
+        crate::partition::disarm_sync_dir_faults();
+        assert!(
+            res.is_err(),
+            "#430: retry must attempt the parent sync and fail when step 1 faults"
+        );
+        drop(Wal::open(&wal, cfg()).expect("clean retry"));
+        eprintln!("wal_open step cases examined: N={cases}");
+        assert_eq!(cases, 3);
     }
 
     #[test]
