@@ -716,8 +716,13 @@ fn tree_files(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                 // time column lengths/CRCs (prefix semantics cover
                 // later tail appends), so its bytes legitimately
                 // differ with publish/checkpoint timing per node.
+                // `.manifest` (#397 Step 1b) is the same class: it
+                // appears only once a node checkpoints, and its lsn
+                // samples that node's own applied seq.
                 if path.to_string_lossy().ends_with(".gidx")
-                    || path.file_name().is_some_and(|n| n == ".checksums")
+                    || path
+                        .file_name()
+                        .is_some_and(|n| n == ".checksums" || n == ".manifest")
                 {
                     continue;
                 }

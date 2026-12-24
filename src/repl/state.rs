@@ -402,6 +402,21 @@ pub struct ReplState {
     /// workload does not syncfs every interval for a handful of
     /// records (replaying a handful at restart is cheap anyway).
     last_checkpoint_seq: std::sync::atomic::AtomicU64,
+    /// Approximate column bytes landed by inserts since the last
+    /// claimed checkpoint (#397 Step 1b byte-bound trigger, plan §8):
+    /// a single huge Append advances the seq by one but dirties
+    /// gigabytes, so the seq-progress claim alone would leave an
+    /// unbounded redo tail. Incremented by the apply path per landed
+    /// append record; consumed (subtracted) by a successful claim.
+    checkpoint_dirty_bytes: std::sync::atomic::AtomicU64,
+    /// Boot/live replay is applying WAL records on this state
+    /// (#397 Step 1b, plan §4.2 rule 6): while set, no checkpoint may
+    /// certify a partition manifest — replayed pieces can be
+    /// shape-skipped/converted against a newer generation, and
+    /// certifying them at a global lsn would poison the Step 1c cut.
+    /// Set by `begin_replay`'s guard for the `replay_wal` loop only;
+    /// the single end-of-replay checkpoint runs after it clears.
+    replay_in_progress: std::sync::atomic::AtomicBool,
     /// Manual-pipeline submit lock: held over positional reservation +
     /// WAL frame append only (never over the fsync wait or apply), so
     /// WAL seq order equals reservation order while group commit
@@ -441,6 +456,21 @@ pub struct PipelineBarrierGuard<'a> {
 impl Drop for PipelineBarrierGuard<'_> {
     fn drop(&mut self) {
         self.state.changed.notify_all();
+    }
+}
+
+/// RAII mark that a `replay_wal` loop is in progress (#397 Step 1b,
+/// plan §4.2 rule 6): created by [`ReplState::begin_replay`], clears
+/// the flag on drop (including error exits from the replay loop).
+pub(crate) struct ReplayGuard {
+    state: Arc<ReplState>,
+}
+
+impl Drop for ReplayGuard {
+    fn drop(&mut self) {
+        self.state
+            .replay_in_progress
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -564,6 +594,8 @@ impl ReplState {
             checkpoint_stamps: Default::default(),
             checkpoint_in_flight: Default::default(),
             last_checkpoint_seq: Default::default(),
+            checkpoint_dirty_bytes: Default::default(),
+            replay_in_progress: Default::default(),
             pipeline_submit_lock: parking_lot::Mutex::new(()),
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
@@ -792,19 +824,48 @@ impl ReplState {
                 _ => {}
             }
         }
+        // #412: a state file written while a transaction was open
+        // holds `synced_seq > applied_seq` by design — the persisted
+        // `applied_seq` is capped at `durable(g)` (below the open
+        // transaction) while `synced_seq` runs to in-memory applied,
+        // and the loaded `synced_seq` doubles as the replay floor
+        // (records up to it are already on disk and must not replay,
+        // and the startup heal proves rows against it). The loaded
+        // watermarks are therefore kept UNCAPPED here; the
+        // `mark_synced_to` invariant is floor-tolerant instead (see
+        // there). Two tighter fixes were tried and reverted at the
+        // Step 1b gate: capping at persist time lowered the replay
+        // floor (`restart_standalone` re-applied published records),
+        // and clamping in memory at load let the next persist
+        // overwrite the heal floor (`raft_diverge_362` #371 shape).
         Ok(())
     }
 
+    // #412 persist semantics (revised after the Step 1b gate-r1
+    // `restart_standalone` failure — see `load_persisted`): the
+    // persisted `applied_seq` is capped at `durable(g)` (below any
+    // open transaction), but the persisted synced/seal watermarks
+    // are written UNCAPPED. They double as the restart replay
+    // floors: capping them at persist time lowered the floors and
+    // made restart re-apply already-published seal/drop/create
+    // records onto the live tree (layout-epoch fence). The #412
+    // invariant (`synced <= applied`) is instead restored at load
+    // time for the in-memory watermarks only. (Plan §4.2 rule 7
+    // retires the pair from certification entirely in Step 1c.)
+
     fn persist_locked(&self, g: &Inner) -> Result<()> {
+        let durable_applied = Self::durable(g);
+        let persisted_synced = g.synced_seq;
+        let persisted_seal = g.seal_synced_seq;
         if self.root.as_os_str().is_empty() {
             // Nothing is ever read back from disk for an empty root;
             // adopt the durable value so retention is not frozen at 0.
             self.persisted_applied_mirror
-                .store(Self::durable(g), std::sync::atomic::Ordering::Relaxed);
+                .store(durable_applied, std::sync::atomic::Ordering::Relaxed);
             self.persisted_synced_mirror
-                .store(g.synced_seq, std::sync::atomic::Ordering::Relaxed);
+                .store(persisted_synced, std::sync::atomic::Ordering::Relaxed);
             self.persisted_seal_synced_mirror
-                .store(g.seal_synced_seq, std::sync::atomic::Ordering::Relaxed);
+                .store(persisted_seal, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
@@ -843,9 +904,9 @@ impl ReplState {
             g.role.as_str(),
             g.term,
             g.node_id,
-            Self::durable(g),
-            g.synced_seq,
-            g.seal_synced_seq,
+            durable_applied,
+            persisted_synced,
+            persisted_seal,
             g.last_write_seq,
             g.acked_floor,
             g.leader_addr.clone().unwrap_or_default(),
@@ -881,14 +942,16 @@ impl ReplState {
         // written is now the persisted floor retention may compact
         // up to (#213).
         self.persisted_applied_mirror
-            .store(Self::durable(g), std::sync::atomic::Ordering::Relaxed);
+            .store(durable_applied, std::sync::atomic::Ordering::Relaxed);
         // The rename is journaled, so the synced/seal watermarks in
         // the same file are now the persisted floors retention may
-        // compact up to (#234).
+        // compact up to (#234). The mirrors hold the values actually
+        // written (#412: synced/seal uncapped by design — see the
+        // persist-semantics note above `persist_locked`).
         self.persisted_synced_mirror
-            .store(g.synced_seq, std::sync::atomic::Ordering::Relaxed);
+            .store(persisted_synced, std::sync::atomic::Ordering::Relaxed);
         self.persisted_seal_synced_mirror
-            .store(g.seal_synced_seq, std::sync::atomic::Ordering::Relaxed);
+            .store(persisted_seal, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1203,7 +1266,41 @@ impl ReplState {
         }
         let root = self.root.clone();
         if refresh_sidecars {
-            crate::partition::write_all_partition_checksums_best_effort(&root);
+            // #397 Step 1b: certify per-partition manifests (which now
+            // also maintain each `.checksums` cache from the same CRC
+            // pass) instead of the whole-tree sidecar sweep. The
+            // candidate is capped exactly like `mark_synced_to(upto)`
+            // below: at most `upto`, below any open transaction
+            // (`durable`), and below the lowest pending seal publish.
+            let cand = upto
+                .min(self.durable_applied_seq())
+                .min(self.pending_seal_cap().unwrap_or(u64::MAX));
+            if let Ok(sym) = crate::manifest_writer::sample_sym_watermark(&root) {
+                let mut roots = vec![root.clone()];
+                roots.extend(self.sync_roots_list());
+                let term = self.term();
+                let has_pending = self.lowest_pending_seal_seq().is_some();
+                // No engine write lock is available on this path, so
+                // the writer certifies nothing (its rows-at-lsn proof
+                // needs the lock-sampled capture): the retention sync
+                // below still fsyncs the trees and advances the
+                // legacy watermark exactly as before Step 1b.
+                let _ = crate::manifest_writer::certify_all(
+                    &roots,
+                    &root,
+                    cand,
+                    term,
+                    has_pending,
+                    sym,
+                    crate::manifest_writer::CertifyMode::BestEffort,
+                    None,
+                    &|| crate::manifest_writer::LockSample::default(),
+                    &|table| match self.name_epoch(table) {
+                        Some((seq, id)) => (id, seq),
+                        None => (0, 0),
+                    },
+                );
+            }
         }
         if super::apply::sync_filesystem(&root).is_err() {
             return false;
@@ -1252,6 +1349,48 @@ impl ReplState {
             super::apply::sync_filesystem(r)?;
         }
         Ok(())
+    }
+
+    /// The registered extra (tier) roots, for the manifest checkpoint
+    /// writer's partition walk (#397 Step 1b, #392 S5): certification
+    /// covers exactly the trees the checkpoint fsyncs.
+    pub(crate) fn sync_roots_list(&self) -> Vec<PathBuf> {
+        self.sync_roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Certification ceiling from pending seal publishes: records at
+    /// or after the lowest pending seal seq must not be certified by
+    /// a manifest (their publish has not landed), mirroring the
+    /// `seal_synced_seq` clamp in `mark_synced_to`.
+    pub(crate) fn pending_seal_cap(&self) -> Option<u64> {
+        self.lowest_pending_seal_seq().map(|s| s.saturating_sub(1))
+    }
+
+    /// Whether a `replay_wal` loop is applying records on this state
+    /// (see the `replay_in_progress` field; #397 rule 6).
+    pub(crate) fn replay_in_progress(&self) -> bool {
+        self.replay_in_progress
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Mark replay as in progress until the returned guard drops
+    /// (#397 Step 1b): checkpoints certify no manifests while set.
+    pub(crate) fn begin_replay(self: &Arc<Self>) -> ReplayGuard {
+        self.replay_in_progress
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        ReplayGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    /// Record approximate column bytes landed by an insert record
+    /// (#397 Step 1b byte-bound checkpoint trigger).
+    pub(crate) fn record_checkpoint_dirty_bytes(&self, bytes: u64) {
+        self.checkpoint_dirty_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// [`Self::sync_and_mark_synced_to`] up to the currently
@@ -1509,6 +1648,16 @@ impl ReplState {
         self.lock_inner().applied_seq
     }
 
+    /// `(synced_seq, applied_seq, replay_floor)` snapshot for tests
+    /// (#412 floor checks): after a blocked-window restart the pair
+    /// may hold `synced > applied` up to the replay floor; this call
+    /// must never advance synced past applied by itself.
+    #[cfg(test)]
+    pub(crate) fn synced_applied_floors(&self) -> (u64, u64, u64) {
+        let g = self.lock_inner();
+        (g.synced_seq, g.applied_seq, g.replay_floor)
+    }
+
     /// Like [`ReplState::mark_synced`] but certifies at most `upto`.
     ///
     /// Invariant (#371/#392 round 4): `synced_seq` never exceeds the
@@ -1530,16 +1679,30 @@ impl ReplState {
     /// `debug_assert` below guards future edits to that property;
     /// experiment B (instrumented suites, round 4) found no
     /// execution where persisted synced exceeded the highest
-    /// SM-committed seq.
+    /// SM-committed seq. `#412:` the one legitimate excess is the
+    /// LOADED floor itself — persisted applied capped at
+    /// `durable(g)` under an open tx while synced ran ahead — so
+    /// the assert bound is `max(applied, replay_floor)`; capping
+    /// either at persist or at load broke the restart replay/heal
+    /// floors (gate-r1 `restart_standalone` / `raft_diverge_362`).
     pub(crate) fn mark_synced_to(&self, upto: u64) -> Result<()> {
         let mut g = self.lock_inner();
         let applied = g.applied_seq.min(upto);
         g.synced_seq = g.synced_seq.max(applied);
+        // #412: the loaded pair may legitimately hold
+        // `synced_seq > applied_seq` (persisted applied capped at
+        // `durable(g)` below an open tx while synced ran to
+        // in-memory applied; the loaded synced IS the replay/heal
+        // floor and must survive until applied catches up). The
+        // invariant is therefore floor-tolerant: synced may exceed
+        // applied only up to the process-start replay floor, never
+        // by virtue of this call advancing it past applied.
         debug_assert!(
-            g.synced_seq <= g.applied_seq,
-            "synced_seq {} must never exceed in-memory applied_seq {}",
+            g.synced_seq <= g.applied_seq.max(g.replay_floor),
+            "synced_seq {} must never exceed max(applied {}, replay_floor {})",
             g.synced_seq,
-            g.applied_seq
+            g.applied_seq,
+            g.replay_floor
         );
         let ceiling = g
             .pending_seal_seqs
@@ -2235,20 +2398,30 @@ impl ReplState {
     pub(crate) fn claim_checkpoint_due(&self) -> bool {
         const INTERVAL_MS: u64 = 2_000;
         const MIN_PROGRESS: u64 = 1_024;
+        // #397 Step 1b byte bound (plan §8): a single huge Append is
+        // one seq but a large redo tail, so dirty column bytes claim
+        // a checkpoint on their own — bypassing both the seq-progress
+        // floor and the time interval (the in-flight guard in the
+        // spawn path still prevents overlapping workers).
+        const BYTE_BOUND: u64 = 64 * 1024 * 1024;
         let applied = self
             .applied_mirror
             .load(std::sync::atomic::Ordering::Relaxed);
         let last_seq = self
             .last_checkpoint_seq
             .load(std::sync::atomic::Ordering::Relaxed);
-        if applied.saturating_sub(last_seq) < MIN_PROGRESS {
+        let dirty = self
+            .checkpoint_dirty_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let bytes_due = dirty >= BYTE_BOUND;
+        if !bytes_due && applied.saturating_sub(last_seq) < MIN_PROGRESS {
             return false;
         }
         let now = now_ms() as u64;
         let last = self
             .last_checkpoint_ms
             .load(std::sync::atomic::Ordering::Relaxed);
-        if now.saturating_sub(last) < INTERVAL_MS {
+        if !bytes_due && now.saturating_sub(last) < INTERVAL_MS {
             return false;
         }
         if self
@@ -2265,6 +2438,15 @@ impl ReplState {
         }
         self.last_checkpoint_seq
             .store(applied, std::sync::atomic::Ordering::Relaxed);
+        if bytes_due {
+            // Consume the sampled dirty bytes; bytes landing during
+            // the claim stay counted for the next bound.
+            let _ = self.checkpoint_dirty_bytes.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(dirty)),
+            );
+        }
         true
     }
 
@@ -2836,6 +3018,83 @@ mod tests {
         assert_eq!(reopened.persisted_synced_seq(), 0);
         assert_eq!(reopened.persisted_seal_synced_seq(), 0);
         assert_eq!(reopened.retention_floor_cap(), 1);
+    }
+
+    /// #412 / #397 Step 1b: while a transaction is open
+    /// (`blocked_before_seq > 0`, the open-COPY window) the persisted
+    /// `applied_seq` stops at `durable(g)` but the persisted
+    /// synced/seal watermarks run uncapped to in-memory applied —
+    /// they double as the restart replay/heal floors, and capping
+    /// them at persist time broke `restart_standalone` at the Step
+    /// 1b gate (lowered floors re-applied published records), as
+    /// did clamping them in memory at load (`raft_diverge_362`
+    /// #371 shape: the next persist overwrote the heal floor). The
+    /// #412 fix is a floor-tolerant invariant in `mark_synced_to`:
+    /// the loaded pair may hold `synced > applied` up to the replay
+    /// floor, and certification after reopen must not panic.
+    /// N=5 checks: persisted applied cap, persisted synced floor,
+    /// reopened pair/floor, and certification after reopen.
+    #[test]
+    fn persisted_pair_reopen_tolerates_synced_floor_412() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root.clone(), ReplConfig::default()).expect("state");
+        state.set_applied(100).expect("applied");
+        state.set_blocked_before(41);
+        state.mark_synced_to(100).expect("mark synced under block");
+        assert_eq!(
+            state.persisted_applied_seq(),
+            40,
+            "persisted applied = durable (below the open tx)"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            100,
+            "persisted synced keeps the uncapped replay floor (#412)"
+        );
+        drop(state);
+        let reopened = ReplState::new(root, ReplConfig::default()).expect("reopen");
+        assert_eq!(reopened.persisted_applied_seq(), 40);
+        assert_eq!(reopened.persisted_synced_seq(), 100);
+        {
+            let g = reopened.lock_inner();
+            assert_eq!(
+                g.synced_seq, 100,
+                "loaded synced floor kept uncapped (replay/heal floor)"
+            );
+            assert_eq!(g.applied_seq, 40, "loaded applied stays capped");
+            assert_eq!(
+                g.replay_floor, 100,
+                "replay floor is the loaded persisted synced"
+            );
+        }
+        // The #412 panic shape: certifying again after restart while
+        // applied (40) still lags the loaded synced floor (100).
+        reopened
+            .mark_synced_to(100)
+            .expect("mark synced after reopen must not trip the invariant");
+        assert_eq!(reopened.retention_floor_cap(), 41);
+        eprintln!("412: N=5 persisted-pair checks under open tx (floor-tolerant)");
+    }
+
+    /// #397 Step 1b byte-bound trigger: dirty column bytes at the
+    /// 64 MiB bound claim a checkpoint with neither seq progress nor
+    /// interval elapsed, and the claim consumes the sampled bytes.
+    #[test]
+    fn checkpoint_claim_byte_bound_bypasses_progress_and_interval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        assert!(!state.claim_checkpoint_due(), "nothing dirty yet");
+        state.record_checkpoint_dirty_bytes(64 * 1024 * 1024);
+        assert!(
+            state.claim_checkpoint_due(),
+            "byte bound claims without progress/interval"
+        );
+        assert!(
+            !state.claim_checkpoint_due(),
+            "sampled dirty bytes were consumed by the claim"
+        );
+        eprintln!("byte-bound claim: N=2 checks (claim, consumed)");
     }
 
     /// F-04: persisting `.repl_state` must surface a failed
