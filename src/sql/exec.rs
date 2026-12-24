@@ -1834,7 +1834,7 @@ pub(crate) fn reject_generated_copy_targets(
 pub(crate) fn lock_repl_write_cancellable<'a>(
     engine: &'a crate::Engine,
     cancel: Option<&CancelToken>,
-) -> Result<parking_lot::MutexGuard<'a, ()>> {
+) -> Result<parking_lot::ReentrantMutexGuard<'a, ()>> {
     loop {
         let slice = std::time::Duration::from_millis(1);
         if let Some(guard) = engine.repl_write_lock().try_lock_for(slice) {

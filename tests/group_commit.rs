@@ -1079,7 +1079,17 @@ fn concurrent_older_newer_inserts_over_tombstone_exact_count() {
 
 /// Partition files that define the physical layout (live generation
 /// columns, CURRENT, `.layout`/`.parted`): everything under the date
-/// dir except node-local `.attrs` caches and tombstone bookkeeping.
+/// dir except node-local `.attrs` caches, tombstone bookkeeping and
+/// the `#397 Step 1b` `.manifest` certification mark (its lsn is the
+/// certifying checkpoint's sample, not layout).
+/// `#397 round-2 oracle change:` `.checksums` is likewise excluded —
+/// it records each node's publish/checkpoint-time column lengths
+/// (prefix semantics), so its bytes legitimately differ with
+/// checkpoint timing per node (same precedent as `repl_process`'s
+/// `tree_files`). Round-2 deferred delete certification to the
+/// detached worker, widening that timing gap; the sidecar is a
+/// Stage-1 cache (deleted in Step 3) whose CRCs duplicate the
+/// manifest's. Layout bytes are still compared exactly.
 fn partition_files(
     root: &std::path::Path,
     date: &str,
@@ -1095,7 +1105,11 @@ fn partition_files(
             let name = entry.file_name().to_string_lossy().to_string();
             if path.is_dir() {
                 walk(&path, base, out);
-            } else if name != ".attrs" && !name.starts_with(".del") {
+            } else if name != ".attrs"
+                && !name.starts_with(".del")
+                && name != ".manifest"
+                && name != ".checksums"
+            {
                 let rel = path
                     .strip_prefix(base)
                     .expect("rel")
@@ -1326,6 +1340,26 @@ fn bg_vacuum_publish_never_splits_reservation_and_apply() {
     }
     esuyo_tsdb::bg_seal::wait_all_settled(rdir.path());
     assert_eq!(count(&follower, "t"), 5);
+    // Round-2 (#397): delete certification is deferred to the
+    // detached checkpoint worker (off the apply lock), so poll
+    // until the follower tree settles byte-identical instead of
+    // comparing immediately. The final assertion is unchanged.
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let settled = ["2026.12.10", "2026.12.11"].iter().all(|date| {
+                partition_files(ldir.path(), date) == partition_files(rdir.path(), date)
+            });
+            if settled {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader/follower trees never converged within 30s"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     for date in ["2026.12.10", "2026.12.11"] {
         let mine = partition_files(ldir.path(), date);
         assert!(!mine.is_empty(), "no files for {date}");
