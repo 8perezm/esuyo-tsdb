@@ -7193,7 +7193,13 @@ impl crate::Engine {
             if !storage.join(crate::partition::CHECKSUMS_FILE).exists() {
                 return;
             }
-            if let Err(e) = crate::partition::write_partition_checksums(&storage, handle.schema()) {
+            // #388: trusted form — this heal just cut (or verified
+            // already-cut) bytes against its WAL proof above, so
+            // the sidecar rewrite is this operation's own
+            // provenance, not a checkpoint re-certifying disk bytes.
+            if let Err(e) =
+                crate::partition::write_partition_checksums_trusted(&storage, handle.schema())
+            {
                 eprintln!(
                     "[repl] startup heal: table {table:?} partition {date}: \
                      post-heal sidecar rewrite failed ({e}); will retry next startup"
@@ -11552,9 +11558,14 @@ mod tests {
     /// mtime — the advisor's check case for the `(dev, ino)` stamp
     /// component. Generation publishes rename new files over old
     /// paths; if the stamp missed the replacement, the partition
-    /// sidecar would keep certifying the OLD bytes' CRCs. Two
-    /// partitions are replaced; both sidecars must be rewritten
-    /// (CRC changes) by the next checkpoint. N=2 files examined.
+    /// sidecar would keep certifying the OLD bytes' CRCs. Since
+    /// #388 landed (merge with main), detection surfaces as a
+    /// REFUSAL: the dirty partition's rewrite verifies the recorded
+    /// prefix CRC first, so flipped bytes refuse re-certification
+    /// ("checksum mismatch", old sidecar untouched) instead of
+    /// being silently re-certified. A stamp that missed the
+    /// replacement would let the checkpoint succeed — that is the
+    /// failure this test guards. N=2 files examined.
     #[test]
     fn apply_checkpoint_detects_replaced_file_same_size_restored_mtime() {
         let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
@@ -11652,19 +11663,27 @@ mod tests {
                 .status()
                 .expect("run touch");
             assert!(st.success(), "touch -d to restore mtime failed");
-            // Certify: the checkpoint must notice the replacement.
-            engine
-                .checkpoint_applied()
-                .expect("checkpoint after replace");
-            let after = sidecar_text(t);
-            assert_ne!(
-                after, before,
-                "sidecar for {t} must be rewritten after same-size replacement with restored mtime"
+            // Certify: the checkpoint must notice the replacement —
+            // under #388 that surfaces as a refusal to re-certify
+            // the flipped prefix, leaving the old sidecar untouched.
+            // (Stamps are restored on error, so the t2 iteration
+            // still detects its own replacement independently.)
+            let err = engine.checkpoint_applied().expect_err(
+                "checkpoint must refuse same-size replacement with flipped bytes (#388)",
+            );
+            assert!(
+                err.to_string().contains("checksum mismatch"),
+                "expected #388 checksum-mismatch refusal, got: {err}"
+            );
+            assert_eq!(
+                sidecar_text(t),
+                before,
+                "refused checkpoint must leave {t}'s sidecar untouched"
             );
             replaced += 1;
         }
         assert_eq!(replaced, 2, "both partitions replaced");
-        eprintln!("332r5: N=2 replaced files detected (same size, restored mtime)");
+        eprintln!("332r5: N=2 replaced files detected+refused (same size, restored mtime, #388)");
     }
 
     /// #332 round 5: `forget_synced` (data dir/log replaced) must
