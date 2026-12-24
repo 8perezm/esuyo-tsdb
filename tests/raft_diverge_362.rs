@@ -258,6 +258,9 @@ impl Cluster {
     /// include synced: on main's applied-only floor the heal cut
     /// the synced-window rows and replay then skipped their
     /// re-delivery as on-disk, losing acked rows permanently.
+    /// The blocked=1 input below is a disclosed stand-in (see the
+    /// construction); the pair it persists is the reachable
+    /// blocked-clamp file shape.
     async fn restart_cold_rewound(&mut self, idx: usize) {
         self.kill(idx).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -285,16 +288,24 @@ impl Cluster {
             let st = ReplState::new(root.clone(), rcfg).expect("rewind state");
             st.force_set_applied_persisted(0).expect("rewind applied");
             drop(st);
-            // `force_set_applied_persisted` also zeroes synced; restore
-            // the synced watermark to the last applied seq so the file
-            // is exactly the blocked-clamp shape (applied=0, synced=N).
+            // Round 4 (#392): this external test crate cannot call
+            // the crate-private `mark_synced_to`, so the two synced
+            // lines are rewritten to exactly what `persist_locked`
+            // writes for the blocked-clamp shape (in-memory applied
+            // N, blocked_before=1: synced=N, seal_synced=N,
+            // applied=0). Disclosed stand-in: this cluster's WAL has
+            // no TxBegin at seq 1, so blocked=1 cannot arise here
+            // literally; the reachable form (TxBegin at k>1, pair
+            // (k-1, N), produced by the real persist path) is
+            // unit-covered in `startup_heal_synced_floor_proof_383`.
+            // The heal reads only the persisted pair, which is
+            // byte-identical either way.
             let state_path = root.join(".repl_state");
             let text = std::fs::read_to_string(&state_path).expect("read .repl_state");
             let rewritten = text
                 .lines()
                 .map(|l| {
-                    if let Some(rest) = l.strip_prefix("synced_seq=") {
-                        let _ = rest;
+                    if l.starts_with("synced_seq=") {
                         format!("synced_seq={applied_now}")
                     } else if l.starts_with("seal_synced_seq=") {
                         format!("seal_synced_seq={applied_now}")

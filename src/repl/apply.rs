@@ -2185,6 +2185,20 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// Refresh the tier roots the replication state must fsync before
+    /// certifying `synced_seq` (#392 S5), from this engine's tier
+    /// registry. Called at every certification entry point
+    /// (synchronous and throttled checkpoints, startup heal,
+    /// replay-scope load) so the registered set tracks tier
+    /// (de)configuration; with only the hot tier registered the set
+    /// is empty and certification is byte-for-byte the old path.
+    fn refresh_sync_roots(&self, state: &crate::repl::ReplState) {
+        if let Some(reg) = self.tier_registry() {
+            let roots: Vec<std::path::PathBuf> = reg.tiers().into_iter().map(|(_, p)| p).collect();
+            state.set_sync_roots(roots);
+        }
+    }
+
     /// Make everything applied so far durable and record it, so that a
     /// restart does not replay the log from before this point. Needed
     /// once a table name is dropped or renamed: the name can be used
@@ -2194,6 +2208,7 @@ impl crate::Engine {
         let Some(state) = self.replication() else {
             return Ok(());
         };
+        self.refresh_sync_roots(&state);
         if let Some(root) = self.root() {
             // F3: refresh every partition's checksum sidecar BEFORE
             // the sync + watermark below certify these bytes as the
@@ -2214,6 +2229,9 @@ impl crate::Engine {
                 crate::partition::write_all_partition_checksums(root)?;
             }
             sync_filesystem(root)?;
+            // #392 S5: tier-resident trees are outside `root`; sync
+            // them before `mark_synced` below certifies their bytes.
+            state.sync_extra_roots()?;
         }
         if epoch_marker_fault_armed() {
             // A crash before marker persistence must not let a later
@@ -2300,6 +2318,9 @@ impl crate::Engine {
     /// them. A failed step simply leaves the watermark lagging —
     /// the next claim retries and the WAL still owns durability.
     fn spawn_throttled_checkpoint(&self, state: Arc<crate::repl::ReplState>) {
+        // #392 S5: refresh the tier roots on the engine thread; the
+        // detached worker syncs them from the state before certifying.
+        self.refresh_sync_roots(&state);
         if !state.try_claim_checkpoint_in_flight() {
             return; // a checkpoint is already running; this claim lapses
         }
@@ -2325,7 +2346,8 @@ impl crate::Engine {
                 // is immune to the process-global fault flag.
                 #[cfg(any(test, feature = "fault-inject"))]
                 run_checkpoint_pause_hook(&root);
-                if sync_filesystem(&root).is_ok() {
+                // #392 S5: certify only if the tier trees synced too.
+                if sync_filesystem(&root).is_ok() && _clear.0.sync_extra_roots().is_ok() {
                     let _ = _clear.0.mark_synced_to(upto);
                 }
             });
@@ -2347,6 +2369,10 @@ impl crate::Engine {
         let Some(state) = self.replication() else {
             return Ok(());
         };
+        // #392 S5: startup registration of the tier roots, so even a
+        // checkpoint-free first certification (retention sync, vacuum
+        // checkpoint) covers tier trees from the first write.
+        self.refresh_sync_roots(&state);
         let Some(wal) = state.wal() else {
             return Ok(());
         };
@@ -6904,6 +6930,25 @@ impl crate::Engine {
     /// Partitions of a table created above coverage with no
     /// append in the surviving log at all are proven to 0.
     ///
+    /// Why trusting persisted `synced_seq` in the floor is safe
+    /// (#392 round 4): `mark_synced_to` is the only path that
+    /// advances it, capped at the in-memory applied seq; in Raft
+    /// mode that seq advances only on SM-delivered committed
+    /// entries (or snapshot install, which zeroes synced first and
+    /// bases applied at the snapshot's committed seq). A persisted
+    /// pair with applied < synced therefore requires an open
+    /// transaction's blocked watermark in (applied, synced] at
+    /// persist time, with every record up to synced already landed
+    /// by the SM — it cannot name uncommitted or foreign rows
+    /// (the review's S1/S2/S3 hand-built `.repl_state` shapes have
+    /// no WAL record that could have produced them, and fix-heal
+    /// epoch/mode discipline refuses Raft opens on manual data).
+    /// Experiment B (round 4: tracker in persisted writes over the
+    /// Raft integration suites) found no execution with persisted
+    /// synced above the highest SM-committed seq. Checkpoints also
+    /// fsync the registered tier roots before certifying (#392 S5),
+    /// so synced covers tier-resident column files too.
+    ///
     /// Conservative by construction: a partition is truncated only
     /// on exact proof. Record kinds that rewrite physical rows in
     /// ways the fold cannot model exactly (vacuum, compression,
@@ -6919,6 +6964,9 @@ impl crate::Engine {
         let Some(state) = self.replication() else {
             return Ok(());
         };
+        // #392 S5: keep the registered tier roots current so the
+        // next checkpoint certifies them too.
+        self.refresh_sync_roots(&state);
         let Some(wal) = state.wal() else {
             return Ok(());
         };
@@ -9509,43 +9557,120 @@ mod tests {
             );
         }
 
-        // Edge (#371/#383): persisted applied (2) lags the commit
-        // (4) but the persisted synced watermark (4) covers it —
-        // a checkpoint fsynced the landed COPY rows and persisted
-        // synced=4 while the open-tx blocked watermark clamped
-        // durable applied to 2 (that exact file state is written
-        // here, then reopened fresh). The heal floor includes
-        // synced, so the rows are proven and kept with no marker.
-        // (Round 1/2 kept them via physical/payload chain extension
-        // above the floor — removed in round 3: that also kept
-        // uncommitted rows, #383.)
+        // Edge (#371/#383), REACHABLE shape (#392 round 4): the COPY
+        // commit lands, then a SECOND tx begins and stays open. A
+        // checkpoint during that tx persists durable applied
+        // clamped below the open begin with synced at the applied
+        // tip — the heal floor's synced term covers the commit, so
+        // the rows are proven and kept with no marker. Written by
+        // the real `checkpoint_applied` during real applies, no
+        // hand-set watermarks; assertions pin the blocked-clamp
+        // shape (synced > applied, synced >= commit seq). (The old (applied=2,
+        // synced=4) fixture needed blocked_before=3 over a WAL
+        // whose only tx began at 2 — no execution writes that
+        // file.)
         {
             let dir = tempfile::tempdir().expect("tempdir");
-            build(dir.path());
-            {
-                let pre = ReplState::new(
-                    dir.path().to_path_buf(),
-                    ReplConfig {
-                        mode: ReplMode::Manual,
-                        node_id: "copy-heal".to_string(),
-                        initial_role: Some(Role::Leader),
-                        ..Default::default()
-                    },
-                )
-                .expect("repl state");
-                pre.force_set_applied_persisted(2).expect("floor");
-                pre.set_applied(4).expect("applied 4");
-                pre.set_blocked_before(3);
-                pre.mark_synced_to(4).expect("synced 4");
-                drop(pre);
-            }
             let (engine, state) = open(dir.path());
-            assert_eq!(state.persisted_applied_seq(), 2, "durable applied clamped");
-            assert_eq!(state.persisted_synced_seq(), 4, "synced covers commit");
+            let wal = state.wal().expect("wal open");
+            let rec = |kind: RecordKind| {
+                let r = wal.append_no_wait(kind, 1).expect("append");
+                engine.apply_log_record(&r).expect("apply");
+                r
+            };
+            rec(RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: schema.clone(),
+                cluster_by: None,
+                primary_key: Vec::new(),
+            });
+            rec(RecordKind::Append {
+                table: "trades".to_string(),
+                date,
+                start_row: 0,
+                columns: vec![
+                    ColumnData::Timestamp(vec![100]),
+                    ColumnData::Float(vec![1.0]),
+                ],
+            });
+            rec(RecordKind::TxBegin {
+                txid: 77,
+                table: "trades".to_string(),
+                schema_version: 1,
+                purpose: TxPurpose::Copy,
+            });
+            rec(RecordKind::TxChunk {
+                txid: 77,
+                chunk_seq: 0,
+                partitions: vec![TxPartitionChunk {
+                    date,
+                    placement: TxPlacement::Segment,
+                    start_row: 1,
+                    columns: vec![
+                        ColumnData::Timestamp(vec![102, 103]),
+                        ColumnData::Float(vec![1.5, 2.5]),
+                    ],
+                }],
+            });
+            let commit_rec = rec(RecordKind::TxCommit {
+                txid: 77,
+                table: "trades".to_string(),
+                schema_version: 1,
+                partitions: vec![TxPartitionCommit {
+                    date,
+                    placement: TxPlacement::Segment,
+                    start_row: 1,
+                    row_count: 2,
+                }],
+            });
+            // Second tx opens and stays open across the checkpoint.
+            rec(RecordKind::TxBegin {
+                txid: 78,
+                table: "trades".to_string(),
+                schema_version: 1,
+                purpose: TxPurpose::Copy,
+            });
+            engine
+                .checkpoint_applied()
+                .expect("checkpoint during open tx");
+            // Pin the SHAPE on the persisted mirrors the checkpoint
+            // just wrote, before any reopen replay can move them:
+            // synced strictly above applied (the durable clamp
+            // below the open tx's begin), synced covering the
+            // COPY commit.
+            let pre_applied = state.persisted_applied_seq();
+            let pre_synced = state.persisted_synced_seq();
+            assert!(
+                pre_synced > pre_applied,
+                "checkpoint during open tx must persist the blocked-clamp \
+                 shape: synced {pre_synced} vs applied {pre_applied}"
+            );
+            assert!(
+                pre_synced >= commit_rec.seq,
+                "synced {pre_synced} must cover the COPY commit at seq {}",
+                commit_rec.seq
+            );
+            drop(wal);
+            drop(engine);
+            drop(state);
+            let (engine, state) = open(dir.path());
+            assert!(
+                state.persisted_synced_seq() >= commit_rec.seq,
+                "synced {} must cover the COPY commit at seq {}",
+                state.persisted_synced_seq(),
+                commit_rec.seq
+            );
+            // (The clamp itself was asserted on the pre-drop
+            // mirrors above; the Manual reopen replays and
+            // re-persists, so the loaded pair may have converged.)
             engine.heal_excess_rows_beyond_log(0).expect("heal");
             assert_eq!(
                 rows(&engine),
-                vec![Some("1.5".to_string()), Some("2.5".to_string())],
+                vec![
+                    Some("1".to_string()),
+                    Some("1.5".to_string()),
+                    Some("2.5".to_string())
+                ],
                 "synced-covered COPY rows must survive the heal (#371/#383)"
             );
             let proof = crate::partition::read_heal_proof(dir.path());
@@ -9602,12 +9727,13 @@ mod tests {
         }
 
         // Overlay edge (#371/#383, the veto-firing shape): COPY rows
-        // whose commit is below the persisted applied floor but at
-        // or below the persisted SYNCED watermark (4), under a live
-        // `.updated` overlay (snapshot_end=2). The synced heal floor
-        // proves the end exactly (2), so the heal keeps rows AND
-        // writes no marker — the pass-2 veto is not needed. Pre-fix
-        // this proved 0, fired the veto, and still wrote a marker.
+        // whose commit is at the persisted applied floor (4,
+        // ordinary persist — round 4: the synced-covered variant is
+        // the reachable edge above), under a live `.updated`
+        // overlay (snapshot_end=2). The heal floor proves the end
+        // exactly (2), so the heal keeps rows AND writes no marker
+        // — the pass-2 veto is not needed. Pre-fix this proved 0,
+        // fired the veto, and still wrote a marker.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build(dir.path());
@@ -9619,8 +9745,8 @@ mod tests {
                 .expect("overlay update");
             drop(engine0);
             drop(_state0);
-            // Crash state: durable applied clamped to 2, synced
-            // watermark covers the commit (4) and beyond.
+            // Ordinary persist at the commit: applied floor (4)
+            // covers it, synced need not (force zeroes synced).
             {
                 let pre = ReplState::new(
                     dir.path().to_path_buf(),
@@ -9632,18 +9758,18 @@ mod tests {
                     },
                 )
                 .expect("repl state");
-                pre.force_set_applied_persisted(2).expect("floor");
-                pre.set_applied(4).expect("applied 4");
-                pre.set_blocked_before(3);
-                pre.mark_synced_to(4).expect("synced 4");
+                pre.force_set_applied_persisted(4).expect("floor");
                 drop(pre);
             }
             let (engine, state) = open(dir.path());
-            assert_eq!(state.persisted_applied_seq(), 2, "durable applied clamped");
+            // The Manual reopen replays the UPDATE record and
+            // re-persists, so assert the covering property rather
+            // than the exact forced pair: the applied floor covers
+            // the commit (seq 4) either way.
             assert!(
-                state.persisted_synced_seq() >= 4,
-                "synced covers commit: {}",
-                state.persisted_synced_seq()
+                state.persisted_applied_seq() >= 4,
+                "applied floor must cover commit: {}",
+                state.persisted_applied_seq()
             );
             engine.heal_excess_rows_beyond_log(0).expect("heal");
             assert_eq!(
@@ -10141,11 +10267,13 @@ mod tests {
             drop(state);
             (rows, marker)
         }
-        /// Heal in the production crash shape: persisted applied
-        /// clamped to `low` (open-tx blocked watermark at checkpoint
-        /// persist time) while persisted synced covers `high`.
-        /// Writes that exact `.repl_state`, then reopens fresh so
-        /// the watermarks are the loaded persisted ones.
+        /// Heal in a production-shaped persist: `low==high` is the
+        /// ordinary (applied=synced) checkpoint file; `low<high` is
+        /// the open-tx blocked-clamp crash shape (persisted applied
+        /// clamped to `low` while persisted synced covers `high`),
+        /// used only with a TxBegin at `low+1` in the WAL. Writes
+        /// that exact `.repl_state`, then reopens fresh so the
+        /// watermarks are the loaded persisted ones.
         fn heal383_synced(
             root: &std::path::Path,
             low: u64,
@@ -10164,7 +10292,16 @@ mod tests {
                 .expect("pre state");
                 pre.force_set_applied_persisted(low).expect("force low");
                 pre.set_applied(high).expect("set applied high");
-                pre.set_blocked_before(low + 1);
+                // low==high: ordinary persist (blocked=0, the file
+                // any checkpoint writes). low<high: the blocked-clamp
+                // crash shape — callers guarantee an open tx began at
+                // low+1 in the WAL (its registry pins blocked there,
+                // tx.rs `tx_rebuild_blocked`), so this is exactly the
+                // file real execution persists at a checkpoint during
+                // that tx. Round 4 (#392): shapes with no such record
+                // in the WAL (S1/S2/S3) cannot be produced and are no
+                // longer fixtured here.
+                pre.set_blocked_before(if low < high { low + 1 } else { 0 });
                 pre.mark_synced_to(high).expect("mark synced high");
                 drop(pre);
             }
@@ -10315,7 +10452,9 @@ mod tests {
             assert!(clean383(dir.path()), "P2b verify-data clean");
         }
         // A3: landed chain across 3 partitions / 5 records, all at
-        // or below the synced watermark — kept exactly, no marker.
+        // or below the persisted watermarks ((6,6) ordinary persist
+        // — round 4: no open tx in this WAL, so (1,6) could never
+        // be written) — kept exactly, no marker.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build383(
@@ -10330,7 +10469,7 @@ mod tests {
                 ],
                 1,
             );
-            let (rows, marker) = heal383_synced(dir.path(), 1, 6);
+            let (rows, marker) = heal383_synced(dir.path(), 6, 6);
             assert_eq!(
                 rows.len(),
                 13,
@@ -10339,8 +10478,8 @@ mod tests {
             assert!(clean383(dir.path()), "A3 verify-data clean");
             assert!(marker.is_empty(), "A3 no marker: {marker:?}");
         }
-        // A4: A3 shape (synced covers all) + one torn surplus row
-        // on D2: surplus cut, acked kept.
+        // A4: A3 shape (watermarks (6,6) cover all) + one torn
+        // surplus row on D2: surplus cut, acked kept.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build383(
@@ -10356,11 +10495,11 @@ mod tests {
                 6,
             );
             dup_last383(dir.path(), D2, 1);
-            let (rows, _marker) = heal383_synced(dir.path(), 0, 6);
+            let (rows, _marker) = heal383_synced(dir.path(), 6, 6);
             assert_eq!(rows.len(), 13, "A4 torn row cut, acked kept: {rows:?}");
             assert!(clean383(dir.path()), "A4 verify-data clean");
         }
-        // A7: live overlay + landed appends (synced covers) +
+        // A7: live overlay + landed appends (watermarks (4,4)) +
         // surplus row: surplus cut, overlay rows kept.
         {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -10380,7 +10519,7 @@ mod tests {
                     .expect("overlay update");
             }
             dup_last383(dir.path(), D1, 1);
-            let (rows, _marker) = heal383_synced(dir.path(), 3, 4);
+            let (rows, _marker) = heal383_synced(dir.path(), 4, 4);
             assert_eq!(rows.len(), 4, "A7 surplus cut, overlay rows kept: {rows:?}");
             assert!(
                 rows.contains(&Some("9.5".to_string())),
@@ -10389,9 +10528,10 @@ mod tests {
             assert!(clean383(dir.path()), "A7 verify-data clean");
         }
         // B1: content-identical twin records at the same window;
-        // synced covers the committed twin (seq 3) only. Physical
-        // rows are the committed twin's; kept exactly. The
-        // uncommitted twin (seq 4) adds nothing above the floor.
+        // the watermarks (3,3) cover the committed twin (seq 3)
+        // only. Physical rows are the committed twin's; kept
+        // exactly. The uncommitted twin (seq 4) adds nothing above
+        // the floor.
         {
             let dir = tempfile::tempdir().expect("tempdir");
             build383(
@@ -10404,7 +10544,7 @@ mod tests {
                 ],
                 2,
             );
-            let (rows, marker) = heal383_synced(dir.path(), 2, 3);
+            let (rows, marker) = heal383_synced(dir.path(), 3, 3);
             let mut px: Vec<f64> = rows
                 .iter()
                 .map(|r| r.as_ref().expect("px").parse::<f64>().expect("f64"))
@@ -10418,44 +10558,40 @@ mod tests {
             assert!(clean383(dir.path()), "B1 verify-data clean");
             assert!(marker.is_empty(), "B1 no marker: {marker:?}");
         }
-        // Synced-window proof (what main loses): persisted applied
-        // = 2 (blocked-clamped), persisted synced = 4. Seq-3/4 rows
-        // landed + fsynced + certified. Main's applied-only floor
-        // (2) cut them, and replay then SKIPPED their re-delivery
-        // (seq <= replay_floor = synced, `is_on_disk`) — acked rows
-        // lost permanently. The synced heal floor proves them.
+        // Synced-window proof (what main loses), REACHABLE shape
+        // (#392 round 4): Create(1), Append(2), TxBegin(3) left OPEN
+        // (its registry pins blocked_before=3), committed Append(4)
+        // and Append(5) land after it. A checkpoint persist during
+        // the open tx writes applied=2 (durable clamp) with
+        // synced=5 — build383's mark_synced_to(5) does exactly that
+        // persist, no hand-written watermarks. Seq-4/5 rows landed
+        // + fsynced + certified. Main's applied-only floor (2) cut
+        // them, and replay then SKIPPED their re-delivery (seq <=
+        // replay_floor = synced, `is_on_disk`) — acked rows lost
+        // permanently. The synced heal floor proves them.
         {
+            use crate::repl::record::TxPurpose;
             let dir = tempfile::tempdir().expect("tempdir");
+            let begin383 = |txid: u64| RecordKind::TxBegin {
+                txid,
+                table: "trades".to_string(),
+                schema_version: 1,
+                purpose: TxPurpose::Copy,
+            };
             build383(
                 dir.path(),
                 vec![
                     (create383(), true),
                     (appn383(D1, 0, 2, 1, 100), true),
+                    (begin383(77), true),
                     (appn383(D1, 2, 2, 10, 200), true),
                     (appn383(D1, 4, 2, 20, 300), true),
                 ],
-                4,
+                5,
             );
-            {
-                let pre = ReplState::new(
-                    dir.path().to_path_buf(),
-                    ReplConfig {
-                        mode: ReplMode::Raft,
-                        node_id: "heal383".to_string(),
-                        initial_role: Some(Role::Leader),
-                        ..Default::default()
-                    },
-                )
-                .expect("pre state");
-                pre.force_set_applied_persisted(2).expect("force low");
-                pre.set_applied(4).expect("set applied high");
-                pre.set_blocked_before(3);
-                pre.mark_synced_to(4).expect("mark synced high");
-                drop(pre);
-            }
             let (engine, state) = open383(dir.path());
-            assert_eq!(state.persisted_applied_seq(), 2);
-            assert_eq!(state.persisted_synced_seq(), 4);
+            assert_eq!(state.persisted_applied_seq(), 2, "blocked-clamped applied");
+            assert_eq!(state.persisted_synced_seq(), 5, "synced covers seqs 4-5");
             engine.heal_excess_rows_beyond_log(0).expect("heal");
             assert_eq!(
                 rows383(&engine),
@@ -10476,15 +10612,15 @@ mod tests {
             // Why cutting them (main) loses them forever: replay
             // regards seq <= synced as already on disk and skips
             // re-delivery; only seqs above the replay floor land.
-            let kind3 = appn383(D1, 2, 2, 10, 200);
+            let kind4 = appn383(D1, 2, 2, 10, 200);
             assert!(
-                state.is_on_disk(3, &kind3),
-                "seq 3 <= synced replay floor: re-delivery would be skipped"
+                state.is_on_disk(4, &kind4),
+                "seq 4 <= synced replay floor: re-delivery would be skipped"
             );
-            let kind5 = appn383(D1, 6, 2, 30, 400);
+            let kind6 = appn383(D1, 6, 2, 30, 400);
             assert!(
-                !state.is_on_disk(5, &kind5),
-                "seq 5 > synced replay floor: re-delivery lands"
+                !state.is_on_disk(6, &kind6),
+                "seq 6 > synced replay floor: re-delivery lands"
             );
             drop(engine);
             drop(state);
@@ -10493,49 +10629,49 @@ mod tests {
         // re-apply (seq > replay floor, never skipped): the safe
         // direction, exercised end-to-end here.
         {
+            use crate::repl::record::TxPurpose;
             let dir = tempfile::tempdir().expect("tempdir");
+            // Same reachable shape as the synced-window case, but
+            // the checkpoint only certified up to seq 3: build383's
+            // mark_synced_to(3) persists (applied=2 clamped by the
+            // open TxBegin(3), synced=3) directly.
             build383(
                 dir.path(),
                 vec![
                     (create383(), true),
                     (appn383(D1, 0, 2, 1, 100), true),
+                    (
+                        RecordKind::TxBegin {
+                            txid: 77,
+                            table: "trades".to_string(),
+                            schema_version: 1,
+                            purpose: TxPurpose::Copy,
+                        },
+                        true,
+                    ),
                     (appn383(D1, 2, 2, 10, 200), true),
                     (appn383(D1, 4, 2, 20, 300), true),
                 ],
-                4,
+                3,
             );
-            {
-                let pre = ReplState::new(
-                    dir.path().to_path_buf(),
-                    ReplConfig {
-                        mode: ReplMode::Raft,
-                        node_id: "heal383".to_string(),
-                        initial_role: Some(Role::Leader),
-                        ..Default::default()
-                    },
-                )
-                .expect("pre state");
-                pre.force_set_applied_persisted(2).expect("force low");
-                pre.set_applied(3).expect("set applied");
-                pre.set_blocked_before(3);
-                pre.mark_synced_to(3).expect("mark synced");
-                drop(pre);
-            }
             let (engine, state) = open383(dir.path());
+            assert_eq!(state.persisted_applied_seq(), 2, "blocked-clamped applied");
             assert_eq!(state.persisted_synced_seq(), 3);
             engine.heal_excess_rows_beyond_log(0).expect("heal");
             assert_eq!(
                 rows383(&engine),
-                vec![
-                    Some("1".to_string()),
-                    Some("2".to_string()),
-                    Some("10".to_string()),
-                    Some("11".to_string()),
-                ],
-                "seq-4 rows above synced floor are cut at heal"
+                vec![Some("1".to_string()), Some("2".to_string())],
+                "seq-4/5 rows above synced floor are cut at heal"
             );
-            let redeliver = crate::repl::LogRecord::new(4, 1, appn383(D1, 4, 2, 20, 300));
-            engine.apply_log_record(&redeliver).expect("re-land seq 4");
+            for (seq, kind) in [
+                (4u64, appn383(D1, 2, 2, 10, 200)),
+                (5u64, appn383(D1, 4, 2, 20, 300)),
+            ] {
+                let redeliver = crate::repl::LogRecord::new(seq, 1, kind);
+                engine
+                    .apply_log_record(&redeliver)
+                    .expect("re-land above-synced seq");
+            }
             assert_eq!(
                 rows383(&engine),
                 vec![
@@ -11175,6 +11311,114 @@ mod tests {
             sync_filesystem(&root.join(".repl_state")).is_err(),
             "non-directory root must error"
         );
+    }
+
+    /// #392 S5: a registered tier root outside the engine root must
+    /// be fsynced before `synced_seq` certifies. A missing tier root
+    /// fails certification (watermark unchanged); once present the
+    /// same call certifies; clearing the roots restores the plain
+    /// single-root path.
+    #[test]
+    fn sync_roots_missing_tier_root_blocks_certification_392() {
+        use crate::repl::state::{ReplConfig, ReplMode};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let tier = dir.path().join("tier-cold");
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "s5-tier-sync".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        state.set_applied(2).expect("set applied 2");
+        state.set_sync_roots(vec![tier.clone(), root.clone()]);
+        assert!(
+            !state.sync_and_mark_synced_to(2),
+            "missing tier root must refuse certification"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            0,
+            "failed certification must not advance synced"
+        );
+        std::fs::create_dir_all(&tier).expect("tier root");
+        assert!(
+            state.sync_and_mark_synced_to(2),
+            "present tier root certifies"
+        );
+        assert_eq!(state.persisted_synced_seq(), 2);
+        state.set_applied(3).expect("set applied 3");
+        state.set_sync_roots(vec![]);
+        assert!(
+            state.sync_and_mark_synced_to(3),
+            "no extra roots: plain path"
+        );
+        assert_eq!(state.persisted_synced_seq(), 3);
+    }
+
+    /// #392 S5 engine wiring: `checkpoint_applied` refreshes the
+    /// tier roots from the engine's registry and refuses to certify
+    /// while a tier tree cannot be synced; with the tree back, the
+    /// same checkpoint certifies again.
+    #[test]
+    fn checkpoint_applied_refuses_certify_when_tier_root_missing_392() {
+        use crate::repl::state::{ReplConfig, ReplMode};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "s5-engine".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    tiers: vec![("cold".to_string(), tier.clone())],
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint with tier present");
+        let synced_ok = state.persisted_synced_seq();
+        assert!(synced_ok > 0, "checkpoint must certify with tier present");
+        std::fs::remove_dir_all(&tier).expect("remove tier root");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5)")
+            .expect("insert");
+        assert!(
+            engine.checkpoint_applied().is_err(),
+            "checkpoint must fail while the tier root is missing"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_ok,
+            "failed checkpoint must not advance synced"
+        );
+        std::fs::create_dir_all(&tier).expect("recreate tier root");
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint recovers once tier root is back");
+        assert!(state.persisted_synced_seq() > synced_ok);
     }
 
     /// Merge safety (integ/safety1): the detached periodic
