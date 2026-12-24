@@ -2941,7 +2941,39 @@ impl crate::Engine {
     fn write_roles_file(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
-                create_dir_all_private(parent)?;
+                // #426: a dir left unproven by an earlier failed
+                // sync must be re-synced on retry, not trusted
+                // because it now exists.
+                let parent_existed = parent.is_dir() && !crate::partition::entry_unproven(parent);
+                // #430: register before creating, so a failure at
+                // any step (partial `create_dir_all_private` or the
+                // root sync) leaves `.roles` unproven for the retry.
+                if !parent_existed {
+                    crate::partition::mark_entry_unproven(parent);
+                }
+                if let Err(e) = create_dir_all_private(parent) {
+                    if !parent_existed {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                    return Err(e.into());
+                }
+                if !parent_existed {
+                    // Journal the new `.roles` directory entry in
+                    // the data root before the file rename below
+                    // can be acked (issue #418 audit).
+                    let root_dir = parent
+                        .parent()
+                        .filter(|r| !r.as_os_str().is_empty())
+                        .map(|r| r.to_path_buf());
+                    match root_dir {
+                        Some(root) => {
+                            crate::partition::prove_entry_unit(parent, &[root], || {
+                                let _ = std::fs::remove_dir(parent);
+                            })?;
+                        }
+                        None => crate::partition::clear_entry_unproven(parent),
+                    }
+                }
             }
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
@@ -2970,7 +3002,15 @@ impl crate::Engine {
             }
             std::fs::rename(&tmp, &path)?;
             if let Some(parent) = path.parent() {
-                crate::partition::sync_dir_best_effort(parent);
+                // #430: the rename publish + this root sync are one
+                // proven unit for the `.roles` file entry: register
+                // before syncing so a failed sync leaves the file
+                // unproven for the next persist (which re-syncs
+                // unconditionally and clears the mark). No file
+                // rollback: the rename already published this
+                // catalog over the previous file, so removing it
+                // would lose more than the failed sync does.
+                crate::partition::prove_entry_unit(&path, &[parent.to_path_buf()], || {})?;
             }
         }
         Ok(())
@@ -9388,5 +9428,78 @@ fn collect_column_refs(
             }
             Expr::Literal(_) | Expr::Default | Expr::Window { .. } | Expr::Aggregate { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_step430 {
+    use crate::partition::{arm_sync_dir_fault_on_call, disarm_sync_dir_faults, entry_unproven};
+
+    /// Issue #430 (table test for the last untested site):
+    /// `write_roles_file` publishes `.roles` by tmp+rename, then
+    /// syncs the data root (the file's entry) — that rename+sync
+    /// is one proven unit, and it is the ONLY dir sync in a
+    /// standalone CREATE ROLE persist. Arming the fault at step 0
+    /// must fail the CREATE ROLE, roll the in-memory catalog
+    /// back, and leave the published file registered unproven;
+    /// an armed retry fails again; a disarmed retry succeeds and
+    /// persists across restart. Arming steps 1 and 2 (beyond the
+    /// persist's single sync) must not trip anything: the ack
+    /// then happens only with step 0's sync successful.
+    #[test]
+    fn roles_persist_fails_at_every_step_and_retry_resyncs() {
+        let mut cases = 0u32;
+        for step in 0..3u64 {
+            cases += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let roles_file = root.join(".roles");
+            let e = crate::Engine::open(&root).expect("open engine");
+            assert!(!roles_file.exists(), "step {step}: no .roles file yet");
+            arm_sync_dir_fault_on_call(step);
+            let res = e.execute("CREATE ROLE step430 LOGIN PASSWORD 'Str0ng!Passw0rd'");
+            disarm_sync_dir_faults();
+            if step == 0 {
+                assert!(
+                    res.is_err(),
+                    "step 0 (the .roles root sync): CREATE ROLE must fail, got {res:?}"
+                );
+                assert!(
+                    e.role_def("step430").is_none(),
+                    "step 0: failed CREATE ROLE must roll back"
+                );
+                assert!(
+                    roles_file.exists() && entry_unproven(&roles_file),
+                    "step 0: published .roles file must be registered unproven"
+                );
+                // Armed retry must re-attempt the sync and fail again.
+                arm_sync_dir_fault_on_call(0);
+                let res2 = e.execute("CREATE ROLE step430 LOGIN PASSWORD 'Str0ng!Passw0rd'");
+                disarm_sync_dir_faults();
+                assert!(res2.is_err(), "step 0: armed retry must fail, got {res2:?}");
+                assert!(
+                    e.role_def("step430").is_none(),
+                    "step 0: armed retry must still roll back"
+                );
+                e.execute("CREATE ROLE step430 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+                    .expect("clean retry");
+            } else {
+                res.expect("steps beyond the persist's single sync must not trip");
+            }
+            assert!(e.role_can_login("step430"), "step {step}: role after retry");
+            assert!(roles_file.exists(), "step {step}: .roles file after retry");
+            assert!(
+                !entry_unproven(&roles_file),
+                "step {step}: .roles still unproven after clean retry"
+            );
+            drop(e);
+            let e2 = crate::Engine::open(&root).expect("reopen");
+            assert!(
+                e2.role_can_login("step430"),
+                "step {step}: role must persist across restart"
+            );
+        }
+        eprintln!("roles_persist step cases examined: N={cases}");
+        assert_eq!(cases, 3);
     }
 }

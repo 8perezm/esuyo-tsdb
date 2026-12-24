@@ -1944,35 +1944,25 @@ impl Table {
                 storage.display()
             )));
         }
-        // F-09: remember what is newly created so its directory
-        // entries can be journaled once, at creation (not per
+        // F-09 (issue #418) + #426: journal the directory entries
+        // of everything newly created at creation time (not per
         // append) — the first append acks rows against these
         // entries, so an unsynced creation can vanish wholesale
-        // on power loss.
-        let date_dir = path.parent().map(|p| p.to_path_buf());
-        let date_dir_existed = date_dir.as_deref().is_some_and(|p| p.exists());
-        let partition_existed = path.exists();
-        let storage_existed = storage.exists();
-        fs::create_dir_all(path).map_err(|e| crate::error::io_path(e, path))?;
-        fs::create_dir_all(&storage).map_err(|e| crate::error::io_path(e, &storage))?;
-        if !date_dir_existed {
-            if let Some(dd) = &date_dir {
-                if let Some(root) = dd.parent() {
-                    if !root.as_os_str().is_empty() {
-                        sync_dir_named(root)?;
-                    }
-                }
-            }
-        }
-        if !partition_existed {
-            if let Some(dd) = &date_dir {
-                if !dd.as_os_str().is_empty() {
-                    sync_dir_named(dd)?;
-                }
-            }
-        }
-        if !storage_existed && storage != *path {
-            sync_dir_named(path)?;
+        // on power loss. `create_dir_all_synced` syncs the root
+        // for a new date entry and the date dir for a new table
+        // entry; a failed sync registers the chain unproven and
+        // rolls it back best-effort, so a retry re-attempts the
+        // syncs instead of trusting the leftover directories.
+        // Existing partitions pay no sync (nothing newly created
+        // or unproven). Error paths keep the `#264` context via
+        // `io_path` naming, preserving the io kind.
+        let named = |e: Error, p: &Path| match e {
+            Error::Io(io) => crate::error::io_path(io, p),
+            other => other,
+        };
+        crate::partition::create_dir_all_synced(path).map_err(|e| named(e, path))?;
+        if storage != *path {
+            crate::partition::create_dir_all_synced(&storage).map_err(|e| named(e, &storage))?;
         }
         let schema_path = path.join(".schema");
         // An empty `.schema` is a torn create (kill landed between file
@@ -5547,6 +5537,10 @@ mod tests {
 
     /// F-09: creating a new partition must surface a directory
     /// sync failure instead of acking the first append as durable.
+    /// Issue #426: a retry with the fault still armed must fail
+    /// again — the first failure rolls the created chain back and
+    /// registers it unproven, so the retry re-attempts the parent
+    /// syncs instead of acking into leftover directories.
     #[test]
     fn f09_partition_creation_surfaces_dir_sync_failure() {
         let (mut table, root) = test_table();
@@ -5554,10 +5548,16 @@ mod tests {
         let base_ts = 1_767_225_600_000_000_000i64;
         crate::partition::set_sync_dir_fault(true);
         let res = table.append_columns(date, batch(base_ts, 1.0));
-        crate::partition::set_sync_dir_fault(false);
         assert!(
             res.is_err(),
             "first append to a new partition must fail when creation dir syncs fail"
+        );
+        // #426: retry with the fault STILL armed must fail again.
+        let res2 = table.append_columns(date, batch(base_ts, 1.0));
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res2.is_err(),
+            "retry with dir-sync fault armed must re-sync parents and fail, got {res2:?}"
         );
         table
             .append_columns(date, batch(base_ts, 1.0))

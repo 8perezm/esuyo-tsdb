@@ -670,7 +670,7 @@ impl crate::Engine {
             .ok_or_else(|| {
                 Error::Repl("segment allocation on a disk table without a root".into())
             })?;
-        std::fs::create_dir_all(&part_root)?;
+        partition::create_dir_all_synced(&part_root)?;
         self.seg_start_write(&part_root, txid, visible)?;
         {
             let mut reg = self.tx_registry_lock();
@@ -1067,7 +1067,7 @@ impl crate::Engine {
     fn ensure_schema_file(&self, dir: &Path, handle: &TableHandle) -> Result<()> {
         let path = dir.join(".schema");
         if !path.exists() || crate::types::schema_file_is_empty(&path) {
-            std::fs::create_dir_all(dir)?;
+            partition::create_dir_all_synced(dir)?;
             crate::types::write_schema_file_with_header(
                 &path,
                 handle.schema(),
@@ -1179,7 +1179,7 @@ impl crate::Engine {
             }
             TxPlacement::NewPartition => {
                 let staging = part_root.join(partition::copy_tmp_dir_name(txid));
-                std::fs::create_dir_all(&staging)?;
+                partition::create_dir_all_synced(&staging)?;
                 self.ensure_schema_file(&part_root, handle)?;
                 self.ensure_schema_file(&staging, handle)?;
                 let typed = self.intern_typed_columns(&part.columns, handle.schema())?;
@@ -1211,7 +1211,7 @@ impl crate::Engine {
                 // (discovery and verify-data key on `.schema`) — so
                 // recovery discarding the staging strands nothing.
                 // An existing partition's `.schema` is untouched.
-                std::fs::create_dir_all(&part_root)?;
+                partition::create_dir_all_synced(&part_root)?;
                 let typed = self.intern_typed_columns(&part.columns, handle.schema())?;
                 for (idx, def) in handle.schema().iter().enumerate() {
                     // Segment files are derived state: the WAL chunk
@@ -2884,7 +2884,7 @@ pub struct CopyJournal {
 impl CopyJournal {
     pub fn create(root: &Path, txid: u64, table: &str, schema_version: u64) -> Result<Self> {
         let dir = root.join(".tx");
-        std::fs::create_dir_all(&dir)?;
+        partition::create_dir_all_synced(&dir)?;
         let path = copy_journal_path(root, txid);
         let mut file = OpenOptions::new()
             .create(true)
@@ -2976,7 +2976,7 @@ pub(crate) fn tx_group_decided_path(root: &Path, gid: u64) -> PathBuf {
 pub(crate) fn write_tx_group(root: &Path, gid: u64, txids: &[u64], decided: bool) -> Result<()> {
     use std::io::Write as _;
     let dir = root.join(".tx");
-    std::fs::create_dir_all(&dir)?;
+    partition::create_dir_all_synced(&dir)?;
     let path = if decided {
         tx_group_decided_path(root, gid)
     } else {
@@ -3153,6 +3153,110 @@ mod tests {
         assert!(
             matches!(gap, Err(crate::Error::LogGap(_))),
             "known-tx sequence gap still fails loud: {gap:?}"
+        );
+    }
+
+    fn tx_test_segment_chunk(date: Date, rows: usize) -> TxPartitionChunk {
+        TxPartitionChunk {
+            date,
+            placement: TxPlacement::Segment,
+            start_row: 0,
+            columns: vec![
+                ColumnData::Timestamp(
+                    (0..rows)
+                        .map(|i| 1_765_440_000_000_000_000 + i as i64)
+                        .collect(),
+                ),
+                ColumnData::SymbolStr(vec![Some("NVDA".to_string()); rows]),
+                ColumnData::Float(vec![9.0; rows]),
+            ],
+        }
+    }
+
+    /// Issue #418: landing the first COPY segment into a brand-new
+    /// date partition creates `<root>/<date>/trades`; the new entries
+    /// (table in date dir, date in root) must be journaled with a
+    /// strict parent sync before the land can count as durable. With
+    /// the dir-sync fault armed the land must FAIL — on the pre-fix
+    /// tree no parent sync was attempted at all and it succeeded,
+    /// leaving acked rows in a partition a power loss could drop
+    /// wholesale. Issue #426: a RETRY with the fault still armed must
+    /// also fail — the failed first attempt must not leave leftover
+    /// directories a retry can ack into without syncing (rollback +
+    /// unproven registry). N=3 cases (fault, armed retry, clean).
+    #[test]
+    fn segment_land_new_date_syncs_parent_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 3, 9).expect("date");
+        assert!(
+            !root.join(date.to_string()).exists(),
+            "test premise: the date dir must not exist yet"
+        );
+        engine.tx_begin_local(7301, "trades", 1).expect("begin");
+        crate::partition::set_sync_dir_fault(true);
+        let res = engine.tx_land_local_chunk(7301, 0, &[tx_test_segment_chunk(date, 2)]);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_err(),
+            "segment land into a NEW date must sync its parent dirs; \
+             a dir-sync failure must fail the land, got {res:?}"
+        );
+        // #426: the failed attempt rolled its created chain back
+        // (empty-only removal), so no unsynced leftover partition
+        // remains for a retry to ack into.
+        assert!(
+            !root.join(date.to_string()).join("trades").is_dir(),
+            "failed land must not leave the created partition dir behind"
+        );
+        // #426: retry with the fault STILL armed must fail again —
+        // it must re-attempt the parent syncs (recreating the
+        // chain), never ack rows into leftover directories.
+        engine
+            .tx_begin_local(7302, "trades", 1)
+            .expect("begin armed retry");
+        crate::partition::set_sync_dir_fault(true);
+        let res2 = engine.tx_land_local_chunk(7302, 0, &[tx_test_segment_chunk(date, 2)]);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res2.is_err(),
+            "retry with dir-sync fault armed must re-sync parents and fail, got {res2:?}"
+        );
+        // Clean retry under a fresh tx lands and creates the partition.
+        engine
+            .tx_begin_local(7304, "trades", 1)
+            .expect("begin clean retry");
+        engine
+            .tx_land_local_chunk(7304, 0, &[tx_test_segment_chunk(date, 2)])
+            .expect("clean segment land into the new date");
+        assert!(
+            root.join(date.to_string()).join("trades").is_dir(),
+            "partition dir created by the clean land"
+        );
+    }
+
+    /// Issue #418 (fewest syncs): landing a segment into a partition
+    /// that already exists needs no parent-dir sync — with the
+    /// dir-sync fault armed the land still succeeds, so the hot
+    /// existing-partition path pays no extra fsync.
+    #[test]
+    fn segment_land_existing_date_needs_no_parent_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let engine = tx_test_engine(&root);
+        let date = Date::new(2026, 12, 11).expect("date");
+        assert!(
+            root.join(date.to_string()).join("trades").is_dir(),
+            "test premise: the seeded partition exists"
+        );
+        engine.tx_begin_local(7303, "trades", 1).expect("begin");
+        crate::partition::set_sync_dir_fault(true);
+        let res = engine.tx_land_local_chunk(7303, 0, &[tx_test_segment_chunk(date, 2)]);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res.is_ok(),
+            "segment land into an EXISTING partition must not sync parents, got {res:?}"
         );
     }
 

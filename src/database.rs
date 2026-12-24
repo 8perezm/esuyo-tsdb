@@ -909,6 +909,42 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create the data root if needed and journal its entry (issue
+/// #426): a root left unproven by an earlier failed parent/root
+/// sync in this process is re-synced on retry instead of being
+/// trusted because it now exists; on failure it is registered
+/// unproven and removed best-effort (empty-only at this stage —
+/// nothing has been created in it yet).
+fn create_root_synced(root: &Path) -> Result<()> {
+    let created = !root.exists() || crate::partition::entry_unproven(root);
+    // #430: creation plus both syncs are one proven unit — register
+    // before creating so a failure at ANY step (including a
+    // partially-failing `create_dir_all`) leaves the root unproven
+    // for the retry instead of trusted-because-it-exists.
+    if created {
+        crate::partition::mark_entry_unproven(root);
+    }
+    if let Err(e) = fs::create_dir_all(root) {
+        if created {
+            let _ = fs::remove_dir(root);
+        }
+        return Err(e.into());
+    }
+    if created {
+        let mut dirs = Vec::new();
+        if let Some(parent) = root.parent() {
+            if !parent.as_os_str().is_empty() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs.push(root.to_path_buf());
+        crate::partition::prove_entry_unit(root, &dirs, || {
+            let _ = fs::remove_dir(root);
+        })?;
+    }
+    Ok(())
+}
+
 impl Database {
     /// Open (creating if necessary) the database at `root`, loading the shared
     /// symbol dictionary from `<root>/sym`.
@@ -949,17 +985,7 @@ impl Database {
         // F-03: restore/refuse before creating anything (see
         // `reconcile_snapshot_root`).
         reconcile_snapshot_root(&root)?;
-        let created = !root.exists();
-        fs::create_dir_all(&root)?;
-        if created {
-            // Journal the new root's own directory entry.
-            if let Some(parent) = root.parent() {
-                if !parent.as_os_str().is_empty() {
-                    crate::partition::sync_dir(parent)?;
-                }
-            }
-            crate::partition::sync_dir(&root)?;
-        }
+        create_root_synced(&root)?;
         // Inter-process exclusion FIRST: recovery truncates files on
         // open, so it may only run under the exclusive writer lock
         // (`<root>/.lock`, std `File::try_lock`). If another process
@@ -1047,16 +1073,7 @@ impl Database {
     pub fn lock_data_dir(root: impl AsRef<Path>) -> Result<RootLockGuard> {
         let root = root.as_ref();
         reconcile_snapshot_root(root)?;
-        let created = !root.exists();
-        fs::create_dir_all(root)?;
-        if created {
-            if let Some(parent) = root.parent() {
-                if !parent.as_os_str().is_empty() {
-                    crate::partition::sync_dir(parent)?;
-                }
-            }
-            crate::partition::sync_dir(root)?;
-        }
+        create_root_synced(root)?;
         let (guard, read_only) = acquire_root_lock(root, true)?;
         if read_only {
             // Unreachable with must_exclusive=true, kept for clarity.
@@ -1809,6 +1826,41 @@ impl Database {
 mod tests {
     use super::*;
     use crate::types::{ColumnData, ColumnType, Date};
+
+    /// Issue #430 (table test): creating a new DB root has 2 sync
+    /// steps (0 = parent, 1 = root). Injecting the fault at EACH
+    /// step must fail, leave the root absent or registered
+    /// unproven, fail again on an armed retry, and succeed cleanly
+    /// once disarmed.
+    #[test]
+    fn create_root_synced_fails_at_every_step_and_retry_resyncs() {
+        let mut cases = 0u32;
+        for step in 0..2u64 {
+            cases += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("db");
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res = create_root_synced(&root);
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res.is_err(), "step {step}: first call must fail");
+            assert!(
+                !root.exists() || crate::partition::entry_unproven(&root),
+                "step {step}: root exists but is not registered unproven"
+            );
+            crate::partition::arm_sync_dir_fault_on_call(step);
+            let res2 = create_root_synced(&root);
+            crate::partition::disarm_sync_dir_faults();
+            assert!(res2.is_err(), "step {step}: armed retry must fail");
+            create_root_synced(&root).expect("clean retry");
+            assert!(root.is_dir(), "step {step}: root after clean retry");
+            assert!(
+                !crate::partition::entry_unproven(&root),
+                "step {step}: root still unproven after clean retry"
+            );
+        }
+        eprintln!("create_root_synced step cases examined: N={cases}");
+        assert_eq!(cases, 2);
+    }
 
     fn seed_db(path: &Path) {
         let db = Database::open(path).expect("seed open");
