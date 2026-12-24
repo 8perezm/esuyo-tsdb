@@ -1741,6 +1741,119 @@ fn online_backup_open_partition_without_sidecar_ships_unverified() {
     assert!(v.source_corrupt.is_empty());
 }
 
+/// Flip the first occurrence of `needle` in `path` to a different
+/// same-length byte (external bit-rot shape).
+fn flip_byte_in_file(path: &Path, needle: &[u8], replacement: u8) {
+    let mut bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let at = bytes
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .unwrap_or_else(|| panic!("{needle:?} not found in {}", path.display()));
+    bytes[at] = replacement;
+    fs::write(path, &bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
+/// Issues #390/#395: online backup must apply the same metadata gate
+/// as `admin verify-data` / offline backup. A same-length flip in
+/// `.attrs` (stale `#end` trailer), a compressed generation's
+/// `.compression` manifest (header CRC), or the root symbol dictionary
+/// (per-entry CRC) must refuse the backup naming the file — on the
+/// base tree all three backups succeeded and shipped the damage.
+/// `ALLOW CORRUPT` (SQL) ships the scan-detected cases marked.
+#[test]
+fn online_backup_refuses_corrupt_metadata_unless_allow_corrupt() {
+    // --- .attrs ---
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let (leader, _state) = repl_leader(&data);
+        ok(&leader, CREATE_T);
+        insert_rows(&leader, 1, 10);
+        ok(&leader, "SEAL TABLE t");
+        let attrs = find_named_files_online(&data, ".attrs")
+            .into_iter()
+            .find(|p| {
+                p.to_string_lossy()
+                    .replace('\\', "/")
+                    .contains("/2026.12.11/t/")
+            })
+            .expect(".attrs files");
+        // Flip the sorted flag digit: the `#end` trailer no longer matches.
+        flip_byte_in_file(&attrs, b"sorted ts ", b'X');
+        let dest = tmp.path().join("backup-attrs");
+        let err = backup_online(&leader, &dest, &opts_default())
+            .expect_err("corrupt .attrs must refuse online backup");
+        let msg = err.to_string();
+        assert!(msg.contains(".attrs"), "refusal must name .attrs: {msg}");
+        assert!(!dest.exists(), "refused backup must leave no destination");
+        let marked = tmp.path().join("backup-attrs-marked");
+        ok(
+            &leader,
+            &format!("BACKUP TO '{}' ALLOW CORRUPT", marked.display()),
+        );
+        let manifest =
+            fs::read_to_string(marked.join(BACKUP_MANIFEST_NAME)).expect("marked manifest");
+        assert!(
+            manifest.contains("source_corrupt\t") && manifest.contains(".attrs"),
+            "manifest must record the .attrs corrupt mark:\n{manifest}"
+        );
+    }
+    // --- .compression manifest ---
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let (leader, _state) = repl_leader(&data);
+        ok(&leader, CREATE_T);
+        insert_rows(&leader, 1, 10);
+        ok(
+            &leader,
+            "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-12 10:00:00', 'S9', 9.0, 9)",
+        );
+        ok(&leader, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+        let manifests = find_named_files_online(&data, ".compression");
+        assert!(!manifests.is_empty(), "COMPRESS must publish a manifest");
+        flip_byte_in_file(&manifests[0], b"C1 ", b'X');
+        let dest = tmp.path().join("backup-compression");
+        let err = backup_online(&leader, &dest, &opts_default())
+            .expect_err("corrupt .compression must refuse online backup");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(".compression") || msg.contains("manifest"),
+            "refusal must name .compression / the manifest: {msg}"
+        );
+        assert!(!dest.exists(), "refused backup must leave no destination");
+    }
+    // --- root symbol dictionary ---
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let (leader, _state) = repl_leader(&data);
+        ok(&leader, CREATE_T);
+        insert_rows(&leader, 1, 10);
+        flip_byte_in_file(&data.join("sym"), b"S0", b'@');
+        let dest = tmp.path().join("backup-sym");
+        let err = backup_online(&leader, &dest, &opts_default())
+            .expect_err("corrupt symbol dictionary must refuse online backup");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("sym") && msg.contains("CRC"),
+            "refusal must name the dictionary CRC: {msg}"
+        );
+        assert!(!dest.exists(), "refused backup must leave no destination");
+        let marked = tmp.path().join("backup-sym-marked");
+        ok(
+            &leader,
+            &format!("BACKUP TO '{}' ALLOW CORRUPT", marked.display()),
+        );
+        let manifest =
+            fs::read_to_string(marked.join(BACKUP_MANIFEST_NAME)).expect("marked manifest");
+        assert!(
+            manifest.contains("source_corrupt\t") && manifest.contains("sym"),
+            "manifest must record the sym corrupt mark:\n{manifest}"
+        );
+    }
+}
+
 /// Live column files of `table` under `root` (raw or in a sealed
 /// generation), filtered to paths containing `/<table>/`.
 fn table_column_files(root: &Path, table: &str, name: &str) -> Vec<PathBuf> {

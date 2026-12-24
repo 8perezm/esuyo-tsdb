@@ -280,8 +280,13 @@ backed up silently and even pass `verify --deep`.
   file that is shorter, missing, prefix-mismatching, or whose
   sidecar is malformed refuses the backup **before any destination
   bytes are written**, naming every offending file, e.g.
-  `backup refused: 1 source column file(s) failed their .checksums
-  sidecar check (2026.12.11/t/qty (shorter than recorded …))`.
+  `backup refused: 1 source file(s) failed their .checksums
+  sidecar / metadata check (2026.12.11/t/qty (shorter than recorded …))`.
+  The metadata audit covers the symbol dictionary's per-entry CRCs,
+  `.attrs` (strict shape + `#end` CRC trailer), `.compression`
+  manifests (header CRC + strict parse) and `.layout`/`.parted`
+  descriptors — the same checks `admin verify-data` runs — so a
+  damaged metadata file refuses both backup paths by name.
 - **Online** checks the staged snapshot bytes with the same rules,
   and the snapshot capture itself refuses (naming the file) when a
   column file required by a partition with visible rows is absent

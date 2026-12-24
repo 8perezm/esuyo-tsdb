@@ -15,6 +15,20 @@
 //! so the formats can never be confused and an older binary fails loudly
 //! (`read_to_string` rejects the header) instead of misreading a migrated
 //! dictionary.
+//!
+//! On-disk format v3 (disk format v8, issue #390): the v2 framing gains
+//! a per-entry CRC32C trailing each entry (`u32` LE over the entry's
+//! length prefix + payload). The CRC rides inside the same append +
+//! `flush` fsync that commits the entry, so there is no separate
+//! checksum write that can lag or tear away from the data: a crash
+//! mid-append leaves at most an incomplete final entry, which the
+//! writer open truncates (WAL replay re-interns), exactly as a torn v2
+//! tail. A complete entry whose CRC does not match can only be
+//! external damage — every reader (writer open, read-only open,
+//! `admin verify-data`, backups) refuses it instead of trusting a
+//! silently renamed symbol. Interning a repeat symbol touches no file
+//! bytes and pays no CRC; only a genuinely new symbol pays one CRC
+//! over its own (short) bytes, before the same fsync it already paid.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -239,6 +253,18 @@ impl Default for SharedSymbols {
 /// is unambiguous; see the module docs.
 pub(crate) const SYM_MAGIC: &[u8] = b"\xffESUYO-SYM\x02\x00";
 
+/// Magic header of the v3 (disk format v8, issue #390) dictionary file:
+/// like v2, but every entry carries a trailing CRC32C (see module docs).
+pub(crate) const SYM_MAGIC_V3: &[u8] = b"\xffESUYO-SYM\x03\x00";
+
+/// CRC32C over one v3 entry's length prefix + payload.
+fn sym_entry_crc(len_bytes: &[u8; 4], payload: &[u8]) -> u32 {
+    let mut h = crate::partition::Crc32cStream::new();
+    h.update(len_bytes);
+    h.update(payload);
+    h.finish()
+}
+
 /// Staging name for the crash-safe legacy->v2 migration rename.
 const SYM_TMP_NAME: &str = "sym.tmp";
 
@@ -247,8 +273,13 @@ const SYM_TMP_NAME: &str = "sym.tmp";
 pub(crate) struct ParsedSymFile {
     /// Symbols in index order.
     pub symbols: Vec<String>,
-    /// True when the file is the v2 length-prefixed format.
+    /// True when the file is a length-prefixed format (v2 or v3).
     pub new_format: bool,
+    /// True only for the v3 format: every complete entry carries a
+    /// CRC32C that `parse_sym_bytes` has verified (issue #390). Legacy
+    /// line files and v2 files parse without checksum coverage; the
+    /// writer open migrates both to v3.
+    pub crc_protected: bool,
     /// Byte length of the complete prefix: for v2, everything up to the
     /// last complete entry (a torn tail beyond it is reported by
     /// `bytes.len() - complete_len`); for the legacy format, the whole
@@ -256,10 +287,10 @@ pub(crate) struct ParsedSymFile {
     pub complete_len: usize,
 }
 
-fn invalid_sym_data(msg: &str) -> Error {
+fn invalid_sym_data(msg: impl Into<String>) -> Error {
     Error::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        msg.to_string(),
+        msg.into(),
     ))
 }
 
@@ -270,6 +301,53 @@ fn invalid_sym_data(msg: &str) -> Error {
 /// decide whether to truncate it — but invalid UTF-8 or a NUL byte in a
 /// complete entry is an error, since interning can never produce either.
 pub(crate) fn parse_sym_bytes(bytes: &[u8]) -> Result<ParsedSymFile> {
+    if bytes.starts_with(SYM_MAGIC_V3) {
+        // v3: per-entry CRC32C. An entry that ends before its CRC is a
+        // torn tail (stop, reported via `complete_len`); a complete
+        // entry with a wrong CRC is external damage — never a torn
+        // append, because the append writes correct bytes in order and
+        // a crash can only shorten the tail.
+        let mut symbols = Vec::new();
+        let mut offset = SYM_MAGIC_V3.len();
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            if remaining.len() < 4 {
+                break;
+            }
+            let len_bytes: [u8; 4] = remaining[..4].try_into().unwrap();
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            if len > remaining.len().saturating_sub(8) {
+                break;
+            }
+            let raw = &remaining[4..4 + len];
+            let stored = u32::from_le_bytes(remaining[4 + len..8 + len].try_into().unwrap());
+            let computed = sym_entry_crc(&len_bytes, raw);
+            if computed != stored {
+                return Err(invalid_sym_data(format!(
+                    "symbol dictionary `sym` entry {} CRC mismatch (recorded {stored:08x}, \
+                     computed {computed:08x} over {} payload bytes): the dictionary was \
+                     altered after the entry was written",
+                    symbols.len(),
+                    len
+                )));
+            }
+            let symbol = std::str::from_utf8(raw)
+                .map_err(|_| invalid_sym_data("symbol dictionary entry is not valid UTF-8"))?;
+            if symbol.contains('\0') {
+                return Err(invalid_sym_data(
+                    "symbol dictionary entry contains a NUL byte",
+                ));
+            }
+            symbols.push(symbol.to_string());
+            offset += 8 + len;
+        }
+        return Ok(ParsedSymFile {
+            symbols,
+            new_format: true,
+            crc_protected: true,
+            complete_len: offset,
+        });
+    }
     if bytes.starts_with(SYM_MAGIC) {
         let mut symbols = Vec::new();
         let mut offset = SYM_MAGIC.len();
@@ -296,6 +374,7 @@ pub(crate) fn parse_sym_bytes(bytes: &[u8]) -> Result<ParsedSymFile> {
         return Ok(ParsedSymFile {
             symbols,
             new_format: true,
+            crc_protected: false,
             complete_len: offset,
         });
     }
@@ -304,19 +383,27 @@ pub(crate) fn parse_sym_bytes(bytes: &[u8]) -> Result<ParsedSymFile> {
     Ok(ParsedSymFile {
         symbols: content.lines().map(|l| l.to_string()).collect(),
         new_format: false,
+        crc_protected: false,
         complete_len: bytes.len(),
     })
 }
 
-/// Whether `bytes` carry the v2 magic header.
+/// Whether `bytes` carry a length-prefixed magic header (v2 or v3).
 pub(crate) fn sym_is_new_format(bytes: &[u8]) -> bool {
-    bytes.starts_with(SYM_MAGIC)
+    bytes.starts_with(SYM_MAGIC) || bytes.starts_with(SYM_MAGIC_V3)
 }
 
-/// Write `symbols` as a complete v2 dictionary file to `sym.tmp` beside
+/// Whether `bytes` carry the v3 per-entry-CRC magic header (#390).
+pub(crate) fn sym_is_crc_format(bytes: &[u8]) -> bool {
+    bytes.starts_with(SYM_MAGIC_V3)
+}
+
+/// Write `symbols` as a complete v3 dictionary file to `sym.tmp` beside
 /// the dictionary, fsync it, rename it over `sym`, and fsync the
 /// directory. The rename is the single atomic commit point: before it
-/// the old file is untouched, after it the new file is complete.
+/// the old file is untouched, after it the new file is complete. Used
+/// to migrate both the legacy line format and the CRC-less v2 format
+/// to v3 (issue #390; indexes preserved).
 fn migrate_sym_file(root: &Path, symbols: &[String]) -> Result<()> {
     let tmp_path = root.join(SYM_TMP_NAME);
     let final_path = root.join("sym");
@@ -326,12 +413,14 @@ fn migrate_sym_file(root: &Path, symbols: &[String]) -> Result<()> {
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
-        tmp.write_all(SYM_MAGIC)?;
+        tmp.write_all(SYM_MAGIC_V3)?;
         for symbol in symbols {
             let len = u32::try_from(symbol.len())
                 .map_err(|_| Error::InvalidSymbol("symbol exceeds u32 length".to_string()))?;
-            tmp.write_all(&len.to_le_bytes())?;
+            let len_bytes = len.to_le_bytes();
+            tmp.write_all(&len_bytes)?;
             tmp.write_all(symbol.as_bytes())?;
+            tmp.write_all(&sym_entry_crc(&len_bytes, symbol.as_bytes()).to_le_bytes())?;
         }
         tmp.flush()?;
         tmp.sync_all()?;
@@ -473,11 +562,11 @@ impl SymbolDictionary {
         if path.exists() {
             let parsed = parse_sym_bytes(&fs::read(&path)?)?;
             symbols = parsed.symbols;
-            if !parsed.new_format {
+            if !parsed.crc_protected {
                 migrate_sym_file(root, &symbols)?;
             }
         } else {
-            fs::write(&path, SYM_MAGIC)?;
+            fs::write(&path, SYM_MAGIC_V3)?;
             // F-09: journal the new dictionary file's entry once,
             // at creation (per-append ordering already fsyncs the
             // dictionary before column writes that reference it).
@@ -577,8 +666,10 @@ impl SymbolDictionary {
             let len = u32::try_from(symbol.len()).map_err(|_| {
                 Error::InvalidSymbol("symbol dictionary exceeds u32 indexes".to_string())
             })?;
-            writer.write_all(&len.to_le_bytes())?;
+            let len_bytes = len.to_le_bytes();
+            writer.write_all(&len_bytes)?;
             writer.write_all(symbol.as_bytes())?;
+            writer.write_all(&sym_entry_crc(&len_bytes, symbol.as_bytes()).to_le_bytes())?;
         }
         let idx = self.shared.intern(symbol)?;
         if idx as usize == self.symbols.len() {
@@ -637,11 +728,11 @@ impl SymbolDictionary {
         if self.path.exists() {
             let parsed = parse_sym_bytes(&fs::read(&self.path)?)?;
             symbols = parsed.symbols;
-            if !parsed.new_format {
+            if !parsed.crc_protected {
                 migrate_sym_file(root, &symbols)?;
             }
         } else {
-            fs::write(&self.path, SYM_MAGIC)?;
+            fs::write(&self.path, SYM_MAGIC_V3)?;
         }
         self.symbols = symbols.clone();
         self.shared = Arc::new(SharedSymbols::from_list(&symbols));
@@ -697,6 +788,7 @@ mod tests {
         let on_disk = fs::read(root.join("sym")).expect("read sym");
         let parsed = parse_sym_bytes(&on_disk).expect("parse sym");
         assert!(parsed.new_format);
+        assert!(parsed.crc_protected, "writer file must be CRC-protected v3");
         assert_eq!(parsed.symbols, dict.symbols());
         assert_eq!(parsed.complete_len, on_disk.len());
     }
@@ -765,6 +857,73 @@ mod tests {
         let on_disk = fs::read(root.join("sym")).expect("read sym");
         let parsed = parse_sym_bytes(&on_disk).expect("parse recovered");
         assert_eq!(parsed.complete_len, on_disk.len(), "torn tail truncated");
+    }
+
+    /// Issue #390 negative-control shape: a same-length flip inside a
+    /// symbol payload (still valid UTF-8, still a complete entry) must
+    /// be refused on open, not silently trusted as a renamed symbol.
+    /// Uses only the pre-#390 public surface (open/intern/flush + raw
+    /// file bytes) so the same test fails on the base tree.
+    #[test]
+    fn flipped_symbol_byte_is_refused_on_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        {
+            let mut dict = SymbolDictionary::open(root).expect("open");
+            dict.intern("AAPL").expect("intern");
+            dict.intern("MSFT").expect("intern");
+            dict.flush().expect("flush");
+        }
+        let mut bytes = fs::read(root.join("sym")).expect("read sym");
+        let at = bytes
+            .windows(4)
+            .position(|w| w == b"AAPL")
+            .expect("AAPL payload present");
+        bytes[at] = b'@';
+        fs::write(root.join("sym"), &bytes).expect("write flipped");
+        let err = SymbolDictionary::open(root)
+            .expect_err("flipped dictionary entry must be refused on open");
+        assert!(
+            err.to_string().contains("CRC"),
+            "refusal must name the CRC mismatch: {err}"
+        );
+        // Read-only open refuses too (verify/backup paths use it).
+        assert!(
+            SymbolDictionary::open_read_only(root).is_err(),
+            "read-only open must refuse a CRC-damaged dictionary"
+        );
+    }
+
+    /// The crash window (#390): a kill mid-append can only shorten the
+    /// final entry (incomplete length/payload/CRC). Recovery truncates
+    /// it and the dictionary opens healthy with the committed prefix.
+    #[test]
+    fn torn_final_entry_crc_tail_is_truncated_on_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        {
+            let mut dict = SymbolDictionary::open(root).expect("open");
+            dict.intern("AAPL").expect("intern");
+            dict.flush().expect("flush");
+        }
+        // Append a partial entry: full length prefix, half the payload,
+        // no CRC — the shape of a crash during the append flush.
+        {
+            use std::io::Write as _;
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(root.join("sym"))
+                .expect("append torn");
+            f.write_all(&4u32.to_le_bytes()).expect("len");
+            f.write_all(b"NE").expect("partial payload");
+        }
+        let mut dict = SymbolDictionary::open(root).expect("reopen recovers");
+        assert_eq!(dict.symbols(), ["AAPL"]);
+        dict.intern("MSFT").expect("intern after recovery");
+        dict.flush().expect("flush after recovery");
+        drop(dict);
+        let dict = SymbolDictionary::open(root).expect("reopen after recovery append");
+        assert_eq!(dict.symbols(), ["AAPL", "MSFT"]);
     }
 
     #[test]

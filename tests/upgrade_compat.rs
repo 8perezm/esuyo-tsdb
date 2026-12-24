@@ -111,11 +111,13 @@ fn legacy_sym_file_migrates_and_accepts_multiline_values() {
         assert_eq!(db.symbol(SYMBOL_NULL), None);
     }
 
-    // The file on disk is now the v2 length-prefixed format.
+    // The file on disk is now the v3 length-prefixed CRC format
+    // (disk format v8, issue #390: legacy migration lands directly in
+    // the per-entry-CRC format instead of CRC-less v2).
     let bytes = fs::read(root.join("sym")).expect("read migrated sym");
     assert!(
-        bytes.starts_with(b"\xffESUYO-SYM\x02\x00"),
-        "sym migrated to v2 magic"
+        bytes.starts_with(b"\xffESUYO-SYM\x03\x00"),
+        "sym migrated to v3 CRC magic"
     );
 
     // Reopen: identical data, multi-line value round-trips.
@@ -204,7 +206,7 @@ fn current_disk_format_marker_roundtrips() {
     // into per-partition offsets+blob storage (issue #226). An
     // older binary refuses a directory written by this build (see the
     // fence test below), and this build refuses older marked dirs.
-    assert_eq!(DISK_FORMAT_VERSION, 7);
+    assert_eq!(DISK_FORMAT_VERSION, 8);
 }
 
 #[test]

@@ -95,9 +95,21 @@ pub fn parse_grouped(text: &str) -> BTreeMap<String, bool> {
     out
 }
 
-/// Read the grouped flags in `dir` (`None` when the file is absent).
-pub fn read_grouped(dir: &Path) -> Option<BTreeMap<String, bool>> {
+/// Read `.attrs` text only when it is a complete, CRC-valid rendering
+/// (`attrs_text_well_formed`, issue #390): a torn, truncated or
+/// byte-flipped `.attrs` is never trusted at open — callers fall back
+/// to recomputed/default flags, and `admin verify-data` / backups flag
+/// the file itself. Pre-trailer hand-written files are likewise
+/// distrusted (no on-disk compatibility is owed, v4.12).
+fn read_attrs_text(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(".attrs")).ok()?;
+    attrs_text_well_formed(&text).then_some(text)
+}
+
+/// Read the grouped flags in `dir` (`None` when the file is absent or
+/// not a complete CRC-valid rendering).
+pub fn read_grouped(dir: &Path) -> Option<BTreeMap<String, bool>> {
+    let text = read_attrs_text(dir)?;
     Some(parse_grouped(&text))
 }
 
@@ -159,15 +171,17 @@ pub fn parse_cluster(text: &str) -> Option<String> {
     None
 }
 
-/// Read the cluster column from `dir/.attrs`, if recorded.
+/// Read the cluster column from `dir/.attrs`, if recorded in a
+/// complete CRC-valid rendering.
 pub fn read_cluster(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(".attrs")).ok()?;
+    let text = read_attrs_text(dir)?;
     parse_cluster(&text)
 }
 
-/// Read the `.attrs` flags in `dir` (`None` when the file is absent).
+/// Read the `.attrs` flags in `dir` (`None` when the file is absent or
+/// not a complete CRC-valid rendering).
 pub fn read_attrs(dir: &Path) -> Option<BTreeMap<String, bool>> {
-    let text = std::fs::read_to_string(dir.join(".attrs")).ok()?;
+    let text = read_attrs_text(dir)?;
     Some(parse_attrs(&text))
 }
 
@@ -1032,6 +1046,34 @@ mod tests {
 
         // No temp: no-op.
         recover_attrs_tmp(p).expect("recover no-op");
+    }
+
+    /// Issue #390/#395: a same-length flip of a flag digit leaves a
+    /// stale `#end` trailer; the readers must distrust the whole file
+    /// (return `None`) instead of trusting the flipped flag — on the
+    /// base tree this returns the flipped value.
+    #[test]
+    fn flipped_attrs_flag_is_distrusted_by_readers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path();
+        let flags: BTreeMap<String, bool> = [("ts".to_string(), false)].into_iter().collect();
+        write_attrs_atomic_full(p, &flags, &BTreeMap::new(), Some("sym")).expect("write attrs");
+        assert_eq!(
+            read_attrs(p).and_then(|f| f.get("ts").copied()),
+            Some(false)
+        );
+        assert_eq!(read_cluster(p), Some("sym".to_string()));
+        let mut text = std::fs::read_to_string(p.join(".attrs")).expect("read attrs");
+        let at = text.find("sorted ts 0").expect("sorted line");
+        text.replace_range(at + 10..at + 11, "1");
+        std::fs::write(p.join(".attrs"), &text).expect("rewrite flipped attrs");
+        assert_eq!(
+            read_attrs(p),
+            None,
+            "CRC-invalid .attrs must not be trusted at open"
+        );
+        assert_eq!(read_grouped(p), None);
+        assert_eq!(read_cluster(p), None);
     }
 
     #[test]
