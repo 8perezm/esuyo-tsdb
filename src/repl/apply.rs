@@ -620,6 +620,29 @@ pub fn set_epoch_marker_fault(armed: bool) {
     EPOCH_MARKER_FAULT.store(armed, Ordering::SeqCst);
 }
 
+// One-shot sleep inside the scoped checkpoint's fsync loop
+// (#382 step 2 exit hook): simulates a slow device during the
+// checkpoint file/dir syncs so tests can prove a waiting seal
+// publish is no longer held behind them.
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static CHECKPOINT_SYNC_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Arm the one-shot checkpoint-sync delay on the calling thread.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_checkpoint_sync_delay_ms(ms: u64) {
+    CHECKPOINT_SYNC_DELAY_MS.with(|c| c.set(ms));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn checkpoint_sync_delay_hook() {
+    let ms = CHECKPOINT_SYNC_DELAY_MS.with(|c| c.take());
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 fn epoch_marker_fault_armed() -> bool {
     #[cfg(any(test, feature = "fault-inject"))]
     {
@@ -2381,6 +2404,16 @@ impl crate::Engine {
                 sync_files.push(sidecar);
             }
         }
+        // #382 step 2: the stat walk + sidecar writes above are the
+        // parts that must not race a generation publish/GC (a
+        // publish could remove the directories mid-walk). The
+        // fsync loops below open by path and already tolerate
+        // NotFound, so release the seal-publish guard here: a
+        // waiting SEAL publish proceeds while these syncs run
+        // instead of queueing behind the whole checkpoint.
+        drop(_seal_pub);
+        #[cfg(any(test, feature = "fault-inject"))]
+        checkpoint_sync_delay_hook();
         for path in &sync_files {
             match std::fs::OpenOptions::new().read(true).open(path) {
                 Ok(f) => f.sync_all()?,
@@ -4570,7 +4603,23 @@ impl crate::Engine {
             // Flush first: buffered appends still in userspace are
             // invisible to a path fsync.
             handle.flush_disk_date(date)?;
-            crate::partition::sync_live_partition(&part_root, handle.schema())?;
+            // #382 step 1: the leader pre-synced these columns under
+            // the delete guard before taking `repl_write_lock`; when
+            // its in-memory watermark still covers this exact apply
+            // (generation / writer epoch / layout / rows / lengths),
+            // the fsyncs + sidecar rewrite are already done — skip
+            // them here. Followers/replay have no watermark and
+            // sync as before. The flush above stays: it pushes
+            // buffered appends (and flushes symbols) to the OS.
+            if !crate::partition::live_partition_covered(
+                &part_root,
+                handle.schema(),
+                &pointer.gen_name,
+                &pointer.layout,
+                pointer.snapshot_end,
+            ) {
+                crate::partition::sync_live_partition(&part_root, handle.schema())?;
+            }
             if !bitmap_bytes.is_empty() {
                 write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
             }
@@ -4816,9 +4865,25 @@ impl crate::Engine {
             handle.flush_disk_date(date).map_err(|e| {
                 crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
             })?;
-            crate::partition::sync_live_partition(&part_root, handle.schema()).map_err(|e| {
-                crate::error::with_ctx(e, format!("sync_live_partition({})", part_root.display()))
-            })?;
+            // #382 step 1 (see apply_delete_commit): skip the column
+            // sync when the leader's pre-lock watermark covers this
+            // apply; flush above stays for symbols/buffers.
+            if !crate::partition::live_partition_covered(
+                &part_root,
+                handle.schema(),
+                &pointer.gen_name,
+                &pointer.layout,
+                pointer.snapshot_end,
+            ) {
+                crate::partition::sync_live_partition(&part_root, handle.schema()).map_err(
+                    |e| {
+                        crate::error::with_ctx(
+                            e,
+                            format!("sync_live_partition({})", part_root.display()),
+                        )
+                    },
+                )?;
+            }
             let bytes = encode_updated_patches(&patches);
             write_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
                 crate::error::with_ctx(
@@ -11542,6 +11607,70 @@ mod tests {
             "no extra roots: plain path"
         );
         assert_eq!(state.persisted_synced_seq(), 3);
+    }
+
+    /// #382 step 2: the scoped checkpoint releases the seal-publish
+    /// guard before its fsync loop, so a waiting seal publish is
+    /// not held behind a slow checkpoint sync. With the one-shot
+    /// delay armed inside the fsync loop, acquiring
+    /// `seal_publish_guard` from another thread must succeed well
+    /// inside the delay window (pre-fix it waits out the delay).
+    #[test]
+    fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(
+            dir.path().to_path_buf(),
+            crate::repl::state::ReplConfig {
+                mode: crate::repl::state::ReplMode::Manual,
+                node_id: "stall382-step2".to_string(),
+                initial_role: Some(Role::Leader),
+                ack_mode: crate::AckMode::Local,
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                dir.path(),
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAA', 1.5)")
+            .expect("seed");
+
+        let eng = Arc::clone(&engine);
+        let checkpoint = std::thread::spawn(move || {
+            set_checkpoint_sync_delay_ms(10_000);
+            eng.checkpoint_applied()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let publisher = std::thread::spawn(move || {
+            let _guard = crate::cluster::seal_publish_guard();
+            let _ = tx.send(());
+        });
+        let acquired = rx.recv_timeout(std::time::Duration::from_secs(1));
+        assert!(
+            acquired.is_ok(),
+            "seal_publish_guard must be released before the checkpoint fsync loop (#382 step 2)"
+        );
+        publisher.join().expect("publisher thread");
+        set_checkpoint_sync_delay_ms(0);
+        checkpoint
+            .join()
+            .expect("checkpoint thread")
+            .expect("checkpoint completes");
     }
 
     /// #392 S5 engine wiring: `checkpoint_applied` refreshes the

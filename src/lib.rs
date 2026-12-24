@@ -118,13 +118,15 @@ pub use ops::set_backup_sync_fault;
 pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
-pub use partition::{set_deferred_sync_fault, set_staging_sync_fault, set_sync_dir_fault};
+pub use partition::{
+    set_deferred_sync_fault, set_staging_sync_fault, set_sync_dir_fault, set_sync_live_delay_ms,
+};
 pub use partition::{
     verify_data_dir, verify_partition_checksums_report, ChecksumsSidecarState,
     ColumnChecksumStatus, PartitionChecksumReport, CHECKSUMS_FILE,
 };
 #[cfg(any(test, feature = "fault-inject"))]
-pub use repl::apply::set_epoch_marker_fault;
+pub use repl::apply::{set_checkpoint_sync_delay_ms, set_epoch_marker_fault};
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
     ReplState, Role, UpdateColumnPatch, UpdatePartitionCommit, Wal, WalConfig, WalSync,

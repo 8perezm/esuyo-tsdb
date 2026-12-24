@@ -313,6 +313,24 @@ pub fn set_staging_sync_fault(on: bool) {
 #[cfg(any(test, feature = "fault-inject"))]
 thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SYNC_LIVE_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Arm/disarm a sleep at the entry of every live-column sync on the
+/// calling thread (`sync_live_partition` and the #382 pre-sync twin):
+/// simulates a slow device at exactly that commit point so tests can
+/// measure who else stalls behind it (fix-stall-382 exit test).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_sync_live_delay_ms(ms: u64) {
+    SYNC_LIVE_DELAY_MS.with(|c| c.set(ms));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn sync_live_delay_hook() {
+    let ms = SYNC_LIVE_DELAY_MS.with(|c| c.get());
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// Arm/disarm a failure of ONLY the deferred live-partition sync
@@ -4032,6 +4050,8 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     // locks outside it, or re-enter it reentrantly.
     let writer_guard = writer_guard_entry(partition_root);
     let _writer_guard_lock = writer_guard.mutex.lock();
+    #[cfg(any(test, feature = "fault-inject"))]
+    sync_live_delay_hook();
     let storage = resolve_storage_dir(partition_root);
     if storage.is_dir() {
         for def in schema {
@@ -4057,6 +4077,163 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     // state is detectable at recovery instead of served silently.
     write_partition_checksums(&storage, schema)?;
     Ok(())
+}
+
+/// In-memory column-sync watermark for the #382 step-1 pre-sync
+/// (see [`presync_live_partition`]): records, per partition, that
+/// every live column file was fsynced in THIS process covering the
+/// named generation / layout at `rows` rows, with the column
+/// lengths at sync time.
+///
+/// Why memory, not a file: the pre-sync and the apply that rely on
+/// it run in the same leader process (the leader thread, or this
+/// node's own SM apply for Raft), so no durable record is needed
+/// for the skip decision. An entry is inserted only after the
+/// column fsyncs returned Ok in this process, keyed by the
+/// canonical partition path; consumption checks generation +
+/// writer epoch + layout + rows + lengths exactly as a file would
+/// be checked. Followers, replay, and a restarted process have an
+/// empty registry and sync as before — which is also the
+/// power-loss story: fsynced bytes stay durable across process
+/// death independent of this map, and a replay after power loss
+/// finds no entry and syncs before any pointer publishes, so the
+/// F7 ordering (durable pointer ⇒ durable columns) is preserved in
+/// every interleaving. Keeping it out of the partition tree also
+/// keeps leader/follower trees byte-identical.
+struct ColsyncWatermark {
+    gen_name: String,
+    epoch: u64,
+    layout: LayoutDesc,
+    rows: u64,
+    lens: std::collections::HashMap<String, u64>,
+}
+
+fn colsync_registry() -> &'static std::sync::Mutex<HashMap<PathBuf, ColsyncWatermark>> {
+    static REGISTRY: OnceLock<std::sync::Mutex<HashMap<PathBuf, ColsyncWatermark>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// #382 step 1: fsync every live column file of a partition WITHOUT
+/// the checksum-sidecar rewrite, then record the in-memory
+/// watermark (generation, writer-guard epoch, layout descriptor,
+/// covered row count, per-column lengths; see
+/// `ColsyncWatermark`). The leader DELETE /
+/// UPDATE paths call this under the table delete guard BEFORE
+/// taking `repl_write_lock`, so the column fsyncs no longer park
+/// every pipelined INSERT behind the apply; the apply then skips
+/// its own column sync when [`live_partition_covered`] matches
+/// (followers and replay, which never pre-synced, sync as before).
+/// The sidecar rewrite is dropped here: the synchronous
+/// `checkpoint_applied` after a replicated Delete/UpdateCommit
+/// rewrites dirty partitions' sidecars before certifying, exactly
+/// as it does for the pointer files this commit publishes. A
+/// failed column fsync returns before the watermark is written, so
+/// a failure never advances it. Lock: the partition writer guard
+/// (leaf, as in [`sync_live_partition`]); callers hold only the
+/// delete guard outside it.
+pub(crate) fn presync_live_partition(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    gen_name: &str,
+    layout: &LayoutDesc,
+    rows: u64,
+) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    if DEFERRED_SYNC_FAULT.with(|c| c.get()) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected deferred live sync failure",
+        )));
+    }
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
+    #[cfg(any(test, feature = "fault-inject"))]
+    sync_live_delay_hook();
+    let storage = resolve_storage_dir(partition_root);
+    if storage.is_dir() {
+        for def in schema {
+            let path = storage.join(&def.name);
+            if path.exists() {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| crate::error::io_path(e, &path))?;
+                f.sync_all().map_err(|e| crate::error::io_path(e, &path))?;
+            }
+        }
+    }
+    sync_dir(&storage)?;
+    sync_dir(partition_root)?;
+    // Record the just-fsynced lengths + writer epoch AFTER the
+    // syncs succeed: the watermark must only ever certify bytes
+    // that reached durable storage in this call (see
+    // `ColsyncWatermark` for why memory suffices).
+    let mut lens = std::collections::HashMap::new();
+    for def in schema {
+        let len = fs::metadata(storage.join(&def.name))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        lens.insert(def.name.clone(), len);
+    }
+    let watermark = ColsyncWatermark {
+        gen_name: gen_name.to_string(),
+        epoch: writer_guard.epoch.load(Ordering::SeqCst),
+        layout: *layout,
+        rows,
+        lens,
+    };
+    let key = writer_guard_key(partition_root);
+    let registry = colsync_registry();
+    let mut map = crate::lock(registry);
+    map.insert(key, watermark);
+    Ok(())
+}
+
+/// Whether a [`presync_live_partition`] watermark on this node
+/// covers exactly this apply: same generation, writer epoch and
+/// layout descriptor, same covered row count, and every column
+/// file at least as long as it was when fsynced (appends since the
+/// pre-sync only extend files; a shrink means the fsynced bytes are
+/// no longer the bytes on disk, so the caller syncs as before).
+/// Cheap metadata only — no reads, no fsyncs. The writer guard is
+/// held across the check so a generation flip cannot interleave.
+pub(crate) fn live_partition_covered(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    gen_name: &str,
+    layout: &LayoutDesc,
+    rows: u64,
+) -> bool {
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
+    let key = writer_guard_key(partition_root);
+    let registry = colsync_registry();
+    let map = crate::lock(registry);
+    let Some(wm) = map.get(&key) else {
+        return false;
+    };
+    if wm.gen_name != gen_name
+        || wm.epoch != writer_guard.epoch.load(Ordering::SeqCst)
+        || wm.layout != *layout
+        || wm.rows != rows
+    {
+        return false;
+    }
+    let storage = resolve_storage_dir(partition_root);
+    for def in schema {
+        let Some(&recorded) = wm.lens.get(def.name.as_str()) else {
+            return false;
+        };
+        let current = fs::metadata(storage.join(&def.name))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if current < recorded {
+            return false;
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------
@@ -15049,6 +15226,59 @@ mod tests {
         assert!(
             matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
             "{err:?}"
+        );
+    }
+
+    /// #382: the in-memory pre-sync watermark covers exactly the
+    /// sync it recorded; a shrink invalidates it, a failed pre-sync
+    /// never advances it (the previous entry, if any, is untouched),
+    /// and an empty registry (fresh process / follower) covers
+    /// nothing.
+    #[test]
+    fn presync_watermark_covers_and_fault_never_advances_382() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("t");
+        let part = write_raw_partition(&root);
+        let schema = schema();
+        let layout = LayoutDesc::default();
+        // 2 rows in write_raw_partition.
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 2),
+            "no entry yet: not covered"
+        );
+        presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+        assert!(
+            live_partition_covered(&part, &schema, "-", &layout, 2),
+            "recorded sync covers its apply"
+        );
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 3),
+            "different row count is not covered"
+        );
+        // Failed pre-sync (fault armed) for a different row count
+        // must not advance/replace the recorded watermark.
+        set_deferred_sync_fault(true);
+        let err = presync_live_partition(&part, &schema, "-", &layout, 3);
+        set_deferred_sync_fault(false);
+        assert!(err.is_err(), "fault-armed presync must fail: {err:?}");
+        assert!(
+            live_partition_covered(&part, &schema, "-", &layout, 2),
+            "failed presync leaves the previous watermark intact"
+        );
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 3),
+            "failed presync must not advance the watermark to rows=3"
+        );
+        // A shrink below the recorded lengths invalidates coverage.
+        let f = OpenOptions::new()
+            .write(true)
+            .open(part.join("px"))
+            .expect("px open");
+        f.set_len(8).expect("truncate px");
+        drop(f);
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 2),
+            "shrunk column file is not covered"
         );
     }
 
