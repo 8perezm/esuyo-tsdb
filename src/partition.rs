@@ -349,6 +349,7 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     {
         sync_dir_best_effort(dir);
     }
+    crate::table::record_synced_file(dir);
     Ok(())
 }
 
