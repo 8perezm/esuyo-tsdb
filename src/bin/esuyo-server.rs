@@ -1790,11 +1790,28 @@ fn main() -> ExitCode {
     // Wedge watchdog (wedge3): ticks once a second; if apply progress
     // stops while table guards are held it logs `runtime stalled`
     // with the stuck guard holders named.  No-op cost when healthy.
+    // Periodic heap trim (#335): glibc keeps freed transient peaks
+    // (seals, DELETEs, query materialisations) in anonymous RSS.
+    // A `malloc_trim(0)` every 10 s hands the free heap top back to
+    // the OS; on the #335 constant-volume harness this keeps
+    // anonymous RSS clearly below the untrimmed server at no
+    // measured throughput cost (see docs/OPERATIONS.md §5). The
+    // thread only sleeps and trims; it never touches engine state.
+    // Capping arenas with mallopt was measured too and rejected: it
+    // serialises allocation across worker threads and slowed the
+    // query paths badly in ABBA cells.
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            // SAFETY: glibc `malloc_trim(0)` on Linux; takes the
+            // allocator's own locks and frees only unused heap top.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        });
+    }
     esuyo_tsdb::rt_watchdog::spawn_watchdog();
-    // glibc arena limits (MALLOC_ARENA_MAX / mallopt) are deliberately not
-    // set here: measured caps cost too much throughput under parallel scans
-    // and 32-client INSERTs (see docs/OPERATIONS.md §5). Operators who need
-    // to trade throughput for lower RSS can still set MALLOC_ARENA_MAX.
     // Defence in depth (H-1): statement shapes are depth-bounded
     // before parsing, but planner/evaluator recursion over a
     // bounded tree still needs headroom. Tokio's default worker
