@@ -2941,7 +2941,10 @@ impl crate::Engine {
     fn write_roles_file(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
-                let parent_existed = parent.is_dir();
+                // #426: a dir left unproven by an earlier failed
+                // sync must be re-synced on retry, not trusted
+                // because it now exists.
+                let parent_existed = parent.is_dir() && !crate::partition::entry_unproven(parent);
                 create_dir_all_private(parent)?;
                 if !parent_existed {
                     // Journal the new `.roles` directory entry in
@@ -2949,7 +2952,12 @@ impl crate::Engine {
                     // can be acked (issue #418 audit).
                     if let Some(root) = parent.parent() {
                         if !root.as_os_str().is_empty() {
-                            crate::partition::sync_dir(root)?;
+                            if let Err(e) = crate::partition::sync_dir(root) {
+                                crate::partition::mark_entry_unproven(parent);
+                                let _ = std::fs::remove_dir(parent);
+                                return Err(e);
+                            }
+                            crate::partition::clear_entry_unproven(parent);
                         }
                     }
                 }

@@ -637,10 +637,18 @@ impl Wal {
         // whole WAL directory vanish while callers believed records
         // were synced.
         crate::partition::sync_dir(&dir)?;
-        if !existed {
+        // #426: a wal dir left unproven by an earlier failed parent
+        // sync in this process must be re-synced on retry, not
+        // trusted because it now exists.
+        if !existed || crate::partition::entry_unproven(&dir) {
             if let Some(parent) = dir.parent() {
                 if !parent.as_os_str().is_empty() {
-                    crate::partition::sync_dir(parent)?;
+                    if let Err(e) = crate::partition::sync_dir(parent) {
+                        crate::partition::mark_entry_unproven(&dir);
+                        let _ = fs::remove_dir(&dir);
+                        return Err(e);
+                    }
+                    crate::partition::clear_entry_unproven(&dir);
                 }
             }
         }

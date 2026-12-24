@@ -909,6 +909,36 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create the data root if needed and journal its entry (issue
+/// #426): a root left unproven by an earlier failed parent/root
+/// sync in this process is re-synced on retry instead of being
+/// trusted because it now exists; on failure it is registered
+/// unproven and removed best-effort (empty-only at this stage —
+/// nothing has been created in it yet).
+fn create_root_synced(root: &Path) -> Result<()> {
+    let created = !root.exists() || crate::partition::entry_unproven(root);
+    fs::create_dir_all(root)?;
+    if created {
+        let res = (|| -> Result<()> {
+            if let Some(parent) = root.parent() {
+                if !parent.as_os_str().is_empty() {
+                    crate::partition::sync_dir(parent)?;
+                }
+            }
+            crate::partition::sync_dir(root)
+        })();
+        match res {
+            Ok(()) => crate::partition::clear_entry_unproven(root),
+            Err(e) => {
+                crate::partition::mark_entry_unproven(root);
+                let _ = fs::remove_dir(root);
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Database {
     /// Open (creating if necessary) the database at `root`, loading the shared
     /// symbol dictionary from `<root>/sym`.
@@ -949,17 +979,7 @@ impl Database {
         // F-03: restore/refuse before creating anything (see
         // `reconcile_snapshot_root`).
         reconcile_snapshot_root(&root)?;
-        let created = !root.exists();
-        fs::create_dir_all(&root)?;
-        if created {
-            // Journal the new root's own directory entry.
-            if let Some(parent) = root.parent() {
-                if !parent.as_os_str().is_empty() {
-                    crate::partition::sync_dir(parent)?;
-                }
-            }
-            crate::partition::sync_dir(&root)?;
-        }
+        create_root_synced(&root)?;
         // Inter-process exclusion FIRST: recovery truncates files on
         // open, so it may only run under the exclusive writer lock
         // (`<root>/.lock`, std `File::try_lock`). If another process
@@ -1047,16 +1067,7 @@ impl Database {
     pub fn lock_data_dir(root: impl AsRef<Path>) -> Result<RootLockGuard> {
         let root = root.as_ref();
         reconcile_snapshot_root(root)?;
-        let created = !root.exists();
-        fs::create_dir_all(root)?;
-        if created {
-            if let Some(parent) = root.parent() {
-                if !parent.as_os_str().is_empty() {
-                    crate::partition::sync_dir(parent)?;
-                }
-            }
-            crate::partition::sync_dir(root)?;
-        }
+        create_root_synced(root)?;
         let (guard, read_only) = acquire_root_lock(root, true)?;
         if read_only {
             // Unreachable with must_exclusive=true, kept for clarity.

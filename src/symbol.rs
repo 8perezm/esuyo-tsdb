@@ -580,6 +580,13 @@ impl SymbolDictionary {
         let path = root.join("sym");
         let mut symbols = Vec::new();
         if path.exists() {
+            // #426: a `sym` file left unproven by an earlier failed
+            // creation sync in this process must be re-synced on
+            // retry, not trusted because it now exists.
+            if crate::partition::entry_unproven(&path) && !root.as_os_str().is_empty() {
+                crate::partition::sync_dir(root)?;
+                crate::partition::clear_entry_unproven(&path);
+            }
             let parsed = parse_sym_bytes(&fs::read(&path)?)?;
             symbols = parsed.symbols;
             if !parsed.crc_protected {
@@ -591,7 +598,12 @@ impl SymbolDictionary {
             // at creation (per-append ordering already fsyncs the
             // dictionary before column writes that reference it).
             if !root.as_os_str().is_empty() {
-                crate::partition::sync_dir(root)?;
+                if let Err(e) = crate::partition::sync_dir(root) {
+                    crate::partition::mark_entry_unproven(&path);
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+                crate::partition::clear_entry_unproven(&path);
             }
         }
         let shared = Arc::new(SharedSymbols::from_list(&symbols));

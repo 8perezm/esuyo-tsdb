@@ -353,30 +353,120 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Directory/file entries created by this process whose parent
+/// sync has not (yet) succeeded (issue #426): a failed parent sync
+/// must not be forgotten just because the created directory now
+/// exists. `create_dir_all_synced` (and the few other
+/// create-then-sync sites) consult this registry: an existing but
+/// registered-unproven component still gets its parent synced on
+/// the next attempt, and registration is cleared only by a
+/// successful sync. A crash clears the registry with the process;
+/// leftovers from a crashed process are empty-or-rebuilt by the
+/// callers' normal recovery (and `sync_tree_dirs`/checkpoint
+/// sweeps), never acked against without the syncs above.
+static UNPROVEN_ENTRIES: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+
+fn unproven_entries() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    UNPROVEN_ENTRIES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record that `path`'s entry in its parent is not yet proven
+/// durable (its creation sync failed). Later create-then-sync
+/// attempts for `path` must re-attempt the parent sync.
+pub(crate) fn mark_entry_unproven(path: &Path) {
+    crate::lock(unproven_entries()).insert(path.to_path_buf());
+}
+
+/// Whether `path` was left unproven by a failed creation sync in
+/// this process (see [`mark_entry_unproven`]).
+pub(crate) fn entry_unproven(path: &Path) -> bool {
+    crate::lock(unproven_entries()).contains(path)
+}
+
+/// Clear the unproven mark for `path` after its parent was synced.
+pub(crate) fn clear_entry_unproven(path: &Path) {
+    crate::lock(unproven_entries()).remove(path);
+}
+
+/// Best-effort rollback of directory components whose creation
+/// sync failed (issue #426): remove them deepest-first with
+/// `remove_dir` (never `remove_dir_all`), so a component another
+/// writer is now using — it holds files, or wins the removal
+/// race — is left untouched and the error is ignored. The
+/// remaining components stay registered unproven, so a retry
+/// re-attempts their parent syncs instead of trusting `exists()`.
+/// An empty component that a concurrent writer has only just
+/// created (no files yet) can be removed under it; that writer's
+/// next file creation then fails loudly (ENOENT) and its retry
+/// recreates the chain — no ack is issued against a missing dir.
+fn rollback_unproven(comps_deepest_first: &[PathBuf]) {
+    for comp in comps_deepest_first {
+        let _ = fs::remove_dir(comp);
+    }
+}
+
 /// `create_dir_all` plus a strict sync of the parent directory of
-/// every component it actually created (issue #418): a directory
-/// entry is power-loss durable only once its parent is fsynced, so
+/// every component it created (issue #418), and of every existing
+/// component a previous failed attempt in this process left
+/// unproven (issue #426): a directory entry is power-loss durable
+/// only once its parent is fsynced after the entry was created, so
 /// a brand-new partition directory (`<root>/<date>/<table>`, or a
 /// staging dir inside it) must journal each newly created entry —
 /// the table entry in the date dir, the date entry in the root —
 /// before any ack can rely on it. Components that already existed
-/// cost nothing (no sync), so the INSERT-into-existing-partition
-/// path pays no extra fsync. Errors propagate like [`sync_dir`].
+/// and are not registered unproven cost nothing (no sync), so the
+/// INSERT-into-existing-partition path pays no extra fsync.
+/// Errors propagate like [`sync_dir`]; on failure the components
+/// that were not yet synced are registered unproven and removed
+/// best-effort (see [`rollback_unproven`]) so a retry cannot ack
+/// rows into an unsynced leftover directory.
 pub(crate) fn create_dir_all_synced(path: &Path) -> Result<()> {
-    let mut created: Vec<PathBuf> = Vec::new();
+    // Deepest-first chain needing a parent sync: components that
+    // do not exist yet, plus existing components registered
+    // unproven by an earlier failed attempt. The walk stops at
+    // the first existing, proven component (entries above it were
+    // synced when it was proved) or at an empty parent.
+    let mut chain: Vec<PathBuf> = Vec::new();
     let mut cur = Some(path);
     while let Some(p) = cur {
-        if p.as_os_str().is_empty() || p.exists() {
+        if p.as_os_str().is_empty() {
             break;
         }
-        created.push(p.to_path_buf());
+        if p.exists() && !entry_unproven(p) {
+            break;
+        }
+        chain.push(p.to_path_buf());
         cur = p.parent();
     }
-    fs::create_dir_all(path)?;
-    for comp in &created {
-        if let Some(parent) = comp.parent() {
-            if !parent.as_os_str().is_empty() {
-                sync_dir(parent)?;
+    if let Err(e) = fs::create_dir_all(path) {
+        // Partial creation: whatever now exists of the chain is
+        // unproven (its parents were never synced).
+        for comp in &chain {
+            if comp.exists() {
+                mark_entry_unproven(comp);
+            }
+        }
+        rollback_unproven(&chain);
+        return Err(e.into());
+    }
+    // Shallowest first: an upper entry is durable before a lower
+    // sync is attempted, so a failure leaves the shallowest
+    // possible suffix unproven.
+    for (idx, comp) in chain.iter().rev().enumerate() {
+        let depth_from_deepest = chain.len() - 1 - idx;
+        let res = match comp.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => clear_entry_unproven(comp),
+            Err(e) => {
+                // This component and every deeper one are unproven.
+                for c in &chain[..=depth_from_deepest] {
+                    mark_entry_unproven(c);
+                }
+                rollback_unproven(&chain[..=depth_from_deepest]);
+                return Err(e);
             }
         }
     }

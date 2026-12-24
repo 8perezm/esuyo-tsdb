@@ -3174,7 +3174,10 @@ mod tests {
     /// the dir-sync fault armed the land must FAIL — on the pre-fix
     /// tree no parent sync was attempted at all and it succeeded,
     /// leaving acked rows in a partition a power loss could drop
-    /// wholesale. N=2 cases (fault, then clean retry).
+    /// wholesale. Issue #426: a RETRY with the fault still armed must
+    /// also fail — the failed first attempt must not leave leftover
+    /// directories a retry can ack into without syncing (rollback +
+    /// unproven registry). N=3 cases (fault, armed retry, clean).
     #[test]
     fn segment_land_new_date_syncs_parent_dirs() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3194,12 +3197,32 @@ mod tests {
             "segment land into a NEW date must sync its parent dirs; \
              a dir-sync failure must fail the land, got {res:?}"
         );
-        // Clean retry under a fresh tx lands and creates the partition.
+        // #426: the failed attempt rolled its created chain back
+        // (empty-only removal), so no unsynced leftover partition
+        // remains for a retry to ack into.
+        assert!(
+            !root.join(date.to_string()).join("trades").is_dir(),
+            "failed land must not leave the created partition dir behind"
+        );
+        // #426: retry with the fault STILL armed must fail again —
+        // it must re-attempt the parent syncs (recreating the
+        // chain), never ack rows into leftover directories.
         engine
             .tx_begin_local(7302, "trades", 1)
-            .expect("begin retry");
+            .expect("begin armed retry");
+        crate::partition::set_sync_dir_fault(true);
+        let res2 = engine.tx_land_local_chunk(7302, 0, &[tx_test_segment_chunk(date, 2)]);
+        crate::partition::set_sync_dir_fault(false);
+        assert!(
+            res2.is_err(),
+            "retry with dir-sync fault armed must re-sync parents and fail, got {res2:?}"
+        );
+        // Clean retry under a fresh tx lands and creates the partition.
         engine
-            .tx_land_local_chunk(7302, 0, &[tx_test_segment_chunk(date, 2)])
+            .tx_begin_local(7304, "trades", 1)
+            .expect("begin clean retry");
+        engine
+            .tx_land_local_chunk(7304, 0, &[tx_test_segment_chunk(date, 2)])
             .expect("clean segment land into the new date");
         assert!(
             root.join(date.to_string()).join("trades").is_dir(),
