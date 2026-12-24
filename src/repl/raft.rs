@@ -2189,6 +2189,97 @@ fn raft_snapshot_settle_bound() -> Duration {
     Duration::from_millis(raw.clamp(1_000, 600_000))
 }
 
+/// Total bound for the #433 background settle at `RaftRuntime`
+/// shutdown (tier mover stop + bg-seal/vacuum settle + detached
+/// checkpoint wait share ONE deadline). Default 120 s
+/// (`ESUYO_RAFT_SHUTDOWN_SETTLE_MS`, clamped 1 s..600 s) — the same
+/// order as the snapshot settle bound: wide headroom over a seal
+/// build, yet shutdown can never hang forever behind a stalled
+/// background job. On expiry `shutdown` fails LOUDLY (panic from the
+/// public entry point, see there), never silent success.
+fn raft_shutdown_settle_bound() -> Duration {
+    let raw = std::env::var("ESUYO_RAFT_SHUTDOWN_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120_000);
+    Duration::from_millis(raw.clamp(1_000, 600_000))
+}
+
+/// #433 shutdown settle (blocking; run via `spawn_blocking`): stop
+/// the tier mover, unregister this root from the vacuum sweep,
+/// settle bg-seal then bg-vacuum jobs for `root`, wait out the
+/// detached throttled-checkpoint worker, and re-check the bg
+/// settles — all against one shared `deadline`. Returns `Err`
+/// naming every phase that did not quiesce; the caller must not
+/// treat that as success.
+fn settle_shutdown_bg_work(
+    root: &Option<std::path::PathBuf>,
+    tier_registry: &Option<Arc<crate::tiering::TierRegistry>>,
+    state: &ReplState,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), String> {
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut failures: Vec<String> = Vec::new();
+    // Tier mover first: signal stop before settling anything else so
+    // no new MOVE pass can start file work mid-settle. A pass in
+    // flight finishes its current MOVE, then the thread exits.
+    if let Some(tiers) = tier_registry {
+        if !tiers.stop_mover_bounded(remaining()) {
+            failures.push("tier mover thread still running".to_string());
+        }
+    }
+    if let Some(root) = root {
+        // No new vacuum jobs from the periodic sweep after this.
+        crate::bg_vacuum::unregister_engine_for_root(root);
+        if !crate::bg_seal::wait_all_settled_bounded(root, remaining()) {
+            failures.push(format!(
+                "bg-seal jobs unsettled for root {}",
+                root.display()
+            ));
+        }
+        if !crate::bg_vacuum::wait_all_settled_bounded(root, remaining()) {
+            failures.push(format!(
+                "bg-vacuum jobs unsettled for root {}",
+                root.display()
+            ));
+        }
+        // Detached `esuyo-checkpoint` worker (spawned from apply):
+        // writes partition checksums + fsyncs the root; it is not
+        // tracked by ApplyTracker and can outlive its apply.
+        while state.checkpoint_in_flight() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10).min(remaining()));
+        }
+        if state.checkpoint_in_flight() {
+            failures.push("detached throttled checkpoint still running".to_string());
+        }
+        // Final re-check: the bounded waits re-gather signals, so a
+        // job scheduled during the settle is included; with the
+        // mover stopped and the sweep unregistered, nothing of this
+        // incarnation can schedule more bg work now.
+        if failures.is_empty()
+            && (!crate::bg_seal::wait_all_settled_bounded(root, remaining())
+                || !crate::bg_vacuum::wait_all_settled_bounded(root, remaining()))
+        {
+            failures.push(format!(
+                "bg work still pending for root {} at final settle check",
+                root.display()
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "root {} NOT quiescent after bounded shutdown settle; pending: {} \
+             — do not reopen this root in-process; stop at the process boundary",
+            root.as_ref()
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|| "<no-root>".to_string()),
+            failures.join("; ")
+        ))
+    }
+}
+
 type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
 
 /// Single-flight snapshot build (#281): one in-flight build cell
@@ -5112,6 +5203,20 @@ pub struct RaftRuntime {
     /// apply/install to finish after the core stops, so the root
     /// is quiescent before a new incarnation reopens it.
     apply_tracker: Arc<ApplyTracker>,
+    /// #433: this incarnation's data root, captured at start so
+    /// `shutdown` can settle process-global background work
+    /// (bg-seal / bg-vacuum jobs) registered for THIS root after
+    /// the apply drain. `None` for an in-memory engine (no root
+    /// files to quiesce).
+    root: Option<std::path::PathBuf>,
+    /// #433: the engine's tier registry, captured at start so
+    /// `shutdown` can stop its background policy mover (bounded).
+    /// Holding the registry `Arc` creates no cycle: the registry
+    /// never references the engine or this runtime.
+    tier_registry: Option<Arc<crate::tiering::TierRegistry>>,
+    /// #433: this node's repl state, for polling the detached
+    /// throttled-checkpoint worker (`esuyo-checkpoint`) at shutdown.
+    state: Arc<ReplState>,
 }
 
 /// Receiver state for one chunked snapshot transfer (snap1).
@@ -5770,6 +5875,32 @@ impl RaftRuntime {
     }
 
     pub async fn shutdown(&self) {
+        // #433: on settle-bound expiry the root may NOT be quiescent,
+        // so returning normally would be silent success on a broken
+        // drain claim. Fail loud instead: panic (fail-stop, like a
+        // Fatal storage error) after an eprintln naming the pending
+        // work. The process must exit at this boundary; an in-process
+        // caller that catches the panic has been told explicitly not
+        // to reopen the root. The bound is 120 s by default
+        // (`ESUYO_RAFT_SHUTDOWN_SETTLE_MS`), so this is a stuck-
+        // worker report, not a shutdown hang.
+        if let Err(msg) = self
+            .shutdown_with_settle_bound(raft_shutdown_settle_bound())
+            .await
+        {
+            eprintln!("esuyo-server: RaftRuntime::shutdown: {msg}");
+            panic!("RaftRuntime::shutdown: {msg}");
+        }
+    }
+
+    /// #414 drain + #433 background settle with an explicit bound.
+    /// `Err` means the bound expired with work still pending for
+    /// this runtime's root (see `shutdown` for the public contract);
+    /// retrying after the pending work settles returns `Ok`.
+    pub(crate) async fn shutdown_with_settle_bound(
+        &self,
+        bound: Duration,
+    ) -> std::result::Result<(), String> {
         // #414 drain, close FIRST: the core's SM worker can still
         // dispatch queued batches after `raft.shutdown()` returns,
         // so refuse new guarded work atomically before stopping
@@ -5789,6 +5920,29 @@ impl RaftRuntime {
         // its startup heal may cut column files in place below the
         // previous physical length.
         self.apply_tracker.wait_drained().await;
+        // #433: applies schedule background seal/vacuum publishes on
+        // PROCESS-GLOBAL workers outside ApplyTracker (the review
+        // reproduced a publish landing after shutdown returned).
+        // Close-first + drain above means no new job can be
+        // scheduled by this incarnation's applies; now stop the
+        // tier mover, unregister the vacuum sweep for this root,
+        // settle seal/vacuum jobs, and wait out the detached
+        // checkpoint worker — all bounded by ONE deadline, on a
+        // blocking thread so no async worker is parked behind it.
+        let deadline = std::time::Instant::now() + bound;
+        let root = self.root.clone();
+        let tier_registry = self.tier_registry.clone();
+        let state = Arc::clone(&self.state);
+        match tokio::task::spawn_blocking(move || {
+            settle_shutdown_bg_work(&root, &tier_registry, &state, deadline)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => Err(format!(
+                "shutdown settle task failed to join: {e}; root may not be quiescent"
+            )),
+        }
     }
 
     /// #414 drain observability: in-flight applies/installs right
@@ -7935,6 +8089,9 @@ pub async fn start_raft_node(
         snapshot_demand,
         cluster_tag,
         apply_tracker,
+        root: engine.root().map(|r| r.to_path_buf()),
+        tier_registry: engine.tier_registry(),
+        state: Arc::clone(&state),
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -9820,6 +9977,224 @@ mod tests {
         assert!(
             runtime.apply_tracker.begin().is_none(),
             "#414: begin after close must refuse"
+        );
+    }
+
+    /// #433 (review of the #414 drain): a background seal publish
+    /// scheduled by this incarnation runs on the process-global
+    /// bg-seal worker, OUTSIDE `ApplyTracker`. `shutdown` must not
+    /// return while that publish is still pending for the runtime's
+    /// root — the publish at return time must already have landed.
+    /// Adapted from the reviewer's `rev400_shutdown_leaves_bg_seal_pending_414`
+    /// probe (which observed `returned=true pub_before=0 pub_after=1`
+    /// on the pre-fix branch). N=1 held bg-seal job (fault-inject
+    /// hold at the publish point).
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The serial366 guard serializes the WHOLE test body (root-scoped
+    // hold hook + process-global seal counters), so it is held across
+    // awaits by design; no other task in this test contends for it.
+    #[allow(clippy::await_holding_lock)]
+    async fn shutdown_waits_for_bg_seal_publish_414() {
+        let _ser = crate::bg_seal::serial366_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        // Leader-role engine/state (the shared test helper opens as
+        // Replica, which rejects the CREATE/INSERT below); mirrors
+        // the reviewer's probe2 helper.
+        let rcfg_state = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: "1".to_string(),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.clone(), rcfg_state).expect("raft repl state");
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine open"),
+        );
+        engine.init_replication().expect("init replication");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1), ('2026-12-11 10:00:01', 'AAPL', 2)")
+            .expect("insert");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let bg_root = handle
+            .disk_table_clone()
+            .expect("disk table")
+            .bg_root()
+            .to_path_buf();
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), state, rcfg)
+            .await
+            .expect("raft node starts");
+        crate::bg_seal::set_hold_stream_for_root(true, Some(&bg_root));
+        crate::bg_seal::schedule_handle_at(Arc::clone(&handle), date, true, 0, None, None)
+            .expect("schedule bg seal");
+        let builds_before = crate::bg_seal::stats().builds;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while crate::bg_seal::stats().builds <= builds_before
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::bg_seal::stats().builds > builds_before,
+            "#433: bg seal build never started (N=1)"
+        );
+        assert!(
+            !crate::bg_seal::wait_for_seal(&bg_root, date, Duration::from_millis(200)),
+            "#433: seal publish should be held at the publish point"
+        );
+        let pub_before = crate::bg_seal::stats().publishes;
+        // Shutdown in a task that also samples the publish count the
+        // instant shutdown returns: on the pre-fix branch shutdown
+        // returns at once (pub count still pub_before) and the held
+        // publish lands afterwards.
+        let rt = Arc::clone(&runtime);
+        let shutdown_task = tokio::spawn(async move {
+            rt.shutdown().await;
+            crate::bg_seal::stats().publishes
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let returned_while_held = shutdown_task.is_finished();
+        crate::bg_seal::set_hold_stream_for_root(false, None);
+        let pub_at_return = tokio::time::timeout(Duration::from_secs(30), shutdown_task)
+            .await
+            .expect("#433: shutdown must return once the hold releases")
+            .expect("#433: shutdown task join");
+        eprintln!(
+            "EXP433 shutdown_bg_seal returned_while_held={returned_while_held} \
+             pub_before={pub_before} pub_at_return={pub_at_return} N=1"
+        );
+        assert!(
+            !returned_while_held,
+            "#433: shutdown returned while bg-seal publish pending (pub_before={pub_before})"
+        );
+        assert!(
+            pub_at_return > pub_before,
+            "#433: publish had not landed when shutdown returned (pub_before={pub_before} pub_at_return={pub_at_return})"
+        );
+        assert_eq!(runtime.apply_in_flight(), 0);
+        crate::bg_seal::wait_all_settled(&bg_root);
+    }
+
+    /// #433 expiry contract: if the settle bound expires with a
+    /// bg-seal publish still pending, the bounded shutdown returns
+    /// `Err` naming the pending work (the public `shutdown` turns
+    /// that into a loud panic) — never silent success, and never a
+    /// hang past the bound. N=1 held bg-seal job, 600 ms bound.
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes the whole test body, as above
+    async fn shutdown_settle_bound_expiry_is_loud_error_433() {
+        let _ser = crate::bg_seal::serial366_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        let rcfg_state = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: "1".to_string(),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.clone(), rcfg_state).expect("raft repl state");
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine open"),
+        );
+        engine.init_replication().expect("init replication");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1)")
+            .expect("insert");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let bg_root = handle
+            .disk_table_clone()
+            .expect("disk table")
+            .bg_root()
+            .to_path_buf();
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), state, rcfg)
+            .await
+            .expect("raft node starts");
+        crate::bg_seal::set_hold_stream_for_root(true, Some(&bg_root));
+        crate::bg_seal::schedule_handle_at(Arc::clone(&handle), date, true, 0, None, None)
+            .expect("schedule bg seal");
+        let builds_before = crate::bg_seal::stats().builds;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while crate::bg_seal::stats().builds <= builds_before
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::bg_seal::stats().builds > builds_before,
+            "#433: bg seal build never started (N=1)"
+        );
+        let t0 = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.shutdown_with_settle_bound(Duration::from_millis(600)),
+        )
+        .await
+        .expect("#433: bounded shutdown must not hang past its bound");
+        let elapsed = t0.elapsed();
+        crate::bg_seal::set_hold_stream_for_root(false, None);
+        crate::bg_seal::wait_all_settled(&bg_root);
+        eprintln!(
+            "EXP433 expiry elapsed_ms={} res={res:?} N=1",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "#433: shutdown exceeded its bound grossly: {elapsed:?}"
+        );
+        let msg = res.expect_err("#433: bound expiry must be an Err, not silent success");
+        assert!(
+            msg.contains("bg-seal") && msg.contains("NOT quiescent"),
+            "#433: error must name the pending bg-seal work, got: {msg}"
         );
     }
 

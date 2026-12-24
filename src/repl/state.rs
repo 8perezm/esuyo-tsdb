@@ -2206,6 +2206,17 @@ impl ReplState {
             .swap(true, std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// #433: whether a detached throttled checkpoint worker (the
+    /// `esuyo-checkpoint` thread spawned from the apply path; it
+    /// writes partition checksums and fsyncs the root) is still
+    /// running. `RaftRuntime::shutdown` polls this (bounded) after
+    /// the apply drain, since that thread is detached from the
+    /// apply that spawned it and can outlive it.
+    pub(crate) fn checkpoint_in_flight(&self) -> bool {
+        self.checkpoint_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Clear the detached-checkpoint in-flight mark (worker exit).
     pub(crate) fn clear_checkpoint_in_flight(&self) {
         self.checkpoint_in_flight
