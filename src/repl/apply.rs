@@ -4767,8 +4767,10 @@ impl crate::Engine {
             // the delete guard before taking `repl_write_lock`; when
             // its in-memory watermark still covers this exact apply
             // (generation / writer epoch / layout / rows / lengths),
-            // the fsyncs + sidecar rewrite are already done — skip
-            // them here. Followers/replay have no watermark and
+            // the fsyncs, the strict #388 sidecar verify, and the
+            // sidecar rewrite the sync below would do are already
+            // done (pre-sync performs the sync's full work) — skip
+            // it here. Followers/replay have no watermark and
             // sync as before. The flush above stays: it pushes
             // buffered appends (and flushes symbols) to the OS.
             if !crate::partition::live_partition_covered(
@@ -5027,7 +5029,9 @@ impl crate::Engine {
             })?;
             // #382 step 1 (see apply_delete_commit): skip the column
             // sync when the leader's pre-lock watermark covers this
-            // apply; flush above stays for symbols/buffers.
+            // apply (its pre-sync already did the sync's fsync /
+            // strict-sidecar work, #388 parity); flush above stays
+            // for symbols/buffers.
             if !crate::partition::live_partition_covered(
                 &part_root,
                 handle.schema(),

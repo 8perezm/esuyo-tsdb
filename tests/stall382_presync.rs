@@ -270,3 +270,139 @@ fn tier_move_during_presync_keeps_rows_382() {
         "rows durable across reopen"
     );
 }
+
+/// Storage dir of a partition root (CURRENT generation or legacy).
+fn storage_dir_of(part_root: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(text) = std::fs::read_to_string(part_root.join("CURRENT")) {
+        let name = text.trim();
+        if name.starts_with("gen-") {
+            return part_root.join(name);
+        }
+    }
+    part_root.to_path_buf()
+}
+
+/// Drive detached checkpoint claims (scratch inserts advance seqs)
+/// until the trades partition carries a `.checksums` sidecar, then
+/// settle briefly so no certification pass is mid-flight when the
+/// caller snapshots the sidecar bytes.
+fn wait_certified_sidecar(engine: &Engine, root: &std::path::Path) -> std::path::PathBuf {
+    let storage = storage_dir_of(&part_root(root));
+    let sidecar = storage.join(".checksums");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut n = 0u64;
+    while !sidecar.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "no .checksums sidecar within 60s (checkpoint never certified trades)"
+        );
+        n += 1;
+        engine
+            .execute(&format!(
+                "INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'POLL', {})",
+                424242.0 + n as f64
+            ))
+            .expect("poll insert");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    sidecar
+}
+
+fn flip_first_byte(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).expect("read column");
+    assert!(!bytes.is_empty(), "column file must be non-empty to flip");
+    bytes[0] ^= 0xFF;
+    std::fs::write(path, &bytes).expect("flip byte");
+}
+
+/// #382/#397 merge-check (sidecar alone; no manifest assertion):
+/// a DELETE over a flipped certified byte must REFUSE (as on
+/// main, where the apply-time sync's #388 verify fails) and
+/// leave the sidecar — and any manifest/pointer — unchanged.
+/// Pre-fix, the apply skipped that sync on the watermark and
+/// the DELETE returned Ok(rows_affected: 1).
+#[test]
+fn presync_delete_refuses_flipped_certified_byte_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = leader_engine(dir.path());
+    seed(&engine, 200);
+    let part = part_root(dir.path());
+    let sidecar = wait_certified_sidecar(&engine, dir.path());
+    let storage = storage_dir_of(&part);
+    let sidecar_before = std::fs::read(&sidecar).expect("sidecar before");
+    let manifest_before = std::fs::read(part.join(".manifest")).ok();
+    let deleted_before = std::fs::read(part.join(".deleted")).ok();
+
+    flip_first_byte(&storage.join("px"));
+    let res = engine.execute("DELETE FROM trades WHERE px = 3.5");
+    assert!(
+        res.is_err(),
+        "delete must refuse over a flipped certified byte, got {res:?}"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        std::fs::read(&sidecar).expect("sidecar after"),
+        sidecar_before,
+        "refused delete leaves the sidecar unchanged"
+    );
+    assert_eq!(
+        std::fs::read(part.join(".manifest")).ok(),
+        manifest_before,
+        "refused delete leaves the manifest unchanged"
+    );
+    assert_eq!(
+        std::fs::read(part.join(".deleted")).ok(),
+        deleted_before,
+        "refused delete publishes no new tombstone pointer"
+    );
+
+    // No restore-retry assertion here: the in-process memoised
+    // sidecar verdict (`partition_checksum_error`, keyed by sidecar
+    // version) keeps refusing in this process even if the byte is
+    // flipped back — identical on main. The clean-retry property
+    // is pinned at the presync layer in partition.rs
+    // (`presync_refuses_flipped_certified_byte_and_leaves_sidecar_382`).
+}
+
+/// UPDATE twin: the same flipped certified byte must refuse the
+/// UPDATE pre-marker, sidecar/manifest/`.updated` unchanged.
+#[test]
+fn presync_update_refuses_flipped_certified_byte_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = leader_engine(dir.path());
+    seed(&engine, 200);
+    let part = part_root(dir.path());
+    let sidecar = wait_certified_sidecar(&engine, dir.path());
+    let storage = storage_dir_of(&part);
+    let sidecar_before = std::fs::read(&sidecar).expect("sidecar before");
+    let manifest_before = std::fs::read(part.join(".manifest")).ok();
+    let updated_before = std::fs::read(part.join(".updated")).ok();
+
+    flip_first_byte(&storage.join("px"));
+    let res = engine.execute("UPDATE trades SET px = px + 1000 WHERE px = 3.5");
+    assert!(
+        res.is_err(),
+        "update must refuse over a flipped certified byte, got {res:?}"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        std::fs::read(&sidecar).expect("sidecar after"),
+        sidecar_before,
+        "refused update leaves the sidecar unchanged"
+    );
+    assert_eq!(
+        std::fs::read(part.join(".manifest")).ok(),
+        manifest_before,
+        "refused update leaves the manifest unchanged"
+    );
+    assert_eq!(
+        std::fs::read(part.join(".updated")).ok(),
+        updated_before,
+        "refused update publishes no new patch pointer"
+    );
+
+    // (No restore-retry assertion: see the DELETE twin — the
+    // process-lifetime memoised sidecar verdict refuses in-process
+    // on main too; clean retry is pinned at the presync layer.)
+}

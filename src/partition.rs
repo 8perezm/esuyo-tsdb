@@ -4451,24 +4451,23 @@ fn colsync_registry() -> &'static std::sync::Mutex<HashMap<PathBuf, ColsyncWater
     REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// #382 step 1: fsync every live column file of a partition WITHOUT
-/// the checksum-sidecar rewrite, then record the in-memory
-/// watermark (generation, writer-guard epoch, layout descriptor,
-/// covered row count, per-column lengths; see
-/// `ColsyncWatermark`). The leader DELETE /
-/// UPDATE paths call this under the table delete guard BEFORE
-/// taking `repl_write_lock`, so the column fsyncs no longer park
-/// every pipelined INSERT behind the apply; the apply then skips
-/// its own column sync when [`live_partition_covered`] matches
-/// (followers and replay, which never pre-synced, sync as before).
-/// The sidecar rewrite is dropped here: the synchronous
-/// `checkpoint_applied` after a replicated Delete/UpdateCommit
-/// rewrites dirty partitions' sidecars before certifying, exactly
-/// as it does for the pointer files this commit publishes. A
-/// failed column fsync returns before the watermark is written, so
-/// a failure never advances it. Lock: the partition writer guard
-/// (leaf, as in [`sync_live_partition`]); callers hold only the
-/// delete guard outside it.
+/// #382 step 1: fsync every live column file of a partition and
+/// run the strict checksum-sidecar rewrite, then record the
+/// in-memory watermark (generation, writer-guard epoch, layout
+/// descriptor, covered row count, per-column lengths; see
+/// `ColsyncWatermark`). I.e. this performs
+/// [`sync_live_partition`]'s full work — moved earlier, under
+/// the table delete guard BEFORE `repl_write_lock` — so the
+/// apply can skip its own sync when [`live_partition_covered`]
+/// matches (followers and replay, which never pre-synced, sync
+/// as before) without losing the sync's #388
+/// verify-before-re-certify refusal or its synchronous sidecar
+/// (see the inline #397 merge-check note). A failed fsync,
+/// sidecar verify, or sidecar write returns before the
+/// watermark is written, so a failure never advances it. Lock:
+/// the partition writer guard (leaf, as in
+/// [`sync_live_partition`]); callers hold only the delete guard
+/// outside it.
 pub(crate) fn presync_live_partition(
     partition_root: &Path,
     schema: &[ColumnDef],
@@ -4488,6 +4487,26 @@ pub(crate) fn presync_live_partition(
     #[cfg(any(test, feature = "fault-inject"))]
     sync_live_delay_hook();
     let storage = resolve_storage_dir(partition_root);
+    // #382/#397 merge-check fix: the apply skips
+    // `sync_live_partition` when this watermark covers it, so the
+    // pre-sync must do that sync's FULL work here — fsyncs plus
+    // the strict sidecar rewrite — or two main behaviours are
+    // lost behind the skip: (1) the #388 verify-before-re-certify
+    // refusal of a DELETE/UPDATE over a flipped certified byte
+    // (the strict write refuses prefix mismatches/shrunk/missing
+    // recorded files BEFORE publishing a new sidecar, so the old
+    // sidecar — and the 1b manifest, untouched on this path —
+    // stay byte-identical and the leader aborts pre-marker,
+    // exactly as a refused apply sync does on main); (2) the
+    // synchronous `.checksums` sidecar the apply sync writes on
+    // every node — with 1b's deferred certification the leader
+    // would otherwise lag the follower's apply-time sidecar and
+    // leader/follower trees diverge (`raft_cluster`
+    // byte-identical compares). Doing the same work here keeps
+    // it under the delete guard BEFORE `repl_write_lock`, so
+    // pipelined INSERTs still do not park behind it; appends to
+    // THIS partition wait on the writer guard as they did for
+    // the fsyncs alone.
     if storage.is_dir() {
         for def in schema {
             let path = storage.join(&def.name);
@@ -4503,6 +4522,11 @@ pub(crate) fn presync_live_partition(
     }
     sync_dir(&storage)?;
     sync_dir(partition_root)?;
+    // Strict sidecar rewrite (see above): verifies the previously
+    // certified prefix in the same streaming pass it certifies
+    // the current bytes, refusing corruption/shrinkage/missing
+    // recorded files with the old sidecar left untouched.
+    write_partition_checksums(&storage, schema)?;
     // Record the just-fsynced lengths + writer epoch AFTER the
     // syncs succeed: the watermark must only ever certify bytes
     // that reached durable storage in this call (see
@@ -15869,6 +15893,46 @@ mod tests {
             !live_partition_covered(&part, &schema, "-", &layout, 2),
             "#434 case 3: truncate-then-regrow to the recorded lengths \
              must not resurrect coverage"
+        );
+    }
+
+    /// #382/#397 merge-check (sidecar alone, no manifest involved):
+    /// a flipped certified byte must make the pre-sync refuse —
+    /// the apply-time skip of `sync_live_partition` must not
+    /// bypass main's #388 verify-before-re-certify refusal. The
+    /// sidecar stays byte-identical and no watermark is recorded;
+    /// restoring the byte lets a retry certify cleanly.
+    #[test]
+    fn presync_refuses_flipped_certified_byte_and_leaves_sidecar_382() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("t");
+        let part = write_raw_partition(&root);
+        let schema = schema();
+        let layout = LayoutDesc::default();
+        write_partition_checksums(&part, &schema).expect("seed sidecar");
+        let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read seed sidecar");
+        flip_file_byte(&part.join("px"), 0);
+        let err = presync_live_partition(&part, &schema, "-", &layout, 2)
+            .expect_err("presync must refuse over a flipped certified byte");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+            "refusal must be the #388 prefix-CRC mismatch, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after"),
+            sidecar_before,
+            "refused presync leaves the sidecar untouched"
+        );
+        assert!(
+            !live_partition_covered(&part, &schema, "-", &layout, 2),
+            "refused presync records no covering watermark"
+        );
+        // Restoring the byte (flip it back) lets the retry certify.
+        flip_file_byte(&part.join("px"), 0);
+        presync_live_partition(&part, &schema, "-", &layout, 2).expect("clean retry presync");
+        assert!(
+            live_partition_covered(&part, &schema, "-", &layout, 2),
+            "clean retry covers again"
         );
     }
 
