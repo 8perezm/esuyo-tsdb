@@ -2213,7 +2213,7 @@ impl crate::Engine {
     /// temp-file + rename + fsync, like `.views/`).
     pub(crate) fn store_user_function(&self, func: &UserFunction) -> Result<()> {
         if let Some(dir) = self.functions_dir() {
-            std::fs::create_dir_all(&dir)?;
+            crate::partition::create_dir_all_synced(&dir)?;
             let path = dir.join(Self::function_file_name(func));
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
@@ -2236,7 +2236,7 @@ impl crate::Engine {
             if legacy != path {
                 let _ = std::fs::remove_file(&legacy);
             }
-            crate::partition::sync_dir_best_effort(&dir);
+            crate::partition::sync_dir(&dir)?;
         }
         let mut functions = self.functions.write().unwrap_or_else(|p| p.into_inner());
         let slot = functions.entry(func.name.clone()).or_default();
