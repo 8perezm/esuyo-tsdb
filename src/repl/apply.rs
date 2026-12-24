@@ -2185,18 +2185,29 @@ impl crate::Engine {
             if let Some(s) = &state {
                 s.persist_state()?;
             }
-            // #397 Step 1b: the checkpoint above ran with
+            // #397 Step 1b/r2: the checkpoint above ran with
             // `blocked_before` still pinned to the delete's Begin, so
             // the manifest writer deferred certification entirely
             // (rows on disk may include the delete's overlays beyond
             // the capped lsn — certifying them at the cap would
-            // poison the Step 1c cut). Now that the staging anchor is
-            // released, checkpoint again: the skipped partitions kept
-            // their saved stamps, so this pass certifies exactly them
-            // at the unblocked applied seq. The CRC pass runs once
-            // (the blocked pass skipped before capture); the extra
-            // cost is one stat-diff walk on the DELETE path.
-            self.checkpoint_applied()?;
+            // poison the Step 1c cut). Round 1 re-checkpointed
+            // synchronously here; the review measured DELETE latency
+            // +51%..+73% for that second full checkpoint under
+            // `repl_write_lock` (#382), and a forced per-delete
+            // detached worker still measured +19% (worker CPU
+            // contention). Instead, take the NORMAL throttled claim
+            // here: `maybe_checkpoint_applied_locked` spawns the
+            // detached worker only when the usual progress/interval
+            // gates fire (at most ~1 run per interval during a
+            // delete loop), and the skipped partitions kept their
+            // saved stamps so certification is deferred to the next
+            // checkpoint, never lost. Paths with no post-apply claim
+            // (direct `apply_log_record` followers) certify at their
+            // next synchronous checkpoint. The synchronous
+            // durability of the delete itself is unchanged: the
+            // checkpoint above synced the files and `persist_state`
+            // just journaled the unblocked pair.
+            self.maybe_checkpoint_applied_locked();
         }
         // heal-marker lifecycle: rewrite records
         // (vacuum/seal/compress/close) expire the partition's
@@ -2641,10 +2652,15 @@ impl crate::Engine {
                     return;
                 }
                 // Test-only pause between sampling and certifying
-                // (see `set_checkpoint_pause_hook`): records applied
-                // while paused must NOT be certified by this worker.
-                // Placed after the epoch gate so a parked test worker
-                // is immune to the process-global fault flag.
+                // (see `set_checkpoint_pause_hook`). Records applied
+                // while paused are NOT covered by this worker's
+                // `mark_synced_to(upto)` below; a manifest captured
+                // after release may still reflect them, because the
+                // writer takes its effective lsn from the lock
+                // sample at capture (#431), never from `cand` here —
+                // and publishes only after fsyncing the captured
+                // files. Placed after the epoch gate so a parked test
+                // worker is immune to the process-global fault flag.
                 #[cfg(any(test, feature = "fault-inject"))]
                 run_checkpoint_pause_hook(&root);
                 if let Ok(sym) = crate::manifest_writer::sample_sym_watermark(&root) {
@@ -12095,6 +12111,112 @@ mod tests {
         );
     }
 
+    /// #431 (reviewer repro, round 2): a manifest must never certify
+    /// rows from records beyond its recorded `lsn`. The detached
+    /// checkpoint worker samples its candidate, parks at the pause
+    /// hook, and a concurrent INSERT lands before capture. Pre-fix
+    /// the writer capped the manifest at the stale pre-lock
+    /// candidate while capturing the new row (`rows=3 lsn=2`).
+    /// Post-fix the effective lsn comes from the lock sample taken
+    /// in the same hold as the capture, so `rows=3` implies
+    /// `lsn >= applied_after`. N=1 deterministic case.
+    #[test]
+    fn manifest_never_certifies_rows_beyond_lsn_431() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = Arc::new(
+            ReplState::new(
+                root.clone(),
+                crate::repl::state::ReplConfig {
+                    mode: crate::repl::state::ReplMode::Manual,
+                    node_id: "lsn-431".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state"),
+        );
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5), ('2026-12-11T10:01:00', 2.5)")
+            .expect("insert 2");
+        let applied_before = state.applied_seq_now();
+
+        let (sampled_tx, sampled_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        set_checkpoint_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let _ = sampled_tx.send(());
+                let _ = release_rx.recv();
+            }),
+        );
+        // Byte-bound claim bypasses the progress/interval gates.
+        state.record_checkpoint_dirty_bytes(64 * 1024 * 1024);
+        engine.maybe_checkpoint_applied();
+        sampled_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("detached worker parked after candidate sample");
+
+        // A concurrent INSERT lands AFTER the candidate was sampled.
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11T10:02:00', 3.5)")
+            .expect("insert 3 during checkpoint");
+        let applied_after = state.applied_seq_now();
+        assert!(applied_after > applied_before, "applied advanced");
+
+        release_tx.send(()).expect("release worker");
+
+        let part = root.join("2026.12.11").join("trades");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let manifest = loop {
+            if let Ok(Some(m)) = crate::manifest::PartitionManifest::read_from(&part) {
+                break m;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no manifest published within 60s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        eprintln!(
+            "431 manifest rows={} lsn={} applied_before={applied_before} applied_after={applied_after} N=1",
+            manifest.rows, manifest.lsn
+        );
+        assert!(
+            !(manifest.rows == 3 && manifest.lsn < applied_after),
+            "MANIFEST CERTIFIES ROWS BEYOND ITS LSN: rows={} lsn={} (insert 3 at seq {})",
+            manifest.rows,
+            manifest.lsn,
+            applied_after
+        );
+        assert_eq!(
+            manifest.rows, 3,
+            "capture after release must see all three rows"
+        );
+        assert!(
+            manifest.lsn >= applied_after,
+            "manifest lsn {} must cover the last captured record {}",
+            manifest.lsn,
+            applied_after
+        );
+    }
+
     /// W3/syncfs regression (finance1, kept through the merge): a
     /// claimed periodic checkpoint must not run the filesystem sync
     /// on the writer thread. The merged worker runs detached,
@@ -13056,11 +13178,56 @@ mod tests {
             });
             (text, stamp)
         };
+        // `#397 round-2 oracle change:` certification of a delete
+        // is no longer synchronous. Round 2 removed the second
+        // synchronous checkpoint under `repl_write_lock` (the
+        // review measured DELETE latency +51%..+73% for it, #382);
+        // the delete's synchronous checkpoint now defers
+        // manifest/sidecar certification (`blocked_before` still
+        // pinned) and the detached checkpoint worker certifies at
+        // its next claim. So drive that worker explicitly (the
+        // 64 MiB byte-bound claim bypasses the progress/interval
+        // gates — same forcing as the #431 test) and poll for its
+        // published state instead of asserting it at DELETE
+        // return. The scoped property under test is unchanged:
+        // dirty t1 re-certified, clean t2 sidecar untouched. The
+        // detached sweep publishes both partitions' manifests,
+        // but `ensure_sidecar` leaves an unchanged sidecar's
+        // bytes — and therefore its stamp — in place, so the t2
+        // stamp assertions below still prove scoping in effect.
+        let drive_checkpoint_until = |cond: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if cond() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "detached checkpoint worker did not certify within 60s"
+                );
+                if !state.checkpoint_in_flight_for_test() {
+                    state.record_checkpoint_dirty_bytes(64 * 1024 * 1024);
+                    engine.maybe_checkpoint_applied();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // Drain any still-running sweep before stamps are
+            // read, so a late publish cannot move a stamp after
+            // it was sampled.
+            while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
         // Baseline: a positional delete on t2 certifies both
-        // partitions' then-current state.
+        // partitions' then-current state (via the detached worker).
         engine
             .execute("DELETE FROM t2 WHERE id = 2")
             .expect("baseline delete t2");
+        drive_checkpoint_until(&|| {
+            let (t1, _) = sidecar("t1");
+            let (t2, _) = sidecar("t2");
+            !t1.is_empty() && !t2.is_empty()
+        });
         let (t1_before, t1_stamp_before) = sidecar("t1");
         let (t2_before, t2_stamp_before) = sidecar("t2");
         assert!(
@@ -13088,30 +13255,65 @@ mod tests {
             engine.peek_delete_staging(txid).is_none(),
             "marker staging must finish synchronously at its checkpoint (no deferral)"
         );
+        // The synced floor is still synchronous (the delete's own
+        // checkpoint synced the files); only certification of the
+        // manifest/sidecar pair is deferred to the worker.
         assert_eq!(
             synced_field(&root),
             seq,
             "synced floor must cover the delete"
         );
+        // Round-2: drive the deferred certification to completion.
+        drive_checkpoint_until(&|| {
+            let (_, stamp) = sidecar("t1");
+            if stamp.is_some() && stamp != t1_stamp_before {
+                return true;
+            }
+            // Fallback for a byte-identical sidecar (see below):
+            // t1's manifest lsn covering the delete marker's seq
+            // proves a post-delete checkpoint certified t1.
+            let part = root.join("2026.12.11").join("t1");
+            matches!(
+                crate::manifest::PartitionManifest::read_from(&part),
+                Ok(Some(m)) if m.lsn >= seq
+            )
+        });
         let (t1_after, t1_stamp_after) = sidecar("t1");
         let (t2_after, t2_stamp_after) = sidecar("t2");
-        // t1's sidecar must be REWRITTEN (stamp moves). Its
-        // content may legitimately be byte-identical: a positional
-        // delete can leave column bytes unchanged (tombstone-free
-        // size-stable rewrite), so only the stamp proves the
-        // rewrite happened.
+        // t1 must be RE-certified by a checkpoint covering the
+        // delete. Normally its sidecar is rewritten (stamp
+        // moves); but `ensure_sidecar` leaves a byte-identical
+        // sidecar untouched (a positional delete can leave
+        // column bytes unchanged), in which case t1's manifest
+        // lsn advancing past the marker is the certification
+        // proof. Either signal alone would also pass spuriously
+        // only if a post-delete checkpoint ran — which is the
+        // property under test.
         let _ = t1_before;
         let _ = &t1_after;
-        assert_ne!(
-            t1_stamp_after, t1_stamp_before,
-            "t1 sidecar must be rewritten (stamp must move)"
+        let t1_manifest =
+            crate::manifest::PartitionManifest::read_from(&root.join("2026.12.11").join("t1"))
+                .expect("read t1 manifest after delete")
+                .expect("t1 manifest must exist after delete checkpoint");
+        assert!(
+            t1_stamp_after != t1_stamp_before || t1_manifest.lsn >= seq,
+            "t1 must be re-certified covering the delete (stamp {:?} -> {:?}, manifest lsn {} < seq {})",
+            t1_stamp_before,
+            t1_stamp_after,
+            t1_manifest.lsn,
+            seq
         );
         assert_eq!(t2_after, t2_before, "t2 sidecar content must be untouched");
         assert_eq!(
             t2_stamp_after, t2_stamp_before,
             "t2 sidecar must NOT be rewritten by a t1-only checkpoint (scoped checkpoint)"
         );
-        eprintln!("332r4: N=2 partitions examined (t1 rewritten, t2 untouched)");
+        eprintln!(
+            "332r4: N=2 partitions examined (t1 rewritten, t2 untouched; t1 manifest lsn={}, t1 stamp moved={}, t2 stamp moved={})",
+            t1_manifest.lsn,
+            t1_stamp_after != t1_stamp_before,
+            t2_stamp_after != t2_stamp_before
+        );
     }
 
     /// #332 round 5: the scoped checkpoint must detect a file

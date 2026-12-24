@@ -138,14 +138,18 @@ pub(crate) fn sample_sym_watermark(hot_root: &Path) -> Result<SymWatermark> {
     })
 }
 
-/// Consistent `(applied, blocked_before, pending-seal cap, replaying)`
-/// sample taken under the repl write lock (see the module docs).
+/// Consistent `(applied, blocked_before, pending-seal cap,
+/// replaying, term)` sample taken under the repl write lock (see
+/// the module docs). The certification ceiling is taken from THIS
+/// sample — taken in the same lock hold as the row capture — never
+/// from a caller candidate sampled before the lock (#431).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LockSample {
     pub applied: u64,
     pub blocked_before: u64,
     pub pending_cap: Option<u64>,
     pub replaying: bool,
+    pub term: u64,
 }
 
 /// Build a [`LockSample`] from a replication state (called only
@@ -156,24 +160,34 @@ pub(crate) fn lock_sample_of(state: &crate::repl::ReplState) -> LockSample {
         blocked_before: state.blocked_before_seq(),
         pending_cap: state.pending_seal_cap(),
         replaying: state.replay_in_progress(),
+        term: state.term(),
     }
 }
 
 /// One partition certification request. `lsn`/`has_pending_seal` are
 /// computed by the caller (the engine samples `durable(g)` and the
-/// pending-seal clamp as the round candidate, §5.1 step 2 / rule 5);
-/// the writer re-samples under the write lock at capture and only
-/// ever certifies at or below the sampled candidate. Without a
-/// write lock (and its sample) no certification is possible — the
-/// rows-at-`lsn` proof needs the lock — so such requests skip.
+/// pending-seal clamp as the round candidate, §5.1 step 2 / rule 5)
+/// and drive `certify_all`'s dirty-skip only. The EFFECTIVE lsn is
+/// taken from the lock sample at capture (`sample1`), in the same
+/// write-lock hold as the row capture (#431): capping at the
+/// pre-lock candidate certified rows from records beyond the
+/// recorded lsn when an append landed between candidate sampling
+/// and capture. Without a write lock (and its sample) no
+/// certification is possible — the rows-at-`lsn` proof needs the
+/// lock — so such requests skip.
 pub(crate) struct CertifyRequest<'a> {
     /// Data root holding the hot `sym` dictionary and `.repl_state`.
     pub hot_root: &'a Path,
     /// `<root>/<date>/<table>` (hot-local or tier-resident).
     pub part_root: &'a Path,
     /// Candidate manifest `lsn` (already capped by the caller).
+    /// Round hint only (#431): the effective lsn is taken from the
+    /// lock sample at capture; retained so callers thread one
+    /// candidate through `certify_all`'s dirty-skip and the request.
+    #[allow(dead_code)]
     pub lsn: u64,
     /// Term of the record at `lsn` (Raft term, or the node term).
+    #[allow(dead_code)]
     pub lsn_term: u64,
     /// Catalog table id for the partition's table name (`0` = derive
     /// from `.schema` `#table`, else the stable name hash).
@@ -657,7 +671,12 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
     // ---- Phase 1 (under write lock + writer guard): sample, capture.
     // The write lock makes applied/blocked/pending/replay consistent
     // with the captured rows (apply holds it across append +
-    // applied-advance). Effective lsn never exceeds the sample.
+    // applied-advance). The effective lsn is taken from THIS sample
+    // (#431): the caller's pre-lock candidate (`req.lsn`) may lag
+    // records whose rows the capture below already sees, and
+    // certifying those rows at the stale candidate recorded rows
+    // beyond the manifest lsn. `req.lsn` remains only the dirty-skip
+    // hint for `certify_all`.
     let _write_guard = write_lock.lock();
     let sample1 = (req.sample)();
     if sample1.replaying {
@@ -671,10 +690,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
             sample1.blocked_before
         )));
     }
-    let eff_lsn = req
-        .lsn
-        .min(sample1.applied)
-        .min(sample1.pending_cap.unwrap_or(u64::MAX));
+    let eff_lsn = sample1.applied.min(sample1.pending_cap.unwrap_or(u64::MAX));
     let (mut cap, prev_manifest, sidecar_recorded) = {
         let _guard = entry.mutex.lock();
         let cap = match capture(req.part_root) {
@@ -879,7 +895,10 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
         disk_format: DISK_FORMAT_VERSION,
         date: cap.date,
         lsn: eff_lsn,
-        lsn_term: req.lsn_term,
+        // Term from the same lock sample as `eff_lsn` (#431): the
+        // pair must describe the capture instant, not the caller's
+        // earlier candidate sample.
+        lsn_term: sample1.term,
         state: ManifestState::Live,
         generation: cap.generation.clone(),
         schema_version: cap.schema_version,
@@ -956,6 +975,12 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
         }
     }
     sync_file(&req.hot_root.join("sym"))?;
+    // #397 r2 F5: the hot root directory itself must be synced
+    // before the manifest rename certifies the dictionary entry
+    // (§5.1 step 3: fsync the hot root holding the dictionary).
+    // `sym` is usually created long before the first manifest, but
+    // the ordering rule is unconditional.
+    sync_dir(req.hot_root)?;
     sync_dir(&cap.storage)?;
     sync_dir(req.part_root)?;
 

@@ -36,24 +36,26 @@ fn open(root: &Path) -> (Arc<Engine>, Arc<ReplState>) {
     (Arc::new(engine), state)
 }
 
-fn find_manifest(root: &Path) -> Option<PathBuf> {
-    fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
-        if depth > 4 {
+/// Poll for the detached checkpoint worker's manifest (round-2
+/// deferred certification, see Case 1). Each iteration also writes
+/// one scratch row: the throttled checkpoint claim needs ≥1024 seqs
+/// of progress (or the 64 MiB byte bound), and a write is what
+/// drives `maybe_checkpoint_applied` on the leader path.
+fn wait_manifest(engine: &Engine, root: &Path, secs: u64) -> Option<PathBuf> {
+    // Poll the trades partition specifically (scratch has its own
+    // manifest once checkpointed).
+    let trades_manifest = root.join("2026.12.11").join("trades").join(".manifest");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if trades_manifest.is_file() {
+            return Some(trades_manifest.clone());
+        }
+        if std::time::Instant::now() >= deadline {
             return None;
         }
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(found) = walk(&path, depth + 1) {
-                    return Some(found);
-                }
-            } else if entry.file_name() == ".manifest" {
-                return Some(path);
-            }
-        }
-        None
+        let _ = engine.execute("INSERT INTO scratch VALUES ('2026-12-11T10:00:00', 1.0)");
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    walk(root, 0)
 }
 
 fn storage_dir(part_root: &Path) -> PathBuf {
@@ -70,7 +72,7 @@ fn storage_dir(part_root: &Path) -> PathBuf {
 fn checkpoint_writes_manifest_matching_disk_and_advances() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
-    let (engine, state) = open(&root);
+    let (engine, _state) = open(&root);
 
     engine
         .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, tag TEXT)")
@@ -83,15 +85,25 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
              ('2026-12-11T10:02:00','CCC',3.5,'zzz')",
         )
         .expect("insert 3");
+    engine
+        .execute("CREATE TABLE scratch (ts TIMESTAMP, px DOUBLE)")
+        .expect("create scratch (checkpoint-claim driver)");
 
-    // Case 1: a DELETE-triggered synchronous checkpoint certifies.
+    // Case 1: a DELETE-triggered checkpoint certifies.
     // (Oracle change recorded in the Step 1b report: before Step 1b
     // the checkpoint's durable record was only the `.checksums`
     // sidecar; the manifest is now the certification record.)
+    // Round-2 oracle change: certification after a chunked DELETE is
+    // deferred to the detached checkpoint worker (the synchronous
+    // second checkpoint under `repl_write_lock` cost +51%..+73%
+    // DELETE latency, review F2) — so poll instead of asserting
+    // synchronously. The delete's own synchronous checkpoint still
+    // syncs the files and journals the unblocked pair.
     engine
         .execute("DELETE FROM trades WHERE px = 2.5")
         .expect("delete triggers checkpoint");
-    let manifest_path = find_manifest(&root).expect("checkpoint must write a .manifest (Step 1b)");
+    let manifest_path = wait_manifest(&engine, &root, 30);
+    let manifest_path = manifest_path.expect("checkpoint must write a .manifest (Step 1b)");
     let part_root = manifest_path.parent().expect("part root").to_path_buf();
     let manifest = PartitionManifest::read_from(&part_root)
         .expect("manifest parses")
@@ -169,20 +181,41 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
     engine
         .execute("DELETE FROM trades WHERE px = 1.5")
         .expect("delete triggers second checkpoint");
-    let manifest2 = PartitionManifest::read_from(&part_root)
-        .expect("read manifest 2")
-        .expect("manifest present");
+    // Round-2: certification is deferred to the detached worker —
+    // poll (driving checkpoint claims with scratch writes) for the
+    // advanced manifest.
+    let manifest2 = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let m = PartitionManifest::read_from(&part_root)
+                .expect("read manifest 2")
+                .expect("manifest present");
+            if m.lsn > first_lsn {
+                break m;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "manifest lsn did not advance within 30s (stuck at {})",
+                m.lsn
+            );
+            let _ = engine.execute("INSERT INTO scratch VALUES ('2026-12-11T10:00:00', 1.0)");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
     assert_eq!(manifest2.rows, 4);
     assert!(
         manifest2.lsn > first_lsn,
         "manifest lsn advanced {first_lsn} -> {}",
         manifest2.lsn
     );
-    let _ = state;
 
     // Case 3 (negative control): flip a certified byte; the next
-    // checkpoint-triggering write must refuse and leave the
-    // published manifest byte-identical.
+    // DELETE must refuse (apply-time checksum verification / strict
+    // checkpoint prefix-CRC) and leave the published manifest
+    // byte-identical. (Round-2 note: the refusal here is at apply,
+    // before any deferred certification gets a chance to run — the
+    // async worker is best-effort and would likewise skip this
+    // partition rather than overwrite the manifest.)
     let manifest_bytes_before = std::fs::read(&manifest_path).expect("manifest bytes before");
     let px_path = storage.join("px");
     let mut px = std::fs::read(&px_path).expect("read px");
@@ -191,8 +224,11 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
     let res = engine.execute("DELETE FROM trades WHERE px = 3.5");
     assert!(
         res.is_err(),
-        "checkpoint must refuse to re-certify a flipped certified byte, got {res:?}"
+        "delete must refuse to proceed over a flipped certified byte, got {res:?}"
     );
+    // Settle: give any detached worker ample time to make (and
+    // refuse) a certification attempt on this tiny tree.
+    std::thread::sleep(std::time::Duration::from_secs(1));
     assert_eq!(
         std::fs::read(&manifest_path).expect("manifest bytes after"),
         manifest_bytes_before,
