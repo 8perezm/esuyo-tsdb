@@ -1948,6 +1948,15 @@ fn backup_staging_marker_matches(staging: &Path, dest: &Path, pid: u64) -> bool 
     pid_ok && dest_ok
 }
 
+/// Map a `crate::Error` from a strict directory sync (issue #418)
+/// onto `OpsError` (directory syncs fail with `Error::Io`).
+fn partition_io(e: crate::Error) -> OpsError {
+    match e {
+        crate::Error::Io(i) => OpsError::Io(i),
+        other => OpsError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
 /// Publish a verified staging tree onto `dest` with one rename.
 /// The caller holds the destination lock and has already verified
 /// the staging tree (manifest fsynced inside it). Precondition
@@ -1989,9 +1998,15 @@ fn publish_backup_staging(staging: &Path, dest: &Path) -> OpsResult<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(OpsError::Io(e)),
     }
+    // Issue #418 audit: journal every directory entry in the
+    // verified staging tree before the publish rename, and journal
+    // the published name strictly after it — a "successful" backup
+    // whose tree entries were never fsynced could lose whole date
+    // directories on power loss.
+    crate::partition::sync_tree_dirs(staging).map_err(partition_io)?;
     fs::rename(staging, dest)?;
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        crate::partition::sync_dir_best_effort(parent);
+        crate::partition::sync_dir(parent).map_err(partition_io)?;
     }
     Ok(())
 }
@@ -5200,6 +5215,17 @@ fn restore_backup_inner(
         // already requires the operator to opt into a marked backup.
         if !allow_corrupt {
             verify_restored_tree_clean(dest)?;
+        }
+        // Issue #418 audit: the copied tree's directory entries were
+        // never journaled — a power loss after a successful restore
+        // could drop whole date directories. Sync every directory
+        // deepest-first (and the destination's own entry when this
+        // restore created it) before reporting success.
+        crate::partition::sync_tree_dirs(dest).map_err(partition_io)?;
+        if !dest_existed {
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::partition::sync_dir(parent).map_err(partition_io)?;
+            }
         }
         Ok(())
     })();

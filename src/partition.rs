@@ -353,6 +353,64 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `create_dir_all` plus a strict sync of the parent directory of
+/// every component it actually created (issue #418): a directory
+/// entry is power-loss durable only once its parent is fsynced, so
+/// a brand-new partition directory (`<root>/<date>/<table>`, or a
+/// staging dir inside it) must journal each newly created entry —
+/// the table entry in the date dir, the date entry in the root —
+/// before any ack can rely on it. Components that already existed
+/// cost nothing (no sync), so the INSERT-into-existing-partition
+/// path pays no extra fsync. Errors propagate like [`sync_dir`].
+pub(crate) fn create_dir_all_synced(path: &Path) -> Result<()> {
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        created.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    fs::create_dir_all(path)?;
+    for comp in &created {
+        if let Some(parent) = comp.parent() {
+            if !parent.as_os_str().is_empty() {
+                sync_dir(parent)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fsync every directory in the tree at `root`, deepest first, so
+/// every directory entry created while building the tree (offline
+/// restore / backup staging) is journaled before the tree is
+/// published or reported complete. A missing root is a no-op.
+pub(crate) fn sync_tree_dirs(root: &Path) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        out.push(dir.to_path_buf());
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out)?;
+            }
+        }
+        Ok(())
+    }
+    visit(root, &mut dirs)?;
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for d in &dirs {
+        sync_dir(d)?;
+    }
+    Ok(())
+}
+
 /// Fsync one staging column file for `publish_new_partition`
 /// (fault-injectable in tests).
 fn staging_sync_all(f: &File) -> Result<()> {
@@ -7313,7 +7371,7 @@ pub(crate) fn merge_segment_into_live(
             }
         }
         if zero_ok {
-            fs::create_dir_all(&storage)?;
+            create_dir_all_synced(&storage)?;
             for def in schema {
                 let seg = partition_root.join(seg_file_name(txid, &def.name));
                 if seg.exists() {
@@ -7394,7 +7452,7 @@ pub(crate) fn merge_segment_into_live(
     // Overwrite-in-place at `[start_row, end)`: no truncate pass
     // (and its per-file syncs) under the commit lock, and a redo
     // preserves any post-publish INSERT tail beyond `end`.
-    fs::create_dir_all(&storage)?;
+    create_dir_all_synced(&storage)?;
     let mut buf = vec![0u8; 1024 * 1024];
     for def in schema {
         let seg_path = partition_root.join(seg_file_name(txid, &def.name));

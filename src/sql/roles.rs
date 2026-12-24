@@ -2941,7 +2941,18 @@ impl crate::Engine {
     fn write_roles_file(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
+                let parent_existed = parent.is_dir();
                 create_dir_all_private(parent)?;
+                if !parent_existed {
+                    // Journal the new `.roles` directory entry in
+                    // the data root before the file rename below
+                    // can be acked (issue #418 audit).
+                    if let Some(root) = parent.parent() {
+                        if !root.as_os_str().is_empty() {
+                            crate::partition::sync_dir(root)?;
+                        }
+                    }
+                }
             }
             let mut tmp_os = path.as_os_str().to_owned();
             tmp_os.push(".tmp");
@@ -2970,7 +2981,7 @@ impl crate::Engine {
             }
             std::fs::rename(&tmp, &path)?;
             if let Some(parent) = path.parent() {
-                crate::partition::sync_dir_best_effort(parent);
+                crate::partition::sync_dir(parent)?;
             }
         }
         Ok(())
