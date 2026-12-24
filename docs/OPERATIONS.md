@@ -1254,32 +1254,32 @@ silently skipped.
 
 ## 5. Allocator / RSS tuning
 
-`esuyo-server` does **not** set a glibc arena limit by default.
 Arena retention is real: glibc keeps a heap of freed pages per
 concurrently allocating thread, so anonymous RSS can stay well
-above the live working set after a peak. Column-file pages are
-file-backed (mmap), count in RSS but are reclaimable, and are not
-part of this effect.
+above the live working set after a peak — in constant-volume
+tests most of the post-seal anonymous growth was free pages
+stranded in arenas while live data stayed flat. To counter that,
+`esuyo-server` and `esuyo-gateway` run a small housekeeping thread
+on Linux that calls `malloc_trim(0)` every 10 seconds, handing the
+free heap top back to the OS; in those tests the trimmed server sat
+below the untrimmed one in anonymous RSS. This lowers the retained
+level only: anonymous RSS can still grow under a steady load, so keep
+monitoring it. Column-file
+pages are file-backed (mmap), count in RSS but are reclaimable,
+and are not part of this effect.
 
-A cap is **not applied** because it costs throughput where it
-matters: with few arenas, allocation serialises across the many
-concurrently running client/insert threads, and parallel scan
-shapes suffer most. Capping is therefore an operator trade-off
-(lower RSS, lower peak throughput), not a free win; measure it
-against your own workload before adopting it.
-
-**Operator override.** `MALLOC_ARENA_MAX` is still honoured natively
-by glibc, so an operator who prefers lower RSS over peak throughput
-can opt in, e.g.:
+Capping arenas (for example `MALLOC_ARENA_MAX=2`) also lowers
+retained RSS, but it serialises allocation across the many
+concurrently running threads: in speed tests the
+capped build was far slower on the query paths, so no cap is
+applied by default. Operators on allocation-light workloads may
+still set it:
 
 ```sh template
 MALLOC_ARENA_MAX=2   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # lowest RSS, highest allocation contention
 MALLOC_ARENA_MAX=8   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # intermediate
-MALLOC_ARENA_MAX=0   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # glibc default/unlimited (the shipped behaviour)
+MALLOC_ARENA_MAX=0   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # glibc default/unlimited arenas
 ```
-
-`malloc_trim(0)` reclaims only a small part of the retained heap and
-is not a substitute for the cap.
 
 **Operator memory ceilings.** `--query-memory-limit-bytes` and
 `--result-memory-limit-bytes` set per-session safety ceilings, not
