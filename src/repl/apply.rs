@@ -2269,6 +2269,27 @@ impl crate::Engine {
                 }
             }
         }
+        // #332 send-back (leader decision): a recorded file that
+        // VANISHED from an otherwise unchanged partition must also
+        // mark its partition dirty. Rewriting that partition's
+        // sidecar surfaces main's #388 refusal ("column file
+        // recorded in .checksums … is missing — refusing to
+        // re-certify its absence") instead of silently certifying
+        // around the hole; the error propagates, stamps are
+        // restored by the caller and the watermark does not
+        // advance. Partitions dropped wholesale are unaffected:
+        // `write_partition_checksums_at` returns None when the
+        // partition/schema is gone. Old-generation files deleted
+        // by a publish GC also land here; their partition's live
+        // sidecar rewrite verifies clean against the live files.
+        for p in &deleted {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let mut comps = rel.components();
+                if let (Some(d), Some(t)) = (comps.next(), comps.next()) {
+                    dirty_parts.insert(root.join(d.as_os_str()).join(t.as_os_str()));
+                }
+            }
+        }
         let mut sync_files: Vec<std::path::PathBuf> =
             changed.iter().map(|p| (*p).clone()).collect();
         for part in &dirty_parts {
@@ -11690,6 +11711,105 @@ mod tests {
     /// clear checkpoint stamps: they describe the discarded tree
     /// and must never certify files in the replacement tree.
     /// N=2 checks (stored map, then empty after forget).
+    /// #332 send-back (leader decision): a recorded column file
+    /// that VANISHES from an otherwise unchanged partition must be
+    /// detected by the scoped checkpoint: the partition is marked
+    /// dirty via its deleted files, the sidecar rewrite hits
+    /// main's #388 refusal ("recorded in .checksums … is missing"),
+    /// and the old sidecar stays untouched. Without the
+    /// deleted-file dirty union the checkpoint would succeed
+    /// silently around the hole. Case B (partition dropped
+    /// wholesale) must NOT refuse. N=2 cases examined.
+    #[test]
+    fn apply_checkpoint_refuses_when_recorded_file_vanishes() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "ckpt-vanished-test".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine open"),
+        );
+        for t in ["t1", "t2"] {
+            engine
+                .execute(&format!(
+                    "CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"
+                ))
+                .expect("create table");
+            engine
+                .execute(&format!(
+                    "INSERT INTO {t} VALUES \
+                     (1,'2026-12-11 10:00:00','AAA',1.5), \
+                     (2,'2026-12-11 10:00:01','BBB',2.5)"
+                ))
+                .expect("insert rows");
+        }
+        engine
+            .execute("DELETE FROM t2 WHERE id = 2")
+            .expect("baseline delete t2");
+        engine.checkpoint_applied().expect("baseline checkpoint");
+        fn find_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+            for entry in std::fs::read_dir(dir).ok()?.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if let Some(found) = find_file(&path, name) {
+                        return Some(found);
+                    }
+                } else if entry.file_name() == name {
+                    return Some(path);
+                }
+            }
+            None
+        }
+        // Case B first (independent order): whole t2 partition
+        // removed — checkpoint must succeed (nothing to recertify).
+        std::fs::remove_dir_all(root.join("2026.12.11").join("t2")).expect("remove t2 partition");
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint after wholesale partition removal must succeed");
+        // Case A: one recorded t1 column file vanishes.
+        let sidecar_path = root.join("2026.12.11").join("t1").join(".checksums");
+        let before = std::fs::read(&sidecar_path).expect("read t1 sidecar");
+        let colname = String::from_utf8_lossy(&before)
+            .lines()
+            .find(|l| !l.starts_with('#') && !l.is_empty())
+            .and_then(|l| l.split_whitespace().next())
+            .expect("column name in sidecar")
+            .to_string();
+        let victim = find_file(&root.join("2026.12.11").join("t1"), &colname)
+            .unwrap_or_else(|| panic!("column file {colname} for t1"));
+        std::fs::remove_file(&victim).expect("delete recorded column file");
+        let err = engine
+            .checkpoint_applied()
+            .expect_err("checkpoint must refuse when a recorded file vanished (#388)");
+        assert!(
+            err.to_string().contains("missing"),
+            "expected #388 missing-file refusal, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&sidecar_path).expect("reread t1 sidecar"),
+            before,
+            "refused checkpoint must leave the old sidecar untouched"
+        );
+        eprintln!("332sb: N=2 cases (dropped partition ok, vanished recorded file refused)");
+    }
+
     #[test]
     fn forget_synced_clears_checkpoint_stamps() {
         let dir = tempfile::tempdir().expect("tempdir");
