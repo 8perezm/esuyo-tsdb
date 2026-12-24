@@ -62,7 +62,7 @@ fn write_txdml_journal(
     commit: &crate::repl::record::TxDmlCommit,
 ) -> Result<std::path::PathBuf> {
     let tx_dir = root.join(".tx");
-    std::fs::create_dir_all(&tx_dir)?;
+    crate::partition::create_dir_all_synced(&tx_dir)?;
     let path = tx_dir.join(format!("txdml-{}", commit.txid));
     let payload = crate::repl::record::encode_payload(
         &crate::repl::record::RecordKind::TxDmlCommit(commit.clone()),
@@ -3975,6 +3975,11 @@ mod tests {
         // Force write_txdml_journal's directory sync to fail after the
         // framed journal is fsynced but before apply: the journal is
         // durable on disk, the transaction is not yet visible.
+        // Pre-create `.tx` (issue #418): journal creation now syncs
+        // the data root when `.tx` is first created, and that sync
+        // must not be the one the fault trips — the premise here is
+        // a failure at the journal's own directory sync.
+        std::fs::create_dir_all(root.join(".tx")).expect("pre-create .tx");
         crate::set_sync_dir_fault(true);
         let res = engine.explicit_tx_commit(sid, None);
         crate::set_sync_dir_fault(false);

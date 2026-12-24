@@ -6239,7 +6239,7 @@ fn execute_delete(
         check_token(cancel)?;
 
         let tx_dir = root.join(".tx");
-        std::fs::create_dir_all(&tx_dir)?;
+        crate::partition::create_dir_all_synced(&tx_dir)?;
         let journal_path = tx_dir.join(format!("delete-{txid}"));
         let journal_parts: Vec<DeleteJournalPartition> = staged
             .iter()
@@ -9134,7 +9134,7 @@ fn execute_update(
         }
         check_token(cancel)?;
         let tx_dir = root.join(".tx");
-        std::fs::create_dir_all(&tx_dir)?;
+        crate::partition::create_dir_all_synced(&tx_dir)?;
         let journal_path = tx_dir.join(format!("update-{txid}"));
         let journal_parts: Vec<UpdateJournalPartition> = staged_files
             .iter()

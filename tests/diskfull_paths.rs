@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use esuyo_tsdb::cluster::{seal_fault_armed, set_seal_fault};
-use esuyo_tsdb::ops::{backup_data_dir, verify_backup};
+use esuyo_tsdb::ops::{backup_data_dir, restore_backup, verify_backup};
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
     set_alter_fault, set_backup_sync_fault, set_delete_fault, set_sync_dir_fault, Database, Engine,
@@ -367,6 +367,43 @@ fn backup_enospc_is_never_a_valid_backup() {
     // Startup recovery after all of the above: the source still opens.
     let engine = open(&src);
     assert_eq!(count(&engine), 2);
+}
+
+/// Issue #418 (restore): a restore must journal every directory in
+/// the copied tree before reporting success, so a dir-sync ENOSPC
+/// fails the restore instead of leaving acked date directories
+/// droppable by a power loss. On the pre-fix tree no directory sync
+/// happened on this path and the restore succeeded under the fault.
+/// The destination is pre-created so the fault cannot trip the
+/// data-dir lock creation sync instead.
+#[test]
+fn restore_dir_sync_enospc_fails_and_retry_succeeds() {
+    let _g = fault_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("data");
+    let backup = dir.path().join("backup");
+    {
+        let engine = open(&src);
+        engine.execute(DDL).expect("create");
+        engine.execute(SEED).expect("seed");
+    }
+    backup_data_dir(&src, &backup).expect("backup");
+
+    let restored = dir.path().join("restored");
+    std::fs::create_dir_all(&restored).expect("pre-create dest");
+    set_sync_dir_fault(true);
+    let err = restore_backup(&backup, &restored)
+        .expect_err("restore must fail when a tree directory sync fails");
+    set_sync_dir_fault(false);
+    assert!(
+        err.to_string().contains("injected directory sync failure"),
+        "unexpected restore error: {err}"
+    );
+
+    let retry = dir.path().join("retry");
+    restore_backup(&backup, &retry).expect("retry restore after fault clears");
+    let engine = open(&retry);
+    assert_eq!(count(&engine), 2, "restored rows after retry");
 }
 
 /// A data directory that survived a failed write always reopens:
