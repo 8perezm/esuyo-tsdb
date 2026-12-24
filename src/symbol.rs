@@ -23,8 +23,12 @@
 //! checksum write that can lag or tear away from the data: a crash
 //! mid-append leaves at most an incomplete final entry, which the
 //! writer open truncates (WAL replay re-interns), exactly as a torn v2
-//! tail. A complete entry whose CRC does not match can only be
-//! external damage — every reader (writer open, read-only open,
+//! tail. The power-loss variant of that tail — a zero-filled partial
+//! sector appended after the last fsynced entry — is likewise
+//! truncated: no valid entry is all zero bytes, so an all-zero
+//! remainder after the last CRC-valid entry can only be the torn
+//! sector (#408). A complete entry whose CRC does not match on any
+//! non-zero byte is external damage — every reader (writer open, read-only open,
 //! `admin verify-data`, backups) refuses it instead of trusting a
 //! silently renamed symbol. Interning a repeat symbol touches no file
 //! bytes and pays no CRC; only a genuinely new symbol pays one CRC
@@ -311,17 +315,33 @@ pub(crate) fn parse_sym_bytes(bytes: &[u8]) -> Result<ParsedSymFile> {
         let mut offset = SYM_MAGIC_V3.len();
         while offset < bytes.len() {
             let remaining = &bytes[offset..];
-            if remaining.len() < 4 {
+            if remaining.len() < 8 {
+                // Torn tail: too short to hold even an empty entry's
+                // length + CRC (a 4-byte zero sector tail included).
                 break;
             }
             let len_bytes: [u8; 4] = remaining[..4].try_into().unwrap();
             let len = u32::from_le_bytes(len_bytes) as usize;
-            if len > remaining.len().saturating_sub(8) {
+            if len > remaining.len() - 8 {
                 break;
             }
             let raw = &remaining[4..4 + len];
             let stored = u32::from_le_bytes(remaining[4 + len..8 + len].try_into().unwrap());
             let computed = sym_entry_crc(&len_bytes, raw);
+            if computed != stored && remaining.iter().all(|&b| b == 0) {
+                // Zero-filled partial-sector tail beyond the last valid
+                // entry (#408): power loss can leave a zeroed sector
+                // appended after the last fsynced entry. No writer
+                // entry is all zero bytes (an empty symbol's CRC is
+                // 48674bc7, never 0), so an all-zero remainder can
+                // only be that torn tail — stop here and let writer
+                // recovery truncate it, exactly like an incomplete
+                // final entry. A CRC mismatch on any non-zero byte is
+                // committed-prefix corruption and stays a hard error
+                // below. (Scanning the remainder only on mismatch
+                // keeps the parse O(n) on healthy files.)
+                break;
+            }
             if computed != stored {
                 return Err(invalid_sym_data(format!(
                     "symbol dictionary `sym` entry {} CRC mismatch (recorded {stored:08x}, \
@@ -924,6 +944,113 @@ mod tests {
         drop(dict);
         let dict = SymbolDictionary::open(root).expect("reopen after recovery append");
         assert_eq!(dict.symbols(), ["AAPL", "MSFT"]);
+    }
+
+    /// Issue #408: a zero-filled partial-sector tail appended after
+    /// the last committed entry (power-loss shape) must truncate like
+    /// any torn tail — on the round-1 code every length ≥ 8 refused
+    /// with a CRC mismatch on a phantom zero entry. Old-API only, so
+    /// the same test fails on the round-1 tree.
+    #[test]
+    fn zero_filled_sector_tail_is_truncated_on_open() {
+        for zeros in [4usize, 8, 32] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            {
+                let mut dict = SymbolDictionary::open(root).expect("open");
+                dict.intern("AAPL").expect("intern");
+                dict.intern("MSFT").expect("intern");
+                dict.flush().expect("flush");
+            }
+            let committed_len = fs::read(root.join("sym")).expect("read sym").len();
+            {
+                use std::io::Write as _;
+                let mut f = OpenOptions::new()
+                    .append(true)
+                    .open(root.join("sym"))
+                    .expect("append zeros");
+                f.write_all(&vec![0u8; zeros]).expect("write zeros");
+            }
+            // Read-only open sees exactly the committed prefix.
+            let ro = SymbolDictionary::open_read_only(root).expect("read-only open");
+            assert_eq!(ro.symbols(), ["AAPL", "MSFT"], "zeros={zeros}");
+            drop(ro);
+            // Writer open truncates the tail back to the committed prefix.
+            let dict = SymbolDictionary::open(root).expect("writer open truncates");
+            assert_eq!(dict.symbols(), ["AAPL", "MSFT"], "zeros={zeros}");
+            drop(dict);
+            assert_eq!(
+                fs::read(root.join("sym")).expect("read truncated").len(),
+                committed_len,
+                "zeros={zeros}: tail truncated to committed prefix"
+            );
+        }
+        // Zero tail after a further committed entry (reviewer case C shape).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        {
+            let mut dict = SymbolDictionary::open(root).expect("open");
+            dict.intern("AAPL").expect("intern");
+            dict.intern("MSFT").expect("intern");
+            dict.intern("GOOG").expect("intern");
+            dict.flush().expect("flush");
+        }
+        {
+            use std::io::Write as _;
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(root.join("sym"))
+                .expect("append zeros");
+            f.write_all(&[0u8; 8]).expect("write zeros");
+        }
+        let dict = SymbolDictionary::open(root).expect("writer open");
+        assert_eq!(dict.symbols(), ["AAPL", "MSFT", "GOOG"]);
+    }
+
+    /// The other half of #408's rule: corruption *inside* the
+    /// committed prefix — including a same-length flip in the LAST
+    /// committed entry, and a garbage complete-looking tail entry —
+    /// is still refused everywhere. Only the all-zero remainder
+    /// beyond the last valid entry is a torn tail.
+    #[test]
+    fn flipped_last_entry_and_garbage_tail_still_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        {
+            let mut dict = SymbolDictionary::open(root).expect("open");
+            dict.intern("AAPL").expect("intern");
+            dict.intern("MSFT").expect("intern");
+            dict.flush().expect("flush");
+        }
+        let good = fs::read(root.join("sym")).expect("read sym");
+        // Flip a payload byte of the LAST committed entry (MSFT -> @SFT).
+        let mut bytes = good.clone();
+        let at = bytes
+            .windows(4)
+            .rposition(|w| w == b"MSFT")
+            .expect("MSFT payload");
+        bytes[at] = b'@';
+        fs::write(root.join("sym"), &bytes).expect("write flip");
+        assert!(
+            SymbolDictionary::open(root).is_err(),
+            "flipped last committed entry must be refused"
+        );
+        assert!(
+            SymbolDictionary::open_read_only(root).is_err(),
+            "read-only open must refuse a flipped committed entry"
+        );
+        // Garbage complete-looking tail (len=2, "XX", crc=0): non-zero
+        // bytes, bad CRC — indistinguishable from a flipped committed
+        // final entry, so refused rather than truncated.
+        let mut tail = good.clone();
+        tail.extend_from_slice(&2u32.to_le_bytes());
+        tail.extend_from_slice(b"XX");
+        tail.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(root.join("sym"), &tail).expect("write garbage tail");
+        assert!(
+            SymbolDictionary::open(root).is_err(),
+            "garbage complete-looking tail must be refused"
+        );
     }
 
     #[test]

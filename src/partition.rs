@@ -5531,8 +5531,8 @@ fn sym_dictionary_audit_v2(bytes: &[u8]) -> (Option<usize>, Vec<String>) {
     if parsed.complete_len < bytes.len() {
         issues.push(
             "symbol dictionary `sym` has a torn final entry \
-             (incomplete length, payload or entry CRC; the server \
-             truncates it on open)"
+             (incomplete length, payload or entry CRC, or a zero-filled \
+             partial-sector tail; the server truncates it on open)"
                 .to_string(),
         );
     }
