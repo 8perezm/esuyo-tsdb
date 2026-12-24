@@ -428,6 +428,12 @@ struct WalInner {
     /// makes the F-01 regression test fail against the old code,
     /// which swallowed the rotation sync error.
     fault_rotation_fsync: bool,
+    /// Test-only fault injection (#425): when set, cloning the writer
+    /// for an off-lock group-commit fsync fails, simulating e.g.
+    /// file-descriptor exhaustion at `try_clone`. The sync wave must
+    /// fail exactly like a failed fsync (sticky `sync_error`, no
+    /// `synced_seq` advance), never as a successful sync.
+    fault_clone: bool,
     /// Set when a partial `write_all` could not be rolled back at the
     /// segment tail: every further append fails until the WAL is
     /// truncated/reset or reopened (reopen truncates the torn tail).
@@ -438,6 +444,26 @@ impl WalInner {
     /// Kind of the sticky I/O failure.
     fn kind(&self) -> std::io::ErrorKind {
         self.fail_kind.unwrap_or(std::io::ErrorKind::Other)
+    }
+
+    /// Clone the writer for an off-lock fsync (#425). A failed clone
+    /// (e.g. EMFILE from `try_clone`) or a missing writer while data
+    /// is unsynced is a sync FAILURE: callers must route it through
+    /// the same sticky-error path as a failed fsync and must not
+    /// advance `synced_seq`. Mapping either to `Ok(None)` (the old
+    /// `.ok()` + `None => Ok(())`) acked commits without any fsync.
+    fn clone_writer_for_sync(&self) -> std::io::Result<File> {
+        if self.fault_clone {
+            return Err(std::io::Error::other(
+                "injected wal writer clone failure (fault_clone)",
+            ));
+        }
+        match self.writer.as_ref() {
+            Some(w) => w.try_clone(),
+            None => Err(std::io::Error::other(
+                "wal writer unavailable for sync: missing writer with unsynced data",
+            )),
+        }
     }
 }
 
@@ -794,6 +820,7 @@ impl Wal {
                 closed: false,
                 fault_fsync: false,
                 fault_rotation_fsync: false,
+                fault_clone: false,
                 broken: None,
             })),
             flusher_wake: Arc::new(Condvar::new()),
@@ -841,7 +868,7 @@ impl Wal {
                 g.sync_in_flight = true;
                 let target = g.dirty_seq;
                 let generation = g.sync_generation;
-                let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
+                let writer_clone = g.clone_writer_for_sync();
                 let fault = g.fault_fsync;
                 let presized = g.presized;
                 drop(g);
@@ -856,11 +883,11 @@ impl Wal {
                     ))
                 } else {
                     match writer_clone {
-                        Some(mut w) => w
+                        Ok(mut w) => w
                             .flush()
                             .and_then(|()| wal_sync_mode(&w, presized))
                             .inspect(|()| crate::note_insert_fsync()),
-                        None => Ok(()),
+                        Err(e) => Err(e),
                     }
                 };
                 let mut g = match inner.lock() {
@@ -1334,15 +1361,15 @@ impl Wal {
                 g.sync_in_flight = true;
                 let target = g.dirty_seq;
                 let generation = g.sync_generation;
-                let writer_clone = g.writer.as_ref().and_then(|w| w.try_clone().ok());
+                let writer_clone = g.clone_writer_for_sync();
                 let presized = g.presized;
                 drop(g);
                 let sync_result: std::result::Result<(), std::io::Error> = match writer_clone {
-                    Some(mut w) => w
+                    Ok(mut w) => w
                         .flush()
                         .and_then(|()| wal_sync_mode(&w, presized))
                         .inspect(|()| crate::note_insert_fsync()),
-                    None => Ok(()),
+                    Err(e) => Err(e),
                 };
                 let mut g2 = self.lock();
                 g2.sync_in_flight = false;
@@ -1662,10 +1689,17 @@ impl Wal {
                 }
                 if inline_always_sync {
                     let presized = g.presized;
-                    if let Some(w) = g.writer.as_mut() {
-                        w.flush()?;
-                        wal_sync_mode(w, presized)?;
-                    }
+                    // #425: a missing writer here must fail the append,
+                    // not advance `synced_seq` past an unsynced record.
+                    // (Unreachable while the write above succeeded, but
+                    // the unavailable handle must never map to success.)
+                    let w = g.writer.as_mut().ok_or_else(|| {
+                        std::io::Error::other(
+                            "wal writer unavailable for sync: missing writer with unsynced data",
+                        )
+                    })?;
+                    w.flush()?;
+                    wal_sync_mode(w, presized)?;
                     g.synced_seq = record.seq;
                     g.dirty = false;
                 }
@@ -1946,6 +1980,29 @@ impl Wal {
         self.lock().fault_rotation_fsync = on;
     }
 
+    /// Arm a failure of the writer clone used by group-commit fsyncs
+    /// (#425), simulating e.g. EMFILE at `try_clone`. The sync wave
+    /// must fail like a failed fsync: sticky `sync_error`, no
+    /// `synced_seq` advance. Disarming clears a sticky failure the
+    /// clone fault caused (mirrors `set_fault_fsync`).
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn set_fault_clone(&self, on: bool) {
+        {
+            let mut g = self.lock();
+            g.fault_clone = on;
+            if !on {
+                g.sync_error = None;
+            }
+        }
+        self.flusher_wake.notify_one();
+        self.synced_wake.notify_all();
+    }
+
+    #[cfg(any(test, feature = "fault-inject"))]
+    pub fn fault_clone_enabled(&self) -> bool {
+        self.lock().fault_clone
+    }
+
     pub fn sync(&self) -> Result<()> {
         let mut g = self.lock();
         if g.fault_fsync {
@@ -1957,6 +2014,15 @@ impl Wal {
         // F6: with no writer there is nothing to sync. Advancing
         // `synced_seq` here would ack an unsynced tail (snapshot
         // capture / Raft startup call this).
+        // #425: with a dirty/unsynced tail and no writer, `Ok(())`
+        // would tell those callers the tail is durable when no fsync
+        // ran at all — fail like a failed fsync instead. With nothing
+        // unsynced, no writer is a clean no-op as before.
+        if g.writer.is_none() && (g.dirty_seq > g.synced_seq || g.last_seq > g.synced_seq) {
+            return Err(Error::Io(std::io::Error::other(
+                "wal writer unavailable for sync: missing writer with unsynced data",
+            )));
+        }
         let presized = g.presized;
         let mut synced = false;
         if let Some(w) = g.writer.as_mut() {
@@ -2239,6 +2305,12 @@ impl Wal {
                     )));
                 } else if let Some(m) = &g.broken {
                     first_err = Some(Error::Io(std::io::Error::new(g.kind(), m.clone())));
+                } else if g.dirty_seq > g.synced_seq || g.last_seq > g.synced_seq {
+                    // #425: no writer ran a final sync, yet unsynced
+                    // data remains — a clean close would ack it.
+                    first_err = Some(Error::Io(std::io::Error::other(
+                        "wal writer unavailable for sync: missing writer with unsynced data",
+                    )));
                 }
             }
             g.closed = true;
@@ -2907,6 +2979,190 @@ mod tests {
         );
         assert_eq!(wal.synced_seq(), 0, "failed fsync must not advance synced");
         wal.set_fault_fsync(false);
+        wal.sync().expect("sync after disarm");
+        assert_eq!(wal.synced_seq(), wal.last_seq());
+        wal.append(RecordKind::Noop, 1)
+            .expect("append after recovery");
+        wal.close().expect("close");
+    }
+
+    /// #425: a flusher fsync wave whose writer clone fails (or whose
+    /// writer is missing with dirty data) must fail like a failed
+    /// fsync — sticky `sync_error`, no `synced_seq` advance — never
+    /// ack the unsynced tail. The writer is removed directly (the
+    /// same inner-state poke `append_refused_after_sticky_sync_error`
+    /// uses for `sync_error`) with waves blocked via `sync_in_flight`
+    /// so the setup is deterministic; on the pre-fix tree the flusher
+    /// mapped the missing writer to `Ok(())` and advanced to seq 2.
+    #[test]
+    fn flusher_missing_writer_does_not_advance_synced_seq_425() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let rec = LogRecord::new(1, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec).expect("append_at"), "stored");
+        wal.wait_synced_through(1).expect("initial sync");
+        {
+            let mut g = wal.lock();
+            g.sync_in_flight = true;
+        }
+        let rec2 = LogRecord::new(2, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec2).expect("append_at 2"), "stored");
+        {
+            let mut g = wal.lock();
+            let _ = g.writer.take();
+            g.sync_in_flight = false;
+        }
+        wal.flusher_wake.notify_one();
+        let mut polls = 0u32;
+        loop {
+            polls += 1;
+            {
+                let g = wal.lock();
+                if g.sync_error.is_some() || g.synced_seq >= 2 {
+                    break;
+                }
+            }
+            if polls >= 500 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            wal.synced_seq(),
+            1,
+            "missing-writer wave must not advance synced_seq (polls={polls}, N=500 max)"
+        );
+        let sync_error = wal.lock().sync_error.clone();
+        assert!(
+            sync_error
+                .as_deref()
+                .is_some_and(|m| m.contains("writer unavailable")),
+            "expected sticky writer-unavailable sync_error, got {sync_error:?} (polls={polls})"
+        );
+        drop(wal);
+    }
+
+    /// #425, `wait_synced` side: a committer waiting on an unsynced seq
+    /// whose sync wave cannot obtain a writer must get an error, not a
+    /// release. Pre-fix the inline leader mapped `None` to `Ok(())`,
+    /// advanced `synced_seq` and released the waiter.
+    #[test]
+    fn wait_synced_missing_writer_errors_instead_of_releasing_425() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        let rec = LogRecord::new(1, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec).expect("append_at"), "stored");
+        wal.wait_synced_through(1).expect("initial sync");
+        {
+            let mut g = wal.lock();
+            g.sync_in_flight = true;
+        }
+        let rec2 = LogRecord::new(2, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec2).expect("append_at 2"), "stored");
+        {
+            let mut g = wal.lock();
+            let _ = g.writer.take();
+            g.sync_in_flight = false;
+        }
+        let wal2 = Arc::clone(&wal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wal2.wait_synced_through(2));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("wait must not hang when the writer is missing");
+        let err = res.expect_err("missing writer must error the wait, not release it");
+        assert!(
+            err.to_string().contains("writer"),
+            "expected writer-unavailable error, got {err}"
+        );
+        assert_eq!(wal.synced_seq(), 1, "synced_seq must not advance");
+        drop(wal);
+    }
+
+    /// #425, explicit `sync()` side: with a dirty tail and no writer,
+    /// `sync()` must error (same path as a failed fsync) instead of
+    /// returning `Ok(())` over unsynced data. Pre-fix it returned Ok
+    /// and left the caller believing the tail was durable.
+    #[test]
+    fn sync_with_missing_writer_and_dirty_tail_errors_425() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        {
+            let mut g = wal.lock();
+            g.sync_in_flight = true;
+        }
+        let rec = LogRecord::new(1, 1, RecordKind::Noop);
+        assert!(wal.append_at(&rec).expect("append_at"), "stored");
+        {
+            let mut g = wal.lock();
+            let _ = g.writer.take();
+            g.sync_in_flight = false;
+        }
+        let err = wal
+            .sync()
+            .expect_err("sync() with dirty tail and no writer must error");
+        assert!(
+            err.to_string().contains("writer unavailable"),
+            "expected writer-unavailable error, got {err}"
+        );
+        assert_eq!(wal.synced_seq(), 0, "sync() must not advance synced_seq");
+        drop(wal);
+    }
+
+    /// #425: an injected writer-clone failure (the EMFILE-at-`try_clone`
+    /// case from the issue) must fail the append like a failed fsync:
+    /// prompt error, `synced_seq` behind the failed seq, recovery once
+    /// the fault is disarmed.
+    #[test]
+    fn fault_clone_fails_append_without_advancing_synced_425() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        )
+        .expect("open wal");
+        wal.set_fault_clone(true);
+        let wal2 = Arc::clone(&wal);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(wal2.append(RecordKind::Noop, 1).map(|r| r.seq));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("append must not hang under clone fault");
+        let err = res.expect_err("append must surface the clone failure");
+        assert!(
+            err.to_string().contains("clone"),
+            "expected clone error, got {err}"
+        );
+        assert_eq!(wal.synced_seq(), 0, "failed clone must not advance synced");
+        wal.set_fault_clone(false);
         wal.sync().expect("sync after disarm");
         assert_eq!(wal.synced_seq(), wal.last_seq());
         wal.append(RecordKind::Noop, 1)
