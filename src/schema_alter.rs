@@ -6757,6 +6757,12 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
             _ => {}
         }
     }
+    // #468: the roll-forward above republished schemas/generations
+    // for partitions recovery had registered as damaged against
+    // their pre-heal state (flipped generation beside the old
+    // `.schema`). Re-derive the damaged registry from the healed
+    // tree so those partitions serve reads in this process.
+    db.refresh_damaged_partitions();
     // Anything still mixed after the roll-forward has no usable
     // surviving log record to heal from (compacted away, truncated
     // before the ALTER record, or a WAL that belongs to another data

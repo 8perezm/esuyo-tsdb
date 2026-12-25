@@ -63,6 +63,72 @@ fn snap_io_ctx(e: Error, ctx: String) -> Error {
     }
 }
 
+/// File-naming detail for a snapshot refusal on a damaged partition
+/// (#468): the live-row verdict's own message is generic ("visible
+/// rows N exceed physical rows 0"), so name the offending column
+/// file from the partition's checksum report — strict-manifest
+/// issue first, then the first sidecar mismatch/missing/shorter
+/// file (ops' refusal wording, so online backup keeps naming the
+/// file and its `.checksums` sidecar), then a bare scan for a
+/// missing/empty schema column file. Falls back to the original
+/// error text when nothing more specific is found.
+fn damaged_partition_detail(
+    storage: &Path,
+    schema: &[crate::types::ColumnDef],
+    fallback: &Error,
+) -> String {
+    use crate::partition::ColumnChecksumStatus;
+    if let Ok(report) = crate::partition::verify_partition_checksums_report(storage, schema) {
+        if let Some(issue) = &report.manifest_issue {
+            return issue.clone();
+        }
+        for (name, status) in &report.columns {
+            let joined = storage.join(name);
+            let path = joined.display();
+            match status {
+                ColumnChecksumStatus::Mismatch {
+                    recorded_len,
+                    recorded_crc,
+                    computed_crc,
+                } => {
+                    return format!(
+                        "{path} (prefix CRC mismatch vs .checksums: recorded \
+                         {recorded_crc:08x} computed {computed_crc:08x} over \
+                         {recorded_len} bytes)"
+                    );
+                }
+                ColumnChecksumStatus::MissingFile { .. } => {
+                    return format!("{path} (recorded in .checksums but missing from source)");
+                }
+                ColumnChecksumStatus::ShorterThanRecorded {
+                    recorded_len,
+                    actual_len,
+                } => {
+                    return format!(
+                        "{path} (shorter than recorded in .checksums: \
+                         {actual_len} < {recorded_len} bytes)"
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(msg) = report.corruption() {
+            return msg;
+        }
+    }
+    for def in schema {
+        let path = storage.join(&def.name);
+        match std::fs::metadata(&path) {
+            Err(_) => return format!("{} (column file missing)", path.display()),
+            Ok(meta) if meta.len() == 0 => {
+                return format!("{} (column file empty)", path.display());
+            }
+            _ => {}
+        }
+    }
+    fallback.to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
     pub path: String, // relative, '/'-separated
@@ -643,11 +709,6 @@ pub fn create_snapshot_opts(
                 let visible = handle.row_count_for_date(date).map_err(|e| {
                     snap_io_ctx(e, format!("row_count_for_date({},{date})", handle.name()))
                 })? as u64;
-                visible_section.push(SnapshotVisible {
-                    table: handle.name().to_string(),
-                    date: date.to_string(),
-                    rows: visible,
-                });
                 // Tier-aware: the live copy may sit in a warm/cold
                 // tier root; the canonical rel (date/table/...) is
                 // computed against that tier root so the snapshot
@@ -669,6 +730,31 @@ pub fn create_snapshot_opts(
                     }
                 };
                 let storage = crate::partition::resolve_storage_dir(&part_root);
+                // #468: never ship a damaged partition in a snapshot:
+                // the live-row verdict (damaged registry + strict
+                // manifest/sidecar checksum verdict) must hold for
+                // every captured partition, loudly. Skipped only in
+                // online-backup ALLOW CORRUPT mode
+                // (`allow_missing_columns`), where the backup's own
+                // source check records the damage as `source_corrupt`
+                // and ships it marked instead of refusing.
+                if !copy_opts.allow_missing_columns {
+                    handle.live_row_count_for_date(date).map_err(|e| {
+                        snap_io_ctx(
+                            Error::CorruptColumnFile(damaged_partition_detail(
+                                &storage,
+                                handle.schema(),
+                                &e,
+                            )),
+                            format!("damaged partition check({},{date})", handle.name()),
+                        )
+                    })?;
+                }
+                visible_section.push(SnapshotVisible {
+                    table: handle.name().to_string(),
+                    date: date.to_string(),
+                    rows: visible,
+                });
                 let Ok(storage_rel) = storage.strip_prefix(&rel_base) else {
                     continue;
                 };

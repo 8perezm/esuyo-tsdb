@@ -7793,7 +7793,7 @@ impl crate::Engine {
         let manifest_proof = |table: &str,
                               date: Date,
                               handle: &crate::sql::catalog::TableHandle|
-         -> Option<(u64, u64)> {
+         -> Option<(u64, u64, crate::manifest_recovery::BootCut)> {
             if !wal_covers {
                 return None;
             }
@@ -7812,10 +7812,19 @@ impl crate::Engine {
                 return None;
             }
             crate::manifest_recovery::verify_boot_cut_prefix(&cut, &storage, schema).ok()?;
-            Some((cut.target_rows as u64, cut.manifest.lsn))
+            let rows = cut.target_rows as u64;
+            let lsn = cut.manifest.lsn;
+            Some((rows, lsn, cut))
         };
-        // plan: table, date, proven rows, physical rows, manifest-covered
-        let mut plan: Vec<(String, Date, u64, u64, bool)> = Vec::new();
+        // plan: table, date, proven rows, physical rows, manifest-covered, cut
+        let mut plan: Vec<(
+            String,
+            Date,
+            u64,
+            u64,
+            bool,
+            Option<crate::manifest_recovery::BootCut>,
+        )> = Vec::new();
         for ((table, date), fold_proof) in targets {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
@@ -7838,7 +7847,9 @@ impl crate::Engine {
                 }
             };
             match manifest_proof(&table, date, &handle) {
-                Some((certified_rows, lsn)) if fold_proof.is_none_or(|f| certified_rows <= f) => {
+                Some((certified_rows, lsn, cut))
+                    if fold_proof.is_none_or(|f| certified_rows <= f) =>
+                {
                     manifest_lsns.push(lsn);
                     eprintln!(
                         "[repl] startup heal: table {table:?} partition {date}: \
@@ -7846,9 +7857,9 @@ impl crate::Engine {
                          >= heal floor {applied_floor}; fold proof {:?})",
                         fold_proof
                     );
-                    plan.push((table, date, certified_rows, physical, true));
+                    plan.push((table, date, certified_rows, physical, true, Some(cut)));
                 }
-                Some((certified_rows, lsn)) => {
+                Some((certified_rows, lsn, _cut)) => {
                     // The fold proves FEWER rows than the manifest
                     // certifies at its lsn: the manifest was blessed
                     // over bytes replay never proved (end-of-replay
@@ -7863,13 +7874,13 @@ impl crate::Engine {
                          fold proof {proven_rows} tighter than manifest rows \
                          {certified_rows} (lsn={lsn}); fold proof wins"
                     );
-                    plan.push((table, date, proven_rows, physical, false));
+                    plan.push((table, date, proven_rows, physical, false, None));
                 }
                 None => {
                     let Some(proven_rows) = fold_proof else {
                         continue;
                     };
-                    plan.push((table, date, proven_rows, physical, false));
+                    plan.push((table, date, proven_rows, physical, false, None));
                 }
             }
         }
@@ -7892,10 +7903,10 @@ impl crate::Engine {
         // for them (2a). Fold-cut partitions keep the marker.
         let marker_entries: Vec<(String, String, u64, u64, u64)> = plan
             .iter()
-            .filter(|(_, _, proven_rows, physical, manifest_covered)| {
+            .filter(|(_, _, proven_rows, physical, manifest_covered, _)| {
                 physical > proven_rows && !manifest_covered
             })
-            .map(|(t, d, p, _, _)| (t.clone(), d.to_string(), applied_floor, *p, last))
+            .map(|(t, d, p, _, _, _)| (t.clone(), d.to_string(), applied_floor, *p, last))
             .collect();
         if !marker_entries.is_empty() {
             if let Some(r) = &root {
@@ -7927,6 +7938,18 @@ impl crate::Engine {
         // creating one on the healed node alone would diverge
         // its file tree from peers that checkpointed nothing
         // (byte-identical-tree invariant).
+        // Partition root for the certified-state restore (#459):
+        // same tier-aware resolution as `rewrite_sidecar` below.
+        let part_path_for =
+            |table: &str, date: Date, handle: &TableHandle| -> Option<std::path::PathBuf> {
+                let r = root.as_ref()?;
+                let date_root = match handle.tier_registry() {
+                    Some(tiers) => tiers.date_root(date),
+                    None => crate::tiering::date_root_on_disk(r, date),
+                }
+                .ok()?;
+                Some(date_root.join(table))
+            };
         let rewrite_sidecar = |table: &str, date: Date, handle: &TableHandle| {
             let Some(r) = &root else { return };
             let date_root = match handle.tier_registry() {
@@ -7957,13 +7980,64 @@ impl crate::Engine {
                 );
             }
         };
+        // #468: when the fold proof cuts a partition BELOW its
+        // manifest-certified row count (the fold wins over a
+        // manifest blessed over unproven surplus), the manifest no
+        // longer describes the live files: reads would refuse a
+        // legitimately healed partition forever ("shorter than the
+        // manifest-certified N"). Drop the superseded `.manifest`
+        // after the cut lands — the heal marker + trusted sidecar
+        // carry provenance until the next checkpoint re-certifies.
+        // Idempotent: a crash between cut and drop replays the
+        // same fold proof next startup and drops it then.
+        let drop_superseded_manifest =
+            |table: &str, date: Date, handle: &TableHandle, proven_rows: u64| {
+                let Some(part) = part_path_for(table, date, handle) else {
+                    return;
+                };
+                if let Ok(Some(m)) = crate::manifest::PartitionManifest::read_from(&part) {
+                    if m.rows > proven_rows {
+                        let _ = std::fs::remove_file(part.join(".manifest"));
+                        eprintln!(
+                            "[repl] startup heal: table {table:?} partition {date}: \
+                             dropped superseded manifest (certified {} rows > \
+                             log-proven {proven_rows}); next checkpoint re-certifies",
+                            m.rows
+                        );
+                    }
+                }
+            };
         let mut stale_clears: Vec<(String, String)> = Vec::new();
-        for (table, date, proven_rows, physical, manifest_covered) in plan {
+        for (table, date, proven_rows, physical, manifest_covered, cut) in plan {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
                 Err(_) => continue,
             };
             if physical <= proven_rows {
+                // #468: crash-during-heal completion — a prior heal
+                // cut the files but died before dropping the
+                // superseded manifest (fold proof below certified);
+                // finish the drop now (no-op when the manifest
+                // certifies at/below the proven rows).
+                drop_superseded_manifest(&table, date, &handle, proven_rows);
+                // #459 §5.2 step 3: even with no surplus to cut, a
+                // manifest-covered partition's overlay pointers are
+                // restored from the certified pointer bytes — a
+                // newer uncertified on-disk pointer (snapshot_end
+                // within the certified rows) must not survive.
+                if manifest_covered {
+                    if let (Some(cut), Some(part_path)) =
+                        (&cut, part_path_for(&table, date, &handle))
+                    {
+                        match crate::manifest_recovery::restore_certified_state(&part_path, cut) {
+                            Ok(()) => handle.invalidate_date_bg(date),
+                            Err(e) => eprintln!(
+                                "[repl] startup heal: table {table:?} partition {date}: \
+                                 certified overlay restore failed ({e}); partition left as-is"
+                            ),
+                        }
+                    }
+                }
                 if pre_marker.contains_key(&(table.clone(), date.to_string())) {
                     rewrite_sidecar(&table, date, &handle);
                     if manifest_covered {
@@ -8002,7 +8076,13 @@ impl crate::Engine {
             // the partition. A snapshot that cannot even be taken
             // (e.g. an already-corrupt overlay) likewise vetoes
             // the cut.
-            if !handle.is_in_memory() {
+            // #459: for a manifest-covered partition the certified
+            // overlay boundaries govern (snapshot_end <= certified
+            // rows by manifest invariant); probing the on-disk
+            // pointer would let a rogue uncertified pointer veto
+            // (or survive) the certified cut. Certified payloads
+            // are verified explicitly just before the truncate.
+            if !manifest_covered && !handle.is_in_memory() {
                 let overlay_end = match handle.disk_snapshot(date) {
                     Ok(snap) => {
                         let upd = snap.updated.as_ref().map_or(0, |u| u.snapshot_end);
@@ -8049,6 +8129,23 @@ impl crate::Engine {
                     continue;
                 }
             }
+            // #459: certified overlay payloads must verify BEFORE
+            // the cut — truncating first and failing the restore
+            // would leave a rogue on-disk pointer beside cut columns.
+            if manifest_covered {
+                if let (Some(cut), Some(part_path)) = (&cut, part_path_for(&table, date, &handle)) {
+                    if let Err(e) =
+                        crate::manifest_recovery::verify_certified_overlay_payloads(&part_path, cut)
+                    {
+                        eprintln!(
+                            "[repl] startup heal: table {table:?} partition {date}: \
+                             certified overlay payload verification failed ({e}); \
+                             skipping truncation"
+                        );
+                        continue;
+                    }
+                }
+            }
             // Boot heal (#414 exempt): runs at node start, after
             // the previous incarnation drained on shutdown, so
             // cutting below the seeded published-looking physical
@@ -8062,7 +8159,30 @@ impl crate::Engine {
                          from the surviving log and will re-land iff the leader \
                          replicates them)"
                     );
+                    // #459 §5.2 step 3: restore the certified
+                    // overlay pointers (or remove uncertified ones
+                    // the manifest certifies none of) + `.closed` /
+                    // `CURRENT` / `.attrs` from the manifest, then
+                    // drop any overlay state seeded from the rogue
+                    // on-disk pointers.
+                    if manifest_covered {
+                        if let (Some(cut), Some(part_path)) =
+                            (&cut, part_path_for(&table, date, &handle))
+                        {
+                            match crate::manifest_recovery::restore_certified_state(&part_path, cut)
+                            {
+                                Ok(()) => handle.invalidate_date_bg(date),
+                                Err(e) => eprintln!(
+                                    "[repl] startup heal: table {table:?} partition {date}: \
+                                     certified overlay restore failed ({e})"
+                                ),
+                            }
+                        }
+                    }
                     rewrite_sidecar(&table, date, &handle);
+                    // #468: fold proof below the manifest-certified
+                    // count supersedes the manifest (see helper).
+                    drop_superseded_manifest(&table, date, &handle, proven_rows);
                     if manifest_covered
                         && pre_marker.contains_key(&(table.clone(), date.to_string()))
                     {
@@ -9817,6 +9937,160 @@ mod tests {
                 "below-floor bytes must NOT be healed from the WAL: {texts:?}"
             );
         }
+    }
+
+    /// #459 §5.2 step 3: a manifest-certified heal cut must restore
+    /// the certified `.deleted` pointer bytes (or remove the pointer
+    /// when the manifest certifies none). A newer uncertified
+    /// whole-partition pointer with `snapshot_end` equal to the
+    /// certified rows must not survive the cut — on the pre-fix tree
+    /// it deletes every certified row (fresh-boot live rows 0).
+    /// Two cases: certified overlay present / absent (N=2).
+    #[test]
+    fn heal_manifest_cut_restores_certified_deleted_pointer_468() {
+        use std::io::Write as _;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, QueryResult};
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let mut cases_run = 0usize;
+        for certified_overlay in [false, true] {
+            cases_run += 1;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path();
+            let state = ReplState::new(
+                root.to_path_buf(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "heal-468-overlay".to_string(),
+                    initial_role: Some(Role::Leader),
+                    ..Default::default()
+                },
+            )
+            .expect("state");
+            let _ = state.set_role(Role::Leader);
+            let engine = Arc::new(
+                Engine::open_with_options(
+                    root,
+                    EngineOptions {
+                        replication: Some(Arc::clone(&state)),
+                        ..Default::default()
+                    },
+                )
+                .expect("engine"),
+            );
+            let wal = state.wal().expect("wal");
+            let create = wal
+                .append_no_wait(
+                    RecordKind::CreateTable {
+                        name: "trades".to_string(),
+                        schema: schema.clone(),
+                        cluster_by: None,
+                        primary_key: Vec::new(),
+                    },
+                    1,
+                )
+                .expect("create");
+            engine.apply_log_record(&create).expect("apply create");
+            let append = |start_row: u64, base: i64| RecordKind::Append {
+                table: "trades".to_string(),
+                date,
+                start_row,
+                columns: vec![
+                    ColumnData::Timestamp(vec![base, base + 1]),
+                    ColumnData::Float(vec![base as f64, (base + 1) as f64]),
+                ],
+            };
+            for rec in [
+                wal.append_no_wait(append(0, 10), 1).expect("append 1"),
+                wal.append_no_wait(append(2, 12), 1).expect("append 2"),
+            ] {
+                engine.apply_log_record(&rec).expect("apply append");
+            }
+            if certified_overlay {
+                engine
+                    .execute("DELETE FROM trades WHERE px = 10")
+                    .expect("certified delete row 0");
+            }
+            engine.checkpoint_applied().expect("checkpoint");
+            let part_root = root.join("2026.12.11").join("trades");
+            let manifest = crate::manifest::PartitionManifest::read_from(&part_root)
+                .expect("read manifest")
+                .expect("manifest");
+            assert_eq!(manifest.rows, 4, "certified rows");
+            if certified_overlay {
+                assert!(manifest.deleted.is_some(), "certified overlay present");
+            } else {
+                assert!(manifest.deleted.is_none(), "no certified overlay");
+            }
+            // Poison the fold after certification, then forge a
+            // surplus row and a rogue whole-partition `.deleted`.
+            wal.append_no_wait(
+                RecordKind::VacuumPartition {
+                    table: "trades".to_string(),
+                    date,
+                    source_desc: crate::partition::LayoutDesc::default(),
+                    deleted_txid: None,
+                    deleted_count: 0,
+                    updated_txid: None,
+                    deleted_crc32c: 0,
+                    updated_crc32c: 0,
+                    post_body_rows: 0,
+                    post_parted_crc: 0,
+                },
+                1,
+            )
+            .expect("vacuum record");
+            drop(wal);
+            let storage = crate::partition::resolve_storage_dir(&part_root);
+            for col in ["ts", "px"] {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(storage.join(col))
+                    .expect("open col");
+                f.write_all(&99i64.to_le_bytes()).expect("forge row");
+            }
+            let rogue = crate::partition::DeletedPointer::for_whole_partition(
+                99,
+                "-".to_string(),
+                Default::default(),
+                4,
+            );
+            rogue.write_atomic(&part_root).expect("write rogue pointer");
+            engine
+                .lookup_table("trades")
+                .expect("lookup trades")
+                .drop_disk_writers();
+            engine.heal_excess_rows_beyond_log(0).expect("heal");
+            let px_len = std::fs::metadata(storage.join("px")).expect("meta").len();
+            assert_eq!(px_len, 32, "manifest cut to 4 certified rows");
+            let on_disk_deleted = crate::partition::load_deleted_state(&part_root, 4)
+                .ok()
+                .flatten();
+            let want_live = if certified_overlay { 3 } else { 4 };
+            let live_after_fresh_boot = on_disk_deleted
+                .as_ref()
+                .map_or(4, |d| (0..4usize).filter(|r| !d.is_deleted(*r)).count());
+            assert_eq!(
+                live_after_fresh_boot, want_live,
+                "certified pointer restored (certified_overlay={certified_overlay})"
+            );
+            let rows_now = match engine
+                .execute("SELECT px FROM trades ORDER BY px")
+                .expect("query")
+            {
+                QueryResult::Rows(rs) => rs.to_text_rows().len(),
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(rows_now, want_live, "in-process rows after heal");
+        }
+        eprintln!(
+            "heal_manifest_cut_restores_certified_deleted_pointer_468 cases examined: N={cases_run}"
+        );
     }
 
     /// Regression (raft_powerloss cut 28): column files ahead of

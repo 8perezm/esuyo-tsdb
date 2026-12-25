@@ -1168,6 +1168,11 @@ pub struct Table {
     /// outside a Database (unit tests) — those resolve every
     /// partition under `root` exactly as before tiering existed.
     tiers: Option<Arc<crate::tiering::TierRegistry>>,
+    /// Partitions recovery skipped as damaged (#468), shared with
+    /// the owning [`crate::Database`]; `None` on handles built
+    /// outside a Database, which then perform no registry refusal
+    /// (their partitions were never recovery-skipped in-process).
+    damaged: Option<Arc<crate::database::DamagedRegistry>>,
 }
 
 /// Tier-move flush hook for this table's writer cache: syncs + drops
@@ -1262,6 +1267,7 @@ impl Table {
             table_id,
             schema_version: 1,
             tiers: None,
+            damaged: None,
         }
     }
 
@@ -1274,6 +1280,36 @@ impl Table {
         tiers.register_flush_hook(Arc::new(WriterFlushHook {
             writers: Arc::downgrade(&self.writers),
         }));
+    }
+
+    /// Attach the owning database's damaged-partition registry
+    /// (#468): every partition access on this handle refuses while
+    /// the partition is registered damaged.
+    pub(crate) fn set_damaged_registry(&mut self, registry: Arc<crate::database::DamagedRegistry>) {
+        self.damaged = Some(registry);
+    }
+
+    /// The damaged-partition registry attached to this handle.
+    pub(crate) fn damaged_registry(&self) -> Option<&Arc<crate::database::DamagedRegistry>> {
+        self.damaged.as_ref()
+    }
+
+    /// Loud refusal for a partition recovery skipped as damaged.
+    /// Healthy trees (registry empty / partition unregistered) pay
+    /// one atomic-flag load in `error_for`.
+    fn refuse_if_damaged_path(&self, path: &Path) -> Result<()> {
+        let Some(registry) = &self.damaged else {
+            return Ok(());
+        };
+        match registry.error_for(path) {
+            Some(msg) => Err(Error::CorruptColumnFile(format!(
+                "partition {} is damaged (skipped by recovery): {msg} \
+                 — restore it from a backup/snapshot or heal it from a \
+                 peer, then reopen (admin verify-data reports the damage)",
+                path.display()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The tier registry attached to this handle, if any.
@@ -1794,6 +1830,9 @@ impl Table {
         }
         self.validate_batch(columns)?;
         let path = self.partition_path(date)?;
+        // #468: never append into (or replay onto) a partition
+        // recovery skipped as damaged.
+        self.refuse_if_damaged_path(&path)?;
         if path.join(".closed").exists() {
             return Err(Error::PartitionClosed(date));
         }
@@ -1866,6 +1905,7 @@ impl Table {
     /// a loud error naming the path and both generations, never a
     /// swallowed ENOENT).
     fn open_writer(&self, path: &PathBuf) -> Result<PartitionWriter> {
+        self.refuse_if_damaged_path(path)?;
         let mut last: Option<Error> = None;
         let mut last_gen_before = String::new();
         for attempt in 0..3 {
@@ -3599,7 +3639,15 @@ impl Table {
             }
         }
         let path = self.partition_path(date)?;
-        recover_partition_dir(&path, &self.schema)
+        let report = recover_partition_dir(&path, &self.schema)?;
+        // #468: a successful explicit recovery is a way out of the
+        // damaged registry for this partition.
+        if let Some(registry) = &self.damaged {
+            if report.skipped_error.is_none() {
+                registry.clear(&path);
+            }
+        }
+        Ok(report)
     }
 
     /// Seal the partition for `date`: flush+fsync and drop its writers, ensure
@@ -3749,15 +3797,35 @@ impl Table {
             self.schema.clone()
         };
         let mut partition = Partition::new(path.clone(), date, self.name.clone(), schema);
+        // #468: pin the damaged verdict (when recovery skipped this
+        // partition) on the handle: `row_count`/`live_row_count`/
+        // column reads then refuse loudly, while handle creation
+        // itself keeps its pre-existing contract (schema errors
+        // above, Ok otherwise) so discovery/other partitions
+        // proceed. All SQL snapshot paths funnel through
+        // `live_row_count`, so every read path refuses.
+        if let Some(registry) = &self.damaged {
+            if let Some(msg) = registry.error_for(&path) {
+                partition.set_damaged_error(format!(
+                    "partition {} is damaged (skipped by recovery): {msg} \
+                     — restore it from a backup/snapshot or heal it from a \
+                     peer, then reopen (admin verify-data reports the damage)",
+                    path.display()
+                ));
+            }
+        }
         // §5.2 step 4: a read-only handle exposes only the
         // manifest-certified rows (never an uncertified tail a
         // live writer appended). No file is touched.
         if self.is_read_only() {
+            // #459: a strict manifest whose certified payload is
+            // missing/corrupt refuses loudly here instead of
+            // degrading to uncapped legacy reads.
             if let Some(view) = crate::manifest_recovery::read_only_manifest_view(
                 &path,
                 partition.storage_dir(),
                 partition.schema(),
-            ) {
+            )? {
                 partition.set_manifest_row_cap(view.rows);
             }
         }
