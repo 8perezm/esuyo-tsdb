@@ -211,7 +211,7 @@ fn current_disk_format_marker_roundtrips() {
     // binary refuses a directory written by this build (see the fence
     // test below), and this build refuses older marked dirs (v7 and
     // v8 alike — `older_disk_format_markers_are_refused`).
-    assert_eq!(DISK_FORMAT_VERSION, 9);
+    assert_eq!(DISK_FORMAT_VERSION, 10);
 }
 
 #[test]
@@ -271,7 +271,7 @@ fn older_disk_format_markers_are_refused() {
         let msg = err.to_string();
         assert!(msg.contains("unsupported on-disk format"), "{msg}");
         assert!(msg.contains(&format!("version {marked}")), "{msg}");
-        assert!(msg.contains("version 9 exactly"), "{msg}");
+        assert!(msg.contains("version 10 exactly"), "{msg}");
     }
     eprintln!("older-marker cases examined: N=2 (v7, v8)");
 }
@@ -461,9 +461,11 @@ fn replication_protocol_covers_layout_record_kinds() {
     // peer would misread the new partition files. v9 (disk format v7,
     // issue #226 round 2) fences in-blob dictionary-reference text
     // records: a v8 peer would reject/misread such partition files.
+    // v10 (disk format v10, issue #405) fences WAL frame v3, which
+    // carries the proposing leader id in every frame.
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        9,
+        10,
         "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

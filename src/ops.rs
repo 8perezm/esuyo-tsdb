@@ -5822,8 +5822,8 @@ fn segment_first_seq(path: &Path) -> Option<u64> {
     stem.parse::<u64>().ok()
 }
 
-/// Valid frame prefix of a WAL segment file (HIGH-5): frames are
-/// `[len u32 LE][crc32c u32 LE][term u64][seq u64][kind u8][payload]`
+/// Valid frame prefix of a WAL segment file (HIGH-5): frames are v3
+/// `[len u32 LE][crc32c u32 LE][term u64][leader u64][seq u64][kind u8][payload]`
 /// with `len` counting everything after the length field and the CRC
 /// covering `term..payload`. Returns `(valid_len, crc32c_of_prefix)`
 /// for the longest prefix of complete, CRC-valid, seq-contiguous
@@ -5849,7 +5849,19 @@ fn wal_valid_prefix(path: &Path) -> OpsResult<(u64, u32)> {
         let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         // body = frame minus len+crc fields: len-4 bytes must exist.
-        if !(21..=(1usize << 31)).contains(&len) {
+        // v3 minimum body after len+crc: term+leader+seq+kind = 25.
+        if !(29..=(1usize << 31)).contains(&len) {
+            // CRC-valid short frame = complete pre-v3 frame: hard
+            // error, never a silently truncated archival prefix.
+            if (21..29).contains(&len) {
+                let mut short_body = vec![0u8; len - 4];
+                if file.read_exact(&mut short_body).is_ok() && crc32c(&short_body) == crc_stored {
+                    return Err(corrupt(format!(
+                        "archived WAL {}: CRC-valid pre-v3 frame (len {len}); old WAL format refused",
+                        path.display()
+                    )));
+                }
+            }
             break;
         }
         let body_len = len - 4;
@@ -5857,10 +5869,10 @@ fn wal_valid_prefix(path: &Path) -> OpsResult<(u64, u32)> {
         if file.read_exact(&mut body).is_err() {
             break;
         }
-        if crc32c(&body) != crc_stored {
+        if crc32c(&body) != crc_stored || body[24] & 0x40 == 0 {
             break;
         }
-        let seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+        let seq = u64::from_le_bytes(body[16..24].try_into().unwrap_or([0u8; 8]));
         if seq != expect_seq {
             break;
         }
@@ -6054,18 +6066,21 @@ fn archive_record_anchor(archive_dir: &Path, seq: u64) -> Option<(u64, u32)> {
             }
             let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
             let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-            if !(21..=(1usize << 31)).contains(&len) {
+            if !(29..=(1usize << 31)).contains(&len) {
                 break;
             }
             let mut body = vec![0u8; len - 4];
-            if file.read_exact(&mut body).is_err() || crc32c(&body) != crc_stored {
+            if file.read_exact(&mut body).is_err()
+                || crc32c(&body) != crc_stored
+                || body[24] & 0x40 == 0
+            {
                 break;
             }
-            let rec_seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+            let rec_seq = u64::from_le_bytes(body[16..24].try_into().unwrap_or([0u8; 8]));
             if rec_seq == seq {
                 let term = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0u8; 8]));
-                // Payload = frame body after term+seq+kind.
-                return Some((term, crc32c(&body[17..])));
+                // Payload = frame body after term+leader+seq+kind (v3).
+                return Some((term, crc32c(&body[25..])));
             }
             _expect = _expect.saturating_add(1);
             if rec_seq > seq {
