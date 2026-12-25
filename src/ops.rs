@@ -3752,6 +3752,42 @@ pub fn backup_data_dir_allow_corrupt(
                 pre_corrupt.push(format!("{where_} ({issue})"));
             }
         }
+        // #468: a strict partition manifest certifies recorded
+        // lengths/CRCs regardless of sidecar presence — verify the
+        // certified prefix before shipping these bytes anywhere
+        // (a torn certified column must refuse the backup, or be
+        // recorded source_corrupt under allow_corrupt, never ship
+        // as valid). The partition root is the storage dir's parent
+        // for a generation directory.
+        if !meta.schema.is_empty() && !meta.compressed {
+            let part_actual = crate::partition::partition_root_of_storage(&storage);
+            let manifest_verdict = (|| -> Result<(), String> {
+                let cut = crate::manifest_recovery::prepare_boot_cut(
+                    &part_actual,
+                    &storage,
+                    &meta.schema,
+                    0,
+                )
+                .map_err(|e| e.to_string())?;
+                match cut {
+                    Some(cut) if cut.strict => crate::manifest_recovery::verify_boot_cut_prefix(
+                        &cut,
+                        &storage,
+                        &meta.schema,
+                    )
+                    .map_err(|e| e.to_string()),
+                    _ => Ok(()),
+                }
+            })();
+            if let Err(issue) = manifest_verdict {
+                let where_ = if meta.rel_dir.is_empty() {
+                    ".".to_string()
+                } else {
+                    meta.rel_dir.clone()
+                };
+                pre_corrupt.push(format!("{where_} (certified manifest: {issue})"));
+            }
+        }
         // Offline metadata audit shared with `admin verify-data`
         // (`.attrs`/`.layout`/`.parted` damage, dictionary coverage):
         // applied regardless of sidecar presence — a stopped tree's

@@ -1585,6 +1585,12 @@ impl Engine {
             // the collapsed tree. The node's own tier config and
             // policy stay and may re-tier partitions afterwards.
             db.tiers().collapse_to_hot();
+            // #468: the tree under this root is new (or the old tree
+            // was rolled back): drop verdicts computed against the
+            // other tree and re-register damage read-only, so a
+            // partition healed by this snapshot serves immediately
+            // while damage in a restored old tree still refuses.
+            db.refresh_damaged_partitions();
         }
         // The root was replaced wholesale: reload the durable sequence
         // high-water from the incoming tree. Without this a bootstrapped

@@ -751,8 +751,8 @@ pub(crate) fn verify_boot_cut_prefix(
             let bytes = std::fs::read(&file_path)?;
             if crc32c_fast(&bytes[..col.len as usize]) != col.crc {
                 return Err(refuse(format!(
-                    "column file {} prefix CRC mismatch against the partition manifest \
-                     (certified bytes diverged — refusing to open)",
+                    "column file {} checksum mismatch against the partition manifest \
+                     (prefix CRC mismatch; certified bytes diverged — refusing to open)",
                     file_path.display()
                 )));
             }
@@ -831,8 +831,71 @@ pub(crate) fn verify_boot_cut_prefix(
 /// rewrite `CURRENT` from the manifest generation, and rebuild a
 /// missing/torn `.attrs` from the embedded flags (CRC must reproduce
 /// `attrs_crc`, else refuse).
+/// Verify (without writing anything) that every certified overlay
+/// payload the manifest names is present with its recorded
+/// length/CRC and that both recorded pointer lines parse (#468/#459:
+/// the heal cut checks this BEFORE truncating any column file, so a
+/// missing certified payload can never leave a rogue on-disk pointer
+/// beside freshly certified-cut columns).
+pub(crate) fn verify_certified_overlay_payloads(path: &Path, cut: &BootCut) -> Result<()> {
+    debug_assert!(cut.strict);
+    let manifest = &cut.manifest;
+    if let Some(overlay) = &manifest.deleted {
+        let text = std::str::from_utf8(&overlay.pointer_bytes).map_err(|_| {
+            refuse(format!(
+                "{}: certified .deleted is not UTF-8",
+                path.display()
+            ))
+        })?;
+        let _ptr = DeletedPointer::parse_line(text)?;
+        if overlay.payload_len > 0 {
+            let payload = path.join(deleted_bitmap_file_name(overlay.txid));
+            let bytes = std::fs::read(&payload)?;
+            if bytes.len() as u64 != overlay.payload_len
+                || crc32c_fast(&bytes) != overlay.payload_crc
+            {
+                return Err(refuse(format!(
+                    "certified deleted bitmap {} len/CRC mismatch at {}",
+                    payload.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    if let Some(overlay) = &manifest.updated {
+        let text = std::str::from_utf8(&overlay.pointer_bytes).map_err(|_| {
+            refuse(format!(
+                "{}: certified .updated is not UTF-8",
+                path.display()
+            ))
+        })?;
+        let ptr = UpdatedPointer::parse_line(text)?;
+        if overlay.payload_len > 0 {
+            // The primary patch payload is pinned by len+CRC in
+            // the manifest (writer capture: `ptr.file_len` /
+            // `ptr.crc32c` over `ptr.patch_path`).
+            let payload = ptr.patch_path(path);
+            let bytes = std::fs::read(&payload)?;
+            if bytes.len() as u64 != overlay.payload_len
+                || crc32c_fast(&bytes) != overlay.payload_crc
+            {
+                return Err(refuse(format!(
+                    "certified updated patch {} len/CRC mismatch at {}",
+                    payload.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn restore_certified_state(path: &Path, cut: &BootCut) -> Result<()> {
     debug_assert!(cut.strict);
+    // Both certified payloads verify before any pointer file is
+    // written or removed, so a failed restore never leaves a
+    // half-restored pair behind.
+    verify_certified_overlay_payloads(path, cut)?;
     let manifest = &cut.manifest;
     // Deleted overlay.
     match &manifest.deleted {
@@ -844,19 +907,6 @@ pub(crate) fn restore_certified_state(path: &Path, cut: &BootCut) -> Result<()> 
                 ))
             })?;
             let ptr = DeletedPointer::parse_line(text)?;
-            if overlay.payload_len > 0 {
-                let payload = path.join(deleted_bitmap_file_name(overlay.txid));
-                let bytes = std::fs::read(&payload)?;
-                if bytes.len() as u64 != overlay.payload_len
-                    || crc32c_fast(&bytes) != overlay.payload_crc
-                {
-                    return Err(refuse(format!(
-                        "certified deleted bitmap {} len/CRC mismatch at {}",
-                        payload.display(),
-                        path.display()
-                    )));
-                }
-            }
             ptr.write_atomic(path)?;
         }
         None => {
@@ -882,22 +932,6 @@ pub(crate) fn restore_certified_state(path: &Path, cut: &BootCut) -> Result<()> 
                 ))
             })?;
             let ptr = UpdatedPointer::parse_line(text)?;
-            if overlay.payload_len > 0 {
-                // The primary patch payload is pinned by len+CRC in
-                // the manifest (writer capture: `ptr.file_len` /
-                // `ptr.crc32c` over `ptr.patch_path`).
-                let payload = ptr.patch_path(path);
-                let bytes = std::fs::read(&payload)?;
-                if bytes.len() as u64 != overlay.payload_len
-                    || crc32c_fast(&bytes) != overlay.payload_crc
-                {
-                    return Err(refuse(format!(
-                        "certified updated patch {} len/CRC mismatch at {}",
-                        payload.display(),
-                        path.display()
-                    )));
-                }
-            }
             ptr.write_atomic(path)?;
         }
         None => {
@@ -1089,10 +1123,18 @@ pub(crate) fn certified_global_floor(lsns: &[u64], applied: u64) -> u64 {
 /// manifest's recorded pointer bytes. On-disk `.deleted`/`.updated`
 /// pointer files are ignored entirely (they may be newer than the
 /// manifest: uncertified), and no file is created, truncated or
-/// rewritten. `None` when there is no usable strict manifest
-/// (missing/corrupt, generation or schema mismatch, compressed
-/// generation, or a payload that fails its recorded len/CRC) —
-/// the caller then keeps the legacy read-only behavior.
+/// rewritten.
+///
+/// `Ok(None)` = legacy read-only behavior applies: no manifest at
+/// all, a manifest naming a superseded generation, a stale-schema
+/// (transitional) manifest, or a compressed generation (protected
+/// by its container CRCs instead). `Err` = a strict manifest exists
+/// (generation + schema pin match) but its certified state cannot
+/// be reconstructed — manifest corrupt, a named certified payload
+/// missing or failing its recorded len/CRC, an unparseable recorded
+/// pointer, or patches that fail schema validation (#459: never
+/// degrade to uncertified on-disk pointers in that case; the
+/// caller must refuse the read loudly).
 pub(crate) struct ReadOnlyManifestView {
     pub rows: usize,
     pub deleted: Option<std::sync::Arc<crate::partition::DeletedState>>,
@@ -1103,14 +1145,16 @@ pub(crate) fn read_only_manifest_view(
     path: &Path,
     storage: &Path,
     schema: &[ColumnDef],
-) -> Option<ReadOnlyManifestView> {
-    let manifest = PartitionManifest::read_from(path).ok()??;
+) -> Result<Option<ReadOnlyManifestView>> {
+    let Some(manifest) = PartitionManifest::read_from(path)? else {
+        return Ok(None);
+    };
     if manifest.state == ManifestState::Removed {
-        return Some(ReadOnlyManifestView {
+        return Ok(Some(ReadOnlyManifestView {
             rows: 0,
             deleted: None,
             updated: None,
-        });
+        }));
     }
     let generation_matches = match &manifest.generation {
         Some(gen) => storage
@@ -1120,25 +1164,42 @@ pub(crate) fn read_only_manifest_view(
         None => storage == path,
     };
     if !generation_matches || manifest.layout.codec_crc != 0 {
-        return None;
+        return Ok(None);
     }
-    let schema_bytes = std::fs::read(path.join(".schema")).ok()?;
+    let schema_bytes = std::fs::read(path.join(".schema"))?;
     if crc32c(&schema_bytes) != manifest.schema_crc {
-        return None;
+        return Ok(None);
     }
-    let rows = usize::try_from(manifest.rows).ok()?;
+    // Strict from here: every reconstruction failure is a loud
+    // refusal, never a fallback to uncertified on-disk state.
+    let rows = usize::try_from(manifest.rows).map_err(|_| {
+        refuse(format!(
+            "manifest rows {} overflows usize at {}",
+            manifest.rows,
+            path.display()
+        ))
+    })?;
     let deleted = match &manifest.deleted {
         None => None,
         Some(overlay) => {
-            let text = std::str::from_utf8(&overlay.pointer_bytes).ok()?;
-            let ptr = DeletedPointer::parse_line(text).ok()?;
+            let text = std::str::from_utf8(&overlay.pointer_bytes).map_err(|_| {
+                refuse(format!(
+                    "{}: certified .deleted is not UTF-8",
+                    path.display()
+                ))
+            })?;
+            let ptr = DeletedPointer::parse_line(text)?;
             let bitmap = if overlay.payload_len > 0 {
-                let bytes =
-                    std::fs::read(path.join(deleted_bitmap_file_name(overlay.txid))).ok()?;
+                let payload = path.join(deleted_bitmap_file_name(overlay.txid));
+                let bytes = std::fs::read(&payload)?;
                 if bytes.len() as u64 != overlay.payload_len
                     || crc32c_fast(&bytes) != overlay.payload_crc
                 {
-                    return None;
+                    return Err(refuse(format!(
+                        "certified deleted bitmap {} len/CRC mismatch at {}",
+                        payload.display(),
+                        path.display()
+                    )));
                 }
                 bytes
             } else {
@@ -1152,35 +1213,52 @@ pub(crate) fn read_only_manifest_view(
     let updated = match &manifest.updated {
         None => None,
         Some(overlay) => {
-            let text = std::str::from_utf8(&overlay.pointer_bytes).ok()?;
-            let ptr = UpdatedPointer::parse_line(text).ok()?;
-            let bytes = std::fs::read(ptr.patch_path(path)).ok()?;
+            let text = std::str::from_utf8(&overlay.pointer_bytes).map_err(|_| {
+                refuse(format!(
+                    "{}: certified .updated is not UTF-8",
+                    path.display()
+                ))
+            })?;
+            let ptr = UpdatedPointer::parse_line(text)?;
+            let payload = ptr.patch_path(path);
+            let bytes = std::fs::read(&payload)?;
             if bytes.len() as u64 != overlay.payload_len
                 || crc32c_fast(&bytes) != overlay.payload_crc
             {
-                return None;
+                return Err(refuse(format!(
+                    "certified updated patch {} len/CRC mismatch at {}",
+                    payload.display(),
+                    path.display()
+                )));
             }
-            let patches =
-                crate::partition::decode_updated_patches(&bytes, ptr.snapshot_end).ok()?;
-            if patches.len() as u64 != ptr.patch_count
-                || crate::partition::validate_updated_patches_against_schema(
-                    patches.as_slice(),
-                    schema,
-                )
-                .is_err()
-            {
-                return None;
+            let patches = crate::partition::decode_updated_patches(&bytes, ptr.snapshot_end)?;
+            if patches.len() as u64 != ptr.patch_count {
+                return Err(refuse(format!(
+                    "certified updated patch {} has {} patches, pointer says {} at {}",
+                    payload.display(),
+                    patches.len(),
+                    ptr.patch_count,
+                    path.display()
+                )));
             }
+            crate::partition::validate_updated_patches_against_schema(patches.as_slice(), schema)
+                .map_err(|e| {
+                refuse(format!(
+                    "certified updated patch {} fails schema validation at {}: {e}",
+                    payload.display(),
+                    path.display()
+                ))
+            })?;
             Some(std::sync::Arc::new(UpdatedState::from_validated(
                 &ptr, patches,
             )))
         }
     };
-    Some(ReadOnlyManifestView {
+    Ok(Some(ReadOnlyManifestView {
         rows,
         deleted,
         updated,
-    })
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2019,8 +2097,9 @@ mod tests {
         );
         rogue.write_atomic(&part_root).expect("write rogue pointer");
 
-        let view =
-            read_only_manifest_view(&part_root, &part_root, &[]).expect("certified view exists");
+        let view = read_only_manifest_view(&part_root, &part_root, &[])
+            .expect("view call")
+            .expect("certified view exists");
         assert_eq!(view.rows, 3);
         let deleted = view.deleted.expect("certified overlay reconstructed");
         assert_eq!(
@@ -2035,11 +2114,35 @@ mod tests {
         manifest_with(None)
             .write_atomic(&part_root)
             .expect("rewrite manifest without overlay");
-        let view =
-            read_only_manifest_view(&part_root, &part_root, &[]).expect("view without overlay");
+        let view = read_only_manifest_view(&part_root, &part_root, &[])
+            .expect("view call")
+            .expect("view without overlay");
         assert!(
             view.deleted.is_none(),
             "no certified overlay -> no tombstones, rogue pointer ignored"
         );
+
+        // #459: a strict manifest whose certified bitmap payload is
+        // missing must refuse loudly, never fall back to the rogue
+        // on-disk pointer (txid 99 above is still in place).
+        manifest_with(Some(crate::manifest::ManifestOverlay {
+            txid: 7,
+            gen_name: "-".to_string(),
+            snapshot_end: 3,
+            pointer_bytes: ptr.to_line().into_bytes(),
+            payload_len: 1,
+            payload_crc: crate::partition::crc32c_fast(&bitmap),
+        }))
+        .write_atomic(&part_root)
+        .expect("rewrite manifest with overlay");
+        std::fs::remove_file(part_root.join(crate::partition::deleted_bitmap_file_name(7)))
+            .expect("remove certified bitmap");
+        let refused = read_only_manifest_view(&part_root, &part_root, &[]);
+        assert!(
+            refused.is_err(),
+            "missing certified payload must refuse, got Ok(Some={})",
+            matches!(refused, Ok(Some(_)))
+        );
+        eprintln!("read_only_view_reconstructs_certified_overlay cases examined: N=3");
     }
 }

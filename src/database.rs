@@ -324,6 +324,86 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
     }
 }
 
+/// Partitions recovery skipped as damaged (#468): partition root ->
+/// the refusal message. A skipped partition's files stay untouched
+/// and every read/write access through this [`Database`]'s tables
+/// refuses loudly with the recorded reason instead of serving
+/// partial data; other partitions are unaffected. Entries are
+/// recorded by `recover_all`/`recover_partition` (and refreshed
+/// read-only after a snapshot swap), cleared by a successful
+/// recovery of that partition, and keyed by both the raw path and
+/// its canonical form so tier-resolved lookups hit either spelling.
+/// The `nonempty` flag keeps the healthy-tree append path at one
+/// atomic load.
+#[derive(Debug)]
+pub(crate) struct DamagedRegistry {
+    map: Mutex<HashMap<PathBuf, String>>,
+    nonempty: AtomicBool,
+}
+
+impl DamagedRegistry {
+    fn new() -> Self {
+        DamagedRegistry {
+            map: Mutex::new(HashMap::new()),
+            nonempty: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn register(&self, path: &Path, message: String) {
+        let mut map = crate::lock(&self.map);
+        map.insert(path.to_path_buf(), message.clone());
+        if let Ok(canon) = fs::canonicalize(path) {
+            map.entry(canon).or_insert(message);
+        }
+        self.nonempty.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear(&self, path: &Path) {
+        let mut map = crate::lock(&self.map);
+        map.remove(path);
+        if let Ok(canon) = fs::canonicalize(path) {
+            map.remove(&canon);
+        }
+        if map.is_empty() {
+            self.nonempty.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn clear_all(&self) {
+        crate::lock(&self.map).clear();
+        self.nonempty.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_nonempty(&self) -> bool {
+        self.nonempty.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn error_for(&self, path: &Path) -> Option<String> {
+        if !self.is_nonempty() {
+            return None;
+        }
+        let map = crate::lock(&self.map);
+        if let Some(msg) = map.get(path) {
+            return Some(msg.clone());
+        }
+        // Raw forms disagree (relative vs absolute, symlink spellings):
+        // retry under the canonical key. Callers on hot paths gate on
+        // `is_nonempty` first, so this syscall only runs when some
+        // partition actually is damaged.
+        if let Ok(canon) = fs::canonicalize(path) {
+            return map.get(&canon).cloned();
+        }
+        None
+    }
+
+    /// Raw-form membership test for the catalog snapshot fast path
+    /// (template paths are built by the same tier-root joins recovery
+    /// reports, so the raw form hits without a canonicalize syscall).
+    pub(crate) fn contains_raw(&self, path: &Path) -> bool {
+        self.is_nonempty() && crate::lock(&self.map).contains_key(path)
+    }
+}
+
 /// A database rooted at a directory. Cheap to think of as a handle: tables
 /// created from it share its symbol dictionary.
 #[derive(Debug)]
@@ -345,6 +425,9 @@ pub struct Database {
     /// them at the same log position. Standalone databases keep the
     /// historical best-effort auto-seal behaviour.
     auto_seal_allowed: Arc<AtomicBool>,
+    /// Partitions recovery skipped as damaged (#468), shared with
+    /// every [`Table`] this database creates.
+    damaged: Arc<DamagedRegistry>,
     /// The held writer lock (releasable/reacquirable around a
     /// snapshot-install root swap). `None` only transiently during
     /// that swap.
@@ -963,11 +1046,18 @@ impl Database {
     /// positionally.
     ///
     /// A *damaged* partition (bad `.schema`, missing/unreadable
-    /// column file) never fails the open: recovery skips it
-    /// byte-for-byte untouched, prints a warning naming it, and the
-    /// partition's report carries `skipped_error`; the same error
-    /// surfaces again on access to that partition, while every
-    /// other partition opens and reads normally.
+    /// column file, certified bytes lost) never fails the open:
+    /// recovery skips it byte-for-byte untouched, prints a warning
+    /// naming it, the partition's report carries `skipped_error`,
+    /// and the damage is registered (#468) so every count/read on
+    /// that partition — SQL, aggregates, ASOF, COPY out, gateway,
+    /// backup/snapshot reads through tables — refuses loudly with
+    /// the recovery reason instead of serving partial data (the
+    /// handle itself still opens, preserving the access contract:
+    /// schema errors surface at open, damage at count/read). Every
+    /// other partition opens and reads normally. The way out is
+    /// restoring the partition (backup/snapshot heal from a peer)
+    /// and reopening, or a successful explicit recovery.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_tiers(root, &[])
     }
@@ -1033,6 +1123,7 @@ impl Database {
             symbols: Arc::new(Mutex::new(dictionary)),
             read_only: Arc::new(AtomicBool::new(read_only)),
             auto_seal_allowed: Arc::new(AtomicBool::new(true)),
+            damaged: Arc::new(DamagedRegistry::new()),
             lock_guard: Mutex::new(Some(guard)),
         };
         if !read_only {
@@ -1068,6 +1159,69 @@ impl Database {
     /// skipped; writes fail with [`Error::ReadOnly`]).
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Rebuild the damaged-partition registry read-only after the
+    /// root tree was replaced wholesale (snapshot install, including
+    /// the rollback-to-old-tree path): verdict caches from the old
+    /// tree are dropped, then every partition is re-checked with
+    /// fresh metadata/checksum verdicts so a partition healed by the
+    /// incoming tree serves again while damage in a restored old
+    /// tree is re-registered. Runs under the install's write lock
+    /// with no writers live, so length disagreement is damage, not
+    /// a transient flush.
+    pub(crate) fn refresh_damaged_partitions(&self) {
+        crate::partition::clear_partition_checksum_verdicts();
+        self.damaged.clear_all();
+        let Ok(dates) = self.root_subdirs() else {
+            return;
+        };
+        for date_dir in dates {
+            let Ok(date) = date_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_string())
+                .and_then(|n| Date::parse(&n).ok())
+                .ok_or(())
+            else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(&date_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let part_path = entry.path();
+                if !part_path.is_dir() || !part_path.join(".schema").exists() {
+                    continue;
+                }
+                let Ok(table_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if is_drop_trash_name(&table_name) {
+                    continue;
+                }
+                let schema_path = part_path.join(".schema");
+                if schema_file_is_empty(&schema_path) {
+                    continue;
+                }
+                let schema = match read_schema_file(&schema_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.damaged.register(&part_path, e.to_string());
+                        continue;
+                    }
+                };
+                let partition =
+                    crate::partition::Partition::new(part_path.clone(), date, table_name, schema);
+                if let Err(e) = partition.row_count() {
+                    self.damaged.register(&part_path, e.to_string());
+                    continue;
+                }
+                if let Err(e) = partition.live_row_count() {
+                    self.damaged.register(&part_path, e.to_string());
+                }
+            }
+        }
     }
 
     /// Whether local `append`-triggered auto-seal is enabled (design
@@ -1265,6 +1419,7 @@ impl Database {
             Arc::clone(&self.auto_seal_allowed),
         );
         table.set_tiers(Arc::clone(&self.tiers));
+        table.set_damaged_registry(Arc::clone(&self.damaged));
         Ok(table)
     }
 
@@ -1297,6 +1452,7 @@ impl Database {
             Arc::clone(&self.auto_seal_allowed),
         );
         table.set_tiers(Arc::clone(&self.tiers));
+        table.set_damaged_registry(Arc::clone(&self.damaged));
         table.set_cluster_by(cluster_by.clone())?;
         // Persist (or clear) the config. A plain file at the root:
         // discovery iterates subdirectories only, and snapshot
@@ -1428,6 +1584,7 @@ impl Database {
                     Arc::clone(&self.auto_seal_allowed),
                 );
                 table.set_tiers(Arc::clone(&self.tiers));
+                table.set_damaged_registry(Arc::clone(&self.damaged));
                 // Adopt the on-disk header identity when present
                 // (v2); a v1 file leaves the name-derived id and
                 // version 1 in place.
@@ -1525,7 +1682,15 @@ impl Database {
         // interrupted before any column data; there is nothing to
         // recover from it (same as a missing partition).
         let schema = if schema_path.exists() && !schema_file_is_empty(&schema_path) {
-            read_schema_file(&schema_path)?
+            match read_schema_file(&schema_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    // #468: a partition recovery cannot even schema-
+                    // parse is damaged: refuse its access loudly too.
+                    self.damaged.register(&path, e.to_string());
+                    return Err(e);
+                }
+            }
         } else {
             return Ok(RecoveryReport {
                 path,
@@ -1538,7 +1703,7 @@ impl Database {
                 skipped_error: None,
             });
         };
-        if let Some(floor) = boot_floor {
+        let result = if let Some(floor) = boot_floor {
             // #397 Step 1c: startup recovery is the only form that
             // applies the manifest boot cut (runtime recovery would
             // cut rows acked after the certification).
@@ -1547,6 +1712,22 @@ impl Database {
             recover_partition_dir(&path, &schema)
         } else {
             recover_partition_dir_deferred_cleanup(&path, &schema)
+        };
+        // #468: record/clear the damaged-partition verdict recovery
+        // just produced for this path.
+        match result {
+            Ok(report) => {
+                if let Some(msg) = &report.skipped_error {
+                    self.damaged.register(&path, msg.clone());
+                } else {
+                    self.damaged.clear(&path);
+                }
+                Ok(report)
+            }
+            Err(e) => {
+                self.damaged.register(&path, e.to_string());
+                Err(e)
+            }
         }
     }
 
@@ -1782,6 +1963,15 @@ impl Database {
         for tier_root in self.tiers.all_roots() {
             cleanup_orphan_partition_skeletons(&tier_root);
         }
+        // #468: the per-partition pass above registered damage
+        // against the schemas/files as found; the journal
+        // roll-forwards and stale-schema repairs since then may
+        // have healed exactly those partitions (e.g. an ALTER
+        // journal flipping `.schema` to match the live generation).
+        // Re-derive the registry from the settled tree so a healed
+        // partition serves again in this process instead of
+        // refusing on a stale verdict.
+        self.refresh_damaged_partitions();
         Ok(reports)
     }
 

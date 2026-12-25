@@ -4953,6 +4953,17 @@ pub struct PartitionChecksumReport {
     /// miss, so anything that cannot be classified safely lands
     /// here rather than in `meta_issues`.
     pub meta_warns: Vec<String>,
+    /// #468: a strict partition manifest (same generation + schema
+    /// pin) whose certified prefix no longer verifies — a column
+    /// file shorter than its certified length, a prefix CRC
+    /// mismatch, a sealed `.parted` disagreement, or a corrupt
+    /// manifest. Certified bytes lost after certification is hard
+    /// corruption even when a `.checksums` sidecar exists (the
+    /// sidecar's shorter-than-recorded shape is benign only for
+    /// post-checkpoint truncations the manifest also certifies).
+    /// `None` for stale-generation/stale-schema manifests and
+    /// compressed generations (legacy/container rules own those).
+    pub manifest_issue: Option<String>,
 }
 
 impl PartitionChecksumReport {
@@ -4964,6 +4975,9 @@ impl PartitionChecksumReport {
                 "{}: checksum sidecar corrupt: {detail}",
                 self.storage.display()
             ));
+        }
+        if let Some(issue) = &self.manifest_issue {
+            return Some(issue.clone());
         }
         for (name, status) in &self.columns {
             if let ColumnChecksumStatus::Mismatch {
@@ -4999,6 +5013,7 @@ impl PartitionChecksumReport {
 
     pub fn is_clean(&self) -> bool {
         self.corruption().is_none()
+            && self.manifest_issue.is_none()
             && self.length_issues.is_empty()
             && self.wal_issues.is_empty()
             && self.meta_issues.is_empty()
@@ -5120,6 +5135,7 @@ pub fn verify_partition_checksums_report(
         wal_issues: Vec::new(),
         meta_issues: Vec::new(),
         meta_warns: Vec::new(),
+        manifest_issue: None,
     };
     // A compressed generation legitimately has no raw column files for
     // its encoded fixed columns; only raw generations must carry every
@@ -5147,7 +5163,41 @@ pub fn verify_partition_checksums_report(
         let status = verify_sidecar_file(storage, &name, entries.get(&name), raw_generation)?;
         report.columns.push((name, status));
     }
+    // #468: the strict-manifest verdict rides along regardless of
+    // sidecar presence (a present sidecar must not mask certified
+    // bytes lost after its checkpoint).
+    report.manifest_issue = strict_manifest_issue(storage, schema);
     Ok(report)
+}
+
+/// Partition root for a storage dir (parent when `storage` is a
+/// `gen-NNNNNN` directory, the dir itself for legacy gen 0).
+pub(crate) fn partition_root_of_storage(storage: &Path) -> PathBuf {
+    match storage.file_name().and_then(|n| n.to_str()) {
+        Some(name) if is_generation_name(name) => storage
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| storage.to_path_buf()),
+        _ => storage.to_path_buf(),
+    }
+}
+
+/// #468 strict-manifest verdict for one storage dir: `Some` when a
+/// strict manifest's certified prefix fails verification (or the
+/// manifest itself refuses to classify), `None` when there is no
+/// strict manifest (absent, stale generation/schema, compressed)
+/// for legacy/container rules to own.
+fn strict_manifest_issue(storage: &Path, schema: &[ColumnDef]) -> Option<String> {
+    let root = partition_root_of_storage(storage);
+    match crate::manifest_recovery::prepare_boot_cut(&root, storage, schema, 0) {
+        Ok(Some(cut)) if cut.strict => {
+            crate::manifest_recovery::verify_boot_cut_prefix(&cut, storage, schema)
+                .err()
+                .map(|e| e.to_string())
+        }
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// Offline column-length audit for one storage directory: every
@@ -6682,54 +6732,100 @@ pub(crate) fn verify_partition_checksums(storage: &Path, schema: &[ColumnDef]) -
 }
 
 /// Process-lifetime memo for partition checksum verdicts, keyed by
-/// (storage dir, sidecar content CRC): a sidecar rewrite
-/// (checkpoint / generation publish / deferred sync) changes the
-/// key and forces a fresh verification, while appends — which
-/// never rewrite checkpointed prefix bytes — reuse the verdict.
-/// Recovery, `VERIFY TABLE`, and `admin verify-data` always verify
-/// fresh and never consult this cache.
-type ChecksumVerdictKey = (PathBuf, u32);
-static CHECKSUM_VERDICTS: OnceLock<Mutex<HashMap<ChecksumVerdictKey, Option<String>>>> =
+/// (storage dir, schema fingerprint, sidecar content CRC, manifest
+/// content CRC): a sidecar or manifest rewrite (checkpoint /
+/// generation publish / deferred sync) changes the key and forces a
+/// fresh verification, while appends — which never rewrite
+/// checkpointed prefix bytes — reuse the verdict. Recovery,
+/// `VERIFY TABLE`, and `admin verify-data` always verify fresh and
+/// never consult this cache; a snapshot swap clears it (the tree
+/// under the same paths was replaced wholesale).
+///
+/// The key alone cannot see a column file restored/truncated in
+/// place (#468: copying certified bytes back over a torn file
+/// changes neither sidecar nor manifest CRC), so each entry also
+/// stores a (length, mtime) snapshot of the schema column files it
+/// was computed against. A healthy verdict stays valid while files
+/// only grow by appends; a damaged verdict is rechecked on ANY
+/// snapshot change (length or mtime — a same-length restore must
+/// clear it); any shrink rechecks even a healthy verdict.
+type ChecksumVerdictKey = (PathBuf, u32, u32, u32);
+type ChecksumVerdict = (
+    Option<String>,
+    Vec<(Option<u64>, Option<std::time::SystemTime>)>,
+);
+static CHECKSUM_VERDICTS: OnceLock<Mutex<HashMap<ChecksumVerdictKey, ChecksumVerdict>>> =
     OnceLock::new();
 
+/// Metadata snapshot of the schema column files in `storage`:
+/// (length, modified time) per column, `None` when missing. Stat
+/// only — never reads column bytes.
+fn column_file_snapshot(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Vec<(Option<u64>, Option<std::time::SystemTime>)> {
+    schema
+        .iter()
+        .map(|column| match fs::metadata(storage.join(&column.name)) {
+            Ok(meta) => (Some(meta.len()), meta.modified().ok()),
+            Err(_) => (None, None),
+        })
+        .collect()
+}
+
+/// Drop every memoized checksum/manifest verdict. Called when the
+/// data root was replaced wholesale (snapshot install / rollback):
+/// the same storage paths now hold different bytes, and a keyed
+/// verdict computed against the old tree must never answer for the
+/// new one.
+pub(crate) fn clear_partition_checksum_verdicts() {
+    if let Some(cache) = CHECKSUM_VERDICTS.get() {
+        crate::lock(cache).clear();
+    }
+}
+
 /// Memoized hard-corruption verdict for one storage dir: `Some`
-/// when the sidecar is malformed or a checkpointed column file
-/// fails its recorded CRC (see [`PartitionChecksumReport::corruption`]).
-/// Absent sidecar (pre-F3 dir) falls back to a strict partition
-/// manifest's recorded prefixes (#397 Step 1c); no certification
+/// when the sidecar is malformed, a checkpointed column file fails
+/// its recorded CRC, or a strict partition manifest's certified
+/// prefix no longer verifies (see
+/// [`PartitionChecksumReport::corruption`]; #468: the manifest
+/// verdict applies even when a sidecar is present — the sidecar's
+/// shorter-than-recorded benign shape must not mask certified
+/// bytes lost after the sidecar checkpoint). No certification
 /// record at all yields `None` (unverified here; recovery owns
 /// those verdicts).
 fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> Option<String> {
-    let sidecar_bytes = match fs::read(storage.join(CHECKSUMS_FILE)) {
-        Ok(b) => b,
-        Err(_) => {
-            // #397 Step 1c: without a sidecar, a strict partition
-            // manifest is the certification record — a recorded
-            // prefix that no longer verifies is the same
-            // hard-corruption verdict the sidecar would carry (F3
-            // parity for manifest-only trees). Legacy unverified
-            // dirs (no manifest either) still read as `None`.
-            let root = match storage.file_name().and_then(|n| n.to_str()) {
-                Some(name) if is_generation_name(name) => storage
-                    .parent()
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_else(|| storage.to_path_buf()),
-                _ => storage.to_path_buf(),
-            };
-            return match crate::manifest_recovery::prepare_boot_cut(&root, storage, schema, 0) {
-                Ok(Some(cut)) if cut.strict => {
-                    crate::manifest_recovery::verify_boot_cut_prefix(&cut, storage, schema)
-                        .err()
-                        .map(|e| e.to_string())
-                }
-                _ => None,
-            };
-        }
-    };
-    let key = (storage.to_path_buf(), crc32c_fast(&sidecar_bytes));
+    let sidecar_crc = fs::read(storage.join(CHECKSUMS_FILE))
+        .map(|b| crc32c_fast(&b))
+        .unwrap_or(0);
+    let root = partition_root_of_storage(storage);
+    let manifest_crc = fs::read(root.join(".manifest"))
+        .map(|b| crc32c_fast(&b))
+        .unwrap_or(0);
+    let schema_crc = crc32c_fast(format!("{schema:?}").as_bytes());
+    let key = (storage.to_path_buf(), schema_crc, sidecar_crc, manifest_crc);
+    let snapshot = column_file_snapshot(storage, schema);
     let cache = CHECKSUM_VERDICTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(verdict) = crate::lock(cache).get(&key) {
-        return verdict.clone();
+    {
+        let cache = crate::lock(cache);
+        if let Some((verdict, stored)) = cache.get(&key) {
+            let still_valid = match verdict {
+                // Healthy: appends only grow files and never rewrite
+                // checkpointed prefixes, so growth keeps the verdict;
+                // any shrink (truncate/restore-cut/delete) rechecks.
+                None => snapshot
+                    .iter()
+                    .zip(stored.iter())
+                    .all(|((len, _), (was, _))| len.unwrap_or(0) >= was.unwrap_or(0)),
+                // Damaged: the way out is restoring bytes in place,
+                // which may keep lengths (same-length rewrite) — any
+                // length/mtime change forces a fresh verification.
+                Some(_) => snapshot == *stored,
+            };
+            if still_valid {
+                return verdict.clone();
+            }
+        }
     }
     let report = verify_partition_checksums_report(storage, schema).ok()?;
     let verdict = report.corruption();
@@ -6737,7 +6833,7 @@ fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> Option<Stri
     if cache.len() >= 4096 && !cache.contains_key(&key) {
         cache.clear();
     }
-    cache.insert(key, verdict.clone());
+    cache.insert(key, (verdict.clone(), snapshot));
     verdict
 }
 
@@ -7929,6 +8025,7 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                                 part_root.display()
                             )],
                             meta_warns: Vec::new(),
+                            manifest_issue: None,
                         },
                     ));
                 } else if partition_has_staging_entries(&part_root) {
@@ -7953,6 +8050,7 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                                  entries (.seg-*/.copy-tmp-*/.alter-tmp-*) and no .schema",
                                 part_root.display()
                             )],
+                            manifest_issue: None,
                         },
                     ));
                 }
@@ -8061,6 +8159,7 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
                     wal_issues: Vec::new(),
                     meta_issues: root_issues,
                     meta_warns: Vec::new(),
+                    manifest_issue: None,
                 },
             ));
         }
@@ -11535,13 +11634,16 @@ fn recover_partition_dir_inner(
         // #397 Step 1c: a manifest naming THIS compressed generation
         // must agree on rows/codec (no cut ever applies here — the
         // generation is immutable); a stale-generation manifest is a
-        // transitional cache and is ignored. Boot form only (see
-        // `recover_partition_dir_for_boot`).
-        if let Some(floor) = replay_floor {
-            crate::manifest_recovery::verify_compressed_manifest(
-                path, &storage, plan.rows, computed, floor,
-            )?;
-        }
+        // transitional cache and is ignored. All recovery forms
+        // (#468): a disagreeing compressed manifest is damage the
+        // caller must skip untouched, never a state to truncate into.
+        crate::manifest_recovery::verify_compressed_manifest(
+            path,
+            &storage,
+            plan.rows,
+            computed,
+            replay_floor.unwrap_or(0),
+        )?;
         if cleanup_gens {
             // Superseded-generation cleanup runs BEFORE the layout
             // heal above would be wrong order — heal already wrote
@@ -11652,7 +11754,24 @@ fn recover_partition_dir_inner(
     // certified row count. No manifest = legacy torn-tail recovery.
     let boot_cut = match replay_floor {
         Some(floor) => crate::manifest_recovery::prepare_boot_cut(path, &storage, schema, floor)?,
-        None => None,
+        None => {
+            // #468 guard for the legacy/runtime forms: a strict
+            // manifest's certified prefix must verify BEFORE any
+            // truncation below, so legacy min-length recovery can
+            // never silently cut healthy certified columns down to
+            // a torn column's length. A short/CRC-diverged prefix
+            // refuses here and the caller skips the partition
+            // byte-for-byte untouched (heal from a peer or restore
+            // is the way out). Stale-generation/stale-schema
+            // manifests keep legacy behavior exactly.
+            match crate::manifest_recovery::prepare_boot_cut(path, &storage, schema, 0)? {
+                Some(cut) if cut.strict => {
+                    crate::manifest_recovery::verify_boot_cut_prefix(&cut, &storage, schema)?;
+                    None
+                }
+                _ => None,
+            }
+        }
     };
     // F3 (durability audit): verify checkpointed column bytes
     // against the `.checksums` sidecar BEFORE any truncation
@@ -12077,6 +12196,13 @@ pub struct Partition {
     /// (dir, sidecar version) at construction; compressed
     /// generations are CRC-validated by their containers instead.
     checksum_error: Option<String>,
+    /// #468 damaged verdict pinned by `Table::partition` when the
+    /// owning database's recovery skipped this partition: surfaced
+    /// by `row_count`/`live_row_count`/column reads as
+    /// `CorruptColumnFile` so no read path serves partial data,
+    /// while the handle itself still opens (discovery and other
+    /// partitions proceed). Snapshot clones share it.
+    damaged_error: Option<String>,
 }
 
 impl Partition {
@@ -12116,7 +12242,14 @@ impl Partition {
             updated_cache: Mutex::new(HashMap::new()),
             updated_var_cache: Mutex::new(HashMap::new()),
             tier_pin: None,
+            damaged_error: None,
         }
+    }
+
+    /// Pin the #468 damaged verdict on this handle (set by
+    /// `Table::partition` from the database's damaged registry).
+    pub(crate) fn set_damaged_error(&mut self, message: String) {
+        self.damaged_error = Some(message);
     }
 
     /// Cap the rows this (read-only) handle exposes at the
@@ -12281,6 +12414,7 @@ impl Partition {
             cz_mmaps: Arc::clone(&self.cz_mmaps),
             tier_pin: self.tier_pin.clone(),
             checksum_error: self.checksum_error.clone(),
+            damaged_error: self.damaged_error.clone(),
         }
     }
 
@@ -12373,6 +12507,13 @@ impl Partition {
         self.updated_state = None;
         self.updated_cache = Mutex::new(HashMap::new());
         self.updated_var_cache = Mutex::new(HashMap::new());
+        // A successful recovery repaired the lengths this handle
+        // refuses on (#468): drop the pinned damaged verdict. The
+        // checksum verdict is recomputed from the recovered bytes
+        // on the next fresh handle; this handle's mmaps were just
+        // reset above, so rotation here only drops the stale pin
+        // when recovery itself verified the strict prefix it kept.
+        self.damaged_error = None;
         Ok(report)
     }
 
@@ -12601,6 +12742,14 @@ impl Partition {
     /// length is not a multiple of its fixed width, or if two columns disagree
     /// on the row count.
     pub fn row_count(&self) -> Result<usize> {
+        // #468: a handle pinned as damaged (recovery skipped this
+        // partition) refuses even the metadata count — but only
+        // handles minted via `Table::partition` carry the verdict;
+        // direct `Partition::new` handles (replay/heal internals)
+        // keep pure metadata semantics and observe torn tails.
+        if let Some(msg) = &self.damaged_error {
+            return Err(Error::CorruptColumnFile(msg.clone()));
+        }
         if let Some(hint) = *crate::lock(&self.row_count_hint) {
             return Ok(hint);
         }
@@ -12618,6 +12767,9 @@ impl Partition {
     /// (replay/`physical_row_count_for_date` must still observe
     /// torn tails so WAL overlap-compare + F4 heal can act).
     pub(crate) fn live_row_count(&self) -> Result<usize> {
+        if let Some(msg) = &self.damaged_error {
+            return Err(Error::CorruptColumnFile(msg.clone()));
+        }
         if let Some(msg) = &self.checksum_error {
             return Err(Error::CorruptColumnFile(msg.clone()));
         }
@@ -13272,7 +13424,23 @@ impl Partition {
     /// `idx`, the materialised patched image is returned (cached in
     /// `updated_cache`, exactly like the decoded-compression cache);
     /// otherwise the raw slice, byte-for-byte the pre-UPDATE path.
+    /// #468: a memoized corruption verdict (sidecar bit-rot or a
+    /// strict manifest's certified prefix failing) refuses every
+    /// column read on this handle — direct library reads must
+    /// never serve partial/uncertified bytes either. Pure metadata
+    /// (`row_count`) keeps its semantics for replay/heal.
+    fn refuse_if_damaged(&self) -> Result<()> {
+        if let Some(msg) = &self.damaged_error {
+            return Err(Error::CorruptColumnFile(msg.clone()));
+        }
+        match &self.checksum_error {
+            Some(msg) => Err(Error::CorruptColumnFile(msg.clone())),
+            None => Ok(()),
+        }
+    }
+
     fn typed_slice<T>(&self, idx: usize) -> Result<&[T]> {
+        self.refuse_if_damaged()?;
         if let Some(state) = &self.updated_state {
             if let Some(def) = self.schema.get(idx) {
                 if let Some(ord) = state.patch_index(&def.name) {
@@ -13811,6 +13979,7 @@ impl Partition {
         &'a self,
         idx: usize,
     ) -> Result<(&'a [u64], &'a [u8], Option<crate::types::TextVarDense<'a>>)> {
+        self.refuse_if_damaged()?;
         let Some(pair) = self.var_pair_for_index(idx)? else {
             return Ok((&[], &[], None));
         };
@@ -13919,6 +14088,7 @@ impl Partition {
 
     /// Any column as a [`ColumnSlice`], dispatching on the schema type.
     pub fn column(&self, name: &str) -> Result<ColumnSlice<'_>> {
+        self.refuse_if_damaged()?;
         let idx = self.column_index(name)?;
         let (ty, scale, precision, is_var) = match self.schema.get(idx) {
             Some(column) => (
