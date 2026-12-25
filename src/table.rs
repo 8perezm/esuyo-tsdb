@@ -4213,6 +4213,7 @@ mod tests {
                 suite: crate::compress::DEFAULT_SUITE,
                 require_closed: false,
                 publish_lock: None,
+                expected_codec_crc: None,
             };
             let _ = tx_pub.send(crate::compression::compress_partition_dir(
                 &pub_root,
@@ -4239,6 +4240,7 @@ mod tests {
             suite: crate::compress::DEFAULT_SUITE,
             require_closed: false,
             publish_lock: None,
+            expected_codec_crc: None,
         };
         let retry = crate::compression::compress_partition_dir(&part_root, &schema, &opts)
             .expect("compression retry");
@@ -5323,6 +5325,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress fixture");

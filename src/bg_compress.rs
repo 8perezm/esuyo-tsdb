@@ -1,0 +1,679 @@
+//! Background compress worker (#447), mirroring [`crate::bg_vacuum`]:
+//! a logged `CompressPartition` record schedules the deterministic
+//! encode+publish on a single worker instead of running it inside
+//! `apply()`, so the apply loop (and, on the leader, every write
+//! queued behind the gate) no longer stalls for the whole encode.
+//!
+//! Fence: the record's `expected_desc`/`plan_id` codec_crc is
+//! verified inside `compress_partition_dir` on the in-memory encode,
+//! BEFORE anything is staged or published — a node whose source
+//! bytes diverge from the leader's never publishes a generation.
+//! The job's settled error is recorded and the seal-watermark clamp
+//! for the record seq is released only on a successful publish, so
+//! a failed job keeps the record replayable (restart re-schedules
+//! it) and checkpointing/snapshots never certify past it (the same
+//! contract as bg_vacuum). Same-partition appends wait the job out
+//! at the apply barrier (`wait_pending_compress`); other
+//! partitions' records apply freely.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::error::{Error, Result};
+use crate::partition::LayoutDesc;
+use crate::table::Table;
+use crate::types::{ColumnDef, Date};
+
+struct Job {
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    table: Table,
+    root: PathBuf,
+    date: Date,
+    #[allow(dead_code)]
+    schema: Vec<ColumnDef>,
+    source_desc: LayoutDesc,
+    expected_desc: LayoutDesc,
+    suite: crate::compress::SuiteConfig,
+    plan_id: u32,
+    attempts: u32,
+    /// Per-date layout guard held for the whole job (detached from
+    /// the scheduling thread): excludes a MOVE of `date` while the
+    /// compress builds/publishes against `root` (same guard the
+    /// synchronous apply path relied on via `compress_partition_date`).
+    layout: Option<crate::tiering::TierLayoutGuard>,
+    done: DoneSignal,
+    /// Log seq of the `CompressPartition` record that scheduled this
+    /// job (0 = standalone-style): clamped in the engine's seal
+    /// watermark while unsettled, released by the worker on success.
+    record_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BgCompressStats {
+    pub builds: u64,
+    pub publishes: u64,
+    pub retries: u64,
+    pub last_build_ms: u64,
+}
+
+struct CompDone {
+    done: bool,
+    error: Option<(std::io::ErrorKind, String)>,
+    outcome: Option<crate::compression::CompressOutcome>,
+}
+
+fn err_tuple(e: &Error) -> (std::io::ErrorKind, String) {
+    match e {
+        Error::Io(io) => (io.kind(), io.to_string()),
+        other => (std::io::ErrorKind::Other, format!("{other}")),
+    }
+}
+
+type DoneSignal = Arc<(Mutex<CompDone>, Condvar)>;
+
+struct Slot {
+    /// Engine data root (hot root) this partition belongs to; lets
+    /// the wait helpers find slots after their partition moved tier.
+    engine_root: PathBuf,
+    done: DoneSignal,
+    last_record_seq: u64,
+}
+
+#[derive(Default)]
+struct State {
+    slots: HashMap<(PathBuf, Date), Slot>,
+    stats: BgCompressStats,
+}
+
+struct Coordinator {
+    tx: Mutex<Option<std::sync::mpsc::Sender<Job>>>,
+    state: Mutex<State>,
+}
+
+static COORD: std::sync::OnceLock<Coordinator> = std::sync::OnceLock::new();
+
+// Fault hook (mirrors bg_vacuum): 1 = before build. Scoped to a
+// partition root so parallel tests cannot consume each other's hook.
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_POINT: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_REACHED: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_pause_for_root(point: u32, root: Option<&std::path::Path>) {
+    *PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
+    PAUSE_RELEASE.store(false, Ordering::SeqCst);
+    PAUSE_REACHED.store(0, Ordering::SeqCst);
+    PAUSE_POINT.store(point, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn wait_pause(point: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if PAUSE_REACHED.load(Ordering::SeqCst) == point {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn release_pause() {
+    PAUSE_RELEASE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause(point: u32, root: &std::path::Path) {
+    let applies = {
+        let scoped = PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner());
+        PAUSE_POINT.load(Ordering::SeqCst) == point
+            && scoped.as_ref().is_none_or(|t| root.starts_with(t))
+    };
+    if !applies {
+        return;
+    }
+    PAUSE_REACHED.store(point, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !PAUSE_RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    PAUSE_POINT.store(0, Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn pause(_point: u32, _root: &std::path::Path) {}
+
+fn coord() -> &'static Coordinator {
+    COORD.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let worker_tx = tx.clone();
+        let c = Coordinator {
+            tx: Mutex::new(Some(tx)),
+            state: Mutex::new(State::default()),
+        };
+        std::thread::Builder::new()
+            .name("bg-compress".into())
+            .spawn(move || worker(rx, worker_tx))
+            .expect("spawn bg-compress worker");
+        c
+    })
+}
+
+fn new_done() -> DoneSignal {
+    Arc::new((
+        Mutex::new(CompDone {
+            done: false,
+            error: None,
+            outcome: None,
+        }),
+        Condvar::new(),
+    ))
+}
+
+fn schedule(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    table: Table,
+    engine_root: PathBuf,
+    root: PathBuf,
+    date: Date,
+    schema: Vec<ColumnDef>,
+    source_desc: LayoutDesc,
+    expected_desc: LayoutDesc,
+    suite: crate::compress::SuiteConfig,
+    plan_id: u32,
+    record_seq: u64,
+    layout: Option<crate::tiering::TierLayoutGuard>,
+) {
+    let c = coord();
+    let key = (root.clone(), date);
+    let mut state = c.state.lock().expect("bg-compress state");
+    let slot = state.slots.entry(key).or_insert_with(|| Slot {
+        engine_root: engine_root.clone(),
+        done: new_done(),
+        last_record_seq: 0,
+    });
+    // Duplicate record delivery/replay: already scheduled for this seq.
+    if record_seq > 0 && record_seq <= slot.last_record_seq {
+        let done = Arc::clone(&slot.done);
+        drop(state);
+        if settled_ok(&done) {
+            crate::bg_seal::note_seal_published_for(&root, record_seq);
+        }
+        return;
+    }
+    if record_seq > slot.last_record_seq {
+        slot.last_record_seq = record_seq;
+    }
+    let done = new_done();
+    slot.done = Arc::clone(&done);
+    drop(state);
+    let part_root = root.clone();
+    let job = Job {
+        handle,
+        table,
+        root,
+        date,
+        schema,
+        source_desc,
+        expected_desc,
+        suite,
+        plan_id,
+        attempts: 0,
+        layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
+        done: Arc::clone(&done),
+        record_seq,
+    };
+    // Clamp the seal watermark below this record until the worker
+    // settles the job successfully (shared registry in bg_seal).
+    crate::bg_seal::note_seal_pending_for(&part_root, record_seq);
+    let tx = c.tx.lock().expect("bg-compress tx");
+    if let Some(tx) = tx.as_ref() {
+        if tx.send(job).is_err() {
+            crate::bg_seal::note_seal_published_for(&part_root, record_seq);
+            mark_done(
+                &done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "bg-compress worker unavailable".into(),
+                )),
+                None,
+            );
+        }
+    }
+}
+
+/// Schedule a replicated compress for `date`, fenced on the record's
+/// source/expected descriptors and codec plan id (#447).
+pub(crate) fn schedule_handle_at(
+    handle: Arc<crate::sql::catalog::TableHandle>,
+    date: Date,
+    source_desc: LayoutDesc,
+    expected_desc: LayoutDesc,
+    suite: u32,
+    plan_id: u32,
+    record_seq: u64,
+) -> Result<()> {
+    if handle.is_in_memory() {
+        return Ok(());
+    }
+    let Some(table) = handle.disk_table_clone() else {
+        return Ok(());
+    };
+    // Take the layout guard BEFORE resolving the partition root so a
+    // concurrent MOVE cannot switch the tier under this job.
+    let layout = table.tier_registry().map(|reg| reg.begin_layout(date));
+    let root = table.partition_path_bg(date)?;
+    schedule(
+        Arc::clone(&handle),
+        table.clone(),
+        table.bg_root(),
+        root,
+        date,
+        handle.schema().to_vec(),
+        source_desc,
+        expected_desc,
+        crate::compress::SuiteConfig {
+            suite,
+            ..crate::compress::DEFAULT_SUITE
+        },
+        plan_id,
+        record_seq,
+        layout,
+    );
+    Ok(())
+}
+
+fn signal_for(root: &Path, date: Date) -> Option<DoneSignal> {
+    let state = coord().state.lock().expect("bg-compress state");
+    state
+        .slots
+        .get(&(root.to_path_buf(), date))
+        .map(|s| Arc::clone(&s.done))
+}
+
+fn signal_done(signal: &DoneSignal) -> bool {
+    signal.0.lock().expect("bg-compress done").done
+}
+
+fn settle_signal(signal: &DoneSignal, slice: Duration) {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-compress done");
+    loop {
+        if done.done {
+            return;
+        }
+        let (guard, _) = cv.wait_timeout(done, slice).expect("bg-compress cv");
+        done = guard;
+    }
+}
+
+fn signals_for(engine_root: &Path, targets: &[(String, Date)]) -> Vec<DoneSignal> {
+    let state = coord().state.lock().expect("bg-compress state");
+    targets
+        .iter()
+        .filter_map(|(table, date)| {
+            let Ok(date_dir) = crate::tiering::date_root_on_disk(engine_root, *date) else {
+                return None;
+            };
+            let part = date_dir.join(table);
+            state.slots.get(&(part, *date)).map(|s| Arc::clone(&s.done))
+        })
+        .filter(|sig| !signal_done(sig))
+        .collect()
+}
+
+/// Wait until every in-flight compress on the specific `(table,
+/// date)` partitions has settled (published or failed), including
+/// jobs scheduled while waiting. Mirrors
+/// `bg_vacuum::wait_partitions_settled`.
+pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    loop {
+        let signals = signals_for(root, targets);
+        if signals.is_empty() {
+            return;
+        }
+        for signal in &signals {
+            settle_signal(signal, Duration::from_secs(30));
+        }
+    }
+}
+
+/// Wait out pending compress jobs on `targets` (#447 apply barrier):
+/// same-partition appends must land either fully before the publish
+/// fence is taken or after it, never inside the encode (the build's
+/// revalidation would discard it and the recorded codec fence names
+/// the pre-append source). Other partitions never wait here.
+pub fn wait_pending_compress(root: &Path, targets: &[(String, Date)]) {
+    wait_partitions_settled(root, targets);
+}
+
+/// Wait for the in-flight compress set at call time (one-shot form,
+/// like `bg_vacuum::wait_inflight_settled`).
+pub fn wait_inflight_settled(root: &Path) {
+    let signals: Vec<DoneSignal> = {
+        let state = coord().state.lock().expect("bg-compress state");
+        state
+            .slots
+            .iter()
+            .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+            .map(|(_, s)| Arc::clone(&s.done))
+            .filter(|sig| !signal_done(sig))
+            .collect()
+    };
+    for signal in &signals {
+        settle_signal(signal, Duration::from_secs(30));
+    }
+}
+
+/// Bounded form of [`wait_all_settled`]: `true` when every
+/// in-flight compress under `root` settled within `bound`.
+pub fn wait_all_settled_bounded(root: &Path, bound: Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-compress state");
+            state
+                .slots
+                .iter()
+                .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+                .map(|(_, s)| Arc::clone(&s.done))
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        for signal in &signals {
+            let (lock, cv) = &**signal;
+            let mut done = lock.lock().expect("bg-compress done");
+            loop {
+                if done.done {
+                    break;
+                }
+                let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                if remain.is_zero() {
+                    return false;
+                }
+                let (guard, _) = cv
+                    .wait_timeout(done, remain.min(Duration::from_millis(100)))
+                    .expect("bg-compress cv");
+                done = guard;
+            }
+        }
+    }
+}
+
+/// Wait until every in-flight compress under `root` settles
+/// (snapshot/PITR paths, like `bg_vacuum::wait_all_settled`).
+pub fn wait_all_settled(root: &Path) {
+    loop {
+        let signals: Vec<DoneSignal> = {
+            let state = coord().state.lock().expect("bg-compress state");
+            state
+                .slots
+                .iter()
+                .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+                .map(|(_, s)| Arc::clone(&s.done))
+                .filter(|sig| !signal_done(sig))
+                .collect()
+        };
+        if signals.is_empty() {
+            return;
+        }
+        for signal in &signals {
+            settle_signal(signal, Duration::from_secs(30));
+        }
+    }
+}
+
+/// Wait for the newest compress job of `(root, date)` and report its
+/// recorded error (leader statement completion, tests).
+pub fn wait_result_settled(root: &Path, date: Date) -> Result<()> {
+    let Some(signal) = signal_for(root, date) else {
+        return Ok(());
+    };
+    settle_signal(&signal, Duration::from_secs(30));
+    let done = signal.0.lock().expect("bg-compress done");
+    match &done.error {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
+        None => Ok(()),
+    }
+}
+
+/// Recorded error of the newest settled-failed compress under
+/// `root`, if any (PITR restore certification, like
+/// `bg_vacuum::settled_error`).
+pub fn settled_error(root: &Path) -> Option<String> {
+    let state = coord().state.lock().expect("bg-compress state");
+    for ((_, _), s) in state
+        .slots
+        .iter()
+        .filter(|((r, _), s)| r.starts_with(root) || s.engine_root == root)
+    {
+        let done = s.done.0.lock().expect("bg-compress done");
+        if done.done {
+            if let Some((kind, msg)) = &done.error {
+                return Some(format!("{kind:?}: {msg}"));
+            }
+        }
+    }
+    None
+}
+
+pub fn stats() -> BgCompressStats {
+    coord().state.lock().expect("bg-compress state").stats
+}
+
+fn mark_done(
+    signal: &DoneSignal,
+    error: Option<(std::io::ErrorKind, String)>,
+    outcome: Option<crate::compression::CompressOutcome>,
+) {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-compress done");
+    done.done = true;
+    done.error = error;
+    done.outcome = outcome;
+    cv.notify_all();
+}
+
+/// Whether `signal` settled successfully. Only a successful settle
+/// may release the record's seal-watermark clamp.
+fn settled_ok(signal: &DoneSignal) -> bool {
+    let done = signal.0.lock().expect("bg-compress done");
+    done.done && done.error.is_none()
+}
+
+fn stats_add(f: impl FnOnce(&mut BgCompressStats)) {
+    let mut state = coord().state.lock().expect("bg-compress state");
+    f(&mut state.stats);
+}
+
+fn worker(rx: std::sync::mpsc::Receiver<Job>, tx: std::sync::mpsc::Sender<Job>) {
+    for mut job in rx {
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process_job(&mut job, &tx)))
+                .is_err();
+        if panicked {
+            stats_add(|s| s.retries += 1);
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "background compress worker panicked; see stderr".into(),
+                )),
+                None,
+            );
+        }
+        // Release the clamp only on a successful settle (see
+        // bg_vacuum::worker): a failed settle keeps the record
+        // replayable instead of certifying past an unpublished
+        // compress.
+        if job.record_seq > 0 && settled_ok(&job.done) {
+            crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        }
+        let _ = &job.table;
+    }
+}
+
+fn target_retired(job: &Job) -> bool {
+    job.handle.is_retired()
+}
+
+fn succeed(job: &Job, outcome: crate::compression::CompressOutcome) {
+    if job.record_seq > 0 {
+        // Release the clamp before checkpointing so the watermark
+        // advances past this record (bg_vacuum order).
+        crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        crate::bg_seal::checkpoint_after_vacuum(&job.root);
+    }
+    stats_add(|s| s.publishes += 1);
+    mark_done(&job.done, None, Some(outcome));
+}
+
+fn fail(job: &Job, msg: (std::io::ErrorKind, String)) {
+    mark_done(&job.done, Some(msg), None);
+}
+
+fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
+    loop {
+        if target_retired(job) {
+            mark_done(&job.done, None, None);
+            return;
+        }
+        // In-place COPY deferral (mirrors bg_vacuum): a chunk landing
+        // after scheduling holds the partition; building now would
+        // encode under the invisible tail and the publish flip would
+        // scramble its coordinates. Requeue behind other jobs; the
+        // done signal stays pending so waiters keep waiting.
+        if job.handle.auto_seal_hold(job.date) {
+            let again = Job {
+                handle: Arc::clone(&job.handle),
+                table: job.table.clone(),
+                root: job.root.clone(),
+                date: job.date,
+                schema: job.schema.clone(),
+                source_desc: job.source_desc,
+                expected_desc: job.expected_desc,
+                suite: job.suite,
+                plan_id: job.plan_id,
+                attempts: job.attempts,
+                layout: job.layout.take(),
+                done: Arc::clone(&job.done),
+                record_seq: job.record_seq,
+            };
+            let txc = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let _ = txc.send(again);
+            });
+            return;
+        }
+        pause(1, &job.root);
+        let opts = crate::compression::CompressOptions {
+            suite: job.suite,
+            require_closed: true,
+            publish_lock: Some(job.handle.commit_lock_arc()),
+            expected_codec_crc: Some(job.plan_id),
+        };
+        let t0 = Instant::now();
+        let built = job.handle.compress_partition_date(job.date, &opts);
+        stats_add(|s| s.last_build_ms = t0.elapsed().as_millis() as u64);
+        match built {
+            Ok(outcome) => {
+                stats_add(|s| s.builds += 1);
+                // Post-build fence: the published (or pre-existing)
+                // generation must be exactly the record's expected
+                // post-state. The in-build expected-codec check
+                // already refused to publish a divergent encode;
+                // this covers the already-compressed race, where the
+                // outcome describes a generation this job did not
+                // build.
+                let cur = job.handle.current_layout_desc_for_date(job.date);
+                let desc_ok = match &cur {
+                    Ok(cur) => {
+                        *cur == job.expected_desc
+                            || (outcome.already_compressed
+                                && cur.codec_crc == outcome.codec_crc
+                                && cur.epoch >= job.expected_desc.epoch)
+                    }
+                    Err(_) => false,
+                };
+                if outcome.codec_crc == job.plan_id && desc_ok {
+                    succeed(job, outcome);
+                } else {
+                    fail(
+                        job,
+                        (
+                            std::io::ErrorKind::Other,
+                            format!(
+                                "CompressPartition for {} at {}: published codec_crc {:08x} / layout {:?} != expected codec {:08x} / {:?}",
+                                job.root.display(),
+                                job.date,
+                                outcome.codec_crc,
+                                cur.ok(),
+                                job.plan_id,
+                                job.expected_desc
+                            ),
+                        ),
+                    );
+                }
+                return;
+            }
+            Err(ref e) if matches!(e, Error::SchemaChanged(_)) => {
+                // A concurrent publish changed the source while the
+                // lock-free encode ran. If the expected post-state
+                // already landed, this job is done; if the source is
+                // still the recorded one, rebuild; anything else is
+                // a genuine state change the log must fence at the
+                // next positional record — fail loud (clamp kept).
+                if let Ok(cur) = job.handle.current_layout_desc_for_date(job.date) {
+                    if cur == job.expected_desc {
+                        succeed(
+                            job,
+                            crate::compression::CompressOutcome {
+                                rows: cur.body_rows,
+                                generation: String::new(),
+                                codec_crc: cur.codec_crc,
+                                already_compressed: true,
+                                elapsed_ms: 0,
+                            },
+                        );
+                        return;
+                    }
+                    if cur == job.source_desc {
+                        stats_add(|s| s.retries += 1);
+                        job.attempts += 1;
+                        if job.attempts < 5 {
+                            std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                            continue;
+                        }
+                    }
+                }
+                fail(job, err_tuple(e));
+                return;
+            }
+            Err(e) => {
+                // Codec fence mismatch (CorruptColumnFile naming the
+                // expected crc) and every other build error: never
+                // retried here — the publish never happened, the
+                // clamp stays, and the settled error is the fence
+                // record for this node.
+                fail(job, err_tuple(&e));
+                return;
+            }
+        }
+    }
+}

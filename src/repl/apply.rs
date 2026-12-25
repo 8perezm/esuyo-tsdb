@@ -1865,6 +1865,12 @@ impl crate::Engine {
             if collect_insert_targets(&record.kind, &mut targets) {
                 crate::bg_seal::wait_pending_vacuum(root, &targets);
                 crate::bg_vacuum::wait_pending_vacuum(root, &targets);
+                // #447: same-partition appends also wait a pending
+                // compress publish (its revalidation discards builds
+                // whose rows moved, and the record's codec fence
+                // names the pre-append source). Other partitions'
+                // appends never wait here.
+                crate::bg_compress::wait_pending_compress(root, &targets);
             } else if collect_txdml_targets(&record.kind, &mut targets) {
                 // Targeted settle (txdml3 deadlock fix): a manual-mode
                 // leader applies inline on the commit thread, which
@@ -1878,9 +1884,11 @@ impl crate::Engine {
                 targets.dedup();
                 crate::bg_seal::wait_partitions_settled(root, &targets);
                 crate::bg_vacuum::wait_partitions_settled(root, &targets);
+                crate::bg_compress::wait_partitions_settled(root, &targets);
             } else {
                 crate::bg_seal::wait_inflight_settled(root);
                 crate::bg_vacuum::wait_inflight_settled(root);
+                crate::bg_compress::wait_inflight_settled(root);
             }
         }
         // One statement, one log record: entries apply in order
@@ -3602,11 +3610,17 @@ impl crate::Engine {
                 suite,
                 plan_id,
             } => {
-                // COMPRESSION §8.4 fence: verify the source layout,
-                // re-encode deterministically, and require the
-                // resulting codec_crc/epoch to equal the leader's
-                // expected descriptor — any divergence fences this
-                // replica for snapshot resync, never a silent apply.
+                // COMPRESSION §8.4 fence: verify the source layout
+                // at apply; the deterministic re-encode and its
+                // codec_crc/expected-descriptor requirement run in
+                // the background compress job (#447), which refuses
+                // to publish any generation whose codec_crc differs
+                // from the leader's expected descriptor and records
+                // the mismatch as a settled error under the record's
+                // seal-watermark clamp — a divergent node never
+                // publishes, never silently applies. Replay/skip
+                // arms below are unchanged and still fence
+                // synchronously on the exact post-state descriptor.
                 // Missing table: poison-skip no-op (dropped table).
                 if let Ok(handle) = self.lookup_table(table) {
                     if handle.is_in_memory() {
@@ -3953,43 +3967,37 @@ impl crate::Engine {
                                         ),
                                     ));
                                 } else {
-                                    let opts = crate::compression::CompressOptions {
-                                        suite: crate::compress::SuiteConfig {
-                                            suite: *suite,
-                                            ..crate::compress::DEFAULT_SUITE
-                                        },
-                                        require_closed: true,
-                                        publish_lock: Some(handle.commit_lock_arc()),
-                                    };
-                                    let outcome =
-                                        handle.compress_partition_date(*date, &opts).map_err(|e| {
-                                            self.layout_mismatch(
-                                                record_seq,
-                                                &format!(
-                                                    "CompressPartition for {table:?} at {date} failed locally: {e}"
-                                                ),
-                                            )
-                                        })?;
-                                    if outcome.codec_crc != expected_desc.codec_crc
-                                        || outcome.codec_crc != *plan_id
-                                    {
-                                        return Err(self.layout_mismatch(
-                                            record_seq,
-                                            &format!(
-                                                "CompressPartition for {table:?} at {date}: codec_crc {:08x} != expected {:08x}",
-                                                outcome.codec_crc, expected_desc.codec_crc
-                                            ),
-                                        ));
-                                    }
-                                    let cur = handle.current_layout_desc_for_date(*date)?;
-                                    if cur != *expected_desc {
-                                        return Err(self.layout_mismatch(
-                                            record_seq,
-                                            &format!(
-                                                "CompressPartition for {table:?} at {date}: published layout {cur:?} != expected {expected_desc:?}"
-                                            ),
-                                        ));
-                                    }
+                                    // #447: schedule the background
+                                    // compress instead of encoding
+                                    // synchronously inside apply (the
+                                    // stall grew with partition size
+                                    // and blocked every record queued
+                                    // behind this one). The fences that
+                                    // ran here stay, moved to where
+                                    // they are still O(1)-at-apply:
+                                    // source_desc equality above (this
+                                    // arm), and the codec_crc fence
+                                    // inside the build on the in-memory
+                                    // encode, before publish
+                                    // (`CompressOptions::expected_codec_crc`)
+                                    // plus the worker's post-publish
+                                    // descriptor check. A divergent
+                                    // node therefore never publishes;
+                                    // its settled error + seal clamp
+                                    // keep the record replayable and
+                                    // uncertified. Same-partition
+                                    // appends wait the job out at the
+                                    // apply barrier; later positional
+                                    // records settle it before applying.
+                                    crate::bg_compress::schedule_handle_at(
+                                        Arc::clone(&handle),
+                                        *date,
+                                        *source_desc,
+                                        *expected_desc,
+                                        *suite,
+                                        *plan_id,
+                                        record_seq,
+                                    )?;
                                 }
                             }
                             Err(e) => {
@@ -8591,6 +8599,7 @@ impl crate::Engine {
                 .collect();
             crate::bg_seal::wait_pending_vacuum(root, &targets);
             crate::bg_vacuum::wait_pending_vacuum(root, &targets);
+            crate::bg_compress::wait_pending_compress(root, &targets);
         }
         let mut specs: Vec<(String, Date, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {

@@ -2278,6 +2278,7 @@ mod tests {
                 },
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress sealed body");

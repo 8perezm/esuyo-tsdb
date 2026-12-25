@@ -16115,6 +16115,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress");
@@ -16244,6 +16245,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress");
@@ -16293,6 +16295,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress");
@@ -16404,6 +16407,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress");
@@ -17868,6 +17872,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress");
