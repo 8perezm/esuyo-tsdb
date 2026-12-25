@@ -1319,3 +1319,342 @@ pub(crate) fn certify_all(
     }
     Ok(written)
 }
+
+/// Verify-before-certify gate for checkpoint paths that hold no
+/// engine repl write lock and therefore cannot publish manifests
+/// (retention sync, the detached throttled checkpoint, the Raft
+/// purge sync): every partition under `roots` (hot + registered
+/// tier roots, #399) must still reproduce the prefix CRCs its
+/// manifest and/or `.checksums` sidecar recorded. Nothing is
+/// written. Any mismatch, malformed record or missing recorded
+/// file is an `Err` — the caller must not advance `synced_seq`
+/// this round (the WAL still owns the bytes; the next checkpoint
+/// retries).
+///
+/// No stamp trust (#449): inode stamps `(dev, ino, len, mtime,
+/// ctime)` do NOT prove byte identity — a `MAP_SHARED` (mmap)
+/// write on tmpfs can change recorded bytes without changing
+/// any stamped component — so this gate always takes the CRC
+/// pass over every recorded prefix it is asked to cover. Callers
+/// bound the cost by *scope*, not by trust: the retention/
+/// throttled/purge syncs cover the whole tree (they certify the
+/// synced floor over every partition's records), while the
+/// post-vacuum checkpoint covers only its focus partition (the
+/// only partition its publish (re)certified) via
+/// [`verify_partition_prefixes`]. Partitions outside the covered
+/// set keep their previous certification untouched: neither
+/// their manifest nor their sidecar is rewritten by the caller,
+/// and advancing the synced floor publishes no new per-partition
+/// record for them (see `checkpoint_applied` in `repl/apply.rs`
+/// for the synchronous path's equivalent scoping).
+///
+/// Tier moves (#446): when a registry is supplied, each captured
+/// partition's `(date, tier)` location is pinned before capture
+/// and held across the off-lock reads (a MOVE finalizing mid-pass
+/// defers its source deletion; the next round verifies the live
+/// copy). A vanished overlay payload follows `certify_partition`'s
+/// defer rule: superseded pointer or vanished copy ⇒ retry with a
+/// fresh capture; byte-identical pointer ⇒ genuine loss, refused.
+///
+/// Transient changes (#443, kept): a file that changes under the
+/// capture/CRC window (concurrent append or publish) yields
+/// `Retry` and this partition is re-captured and re-verified up
+/// to 3 times with small backoff before refusing, so a momentary
+/// overlay flip no longer rejects the whole round on the first
+/// race. A recorded-prefix *mismatch* is never retried.
+///
+/// Manifest records superseded by a generation/schema/layout
+/// change are skipped exactly as in [`certify_partition`] (the
+/// publish owns the new generation; its sidecar, written at the
+/// flip, is still verified). Vanished partitions (no readable
+/// `.schema`/storage) are skipped, as the certify walk tolerates
+/// them. Cost: one streaming read of each covered partition's
+/// recorded prefixes.
+pub(crate) fn verify_recorded_prefixes(
+    roots: &[PathBuf],
+    tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+) -> Result<usize> {
+    let mut verified = 0usize;
+    for root in roots {
+        let Ok(date_dirs) = fs::read_dir(root) else {
+            continue;
+        };
+        for date_entry in date_dirs.flatten() {
+            let date_path = date_entry.path();
+            if !date_path.is_dir() {
+                continue;
+            }
+            let Ok(table_dirs) = fs::read_dir(&date_path) else {
+                continue;
+            };
+            for table_entry in table_dirs.flatten() {
+                let part_root = table_entry.path();
+                if !part_root.is_dir() || !part_root.join(".schema").is_file() {
+                    continue;
+                }
+                if verify_partition_prefixes(&part_root, tier_registry)? {
+                    verified += 1;
+                }
+            }
+        }
+    }
+    Ok(verified)
+}
+
+enum VerifyFail {
+    Retry(String),
+    Fatal(Error),
+}
+
+/// Verify one partition with transient-change retries (#443):
+/// re-capture and re-verify up to 3 times when a file changes
+/// under the capture/CRC window. Used by the whole-tree walk
+/// above and by the post-vacuum focus path (#449), which covers
+/// only the vacuumed partition — the one partition that publish
+/// (re)certified, so the only one whose recorded prefix this
+/// certification re-verifies by CRC before the floor advances.
+pub(crate) fn verify_partition_prefixes(
+    part_root: &Path,
+    tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+) -> Result<bool> {
+    let mut attempt = 0usize;
+    loop {
+        match verify_partition_once(part_root, tier_registry) {
+            Ok(counted) => return Ok(counted),
+            Err(VerifyFail::Retry(reason)) => {
+                attempt += 1;
+                if attempt > 3 {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{reason} — refusing to certify unverified partition bytes (#399)"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+            }
+            Err(VerifyFail::Fatal(e)) => return Err(e),
+        }
+    }
+}
+
+/// One verify attempt over one partition. `Ok(true)` = verified
+/// against its recorded manifest/sidecar prefixes this attempt;
+/// `Ok(false)` = nothing certifiable here (vanished partition),
+/// matching the certify walk tolerance.
+fn verify_partition_once(
+    part_root: &Path,
+    tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+) -> std::result::Result<bool, VerifyFail> {
+    let fatal = |e: Error| VerifyFail::Fatal(e);
+    // #446: pin the captured `(date, tier)` location before
+    // capture and hold it across the off-lock column/overlay
+    // reads below. Without the pin a tier MOVE finalizing in
+    // that window switches the live location and deletes this
+    // captured copy, so reads by path fail ENOENT mid-verify —
+    // the #446 race, now on the #399 verify path. With the pin
+    // the source deletion defers until this attempt drops it;
+    // a retry then captures the live copy at its new location.
+    // (Hot-root partitions and engines without a registered
+    // registry get no pin — `pin_for_root` returns `None` off
+    // tier roots — and rely on the retry/defer rule below.)
+    let _tier_pin = tier_registry.and_then(|reg| {
+        let date_dir = part_root.parent()?;
+        let date = crate::types::Date::parse(date_dir.file_name()?.to_str()?).ok()?;
+        reg.pin_for_root(date, date_dir.parent()?)
+    });
+    let cap = match capture(part_root) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(fatal(e)),
+    };
+    let prev_manifest = match PartitionManifest::read_from(part_root) {
+        Ok(p) => p,
+        Err(e) => return Err(fatal(e)),
+    };
+    let manifest_applies = prev_manifest.as_ref().is_some_and(|p| {
+        p.table == cap.table
+            && p.date == cap.date
+            && p.generation == cap.generation
+            && p.schema_version == cap.schema_version
+            && p.schema_crc == cap.schema_crc
+            && p.layout == cap.layout
+    });
+    let prev_cols: std::collections::HashMap<String, (u64, u32)> = if manifest_applies {
+        prev_manifest
+            .as_ref()
+            .map(|p| {
+                p.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), (c.len, c.crc)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let sidecar_path = cap.storage.join(CHECKSUMS_FILE);
+    let sidecar_recorded: std::collections::HashMap<String, (u64, u32)> =
+        match fs::read(&sidecar_path) {
+            Ok(bytes) => parse_checksums(&bytes)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|(n, len, crc)| (n, (len, crc)))
+                        .collect()
+                })
+                .map_err(|detail| {
+                    Error::CorruptColumnFile(format!(
+                        "{}: checksum sidecar corrupt: {detail} — refusing to certify partition bytes over a corrupt sidecar (#388/#399)",
+                        cap.storage.display()
+                    ))
+                })
+                .map_err(fatal)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(fatal(Error::Io(e))),
+        };
+    // #449: no stamp shortcut — every captured column's recorded
+    // prefix is CRC-checked on every pass. (Inode stamps were
+    // tried in #443 and falsified: an mmap write on tmpfs changes
+    // the bytes without changing the stamp.)
+    //
+    // Columns are independent CRC passes, so large partitions run
+    // them concurrently (bounded by CPU count, in column-order
+    // chunks): the post-vacuum focus verify rereads one whole
+    // partition, and serializing its columns behind one CRC32C
+    // dependency chain cost ~2.4% on the 2 GB VACUUM cell (#449
+    // speed bar). This changes only scheduling: every column is
+    // still CRC-checked against the same recorded prefixes, and
+    // the first error in column order wins, exactly as serially.
+    let check_one = |col: &CapturedColumn| -> std::result::Result<(), ColumnCrcError> {
+        let recorded_manifest = prev_cols.get(&col.col.name).copied();
+        let recorded_sidecar = if col.sidecar_name.is_some() {
+            sidecar_recorded.get(&col.col.name).copied()
+        } else {
+            None
+        };
+        let Some(identity) = col.identity else {
+            if recorded_manifest.is_some() || recorded_sidecar.is_some() {
+                return Err(ColumnCrcError::Corrupt(format!(
+                    "{}: column file recorded in manifest/sidecar is missing — refusing to certify its absence (#388/#399)",
+                    col.file.display()
+                )));
+            }
+            return Ok(());
+        };
+        compute_column_crc(&col.file, identity, recorded_manifest, recorded_sidecar).map(|_| ())
+    };
+    let total_bytes: u64 = cap
+        .columns
+        .iter()
+        .filter_map(|c| c.identity)
+        .map(|i| i.2)
+        .sum();
+    let mut results: Vec<std::result::Result<(), ColumnCrcError>> =
+        Vec::with_capacity(cap.columns.len());
+    if cap.columns.len() > 1 && total_bytes > 4 * 1024 * 1024 {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, cap.columns.len());
+        for chunk in cap.columns.chunks(threads) {
+            let chunk_results: Vec<std::result::Result<(), ColumnCrcError>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|col| scope.spawn(|| check_one(col)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(ColumnCrcError::Corrupt(
+                                    "column verify thread panicked".to_string(),
+                                ))
+                            })
+                        })
+                        .collect()
+                });
+            let chunk_failed = chunk_results.iter().any(|r| r.is_err());
+            results.extend(chunk_results);
+            if chunk_failed {
+                break;
+            }
+        }
+    } else {
+        results.extend(cap.columns.iter().map(check_one));
+    }
+    for r in results {
+        match r {
+            Ok(()) => {}
+            Err(ColumnCrcError::Corrupt(msg)) => {
+                return Err(fatal(Error::CorruptColumnFile(msg)));
+            }
+            Err(ColumnCrcError::Skip(reason)) => {
+                return Err(VerifyFail::Retry(reason));
+            }
+        }
+    }
+    for overlay in [&cap.deleted, &cap.updated] {
+        let Some(overlay) = overlay else { continue };
+        if let Some(path) = &overlay.payload_path {
+            let bytes = match fs::read(path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // #446 defer rule (same as `certify_partition`):
+                    // a payload that vanished because its pointer
+                    // was superseded/removed (publish GC) or the
+                    // whole captured copy was tier-moved away is
+                    // not corruption of this capture — retry with
+                    // a fresh capture (the live copy at its new
+                    // location, or `Ok(false)` if it is gone from
+                    // this root). Still missing under the
+                    // byte-identical pointer is genuine loss and
+                    // refuses exactly as before.
+                    match fs::read(&overlay.pointer_path) {
+                        Ok(now) if now == overlay.overlay.pointer_bytes => {
+                            return Err(fatal(Error::CorruptColumnFile(format!(
+                                "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
+                                path.display(),
+                                overlay.overlay.txid
+                            ))));
+                        }
+                        Ok(_) => {
+                            return Err(VerifyFail::Retry(format!(
+                                "{}: overlay pointer changed during verify",
+                                overlay.pointer_path.display()
+                            )));
+                        }
+                        Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(VerifyFail::Retry(format!(
+                                "{}: overlay vanished during verify (publish or tier move raced capture)",
+                                overlay.pointer_path.display()
+                            )));
+                        }
+                        Err(pe) => {
+                            return Err(fatal(Error::CorruptColumnFile(format!(
+                                "{}: overlay pointer unreadable during verify: {pe} — refusing to certify (#397 Step 1b)",
+                                overlay.pointer_path.display()
+                            ))));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(fatal(Error::CorruptColumnFile(format!(
+                        "{}: overlay payload {} unreadable: {e} — refusing to certify (#399)",
+                        path.display(),
+                        overlay.overlay.txid
+                    ))));
+                }
+            };
+            if bytes.len() as u64 != overlay.overlay.payload_len
+                || crc32c_fast(&bytes) != overlay.overlay.payload_crc
+            {
+                return Err(fatal(Error::CorruptColumnFile(format!(
+                    "{}: overlay payload checksum mismatch (recorded len {} crc {:08x}) — refusing to certify (#399)",
+                    path.display(),
+                    overlay.overlay.payload_len,
+                    overlay.overlay.payload_crc
+                ))));
+            }
+        }
+    }
+    Ok(true)
+}

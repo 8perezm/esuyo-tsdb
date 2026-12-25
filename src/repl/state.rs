@@ -442,6 +442,15 @@ pub struct ReplState {
     /// (see `Engine::refresh_sync_roots`); empty in the common
     /// single-root case, where certification is unchanged.
     sync_roots: RwLock<Vec<PathBuf>>,
+    /// Tier registry (#446, threaded for #399's verify passes):
+    /// the off-lock verify-before-certify walks in
+    /// `manifest_writer` pin the captured `(date, tier)` location
+    /// through this registry so a concurrent tier MOVE cannot
+    /// delete the captured copy mid-read. Set by
+    /// `Engine::refresh_sync_roots` alongside `sync_roots`;
+    /// `None` until then (standalone/no-tier engines), in which
+    /// case the verify passes rely on their retry/defer rule.
+    tier_registry: RwLock<Option<Arc<crate::tiering::TierRegistry>>>,
 }
 
 /// RAII guard for a manual-pipeline barrier (see
@@ -623,6 +632,7 @@ impl ReplState {
             serves_replicas: Default::default(),
             last_retention_ms: std::sync::atomic::AtomicU64::new(0),
             sync_roots: RwLock::new(Vec::new()),
+            tier_registry: RwLock::new(None),
         });
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
@@ -1348,10 +1358,10 @@ impl ReplState {
     }
 
     /// Sync the data tree and certify records up to `upto` as
-    /// data-synced (issue #234): refresh partition checksum
-    /// sidecars (best-effort, exactly like the detached periodic
-    /// checkpoint — a concurrent publish may vanish a generation
-    /// mid-walk), sync the whole tree, then
+    /// data-synced (issue #234): verify-before-certify every
+    /// recorded manifest/sidecar prefix under the hot root and
+    /// every registered tier root (#399 — on mismatch nothing is
+    /// certified and `false` is returned), sync the whole tree, then
     /// `mark_synced_to(upto)`, which persists the advanced
     /// watermarks. Records applied after `upto` stay uncertified
     /// even though their bytes may ride the same sync. Returns
@@ -1375,61 +1385,101 @@ impl ReplState {
     /// stale sidecar describes a checkpointed prefix that
     /// appends never rewrite, so it still verifies as
     /// prefix-only (partition.rs F3 gate); the synced watermark
-    /// — not the sidecar — is what replay trusts.
+    /// — not the sidecar — is what replay trusts. #439: the
+    /// verify-before-certify gate still applies here (it writes
+    /// nothing, so byte-identity is preserved); only the refresh
+    /// (writes) is skipped.
     pub(crate) fn sync_tree_and_mark_synced_to(&self, upto: u64) -> bool {
         self.sync_and_mark_synced_to_inner(upto, false)
     }
 
-    fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
-        if self.root.as_os_str().is_empty() {
-            // Memory-only certification, unless tier roots were
-            // registered anyway: those are real trees and must be
-            // synced before certifying (failure certifies nothing).
-            if self.sync_extra_roots().is_err() {
-                return false;
-            }
-            return self.mark_synced_to(upto).is_ok();
+    /// Verify-before-certify core (#399/#439): every partition under
+    /// the hot root and every registered tier root must still
+    /// reproduce the prefix CRCs its manifest and/or `.checksums`
+    /// sidecar recorded. Writes nothing. This is the verification
+    /// core for the `synced_seq` advancements that hold no engine
+    /// write lock: `verify_and_mark_synced_to` (retention/purge/
+    /// throttled — whole-tree scope) and
+    /// `verify_and_mark_synced_to_focus` (post-vacuum — focus
+    /// partition only, #449). The synchronous `checkpoint_applied`
+    /// instead verifies exactly the dirty set it (re)certifies via
+    /// its Strict scoped certify-all pass (main's protocol, hot and
+    /// tier roots alike); partitions it does not (re)certify keep
+    /// their previous manifest/sidecar certification untouched —
+    /// the floor advance publishes no new per-partition record for
+    /// them (see the `#449` note at `mark_synced` there).
+    fn checkpoint_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if !self.root.as_os_str().is_empty() {
+            roots.push(self.root.clone());
         }
-        let root = self.root.clone();
-        if refresh_sidecars {
-            // #397 Step 1b: certify per-partition manifests (which now
-            // also maintain each `.checksums` cache from the same CRC
-            // pass) instead of the whole-tree sidecar sweep. The
-            // candidate is capped exactly like `mark_synced_to(upto)`
-            // below: at most `upto`, below any open transaction
-            // (`durable`), and below the lowest pending seal publish.
-            let cand = upto
-                .min(self.durable_applied_seq())
-                .min(self.pending_seal_cap().unwrap_or(u64::MAX));
-            if let Ok(sym) = crate::manifest_writer::sample_sym_watermark(&root) {
-                let mut roots = vec![root.clone()];
-                roots.extend(self.sync_roots_list());
-                let term = self.term();
-                let has_pending = self.lowest_pending_seal_seq().is_some();
-                // No engine write lock is available on this path, so
-                // the writer certifies nothing (its rows-at-lsn proof
-                // needs the lock-sampled capture): the retention sync
-                // below still fsyncs the trees and advances the
-                // legacy watermark exactly as before Step 1b.
-                let _ = crate::manifest_writer::certify_all(
-                    &roots,
-                    &root,
-                    cand,
-                    term,
-                    has_pending,
-                    sym,
-                    crate::manifest_writer::CertifyMode::BestEffort,
-                    None,
-                    &|| crate::manifest_writer::LockSample::default(),
-                    None,
-                    &|table| match self.name_epoch(table) {
-                        Some((seq, id)) => (id, seq),
-                        None => (0, 0),
-                    },
-                );
-            }
+        roots.extend(self.sync_roots_list());
+        roots
+    }
+
+    pub(crate) fn verify_checkpoint_prefixes(&self) -> Result<()> {
+        let roots = self.checkpoint_roots();
+        // #449: no stamp trust anywhere in this gate — every
+        // covered partition's recorded prefixes are CRC-checked
+        // (an mmap write on tmpfs changes bytes without changing
+        // inode stamps; that falsified the #443 trust basis).
+        // Scope, not trust, bounds the cost: callers that only
+        // (re)certify one partition use the focus entry point.
+        // #446: the walk reads files by path off-lock, so each
+        // captured partition is tier-pinned for its whole verify
+        // (registry registered by `refresh_sync_roots`); a MOVE
+        // finalizing mid-pass defers its source deletion instead
+        // of ENOENT-ing the reads into a refusal.
+        let reg = self.tier_registry();
+        crate::manifest_writer::verify_recorded_prefixes(&roots, reg.as_ref()).map(|_| ())
+    }
+
+    /// The whole-tree verify-then-certify entry point for paths
+    /// that hold no engine write lock (#439): verify every recorded
+    /// prefix under the hot + tier roots by CRC (#449 — no stamp
+    /// trust), sync those trees, then `mark_synced_to(upto)`. Any
+    /// failure returns `false` with watermarks unchanged. Callers:
+    /// retention sync (`sync_and_mark_synced_to_inner`, both refresh
+    /// modes — the verify writes nothing, so the Raft purge path's
+    /// byte-identical-tree argument is preserved) and the detached
+    /// throttled checkpoint. These paths certify the synced floor
+    /// over records touching any partition, so their covered set
+    /// is the whole tree; the cost is background (retention/
+    /// throttle cadence), never a synchronous DELETE/ALTER/VACUUM
+    /// statement.
+    pub(crate) fn verify_and_mark_synced_to(&self, upto: u64) -> bool {
+        if self.verify_checkpoint_prefixes().is_err() {
+            return false;
         }
-        if super::apply::sync_filesystem(&root).is_err() {
+        self.sync_and_mark_after_verify(upto)
+    }
+
+    /// Focus-scoped verify-then-certify for the post-vacuum
+    /// checkpoint (#449): the vacuum publish (re)certified exactly
+    /// one partition — its focus — so verify-before-certify covers
+    /// exactly that partition: CRC-check its recorded manifest/
+    /// sidecar prefixes (hot or tier root alike), then sync the
+    /// trees and `mark_synced_to(upto)`. Every other partition
+    /// keeps its previous certification untouched (this call writes
+    /// no manifest/sidecar for any partition) and is not reread —
+    /// the floor advance certifies no new per-partition record for
+    /// them. Verifying the focus by CRC (never by stamping it
+    /// first, the #449 hole) is what refuses a focus byte flipped
+    /// after the publish on any filesystem, mmap included.
+    pub(crate) fn verify_and_mark_synced_to_focus(&self, upto: u64, focus: &Path) -> bool {
+        let reg = self.tier_registry();
+        if crate::manifest_writer::verify_partition_prefixes(focus, reg.as_ref()).is_err() {
+            return false;
+        }
+        self.sync_and_mark_after_verify(upto)
+    }
+
+    /// Sync-then-mark tail shared by the verify entry points above:
+    /// fsync the hot root and every registered tier root, then
+    /// advance the synced floor to `upto`. Any failure certifies
+    /// nothing (watermarks unchanged).
+    fn sync_and_mark_after_verify(&self, upto: u64) -> bool {
+        if !self.root.as_os_str().is_empty() && super::apply::sync_filesystem(&self.root).is_err() {
             return false;
         }
         // #392 S5: tier-resident column files live OUTSIDE `root`;
@@ -1442,12 +1492,41 @@ impl ReplState {
         self.mark_synced_to(upto).is_ok()
     }
 
+    fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
+        // #439: both modes verify before certifying. The historical
+        // refresh distinction gated *writes* (sidecar refresh, then
+        // a no-op manifest certify since 1b); verification writes
+        // nothing, so the purge path (`refresh_sidecars = false`)
+        // verifies without creating sidecars/manifests its snapshot
+        // does not carry. Kept as a parameter for caller clarity.
+        let _ = refresh_sidecars;
+        self.verify_and_mark_synced_to(upto)
+    }
+
     /// Register the extra roots (tier trees) every checkpoint must
     /// fsync before certifying `synced_seq` (#392 S5). Duplicates and
     /// the engine root itself are dropped. Called by the engine from
     /// its tier registry at checkpoint/heal entry points, so the set
     /// tracks tier (de)configuration without a callback into this
     /// type.
+    /// Register the engine's tier registry for #446 pins in the
+    /// off-lock verify passes (#399): `verify_checkpoint_prefixes`
+    /// and the post-vacuum focus verify pin each captured
+    /// `(date, tier)` location before reading its files by path.
+    pub(crate) fn set_tier_registry(&self, reg: Option<Arc<crate::tiering::TierRegistry>>) {
+        *self
+            .tier_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reg;
+    }
+
+    pub(crate) fn tier_registry(&self) -> Option<Arc<crate::tiering::TierRegistry>> {
+        self.tier_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn set_sync_roots(&self, roots: Vec<PathBuf>) {
         let mut deduped: Vec<PathBuf> = Vec::new();
         for r in roots {
