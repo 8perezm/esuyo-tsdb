@@ -264,24 +264,29 @@ pub fn register_repl_state(root: PathBuf, state: &Arc<crate::repl::state::ReplSt
 /// not yet durable). Standalone engines have no registered
 /// state and skip this.
 pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
-    if let Some((engine_root, repl)) = repl_state_for_part_root(part_root) {
+    if let Some((_engine_root, repl)) = repl_state_for_part_root(part_root) {
         // Sample the applied sequence BEFORE the sync: this runs on the
         // background worker without the repl write lock, so appends to
         // other partitions keep applying while the sync runs and are not
         // certified by it. And certify nothing if the sync failed.
         let upto = repl.applied_seq_now();
-        // #392 S5: the tier roots registered on the state (refreshed
-        // at checkpoint/heal/replay-scope entry points) must sync
-        // too before the watermark certifies tier-resident bytes.
-        match crate::repl::apply::sync_filesystem(&engine_root)
-            .and_then(|()| repl.sync_extra_roots())
-        {
-            Ok(()) => {
-                let _ = repl.mark_synced_to(upto);
-            }
-            Err(e) => {
-                eprintln!("esuyo: post-vacuum checkpoint sync failed ({e}); watermark not advanced")
-            }
+        // #392 S5 + #439/#449: verify-before-certify, scoped to
+        // what this checkpoint (re)certifies. The publish already
+        // (re)certified its focus partition (new generation +
+        // sidecar); before the synced floor advances over it, the
+        // focus partition's recorded prefixes are CRC-verified —
+        // in its hot or tier root alike, with no stamp trust (the
+        // pre-#449 bug stamped the focus as verified without
+        // verifying it, re-opening #439 for exactly this
+        // partition). Every other partition is not reread and
+        // keeps its previous certification: this call publishes no
+        // new per-partition record for them, and the floor advance
+        // adds none. A mismatched focus prefix (or a failed sync)
+        // certifies nothing this round.
+        if !repl.verify_and_mark_synced_to_focus(upto, part_root) {
+            eprintln!(
+                "esuyo: post-vacuum checkpoint verification/sync failed (#439); watermark not advanced"
+            )
         }
     }
 }
