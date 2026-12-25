@@ -289,7 +289,7 @@ fn alter_during_scan_discards_delete_then_retry_commits() {
 }
 
 #[test]
-fn explicit_seal_during_scan_never_publishes_and_retry_commits() {
+fn explicit_seal_during_scan_retries_internally_and_commits_once() {
     let _g = PAUSE_LOCK.blocking_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Arc::new(standalone(dir.path()));
@@ -302,57 +302,18 @@ fn explicit_seal_during_scan_never_publishes_and_retry_commits() {
     wait_for_pause();
     run(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
     cleanup();
-    // Today the pinned snapshot can outlive the generation the seal
-    // deletes, so the error is a hard CorruptColumnFile rather than the
-    // design's retryable 40001 (see the ignored test below). What must
-    // always hold is safety: nothing is deleted, and a retry succeeds.
-    let _err = delete
-        .join()
-        .expect("DELETE thread")
-        .expect_err("SEAL must win");
-    assert_eq!(count(&engine), all, "a discarded DELETE removed rows");
-
-    let n = match run(&engine, "DELETE FROM t WHERE sym = 'A'") {
-        QueryResult::Command { rows_affected, .. } => rows_affected,
-        other => panic!("unexpected retry DELETE {other:?}"),
+    // #465: the pinned snapshot outlives the generation the seal
+    // replaced, but the client must not see it — the server retries
+    // the DELETE internally against the new layout, exactly once.
+    let n = match delete.join().expect("DELETE thread") {
+        Ok(QueryResult::Command { rows_affected, .. }) => rows_affected,
+        other => panic!("seal racing DELETE must succeed internally, got {other:?}"),
     };
     assert_eq!(n, 4);
+    assert_eq!(count(&engine), all - 4, "only the intended rows are gone");
     drop(engine);
     let reopened = standalone(dir.path());
     assert_eq!(count(&reopened), all - 4);
-}
-
-/// Design §12/D7: explicit SEAL of a partition with an open DELETE must
-/// discard the DELETE with `SchemaChanged` (SQLSTATE 40001) — a hard
-/// `CorruptColumnFile` is wrong even though it is safe. Today the seal
-/// deletes the old generation while the DELETE's snapshot still pins it;
-/// the scan then fails reading a missing column file before the
-/// commit-time descriptor recheck can report 40001. Fix: either check
-/// `live_generation_name`/`.layout` against the captured descriptor before
-/// each chunk (bail with `SchemaChanged`), or defer old-generation cleanup
-/// until the open delete lock is released.
-#[test]
-#[ignore = "explicit SEAL race surfaces CorruptColumnFile instead of 40001 SchemaChanged"]
-fn explicit_seal_during_scan_returns_schema_changed_40001() {
-    let _g = PAUSE_LOCK.blocking_lock();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let engine = Arc::new(standalone(dir.path()));
-    seed(&engine, true);
-
-    arm_delete_pause_for("t");
-    let eng = Arc::clone(&engine);
-    let delete = std::thread::spawn(move || eng.execute("DELETE FROM t WHERE sym = 'A'"));
-    wait_for_pause();
-    run(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
-    cleanup();
-    let err = delete
-        .join()
-        .expect("DELETE thread")
-        .expect_err("SEAL must win");
-    assert!(
-        err.to_string().contains("retry") || err.to_string().contains("changed"),
-        "expected SchemaChanged/40001, got {err}"
-    );
 }
 
 #[test]

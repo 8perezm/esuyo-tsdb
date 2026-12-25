@@ -124,6 +124,50 @@ fn insert_during_update_scan_is_untouched_and_not_returned() {
     );
 }
 
+/// #465: an explicit SEAL (routine maintenance layout change) landing
+/// while an UPDATE scan is paused must not surface to the client: the
+/// server retries the statement internally against the new layout and
+/// applies it exactly once. N=3 seeded rows, 2 matched.
+#[test]
+fn seal_during_update_scan_retries_internally_and_applies_once() {
+    let _serial = pause_serial_guard();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let e = Arc::new(Engine::open(dir.path()).expect("open"));
+    e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+        .expect("create");
+    e.execute(
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1), \
+         ('2026-12-11 10:01:00', 'A', 2), \
+         ('2026-12-11 10:02:00', 'B', 3)",
+    )
+    .expect("insert");
+
+    arm_update_pause_for("t");
+    let updater = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || e.execute("UPDATE t SET n = n + 100 WHERE sym = 'A'"))
+    };
+    wait_paused("update seal race");
+
+    e.execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal during scanned update");
+    release_update_pause();
+
+    let result = updater.join().expect("updater thread");
+    match result {
+        Ok(QueryResult::Command { tag, rows_affected }) => {
+            assert_eq!(tag, "UPDATE");
+            assert_eq!(rows_affected, 2, "exactly the two A rows, applied once");
+        }
+        other => panic!("seal racing UPDATE must succeed internally, got {other:?}"),
+    }
+    assert_eq!(
+        text_of(&e, "SELECT n FROM t ORDER BY ts"),
+        vec![vec!["101"], vec!["102"], vec!["3"]],
+        "A rows updated exactly once, B row untouched"
+    );
+}
+
 #[test]
 fn concurrent_updates_serialise_no_lost_update() {
     let _serial = pause_serial_guard();

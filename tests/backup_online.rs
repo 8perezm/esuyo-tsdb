@@ -521,6 +521,132 @@ fn pitr_replays_archived_wal_to_until_seq() {
     }
 }
 
+/// #405 step 405-3: a plain restore writes the live `wal/BASE`
+/// header with the exact base LogId from the backup manifest
+/// (no startup floor repair exists any more — the manual open
+/// below appends at `base_seq + 1` from the header alone), PITR
+/// to a replayed seq writes the exact identity of the last
+/// replayed frame, and PITR to the base seq writes the base
+/// identity.
+#[test]
+fn restore_and_pitr_write_exact_wal_base_405_3() {
+    use esuyo_tsdb::repl::log::{Wal, WalConfig, WalSync};
+
+    fn wal_base_of(dest: &Path) -> (u64, u64, u64) {
+        let wal = Wal::open(
+            dest.join("wal"),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Always,
+            },
+        )
+        .expect("open restored wal");
+        let base = wal.wal_base();
+        let next = wal.next_seq();
+        wal.close().expect("close restored wal");
+        assert_eq!(next, base.0 + 1, "restored WAL rests at base + 1");
+        base
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    ok(
+        &leader,
+        "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-11 10:00:00', 'A', 1.0, 1)",
+    );
+    let backup = tmp.path().join("backup");
+    let report = backup_online(&leader, &backup, &opts_default()).expect("base backup");
+    let base_seq = report.wal_seq.expect("base wal_seq");
+    // The exact base identity, read from the source frame itself.
+    let base_rec = state
+        .wal()
+        .expect("leader wal")
+        .read_at(base_seq)
+        .expect("read base record")
+        .expect("base record present");
+    let expected_base = (base_seq, base_rec.term, base_rec.leader);
+    // The backup manifest carries that leader to the restore
+    // (`base_leader` line, #405-3).
+    let manifest_text =
+        fs::read_to_string(backup.join(BACKUP_MANIFEST_NAME)).expect("backup manifest");
+    assert!(
+        manifest_text.contains(&format!("base_leader\t{}\n", base_rec.leader)),
+        "manifest must carry the exact base leader:\n{manifest_text}"
+    );
+
+    // Plain restore: BASE on disk is exact, and a manual-mode
+    // open (whose floor repair 405-3 deleted) appends at
+    // `base_seq + 1` from the header alone.
+    let restored = tmp.path().join("restored-base");
+    restore_backup(&backup, &restored).expect("plain restore");
+    let base_text = fs::read_to_string(restored.join("wal").join("BASE")).expect("restored BASE");
+    assert!(
+        base_text.contains(&format!("base_seq={base_seq}\n"))
+            && base_text.contains(&format!("base_term={}\n", base_rec.term))
+            && base_text.contains(&format!("base_leader={}\n", base_rec.leader)),
+        "restored BASE must be the exact base LogId: {base_text}"
+    );
+    assert_eq!(wal_base_of(&restored), expected_base, "plain restore BASE");
+    {
+        let (engine, rstate) = repl_leader(&restored);
+        ok(
+            &engine,
+            "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-12 10:00:00', 'B', 2.0, 2)",
+        );
+        // The first post-restore record lands at `base_seq + 1`
+        // from the header alone (a manual INSERT then logs its
+        // commit record too, so `applied_seq` ends higher).
+        assert!(
+            rstate
+                .wal()
+                .expect("wal")
+                .read_at(base_seq + 1)
+                .expect("read base+1")
+                .is_some(),
+            "manual append after restore must land at base + 1"
+        );
+        assert!(
+            rstate.applied_seq() > base_seq,
+            "applied advances past the base"
+        );
+    }
+
+    // Post-backup writes, archived for PITR.
+    ok(
+        &leader,
+        "INSERT INTO t (ts, sym, px, qty) VALUES ('2026-12-13 10:00:00', 'C', 3.0, 3)",
+    );
+    ok(&leader, "UPDATE t SET px = 7.5 WHERE qty = 1");
+    let after_seq = state.applied_seq();
+    assert!(after_seq > base_seq, "post-backup writes advance the WAL");
+    let after_rec = state
+        .wal()
+        .expect("leader wal")
+        .read_at(after_seq)
+        .expect("read after record")
+        .expect("after record present");
+    let expected_after = (after_seq, after_rec.term, after_rec.leader);
+    let archive = tmp.path().join("wal-archive");
+    let r = archive_wal_segments(&data.join("wal"), &archive).expect("archive wal");
+    assert!(r.copied > 0, "archive copied nothing");
+    drop(leader);
+    drop(state);
+
+    // PITR replaying to `after_seq`: BASE is the last replayed
+    // frame's exact identity.
+    let pitr = tmp.path().join("pitr-exact-base");
+    restore_backup_until(&backup, &pitr, &archive, after_seq).expect("pitr to after_seq");
+    assert_eq!(wal_base_of(&pitr), expected_after, "PITR replayed BASE");
+
+    // PITR to the base seq (no replay): BASE is the base identity.
+    let pitr_base = tmp.path().join("pitr-base-exact-base");
+    restore_backup_until(&backup, &pitr_base, &archive, base_seq).expect("pitr to base_seq");
+    assert_eq!(wal_base_of(&pitr_base), expected_base, "PITR base BASE");
+    println!("405-3 restore/PITR BASE cases N=3 (plain+manual-append, pitr-replay, pitr-base)");
+}
+
 #[test]
 fn restored_backup_followed_by_wal_tail_replay_converges() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1509,6 +1635,7 @@ fn online_backup_verify_integrity_and_legacy_downgrade() {
     for line in text.lines() {
         if line.starts_with("lineage\t")
             || line.starts_with("base_crc\t")
+            || line.starts_with("base_leader\t")
             || line.starts_with("mode\t")
             || line.starts_with("node\t")
             || line.starts_with("source_corrupt\t")

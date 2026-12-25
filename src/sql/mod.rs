@@ -1532,30 +1532,12 @@ impl Engine {
             // overlap with already-applied column data idempotent).
             return Ok(());
         }
-        // Restored-backup shape (manual mode): the tree is complete
-        // through the snapshot base (`applied_seq == snap_base_seq`)
-        // but the WAL directory is empty — restore ships no WAL.
-        // #405 step 2: a snapshot install's `reset_to` is durable in
-        // the BASE header now, so the installed shape needs no
-        // repair and is never touched here (the guard below keys on
-        // the header base differing). What remains is only the
-        // restored-tree shape, whose WAL floor this sets to the
-        // snapshot base so the next append is `applied + 1`; step
-        // 405-3 makes restore write the BASE header itself and
-        // deletes this branch. The shape is exact: empty WAL,
-        // positive base, base == applied, header not already there.
-        if let Some(wal) = state.wal() {
-            if wal.last_seq() == 0 {
-                if let Some((base_seq, base_term, _)) = state.snapshot_base() {
-                    if base_seq > 0
-                        && base_seq == state.applied_seq()
-                        && wal.wal_base().0 != base_seq
-                    {
-                        wal.reset_to(base_seq, base_term, 0)?;
-                    }
-                }
-            }
-        }
+        // #405 step 405-3: no restored-backup floor repair here.
+        // A restore writes the live BASE header itself (exact base
+        // LogId from the backup manifest; PITR from the last
+        // replayed frame), so `Wal::open` above already rests an
+        // empty restored WAL at `applied + 1` — the shape this
+        // deleted repair used to manufacture at startup.
         self.replay_wal()?;
         // Replay of an uncommitted matview build's staging-table
         // `CreateTable`/`Append` records recreates the staging
