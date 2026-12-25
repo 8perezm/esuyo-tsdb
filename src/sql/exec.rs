@@ -7251,6 +7251,28 @@ fn commit_delete_replicated(
         })
         .collect();
 
+    // #382 step 1: fsync the live columns (and record the
+    // in-memory watermark) NOW, under the delete guard the caller already
+    // holds and before any repl-lock/barrier wait, so the apply —
+    // which runs under `repl_write_lock` — can skip its own column
+    // sync (see `apply_delete_commit`). Shipping the bitmap chunks
+    // and logging the marker happen afterwards; a layout change in
+    // between is caught by the recheck inside the chunked commit
+    // (and the watermark's generation/layout terms then simply do
+    // not cover the retried statement). Followers never pre-sync:
+    // they have no watermark and sync at apply as before.
+    for s in staged {
+        handle.flush_disk_date(s.date)?;
+        crate::partition::presync_live_partition(
+            &s.part_root,
+            handle.schema(),
+            &s.pointer.gen_name,
+            &s.pointer.layout,
+            s.pointer.snapshot_end,
+        )?;
+    }
+    #[cfg(any(test, feature = "fault-inject"))]
+    crate::partition::run_post_presync_hook();
     commit_delete_chunked(
         engine,
         table,
@@ -9966,6 +9988,22 @@ fn commit_update_replicated(
         partitions,
     };
 
+    // #382 step 1 (see commit_delete_replicated): pre-sync the live
+    // columns under the caller's delete guard, before either
+    // transport takes its write gate / repl lock; the apply skips
+    // its column sync when the watermark covers it.
+    for s in staged {
+        handle.flush_disk_date(s.date)?;
+        crate::partition::presync_live_partition(
+            &s.part_root,
+            schema,
+            &s.gen_name,
+            &s.layout,
+            s.snapshot_end as u64,
+        )?;
+    }
+    #[cfg(any(test, feature = "fault-inject"))]
+    crate::partition::run_post_presync_hook();
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let state = engine
