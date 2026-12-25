@@ -3751,7 +3751,19 @@ impl Table {
         } else {
             self.schema.clone()
         };
-        let mut partition = Partition::new(path, date, self.name.clone(), schema);
+        let mut partition = Partition::new(path.clone(), date, self.name.clone(), schema);
+        // §5.2 step 4: a read-only handle exposes only the
+        // manifest-certified rows (never an uncertified tail a
+        // live writer appended). No file is touched.
+        if self.is_read_only() {
+            if let Some(view) = crate::manifest_recovery::read_only_manifest_view(
+                &path,
+                partition.storage_dir(),
+                partition.schema(),
+            ) {
+                partition.set_manifest_row_cap(view.rows);
+            }
+        }
         // Pin the resolved tier location for this snapshot's whole
         // lifetime (snapshot clones share the pin): a concurrent
         // tier move must not delete the files under this read.

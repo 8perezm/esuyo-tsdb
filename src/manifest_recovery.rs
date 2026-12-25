@@ -66,8 +66,8 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::manifest::{ManifestColumnKind, ManifestState, PartitionManifest};
 use crate::partition::{
-    crc32c_fast, deleted_bitmap_file_name, sync_dir, DeletedPointer, UpdatedPointer,
-    DELETED_POINTER_FILE, UPDATED_POINTER_FILE,
+    crc32c_fast, deleted_bitmap_file_name, sync_dir, DeletedPointer, DeletedState, UpdatedPointer,
+    UpdatedState, DELETED_POINTER_FILE, UPDATED_POINTER_FILE,
 };
 use crate::repl::log::crc32c;
 use crate::types::{parse_schema_file_text, var_blob_file_name, ColumnDef};
@@ -124,33 +124,44 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 /// latency — every replicated boot paid one extra 64 MiB read and
 /// CRC pass before the WAL's own open scan).
 ///
-/// Soundness is positive-evidence only: `true` requires either
-/// segment-name arithmetic (`last_first > applied` ⇒ the tip is at
-/// least `last_first - 1 >= applied`; the empty-active-segment
-/// bound, contiguity re-validated by the real WAL open) or a
-/// CRC-valid frame at/after `applied`. Every inconclusive path
-/// returns `false` (no cut; legacy recovery owns the partition),
-/// so the safety gate is exactly as strong as before — only the
-/// *cost* of proving coverage is bounded:
+/// Soundness is positive-evidence only, hardened by #450 (the
+/// review-bootcut-397-1c-r2 differential matrix found 4 shapes
+/// where the bounded predicate claimed coverage past the real
+/// `Wal::open` tip):
+///
+/// * Segment contiguity is verified, never inferred from
+///   filenames: every segment before the last is header-walked
+///   and must end exactly where the next begins (C07 gap shape),
+///   and the last segment is walked contiguously from its first
+///   frame at offset 0.
+/// * A frame counts only when its CRC matches AND its
+///   kind/payload pass `decode_payload`, exactly as
+///   `scan_segment` requires (C10 invalid-kind shape).
+/// * The tail search (Phase B, budget fallthrough) accepts a
+///   candidate only when it chains contiguously back to the
+///   segment's first frame (C11/C13 stale-chain shapes).
+///
+/// Every inconclusive path returns `false` (no cut; legacy
+/// recovery owns the partition), so the safety gate is exactly
+/// as strong as before — only the *cost* of proving coverage is
+/// bounded:
 ///
 /// * Phase A (forward header walk): reads 24-byte frame headers
 ///   only (len + seq), seeking over bodies without reading or
 ///   CRC-ing them, until a frame reaches `applied`; that single
-///   candidate frame is then CRC-verified (bodies over the cap
-///   fall through to Phase B). A torn/implausible/gap header
-///   before `applied` stops the walk with `false` — the exact
-///   sequential-tip semantics of `repl::log::scan_segment`. The
-///   walk is budget-capped in frames, so a segment of many tiny
+///   candidate frame is then CRC+kind verified (bodies over the
+///   cap fall through to Phase B). A torn/implausible/gap header
+///   before `applied` stops the walk. The walk is budget-capped
+///   in frames across all segments, so a segment of many tiny
 ///   frames falls through instead of paying per-frame syscalls
-///   without bound.
+///   without bound — coverage proofs needing more degrade to
+///   no-cut (main's legacy behavior), never to an unsafe cut.
 /// * Phase B (bounded tail search): probes backward from the
 ///   physical EOF in fixed chunks for the topmost non-zero chunk
 ///   (segments are presized with a zero tail past the logical
 ///   end), then scans a bounded window around it backward for a
-///   CRC-valid frame with `seq >= applied` that is chain-linked
-///   to a valid predecessor (`seq - 1` ending exactly at its
-///   start, or the segment's first frame at offset 0) — a lone
-///   CRC-valid frame after torn garbage does not count.
+///   CRC+kind-valid frame with `seq >= applied` chained back to
+///   the segment start as above.
 pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     if applied_seq == 0 {
         return true;
@@ -160,6 +171,103 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     const PROBE_CHUNK: u64 = 1024 * 1024;
     const PROBE_BUDGET: u64 = 16 * PROBE_CHUNK;
     const TAIL_SLACK: u64 = 2 * 1024 * 1024;
+
+    // #450: a frame counts as proof only when its CRC matches AND
+    // its kind/payload decode exactly as `scan_segment` requires
+    // (a CRC-valid frame with an invalid kind byte stops the real
+    // WAL tip — C10 shape).
+    fn frame_body_valid(stored_crc: u32, body: &[u8]) -> bool {
+        body.len() >= 17
+            && crc32c(body) == stored_crc
+            && crate::repl::record::decode_payload(body[16], &body[17..]).is_ok()
+    }
+    enum Walk {
+        /// Walked to a torn/EOF end; value is the last seq seen.
+        Tip(u64),
+        /// Zero-length segment file.
+        Empty,
+        /// Frame budget exhausted before the walk finished.
+        Budget,
+        /// Seq gap / unreadable segment: the real WAL open refuses
+        /// or stops before `applied` on this shape.
+        Bad,
+        /// Walk reached `stop_at`; the candidate frame validated.
+        CandidateOk,
+        /// Walk reached `stop_at`; the candidate frame did not
+        /// validate (real tip stops below it).
+        CandidateBad,
+    }
+    // Header-only sequential walk of one segment from offset 0:
+    // 24-byte headers, bodies seeked over. `stop_at` (last segment
+    // only) ends the walk at the first frame reaching it, whose
+    // whole body is then CRC+kind verified (cap: larger candidates
+    // report `Budget` so the tail search below decides).
+    fn walk_headers(path: &Path, first_seq: u64, stop_at: Option<u64>, budget: &mut usize) -> Walk {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return Walk::Bad;
+        };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+            return Walk::Bad;
+        };
+        if file_len == 0 {
+            return Walk::Empty;
+        }
+        let mut off: u64 = 0;
+        let mut expected: u64 = first_seq;
+        let mut tip: Option<u64> = None;
+        loop {
+            if *budget == 0 {
+                return Walk::Budget;
+            }
+            *budget -= 1;
+            let mut header = [0u8; 24];
+            if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
+                return match tip {
+                    Some(t) => Walk::Tip(t),
+                    None => Walk::Bad,
+                };
+            }
+            let len = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4])) as usize;
+            if !(21..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
+                return match tip {
+                    Some(t) => Walk::Tip(t),
+                    None => Walk::Bad,
+                };
+            }
+            let seq = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+            if seq != expected {
+                return Walk::Bad;
+            }
+            tip = Some(seq);
+            if let Some(want) = stop_at {
+                if seq >= want {
+                    if len > CANDIDATE_CRC_CAP {
+                        return Walk::Budget;
+                    }
+                    let mut body = vec![0u8; len - 4];
+                    body[..16].copy_from_slice(&header[8..24]);
+                    if file.read_exact(&mut body[16..]).is_err() {
+                        return Walk::Bad;
+                    }
+                    let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
+                    return if frame_body_valid(crc_stored, &body) {
+                        Walk::CandidateOk
+                    } else {
+                        Walk::CandidateBad
+                    };
+                }
+            }
+            expected += 1;
+            off += 4 + len as u64;
+        }
+    }
+    fn seg_first(path: &Path) -> u64 {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n[..20].parse().unwrap_or(0))
+            .unwrap_or(0)
+    }
 
     let wal_dir = root.join("wal");
     let Ok(rd) = std::fs::read_dir(&wal_dir) else {
@@ -179,16 +287,68 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     let Some(last_seg) = segments.last() else {
         return false;
     };
-    let last_first: u64 = last_seg
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n[..20].parse().unwrap_or(0))
-        .unwrap_or(0);
-    if last_first > applied_seq {
-        return true;
+    let last_first = seg_first(last_seg);
+    let mut budget = WALK_FRAME_BUDGET;
+
+    // #450 C07: the last segment's filename bound is never trusted
+    // on its own. Every earlier segment is header-walked first and
+    // must end exactly where the next segment begins
+    // (`tip + 1 == next_first`), the same contiguity `Wal::open`
+    // enforces; a gap, an empty-segment discontinuity, or budget
+    // exhaustion degrades to "not covered" (legacy recovery owns
+    // the partition — never an unsound cut).
+    let mut prev_tip: Option<u64> = None;
+    for seg in &segments[..segments.len() - 1] {
+        let first = seg_first(seg);
+        match walk_headers(seg, first, None, &mut budget) {
+            Walk::Empty => {
+                if let Some(t) = prev_tip {
+                    if t + 1 != first {
+                        return false;
+                    }
+                }
+                prev_tip = Some(first.saturating_sub(1));
+            }
+            Walk::Tip(t) => {
+                if let Some(p) = prev_tip {
+                    if p + 1 != first {
+                        return false;
+                    }
+                }
+                prev_tip = Some(t);
+            }
+            Walk::Budget | Walk::Bad | Walk::CandidateOk | Walk::CandidateBad => {
+                return false;
+            }
+        }
     }
-    // applied >= last_first: the covering frame, if any, is in the
-    // last segment.
+    if let Some(t) = prev_tip {
+        if t + 1 != last_first {
+            return false;
+        }
+    }
+
+    // Phase A: forward header walk of the last segment. Budget
+    // exhaustion (many tiny frames, or a >cap candidate frame)
+    // falls through to the bounded tail search (the only arm
+    // that reaches past this match).
+    match walk_headers(last_seg, last_first, Some(applied_seq), &mut budget) {
+        Walk::CandidateOk => return true,
+        Walk::CandidateBad | Walk::Bad => return false,
+        // Empty active segment: the tip is the verified previous
+        // segment's tip (C08 shape); a lone empty segment proves
+        // nothing at or past its first seq.
+        Walk::Empty => return prev_tip.is_some_and(|t| t >= applied_seq),
+        Walk::Tip(_) => return false,
+        Walk::Budget => {}
+    }
+
+    // ---- Phase B: bounded tail search around the logical end.
+    // #450 C11/C13: a candidate frame counts only when it chains
+    // contiguously (each predecessor valid and ending exactly at
+    // its successor's start, seq decreasing by 1) all the way back
+    // to this segment's first frame — a stale linked pair past a
+    // torn/invalid-kind barrier does not count.
     let Ok(mut file) = std::fs::File::open(last_seg) else {
         return false;
     };
@@ -199,56 +359,6 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         return false;
     }
     let max_seq = last_first.saturating_add(file_len / 25 + 1);
-
-    // ---- Phase A: forward header walk (no payload reads/CRCs
-    // except the single candidate frame that reaches `applied`).
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut off: u64 = 0;
-        let mut expected: u64 = last_first;
-        let mut walked: usize = 0;
-        let mut fallthrough = false;
-        while walked < WALK_FRAME_BUDGET {
-            walked += 1;
-            let mut header = [0u8; 24];
-            if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
-                return false; // EOF before `applied`: tip < applied
-            }
-            let len = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4])) as usize;
-            if !(21..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
-                return false; // torn/zero tail before `applied`
-            }
-            let seq = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
-            if seq != expected {
-                return false; // gap/corruption: sequential tip < applied
-            }
-            if seq >= applied_seq {
-                if len > CANDIDATE_CRC_CAP {
-                    fallthrough = true;
-                    break;
-                }
-                // Body is `len - 4` bytes at `off + 8`; the first
-                // 16 body bytes (term+seq) are already in hand.
-                let mut body = vec![0u8; len - 4];
-                body[..16].copy_from_slice(&header[8..24]);
-                if file.read_exact(&mut body[16..]).is_err() {
-                    return false;
-                }
-                let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
-                return crc32c(&body) == crc_stored;
-            }
-            expected += 1;
-            off += 4 + len as u64;
-        }
-        if walked >= WALK_FRAME_BUDGET {
-            fallthrough = true;
-        }
-        if !fallthrough {
-            return false;
-        }
-    }
-
-    // ---- Phase B: bounded tail search around the logical end.
     use std::io::{Read, Seek, SeekFrom};
     // Probe backward for the topmost non-zero chunk.
     let mut probe_end = file_len;
@@ -282,7 +392,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     if file.seek(SeekFrom::Start(window_start)).is_err() || file.read_exact(&mut window).is_err() {
         return false;
     }
-    // CRC-valid frame at `off` in the window: (seq, end offset).
+    // CRC+kind-valid frame at `off` in the window: (seq, end offset).
     // Cheap filters first (len, seq range), CRC last.
     let valid_frame = |off: usize| -> Option<(u64, usize)> {
         if window.len() - off < 25 {
@@ -301,7 +411,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
             return None;
         }
         let crc_stored = u32::from_le_bytes(window[off + 4..off + 8].try_into().ok()?);
-        if crc32c(&window[off + 8..off + 4 + len]) != crc_stored {
+        if !frame_body_valid(crc_stored, &window[off + 8..off + 4 + len]) {
             return None;
         }
         Some((seq, end))
@@ -310,19 +420,24 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     loop {
         if let Some((seq, _)) = valid_frame(off) {
             if seq >= applied_seq {
-                let file_off = window_start + off as u64;
-                if file_off == 0 {
-                    if seq == last_first {
-                        return true;
+                // Contiguous chain back to the segment's first
+                // frame at file offset 0 (window offset 0 only
+                // counts when the window starts at the file start).
+                let mut cur_off = off;
+                let mut cur_seq = seq;
+                let mut chained = false;
+                loop {
+                    if cur_off == 0 {
+                        chained = window_start == 0 && cur_seq == last_first;
+                        break;
                     }
-                } else {
-                    // Chain: a valid predecessor (seq-1) must end
-                    // exactly at this frame's start.
-                    let mut p = off.saturating_sub(25);
+                    let mut found: Option<(usize, u64)> = None;
+                    let mut p = cur_off - 1;
                     loop {
                         if let Some((pseq, pend)) = valid_frame(p) {
-                            if pend == off && pseq + 1 == seq {
-                                return true;
+                            if pend == cur_off && pseq + 1 == cur_seq {
+                                found = Some((p, pseq));
+                                break;
                             }
                         }
                         if p == 0 {
@@ -330,6 +445,16 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
                         }
                         p -= 1;
                     }
+                    match found {
+                        Some((po, ps)) => {
+                            cur_off = po;
+                            cur_seq = ps;
+                        }
+                        None => break,
+                    }
+                }
+                if chained {
+                    return true;
                 }
             }
         }
@@ -858,6 +983,134 @@ pub(crate) fn verify_compressed_manifest(
     Ok(())
 }
 
+/// §5.2 step 6 derived certified position, scan definition: the
+/// largest S <= `applied` such that every record <= S with a piece
+/// in a partition has that piece's seq <= the partition manifest
+/// `lsn` (`pieces` are `(seq, partition_index)` pairs; a missing
+/// manifest reads as lsn 0). A partition created after S
+/// contributes no pieces <= S and cannot drag the bound down.
+/// Production wiring (replay resume / `applied_state`) lands with
+/// the derived-floor round; heal currently logs the conservative
+/// [`certified_global_floor`]. Kept exercised by the fixture test.
+#[allow(dead_code)]
+pub(crate) fn certified_global(lsns: &[u64], pieces: &[(u64, usize)], applied: u64) -> u64 {
+    let mut s = applied;
+    for &(seq, part) in pieces {
+        let lsn = lsns.get(part).copied().unwrap_or(0);
+        if seq <= applied && seq > lsn && seq <= s {
+            s = seq - 1;
+        }
+    }
+    s
+}
+
+/// Conservative floor of [`certified_global`] computable from
+/// manifest lsns alone (no piece scan): `min(applied, min lsn)`,
+/// vacuous (`applied`) for an empty partition set. Never above
+/// the scan value.
+pub(crate) fn certified_global_floor(lsns: &[u64], applied: u64) -> u64 {
+    lsns.iter().min().map_or(applied, |m| (*m).min(applied))
+}
+
+/// §5.2 step 4 read-only view of one partition: the certified row
+/// count plus overlay states reconstructed in memory from the
+/// manifest's recorded pointer bytes. On-disk `.deleted`/`.updated`
+/// pointer files are ignored entirely (they may be newer than the
+/// manifest: uncertified), and no file is created, truncated or
+/// rewritten. `None` when there is no usable strict manifest
+/// (missing/corrupt, generation or schema mismatch, compressed
+/// generation, or a payload that fails its recorded len/CRC) —
+/// the caller then keeps the legacy read-only behavior.
+pub(crate) struct ReadOnlyManifestView {
+    pub rows: usize,
+    pub deleted: Option<std::sync::Arc<crate::partition::DeletedState>>,
+    pub updated: Option<std::sync::Arc<crate::partition::UpdatedState>>,
+}
+
+pub(crate) fn read_only_manifest_view(
+    path: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Option<ReadOnlyManifestView> {
+    let manifest = PartitionManifest::read_from(path).ok()??;
+    if manifest.state == ManifestState::Removed {
+        return Some(ReadOnlyManifestView {
+            rows: 0,
+            deleted: None,
+            updated: None,
+        });
+    }
+    let generation_matches = match &manifest.generation {
+        Some(gen) => storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == gen),
+        None => storage == path,
+    };
+    if !generation_matches || manifest.layout.codec_crc != 0 {
+        return None;
+    }
+    let schema_bytes = std::fs::read(path.join(".schema")).ok()?;
+    if crc32c(&schema_bytes) != manifest.schema_crc {
+        return None;
+    }
+    let rows = usize::try_from(manifest.rows).ok()?;
+    let deleted = match &manifest.deleted {
+        None => None,
+        Some(overlay) => {
+            let text = std::str::from_utf8(&overlay.pointer_bytes).ok()?;
+            let ptr = DeletedPointer::parse_line(text).ok()?;
+            let bitmap = if overlay.payload_len > 0 {
+                let bytes =
+                    std::fs::read(path.join(deleted_bitmap_file_name(overlay.txid))).ok()?;
+                if bytes.len() as u64 != overlay.payload_len
+                    || crc32c_fast(&bytes) != overlay.payload_crc
+                {
+                    return None;
+                }
+                bytes
+            } else {
+                Vec::new()
+            };
+            Some(std::sync::Arc::new(DeletedState::from_validated(
+                &ptr, bitmap,
+            )))
+        }
+    };
+    let updated = match &manifest.updated {
+        None => None,
+        Some(overlay) => {
+            let text = std::str::from_utf8(&overlay.pointer_bytes).ok()?;
+            let ptr = UpdatedPointer::parse_line(text).ok()?;
+            let bytes = std::fs::read(ptr.patch_path(path)).ok()?;
+            if bytes.len() as u64 != overlay.payload_len
+                || crc32c_fast(&bytes) != overlay.payload_crc
+            {
+                return None;
+            }
+            let patches =
+                crate::partition::decode_updated_patches(&bytes, ptr.snapshot_end).ok()?;
+            if patches.len() as u64 != ptr.patch_count
+                || crate::partition::validate_updated_patches_against_schema(
+                    patches.as_slice(),
+                    schema,
+                )
+                .is_err()
+            {
+                return None;
+            }
+            Some(std::sync::Arc::new(UpdatedState::from_validated(
+                &ptr, patches,
+            )))
+        }
+    };
+    Some(ReadOnlyManifestView {
+        rows,
+        deleted,
+        updated,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Piece-skip cache (§5.2 step 5)
 // ---------------------------------------------------------------------------
@@ -1172,12 +1425,14 @@ mod tests {
             "zero watermark vacuously covered"
         );
         assert!(!wal_covers_applied(dir.path(), 5), "no segments yet");
+        // Valid NOOP frames (kind 1, empty payload) — the shape the
+        // real WAL writes; the predicate now kind-validates frames
+        // (#450 C10), so invalid-kind fixtures would prove nothing.
         let frame = |seq: u64| -> Vec<u8> {
             let mut body = Vec::new();
             body.extend_from_slice(&1u64.to_le_bytes()); // term
             body.extend_from_slice(&seq.to_le_bytes());
-            body.push(0); // kind byte (not decoded by the walk)
-            body.push(9); // 1 payload byte
+            body.push(crate::repl::record::KIND_NOOP);
             let mut out = Vec::new();
             out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
             out.extend_from_slice(&crc32c(&body).to_le_bytes());
@@ -1196,7 +1451,7 @@ mod tests {
         std::fs::write(wal.join("00000000000000000007.seg"), b"").expect("write empty seg");
         assert!(
             wal_covers_applied(dir.path(), 6),
-            "empty seg: tip >= 6 by name bound"
+            "empty seg: tip == verified previous-segment tip 6"
         );
         assert!(
             !wal_covers_applied(dir.path(), 7),
@@ -1237,5 +1492,312 @@ mod tests {
             "tail search finds the tip frame past the walk budget"
         );
         assert!(!wal_covers_applied(dir3.path(), 8194), "past the tip");
+    }
+
+    /// #450 differential shapes (review-bootcut-397-1c-r2 matrix):
+    /// the bounded predicate must never claim coverage past the
+    /// real `Wal::open` tip on the four adversarial shapes that
+    /// returned `true` before the fix, while honest controls
+    /// (valid NOOP chains, contiguous multi-segment, empty last
+    /// segment) still prove coverage.
+    #[test]
+    fn wal_covers_applied_rejects_450_shapes() {
+        fn frame(seq: u64, kind: u8, payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(kind);
+            body.extend_from_slice(payload);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+        fn noop(seq: u64) -> Vec<u8> {
+            frame(seq, crate::repl::record::KIND_NOOP, &[])
+        }
+        fn bad_kind(seq: u64) -> Vec<u8> {
+            // CRC-valid body, invalid kind byte 0.
+            frame(seq, 0, &[9])
+        }
+        fn seg_name(first: u64) -> String {
+            format!("{first:020}.seg")
+        }
+        fn wal_dir(dir: &tempfile::TempDir) -> std::path::PathBuf {
+            let wal = dir.path().join("wal");
+            std::fs::create_dir_all(&wal).expect("mkdir wal");
+            wal
+        }
+
+        // C10: CRC-valid invalid-kind frame at `applied`.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut bytes = noop(1);
+            bytes.extend_from_slice(&bad_kind(2));
+            std::fs::write(wal.join(seg_name(1)), &bytes).expect("write seg");
+            assert!(
+                wal_covers_applied(dir.path(), 1),
+                "C10 control: valid frame 1 covers applied=1"
+            );
+            assert!(
+                !wal_covers_applied(dir.path(), 2),
+                "C10: invalid-kind frame at applied must not count as coverage"
+            );
+        }
+        // C07: segment gap — seg1 ends at seq 2, next segment starts
+        // at 100 (zero-filled, and a variant with valid frames).
+        for fill in [vec![0u8; 4096], [noop(100), noop(101)].concat()] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut bytes = noop(1);
+            bytes.extend_from_slice(&noop(2));
+            std::fs::write(wal.join(seg_name(1)), &bytes).expect("write seg1");
+            std::fs::write(wal.join(seg_name(100)), &fill).expect("write seg100");
+            assert!(
+                !wal_covers_applied(dir.path(), 50),
+                "C07: gapped segment chain must not prove coverage by filename"
+            );
+            assert!(
+                !wal_covers_applied(dir.path(), 101),
+                "C07: gapped chain proves nothing past the gap"
+            );
+        }
+        // Honest contiguous multi-segment control.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut b1 = noop(1);
+            b1.extend_from_slice(&noop(2));
+            std::fs::write(wal.join(seg_name(1)), &b1).expect("write seg1");
+            let mut b3 = noop(3);
+            b3.extend_from_slice(&noop(4));
+            std::fs::write(wal.join(seg_name(3)), &b3).expect("write seg3");
+            assert!(
+                wal_covers_applied(dir.path(), 4),
+                "contiguous multi-segment chain covers its tip"
+            );
+            assert!(
+                !wal_covers_applied(dir.path(), 5),
+                "past the contiguous tip is not covered"
+            );
+        }
+        // C11: walk budget exhausted, invalid-kind barrier, then a
+        // stale linked pair (8195/8196) past it.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut bytes = Vec::new();
+            for seq in 1..=8193u64 {
+                bytes.extend_from_slice(&noop(seq));
+            }
+            bytes.extend_from_slice(&bad_kind(8194));
+            bytes.extend_from_slice(&noop(8195));
+            bytes.extend_from_slice(&noop(8196));
+            std::fs::write(wal.join(seg_name(1)), &bytes).expect("write seg");
+            assert!(
+                !wal_covers_applied(dir.path(), 8196),
+                "C11: stale linked pair past an invalid-kind barrier must not count"
+            );
+        }
+        // C13: honest frames, torn garbage, 3 MiB of zeros, then
+        // stale linked frames far past the tail-search window.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut bytes = Vec::new();
+            for seq in 1..=8193u64 {
+                bytes.extend_from_slice(&noop(seq));
+            }
+            bytes.extend_from_slice(&[0xFFu8; 100]);
+            bytes.resize(bytes.len() + 3 * 1024 * 1024, 0);
+            bytes.extend_from_slice(&noop(9000));
+            bytes.extend_from_slice(&noop(9001));
+            std::fs::write(wal.join(seg_name(1)), &bytes).expect("write seg");
+            assert!(
+                !wal_covers_applied(dir.path(), 9001),
+                "C13: stale frames past a torn+zero barrier must not count"
+            );
+        }
+    }
+
+    /// §5.2 step 6: the WAL-scan definition of `certified_global`
+    /// (largest S such that every record <= S touching a partition
+    /// has seq <= that partition's manifest lsn) and the
+    /// min-over-lsns computation agree on the experiment-A/B/C
+    /// fixture shapes when the WAL covers from its first seq.
+    #[test]
+    fn certified_global_scan_and_min_agree() {
+        // (seq, partition-piece touch set) fixtures.
+        let scan_certified = |pieces: &[(u64, usize)], lsns: &[u64], applied: u64| -> u64 {
+            let mut s = applied;
+            for &(seq, part) in pieces {
+                if seq > lsns[part] && seq <= s {
+                    s = seq - 1;
+                }
+            }
+            s
+        };
+        // A (author fixture): applied=2 durable, synced=5; pieces
+        // at 3,4,5 touch partition 0 whose manifest lsn=5 (the
+        // checkpoint certified the acked tx rows), partition 1
+        // untouched above 2 with lsn=5 too -> certified 5.
+        // S1 (forged pair): same watermarks, but the manifest
+        // certifies only seq<=2 for partition 0 -> certified 2,
+        // indistinguishable by watermark pair, separated by the
+        // manifest. C (power-loss): partition 1 lags at lsn=3.
+        for (pieces, lsns, applied, want) in [
+            (
+                vec![(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)],
+                vec![5u64, 5],
+                6u64,
+                5u64,
+            ),
+            (
+                vec![(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)],
+                vec![2u64, 5],
+                5u64,
+                2u64,
+            ),
+            (
+                vec![(1, 0), (2, 1), (3, 1), (4, 0), (4, 1), (5, 1)],
+                vec![5u64, 3],
+                5u64,
+                3u64,
+            ),
+            // Partition created after S contributes no pieces <= S:
+            // its lsn=0 must not drag the bound below 4.
+            (
+                vec![(1, 0), (2, 0), (3, 0), (4, 0), (9, 1)],
+                vec![4u64, 0],
+                4u64,
+                4u64,
+            ),
+        ] {
+            let scanned = scan_certified(&pieces, &lsns, applied);
+            assert_eq!(scanned, want, "scan definition");
+            assert_eq!(
+                certified_global(&lsns, &pieces, applied),
+                want,
+                "min-over-lsns lowered by the first unreflected piece agrees with the scan"
+            );
+        }
+        assert_eq!(certified_global(&[], &[], 7), 7, "empty set is vacuous");
+        assert_eq!(certified_global(&[9], &[], 7), 7, "capped at applied");
+        // The min-over-lsns floor heal can compute without a piece
+        // scan is a conservative lower bound of the scan value.
+        assert_eq!(certified_global_floor(&[5, 5], 6), 5);
+        assert_eq!(certified_global_floor(&[2, 5], 5), 2);
+        assert_eq!(certified_global_floor(&[5, 3], 5), 3);
+        assert_eq!(certified_global_floor(&[], 7), 7, "empty set is vacuous");
+        assert_eq!(certified_global_floor(&[9], 7), 7, "capped at applied");
+    }
+
+    /// §5.2 step 4: a read-only view reconstructs overlays from the
+    /// manifest's recorded pointer bytes and ignores newer
+    /// on-disk pointer files entirely.
+    #[test]
+    fn read_only_view_reconstructs_certified_overlay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_root = dir.path().join("2026.12.11").join("trades");
+        std::fs::create_dir_all(&part_root).expect("mkdir");
+        let schema_bytes =
+            b"ESUYO-FORMAT-9-REQUIRES-V9-OR-NEWER\n#table 7\n#version 1\npx:float#1\n";
+        std::fs::write(part_root.join(".schema"), schema_bytes).expect("write schema");
+        // Certified bitmap: row 1 of 3 deleted (txid 7).
+        let bitmap = vec![0b010u8];
+        std::fs::write(
+            part_root.join(crate::partition::deleted_bitmap_file_name(7)),
+            &bitmap,
+        )
+        .expect("write bitmap");
+        let ptr = crate::partition::DeletedPointer {
+            txid: 7,
+            gen_name: "-".to_string(),
+            layout: Default::default(),
+            snapshot_end: 3,
+            deleted_count: 1,
+            bitmap_len: 1,
+            crc32c: crate::partition::crc32c_fast(&bitmap),
+        };
+        let manifest_with = |deleted: Option<crate::manifest::ManifestOverlay>| {
+            crate::manifest::PartitionManifest {
+                table: "trades".to_string(),
+                table_id: 7,
+                lineage: String::new(),
+                name_epoch_seq: 1,
+                disk_format: crate::types::DISK_FORMAT_VERSION,
+                date: crate::types::Date::parse("2026.12.11").expect("date"),
+                lsn: 3,
+                lsn_term: 1,
+                state: ManifestState::Live,
+                generation: None,
+                schema_version: 1,
+                schema_crc: crc32c(schema_bytes),
+                cluster_col: None,
+                attrs_crc: crate::partition::crc32c_fast(
+                    crate::attributes::format_attrs_full(
+                        &Default::default(),
+                        &Default::default(),
+                        None,
+                    )
+                    .as_bytes(),
+                ),
+                layout: Default::default(),
+                rows: 3,
+                closed: false,
+                sym_len: 0,
+                sym_crc: 0,
+                sorted_attrs: Default::default(),
+                grouped_attrs: Default::default(),
+                columns: Vec::new(),
+                deleted,
+                updated: None,
+            }
+        };
+        let overlay = crate::manifest::ManifestOverlay {
+            txid: 7,
+            gen_name: "-".to_string(),
+            snapshot_end: 3,
+            pointer_bytes: ptr.to_line().into_bytes(),
+            payload_len: 1,
+            payload_crc: crate::partition::crc32c_fast(&bitmap),
+        };
+        manifest_with(Some(overlay))
+            .write_atomic(&part_root)
+            .expect("write manifest");
+        // On-disk pointer is NEWER/uncertified: whole-partition
+        // delete by txid 99. The read-only view must ignore it.
+        let rogue = crate::partition::DeletedPointer::for_whole_partition(
+            99,
+            "-".to_string(),
+            Default::default(),
+            3,
+        );
+        rogue.write_atomic(&part_root).expect("write rogue pointer");
+
+        let view =
+            read_only_manifest_view(&part_root, &part_root, &[]).expect("certified view exists");
+        assert_eq!(view.rows, 3);
+        let deleted = view.deleted.expect("certified overlay reconstructed");
+        assert_eq!(
+            deleted.txid, 7,
+            "manifest overlay wins over on-disk pointer"
+        );
+        assert!(deleted.is_deleted(1), "certified tombstone bit");
+        assert!(!deleted.is_deleted(0), "row 0 live in certified overlay");
+        assert!(view.updated.is_none());
+
+        // Manifest certifies NO overlay: on-disk pointer ignored.
+        manifest_with(None)
+            .write_atomic(&part_root)
+            .expect("rewrite manifest without overlay");
+        let view =
+            read_only_manifest_view(&part_root, &part_root, &[]).expect("view without overlay");
+        assert!(
+            view.deleted.is_none(),
+            "no certified overlay -> no tombstones, rogue pointer ignored"
+        );
     }
 }

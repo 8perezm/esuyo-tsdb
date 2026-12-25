@@ -1768,12 +1768,30 @@ impl DiskTable {
     ) -> Result<Option<Arc<DeletedState>>> {
         let seeded = crate::lock(&self.deleted).get(&date).cloned();
         let loaded = if self.read_only {
-            let cached = seeded.as_ref().and_then(|s| s.as_ref());
-            crate::partition::load_deleted_state_cached(
-                partition_root,
-                physical_rows as u64,
-                cached,
-            )?
+            // §5.2 step 4: with a strict manifest, the certified
+            // overlay (reconstructed from its recorded pointer
+            // bytes) is authoritative and the on-disk pointer —
+            // possibly newer/uncertified — is ignored entirely.
+            let view = crate::types::read_schema_file(&partition_root.join(".schema"))
+                .ok()
+                .and_then(|schema| {
+                    crate::manifest_recovery::read_only_manifest_view(
+                        partition_root,
+                        &crate::partition::resolve_storage_dir(partition_root),
+                        &schema,
+                    )
+                });
+            match view {
+                Some(v) => v.deleted,
+                None => {
+                    let cached = seeded.as_ref().and_then(|s| s.as_ref());
+                    crate::partition::load_deleted_state_cached(
+                        partition_root,
+                        physical_rows as u64,
+                        cached,
+                    )?
+                }
+            }
         } else if let Some(state) = seeded {
             match &state {
                 None => return Ok(state),
@@ -1819,13 +1837,25 @@ impl DiskTable {
     ) -> Result<Option<Arc<UpdatedState>>> {
         let seeded = crate::lock(&self.updated).get(&date).cloned();
         let loaded = if self.read_only {
-            let cached = seeded.as_ref().and_then(|s| s.as_ref());
-            crate::partition::load_updated_state_cached(
+            // §5.2 step 4: certified manifest overlay wins over
+            // the on-disk pointer (mirrors `deleted_state_for`).
+            let view = crate::manifest_recovery::read_only_manifest_view(
                 partition_root,
-                physical_rows as u64,
+                &crate::partition::resolve_storage_dir(partition_root),
                 schema,
-                cached,
-            )?
+            );
+            match view {
+                Some(v) => v.updated,
+                None => {
+                    let cached = seeded.as_ref().and_then(|s| s.as_ref());
+                    crate::partition::load_updated_state_cached(
+                        partition_root,
+                        physical_rows as u64,
+                        schema,
+                        cached,
+                    )?
+                }
+            }
         } else if let Some(state) = seeded {
             match &state {
                 None => return Ok(state),
@@ -6409,10 +6439,26 @@ impl crate::Engine {
                                     // re-raise it here — skipping the seed
                                     // leaves the lazy load to fence loudly
                                     // on access if replay never resolves it.
-                                    match crate::partition::load_deleted_state(
-                                        partition.path(),
-                                        physical as u64,
-                                    ) {
+                                    // §5.2 step 4: a read-only handle
+                                    // seeds the certified manifest
+                                    // overlay, never the on-disk pointer.
+                                    let view = if read_only {
+                                        crate::manifest_recovery::read_only_manifest_view(
+                                            partition.path(),
+                                            partition.storage_dir(),
+                                            partition.schema(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let load_result = match &view {
+                                        Some(v) => Ok(v.deleted.clone()),
+                                        None => crate::partition::load_deleted_state(
+                                            partition.path(),
+                                            physical as u64,
+                                        ),
+                                    };
+                                    match load_result {
                                         Ok(state) => {
                                             deleted.insert(date, state);
                                         }
