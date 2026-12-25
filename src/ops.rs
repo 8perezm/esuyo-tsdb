@@ -2330,6 +2330,13 @@ struct Manifest {
     /// anchor): PITR compares it against the archive's record at
     /// the same seq when the archive carries no lineage file.
     base_crc: Option<u32>,
+    /// Proposing leader of the WAL record at `wal_seq` (#405 step
+    /// 405-3; absent in pre-405-3 manifests): with `term` it is the
+    /// exact base LogId a restore writes into the restored tree's
+    /// `wal/BASE` header. Absent restores write leader 0 (the
+    /// §2.4 rule for a missing `base_leader`: legacy/manual shapes
+    /// whose frame carried no u64 leader).
+    base_leader: Option<u64>,
     /// Source replication mode (`"raft"`/`"manual"`, v3).
     mode: String,
     /// Source node id (v3, informational).
@@ -4095,6 +4102,9 @@ fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> OpsResult<()> {
             if let Some(crc) = manifest.base_crc {
                 body.push_str(&format!("base_crc\t{crc:08x}\n"));
             }
+            if let Some(leader) = manifest.base_leader {
+                body.push_str(&format!("base_leader\t{leader}\n"));
+            }
             if !manifest.mode.is_empty() {
                 body.push_str(&format!("mode\t{}\n", manifest.mode));
             }
@@ -4269,6 +4279,14 @@ fn parse_manifest(text: &str) -> OpsResult<Manifest> {
                     u32::from_str_radix(fields[1], 16)
                         .map_err(|_| corrupt(format!("bad base_crc in manifest line {line:?}")))?,
                 );
+                crc_hasher.update(line.as_bytes());
+                crc_hasher.update(b"\n");
+            }
+            Some("base_leader") if fields.len() == 2 && version >= 3 => {
+                manifest.base_leader =
+                    Some(fields[1].parse().map_err(|_| {
+                        corrupt(format!("bad base_leader in manifest line {line:?}"))
+                    })?);
                 crc_hasher.update(line.as_bytes());
                 crc_hasher.update(b"\n");
             }
@@ -4467,6 +4485,7 @@ impl ResolvedBackup {
             term: self.leaf.term,
             lineage_id: self.leaf.lineage_id.clone(),
             base_crc: self.leaf.base_crc,
+            base_leader: self.leaf.base_leader,
             mode: self.leaf.mode.clone(),
             node_id: self.leaf.node_id.clone(),
             tables: self.leaf.tables.clone(),
@@ -5216,6 +5235,24 @@ fn restore_backup_inner(
         if !allow_corrupt {
             verify_restored_tree_clean(dest)?;
         }
+        // #405 step 405-3: an online/incremental backup's restored
+        // tree carries the live BASE header for its cut — the
+        // exact base LogId `(wal_seq, term, base_leader)` from the
+        // backup manifest (absent leader → 0, the §2.4 legacy/
+        // manual rule). Written inside this closure so a failure
+        // takes the same whole-tree cleanup as any other restore
+        // failure, and before the directory sync below so the
+        // header's entry is journaled with the rest of the tree.
+        // Offline backups (`wal_seq` absent) seed nothing, exactly
+        // as for `.repl_state` below.
+        if let Some(wal_seq) = manifest.wal_seq {
+            write_restored_base_header(
+                dest,
+                wal_seq,
+                manifest.term.unwrap_or(1),
+                manifest.base_leader.unwrap_or(0),
+            )?;
+        }
         // Issue #418 audit: the copied tree's directory entries were
         // never journaled — a power loss after a successful restore
         // could drop whole date directories. Sync every directory
@@ -5278,10 +5315,28 @@ fn restore_backup_inner(
     })
 }
 
+/// Write the restored tree's live `wal/BASE` header (#405 step
+/// 405-3): the exact base LogId `(seq, term, leader)` of the
+/// backup cut, published durably (`write_live_base_header`:
+/// staging + fsync + rename + dirsync) before the restore reports
+/// success. No startup code repairs the floor afterwards: opening
+/// the tree floors the WAL at `seq + 1` from this header alone,
+/// and `seed_backup_log_base` reads the leader from it instead of
+/// fabricating one. The wal dir is created when the copied tree
+/// carries none (online backups ship no WAL).
+fn write_restored_base_header(dest: &Path, seq: u64, term: u64, leader: u64) -> OpsResult<()> {
+    let wal_dir = dest.join("wal");
+    fs::create_dir_all(&wal_dir)?;
+    crate::repl::log::write_live_base_header(&wal_dir, seq, term, leader)
+        .map_err(|e| invalid(format!("restore: cannot write WAL base header: {e}")))?;
+    Ok(())
+}
+
 /// Write a seeded `.repl_state` (MED-3/HIGH-7) describing a tree
-/// whose data is complete through `applied_seq`: no WAL is written
-/// (the log base is the snapshot base; the next record appended by
-/// any mode starts at `applied_seq + 1` via the seeding paths).
+/// whose data is complete through `applied_seq`: no WAL segments
+/// are written (the next record appended by any mode starts at
+/// `applied_seq + 1` via the WAL BASE header the restore writes
+/// alongside — see `write_restored_base_header`).
 /// `base_crc`/`lineage_id` may be empty (legacy v2 backups).
 pub(crate) fn write_seeded_repl_state(
     dest: &Path,
@@ -5628,6 +5683,21 @@ pub fn backup_online(
             term: Some(snap.term),
             lineage_id: state.lineage_id(),
             base_crc: snap.base_record_crc,
+            // #405 step 405-3: the exact leader of the record at
+            // the cut, so a restore can write the exact base
+            // LogId. From the snapshot frame when the creator
+            // still held it; when retention had already compacted
+            // exactly that frame away, the WAL BASE header carries
+            // the same `(term, leader)` for `seq` — read it there
+            // instead of recording nothing. (`seq` below the base
+            // is the only remaining `None` shape: no exact source
+            // survives, and restore falls back to leader 0.)
+            base_leader: snap.base_leader.or_else(|| {
+                state.wal().and_then(|wal| {
+                    let (base_seq, _base_term, base_leader) = wal.wal_base();
+                    (base_seq == snap.seq).then_some(base_leader)
+                })
+            }),
             mode: if state.is_raft_mode() {
                 "raft".to_string()
             } else {
@@ -6257,8 +6327,26 @@ pub fn restore_backup_until_allow_corrupt(
                 }
             }
             if let Some(f) = firsts.iter().min().copied() {
-                crate::repl::log::write_live_base_header(archive_wal, f.saturating_sub(1), 0, 0)
-                    .map_err(|e| invalid(format!("pitr: cannot write archived WAL base: {e}")))?;
+                let want_seq = f.saturating_sub(1);
+                // #405 step 405-3: keep the archive's own BASE when
+                // it is already exact for the first archived
+                // segment (the archiver copied the source header
+                // whose seq is exactly `first - 1`, term/leader
+                // included) instead of clobbering it with zeros.
+                // Only a missing/mismatched header is derived
+                // here, as an opening scaffold for the archive
+                // dir: `(want_seq, 0, 0)` is never exposed as a
+                // LogId — PITR reads the archived frames
+                // themselves, and the restored tree's BASE below
+                // is written from the last replayed frame.
+                let existing = crate::repl::log::read_base_header(archive_wal)
+                    .map_err(|e| invalid(format!("pitr: cannot read archived WAL base: {e}")))?;
+                let exact = matches!(existing, Some(h) if h.seq == want_seq && !h.resetting);
+                if !exact {
+                    crate::repl::log::write_live_base_header(archive_wal, want_seq, 0, 0).map_err(
+                        |e| invalid(format!("pitr: cannot write archived WAL base: {e}")),
+                    )?;
+                }
             }
         }
         let wal = crate::repl::log::Wal::open(archive_wal, crate::repl::log::WalConfig::default())
@@ -6292,6 +6380,10 @@ pub fn restore_backup_until_allow_corrupt(
         let _replay_guard = state.begin_replay();
         let mut last_term = resolved.leaf.term.unwrap_or(1);
         let mut last_crc = resolved.leaf.base_crc;
+        // #405 step 405-3: the leader of the last replayed frame
+        // (initially the base backup's exact base leader) — the
+        // restored tree's final BASE identity.
+        let mut last_leader = resolved.leaf.base_leader.unwrap_or(0);
         for seq in (base_seq + 1)..=until_seq {
             let rec = wal
                 .read_at(seq)
@@ -6305,6 +6397,7 @@ pub fn restore_backup_until_allow_corrupt(
                     ))
                 })?;
             last_term = rec.term;
+            last_leader = rec.leader;
             last_crc = crate::repl::record::encode_payload(&rec.kind)
                 .ok()
                 .map(|p| crc32c(&p));
@@ -6325,6 +6418,7 @@ pub fn restore_backup_until_allow_corrupt(
         // from the WAL position it claims.
         crate::bg_seal::wait_all_settled(dest);
         crate::bg_vacuum::wait_all_settled(dest);
+        crate::bg_compress::wait_all_settled(dest);
         if let Some(e) = crate::bg_seal::settled_error(dest) {
             return Err(corrupt(format!(
                 "point-in-time recovery: background seal failed during replay: {e}"
@@ -6333,6 +6427,11 @@ pub fn restore_backup_until_allow_corrupt(
         if let Some(e) = crate::bg_vacuum::settled_error(dest) {
             return Err(corrupt(format!(
                 "point-in-time recovery: background vacuum failed during replay: {e}"
+            )));
+        }
+        if let Some(e) = crate::bg_compress::settled_error(dest) {
+            return Err(corrupt(format!(
+                "point-in-time recovery: background compress failed during replay: {e}"
             )));
         }
         drop(_replay_guard);
@@ -6346,6 +6445,13 @@ pub fn restore_backup_until_allow_corrupt(
         let _ = fs::remove_dir_all(dest.join("wal"));
         let _ = fs::remove_file(dest.join(".repl_state"));
         let _ = fs::remove_file(dest.join(".repl_state.tmp"));
+        // #405 step 405-3: the recovered tree's live BASE header
+        // is the exact identity of the last replayed frame —
+        // `(until_seq, last_term, last_leader)`, never invented.
+        // (When `until_seq == base_seq` the plain restore above
+        // already wrote exactly this header and PITR returns
+        // before any replay, so no second write happens there.)
+        write_restored_base_header(dest, until_seq, last_term, last_leader)?;
         write_seeded_repl_state(
             dest,
             until_seq,

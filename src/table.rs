@@ -2690,13 +2690,23 @@ impl Table {
         for cut in &cuts {
             let step: Result<()> = (|| {
                 if cut.actual != cut.desired {
-                    // `actual < desired` reaches here only for the
-                    // validated zero-length offsets placeholder
-                    // (8 zero bytes = the single entry 0); every
-                    // other short file was refused in the plan.
-                    let file = OpenOptions::new().write(true).open(&cut.path)?;
-                    file.set_len(cut.desired)?;
-                    file.sync_all()?;
+                    if cut.actual < cut.desired {
+                        // `actual < desired` reaches here only for the
+                        // validated zero-length offsets placeholder
+                        // (8 zero bytes = the single entry 0); every
+                        // other short file was refused in the plan.
+                        // Growing in place cannot strand a mapping.
+                        let file = OpenOptions::new().write(true).open(&cut.path)?;
+                        file.set_len(cut.desired)?;
+                        file.sync_all()?;
+                    } else {
+                        // Shrink (#420): COW cut — pinned snapshots
+                        // keep the old inode, hardlinked siblings
+                        // cut along (#428), and an unmaterialisable
+                        // copy fails loudly instead of truncating
+                        // the pinned inode in place (#429).
+                        crate::partition::cut_column_file_to_len(&cut.path, cut.desired)?;
+                    }
                     record_synced_file(&cut.path);
                 } else if was_dirty {
                     // Unshortened but flushed-but-unsynced (evicted):
@@ -3020,9 +3030,15 @@ impl Table {
                                 }
                                 if actual > len {
                                     *cut_any = true;
-                                    let f = OpenOptions::new().write(true).open(p)?;
-                                    f.set_len(len)?;
-                                    f.sync_all()?;
+                                    // #420: COW rollback cut (pinned
+                                    // mmaps keep the old inode); a
+                                    // copy that cannot materialise
+                                    // under the ENOSPC that provoked
+                                    // the rollback fails here and is
+                                    // reported with the append error
+                                    // below, never an in-place cut
+                                    // under a pinned reader (#429).
+                                    crate::partition::cut_column_file_to_len(p, len)?;
                                 }
                                 Ok(())
                             })();
@@ -4225,6 +4241,7 @@ mod tests {
                 suite: crate::compress::DEFAULT_SUITE,
                 require_closed: false,
                 publish_lock: None,
+                expected_codec_crc: None,
             };
             let _ = tx_pub.send(crate::compression::compress_partition_dir(
                 &pub_root,
@@ -4251,6 +4268,7 @@ mod tests {
             suite: crate::compress::DEFAULT_SUITE,
             require_closed: false,
             publish_lock: None,
+            expected_codec_crc: None,
         };
         let retry = crate::compression::compress_partition_dir(&part_root, &schema, &opts)
             .expect("compression retry");
@@ -4898,6 +4916,276 @@ mod tests {
         );
     }
 
+    // ---- #420/#428/#429 cut-SIGBUS reproductions (2026-12-25) ----
+    //
+    // A pinned snapshot mmaps a column at its pre-cut length (520
+    // rows = 4160 bytes = 2 pages for the 8-byte columns). Any cut
+    // that shortens the *same inode* to 512 rows (4096 bytes = 1
+    // page) strands the second mapped page: the next read of row
+    // 519 faults SIGBUS and kills the test process. The fix must
+    // cut copy-on-write (pinned keeps the old inode), propagate to
+    // every hardlinked name, and fail loudly — never in-place —
+    // when no copy/clone can be materialised (#429).
+
+    fn cut420_setup520() -> (Table, PathBuf, PathBuf, PathBuf, i64) {
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        for i in 0..520 {
+            table
+                .append_columns(date, batch(base_ts + i as i64, i as f64))
+                .expect("append");
+        }
+        table.flush().expect("flush");
+        let part_root = root.join(date.to_string()).join("t");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        (table, root, part_root, storage, base_ts)
+    }
+
+    fn cut420_pin520(table: &Table, date: Date) -> crate::partition::Partition {
+        let live = table.partition(date).expect("partition");
+        live.pin_snapshot_state();
+        let snap = live.snapshot_clone(520);
+        assert_eq!(snap.timestamp_column("ts").expect("ts").len(), 520);
+        snap
+    }
+
+    fn cut420_assert_pinned(snap: &crate::partition::Partition, base_ts: i64) {
+        let got = snap.timestamp_column("ts").expect("ts after cut");
+        assert_eq!(got.len(), 520, "pinned snapshot must survive the cut");
+        assert_eq!(got[519], base_ts + 519, "pinned row 519 intact");
+    }
+
+    /// #420 (a): boot recovery torn-tail trim over a pinned
+    /// previous-incarnation snapshot. #397 Step 1c already routes
+    /// this loop through the COW helper for nlink==1 files, so this
+    /// case is expected to pass on the pre-fix tree too (evidence
+    /// for what 1c closed); the remaining #420 paths are below.
+    #[test]
+    fn cut420_recovery_pinned_survives() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        // Simulate the torn tail: px holds only 512 complete rows.
+        let px = storage.join("px");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&px)
+            .expect("open px")
+            .set_len(4096)
+            .expect("shorten px");
+        let report =
+            crate::partition::recover_partition_dir(&part_root, &table.schema).expect("recover");
+        assert_eq!(report.row_count, 512, "recovery cuts to the common rows");
+        assert_eq!(
+            fs::metadata(storage.join("ts")).expect("ts meta").len(),
+            4096,
+            "live ts cut to 512 rows"
+        );
+        cut420_assert_pinned(&snap, base_ts);
+        println!("cut420_recovery_pinned_survives N=1 pinned intact");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #420 (b): `Table::truncate_partition_to` (rollback cuts) must
+    /// not shorten a pinned column inode in place.
+    #[test]
+    fn cut420_table_truncate_pinned_survives() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, _part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        table.truncate_partition_to(date, 512).expect("cut");
+        assert_eq!(
+            fs::metadata(storage.join("ts")).expect("ts meta").len(),
+            4096,
+            "live ts cut to 512 rows"
+        );
+        cut420_assert_pinned(&snap, base_ts);
+        println!("cut420_table_truncate_pinned_survives N=1 pinned intact");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #420 (b): the by-path tail cut (`truncate_partition_tail`,
+    /// COPY journal roll-forward) must not shorten in place either.
+    #[test]
+    fn cut420_tail_truncate_pinned_survives() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        let kept = crate::partition::truncate_partition_tail(&part_root, &table.schema, 512)
+            .expect("tail cut");
+        assert_eq!(kept, 512);
+        assert_eq!(
+            fs::metadata(storage.join("ts")).expect("ts meta").len(),
+            4096,
+            "live ts cut to 512 rows"
+        );
+        cut420_assert_pinned(&snap, base_ts);
+        println!("cut420_tail_truncate_pinned_survives N=1 pinned intact");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #428 + #420 (c): with every live column hardlinked into a
+    /// staged `gen-1`, the cut must (i) leave the pinned snapshot
+    /// intact, (ii) make the sibling see the cut (sibling length ==
+    /// live length), and (iii) not resurrect cut rows when recovery
+    /// later runs generation cleanup/adoption.
+    #[test]
+    fn cut420_hardlink_pinned_and_no_resurrection() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        let staged = part_root.join("gen-1");
+        fs::create_dir_all(&staged).expect("staged dir");
+        for def in &table.schema {
+            fs::hard_link(storage.join(&def.name), staged.join(&def.name)).expect("hardlink");
+        }
+        table.truncate_partition_to(date, 512).expect("cut");
+        let after = fs::metadata(storage.join("ts")).expect("ts meta").len();
+        let sibling = fs::metadata(staged.join("ts")).expect("sibling meta").len();
+        assert_eq!(after, 4096, "live ts cut to 512 rows");
+        assert_eq!(sibling, after, "hardlinked sibling must see the cut");
+        cut420_assert_pinned(&snap, base_ts);
+        let report =
+            crate::partition::recover_partition_dir(&part_root, &table.schema).expect("recover");
+        assert_eq!(
+            report.row_count, 512,
+            "recovery must not resurrect the cut rows from gen-1"
+        );
+        println!("cut420_hardlink_pinned_and_no_resurrection N=1 sibling=after=4096 recovered=512");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #420 (c) small shape: hardlinked staged generation must not
+    /// resurrect rows cut by COW rename (the naive-COW regression:
+    /// live name detaches from the shared inode, adoption of the
+    /// still-full sibling brings the rows back).
+    #[test]
+    fn cut420_hardlink_cow_no_resurrection_small() {
+        let _serial = writer_guard_test_serial();
+        let (mut table, root) = test_table();
+        let date = date_at(0);
+        let base_ts = 1_767_225_600_000_000_000i64;
+        for i in 0..4 {
+            table
+                .append_columns(date, batch(base_ts + i, (i + 1) as f64))
+                .expect("append");
+        }
+        table.flush().expect("flush");
+        let part_root = root.join(date.to_string()).join("t");
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        let staged = part_root.join("gen-1");
+        fs::create_dir_all(&staged).expect("staged dir");
+        for def in &table.schema {
+            fs::hard_link(storage.join(&def.name), staged.join(&def.name)).expect("hardlink");
+        }
+        table.truncate_partition_to(date, 1).expect("cut");
+        let report =
+            crate::partition::recover_partition_dir(&part_root, &table.schema).expect("recover");
+        assert_eq!(report.row_count, 1, "cut rows must stay cut after recovery");
+        println!("cut420_hardlink_cow_no_resurrection_small N=1 recovered=1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #429: when the COW copy/clone cannot be materialised (here:
+    /// the storage dir is unwritable, the same Err branch ENOSPC
+    /// takes), the cut must fail loudly with every live file
+    /// unchanged — never fall back to in-place `set_len`, which
+    /// strands the pinned snapshot (SIGBUS on the next read). On a
+    /// reflink-capable filesystem the clone needs no temp data
+    /// blocks but still needs a temp name; the assertions accept
+    /// either the loud error or a completed cut, and require the
+    /// pinned row intact either way.
+    #[test]
+    fn cut420_enospc_pinned_no_sigbus_loud() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, _part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        use std::os::unix::fs::PermissionsExt as _;
+        let perm = fs::metadata(&storage).expect("storage meta").permissions();
+        fs::set_permissions(&storage, fs::Permissions::from_mode(0o555))
+            .expect("make storage dir read-only");
+        let cut = table.truncate_partition_to(date, 512);
+        let ts_len = fs::metadata(storage.join("ts")).expect("ts meta").len();
+        fs::set_permissions(&storage, perm).expect("restore storage dir perms");
+        match &cut {
+            Ok(()) => assert_eq!(ts_len, 4096, "completed cut must land at 512 rows"),
+            Err(e) => assert_eq!(
+                ts_len, 4160,
+                "failed cut must leave ts unchanged (no in-place SIGBUS fallback): {e:?}"
+            ),
+        }
+        cut420_assert_pinned(&snap, base_ts);
+        println!(
+            "cut420_enospc_pinned_no_sigbus_loud N=1 cut_ok={} ts_len={ts_len} pinned intact",
+            cut.is_ok()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #458 speed shape: with no pinned snapshot and `nlink == 1`,
+    /// the cut is in-place (same inode, main's O(1) metadata cost)
+    /// — the registry fast path, not a prefix copy. Fails on any
+    /// always-COW implementation (inode changes); passes on main
+    /// (where every cut is in-place) by design: this guards the
+    /// fast path, the pinned tests above guard the slow path.
+    #[test]
+    fn cut420_unpinned_cut_in_place_keeps_inode() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, _part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        use std::os::unix::fs::MetadataExt as _;
+        let ts_path = storage.join("ts");
+        let ino_before = fs::metadata(&ts_path).expect("ts meta").ino();
+        table.truncate_partition_to(date, 512).expect("cut");
+        let ino_after = fs::metadata(&ts_path).expect("ts meta").ino();
+        assert_eq!(
+            ino_after, ino_before,
+            "unpinned singly-linked cut must stay in-place (#458 fast path)"
+        );
+        assert_eq!(
+            fs::metadata(&ts_path).expect("ts meta").len(),
+            4096,
+            "live ts cut to 512 rows"
+        );
+        let live = table.partition(date).expect("partition");
+        let got = live.timestamp_column("ts").expect("ts values");
+        assert_eq!(got.len(), 512);
+        assert_eq!(got[511], base_ts + 511);
+        println!("cut420_unpinned_cut_in_place_keeps_inode N=1 ino={ino_before} len=4096");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #458 counterpart: with a snapshot pinned past the new end,
+    /// the registry must force the COW path (inode changes) and
+    /// the pinned row stays intact. On the pre-fix tree the inode
+    /// is unchanged (in-place) — the assertion fails cleanly
+    /// before any pinned read can SIGBUS.
+    #[test]
+    fn cut420_pinned_cut_cow_replaces_inode() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, _part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        use std::os::unix::fs::MetadataExt as _;
+        let ts_path = storage.join("ts");
+        let ino_before = fs::metadata(&ts_path).expect("ts meta").ino();
+        table.truncate_partition_to(date, 512).expect("cut");
+        let ino_after = fs::metadata(&ts_path).expect("ts meta").ino();
+        assert_ne!(
+            ino_after, ino_before,
+            "pinned cut must take the COW path (registry saw the pin)"
+        );
+        cut420_assert_pinned(&snap, base_ts);
+        println!("cut420_pinned_cut_cow_replaces_inode N=1 ino {ino_before}->{ino_after}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// #287 round 3 (reviewer matrix N=4/N=5): complete segment
     /// files of a STALE other txid, or of MIXED txids, beside a torn
     /// live generation must be loud at BOTH truncate sites with the
@@ -5335,6 +5623,7 @@ mod tests {
                 suite,
                 require_closed: true,
                 publish_lock: None,
+                expected_codec_crc: None,
             },
         )
         .expect("compress fixture");

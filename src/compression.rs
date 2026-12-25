@@ -66,6 +66,12 @@ pub struct CompressOptions {
     /// lock snapshot pinning takes — a reader therefore sees either
     /// the whole old generation or the whole new one.
     pub publish_lock: Option<std::sync::Arc<parking_lot::ReentrantMutex<()>>>,
+    /// Replication fence (#447): when set, the encoded generation's
+    /// codec_crc must equal it before anything is staged or
+    /// published; a mismatch aborts the build with a loud error and
+    /// leaves the source generation untouched. `None` on standalone
+    /// paths, which have no recorded expectation to fence against.
+    pub expected_codec_crc: Option<u32>,
 }
 
 impl Default for CompressOptions {
@@ -74,6 +80,7 @@ impl Default for CompressOptions {
             suite: DEFAULT_SUITE,
             require_closed: true,
             publish_lock: None,
+            expected_codec_crc: None,
         }
     }
 }
@@ -606,6 +613,20 @@ pub fn compress_partition_dir(
         let encoded = encode_source_columns(&source_dir, schema, rows, &opts.suite)?;
         let manifest = build_manifest(rows, schema, &encoded, &opts.suite)?;
         let codec_crc = codec_crc_of(&manifest, &encoded);
+        // #447 replication fence, checked on the in-memory encode
+        // BEFORE staging/publish: a node whose source bytes diverge
+        // from the leader's (same source descriptor, different
+        // content) computes a different codec_crc and must never
+        // publish its generation. The publish-phase revalidation
+        // below still fences layout/rows/schema/overlay races; this
+        // check fences content identity.
+        if let Some(expected) = opts.expected_codec_crc {
+            if codec_crc != expected {
+                return Err(Error::CorruptColumnFile(format!(
+                    "CompressPartition codec_crc {codec_crc:08x} != expected {expected:08x}"
+                )));
+            }
+        }
 
         let generation = next_generation_name(root);
         let staging: PathBuf = root.join(format!(".compress-tmp-{generation}"));
@@ -891,6 +912,7 @@ mod tests {
             suite: fast_suite(),
             require_closed: true,
             publish_lock: None,
+            expected_codec_crc: None,
         };
         let outcome = compress_partition_dir(&root, &schema, &opts).expect("compress");
         assert_eq!(outcome.rows, rows as u64);
@@ -959,6 +981,7 @@ mod tests {
             suite: fast_suite(),
             require_closed: true,
             publish_lock: None,
+            expected_codec_crc: None,
         };
         // --- Fault 3: before the flip, raw generation stays live ---
         {
@@ -1025,6 +1048,7 @@ mod tests {
             suite: fast_suite(),
             require_closed: true,
             publish_lock: None,
+            expected_codec_crc: None,
         };
         compress_partition_dir(&root, &schema, &opts).expect("compress");
         let storage = resolve_storage_dir(&root);
@@ -1048,6 +1072,7 @@ mod tests {
             suite: fast_suite(),
             require_closed: true,
             publish_lock: None,
+            expected_codec_crc: None,
         };
         compress_partition_dir(&root, &schema, &opts).expect("compress");
         assert!(crate::compression::generation_is_compressed(

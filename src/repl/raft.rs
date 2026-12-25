@@ -7501,9 +7501,14 @@ fn preserve_damaged_log(wal_dir: &std::path::Path) -> Result<std::path::PathBuf>
 /// a node that already has log history or meta coverage keeps the
 /// normal startup paths (including damaged-log reconciliation).
 ///
-/// On a match: the WAL floor is reset to the base seq (next append
-/// is `base_seq + 1` in WAL space = raft index `base_seq`), and
-/// the base LogId (raft index `base_seq - 1`) is recorded as
+/// On a match: the restore already wrote the tree's live WAL
+/// BASE header with the exact base LogId (#405 step 405-3), so
+/// `Wal::open` rests the empty WAL at `base_seq + 1` (next append
+/// is `base_seq + 1` in WAL space = raft index `base_seq`) with no
+/// startup repair. Seeding reads that header — seq must equal the
+/// snapshot base, and the recorded base LogId (raft index
+/// `base_seq - 1`) takes its exact `(term, leader)` from it,
+/// never a fabricated leader — and records it as
 /// purged + snapshot + snapshot_installed + committed. The node
 /// therefore reports the restored data as its applied prefix:
 /// election sees a longer log than empty peers, `applied_state`
@@ -7554,7 +7559,11 @@ fn seed_backup_log_base(
     let Some(wal) = state.wal() else {
         return Ok(());
     };
-    if wal.last_seq() != 0 {
+    // Empty restored WAL: no retained frames — it rests at the
+    // header base (`last_seq == base_seq`, first/next = base+1)
+    // since #405-3 writes the header at restore. (The genesis
+    // empty shape is the same equality at 0.)
+    if wal.last_seq() != wal.wal_base().0 {
         return Ok(());
     }
     let Some((base_seq, base_term, _base_crc)) = state.snapshot_base() else {
@@ -7602,15 +7611,25 @@ fn seed_backup_log_base(
              was not modified."
         )));
     }
-    // #405 step 2: seeding the floor is durable now (BASE header).
-    // Guarded so a header a restore already wrote (step 405-3) is
-    // never overwritten; until 405-3 the restored tree has none and
-    // this reset supplies it, with the same (term, raft_id) identity
-    // the fabricated base LogId below has always carried.
-    if wal.wal_base().0 != base_seq {
-        wal.reset_to(base_seq, term, raft_id)?;
+    // #405 step 405-3: the restore wrote the live BASE header
+    // (exact base LogId) into this tree, so seeding only *reads*
+    // it — there is no floor reset here any more, and the base
+    // LogId's leader is the header's, never this node's id. A
+    // header whose seq is not the snapshot base is not a shape a
+    // current restore produces: refuse loudly, tree untouched,
+    // rather than guess a base (the #405-2 header discipline).
+    let (hdr_seq, hdr_term, hdr_leader) = wal.wal_base();
+    if hdr_seq != base_seq {
+        return Err(Error::Repl(format!(
+            "restored backup tree (wal_seq {base_seq}, term {term}) with raft id {raft_id}: \
+             WAL BASE header base_seq {hdr_seq} does not match the snapshot base \
+             wal_seq {base_seq}; the restored tree was not modified. Re-restore the \
+             backup with this build (restore writes the matching BASE header), or \
+             start this node on an empty data directory."
+        )));
     }
-    let lid = make_log_id(term, raft_id, base_seq - 1);
+    let term = hdr_term;
+    let lid = make_log_id(term, hdr_leader, base_seq - 1);
     // The configured peers are the initial voter set of the new
     // cluster (the same set `initialize(peers_map)` installs on a
     // pristine bootstrap node).
@@ -7639,8 +7658,8 @@ fn seed_backup_log_base(
         }
     })?;
     eprintln!(
-        "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term}) \
-         from restored backup snapshot base (bootstrap-from-backup: membership+vote \
+        "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term} leader {hdr_leader}) \
+         from restored backup WAL BASE header (bootstrap-from-backup: membership+vote \
          seeded); followers will converge via snapshot install"
     );
     Ok(())
@@ -7844,18 +7863,20 @@ pub async fn start_raft_node(
     // HIGH-7: a data tree restored from an online backup carries a
     // snapshot-equivalent log base (`applied_seq` = the backup's
     // `wal_seq`, recorded as the snapshot base in `.repl_state`)
-    // but no WAL and no Raft meta. Seed it before damaged-log
-    // reconciliation (which would otherwise fence/reset it): reset
-    // the WAL floor to the base seq and record the base as
-    // purged/snapshot/committed, so this node's log state reports
-    // the restored prefix as already-applied history. It then wins
-    // election over empty peers, and followers that cannot match
-    // the base log id are healed by a snapshot install of the
-    // restored tree; new entries append at `wal_seq + 1` on every
-    // node. Bootstrap only: a non-smallest-id restored node joining
-    // a live cluster is refused inside `seed_backup_log_base`
-    // (see its doc comment); the base LogId's node id
-    // is this node's configured raft id.
+    // and its live WAL BASE header (exact base LogId, written by
+    // the restore — #405 step 405-3) but no WAL segments and no
+    // Raft meta. Seed it before damaged-log reconciliation (which
+    // would otherwise fence/reset it): record the header's exact
+    // base as purged/snapshot/committed, so this node's log state
+    // reports the restored prefix as already-applied history. It
+    // then wins election over empty peers, and followers that
+    // cannot match the base log id are healed by a snapshot
+    // install of the restored tree; new entries append at
+    // `wal_seq + 1` on every node. Bootstrap only: a
+    // non-smallest-id restored node joining a live cluster is
+    // refused inside `seed_backup_log_base` (see its doc
+    // comment); the base LogId's leader is the restored header's,
+    // not this node's configured raft id.
     seed_backup_log_base(&state, &meta, cfg.raft_id, &peers_map)?;
     // A single-voter cluster has nobody to heal from: resetting would
     // only discard its log and leave it unable to elect.
@@ -8838,11 +8859,15 @@ mod tests {
     /// no Raft meta coverage) must be seeded at startup so a new
     /// cluster bootstrapped from the backup converges instead of
     /// splitting: the base LogId becomes purged/snapshot/committed
-    /// and the WAL floor moves to the base seq. A mismatched tree
-    /// (applied != snapshot base) is left untouched.
+    /// and the WAL floor sits at the base seq. A mismatched tree
+    /// (applied != snapshot base) is left untouched, and a BASE
+    /// header that does not match the snapshot base is refused
+    /// untouched (#405 step 405-3: the header leader is 7 here,
+    /// deliberately not the bootstrapping node's id 1, so a
+    /// fabricated leader fails this test).
     #[test]
     fn seed_backup_log_base_seeds_restored_backup_tree() {
-        fn prepare(root: &Path, applied: u64, snap_base: u64) {
+        fn prepare(root: &Path, applied: u64, snap_base: u64, hdr_seq: u64) {
             std::fs::create_dir_all(root).expect("root");
             {
                 let (engine, state) = make_engine_and_state(root, 1);
@@ -8850,10 +8875,15 @@ mod tests {
                 state.wal().expect("wal").close().expect("wal close");
             }
             std::thread::sleep(Duration::from_millis(20));
-            // Simulate the plain-restore seeded `.repl_state`
-            // (ops::write_seeded_repl_state): applied == snapshot base,
-            // WAL empty.
+            // Simulate the plain-restore shape (#405-3): seeded
+            // `.repl_state` (ops::write_seeded_repl_state) plus the
+            // live WAL BASE header the restore writes
+            // (ops::write_restored_base_header) — here the exact
+            // base `(hdr_seq, term 1, leader 7)`, WAL empty.
             let _ = std::fs::remove_dir_all(root.join("wal"));
+            std::fs::create_dir_all(root.join("wal")).expect("wal dir");
+            crate::repl::log::write_live_base_header(&root.join("wal"), hdr_seq, 1, 7)
+                .expect("write restored BASE header");
             set_persisted_applied_seq(root, applied);
             let path = root.join(".repl_state");
             let text = std::fs::read_to_string(&path).expect(".repl_state");
@@ -8878,7 +8908,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("data");
-        prepare(&root, 10, 10);
+        prepare(&root, 10, 10, 10);
         let (_engine, state) = make_engine_and_state(&root, 1);
         _engine.init_replication().expect("init replication");
         assert_eq!(state.applied_seq(), 10, "seeded applied_seq loaded");
@@ -8891,7 +8921,10 @@ mod tests {
         ]);
         seed_backup_log_base(&state, &meta, 1, &peers).expect("seed backup log base");
         let snap = meta.snapshot();
-        let lid = make_log_id(1, 1, 9);
+        // Exact header identity: leader 7 (the restored frame's
+        // proposer), NOT this node's raft id 1 — the pre-405-3
+        // fabricated-leader shape fails here (leader 1).
+        let lid = make_log_id(1, 7, 9);
         assert_eq!(snap.purged, Some(lid), "base must be recorded purged");
         assert_eq!(snap.snapshot, Some(lid), "base must be recorded snapshot");
         assert_eq!(
@@ -8915,7 +8948,16 @@ mod tests {
             "uncommitted vote in the backup term must be seeded"
         );
         let wal = state.wal().expect("wal attached");
-        assert_eq!(wal.next_seq(), 11, "WAL floor must move to the base seq");
+        assert_eq!(
+            wal.wal_base(),
+            (10, 1, 7),
+            "seeding must read, never rewrite, the restored BASE header"
+        );
+        assert_eq!(
+            wal.next_seq(),
+            11,
+            "WAL floor rests at the header base seq (no repair reset)"
+        );
 
         // Join-from-backup: a restored node that is
         // NOT the smallest peer must be REFUSED clearly, before
@@ -8924,7 +8966,7 @@ mod tests {
         // seeding only the fabricated base LogId panics
         // openraft's follower handler and never converges).
         let root3 = dir.path().join("data3");
-        prepare(&root3, 10, 10);
+        prepare(&root3, 10, 10, 10);
         let (_engine3, state3) = make_engine_and_state(&root3, 4);
         _engine3.init_replication().expect("init replication 3");
         let meta3 = RaftMetaFile::open(&state3).expect("meta open 3");
@@ -8955,14 +8997,19 @@ mod tests {
         );
         assert_eq!(snap3.vote, None, "refused join must not seed a vote");
         assert_eq!(
+            state3.wal().expect("wal attached 3").wal_base(),
+            (10, 1, 7),
+            "refused join must not modify the restored BASE header"
+        );
+        assert_eq!(
             state3.wal().expect("wal attached 3").next_seq(),
-            1,
-            "refused join must not move the WAL floor"
+            11,
+            "refused join must not move the WAL floor (restored header already rests it)"
         );
 
         // Negative: applied != snapshot base -> untouched.
         let root2 = dir.path().join("data2");
-        prepare(&root2, 3, 10);
+        prepare(&root2, 3, 10, 10);
         let (_engine2, state2) = make_engine_and_state(&root2, 1);
         _engine2.init_replication().expect("init replication 2");
         let meta2 = RaftMetaFile::open(&state2).expect("meta open 2");
@@ -8970,6 +9017,56 @@ mod tests {
         let snap2 = meta2.snapshot();
         assert_eq!(snap2.purged, None, "mismatched tree must not be seeded");
         assert_eq!(snap2.committed, None);
+
+        // Negative (#405-3): BASE header seq != snapshot base ->
+        // refused loudly, tree untouched (never guess a base, and
+        // never fall back to the deleted floor reset).
+        let root4 = dir.path().join("data4");
+        prepare(&root4, 10, 10, 9);
+        let (_engine4, state4) = make_engine_and_state(&root4, 1);
+        _engine4.init_replication().expect("init replication 4");
+        let meta4 = RaftMetaFile::open(&state4).expect("meta open 4");
+        let err4 = seed_backup_log_base(&state4, &meta4, 1, &peers)
+            .expect_err("header/snapshot-base mismatch must be refused");
+        assert!(
+            err4.to_string()
+                .contains("does not match the snapshot base"),
+            "refusal must name the mismatch: {err4}"
+        );
+        assert!(
+            err4.to_string().contains("not modified"),
+            "refusal must state the tree is untouched: {err4}"
+        );
+        let snap4 = meta4.snapshot();
+        assert_eq!(
+            snap4.purged, None,
+            "refused mismatch must not seed coverage"
+        );
+        assert_eq!(
+            snap4.snapshot, None,
+            "refused mismatch must not seed coverage"
+        );
+        assert_eq!(
+            snap4.committed, None,
+            "refused mismatch must not seed coverage"
+        );
+        assert_eq!(
+            snap4.membership, None,
+            "refused mismatch must not seed membership"
+        );
+        assert_eq!(snap4.vote, None, "refused mismatch must not seed a vote");
+        let wal4 = state4.wal().expect("wal attached 4");
+        assert_eq!(
+            wal4.wal_base(),
+            (9, 1, 7),
+            "refused mismatch must not rewrite BASE"
+        );
+        assert_eq!(
+            wal4.next_seq(),
+            10,
+            "refused mismatch must not move the floor"
+        );
+        println!("405-3 seed_backup_log_base cases N=4 (seed+join-refusal+applied-mismatch+header-mismatch)");
     }
 
     /// Regression (killed-node restart): `purge()` destroys WAL

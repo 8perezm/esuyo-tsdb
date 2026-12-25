@@ -474,6 +474,7 @@ pub fn create_snapshot_opts(
         None => {
             crate::bg_seal::wait_all_settled(&root);
             crate::bg_vacuum::wait_all_settled(&root);
+            crate::bg_compress::wait_all_settled(&root);
         }
     }
     let pre_settle_ms = pre_settle_t0.elapsed().as_millis();
@@ -511,6 +512,10 @@ pub fn create_snapshot_opts(
     if let Some(bound) = copy_opts.settle_bound {
         if !crate::bg_seal::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
             || !crate::bg_vacuum::wait_all_settled_bounded(&root, settle_remaining(settle_deadline))
+            || !crate::bg_compress::wait_all_settled_bounded(
+                &root,
+                settle_remaining(settle_deadline),
+            )
         {
             // Fail the build (the Raft core retries it later) rather
             // than wedge the core forever holding the barrier and
@@ -529,6 +534,12 @@ pub fn create_snapshot_opts(
         // seq that already includes the record (the follower would then
         // skip the record on replay and miss the publish entirely).
         crate::bg_vacuum::wait_all_settled(&root);
+        // Same drain for background COMPRESS publishes (#447): a
+        // `CompressPartition` record advances `applied_seq` at
+        // schedule time, so capturing seq with its flip pending
+        // would copy pre-compress files under a seq that already
+        // includes the record.
+        crate::bg_compress::wait_all_settled(&root);
     }
     let locked_settle_ms = locked_settle_t0.elapsed().as_millis();
     // Phase-1 timing (wedge3): the locked settle is the only phase-1

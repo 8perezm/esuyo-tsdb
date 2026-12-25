@@ -1648,9 +1648,16 @@ fn ddl_lock_tables(engine: &crate::Engine, plan: &LogicalPlan) -> Vec<String> {
             or_replace: true,
             ..
         } => push_existing(name, &mut out),
-        LogicalPlan::Seal { table, .. } | LogicalPlan::Compress { table, .. } => {
-            push_existing(table, &mut out)
-        }
+        // #447: COMPRESS deliberately takes NO AccessExclusive lock:
+        // it held one for the whole statement, so same-table INSERTs
+        // to OTHER partitions waited the full encode (other tables'
+        // writes already flowed). The encode is lock-free and the
+        // publish revalidates fence/schema/rows under the commit
+        // lock (concurrent changes discard the build with a
+        // retryable SchemaChanged, which the standalone executor
+        // retries); a racing DROP/ALTER still serializes on the
+        // catalog/commit locks at publish. SEAL keeps its lock.
+        LogicalPlan::Seal { table, .. } => push_existing(table, &mut out),
         LogicalPlan::Truncate { tables, .. } => {
             for t in tables {
                 push_existing(t, &mut out);
@@ -2784,12 +2791,29 @@ fn execute_compress(
         suite: crate::compress::DEFAULT_SUITE,
         require_closed: true,
         publish_lock: Some(handle.commit_lock_arc()),
+        expected_codec_crc: None,
     };
     let mut affected: u64 = 0;
     for d in &plan.to_compress {
-        let outcome = handle.compress_partition_date(*d, &opts)?;
-        if !outcome.already_compressed {
-            affected += 1;
+        // #447: no AccessExclusive lock is held here (see
+        // `ddl_lock_tables`), so a write landing during the lock-free
+        // encode can make the publish revalidation discard the build
+        // with a retryable SchemaChanged. Retry against the new
+        // source a bounded number of times instead of surfacing the
+        // race to the user (the write itself never waited).
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match handle.compress_partition_date(*d, &opts) {
+                Ok(outcome) => {
+                    if !outcome.already_compressed {
+                        affected += 1;
+                    }
+                    break;
+                }
+                Err(Error::SchemaChanged(_)) if attempt < 3 => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(QueryResult::Command {
@@ -2798,43 +2822,74 @@ fn execute_compress(
     })
 }
 
-/// Build the `CompressPartition` log entries for `dates` (leader
-/// side): each carries the observed source descriptor and the
-/// expected post-event descriptor (epoch+1, deterministic codec_crc
-/// from an in-memory prediction encode).
-fn compress_entries(
+/// Leader-side capture for one `CompressPartition` record (#447):
+/// the observed source fence plus the predicted codec_crc. The
+/// prediction encode runs WITHOUT the write gate/barrier (the
+/// target partition is closed, so its source is stable apart from
+/// late writes, which the before/after fence compare and the
+/// log-time recheck below catch); holding the gate across it
+/// stalled every write on the node for the whole encode.
+struct CompressCapture {
+    date: crate::types::Date,
+    source_desc: crate::partition::LayoutDesc,
+    rows: u64,
+    codec_crc: u32,
+    updated_txid: Option<u64>,
+    updated_crc: u32,
+}
+
+#[derive(PartialEq, Eq)]
+struct CompressFenceState {
+    rows: u64,
+    updated_txid: Option<u64>,
+    updated_crc: u32,
+    has_tombstone: bool,
+}
+
+fn compress_fence_state(
+    root: &std::path::Path,
+    schema: &[crate::types::ColumnDef],
+) -> Result<CompressFenceState> {
+    let rows = crate::partition::live_partition_rows(root, schema) as u64;
+    let has_tombstone = crate::partition::load_deleted_state(root, rows)?.is_some();
+    let updated = crate::partition::load_updated_state(root, rows, schema)?;
+    Ok(CompressFenceState {
+        rows,
+        updated_txid: updated.as_ref().map(|u| u.txid),
+        updated_crc: updated.as_ref().map_or(0, |u| u.file_crc32c),
+        has_tombstone,
+    })
+}
+
+fn compress_capture_changed(date: crate::types::Date) -> Error {
+    Error::SchemaChanged(format!(
+        "partition {date} changed during COMPRESS TABLE prediction; retry COMPRESS TABLE"
+    ))
+}
+
+/// Capture one partition's compress fence + predicted codec,
+/// lock-free (no write gate/barrier). A write landing during the
+/// prediction encode (rows appended, tombstone/UPDATE overlay
+/// published) changes the fence state across the encode and the
+/// capture retries against the new state; persistent churn fails
+/// loud and retryable instead of logging a stale codec fence.
+fn capture_compress_date(
     engine: &crate::Engine,
-    table: &str,
-    table_name: &str,
-    dates: &[crate::types::Date],
-) -> Result<Vec<crate::repl::RecordKind>> {
-    // Settle in-flight background vacuums before capturing any
-    // source descriptor: followers settle seal+vacuum at the apply
-    // barrier before applying CompressPartition, so a vacuum still
-    // publishing here would make the recorded descriptor name the
-    // pre-vacuum layout while followers apply against the
-    // post-vacuum one (layout fence). Seals are settled by the
-    // caller before planning; the closes logged since then apply
-    // synchronously and schedule no new seal, but settle vacuums
-    // late enough to cover any job an earlier apply scheduled.
-    if let Some(root) = engine.root() {
-        let targets: Vec<(String, crate::types::Date)> =
-            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
-        crate::bg_vacuum::wait_partitions_settled(root, &targets);
-    }
-    let handle = engine.lookup_table(table)?;
-    let mut entries = Vec::new();
-    for d in dates {
+    handle: &Arc<super::catalog::TableHandle>,
+    date: crate::types::Date,
+) -> Result<Option<CompressCapture>> {
+    for _attempt in 0..3 {
         // Fence validate + prepare + prediction encode (#250): the
         // predictor reads the root `prepare_compress_date` resolved,
         // so a MOVE must not switch/delete that tree mid-encode.
-        let _tier_guard = engine.tier_write_guards(std::iter::once(*d))?;
-        let source_desc = match handle.validate_compressible(*d)? {
+        let _tier_guard = engine.tier_write_guards(std::iter::once(date))?;
+        let source_desc = match handle.validate_compressible(date)? {
             Some(desc) => desc,
-            None => continue, // already compressed: nothing to log
+            None => return Ok(None), // already compressed: nothing to log
         };
-        let (root, schema) = handle.prepare_compress_date(*d)?;
-        let (_rows, codec_crc) = crate::compression::predict_compression(
+        let (root, schema) = handle.prepare_compress_date(date)?;
+        let before = compress_fence_state(&root, &schema)?;
+        let (rows, codec_crc) = crate::compression::predict_compression(
             &root,
             &schema,
             &crate::compress::DEFAULT_SUITE,
@@ -2844,19 +2899,143 @@ fn compress_entries(
                 "compression predicted a zero codec_crc".into(),
             ));
         }
-        let mut expected_desc = source_desc;
-        expected_desc.epoch = expected_desc.epoch.saturating_add(1);
-        expected_desc.codec_crc = codec_crc;
-        entries.push(crate::repl::RecordKind::CompressPartition {
-            table: table_name.to_string(),
-            date: *d,
-            source_desc,
-            expected_desc,
-            suite: crate::compress::SUITE_VERSION,
-            plan_id: codec_crc,
-        });
+        let after = compress_fence_state(&root, &schema)?;
+        if before == after && after.rows == rows && !after.has_tombstone {
+            return Ok(Some(CompressCapture {
+                date,
+                source_desc,
+                rows,
+                codec_crc,
+                updated_txid: before.updated_txid,
+                updated_crc: before.updated_crc,
+            }));
+        }
     }
-    Ok(entries)
+    Err(compress_capture_changed(date))
+}
+
+/// Capture every target date (settling in-flight background
+/// vacuums first, as the pre-#447 `compress_entries` did: followers
+/// settle seal+vacuum at the apply barrier before applying
+/// CompressPartition, so a vacuum still publishing here would make
+/// the recorded descriptor name the pre-vacuum layout while
+/// followers apply against the post-vacuum one).
+fn capture_compress(
+    engine: &crate::Engine,
+    table: &str,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) -> Result<Vec<CompressCapture>> {
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+        crate::bg_compress::wait_partitions_settled(root, &targets);
+    }
+    let handle = engine.lookup_table(table)?;
+    let mut out = Vec::new();
+    for d in dates {
+        if let Some(capture) = capture_compress_date(engine, &handle, *d)? {
+            out.push(capture);
+        }
+    }
+    Ok(out)
+}
+
+/// Log-time recheck (#447): under the write gate/barrier, after the
+/// pipeline has applied through the log, every captured fence must
+/// still hold exactly — source descriptor, row count, no live
+/// tombstone, same UPDATE overlay identity/content CRC. Any drift
+/// fails the statement loud and retryable; logging a stale capture
+/// would fence followers on the codec mismatch.
+fn recheck_compress_captures(
+    engine: &crate::Engine,
+    table: &str,
+    captures: &[CompressCapture],
+) -> Result<()> {
+    let handle = engine.lookup_table(table)?;
+    for capture in captures {
+        let _tier_guard = engine.tier_write_guards(std::iter::once(capture.date))?;
+        let source_desc = match handle.validate_compressible(capture.date)? {
+            Some(desc) => desc,
+            None => return Err(compress_capture_changed(capture.date)),
+        };
+        if source_desc != capture.source_desc {
+            return Err(compress_capture_changed(capture.date));
+        }
+        let (root, schema) = handle.prepare_compress_date(capture.date)?;
+        let state = compress_fence_state(&root, &schema)?;
+        if state.rows != capture.rows
+            || state.has_tombstone
+            || state.updated_txid != capture.updated_txid
+            || state.updated_crc != capture.updated_crc
+        {
+            return Err(compress_capture_changed(capture.date));
+        }
+    }
+    Ok(())
+}
+
+fn compress_entries_from_captures(
+    table_name: &str,
+    captures: &[CompressCapture],
+) -> Vec<crate::repl::RecordKind> {
+    captures
+        .iter()
+        .map(|capture| {
+            let mut expected_desc = capture.source_desc;
+            expected_desc.epoch = expected_desc.epoch.saturating_add(1);
+            expected_desc.codec_crc = capture.codec_crc;
+            crate::repl::RecordKind::CompressPartition {
+                table: table_name.to_string(),
+                date: capture.date,
+                source_desc: capture.source_desc,
+                expected_desc,
+                suite: crate::compress::SUITE_VERSION,
+                plan_id: capture.codec_crc,
+            }
+        })
+        .collect()
+}
+
+/// Settle bg seals/vacuums/compresses for `dates` (called under the
+/// gate in the log phase, after the pipeline applied through).
+fn settle_compress_targets(
+    engine: &crate::Engine,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) -> Result<()> {
+    wait_bg_seals(engine, table_name, dates)?;
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+        crate::bg_compress::wait_partitions_settled(root, &targets);
+    }
+    Ok(())
+}
+
+/// Wait (WITHOUT the write gate/barrier — they are dropped by the
+/// caller first) for the background compress publishes this
+/// statement's records scheduled, propagating a job's fence error
+/// as the statement result.
+fn wait_bg_compresses(
+    engine: &crate::Engine,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) -> Result<()> {
+    let Some(root) = engine.root() else {
+        return Ok(());
+    };
+    for d in dates {
+        let date_root = match engine.tier_registry() {
+            Some(tiers) => tiers.date_root(*d),
+            None => crate::tiering::date_root_on_disk(root, *d),
+        }?;
+        let part = date_root.join(table_name);
+        crate::bg_compress::wait_result_settled(&part, *d)?;
+    }
+    Ok(())
 }
 
 /// Replicated `COMPRESS TABLE` (COMPRESSION §8): under the pipeline
@@ -2887,12 +3066,90 @@ fn repl_compress(
     let tname = handle.name().to_string();
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-        // Settle bg seals scheduled by earlier applies so the
-        // preflight and the recorded source descriptors name the
-        // published layout, exactly as followers will see it.
+        // Phase A (gate+barrier): plan + logged closes, exactly as
+        // before. The prediction encode and the bg-publish wait
+        // below run WITHOUT the gate (#447): writes flow during
+        // both; the log phase rechecks every captured fence.
+        let to_compress: Vec<crate::types::Date> = {
+            let _gate = rt.lock_write_gate();
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+            // Settle bg seals scheduled by earlier applies so the
+            // preflight and the recorded source descriptors name the
+            // published layout, exactly as followers will see it.
+            let settle_dates = seal_dates(engine, table, date)?;
+            wait_bg_seals(engine, &tname, &settle_dates)?;
+            let fresh = engine.lookup_table(table)?;
+            let plan = compress_plan(engine, &fresh, date)?;
+            if !plan.to_close.is_empty() {
+                check_token(cancel)?;
+                let closes: Vec<crate::repl::RecordKind> = plan
+                    .to_close
+                    .iter()
+                    .map(|d| crate::repl::RecordKind::ClosePartition {
+                        table: tname.clone(),
+                        date: *d,
+                    })
+                    .collect();
+                rt.propose_blocking(closes)?;
+                // The close must actually have landed before we record
+                // descriptors: a deferred/skipped close would otherwise
+                // let the CompressPartition fence on `require_closed`.
+                let fresh = engine.lookup_table(table)?;
+                for d in &plan.to_close {
+                    if !fresh.is_closed(*d) {
+                        return Err(Error::Unsupported(format!(
+                            "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                             take effect (the close was deferred or skipped); retry \
+                             COMPRESS TABLE"
+                        )));
+                    }
+                }
+            }
+            plan.to_compress
+        };
+        if to_compress.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "COMPRESS TABLE".to_string(),
+                rows_affected: 0,
+            });
+        }
+        check_token(cancel)?;
+        // Prediction encode, gate-free (#447).
+        let captures = capture_compress(engine, table, &tname, &to_compress)?;
+        if captures.is_empty() {
+            return Ok(QueryResult::Command {
+                tag: "COMPRESS TABLE".to_string(),
+                rows_affected: 0,
+            });
+        }
+        let capture_dates: Vec<crate::types::Date> = captures.iter().map(|c| c.date).collect();
+        let affected = captures.len() as u64;
+        // Phase B (gate+barrier): settle, recheck every fence, log.
+        {
+            let _gate = rt.lock_write_gate();
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+            settle_compress_targets(engine, &tname, &capture_dates)?;
+            recheck_compress_captures(engine, table, &captures)?;
+            check_token(cancel)?;
+            let entries = compress_entries_from_captures(&tname, &captures);
+            rt.propose_blocking(entries)?;
+        }
+        // Gate released: wait unlocked for the bg publishes the
+        // records scheduled on this leader.
+        wait_bg_compresses(engine, &tname, &capture_dates)?;
+        return Ok(QueryResult::Command {
+            tag: "COMPRESS TABLE".to_string(),
+            rows_affected: affected,
+        });
+    }
+    // Phase A (barrier+write lock): plan + logged closes, as before.
+    let to_compress: Vec<crate::types::Date> = {
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
         let settle_dates = seal_dates(engine, table, date)?;
         wait_bg_seals(engine, &tname, &settle_dates)?;
         let fresh = engine.lookup_table(table)?;
@@ -2907,10 +3164,8 @@ fn repl_compress(
                     date: *d,
                 })
                 .collect();
-            rt.propose_blocking(closes)?;
-            // The close must actually have landed before we record
-            // descriptors: a deferred/skipped close would otherwise
-            // let the CompressPartition fence on `require_closed`.
+            let rec = engine.log_and_apply_batch_locked(closes)?;
+            engine.wait_ack_mode(rec.seq)?;
             let fresh = engine.lookup_table(table)?;
             for d in &plan.to_close {
                 if !fresh.is_closed(*d) {
@@ -2922,60 +3177,38 @@ fn repl_compress(
                 }
             }
         }
-        let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
-        if entries.is_empty() {
-            return Ok(QueryResult::Command {
-                tag: "COMPRESS TABLE".to_string(),
-                rows_affected: 0,
-            });
-        }
-        check_token(cancel)?;
-        let affected = entries.len() as u64;
-        rt.propose_blocking(entries)?;
-        return Ok(QueryResult::Command {
-            tag: "COMPRESS TABLE".to_string(),
-            rows_affected: affected,
-        });
-    }
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    let settle_dates = seal_dates(engine, table, date)?;
-    wait_bg_seals(engine, &tname, &settle_dates)?;
-    let fresh = engine.lookup_table(table)?;
-    let plan = compress_plan(engine, &fresh, date)?;
-    if !plan.to_close.is_empty() {
-        check_token(cancel)?;
-        let closes: Vec<crate::repl::RecordKind> = plan
-            .to_close
-            .iter()
-            .map(|d| crate::repl::RecordKind::ClosePartition {
-                table: tname.clone(),
-                date: *d,
-            })
-            .collect();
-        let rec = engine.log_and_apply_batch_locked(closes)?;
-        engine.wait_ack_mode(rec.seq)?;
-        let fresh = engine.lookup_table(table)?;
-        for d in &plan.to_close {
-            if !fresh.is_closed(*d) {
-                return Err(Error::Unsupported(format!(
-                    "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
-                     take effect (the close was deferred or skipped); retry \
-                     COMPRESS TABLE"
-                )));
-            }
-        }
-    }
-    let entries = compress_entries(engine, table, &tname, &plan.to_compress)?;
-    if entries.is_empty() {
+        plan.to_compress
+    };
+    if to_compress.is_empty() {
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
             rows_affected: 0,
         });
     }
-    let affected = entries.len() as u64;
-    let rec = engine.log_and_apply_batch_locked(entries)?;
-    engine.wait_ack_mode(rec.seq)?;
+    check_token(cancel)?;
+    // Prediction encode, gate-free (#447).
+    let captures = capture_compress(engine, table, &tname, &to_compress)?;
+    if captures.is_empty() {
+        return Ok(QueryResult::Command {
+            tag: "COMPRESS TABLE".to_string(),
+            rows_affected: 0,
+        });
+    }
+    let capture_dates: Vec<crate::types::Date> = captures.iter().map(|c| c.date).collect();
+    let affected = captures.len() as u64;
+    // Phase B (barrier+write lock): settle, recheck, log+apply. The
+    // inline apply only schedules the bg compress jobs.
+    {
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        settle_compress_targets(engine, &tname, &capture_dates)?;
+        recheck_compress_captures(engine, table, &captures)?;
+        let entries = compress_entries_from_captures(&tname, &captures);
+        let rec = engine.log_and_apply_batch_locked(entries)?;
+        engine.wait_ack_mode(rec.seq)?;
+    }
+    // Locks released: wait unlocked for the bg publishes.
+    wait_bg_compresses(engine, &tname, &capture_dates)?;
     Ok(QueryResult::Command {
         tag: "COMPRESS TABLE".to_string(),
         rows_affected: affected,

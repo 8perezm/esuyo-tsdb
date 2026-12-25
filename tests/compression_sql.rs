@@ -379,6 +379,9 @@ fn compress_replicates_kind20_and_follower_converges() {
     for rec in &records {
         replica.apply_log_record(rec).expect("replica replay");
     }
+    // #447: follower compress publishes from the background worker;
+    // settle it before asserting the published generation.
+    esuyo_tsdb::bg_compress::wait_all_settled(rdir.path());
     assert!(
         has_manifest(rdir.path(), "2026.12.11"),
         "replica must compress"
@@ -488,6 +491,8 @@ fn compress_replicated_autoclose_logs_close_then_compress_and_converges() {
     for rec in &records {
         replica.apply_log_record(rec).expect("replica replay");
     }
+    // #447: settle the follower's background compress publish.
+    esuyo_tsdb::bg_compress::wait_all_settled(rdir.path());
     assert!(is_closed_marker(rdir.path(), "2026.12.11"));
     assert!(has_manifest(rdir.path(), "2026.12.11"));
     assert_eq!(
