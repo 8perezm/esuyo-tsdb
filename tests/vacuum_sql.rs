@@ -2,13 +2,14 @@
 //! tombstoned rows are physically reclaimed in every partition kind
 //! (plain open/closed, sealed clustered, compressed), in-memory is a
 //! no-op, a logged `VacuumPartition` (kind 21) converges followers
-//! byte-identically (descriptor fence), explicit VACUUM is idempotent,
-//! INSERTs after vacuum keep working, and an injected build fault
-//! leaves the old generation intact (disk-full safety).
+//! byte-identically (source-layout + overlay-identity fence, #404
+//! F1), explicit VACUUM is idempotent, INSERTs after vacuum keep
+//! working, and an injected build fault leaves the old generation
+//! intact (disk-full safety).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
@@ -435,32 +436,211 @@ fn vacuum_replicates_kind21_and_follower_converges() {
         .apply_log_record(&vac_rec)
         .expect("idempotent replay");
 
-    // Fence: a forged expected descriptor must be rejected loudly.
-    let forged_kind = match &vac_rec.kind {
+    // Fence (#404 F1): a forged overlay identity must be rejected
+    // loudly. The replica above already published this vacuum
+    // (epoch > source), so forge against FRESH replicas that have
+    // replayed only up to the vacuum record — each forgery variant
+    // (tombstone txid, tombstone popcount, UPDATE txid) must fence
+    // with the layout-mismatch error, never a silent apply.
+    let (real_deleted_txid, real_deleted_count, real_updated_txid) = match &vac_rec.kind {
         RecordKind::VacuumPartition {
-            table,
-            date,
-            source_desc,
-            expected_desc,
-        } => {
-            let mut forged_desc = *expected_desc;
-            forged_desc.epoch ^= 0x5a5a;
+            deleted_txid,
+            deleted_count,
+            updated_txid,
+            ..
+        } => (*deleted_txid, *deleted_count, *updated_txid),
+        other => panic!("unexpected record {other:?}"),
+    };
+    assert!(
+        real_deleted_txid.is_some() && real_deleted_count > 0,
+        "seed delete must produce a tombstone identity, got txid={real_deleted_txid:?} count={real_deleted_count}"
+    );
+    let forges: Vec<(&str, RecordKind)> = {
+        let base = |deleted_txid, deleted_count, updated_txid| match &vac_rec.kind {
             RecordKind::VacuumPartition {
+                table,
+                date,
+                source_desc,
+                ..
+            } => RecordKind::VacuumPartition {
                 table: table.clone(),
                 date: *date,
                 source_desc: *source_desc,
-                expected_desc: forged_desc,
-            }
-        }
-        other => panic!("unexpected record {other:?}"),
+                deleted_txid,
+                deleted_count,
+                updated_txid,
+            },
+            other => panic!("unexpected record {other:?}"),
+        };
+        vec![
+            (
+                "deleted_txid",
+                base(
+                    Some(real_deleted_txid.unwrap() + 1),
+                    real_deleted_count,
+                    real_updated_txid,
+                ),
+            ),
+            (
+                "deleted_count",
+                base(real_deleted_txid, real_deleted_count + 1, real_updated_txid),
+            ),
+            (
+                "updated_txid",
+                base(real_deleted_txid, real_deleted_count, Some(424_242)),
+            ),
+        ]
     };
-    let forged = LogRecord::new(vac_rec.seq + 1000, vac_rec.term, forged_kind);
-    let err = replica
-        .apply_log_record(&forged)
-        .expect_err("forged expected desc must fence");
+    for (label, forged_kind) in &forges {
+        let fdir = tempfile::tempdir().expect("forge replica dir");
+        let (freplica, _fs) = repl_engine(fdir.path(), Role::Replica, "forge-replica");
+        for rec in &records {
+            if rec.seq >= vac_rec.seq {
+                break;
+            }
+            freplica
+                .apply_log_record(rec)
+                .expect("forge replica replay");
+        }
+        let forged = LogRecord::new(vac_rec.seq, vac_rec.term, forged_kind.clone());
+        let err = freplica
+            .apply_log_record(&forged)
+            .expect_err(&format!("forged {label} must fence"));
+        assert!(
+            matches!(err, esuyo_tsdb::Error::CorruptLog(_)),
+            "forged {label}: expected layout fence CorruptLog, got {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("overlay identity"),
+            "forged {label}: fence must name the overlay identity, got {err:?}"
+        );
+    }
+}
+
+/// #404 F1 regression: applying a `VacuumPartition` record must NOT
+/// stage a survivor rewrite to predict the post-vacuum descriptor.
+/// On the base tree apply called `predict_vacuum_desc`, which for a
+/// compressed partition materialises a decoded mirror and writes a
+/// `.vacuum-tmp-predict-*` staging dir under the partition lock —
+/// the poll thread observes it on every apply (probe on main:
+/// follower apply 9 ms / 53 ms / 871 ms at 50k / 200k / 800k rows,
+/// predict dir seen at all sizes). After F1 the apply only reads
+/// the overlay pointer states and schedules the bg build, so no
+/// predict staging dir ever appears during apply.
+#[test]
+fn vacuum_apply_never_stages_prediction() {
+    let _g = hook_lock();
+    let rows: i64 = 400_000;
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG, x LONG)",
+    );
+    // Batched seed (one giant VALUES string would blow past parser
+    // comfort at this size).
+    let mut start = 0i64;
+    while start < rows {
+        let end = (start + 5_000).min(rows);
+        let mut values = String::new();
+        for n in start..end {
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            let s = n % 86_399;
+            values.push_str(&format!(
+                "('2026-12-11 {:02}:{:02}:{:02}', 'S{}', {}, {})",
+                s / 3600,
+                (s % 3600) / 60,
+                s % 60,
+                n % 7,
+                n,
+                n * 3 + 1
+            ));
+        }
+        ok(&leader, &format!("INSERT INTO t VALUES {values}"));
+        start = end;
+    }
+    leader
+        .close_partition("t", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&leader, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    ok(&leader, &format!("DELETE FROM t WHERE n < {}", rows / 2));
+    ok(&leader, "VACUUM TABLE t FOR DATE '2026-12-11'");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 100_000).expect("read leader wal");
+    let vac_idx = records
+        .iter()
+        .position(|r| matches!(r.kind, RecordKind::VacuumPartition { .. }))
+        .expect("vacuum record");
+    let vac_rec = records[vac_idx].clone();
+    let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    for rec in &records[..vac_idx] {
+        replica.apply_log_record(rec).expect("replica replay");
+    }
+    let part: PathBuf = rdir.path().join("2026.12.11").join("t");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll = {
+        let stop = Arc::clone(&stop);
+        let started = Arc::clone(&started);
+        let part = part.clone();
+        std::thread::spawn(move || {
+            let mut polls: u64 = 0;
+            let mut saw_predict = false;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                polls += 1;
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(rd) = std::fs::read_dir(&part) {
+                    for e in rd.flatten() {
+                        if e.file_name().to_string_lossy().contains("predict") {
+                            saw_predict = true;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (polls, saw_predict)
+        })
+    };
+    // Wait until the poll thread is provably polling (N > 0 below),
+    // then time the apply itself.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "poll thread never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let t0 = Instant::now();
+    replica
+        .apply_log_record(&vac_rec)
+        .expect("follower vacuum apply");
+    let apply_ms = t0.elapsed().as_millis();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (polls, saw_predict) = poll.join().expect("poll thread");
+    eprintln!("vacuum apply: N={rows} apply_ms={apply_ms} polls={polls} saw_predict={saw_predict}");
     assert!(
-        matches!(err, esuyo_tsdb::Error::CorruptLog(_)),
-        "expected layout fence CorruptLog, got {err:?}"
+        polls > 0,
+        "poll thread must have examined the partition dir"
+    );
+    assert!(
+        !saw_predict,
+        "apply staged a prediction rewrite (.vacuum-tmp-predict-*) — #404 F1 regression \
+         (apply_ms={apply_ms}, polls={polls})"
+    );
+    // The bg publish still lands and converges.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while part.join(".deleted").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "replica vacuum did not publish in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        text_rows(&replica, "SELECT count(*) FROM t")[0][0].as_deref(),
+        Some((rows / 2).to_string().as_str())
     );
 }
 

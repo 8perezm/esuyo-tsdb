@@ -207,11 +207,12 @@ fn current_disk_format_marker_roundtrips() {
     // in-blob dictionary-reference text records (issue #226 round 2);
     // v8 gives the dictionary per-entry CRC32C (format v3, issues
     // #390/#395); v9 reserves the per-partition `.manifest` and
-    // per-table `<table>.durable` records (issue #397). An older
+    // per-table `<table>.durable` records (issue #397); v10 changes
+    // the kind-21 VacuumPartition payload (issue #404 F1). An older
     // binary refuses a directory written by this build (see the fence
     // test below), and this build refuses older marked dirs (v7 and
     // v8 alike — `older_disk_format_markers_are_refused`).
-    assert_eq!(DISK_FORMAT_VERSION, 9);
+    assert_eq!(DISK_FORMAT_VERSION, 10);
 }
 
 #[test]
@@ -260,10 +261,10 @@ fn future_disk_format_is_refused_with_clear_message() {
 
 #[test]
 fn older_disk_format_markers_are_refused() {
-    // #397 Step 1a: format 9 (8 is taken by another branch). A marked
-    // v7/v8 directory is refused exactly like a future one — no
-    // conversion, no guessing (WORKER-RULES v4.12).
-    for marked in [7u32, 8] {
+    // #397 Step 1a: format 9 (8 is taken by another branch); #404 F1:
+    // format 10. A marked v7/v8/v9 directory is refused exactly like
+    // a future one — no conversion, no guessing (WORKER-RULES v4.12).
+    for marked in [7u32, 8, 9] {
         let text = format!(
             "ESUYO-FORMAT-{marked}-REQUIRES-V{marked}-OR-NEWER\n#version 1\nts:timestamp\npx:float\n"
         );
@@ -271,9 +272,9 @@ fn older_disk_format_markers_are_refused() {
         let msg = err.to_string();
         assert!(msg.contains("unsupported on-disk format"), "{msg}");
         assert!(msg.contains(&format!("version {marked}")), "{msg}");
-        assert!(msg.contains("version 9 exactly"), "{msg}");
+        assert!(msg.contains("version 10 exactly"), "{msg}");
     }
-    eprintln!("older-marker cases examined: N=2 (v7, v8)");
+    eprintln!("older-marker cases examined: N=3 (v7, v8, v9)");
 }
 
 #[test]
@@ -461,9 +462,11 @@ fn replication_protocol_covers_layout_record_kinds() {
     // peer would misread the new partition files. v9 (disk format v7,
     // issue #226 round 2) fences in-blob dictionary-reference text
     // records: a v8 peer would reject/misread such partition files.
+    // v10 (disk format v10, issue #404 F1) fences the changed
+    // kind-21 VacuumPartition payload: a v9 peer would misdecode it.
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        9,
+        10,
         "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

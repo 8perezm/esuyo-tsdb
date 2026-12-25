@@ -79,11 +79,18 @@ pub const KIND_COMPRESS_PARTITION: u8 = 20;
 /// vacuum one partition — rewrite its live generation with only the
 /// survivors of its tombstone bitmap, in storage order (a sealed
 /// body's cluster order is preserved and its `.parted` recomputed).
-/// Payload `[table][date][source_desc][expected_desc]` where a desc is
-/// `[epoch u64][body_rows u64][parted_crc u32][body_crc u32][codec_crc u32]`.
-/// Apply verifies the source descriptor, rebuilds deterministically
-/// (background worker, §9.5), and fences on any expected-descriptor
-/// mismatch — nodes stay byte-identical by construction.
+/// Payload `[table][date][source_desc][deleted_txid?][deleted_count][updated_txid?]`
+/// where a desc is
+/// `[epoch u64][body_rows u64][parted_crc u32][body_crc u32][codec_crc u32]`
+/// and a `?` txid is `[flag u8][txid u64]` (flag 0 = absent).
+/// Apply verifies the source descriptor and the tombstone/UPDATE
+/// overlay identities (all fixed by earlier records, O(1) to read),
+/// then rebuilds deterministically (background worker, §9.5) —
+/// #404 F1: no predicted post-state descriptor is computed or
+/// checked, so apply never rewrites the partition. Any later
+/// positional record still fences on the full published layout
+/// descriptor, so a divergent local build cannot pass silently
+/// past the next layout-bearing record.
 pub const KIND_VACUUM_PARTITION: u8 = 21;
 /// UPDATE commit marker (UPDATE design §7). One record carries the
 /// whole statement's successor sparse patches per partition (symbol
@@ -502,14 +509,22 @@ pub enum RecordKind {
     },
     /// VACUUM design §9: rewrite one partition with survivors only.
     /// `source_desc` is the layout (incl. live tombstone binding) the
-    /// leader observed; `expected_desc` is the layout after the event
-    /// (epoch+1, recomputed body/codec fields). Apply fences on any
-    /// mismatch — never a silent local rewrite.
+    /// leader observed at the fence. `deleted_txid`/`deleted_count`
+    /// identify the tombstone state the survivors are computed
+    /// against (the DELETE txid that produced the bitmap and its
+    /// popcount below `snapshot_end`; `None`/0 when there is no live
+    /// tombstone state) and `updated_txid` identifies the live
+    /// UPDATE overlay to bake (`None` when absent). All three are
+    /// fixed by earlier records, so every node reads the same values
+    /// in O(1); apply fences on any mismatch — never a silent local
+    /// rewrite — but computes no predicted post-state (#404 F1).
     VacuumPartition {
         table: String,
         date: Date,
         source_desc: LayoutDesc,
-        expected_desc: LayoutDesc,
+        deleted_txid: Option<u64>,
+        deleted_count: u64,
+        updated_txid: Option<u64>,
     },
     /// A whole statement (e.g. a multi-partition INSERT) as one atomic
     /// log record. Entries are applied entry-by-entry, idempotently,
@@ -1602,13 +1617,29 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             table,
             date,
             source_desc,
-            expected_desc,
+            deleted_txid,
+            deleted_count,
+            updated_txid,
         } => {
             check_name(table)?;
             w_str(&mut out, table);
             w_str(&mut out, &date.to_string());
             w_layout_desc(&mut out, source_desc);
-            w_layout_desc(&mut out, expected_desc);
+            match deleted_txid {
+                Some(txid) => {
+                    w_u8(&mut out, 1);
+                    w_u64(&mut out, *txid);
+                }
+                None => w_u8(&mut out, 0),
+            }
+            w_u64(&mut out, *deleted_count);
+            match updated_txid {
+                Some(txid) => {
+                    w_u8(&mut out, 1);
+                    w_u64(&mut out, *txid);
+                }
+                None => w_u8(&mut out, 0),
+            }
         }
         RecordKind::Batch { entries } => {
             if entries.is_empty() {
@@ -2574,11 +2605,25 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let date_s = r.string()?;
             let date = Date::parse(&date_s)
                 .map_err(|_| corrupt(format!("bad date in VacuumPartition: {date_s:?}")))?;
+            let source_desc = r_layout_desc(&mut r)?;
+            let deleted_txid = match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                flag => return Err(corrupt(format!("bad VacuumPartition deleted flag {flag}"))),
+            };
+            let deleted_count = r.u64()?;
+            let updated_txid = match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                flag => return Err(corrupt(format!("bad VacuumPartition updated flag {flag}"))),
+            };
             RecordKind::VacuumPartition {
                 table,
                 date,
-                source_desc: r_layout_desc(&mut r)?,
-                expected_desc: r_layout_desc(&mut r)?,
+                source_desc,
+                deleted_txid,
+                deleted_count,
+                updated_txid,
             }
         }
         KIND_BATCH => {
@@ -4153,6 +4198,48 @@ mod tests {
         assert!(decode_payload(KIND_COMPRESS_PARTITION, &forged)
             .map(|k| format!("{k:?}") != format!("{kind:?}"))
             .unwrap_or(true));
+    }
+
+    #[test]
+    fn vacuum_partition_record_roundtrips_overlay_identities() {
+        // #404 F1: kind 21 carries source_desc + overlay identities,
+        // in every flag combination, and truncated payloads error.
+        let date = Date::parse("2026.12.11").expect("date");
+        let source = LayoutDesc {
+            epoch: 3,
+            body_rows: 100,
+            parted_crc: 0x1111_2222,
+            body_crc: 0x3333_4444,
+            codec_crc: 0x5555_6666,
+        };
+        for (deleted_txid, deleted_count, updated_txid) in [
+            (Some(21u64), 40u64, None),
+            (None, 0u64, Some(77u64)),
+            (Some(21u64), 40u64, Some(77u64)),
+            (None, 0u64, None),
+        ] {
+            let kind = RecordKind::VacuumPartition {
+                table: "trades".to_string(),
+                date,
+                source_desc: source,
+                deleted_txid,
+                deleted_count,
+                updated_txid,
+            };
+            assert_eq!(kind_byte_of(&kind), KIND_VACUUM_PARTITION);
+            assert_eq!(KIND_VACUUM_PARTITION, 21);
+            let payload = encode_payload(&kind).expect("encode");
+            let decoded = decode_payload(KIND_VACUUM_PARTITION, &payload).expect("decode");
+            assert_eq!(
+                format!("{decoded:?}"),
+                format!("{kind:?}"),
+                "roundtrip {kind:?}"
+            );
+            assert!(
+                decode_payload(KIND_VACUUM_PARTITION, &payload[..payload.len() - 3]).is_err(),
+                "truncated payload must error: {kind:?}"
+            );
+        }
     }
 
     #[test]

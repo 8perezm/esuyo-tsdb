@@ -1304,10 +1304,11 @@ impl SealBodyScan {
             RecordKind::VacuumPartition {
                 table,
                 date,
-                expected_desc,
+                source_desc,
                 ..
             } if table == &self.table && *date == self.date => {
-                self.seals.push((seq, expected_desc.epoch));
+                // #404 F1: a vacuum publishes epoch+1 over its source.
+                self.seals.push((seq, source_desc.epoch.saturating_add(1)));
             }
             RecordKind::Append {
                 table,
@@ -3981,12 +3982,17 @@ impl crate::Engine {
                 table,
                 date,
                 source_desc,
-                expected_desc,
+                deleted_txid,
+                deleted_count,
+                updated_txid,
             } => {
-                // DELETE §9 fence: verify the source layout, predict
-                // the expected descriptor deterministically from the
-                // local files, and schedule the bg build only when
-                // both match the record — any divergence fences this
+                // DELETE §9 fence, #404 F1 shape: verify the source
+                // layout and the tombstone/UPDATE overlay identities
+                // (fixed by earlier records, cheap to read), then
+                // schedule the bg build. No predicted post-state is
+                // computed here — predicting it rewrote every survivor
+                // column inside apply, under the table lock INSERTs
+                // take, on every node. Any divergence fences this
                 // replica for snapshot resync, never a silent apply.
                 // Missing table: poison-skip no-op (dropped table).
                 // In-memory: successful no-op (DELETE reclaims there;
@@ -3998,9 +4004,12 @@ impl crate::Engine {
                         );
                     } else {
                         let cur = handle.current_layout_desc_for_date(*date)?;
-                        if cur == *expected_desc {
-                            // Idempotent replay: this vacuum (epoch)
-                            // already published here.
+                        if cur.epoch > source_desc.epoch {
+                            // Already done (SealPartition rule): this
+                            // vacuum — or a later layout event that
+                            // superseded it — already published here;
+                            // a restart replay behind disk state must
+                            // not schedule a second epoch+1 publish.
                         } else if cur != *source_desc {
                             return Err(self.layout_mismatch(
                                 record_seq,
@@ -4009,41 +4018,64 @@ impl crate::Engine {
                                 ),
                             ));
                         } else {
-                            // Deterministic expected-desc check at apply
-                            // (the worker re-checks at publish).
-                            match handle.vacuum_descs_for_date(*date) {
-                                Ok(Some((_src, predicted))) if predicted == *expected_desc => {}
-                                Ok(other) => {
-                                    return Err(self.layout_mismatch(
+                            // Overlay-identity fence: the local
+                            // tombstone state (txid + popcount) and
+                            // UPDATE overlay (txid) must be exactly
+                            // the ones the leader fenced at this log
+                            // position. Reading them validates the
+                            // pointer states but touches no column
+                            // byte (the bg build re-reads its fence).
+                            let local = handle
+                                .vacuum_root_schema(*date)
+                                .ok_or_else(|| {
+                                    self.layout_mismatch(
                                         record_seq,
                                         &format!(
-                                            "VacuumPartition for {table:?} at {date}: predicted layout {other:?} != expected {expected_desc:?}"
+                                            "VacuumPartition for {table:?} at {date} not vacuumable locally: no partition root"
                                         ),
-                                    ));
-                                }
-                                Err(e) => {
-                                    return Err(self.layout_mismatch(
-                                        record_seq,
-                                        &format!(
-                                            "VacuumPartition for {table:?} at {date} not vacuumable locally: {e}"
-                                        ),
-                                    ));
-                                }
+                                    )
+                                })
+                                .and_then(|(root, schema)| {
+                                    crate::vacuum::vacuum_fence_of(
+                                        &root,
+                                        &schema,
+                                        handle.schema_version(),
+                                    )
+                                    .map_err(|e| {
+                                        self.layout_mismatch(
+                                            record_seq,
+                                            &format!(
+                                                "VacuumPartition for {table:?} at {date} not vacuumable locally: {e}"
+                                            ),
+                                        )
+                                    })
+                                })?;
+                            let local_deleted_txid = local.deleted.as_ref().map(|d| d.txid);
+                            let local_deleted_count =
+                                local.deleted.as_ref().map_or(0, |d| d.deleted_count as u64);
+                            let local_updated_txid = local.updated.as_ref().map(|u| u.txid);
+                            if local_deleted_txid != *deleted_txid
+                                || local_deleted_count != *deleted_count
+                                || local_updated_txid != *updated_txid
+                            {
+                                return Err(self.layout_mismatch(
+                                    record_seq,
+                                    &format!(
+                                        "VacuumPartition for {table:?} at {date}: overlay identity mismatch \
+                                         (local deleted_txid={local_deleted_txid:?} deleted_count={local_deleted_count} \
+                                         updated_txid={local_updated_txid:?} != recorded deleted_txid={deleted_txid:?} \
+                                         deleted_count={deleted_count} updated_txid={updated_txid:?})"
+                                    ),
+                                ));
                             }
                             if self.tx_must_defer_seal(&handle, *date) {
-                                self.tx_defer_vacuum(
-                                    table,
-                                    *date,
-                                    Some(*expected_desc),
-                                    record_seq,
-                                );
+                                self.tx_defer_vacuum(table, *date, record_seq);
                             } else {
                                 crate::bg_vacuum::schedule_handle_at(
                                     Arc::clone(&handle),
                                     *date,
                                     false,
                                     record_seq,
-                                    Some(*expected_desc),
                                 )?;
                             }
                         }
@@ -9619,14 +9651,17 @@ mod tests {
             }
             if vacuum_after {
                 wal.append_no_wait(
-                    // Descriptors equal to the live (unsealed,
-                    // epoch-0) layout: replay treats this record as
-                    // an already-published no-op instead of fencing.
+                    // Source desc equal to the live (unsealed,
+                    // epoch-0) layout with no overlay identities:
+                    // replay treats this record as an
+                    // already-published no-op instead of fencing.
                     RecordKind::VacuumPartition {
                         table: "trades".to_string(),
                         date,
                         source_desc: crate::partition::LayoutDesc::default(),
-                        expected_desc: crate::partition::LayoutDesc::default(),
+                        deleted_txid: None,
+                        deleted_count: 0,
+                        updated_txid: None,
                     },
                     1,
                 )
@@ -10356,13 +10391,9 @@ mod tests {
                     body_crc: 0,
                     codec_crc: 0,
                 },
-                expected_desc: crate::partition::LayoutDesc {
-                    epoch: 1,
-                    body_rows: 4,
-                    parted_crc: 0,
-                    body_crc: 0,
-                    codec_crc: 0,
-                },
+                deleted_txid: Some(9),
+                deleted_count: 1,
+                updated_txid: None,
             },
             4,
             FLOOR,
