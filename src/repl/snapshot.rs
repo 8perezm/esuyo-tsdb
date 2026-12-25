@@ -108,6 +108,13 @@ pub struct SnapshotOpenTx {
 pub struct SnapshotManifest {
     pub seq: u64,
     pub term: u64,
+    /// Proposing leader node id of the record at `seq` (issue #405
+    /// step 405-1, moved up from 405-3): the creator takes it from
+    /// that frame (v3); `None` when the creator no longer retained
+    /// the frame or no u64 leader exists (manual mode). With `term`
+    /// it reconstructs the snapshot base `LogId` exactly when the
+    /// frame itself is purged — no leader is ever invented.
+    pub base_leader: Option<u64>,
     pub entries: Vec<SnapshotEntry>,
     /// Published rows per partition at snapshot time (§5.4).
     /// Empty for v1 manifests (install derives counts physically).
@@ -1273,18 +1280,18 @@ pub fn create_snapshot_opts(
     // `seq` while this node still holds it. Retention may already
     // have compacted it away — then the probe falls back to the
     // term-only check for this base.
-    let base_record_crc = match state.wal() {
-        Some(wal) => wal
-            .read_at(seq)
-            .ok()
-            .flatten()
-            .and_then(|rec| crate::repl::record::encode_payload(&rec.kind).ok())
-            .map(|payload| crc32c(&payload)),
-        None => None,
-    };
+    let base_record = state.wal().and_then(|wal| wal.read_at(seq).ok().flatten());
+    let base_record_crc = base_record
+        .as_ref()
+        .and_then(|rec| crate::repl::record::encode_payload(&rec.kind).ok())
+        .map(|payload| crc32c(&payload));
+    // #405: the base leader from that same frame; `None` when the
+    // frame was already compacted away (never invented).
+    let base_leader = base_record.map(|rec| rec.leader);
     let manifest = SnapshotManifest {
         seq,
         term,
+        base_leader,
         entries,
         visible: visible_section,
         open_tx: open_tx_section,
@@ -1304,6 +1311,9 @@ pub fn create_snapshot_opts(
 /// manifest without the sections parses with empty sections.
 pub(crate) fn manifest_text(manifest: &SnapshotManifest) -> String {
     let mut body = format!("seq={}\nterm={}\n", manifest.seq, manifest.term);
+    if let Some(leader) = manifest.base_leader {
+        body.push_str(&format!("base_leader={leader}\n"));
+    }
     if let Some(crc) = manifest.base_record_crc {
         body.push_str(&format!("base_crc={crc:08x}\n"));
     }
@@ -1355,6 +1365,7 @@ pub fn read_manifest_file(dir: &Path) -> Result<SnapshotManifest> {
 pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
     let mut seq = 0u64;
     let mut term = 0u64;
+    let mut base_leader: Option<u64> = None;
     let mut base_record_crc: Option<u32> = None;
     let mut cluster_tag: Option<String> = None;
     let mut entries = Vec::new();
@@ -1373,6 +1384,12 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
                 .trim()
                 .parse()
                 .map_err(|_| Error::CorruptLog("bad snapshot term".into()))?;
+        } else if let Some(v) = line.strip_prefix("base_leader=") {
+            base_leader = Some(
+                v.trim()
+                    .parse()
+                    .map_err(|_| Error::CorruptLog("bad snapshot base_leader".into()))?,
+            );
         } else if let Some(v) = line.strip_prefix("base_crc=") {
             base_record_crc = Some(
                 u32::from_str_radix(v.trim(), 16)
@@ -1524,6 +1541,7 @@ pub fn parse_manifest(text: &str) -> Result<SnapshotManifest> {
     Ok(SnapshotManifest {
         seq,
         term,
+        base_leader,
         entries,
         visible,
         open_tx,
@@ -2160,6 +2178,7 @@ mod tests {
         let manifest = SnapshotManifest {
             seq: 1,
             term: 1,
+            base_leader: None,
             entries: vec![SnapshotEntry {
                 path: "../outside.txt".to_string(),
                 len: outside_bytes.len() as u64,
@@ -2177,6 +2196,7 @@ mod tests {
         let ok = SnapshotManifest {
             seq: 1,
             term: 1,
+            base_leader: None,
             entries: vec![SnapshotEntry {
                 path: "a.txt".to_string(),
                 len: outside_bytes.len() as u64,
@@ -2197,6 +2217,7 @@ mod tests {
         let manifest = SnapshotManifest {
             seq: 42,
             term: 3,
+            base_leader: Some(3),
             entries: vec![SnapshotEntry {
                 path: "2026.12.11/trades/ts".to_string(),
                 len: 16,
@@ -2270,10 +2291,12 @@ mod tests {
         assert!(manifest.open_tx.is_empty());
         assert!(manifest.tables.is_empty());
         assert_eq!(manifest.base_record_crc, None);
+        assert_eq!(manifest.base_leader, None);
         assert_eq!(manifest.cluster_tag, None);
         // Malformed section lines are loud, not silently dropped.
         assert!(parse_manifest("seq=1\nterm=1\ncluster_tag=zz!\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nbase_crc=zz\n").is_err());
+        assert!(parse_manifest("seq=1\nterm=1\nbase_leader=zz\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\ntable t xyz 1 - 00\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\ntable t 1 1 - zz\n").is_err());
         assert!(parse_manifest("seq=1\nterm=1\nvisible trades 2026.12.11\n").is_err());

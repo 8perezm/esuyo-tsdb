@@ -149,7 +149,7 @@ fn manifest_round_trips_and_is_canonical() {
         text.starts_with("# esuyo-partition-manifest v1\n"),
         "{text}"
     );
-    assert!(text.contains("disk_format=9\n"), "{text}");
+    assert!(text.contains("disk_format=10\n"), "{text}");
     assert!(text.contains("state=live\n"), "{text}");
     assert!(text.ends_with("\n"), "{text}");
     let parsed = PartitionManifest::parse_bytes(&bytes).expect("parse");
@@ -322,11 +322,11 @@ fn old_versions_are_refused_with_clear_message() {
     assert!(msg.contains("unsupported on-disk format"), "{msg}");
     assert!(msg.contains("v2"), "{msg}");
 
-    // Old disk_format values (v7, and the v8 another branch owns):
+    // Old/future disk_format values (v7, v8, and future v11 vs current v10):
     // encode now refuses them outright (#416 A1 — round 1 encoded bytes
     // its own parser then refused), and hand-crafted old bytes are
     // refused at decode with the clear message.
-    for old in [7u32, 8, 10] {
+    for old in [7u32, 8, 11] {
         let mut m = sample_manifest();
         m.disk_format = old;
         assert!(
@@ -336,14 +336,14 @@ fn old_versions_are_refused_with_clear_message() {
         let mut bytes = sample_manifest().to_bytes().expect("encode");
         let text = String::from_utf8(bytes.clone()).expect("text");
         bytes = text
-            .replace("disk_format=9", &format!("disk_format={old}"))
+            .replace("disk_format=10", &format!("disk_format={old}"))
             .into_bytes();
         refix_crc(&mut bytes);
         let err = PartitionManifest::parse_bytes(&bytes).expect_err("old disk_format refused");
         let msg = err.to_string();
         assert!(msg.contains("unsupported on-disk format"), "{msg}");
         assert!(msg.contains(&format!("disk_format={old}")), "{msg}");
-        assert!(msg.contains("version 9 exactly"), "{msg}");
+        assert!(msg.contains("version 10 exactly"), "{msg}");
 
         let mut r = sample_table_record();
         r.disk_format = old;
@@ -354,7 +354,7 @@ fn old_versions_are_refused_with_clear_message() {
         let mut tbytes = sample_table_record().to_bytes().expect("encode table");
         let ttext = String::from_utf8(tbytes.clone()).expect("text");
         tbytes = ttext
-            .replace("disk_format=9", &format!("disk_format={old}"))
+            .replace("disk_format=10", &format!("disk_format={old}"))
             .into_bytes();
         refix_crc(&mut tbytes);
         let terr = TableDurableRecord::parse_bytes(&tbytes).expect_err("old table refused");
@@ -363,7 +363,7 @@ fn old_versions_are_refused_with_clear_message() {
             "{terr}"
         );
     }
-    eprintln!("old-version cases examined: N=13 (header v2; disk_format 7/8/10 x2 records x encode+decode)");
+    eprintln!("old-version cases examined: N=13 (header v2; disk_format 7/8/11 x2 records x encode+decode)");
 }
 
 #[test]
