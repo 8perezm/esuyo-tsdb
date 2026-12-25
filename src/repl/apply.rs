@@ -4553,8 +4553,8 @@ impl crate::Engine {
         record_seq: u64,
     ) -> Result<()> {
         use crate::partition::{
-            current_layout_desc, deleted_bitmap_file_name, live_generation_name,
-            write_deleted_bitmap, DeletedBitmap, DeletedPointer, DeletedState,
+            current_layout_desc, deleted_bitmap_file_name, live_generation_name, DeletedBitmap,
+            DeletedPointer, DeletedState,
         };
 
         // A re-applied commit whose table name was reset later is
@@ -4732,8 +4732,18 @@ impl crate::Engine {
             // invisible to a path fsync.
             handle.flush_disk_date(date)?;
             crate::partition::sync_live_partition(&part_root, handle.schema())?;
+            // #435 round 2: stage the bitmap (`.tmp` + fsync)
+            // outside the guard, then hold the writer guard only
+            // across rename -> pointer flip (see
+            // `gc_inert_overlay_artifacts`). Tier write guards are
+            // already held (tier -> ... -> writer_guard order).
             if !bitmap_bytes.is_empty() {
-                write_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
+                crate::partition::stage_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
+            }
+            let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+            let _writer_guard = _writer_entry.mutex.lock();
+            if !bitmap_bytes.is_empty() {
+                crate::partition::publish_staged_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
             }
             pointer.write_atomic(&part_root)?;
             targets.push((
@@ -4779,8 +4789,7 @@ impl crate::Engine {
     ) -> Result<()> {
         use crate::partition::{
             current_layout_desc, encode_updated_patches, live_generation_name,
-            updated_patch_file_name, write_updated_patch_file, UpdatedColumnPatch, UpdatedPointer,
-            UpdatedState,
+            updated_patch_file_name, UpdatedColumnPatch, UpdatedPointer, UpdatedState,
         };
 
         crate::sql::exec::update_fault_checkpoint(crate::sql::exec::UPDATE_FAULT_AFTER_LOG)?;
@@ -4980,8 +4989,10 @@ impl crate::Engine {
             crate::partition::sync_live_partition(&part_root, handle.schema()).map_err(|e| {
                 crate::error::with_ctx(e, format!("sync_live_partition({})", part_root.display()))
             })?;
+            // #435 round 2: stage outside the guard; guard covers
+            // only rename -> flip (see apply_delete_commit).
             let bytes = encode_updated_patches(&patches);
-            write_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
+            crate::partition::stage_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
                 crate::error::with_ctx(
                     e,
                     format!(
@@ -4990,6 +5001,19 @@ impl crate::Engine {
                     ),
                 )
             })?;
+            let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+            let _writer_guard = _writer_entry.mutex.lock();
+            crate::partition::publish_staged_updated_patch_file(&part_root, txid, &bytes).map_err(
+                |e| {
+                    crate::error::with_ctx(
+                        e,
+                        format!(
+                            "write_updated_patch_file({})",
+                            part_root.join(updated_patch_file_name(txid)).display()
+                        ),
+                    )
+                },
+            )?;
             pointer.write_atomic(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
             })?;
@@ -5029,9 +5053,8 @@ impl crate::Engine {
     pub(crate) fn apply_tx_dml_commit(&self, commit: &TxDmlCommit, record_seq: u64) -> Result<()> {
         use crate::partition::{
             current_layout_desc, deleted_bitmap_file_name, encode_updated_patches,
-            live_generation_name, updated_patch_file_name, write_deleted_bitmap,
-            write_updated_patch_file, DeletedBitmap, DeletedPointer, DeletedState,
-            UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+            live_generation_name, updated_patch_file_name, DeletedBitmap, DeletedPointer,
+            DeletedState, UpdatedColumnPatch, UpdatedPointer, UpdatedState,
         };
 
         let root = self.root().ok_or_else(|| {
@@ -5412,8 +5435,19 @@ impl crate::Engine {
                     bitmap_bytes,
                     previous,
                 } = d;
+                // #435 round 2: stage outside the guard; guard
+                // covers only rename -> flip (see apply_delete_commit).
                 if !bitmap_bytes.is_empty() {
-                    write_deleted_bitmap(&part_root, commit.txid, &bitmap_bytes)?;
+                    crate::partition::stage_deleted_bitmap(&part_root, commit.txid, &bitmap_bytes)?;
+                }
+                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                let _writer_guard = _writer_entry.mutex.lock();
+                if !bitmap_bytes.is_empty() {
+                    crate::partition::publish_staged_deleted_bitmap(
+                        &part_root,
+                        commit.txid,
+                        &bitmap_bytes,
+                    )?;
                 }
                 pointer.write_atomic(&part_root)?;
                 deleted_targets.push((
@@ -5450,8 +5484,17 @@ impl crate::Engine {
                     patches,
                     previous,
                 } = u;
+                // #435 round 2: stage outside the guard; guard
+                // covers only rename -> flip (see apply_delete_commit).
                 let bytes = encode_updated_patches(&patches);
-                write_updated_patch_file(&part_root, commit.txid, &bytes)?;
+                crate::partition::stage_updated_patch_file(&part_root, commit.txid, &bytes)?;
+                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                let _writer_guard = _writer_entry.mutex.lock();
+                crate::partition::publish_staged_updated_patch_file(
+                    &part_root,
+                    commit.txid,
+                    &bytes,
+                )?;
                 pointer.write_atomic(&part_root)?;
                 updated_targets.push((
                     date,
@@ -6190,7 +6233,11 @@ impl crate::Engine {
                             format!("verify_overlapping_prefix({table:?},{date})"),
                         ));
                     }
-                    handle.truncate_partition_date(date, start_row)?;
+                    // Boot/replay heal (#414): startup replay only
+                    // (`torn_tail_healable`), previous incarnation
+                    // drained — the one live-replay shape allowed
+                    // to cut below the published watermark.
+                    handle.truncate_partition_date_at_boot(date, start_row)?;
                     replay_verify_invalidate(&handle, date);
                     eprintln!(
                         "[repl] healed torn Append tail on {table:?} at {date} \
@@ -7700,7 +7747,11 @@ impl crate::Engine {
                     continue;
                 }
             }
-            match handle.truncate_partition_date(date, proven_rows) {
+            // Boot heal (#414 exempt): runs at node start, after
+            // the previous incarnation drained on shutdown, so
+            // cutting below the seeded published-looking physical
+            // count strands no mapping.
+            match handle.truncate_partition_date_at_boot(date, proven_rows) {
                 Ok(actual) => {
                     eprintln!(
                         "[repl] startup heal: table {table:?} partition {date}: truncated \

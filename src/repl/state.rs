@@ -1515,6 +1515,33 @@ impl ReplState {
         self.changed.notify_all();
     }
 
+    /// Rewind `applied_seq` in memory only (never upwards, never
+    /// persisted). Used by Raft startup (`applied_state`, #400):
+    /// the persisted pair can claim `applied_seq` above the
+    /// data-synced watermark — role/term/leader persists carry no
+    /// data sync — and entries in that window may have lost their
+    /// column tail to a power loss. Reporting only the synced
+    /// watermark means rewind the in-memory value to match, so
+    /// every later reader (snapshot manifest seq, heal floors,
+    /// durable-applied) sees the same proven position; the SM
+    /// re-apply of the committed entries above it raises it back.
+    /// The persisted file is left alone: the clamp recomputes
+    /// identically on the next startup, and persisting here would
+    /// needlessly move the retention floor.
+    pub(crate) fn rewind_applied_in_memory(&self, seq: u64) {
+        let current = {
+            let mut g = self.lock_inner();
+            if seq < g.applied_seq {
+                g.applied_seq = seq;
+            }
+            g.applied_seq
+        };
+        self.applied_mirror
+            .store(current, std::sync::atomic::Ordering::Relaxed);
+        self.changed.notify_all();
+        self.turn_changed.notify_all();
+    }
+
     /// Advance `applied_seq` in memory only. The persisted value is
     /// written lazily (role/term changes, snapshot install, replay
     /// completion, explicit [`Self::persist_state`]): the WAL is the
@@ -2433,6 +2460,17 @@ impl ReplState {
         !self
             .checkpoint_in_flight
             .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// #433: whether a detached throttled checkpoint worker (the
+    /// `esuyo-checkpoint` thread spawned from the apply path; it
+    /// writes partition checksums and fsyncs the root) is still
+    /// running. `RaftRuntime::shutdown` polls this (bounded) after
+    /// the apply drain, since that thread is detached from the
+    /// apply that spawned it and can outlive it.
+    pub(crate) fn checkpoint_in_flight(&self) -> bool {
+        self.checkpoint_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Clear the detached-checkpoint in-flight mark (worker exit).

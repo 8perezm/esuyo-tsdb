@@ -1906,10 +1906,10 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         // persisting at least the target watermark never claims
         // entries the state machine does not hold; the clamp in
         // `applied_state` covers state already damaged this way.
-        // Blocking side effects (state fsync, meta fsync, WAL
-        // compaction unlinks) on a blocking thread, in the same
-        // order: inline they park the Raft core's async worker for
-        // the full fsync duration.
+        // Blocking side effects (state fsync, tree sync, meta
+        // fsync, WAL compaction unlinks) on a blocking thread, in
+        // that order: inline they park the Raft core's async
+        // worker for the full fsync duration.
         let state = Arc::clone(&self.state);
         let meta = Arc::clone(&self.meta);
         let joined = tokio::task::spawn_blocking(move || {
@@ -1922,14 +1922,6 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                         openraft::ErrorVerb::Write,
                     )
                 })?;
-            let lid = log_id;
-            meta.update(|m| m.purged = Some(lid)).map_err(|e| {
-                StorageError::from_io_error(
-                    openraft::ErrorSubject::Log(log_id),
-                    openraft::ErrorVerb::Write,
-                    e,
-                )
-            })?;
             // Purge raft indexes <= log_id.index == wal seqs <= index+1:
             // compact_before deletes wal seqs < index+2. #234: the
             // snapshot gate alone does not prove the local column
@@ -1938,15 +1930,39 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
             // column tail while the WAL is already purged). Sync
             // the data tree and certify up to the purge target
             // first, then clamp the deletion to
-            // `retention_floor_cap` like every other path; a failed
-            // sync leaves the old persisted floor in force and the
-            // purge makes partial progress.
+            // `retention_floor_cap` like every other path.
             // No sidecar refresh here (see
             // `sync_tree_and_mark_synced_to`): creating
             // `.checksums` files only on this node would break
             // the byte-identical-tree invariant snapshot-installed
             // followers are compared against.
-            let _ = state.sync_tree_and_mark_synced_to(log_id.index.saturating_add(1));
+            //
+            // #400: the sync must also come BEFORE the purged
+            // marker is recorded. That marker is the coverage
+            // `applied_state` clamps the reported applied index UP
+            // to, trusting it as proof entries survived; recording
+            // it before the sync certifies the target would let a
+            // crash+power-loss in between skip re-delivery of
+            // entries whose column tail never reached disk. A
+            // failed sync therefore pretends success without
+            // recording coverage or compacting (a later purge
+            // retries; the WAL records stay for re-delivery, and
+            // the meanwhile-persisted applied watermark above the
+            // old synced floor is clamped back down at startup by
+            // `applied_state`). The marker still precedes the
+            // compaction below, preserving the marker-ahead-of-WAL
+            // crash window the phase-7f comment above requires.
+            if !state.sync_tree_and_mark_synced_to(log_id.index.saturating_add(1)) {
+                return Ok(());
+            }
+            let lid = log_id;
+            meta.update(|m| m.purged = Some(lid)).map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Log(log_id),
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
+            })?;
             let before = log_id
                 .index
                 .saturating_add(2)
@@ -2173,6 +2189,97 @@ fn raft_snapshot_settle_bound() -> Duration {
     Duration::from_millis(raw.clamp(1_000, 600_000))
 }
 
+/// Total bound for the #433 background settle at `RaftRuntime`
+/// shutdown (tier mover stop + bg-seal/vacuum settle + detached
+/// checkpoint wait share ONE deadline). Default 120 s
+/// (`ESUYO_RAFT_SHUTDOWN_SETTLE_MS`, clamped 1 s..600 s) — the same
+/// order as the snapshot settle bound: wide headroom over a seal
+/// build, yet shutdown can never hang forever behind a stalled
+/// background job. On expiry `shutdown` fails LOUDLY (panic from the
+/// public entry point, see there), never silent success.
+fn raft_shutdown_settle_bound() -> Duration {
+    let raw = std::env::var("ESUYO_RAFT_SHUTDOWN_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(120_000);
+    Duration::from_millis(raw.clamp(1_000, 600_000))
+}
+
+/// #433 shutdown settle (blocking; run via `spawn_blocking`): stop
+/// the tier mover, unregister this root from the vacuum sweep,
+/// settle bg-seal then bg-vacuum jobs for `root`, wait out the
+/// detached throttled-checkpoint worker, and re-check the bg
+/// settles — all against one shared `deadline`. Returns `Err`
+/// naming every phase that did not quiesce; the caller must not
+/// treat that as success.
+fn settle_shutdown_bg_work(
+    root: &Option<std::path::PathBuf>,
+    tier_registry: &Option<Arc<crate::tiering::TierRegistry>>,
+    state: &ReplState,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), String> {
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let mut failures: Vec<String> = Vec::new();
+    // Tier mover first: signal stop before settling anything else so
+    // no new MOVE pass can start file work mid-settle. A pass in
+    // flight finishes its current MOVE, then the thread exits.
+    if let Some(tiers) = tier_registry {
+        if !tiers.stop_mover_bounded(remaining()) {
+            failures.push("tier mover thread still running".to_string());
+        }
+    }
+    if let Some(root) = root {
+        // No new vacuum jobs from the periodic sweep after this.
+        crate::bg_vacuum::unregister_engine_for_root(root);
+        if !crate::bg_seal::wait_all_settled_bounded(root, remaining()) {
+            failures.push(format!(
+                "bg-seal jobs unsettled for root {}",
+                root.display()
+            ));
+        }
+        if !crate::bg_vacuum::wait_all_settled_bounded(root, remaining()) {
+            failures.push(format!(
+                "bg-vacuum jobs unsettled for root {}",
+                root.display()
+            ));
+        }
+        // Detached `esuyo-checkpoint` worker (spawned from apply):
+        // writes partition checksums + fsyncs the root; it is not
+        // tracked by ApplyTracker and can outlive its apply.
+        while state.checkpoint_in_flight() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10).min(remaining()));
+        }
+        if state.checkpoint_in_flight() {
+            failures.push("detached throttled checkpoint still running".to_string());
+        }
+        // Final re-check: the bounded waits re-gather signals, so a
+        // job scheduled during the settle is included; with the
+        // mover stopped and the sweep unregistered, nothing of this
+        // incarnation can schedule more bg work now.
+        if failures.is_empty()
+            && (!crate::bg_seal::wait_all_settled_bounded(root, remaining())
+                || !crate::bg_vacuum::wait_all_settled_bounded(root, remaining()))
+        {
+            failures.push(format!(
+                "bg work still pending for root {} at final settle check",
+                root.display()
+            ));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "root {} NOT quiescent after bounded shutdown settle; pending: {} \
+             — do not reopen this root in-process; stop at the process boundary",
+            root.as_ref()
+                .map(|r| r.display().to_string())
+                .unwrap_or_else(|| "<no-root>".to_string()),
+            failures.join("; ")
+        ))
+    }
+}
+
 type SnapshotCache = Arc<RwLock<Option<Snapshot<TypeConfig>>>>;
 
 /// Single-flight snapshot build (#281): one in-flight build cell
@@ -2258,6 +2365,114 @@ fn snapshot_build_retry_backoff(attempt: u32) -> Duration {
     Duration::from_secs(1u64 << shift).min(Duration::from_secs(30))
 }
 
+/// In-flight state-machine work tracker (#414 drain): every
+/// `RaftSM::apply` / `install_snapshot` call and every snapshot
+/// build holds a guard from entry to exit, including a twin guard
+/// owned by the `spawn_blocking` closure that runs the synchronous
+/// column-store work (overlap verification pins snapshot mmaps
+/// there; snapshot builds pin and stream the same files). The
+/// twin matters: aborting the awaiting future on core shutdown
+/// drops the async guard, but the detached blocking closure keeps
+/// counting until its file work actually finishes.
+/// `RaftRuntime::shutdown` waits for the count to reach zero
+/// before returning, so no previous engine incarnation can still
+/// be reading or writing the root files when the next incarnation
+/// opens them and its startup heal cuts columns in place.
+/// `openraft`'s `raft.shutdown()` stops the core but does not join
+/// a blocking apply already dispatched, nor a detached build task,
+/// and its SM worker can still dispatch queued batches after the
+/// core stops. The tracker therefore CLOSES at shutdown entry
+/// (`close`): `begin` is atomic with the count under one mutex, so
+/// once closed no new guarded work can start — queued applies
+/// refuse at entry instead of touching files — and `wait_drained`
+/// then only has to outlast work that began before the close.
+#[derive(Debug, Default)]
+pub(crate) struct ApplyTracker {
+    state: std::sync::Mutex<ApplyTrackerState>,
+    empty: tokio::sync::Notify,
+    /// Guards dropped (completed applies/builds/installs, async
+    /// and blocking twins counted separately) — the drain tests
+    /// and the #414 count-after-shutdown probe read it.
+    finished: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct ApplyTrackerState {
+    active: u64,
+    closed: bool,
+}
+
+pub(crate) struct ApplyInFlightGuard {
+    tracker: Arc<ApplyTracker>,
+}
+
+impl ApplyTracker {
+    /// Begin one unit of guarded work, or `None` once shutdown has
+    /// closed the tracker (callers must refuse WITHOUT touching
+    /// data files). Atomic with `close` under the state mutex: no
+    /// begin can slip between close and the drain wait.
+    fn begin(self: &Arc<Self>) -> Option<ApplyInFlightGuard> {
+        let mut g = crate::lock(&self.state);
+        if g.closed {
+            return None;
+        }
+        g.active += 1;
+        Some(ApplyInFlightGuard {
+            tracker: Arc::clone(self),
+        })
+    }
+
+    /// Refuse all future begins (idempotent). Called first by
+    /// `RaftRuntime::shutdown`.
+    fn close(&self) {
+        crate::lock(&self.state).closed = true;
+    }
+
+    #[allow(dead_code)] // read by the drain tests
+    fn is_closed(&self) -> bool {
+        crate::lock(&self.state).closed
+    }
+
+    fn active_count(&self) -> u64 {
+        crate::lock(&self.state).active
+    }
+
+    fn finished_count(&self) -> u64 {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    async fn wait_drained(&self) {
+        loop {
+            if self.active_count() == 0 {
+                return;
+            }
+            // Register before re-checking so a concurrent drop to
+            // zero cannot miss the notification.
+            let notified = self.empty.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if self.active_count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ApplyInFlightGuard {
+    fn drop(&mut self) {
+        self.tracker.finished.fetch_add(1, Ordering::SeqCst);
+        let now_zero = {
+            let mut g = crate::lock(&self.tracker.state);
+            g.active -= 1;
+            g.active == 0
+        };
+        if now_zero {
+            self.tracker.empty.notify_waiters();
+        }
+    }
+}
+
 pub struct RaftSM {
     engine: Arc<crate::Engine>,
     state: Arc<ReplState>,
@@ -2288,6 +2503,10 @@ pub struct RaftSM {
     /// persisted-package fast path. Set once at node start from
     /// the configured cluster secret; `None` when no secret mode.
     cluster_tag: Option<String>,
+    /// #414 drain tracker, shared with the runtime (see
+    /// [`ApplyTracker`]): `RaftRuntime::shutdown` clones this Arc
+    /// and waits on it after the core stops.
+    apply_tracker: Arc<ApplyTracker>,
 }
 
 #[derive(Debug, Default)]
@@ -2352,7 +2571,14 @@ impl RaftSM {
             snapshot_demand: Arc::new(AtomicBool::new(false)),
             build_flight: new_snapshot_build_flight(),
             cluster_tag: None,
+            apply_tracker: Arc::new(ApplyTracker::default()),
         }
+    }
+
+    /// The shared #414 drain tracker (cloned into the runtime at
+    /// node start; see [`ApplyTracker`]).
+    fn apply_tracker(&self) -> Arc<ApplyTracker> {
+        Arc::clone(&self.apply_tracker)
     }
 
     /// #304: install the cluster identity tag derived from the
@@ -2385,7 +2611,33 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         StorageError<u64>,
     > {
         let meta = self.meta.snapshot();
+        // #400: never report more than the data-synced watermark.
+        // `applied_seq` is persisted whenever role, term or leader
+        // address changes (`set_role`/`set_term`/`set_leader_addr`
+        // in the runtime loop) with no data sync, so the pair can
+        // claim applied entries whose column writes exist only in
+        // the page cache. A power loss drops that unsynced tail
+        // while `.repl_state` still claims them applied; reporting
+        // them here would make Openraft skip re-delivery forever
+        // and the acknowledged rows vanish (review-heal-proof-371
+        // experiment C). Clamp the reported position to
+        // `min(applied, synced)`, raised only to purge/snapshot
+        // coverage below — coverage is recorded solely after the
+        // snapshot/purge syncs certify it (see `purge`), so it is
+        // proven durable even when the synced watermark lags.
+        // Entries between the clamped report and the committed
+        // index are re-delivered by Openraft and re-land
+        // positionally (`is_on_disk` uses the synced replay floor).
+        let synced = self.state.persisted_synced_seq();
+        let coverage_seq = purged_log_id_of(&self.state, &meta)?
+            .map(|l| l.index.saturating_add(1))
+            .unwrap_or(0);
         let applied = self.state.applied_seq();
+        let proven = applied.min(synced).max(coverage_seq);
+        if proven < applied {
+            self.state.rewind_applied_in_memory(proven);
+        }
+        let applied = proven;
         // Purge/snapshot coverage: every entry at or below it is
         // provably reflected in the state machine (see
         // `purged_log_id_of`). The persisted `applied_seq` in
@@ -2440,6 +2692,28 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         I: IntoIterator<Item = RaftEntry> + openraft::OptionalSend,
         I::IntoIter: openraft::OptionalSend,
     {
+        // #414 drain: counted from entry (fault pause included) to
+        // exit, so `RaftRuntime::shutdown` cannot return while this
+        // apply — in particular its blocking closure below — is
+        // still touching the root files. Both guards are taken
+        // atomically at entry: once shutdown closes the tracker no
+        // queued batch may begin file work at all (it refuses here).
+        let Some(_drain_guard) = self.apply_tracker.begin() else {
+            return Err(io_subject(
+                openraft::ErrorSubject::StateMachine,
+                openraft::ErrorVerb::Write,
+                "#414: raft shutdown in progress; apply refused without touching data files"
+                    .to_string(),
+            ));
+        };
+        let Some(blocking_drain_guard) = self.apply_tracker.begin() else {
+            return Err(io_subject(
+                openraft::ErrorSubject::StateMachine,
+                openraft::ErrorVerb::Write,
+                "#414: raft shutdown in progress; apply refused without touching data files"
+                    .to_string(),
+            ));
+        };
         // Fault-injection apply pause (tests only effect: blocks this
         // dedicated SM worker task, never the Raft core).
         while self.faults.apply_paused() {
@@ -2471,7 +2745,13 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             // Timer inside the blocking closure: measures pure apply
             // work, not spawn_blocking queue delay (which is part of
             // bridge reply wait, already accounted there).
+            // #414 cancel-safe twin guard (taken at entry above):
+            // if the SM future is dropped by a core shutdown abort,
+            // the async guard dies with it but this one keeps
+            // counting until the detached blocking apply actually
+            // finishes — the exact overlap-verification SIGBUS shape.
             let joined = tokio::task::spawn_blocking(move || {
+                let _blocking_drain_guard = blocking_drain_guard;
                 let mut outcomes: Vec<std::result::Result<u64, StorageError<u64>>> =
                     Vec::with_capacity(entries.len());
                 for entry in &entries {
@@ -2566,6 +2846,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             faults: Arc::clone(&self.faults),
             build_flight: Arc::clone(&self.build_flight),
             cluster_tag: self.cluster_tag.clone(),
+            apply_tracker: Arc::clone(&self.apply_tracker),
         }
     }
 
@@ -2588,6 +2869,24 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         meta: &SnapshotMeta<u64, BasicNode>,
         snapshot: Box<FileSnapshotData>,
     ) -> std::result::Result<(), StorageError<u64>> {
+        // #414 drain, as in `apply`: an install swaps the root tree,
+        // so it must finish before shutdown returns and the root
+        // can be reopened. Both guards are taken at entry; a
+        // closed tracker refuses the install untouched.
+        let Some(_drain_guard) = self.apply_tracker.begin() else {
+            return Err(io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+                "#414: raft shutdown in progress; snapshot install refused".to_string(),
+            ));
+        };
+        let Some(blocking_drain_guard) = self.apply_tracker.begin() else {
+            return Err(io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+                "#414: raft shutdown in progress; snapshot install refused".to_string(),
+            ));
+        };
         // Test-only slow-install hook (snap1 proof (f)): a follower
         // whose install takes seconds must not look failed.
         let delay = self.faults.snapshot_install_delay();
@@ -2619,7 +2918,10 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         // build_snapshot: inline it parked a tokio worker for the
         // whole install. The package is streamed from disk file by
         // file (snap1) — never held whole in RAM.
+        // #414 cancel-safe twin guard for the blocking install
+        // (taken at entry above).
         let joined = tokio::task::spawn_blocking(move || {
+            let _blocking_drain_guard = blocking_drain_guard;
             install_from_package_file(&engine, &state, &data_file)
         })
         .await;
@@ -2739,6 +3041,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             faults: Arc::clone(&self.faults),
             build_flight: Arc::clone(&self.build_flight),
             cluster_tag: self.cluster_tag.clone(),
+            apply_tracker: Arc::clone(&self.apply_tracker),
         };
         let mut attempt = 0u32;
         loop {
@@ -2789,6 +3092,11 @@ pub struct SnapshotBuilderImpl {
     build_flight: SnapshotBuildFlight,
     /// #304 cluster identity tag stamped into the package manifest.
     cluster_tag: Option<String>,
+    /// #414 drain tracker shared with the SM/runtime: a build
+    /// pins and reads the live column files, so it is counted
+    /// in-flight exactly like an apply (a detached build task
+    /// outliving `shutdown` was the remaining SIGBUS shape).
+    apply_tracker: Arc<ApplyTracker>,
 }
 
 impl SnapshotBuilderImpl {
@@ -2859,6 +3167,7 @@ impl SnapshotBuilderImpl {
                 faults: Arc::clone(&self.faults),
                 build_flight: Arc::clone(&self.build_flight),
                 cluster_tag: self.cluster_tag.clone(),
+                apply_tracker: Arc::clone(&self.apply_tracker),
             };
             let flight = Arc::clone(&self.build_flight);
             let task_cell = Arc::clone(&cell);
@@ -2942,6 +3251,18 @@ impl SnapshotBuilderImpl {
     async fn build_snapshot_inner(
         &self,
     ) -> std::result::Result<Snapshot<TypeConfig>, StorageError<u64>> {
+        // #414 drain: counted like an apply (see the blocking
+        // closure below for the cancel-safe twin guard). Both
+        // guards are taken at entry; a closed tracker refuses the
+        // build untouched (a retry after shutdown is never served
+        // by this incarnation again).
+        let Some(_drain_guard) = self.apply_tracker.begin() else {
+            return Err(io_subject(
+                openraft::ErrorSubject::Snapshot(None),
+                openraft::ErrorVerb::Write,
+                "#414: raft shutdown in progress; snapshot build refused".to_string(),
+            ));
+        };
         self.faults.note_snapshot_build_started();
         eprintln!("esuyo-server: raft snapshot build starting (#281)");
         let delay = self.faults.snapshot_build_delay();
@@ -3044,11 +3365,24 @@ impl SnapshotBuilderImpl {
                 ..Default::default()
             };
             let cluster_tag = self.cluster_tag.clone();
+            // #414: cancel-safe twin, taken fresh per settle-retry
+            // iteration — if the awaiting future is dropped (core
+            // shutdown aborting the SM task), this guard still
+            // counts the detached blocking build until its file
+            // reads finish. A closed tracker aborts the build.
+            let Some(build_drain_guard) = self.apply_tracker.begin() else {
+                return Err(io_subject(
+                    openraft::ErrorSubject::Snapshot(None),
+                    openraft::ErrorVerb::Write,
+                    "#414: raft shutdown in progress; snapshot build refused".to_string(),
+                ));
+            };
             let built: Result<(
                 crate::repl::snapshot::SnapshotManifest,
                 FileSnapshotData,
                 String,
             )> = tokio::task::spawn_blocking(move || {
+                let _build_drain_guard = build_drain_guard;
                 let mut manifest = crate::repl::snapshot::create_snapshot_opts(
                     &engine_retry,
                     &state_retry,
@@ -3221,7 +3555,19 @@ impl SnapshotBuilderImpl {
             // entries (see `purge`). `purge` re-persists as a
             // second line of defence, and `applied_state` clamps
             // to the coverage as a third.
-            self.state.forget_synced();
+            //
+            // #400: do NOT `forget_synced` here. This node built a
+            // snapshot of its live tree — nothing was replaced, so
+            // the synced watermark, name epochs and pipeline
+            // counters still describe this tree. Forgetting them
+            // zeroed `synced_seq` in the persist below,
+            // manufacturing the applied>synced pair whose unsynced
+            // tail a power loss can silently drop. The persisted
+            // synced watermark simply stays at the last checkpoint
+            // (<= manifest.seq, the truthful proof); `create_snapshot`
+            // flushed the files to the OS, and the purge path syncs
+            // the tree and certifies the target before recording
+            // coverage or deleting WAL entries.
             let _ = self.state.set_applied_persisted(manifest.seq);
             // #304: record the snapshot index AND the persisted
             // package identity in the same durable write. When the
@@ -4852,6 +5198,25 @@ pub struct RaftRuntime {
     /// package. A package whose tag differs is refused in the
     /// chunk handler (retryable, never installed, no fail-stop).
     cluster_tag: Option<String>,
+    /// #414 drain tracker shared with this node's `RaftSM` (see
+    /// [`ApplyTracker`]): `shutdown` waits for every in-flight
+    /// apply/install to finish after the core stops, so the root
+    /// is quiescent before a new incarnation reopens it.
+    apply_tracker: Arc<ApplyTracker>,
+    /// #433: this incarnation's data root, captured at start so
+    /// `shutdown` can settle process-global background work
+    /// (bg-seal / bg-vacuum jobs) registered for THIS root after
+    /// the apply drain. `None` for an in-memory engine (no root
+    /// files to quiesce).
+    root: Option<std::path::PathBuf>,
+    /// #433: the engine's tier registry, captured at start so
+    /// `shutdown` can stop its background policy mover (bounded).
+    /// Holding the registry `Arc` creates no cycle: the registry
+    /// never references the engine or this runtime.
+    tier_registry: Option<Arc<crate::tiering::TierRegistry>>,
+    /// #433: this node's repl state, for polling the detached
+    /// throttled-checkpoint worker (`esuyo-checkpoint`) at shutdown.
+    state: Arc<ReplState>,
 }
 
 /// Receiver state for one chunked snapshot transfer (snap1).
@@ -5510,7 +5875,87 @@ impl RaftRuntime {
     }
 
     pub async fn shutdown(&self) {
+        // #433: on settle-bound expiry the root may NOT be quiescent,
+        // so returning normally would be silent success on a broken
+        // drain claim. Fail loud instead: panic (fail-stop, like a
+        // Fatal storage error) after an eprintln naming the pending
+        // work. The process must exit at this boundary; an in-process
+        // caller that catches the panic has been told explicitly not
+        // to reopen the root. The bound is 120 s by default
+        // (`ESUYO_RAFT_SHUTDOWN_SETTLE_MS`), so this is a stuck-
+        // worker report, not a shutdown hang.
+        if let Err(msg) = self
+            .shutdown_with_settle_bound(raft_shutdown_settle_bound())
+            .await
+        {
+            eprintln!("esuyo-server: RaftRuntime::shutdown: {msg}");
+            panic!("RaftRuntime::shutdown: {msg}");
+        }
+    }
+
+    /// #414 drain + #433 background settle with an explicit bound.
+    /// `Err` means the bound expired with work still pending for
+    /// this runtime's root (see `shutdown` for the public contract);
+    /// retrying after the pending work settles returns `Ok`.
+    pub(crate) async fn shutdown_with_settle_bound(
+        &self,
+        bound: Duration,
+    ) -> std::result::Result<(), String> {
+        // #414 drain, close FIRST: the core's SM worker can still
+        // dispatch queued batches after `raft.shutdown()` returns,
+        // so refuse new guarded work atomically before stopping
+        // the core — a queued apply that starts after the drain
+        // check would otherwise touch root files the next
+        // incarnation is about to heal-cut.
+        self.apply_tracker.close();
         let _ = self.raft.shutdown().await;
+        // #414 drain: `raft.shutdown()` stops the core but does not
+        // join an SM apply already dispatched to a blocking thread
+        // (overlap verification pins column mmaps there) nor a
+        // detached snapshot build. Wait for every in-flight
+        // apply/install/build that began before the close to
+        // finish before returning, so the previous incarnation is
+        // fully stopped — no reader or writer of the root files
+        // remains — before the next incarnation opens the root and
+        // its startup heal may cut column files in place below the
+        // previous physical length.
+        self.apply_tracker.wait_drained().await;
+        // #433: applies schedule background seal/vacuum publishes on
+        // PROCESS-GLOBAL workers outside ApplyTracker (the review
+        // reproduced a publish landing after shutdown returned).
+        // Close-first + drain above means no new job can be
+        // scheduled by this incarnation's applies; now stop the
+        // tier mover, unregister the vacuum sweep for this root,
+        // settle seal/vacuum jobs, and wait out the detached
+        // checkpoint worker — all bounded by ONE deadline, on a
+        // blocking thread so no async worker is parked behind it.
+        let deadline = std::time::Instant::now() + bound;
+        let root = self.root.clone();
+        let tier_registry = self.tier_registry.clone();
+        let state = Arc::clone(&self.state);
+        match tokio::task::spawn_blocking(move || {
+            settle_shutdown_bg_work(&root, &tier_registry, &state, deadline)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => Err(format!(
+                "shutdown settle task failed to join: {e}; root may not be quiescent"
+            )),
+        }
+    }
+
+    /// #414 drain observability: in-flight applies/installs right
+    /// now, and how many have finished since node start. Tests use
+    /// these to prove `shutdown` returns only after a parked apply
+    /// has completed (finished count advances after shutdown
+    /// returns only on a tree without the drain).
+    pub fn apply_in_flight(&self) -> u64 {
+        self.apply_tracker.active_count()
+    }
+
+    pub fn applies_finished(&self) -> u64 {
+        self.apply_tracker.finished_count()
     }
 
     /// Follower side of the chunked snapshot transfer (snap1): one
@@ -7609,6 +8054,9 @@ pub async fn start_raft_node(
     // #265: the watcher (via the runtime below) sets this flag; the
     // snapshot builder (inside the SM) reads it.
     let snapshot_demand = sm.snapshot_demand_flag();
+    // #414: the runtime drains this node's in-flight applies on
+    // shutdown (see `RaftRuntime::shutdown`).
+    let apply_tracker = sm.apply_tracker();
     let raft = RaftHandle::new(cfg.raft_id, Arc::new(config), factory, log_store, sm)
         .await
         .map_err(|e| Error::Repl(format!("raft node failed to start: {e}")))?;
@@ -7640,6 +8088,10 @@ pub async fn start_raft_node(
         snapshot_suppress_held: AtomicBool::new(false),
         snapshot_demand,
         cluster_tag,
+        apply_tracker,
+        root: engine.root().map(|r| r.to_path_buf()),
+        tier_registry: engine.tier_registry(),
+        state: Arc::clone(&state),
     });
     engine.set_raft_runtime(Arc::clone(&runtime));
     bridge_loop(
@@ -8036,6 +8488,7 @@ mod tests {
             faults: Arc::clone(faults),
             build_flight: new_snapshot_build_flight(),
             cluster_tag: None,
+            apply_tracker: Arc::new(ApplyTracker::default()),
         }
     }
 
@@ -9137,6 +9590,619 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         runtime.shutdown().await;
+    }
+
+    /// #400: `persist_state` can durably claim `applied_seq` above
+    /// `synced_seq` (role/term/leader persists carry no data sync).
+    /// After a power loss drops the unsynced column tail, Raft
+    /// startup must NOT report those seqs as applied — Openraft
+    /// would never re-deliver them and the acknowledged rows are
+    /// lost for good. `applied_state` must clamp the reported
+    /// index to the synced watermark (never below purge/snapshot
+    /// coverage), so the committed entries are re-delivered and
+    /// re-land. N=3 records, 5 rows.
+    #[tokio::test]
+    async fn power_loss_applied_above_synced_is_redelivered_400() {
+        use crate::{ColumnData, ColumnDef, ColumnType, QueryResult};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts col"),
+            ColumnDef::new("px", ColumnType::Float).expect("px col"),
+        ];
+        let kinds: Vec<RecordKind> = vec![
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: schema.clone(),
+                cluster_by: None,
+                primary_key: Vec::new(),
+            },
+            RecordKind::Append {
+                table: "trades".to_string(),
+                date,
+                start_row: 0,
+                columns: vec![
+                    ColumnData::Timestamp(vec![100, 101]),
+                    ColumnData::Float(vec![1.0, 2.0]),
+                ],
+            },
+            RecordKind::Append {
+                table: "trades".to_string(),
+                date,
+                start_row: 2,
+                columns: vec![
+                    ColumnData::Timestamp(vec![102, 103, 104]),
+                    ColumnData::Float(vec![30.0, 31.0, 32.0]),
+                ],
+            },
+        ];
+        // Phase 1 (real execution): apply all three records, then
+        // persist state exactly as a role/term change does — no
+        // data checkpoint, so synced stays 0 while applied is 3.
+        {
+            let (engine, state) = make_engine_and_state(&root, 1);
+            engine.init_replication().expect("init replication");
+            let meta = RaftMetaFile::open(&state).expect("meta open");
+            meta.update(|m| {
+                m.term_leaders.insert(1, 1);
+            })
+            .expect("term leaders");
+            let wal = state.wal().expect("wal attached");
+            for kind in kinds {
+                let rec = wal.append_no_wait(kind, 1).expect("wal append");
+                engine.apply_log_record(&rec).expect("apply record");
+            }
+            state.set_applied(3).expect("set applied");
+            state.persist_state().expect("persist state");
+            eprintln!(
+                "EXP400 before_crash persisted_applied={} persisted_synced={} N=3",
+                state.persisted_applied_seq(),
+                state.persisted_synced_seq()
+            );
+            assert_eq!(state.persisted_applied_seq(), 3, "applied persisted");
+            assert_eq!(state.persisted_synced_seq(), 0, "nothing synced");
+            drop(wal);
+            drop(meta);
+            drop(engine);
+            drop(state);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Power loss: the unsynced column tail (rows 3..5) never
+        // reached disk; only the 2-row prefix survives.
+        let storage =
+            crate::partition::resolve_storage_dir(&root.join("2026.12.11").join("trades"));
+        for col in ["ts", "px"] {
+            let p = storage.join(col);
+            let mut bytes = std::fs::read(&p).expect("read col");
+            bytes.truncate(2 * 8);
+            std::fs::write(&p, &bytes).expect("drop unsynced tail");
+        }
+        // Phase 2: cold restart as a Raft follower, startup heal,
+        // then the Openraft initial-state + re-delivery contract.
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine
+            .init_replication()
+            .expect("init replication on restart");
+        engine.heal_excess_rows_beyond_log(0).expect("startup heal");
+        let meta = RaftMetaFile::open(&state).expect("meta reopen");
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::new(FaultControl::new()),
+        );
+        let (last_applied, _) = sm.applied_state().await.expect("applied_state");
+        let reported_index = last_applied.map(|l| l.index);
+        eprintln!(
+            "EXP400 restart persisted_applied={} persisted_synced={} reported_index={reported_index:?} N=3",
+            state.persisted_applied_seq(),
+            state.persisted_synced_seq()
+        );
+        assert_eq!(
+            reported_index, None,
+            "#400: applied(3) above synced(0) must not be reported applied"
+        );
+        // Re-deliver exactly what Openraft would: committed WAL
+        // entries above the reported index, through the real SM apply.
+        let wal = state.wal().expect("wal attached on restart");
+        let meta_snap = meta.snapshot();
+        let mut entries: Vec<RaftEntry> = Vec::new();
+        for seq in 1..=3u64 {
+            let rec = wal.read_at(seq).expect("wal read").expect("record present");
+            entries.push(record_to_entry(&rec, &meta_snap).expect("entry"));
+        }
+        sm.apply(entries).await.expect("SM re-apply");
+        let rows = match engine
+            .execute("SELECT px FROM trades ORDER BY ts")
+            .expect("query")
+        {
+            QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .next()
+                        .flatten()
+                        .expect("px cell")
+                        .parse::<f64>()
+                        .expect("px f64")
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        eprintln!("EXP400 after_redelivery rows={rows:?} N=5");
+        assert_eq!(
+            rows,
+            vec![1.0, 2.0, 30.0, 31.0, 32.0],
+            "#400: acknowledged rows must be re-landed after power loss"
+        );
+        assert_eq!(state.applied_seq(), 3, "re-apply restores applied");
+    }
+
+    /// #400 (snapshot build): building a snapshot on a LIVE node
+    /// must not zero its synced watermark (`forget_synced` is for
+    /// wholesale tree/log replacement, i.e. install). The build
+    /// completes by persisting `applied = manifest.seq`; with the
+    /// watermark forgotten that persist writes `synced_seq=0`,
+    /// manufacturing exactly the applied>synced pair #400 forbids.
+    #[tokio::test]
+    async fn snapshot_build_preserves_synced_watermark_400() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        engine.checkpoint_applied().expect("checkpoint");
+        assert_eq!(state.persisted_synced_seq(), 10, "checkpoint certifies 10");
+        let builder = on_demand_test_builder(&engine, &state, &meta, &faults);
+        builder
+            .build_snapshot_single_flight()
+            .await
+            .expect("snapshot build");
+        eprintln!(
+            "EXP400B after_build persisted_applied={} persisted_synced={} N=10",
+            state.persisted_applied_seq(),
+            state.persisted_synced_seq()
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            10,
+            "#400: snapshot build must not forget the synced watermark"
+        );
+        let text = std::fs::read_to_string(root.join(".repl_state")).expect("state file");
+        assert!(
+            text.contains("synced_seq=10"),
+            "#400: persisted file must keep synced_seq=10, got {text:?}"
+        );
+    }
+
+    /// #400 (purge coverage): the persisted purge marker is what
+    /// `applied_state` clamps UP to, so it must only be recorded
+    /// after the data tree sync certifies the purge target. A
+    /// failed sync (here: a registered tier root that vanished,
+    /// #392 S5 shape) must leave `purged` untouched and the WAL
+    /// records in place for re-delivery.
+    #[tokio::test]
+    async fn purge_records_coverage_only_after_sync_400() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+        let _ = &engine;
+        let _ = &faults;
+        state.set_sync_roots(vec![root.join("tier-missing")]);
+        let mut log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        log_store
+            .purge(make_log_id(1, 1, 5))
+            .await
+            .expect("purge reports ok (retry later)");
+        let purged = meta.snapshot().purged;
+        eprintln!("EXP400C purged_after_failed_sync={purged:?} N=1");
+        assert_eq!(
+            purged, None,
+            "#400: purge coverage must not be recorded before the sync certifies it"
+        );
+        assert_eq!(
+            state.wal().expect("wal").first_seq(),
+            1,
+            "#400: WAL records stay for re-delivery when the sync fails"
+        );
+    }
+
+    /// #414 drain (SM level): an apply parked inside overlap
+    /// verification (its blocking thread holds a pinned physical
+    /// snapshot) is counted in-flight, and the drain wait does not
+    /// return until the park is released and the apply finishes.
+    /// N=1 parked apply. This is the exact shape that SIGBUSed
+    /// snapshot304: the previous incarnation's apply was still in
+    /// verification while the next incarnation's heal cut columns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_drain_waits_for_apply_parked_in_overlap_verification_414() {
+        use crate::{ColumnData, ColumnDef, ColumnType};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("ts col"),
+            ColumnDef::new("px", ColumnType::Float).expect("px col"),
+            ColumnDef::new("s", ColumnType::Symbol).expect("s col"),
+        ];
+        let append_kind = |start_row: u64| RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row,
+            columns: vec![
+                ColumnData::Timestamp(vec![100, 101]),
+                ColumnData::Float(vec![1.0, 2.0]),
+                ColumnData::symbol_strs(&["aa", "bbb"]),
+            ],
+        };
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        meta.update(|m| {
+            m.term_leaders.insert(1, 1);
+        })
+        .expect("term leaders");
+        let wal = state.wal().expect("wal attached");
+        let create = wal
+            .append_no_wait(
+                RecordKind::CreateTable {
+                    name: "trades".to_string(),
+                    schema: schema.clone(),
+                    cluster_by: None,
+                    primary_key: Vec::new(),
+                },
+                1,
+            )
+            .expect("create append");
+        engine.apply_log_record(&create).expect("apply create");
+        let first = wal
+            .append_no_wait(append_kind(0), 1)
+            .expect("append append");
+        engine.apply_log_record(&first).expect("apply first append");
+        state.set_applied(2).expect("set applied");
+        // Overlapping re-apply of the same append (the re-delivery
+        // shape): verification pins a physical snapshot, then parks.
+        let overlap_rec = wal
+            .append_no_wait(append_kind(0), 1)
+            .expect("overlap append");
+        let meta_snap = meta.snapshot();
+        let entry = record_to_entry(&overlap_rec, &meta_snap).expect("entry");
+        drop(wal);
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::new(FaultControl::new()),
+        );
+        let tracker = sm.apply_tracker();
+        crate::repl::apply::arm_overlap_verify_pause();
+        let apply_task = tokio::spawn(async move { sm.apply(vec![entry]).await });
+        // Wait until the apply is parked inside verification.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !crate::repl::apply::overlap_verify_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "#414 drain: apply never reached the overlap-verification park (N=1)"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            tracker.active_count() >= 1,
+            "#414: parked apply must be counted in-flight (active={})",
+            tracker.active_count()
+        );
+        let drain = {
+            let tracker = Arc::clone(&tracker);
+            tokio::spawn(async move { tracker.wait_drained().await })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let drained_while_parked = !drain.is_finished();
+        crate::repl::apply::release_overlap_verify_pause();
+        let applied = apply_task.await.expect("apply task join");
+        assert!(applied.is_ok(), "#414: parked apply completes: {applied:?}");
+        drain.await.expect("drain task join");
+        eprintln!(
+            "EXP414 drain drained_while_parked={drained_while_parked} active={} finished={} N=1",
+            tracker.active_count(),
+            tracker.finished_count()
+        );
+        assert!(
+            drained_while_parked,
+            "#414: shutdown drain returned while an apply was parked in overlap verification"
+        );
+        assert_eq!(
+            tracker.active_count(),
+            0,
+            "#414: drain ends at zero in-flight"
+        );
+        assert!(tracker.finished_count() >= 1, "#414: finished count N>=1");
+    }
+
+    /// #414 drain (runtime level): `RaftRuntime::shutdown` does not
+    /// return while an apply guard is held, and returns once it
+    /// drops. N=1 held guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn runtime_shutdown_waits_for_inflight_apply_414() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), Arc::clone(&state), rcfg)
+            .await
+            .expect("raft node starts");
+        let guard = runtime
+            .apply_tracker
+            .begin()
+            .expect("#414: tracker open before shutdown");
+        assert_eq!(
+            runtime.apply_in_flight(),
+            1,
+            "#414: one in-flight apply held"
+        );
+        let rt = Arc::clone(&runtime);
+        let shutdown_task = tokio::spawn(async move { rt.shutdown().await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let returned_while_held = shutdown_task.is_finished();
+        drop(guard);
+        shutdown_task.await.expect("shutdown task join");
+        eprintln!(
+            "EXP414 runtime_shutdown returned_while_held={returned_while_held} in_flight={} finished={} N=1",
+            runtime.apply_in_flight(),
+            runtime.applies_finished()
+        );
+        assert!(
+            !returned_while_held,
+            "#414: RaftRuntime::shutdown returned while an apply was in flight"
+        );
+        assert_eq!(runtime.apply_in_flight(), 0);
+        // Close semantics: no new guarded work may begin after
+        // shutdown closed the tracker (queued SM batches refuse at
+        // entry instead of touching files after the drain).
+        assert!(
+            runtime.apply_tracker.is_closed(),
+            "#414: tracker closed by shutdown"
+        );
+        assert!(
+            runtime.apply_tracker.begin().is_none(),
+            "#414: begin after close must refuse"
+        );
+    }
+
+    /// #433 (review of the #414 drain): a background seal publish
+    /// scheduled by this incarnation runs on the process-global
+    /// bg-seal worker, OUTSIDE `ApplyTracker`. `shutdown` must not
+    /// return while that publish is still pending for the runtime's
+    /// root — the publish at return time must already have landed.
+    /// Adapted from the reviewer's `rev400_shutdown_leaves_bg_seal_pending_414`
+    /// probe (which observed `returned=true pub_before=0 pub_after=1`
+    /// on the pre-fix branch). N=1 held bg-seal job (fault-inject
+    /// hold at the publish point).
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The serial366 guard serializes the WHOLE test body (root-scoped
+    // hold hook + process-global seal counters), so it is held across
+    // awaits by design; no other task in this test contends for it.
+    #[allow(clippy::await_holding_lock)]
+    async fn shutdown_waits_for_bg_seal_publish_414() {
+        let _ser = crate::bg_seal::serial366_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        // Leader-role engine/state (the shared test helper opens as
+        // Replica, which rejects the CREATE/INSERT below); mirrors
+        // the reviewer's probe2 helper.
+        let rcfg_state = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: "1".to_string(),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.clone(), rcfg_state).expect("raft repl state");
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine open"),
+        );
+        engine.init_replication().expect("init replication");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1), ('2026-12-11 10:00:01', 'AAPL', 2)")
+            .expect("insert");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let bg_root = handle
+            .disk_table_clone()
+            .expect("disk table")
+            .bg_root()
+            .to_path_buf();
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), state, rcfg)
+            .await
+            .expect("raft node starts");
+        crate::bg_seal::set_hold_stream_for_root(true, Some(&bg_root));
+        crate::bg_seal::schedule_handle_at(Arc::clone(&handle), date, true, 0, None, None)
+            .expect("schedule bg seal");
+        let builds_before = crate::bg_seal::stats().builds;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while crate::bg_seal::stats().builds <= builds_before
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::bg_seal::stats().builds > builds_before,
+            "#433: bg seal build never started (N=1)"
+        );
+        assert!(
+            !crate::bg_seal::wait_for_seal(&bg_root, date, Duration::from_millis(200)),
+            "#433: seal publish should be held at the publish point"
+        );
+        let pub_before = crate::bg_seal::stats().publishes;
+        // Shutdown in a task that also samples the publish count the
+        // instant shutdown returns: on the pre-fix branch shutdown
+        // returns at once (pub count still pub_before) and the held
+        // publish lands afterwards.
+        let rt = Arc::clone(&runtime);
+        let shutdown_task = tokio::spawn(async move {
+            rt.shutdown().await;
+            crate::bg_seal::stats().publishes
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let returned_while_held = shutdown_task.is_finished();
+        crate::bg_seal::set_hold_stream_for_root(false, None);
+        let pub_at_return = tokio::time::timeout(Duration::from_secs(30), shutdown_task)
+            .await
+            .expect("#433: shutdown must return once the hold releases")
+            .expect("#433: shutdown task join");
+        eprintln!(
+            "EXP433 shutdown_bg_seal returned_while_held={returned_while_held} \
+             pub_before={pub_before} pub_at_return={pub_at_return} N=1"
+        );
+        assert!(
+            !returned_while_held,
+            "#433: shutdown returned while bg-seal publish pending (pub_before={pub_before})"
+        );
+        assert!(
+            pub_at_return > pub_before,
+            "#433: publish had not landed when shutdown returned (pub_before={pub_before} pub_at_return={pub_at_return})"
+        );
+        assert_eq!(runtime.apply_in_flight(), 0);
+        crate::bg_seal::wait_all_settled(&bg_root);
+    }
+
+    /// #433 expiry contract: if the settle bound expires with a
+    /// bg-seal publish still pending, the bounded shutdown returns
+    /// `Err` naming the pending work (the public `shutdown` turns
+    /// that into a loud panic) — never silent success, and never a
+    /// hang past the bound. N=1 held bg-seal job, 600 ms bound.
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::await_holding_lock)] // serializes the whole test body, as above
+    async fn shutdown_settle_bound_expiry_is_loud_error_433() {
+        let _ser = crate::bg_seal::serial366_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let date = crate::types::Date::parse("2026.12.11").expect("date");
+        let rcfg_state = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: "1".to_string(),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let state = ReplState::new(root.clone(), rcfg_state).expect("raft repl state");
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine open"),
+        );
+        engine.init_replication().expect("init replication");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1)")
+            .expect("insert");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let bg_root = handle
+            .disk_table_clone()
+            .expect("disk table")
+            .bg_root()
+            .to_path_buf();
+        let rcfg = RaftConfig {
+            raft_id: 1,
+            peers: vec![(1, "127.0.0.1:1".to_string())],
+            dial_overrides: BTreeMap::new(),
+            election_timeout_min_ms: 300,
+            election_timeout_max_ms: 600,
+            heartbeat_ms: 60,
+            read_mode: RaftReadMode::default(),
+            write_timeout_ms: 10_000,
+            secret: None,
+            faults: Arc::new(FaultControl::new()),
+        };
+        let runtime = start_raft_node(Arc::clone(&engine), state, rcfg)
+            .await
+            .expect("raft node starts");
+        crate::bg_seal::set_hold_stream_for_root(true, Some(&bg_root));
+        crate::bg_seal::schedule_handle_at(Arc::clone(&handle), date, true, 0, None, None)
+            .expect("schedule bg seal");
+        let builds_before = crate::bg_seal::stats().builds;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while crate::bg_seal::stats().builds <= builds_before
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::bg_seal::stats().builds > builds_before,
+            "#433: bg seal build never started (N=1)"
+        );
+        let t0 = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            runtime.shutdown_with_settle_bound(Duration::from_millis(600)),
+        )
+        .await
+        .expect("#433: bounded shutdown must not hang past its bound");
+        let elapsed = t0.elapsed();
+        crate::bg_seal::set_hold_stream_for_root(false, None);
+        crate::bg_seal::wait_all_settled(&bg_root);
+        eprintln!(
+            "EXP433 expiry elapsed_ms={} res={res:?} N=1",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "#433: shutdown exceeded its bound grossly: {elapsed:?}"
+        );
+        let msg = res.expect_err("#433: bound expiry must be an Err, not silent success");
+        assert!(
+            msg.contains("bg-seal") && msg.contains("NOT quiescent"),
+            "#433: error must name the pending bg-seal work, got: {msg}"
+        );
     }
 
     /// The fenced reset must drop the persisted membership's log

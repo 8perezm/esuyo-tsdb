@@ -1560,6 +1560,21 @@ impl crate::Engine {
         // partition write; exclude concurrent MOVE for those dates and
         // acquire the guards before the commit guard (total lock order).
         let _tier_guards = self.tier_write_guards(partitions.iter().map(|(d, _, _)| *d))?;
+        // #414 review residual (tx.rs discard): a failing live cut
+        // (or a dropped-table root resolution) must NOT skip the
+        // remaining partitions' cleanup or the registry removal
+        // below — the error is collected and returned only AFTER
+        // every partition was attempted and the registry entry was
+        // dropped + the blocked watermark rebuilt. In serialized
+        // operation `start_row` is the pre-tx watermark so the cut
+        // cannot be refused; if it ever were, the tx is still fully
+        // discarded and the caller sees the loud error.
+        let mut first_err: Option<Error> = None;
+        let mut note_err = |e: Error| {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        };
         if let Ok(handle) = self.lookup_table(&table) {
             let _commit = handle.commit_guard();
             for (date, placement, start_row) in &partitions {
@@ -1568,7 +1583,9 @@ impl crate::Engine {
                     // taken at chunk land, even if the truncate fails.
                     let discarded = handle.truncate_partition_date(*date, *start_row);
                     handle.set_auto_seal_hold(*date, false);
-                    discarded?;
+                    if let Err(e) = discarded {
+                        note_err(e);
+                    }
                 }
                 self.delete_staging_files_for(&handle, txid, *date);
             }
@@ -1578,14 +1595,22 @@ impl crate::Engine {
                 let date_root = match self.tier_registry() {
                     Some(tiers) => tiers.date_root(*date),
                     None => crate::tiering::date_root_on_disk(root, *date),
-                }?;
-                let part_root = date_root.join(&table);
-                partition::delete_tx_staging_in_partition(&part_root, txid);
+                };
+                match date_root {
+                    Ok(date_root) => {
+                        let part_root = date_root.join(&table);
+                        partition::delete_tx_staging_in_partition(&part_root, txid);
+                    }
+                    Err(e) => note_err(e),
+                }
             }
         }
         self.tx_registry_lock().txs.remove(&txid);
         self.tx_rebuild_blocked();
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Best-effort removal of same-txid staging files anywhere under
@@ -2958,7 +2983,13 @@ impl crate::Engine {
                 let _commit = handle.commit_guard();
                 for (date, start) in &scan.inplace {
                     if !handle.is_in_memory() {
-                        handle.truncate_partition_date(*date, *start)?;
+                        // Startup tx scan (#414 boot-shaped): runs
+                        // at engine open before this incarnation
+                        // serves readers; the visible map may have
+                        // seeded from physical lengths including
+                        // the open tx's tail, so cutting to the
+                        // tx start goes through the boot variant.
+                        handle.truncate_partition_date_at_boot(*date, *start)?;
                     }
                 }
                 for date in &scan.dates {
@@ -3224,6 +3255,78 @@ mod tests {
             )
             .expect("seed");
         engine
+    }
+
+    /// Residual risk from review-drain-400 (A3): if the live-cut
+    /// refusal ever fires inside `tx_discard_registered` (its
+    /// `start_row` is normally the pre-tx watermark, so it cannot
+    /// in serialized operation), the discard must STILL finish its
+    /// cleanup — registry entry removed, blocked watermark rebuilt
+    /// — and only then surface the error. Crafted here by
+    /// registering an InPlace partition at start_row 0 over a
+    /// partition whose published watermark is 2 (seed), so the
+    /// discard's live cut to 0 is refused. Pre-fix: the `?` after
+    /// the truncate returned early, the registry entry survived,
+    /// and a second discard failed the same way.
+    #[test]
+    fn tx_discard_registered_cleans_registry_when_live_cut_refused_414() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = tx_test_engine(dir.path());
+        let date = Date::parse("2026.12.11").expect("date");
+        let version = engine
+            .lookup_table("trades")
+            .expect("lookup trades")
+            .schema_version();
+        let txid = 777_001u64;
+        engine
+            .tx_begin_local(txid, "trades", version)
+            .expect("tx begin local");
+        {
+            let mut reg = engine.tx_registry_lock();
+            let tx = reg.txs.get_mut(&txid).expect("registered tx");
+            tx.partitions.insert(
+                date,
+                TxPartitionState {
+                    placement: TxPlacement::InPlace,
+                    start_row: 0,
+                    rows_so_far: 0,
+                    allocated_start: None,
+                    mem_columns: Vec::new(),
+                },
+            );
+        }
+        let first = engine.tx_discard_registered(txid);
+        let err = first.expect_err("live cut below published watermark must be refused");
+        assert!(
+            err.to_string().contains("#414"),
+            "refusal must name #414, got: {err}"
+        );
+        // Published rows intact (refusal happens before any cut).
+        let counted = engine
+            .execute("SELECT COUNT(*) FROM trades")
+            .expect("count after refused discard");
+        let crate::QueryResult::Rows(rs) = counted else {
+            panic!("expected rows, got {counted:?}");
+        };
+        let got: Vec<i64> = rs
+            .rows()
+            .iter()
+            .map(|row| match &row[0] {
+                crate::Value::Long(v) => *v,
+                other => panic!("expected Long count, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, vec![2], "seed rows must survive the refused cut");
+        // Cleanup ran despite the error: the registry entry is gone,
+        // so a second discard is an idempotent no-op, not a retry
+        // of the same refusal.
+        assert!(
+            !engine.tx_registry_lock().txs.contains_key(&txid),
+            "registry entry must be removed even when the live cut is refused"
+        );
+        engine
+            .tx_discard_registered(txid)
+            .expect("second discard after cleanup must be Ok");
     }
 
     fn tx_test_chunk(date: Date, start_row: u64, rows: usize) -> TxPartitionChunk {
