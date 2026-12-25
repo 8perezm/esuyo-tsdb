@@ -1051,6 +1051,25 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
     }
 }
 
+/// Non-blocking snapshot (#404 F2): whether any seal job for
+/// `targets` is in flight right now. The explicit-SEAL leader path
+/// uses this under the write gate as its recheck guard (any
+/// in-flight job means "drop the gate, settle gate-free, recapture")
+/// instead of waiting for a build while holding the gate.
+pub(crate) fn any_inflight(root: &Path, targets: &[(String, Date)]) -> bool {
+    let state = coord().state.lock().expect("bg-seal state");
+    targets.iter().any(|(table, date)| {
+        let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+            return false;
+        };
+        let part = date_dir.join(table);
+        state
+            .slots
+            .get(&(part, *date))
+            .is_some_and(|s| !signal_done(&s.done))
+    })
+}
+
 fn signal_done(signal: &DoneSignal) -> bool {
     signal.0.lock().expect("bg-seal done").done
 }

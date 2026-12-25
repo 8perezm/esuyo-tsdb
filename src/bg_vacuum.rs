@@ -421,6 +421,26 @@ fn signal_done(signal: &DoneSignal) -> bool {
     signal.0.lock().expect("bg-vacuum done").done
 }
 
+/// Non-blocking snapshot (#404 F2): whether any vacuum job for
+/// `targets` is in flight right now. The explicit-VACUUM leader
+/// path uses this under the write gate as its recheck guard (any
+/// in-flight job means "drop the gate, settle gate-free,
+/// recapture") instead of waiting for a build while holding the
+/// gate.
+pub(crate) fn any_inflight(root: &Path, targets: &[(String, Date)]) -> bool {
+    let state = coord().state.lock().expect("bg-vacuum state");
+    targets.iter().any(|(table, date)| {
+        let Ok(date_dir) = crate::tiering::date_root_on_disk(root, *date) else {
+            return false;
+        };
+        let part = date_dir.join(table);
+        state
+            .slots
+            .get(&(part, *date))
+            .is_some_and(|s| !signal_done(&s.done))
+    })
+}
+
 fn settle_signal(
     signal: &DoneSignal,
     slice: Duration,

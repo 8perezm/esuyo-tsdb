@@ -198,9 +198,12 @@ async fn multi_chunk_delete_converges_and_replays() {
     drop(follower2);
 }
 
-/// A seal landing between the scan and the commit marker aborts the
-/// DELETE with a logged `DeleteAbort` (staging discarded on every
-/// node, rows intact), and a retry against the new layout succeeds.
+/// A seal landing between the scan and the commit marker fences the
+/// first DELETE attempt: its chunked staging is discarded with a
+/// logged `DeleteAbort` (rows intact at that point). Since #465 the
+/// server then retries the DELETE internally against the new layout,
+/// so the client sees one successful DELETE (applied exactly once)
+/// and the log holds abort-then-marker for the two attempts.
 #[test]
 fn seal_after_scan_aborts_with_logged_delete_abort() {
     let _g = PAUSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,32 +235,41 @@ fn seal_after_scan_aborts_with_logged_delete_abort() {
         .expect("seal while delete paused");
     release_delete_pause();
     let res = worker.join().expect("worker");
-    assert!(
-        res.is_err(),
-        "seal racing the scan must reject the DELETE: {res:?}"
+    match res {
+        Ok(QueryResult::Command { rows_affected, .. }) => {
+            assert_eq!(
+                rows_affected, 4,
+                "internal retry deletes exactly the A rows"
+            );
+        }
+        other => panic!("seal racing the scan must succeed internally (#465): {other:?}"),
+    }
+    assert_eq!(
+        count(&engine, "t"),
+        0,
+        "retried delete removed its rows once"
     );
-    assert_eq!(count(&engine, "t"), 4, "aborted delete must not tombstone");
 
     let kinds = wal_kinds(&state, seeded_seq, state.applied_seq());
     assert!(
         kinds
             .iter()
             .any(|k| matches!(k, RecordKind::DeleteAbort { .. })),
-        "expected a logged DeleteAbort, kinds: {kinds:?}"
+        "fenced first attempt must log a DeleteAbort, kinds: {kinds:?}"
     );
     assert!(
-        !kinds
+        kinds
             .iter()
             .any(|k| matches!(k, RecordKind::DeleteCommitMarker { .. })),
-        "aborted delete must not log a marker, kinds: {kinds:?}"
+        "internal retry must log a DeleteCommitMarker, kinds: {kinds:?}"
     );
 
-    // Retry against the sealed layout succeeds and ships chunked.
+    // A further DELETE against the sealed layout is a no-op success.
     let deleted = match engine.execute("DELETE FROM t WHERE sym = 'A'") {
         Ok(QueryResult::Command { rows_affected, .. }) => rows_affected,
         other => panic!("unexpected {other:?}"),
     };
-    assert_eq!(deleted, 4);
+    assert_eq!(deleted, 0);
     assert_eq!(count(&engine, "t"), 0);
 }
 

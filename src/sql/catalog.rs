@@ -1509,6 +1509,11 @@ pub struct DiskTable {
     /// on every read, preserving the pre-A1 serving semantics (the
     /// writer process's publish state is not shared with this one).
     read_only: bool,
+    /// Partitions recovery skipped as damaged (#468), captured at
+    /// wrap time like `tiers`: the snapshot fast path must never
+    /// reuse a cached template for a newly-registered damaged
+    /// partition (the refresh path refuses via `Table::partition`).
+    damaged: Option<std::sync::Arc<crate::database::DamagedRegistry>>,
 }
 
 #[derive(Default)]
@@ -1772,15 +1777,17 @@ impl DiskTable {
             // overlay (reconstructed from its recorded pointer
             // bytes) is authoritative and the on-disk pointer —
             // possibly newer/uncertified — is ignored entirely.
-            let view = crate::types::read_schema_file(&partition_root.join(".schema"))
-                .ok()
-                .and_then(|schema| {
-                    crate::manifest_recovery::read_only_manifest_view(
-                        partition_root,
-                        &crate::partition::resolve_storage_dir(partition_root),
-                        &schema,
-                    )
-                });
+            // #459: a strict manifest with a missing/corrupt
+            // certified payload refuses here — never the uncertified
+            // on-disk pointer fallback below.
+            let view = match crate::types::read_schema_file(&partition_root.join(".schema")) {
+                Ok(schema) => crate::manifest_recovery::read_only_manifest_view(
+                    partition_root,
+                    &crate::partition::resolve_storage_dir(partition_root),
+                    &schema,
+                )?,
+                Err(_) => None,
+            };
             match view {
                 Some(v) => v.deleted,
                 None => {
@@ -1839,11 +1846,13 @@ impl DiskTable {
         let loaded = if self.read_only {
             // §5.2 step 4: certified manifest overlay wins over
             // the on-disk pointer (mirrors `deleted_state_for`).
+            // #459: missing certified payload refuses (`?`), never
+            // the uncertified on-disk fallback.
             let view = crate::manifest_recovery::read_only_manifest_view(
                 partition_root,
                 &crate::partition::resolve_storage_dir(partition_root),
                 schema,
-            );
+            )?;
             match view {
                 Some(v) => v.updated,
                 None => {
@@ -2172,14 +2181,22 @@ impl DiskTable {
                 // must be refreshed when the live generation moved.
                 // F3: visible snapshots never reuse a template whose
                 // sidecar verdict failed — closed shortcut included.
-                if (closed_current
-                    || (entry.generation == gen
-                        && entry.tier_epoch == tier_epoch
-                        && crate::partition::resolve_storage_dir(entry.template.path())
-                            == entry.template.storage_dir()
-                        && entry.template.scan_row_count(physical_only).ok()
-                            == Some(entry.row_count)
-                        && entry.template.is_closed() == entry.closed))
+                // #468: likewise never reuse a template for a
+                // partition registered damaged since (the refresh
+                // path below refuses via `Table::partition`).
+                let damaged_cached = self
+                    .damaged
+                    .as_ref()
+                    .is_some_and(|r| r.contains_raw(entry.template.path()));
+                if !damaged_cached
+                    && (closed_current
+                        || (entry.generation == gen
+                            && entry.tier_epoch == tier_epoch
+                            && crate::partition::resolve_storage_dir(entry.template.path())
+                                == entry.template.storage_dir()
+                            && entry.template.scan_row_count(physical_only).ok()
+                                == Some(entry.row_count)
+                            && entry.template.is_closed() == entry.closed))
                     && (physical_only || entry.template.live_row_count().is_ok())
                 {
                     entry.last_used = used;
@@ -6455,20 +6472,27 @@ impl crate::Engine {
                                     // seeds the certified manifest
                                     // overlay, never the on-disk pointer.
                                     let view = if read_only {
+                                        // #459: strict-manifest payload
+                                        // damage is a load error (the
+                                        // Err arm below propagates it,
+                                        // refusing this table's seeding
+                                        // instead of trusting on-disk
+                                        // pointers).
                                         crate::manifest_recovery::read_only_manifest_view(
                                             partition.path(),
                                             partition.storage_dir(),
                                             partition.schema(),
                                         )
                                     } else {
-                                        None
+                                        Ok(None)
                                     };
-                                    let load_result = match &view {
-                                        Some(v) => Ok(v.deleted.clone()),
-                                        None => crate::partition::load_deleted_state(
+                                    let load_result = match view {
+                                        Ok(Some(v)) => Ok(v.deleted.clone()),
+                                        Ok(None) => crate::partition::load_deleted_state(
                                             partition.path(),
                                             physical as u64,
                                         ),
+                                        Err(e) => Err(e),
                                     };
                                     match load_result {
                                         Ok(state) => {
@@ -6507,6 +6531,7 @@ impl crate::Engine {
                 }
                 table.delegate_bg_seal();
                 let tier_registry = table.tier_registry().cloned();
+                let damaged_registry = table.damaged_registry().cloned();
                 let writers_state = table.writers_state();
                 let disk = Arc::new(DiskTable {
                     tiers: tier_registry.clone(),
@@ -6517,6 +6542,7 @@ impl crate::Engine {
                     deleted: std::sync::Mutex::new(deleted),
                     updated: std::sync::Mutex::new(HashMap::new()),
                     read_only,
+                    damaged: damaged_registry,
                 });
                 // R1: a MOVE's short finalization fence flushes this
                 // handle's cached writer via `Table::drop_writer_for_date`
@@ -7533,6 +7559,7 @@ mod tests {
             deleted: Mutex::new(HashMap::new()),
             updated: Mutex::new(HashMap::new()),
             read_only: true,
+            damaged: None,
         };
         assert!(disk
             .deleted_state_for(date, &part_root, 5)

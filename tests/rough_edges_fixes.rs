@@ -619,27 +619,20 @@ mod keyed_lock {
             .recv_timeout(Duration::from_secs(15))
             .expect("replicated UPDATE hung waiting for seal settle");
         let res = upd.join().expect("update thread");
-        assert!(
-            matches!(res, Err(Error::SchemaChanged(_))),
-            "UPDATE racing SEAL must abort retryably with SchemaChanged, got {res:?}"
-        );
+        // #465: the layout race is retried inside the server — the
+        // client sees success, applied exactly once, no poison.
+        match res {
+            Ok(QueryResult::Command { tag, rows_affected }) => {
+                assert_eq!(tag, "UPDATE");
+                assert_eq!(rows_affected, 1);
+            }
+            other => panic!("UPDATE racing SEAL must succeed internally, got {other:?}"),
+        }
         assert!(
             state.apply_poison().is_none(),
             "layout race must not poison the leader: {:?}",
             state.apply_poison()
         );
-        let rows = value_rows(&engine, "SELECT sym, px FROM kc ORDER BY sym");
-        assert_eq!(
-            rows,
-            vec![
-                vec![Value::Text("AAA".into()), Value::Float(1.0)],
-                vec![Value::Text("BBB".into()), Value::Float(2.0)],
-            ],
-            "aborted UPDATE must not change rows"
-        );
-
-        // Retrying the UPDATE succeeds on the new layout.
-        ok(&engine, "UPDATE kc SET px = 9.0 WHERE sym = 'AAA'");
         bg_seal::wait_all_settled(dir.path());
         let rows = value_rows(&engine, "SELECT sym, px FROM kc ORDER BY sym");
         assert_eq!(
@@ -708,26 +701,19 @@ mod keyed_lock {
             .recv_timeout(Duration::from_secs(15))
             .expect("replicated DELETE hung waiting for seal settle");
         let res = del.join().expect("delete thread");
-        assert!(
-            matches!(res, Err(Error::SchemaChanged(_))),
-            "DELETE racing SEAL must abort retryably with SchemaChanged, got {res:?}"
-        );
+        // #465: retried inside the server, applied exactly once.
+        match res {
+            Ok(QueryResult::Command { tag, rows_affected }) => {
+                assert_eq!(tag, "DELETE");
+                assert_eq!(rows_affected, 1);
+            }
+            other => panic!("DELETE racing SEAL must succeed internally, got {other:?}"),
+        }
         assert!(
             state.apply_poison().is_none(),
             "layout race must not poison the leader: {:?}",
             state.apply_poison()
         );
-        assert_eq!(count(&engine, "kc"), 2, "aborted DELETE must keep rows");
-        let rows = value_rows(&engine, "SELECT sym, px FROM kc ORDER BY sym");
-        assert_eq!(
-            rows,
-            vec![
-                vec![Value::Text("AAA".into()), Value::Float(1.0)],
-                vec![Value::Text("BBB".into()), Value::Float(2.0)],
-            ]
-        );
-
-        ok(&engine, "DELETE FROM kc WHERE sym = 'AAA'");
         bg_seal::wait_all_settled(dir.path());
         assert_eq!(count(&engine, "kc"), 1);
         let rows = value_rows(&engine, "SELECT sym, px FROM kc");
