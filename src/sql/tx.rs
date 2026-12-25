@@ -2251,7 +2251,44 @@ impl crate::Engine {
                                                 part.date
                                             );
                                             handle.drop_partition_writer(part.date)?;
-                                            handle.truncate_partition_date(part.date, start)?;
+                                            // #454: the cut to `start` is
+                                            // proven by this commit record
+                                            // itself (the allocated pre-tx
+                                            // watermark the segment merge
+                                            // below re-lands from the
+                                            // durable segment), so it must
+                                            // not go through the strict
+                                            // live cut: at boot replay the
+                                            // visible watermark was seeded
+                                            // from the torn column files
+                                            // (599000 of 600000 in #454),
+                                            // and the #414 live guard then
+                                            // refused the whole boot. Cut
+                                            // boot-only during WAL replay
+                                            // (no reader of this incarnation
+                                            // exists yet); off replay use the
+                                            // tx-exempt variants, exactly as
+                                            // `tx_rollback_touched` cuts a
+                                            // failed Segment commit back to
+                                            // its allocated start.
+                                            let replaying = self
+                                                .replication()
+                                                .is_some_and(|s| s.replay_in_progress());
+                                            if replaying {
+                                                handle.truncate_partition_date_at_boot(
+                                                    part.date, start,
+                                                )?;
+                                            } else if defer_live_sync {
+                                                handle.truncate_partition_date_for_txid(
+                                                    part.date,
+                                                    start,
+                                                    Some(txid),
+                                                )?;
+                                            } else {
+                                                handle.truncate_partition_date_for_commit_record(
+                                                    part.date, start, txid, start,
+                                                )?;
+                                            }
                                             let mut on_renamed =
                                                 || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
                                             partition::merge_segment_into_live(
