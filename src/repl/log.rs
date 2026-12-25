@@ -2629,7 +2629,17 @@ impl Wal {
             g.base_term = term;
             g.base_leader = leader;
         }
-        g.index.remove_before(before_seq);
+        // Trim the in-memory index to the PUBLISHED durable floor,
+        // never to the requested `before_seq` (review #466): when
+        // `before_seq` is past the active segment's last seq, the
+        // active segment is retained on disk but trimming to
+        // `before_seq` blanked its index entries, so the LIVE Wal
+        // answered LogGap for frames it still held until restart.
+        // `base_seq + 1` is exactly the retained floor (and equals
+        // the old trim whenever the compaction dropped segments up
+        // to `before_seq` as requested).
+        let durable_floor = g.base_seq.saturating_add(1);
+        g.index.remove_before(durable_floor);
         if let Some(&f) = g.segments.keys().next() {
             g.first_seq = f;
         }
@@ -4181,6 +4191,29 @@ mod tests {
                 dir.path().join(segment_name(active_first)).exists(),
                 "trial {trial}: active segment retained"
             );
+            // Review #466: the LIVE Wal must still serve the retained
+            // frames immediately after the compaction (no restart):
+            // the in-memory index trims to the durable floor, never
+            // to the requested before_seq.
+            let live_last = wal
+                .read_at(last)
+                .expect("live read_at(last) after compact past active");
+            assert!(
+                live_last.is_some(),
+                "trial {trial}: live last frame retained"
+            );
+            let (lt, ll) = if last <= 9 { (1, 3) } else { (2, 4) };
+            assert_eq!(
+                wal.term_leader_at(last),
+                Some((lt, ll)),
+                "trial {trial}: live term/leader at last"
+            );
+            assert!(
+                wal.read_at(active_first)
+                    .expect("live read_at(first)")
+                    .is_some(),
+                "trial {trial}: live first retained frame readable"
+            );
             wal.close().expect("close");
             let wal = Wal::open(dir.path(), base_cfg(200)).expect("reopen after compact");
             assert_eq!(wal.wal_base(), (expect_base, expect_term, expect_leader));
@@ -4193,6 +4226,75 @@ mod tests {
             assert_eq!(rec.seq, last + 1);
         }
         println!("405-2 compact-past-active cases N=3 (last+1, beyond, single-segment)");
+    }
+
+    /// Review #466 boundary matrix (live process, no restart):
+    /// every `before_seq` boundary — first, last, last+1, far
+    /// beyond — leaves the live Wal serving exactly the retained
+    /// frames, with `first_seq - 1 == base_seq` in memory and
+    /// after reopen. Before the fix, the past-active boundaries
+    /// trimmed the live index to `before_seq` and `read_at(last)`
+    /// returned LogGap on frames still on disk.
+    #[test]
+    fn compact_before_boundaries_keep_live_index_405_2() {
+        // (trial name, before selector)
+        for trial in 0..5u64 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+            for seq in 1..=14u64 {
+                let (term, leader) = if seq <= 9 { (1, 3) } else { (2, 4) };
+                wal.append_with_leader(RecordKind::Noop, term, leader)
+                    .expect("append");
+            }
+            let infos = wal.segment_infos();
+            let first_seg_first = infos[0].0;
+            let second_seg_first = infos[1].0;
+            let active_first = infos.last().expect("active").0;
+            let last = wal.last_seq();
+            let before = match trial {
+                0 => first_seg_first,  // boundary: first
+                1 => second_seg_first, // boundary: first sealed drop
+                2 => last,             // boundary: last
+                3 => last + 1,         // boundary: last+1 (past active)
+                _ => u64::MAX - 1,     // boundary: far beyond
+            };
+            wal.compact_before(before).expect("compact at boundary");
+            // Live-process invariants at every boundary.
+            assert_eq!(wal.first_seq() - 1, wal.wal_base().0, "trial {trial}");
+            assert_eq!(wal.last_seq(), last, "trial {trial}");
+            let live = wal.read_at(last).expect("live read_at(last) at boundary");
+            assert!(live.is_some(), "trial {trial}: live last retained");
+            assert_eq!(
+                wal.term_leader_at(last),
+                Some((2, 4)),
+                "trial {trial}: live identity at last"
+            );
+            assert!(
+                wal.read_at(wal.first_seq())
+                    .expect("live read_at(first_seq)")
+                    .is_some(),
+                "trial {trial}: live first retained readable"
+            );
+            if trial >= 3 {
+                // Past-active boundaries: nothing at/above the
+                // retained floor may be lost from the live index,
+                // and the floor is the active segment's first seq.
+                assert_eq!(wal.first_seq(), active_first, "trial {trial}");
+                assert_eq!(wal.wal_base(), (active_first - 1, 2, 4), "trial {trial}");
+            }
+            wal.close().expect("close");
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("reopen at boundary");
+            assert_eq!(
+                wal.first_seq() - 1,
+                wal.wal_base().0,
+                "trial {trial} reopen"
+            );
+            assert_eq!(wal.last_seq(), last, "trial {trial} reopen");
+            assert!(wal.read_at(last).expect("read").is_some());
+        }
+        println!(
+            "405-2 compact boundaries live-index cases N=5 (first, sealed, last, last+1, far)"
+        );
     }
 
     /// Review #463 kill stages for the past-active shape: crash

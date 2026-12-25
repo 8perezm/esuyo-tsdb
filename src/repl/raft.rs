@@ -9088,6 +9088,22 @@ mod tests {
             1,
             "only the active segment retained"
         );
+        // Review #466: the LIVE Wal must still serve its retained
+        // frames immediately after purge returns (no restart): the
+        // compaction trims the index to the durable floor, so the
+        // active segment's records stay readable on this Arc<Wal>.
+        let live_last = wal
+            .read_at(40)
+            .expect("live read_at(last) right after purge");
+        let live_rec = live_last.expect("live last frame retained after purge");
+        assert_eq!((live_rec.seq, live_rec.term, live_rec.leader), (40, 1, 1));
+        assert_eq!(wal.term_leader_at(40), Some((1, 1)));
+        assert!(
+            wal.read_at(active_first)
+                .expect("live read_at(first) right after purge")
+                .is_some(),
+            "live first retained frame readable after purge"
+        );
         let wal_dir = state.wal_dir();
         let wal_cfg = state.config().wal_config();
         wal.close().expect("close wal");
