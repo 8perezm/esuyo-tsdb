@@ -7762,10 +7762,21 @@ impl crate::Engine {
                 }
             }
         }
-        let mut targets: Vec<((String, Date), u64)> = proven
-            .into_iter()
-            .filter_map(|(key, proof)| proof.map(|end| (key, end)))
-            .collect();
+        // #397 Step 2a (first part): partitions the fold proves
+        // (`Some`) heal as before, but a partition with a strict
+        // manifest covering the heal floor (§5.2 cut: same
+        // generation, schema pin matches, prefix CRCs verify,
+        // `lsn >= applied_floor`, WAL covers the persisted
+        // applied watermark — the 1c `cut_floor` gate) is cut to
+        // the manifest-certified row count instead, with no
+        // `.healproof` marker: the manifest is its provenance.
+        // This also covers fold-poisoned (`None`) partitions the
+        // fold could never cut (vacuum/compress/ALTER/TxChunk
+        // rewrites) whenever their manifest certifies them. The
+        // fold remains the fallback for uncertified partitions;
+        // deleting it wholesale needs the derived-floor replay
+        // resume (plan §5.2 step 6 wiring) — see the 2a report.
+        let mut targets: Vec<((String, Date), Option<u64>)> = proven.into_iter().collect();
         targets.sort();
         // Pass 1: measure every proven partition first, so the
         // heal-provenance marker (F3) can be published BEFORE any
@@ -7777,8 +7788,43 @@ impl crate::Engine {
             Some(r) => crate::partition::read_heal_proof(r),
             None => HashMap::new(),
         };
-        let mut plan: Vec<(String, Date, u64, u64)> = Vec::new(); // table, date, proven, physical
-        for ((table, date), proven_rows) in targets {
+        // §5.2 manifest proof for one partition: strict manifest
+        // (same generation + schema pin), `lsn >= applied_floor`,
+        // prefix CRCs re-verified now, and the WAL covering the
+        // persisted applied watermark (the 1c `cut_floor` gate —
+        // never cut rows replay cannot re-land). Returns
+        // `(certified_rows, manifest_lsn)`.
+        let wal_covers = root
+            .as_ref()
+            .is_some_and(|r| crate::manifest_recovery::wal_covers_applied(r, state.applied_seq()));
+        let mut manifest_lsns: Vec<u64> = Vec::new();
+        let manifest_proof = |table: &str,
+                              date: Date,
+                              handle: &crate::sql::catalog::TableHandle|
+         -> Option<(u64, u64)> {
+            if !wal_covers {
+                return None;
+            }
+            let r = root.as_ref()?;
+            let date_root = match handle.tier_registry() {
+                Some(tiers) => tiers.date_root(date),
+                None => crate::tiering::date_root_on_disk(r, date),
+            }
+            .ok()?;
+            let part = date_root.join(table);
+            let storage = crate::partition::resolve_storage_dir(&part);
+            let schema = handle.schema();
+            let cut =
+                crate::manifest_recovery::prepare_boot_cut(&part, &storage, schema, 0).ok()??;
+            if !cut.strict || cut.manifest.lsn < applied_floor {
+                return None;
+            }
+            crate::manifest_recovery::verify_boot_cut_prefix(&cut, &storage, schema).ok()?;
+            Some((cut.target_rows as u64, cut.manifest.lsn))
+        };
+        // plan: table, date, proven rows, physical rows, manifest-covered
+        let mut plan: Vec<(String, Date, u64, u64, bool)> = Vec::new();
+        for ((table, date), fold_proof) in targets {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
                 Err(e) => {
@@ -7799,17 +7845,65 @@ impl crate::Engine {
                     continue;
                 }
             };
-            plan.push((table, date, proven_rows, physical));
+            match manifest_proof(&table, date, &handle) {
+                Some((certified_rows, lsn)) if fold_proof.is_none_or(|f| certified_rows <= f) => {
+                    manifest_lsns.push(lsn);
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: \
+                         manifest-certified cut to {certified_rows} rows (manifest lsn={lsn} \
+                         >= heal floor {applied_floor}; fold proof {:?})",
+                        fold_proof
+                    );
+                    plan.push((table, date, certified_rows, physical, true));
+                }
+                Some((certified_rows, lsn)) => {
+                    // The fold proves FEWER rows than the manifest
+                    // certifies at its lsn: the manifest was blessed
+                    // over bytes replay never proved (end-of-replay
+                    // checkpoint sampling lengths incl. surplus).
+                    // The tighter fold proof wins and keeps its
+                    // `.healproof` provenance — never trust the
+                    // looser certified count over the log proof.
+                    manifest_lsns.push(lsn);
+                    let proven_rows = fold_proof.expect("fold proof present in this arm");
+                    eprintln!(
+                        "[repl] startup heal: table {table:?} partition {date}: \
+                         fold proof {proven_rows} tighter than manifest rows \
+                         {certified_rows} (lsn={lsn}); fold proof wins"
+                    );
+                    plan.push((table, date, proven_rows, physical, false));
+                }
+                None => {
+                    let Some(proven_rows) = fold_proof else {
+                        continue;
+                    };
+                    plan.push((table, date, proven_rows, physical, false));
+                }
+            }
+        }
+        if !manifest_lsns.is_empty() {
+            eprintln!(
+                "[repl] startup heal: derived certified_global_floor={} \
+                 (min over {} manifest-covered partition lsns, applied floor {applied_floor}; \
+                 §5.2 step 6 scan value is wired with the replay-resume round)",
+                crate::manifest_recovery::certified_global_floor(&manifest_lsns, applied_floor),
+                manifest_lsns.len()
+            );
         }
         let mut marker_ok = true;
         // Horizon = last seq in the surviving WAL at heal time:
         // SM re-apply advances the marker up to it; the first
         // applied append above it clears the entry (round-3
         // bounded lifecycle — see `HealProofEntry`).
+        // Manifest-covered partitions carry their provenance in
+        // the manifest itself: no `.healproof` entry is written
+        // for them (2a). Fold-cut partitions keep the marker.
         let marker_entries: Vec<(String, String, u64, u64, u64)> = plan
             .iter()
-            .filter(|(_, _, proven_rows, physical)| physical > proven_rows)
-            .map(|(t, d, p, _)| (t.clone(), d.to_string(), applied_floor, *p, last))
+            .filter(|(_, _, proven_rows, physical, manifest_covered)| {
+                physical > proven_rows && !manifest_covered
+            })
+            .map(|(t, d, p, _, _)| (t.clone(), d.to_string(), applied_floor, *p, last))
             .collect();
         if !marker_entries.is_empty() {
             if let Some(r) = &root {
@@ -7872,7 +7966,7 @@ impl crate::Engine {
             }
         };
         let mut stale_clears: Vec<(String, String)> = Vec::new();
-        for (table, date, proven_rows, physical) in plan {
+        for (table, date, proven_rows, physical, manifest_covered) in plan {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
                 Err(_) => continue,
@@ -7880,6 +7974,12 @@ impl crate::Engine {
             if physical <= proven_rows {
                 if pre_marker.contains_key(&(table.clone(), date.to_string())) {
                     rewrite_sidecar(&table, date, &handle);
+                    if manifest_covered {
+                        // The manifest supersedes any fold-era
+                        // provenance marker for this partition.
+                        stale_clears.push((table.clone(), date.to_string()));
+                        continue;
+                    }
                 }
                 // Legacy/expired marker (round-3): horizon already
                 // at/below its floor (no catch-up appends remain
@@ -7896,7 +7996,7 @@ impl crate::Engine {
                 }
                 continue;
             }
-            if !marker_ok {
+            if !marker_ok && !manifest_covered {
                 continue;
             }
             // Never cut into a live tombstone/update overlay: the
@@ -7971,6 +8071,11 @@ impl crate::Engine {
                          replicates them)"
                     );
                     rewrite_sidecar(&table, date, &handle);
+                    if manifest_covered
+                        && pre_marker.contains_key(&(table.clone(), date.to_string()))
+                    {
+                        stale_clears.push((table.clone(), date.to_string()));
+                    }
                 }
                 Err(e) => eprintln!(
                     "[repl] startup heal: table {table:?} partition {date}: \
@@ -10105,6 +10210,143 @@ mod tests {
             engine.heal_excess_rows_beyond_log(0).expect("heal");
             assert_eq!(rows(&engine).len(), 4, "unknown proof must never truncate");
         }
+    }
+
+    /// #397 Step 2a first part: a manifest-certified partition the
+    /// fold cannot prove (a VACUUM record in the surviving WAL
+    /// poisons its proof to unknown) is still cut to the certified
+    /// row count at startup heal — by the §5.2 manifest rule, with
+    /// no `.healproof` marker. Pre-2a the fold alone retains the
+    /// forged surplus rows.
+    #[test]
+    fn startup_heal_manifest_cut_poisoned_fold_partition_397() {
+        use std::io::Write;
+
+        use crate::{ColumnData, ColumnDef, ColumnType, QueryResult};
+
+        let date = Date::new(2026, 12, 11).expect("date");
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).expect("c"),
+            ColumnDef::new("px", ColumnType::Float).expect("c"),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "manifest-heal-397".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        let wal = state.wal().expect("wal");
+        let create = wal
+            .append_no_wait(
+                RecordKind::CreateTable {
+                    name: "trades".to_string(),
+                    schema: schema.clone(),
+                    cluster_by: None,
+                    primary_key: Vec::new(),
+                },
+                1,
+            )
+            .expect("create");
+        engine.apply_log_record(&create).expect("apply create");
+        let append = |start_row: u64, base: i64| RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row,
+            columns: vec![
+                ColumnData::Timestamp(vec![base, base + 1]),
+                ColumnData::Float(vec![base as f64, (base + 1) as f64]),
+            ],
+        };
+        for rec in [
+            wal.append_no_wait(append(0, 10), 1).expect("append 1"),
+            wal.append_no_wait(append(2, 12), 1).expect("append 2"),
+        ] {
+            engine.apply_log_record(&rec).expect("apply append");
+        }
+        // Certify: manifest rows=4, lsn=applied=3.
+        engine.checkpoint_applied().expect("checkpoint");
+        let part_root = root.join("2026.12.11").join("trades");
+        let manifest = crate::manifest::PartitionManifest::read_from(&part_root)
+            .expect("read manifest")
+            .expect("manifest certified");
+        assert_eq!(manifest.rows, 4, "certified rows");
+        assert_eq!(manifest.lsn, 3, "certified lsn == applied");
+        // Poison the fold: a VACUUM record after the appends.
+        wal.append_no_wait(
+            RecordKind::VacuumPartition {
+                table: "trades".to_string(),
+                date,
+                source_desc: crate::partition::LayoutDesc::default(),
+                deleted_txid: None,
+                deleted_count: 0,
+                updated_txid: None,
+                deleted_crc32c: 0,
+                updated_crc32c: 0,
+                post_body_rows: 0,
+                post_parted_crc: 0,
+            },
+            1,
+        )
+        .expect("vacuum record");
+        drop(wal);
+        // Forge surplus rows directly in the column files (a
+        // foreign tail no WAL record proves).
+        let storage = crate::partition::resolve_storage_dir(&part_root);
+        for col in ["ts", "px"] {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(storage.join(col))
+                .expect("open col");
+            f.write_all(&99i64.to_le_bytes()).expect("forge row");
+            f.write_all(&99i64.to_le_bytes()).expect("forge row");
+        }
+        // Drop the cached writer so the heal measures physical
+        // file lengths (the startup shape: no writer exists yet),
+        // not the writer's in-memory count.
+        engine
+            .lookup_table("trades")
+            .expect("lookup trades")
+            .drop_disk_writers();
+        engine.heal_excess_rows_beyond_log(0).expect("heal");
+        for col in ["ts", "px"] {
+            assert_eq!(
+                std::fs::metadata(storage.join(col)).expect("meta").len(),
+                32,
+                "{col} cut to the certified 4 rows"
+            );
+        }
+        match engine
+            .execute("SELECT px FROM trades ORDER BY ts")
+            .expect("query")
+        {
+            QueryResult::Rows(rs) => assert_eq!(rs.to_text_rows().len(), 4, "4 live rows"),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        let proof = crate::partition::read_heal_proof(root);
+        assert!(
+            !proof.contains_key(&("trades".to_string(), "2026.12.11".to_string())),
+            "manifest cut writes no healproof marker: {proof:?}"
+        );
+        eprintln!(
+            "manifest-heal-397 cases examined: N=1 (poisoned fold, manifest cut exact, no healproof)"
+        );
     }
 
     /// #362: rows landed ONLY by a chunked-tx COPY commit

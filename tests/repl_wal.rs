@@ -198,9 +198,14 @@ fn wal_truncate_compact_reset() {
     }
     wal.compact_before(8).expect("compact");
     assert!(wal.first_seq() >= 6, "first_seq={}", wal.first_seq());
-    wal.reset_to(100).expect("reset");
+    wal.reset_to(100, 3, 0).expect("reset");
     assert_eq!(wal.last_seq(), 100);
     assert_eq!(wal.first_seq(), 101);
+    assert_eq!(
+        wal.wal_base(),
+        (100, 3, 0),
+        "durable base exact after reset"
+    );
     let r = wal.append(RecordKind::Noop, 3).expect("append after reset");
     assert_eq!(r.seq, 101);
     wal.close().expect("close");
@@ -208,6 +213,7 @@ fn wal_truncate_compact_reset() {
     let wal2 = Wal::open(&wal_dir, cfg(200, WalSync::Always)).expect("reopen");
     assert_eq!(wal2.last_seq(), 101);
     assert_eq!(wal2.first_seq(), 101);
+    assert_eq!(wal2.wal_base(), (100, 3, 0), "base exact after reopen");
     wal2.close().expect("close2");
 }
 
@@ -271,7 +277,13 @@ fn wal_v1_frames_are_refused_405() {
     use esuyo_tsdb::repl::record::encode_payload;
     let dir = tempfile::tempdir().expect("tempdir");
     let wal_dir = dir.path().join("wal");
-    std::fs::create_dir_all(&wal_dir).expect("wal dir");
+    // #405 step 2 format: the dir carries its BASE header (created
+    // by a first open-close), so the refusal below is the pre-v3
+    // frame error, not the missing-header error.
+    {
+        let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("seed open");
+        wal.close().expect("seed close");
+    }
     let payload = encode_payload(&RecordKind::Noop).expect("payload");
     let mut body = Vec::new();
     body.extend_from_slice(&1u64.to_le_bytes()); // term
@@ -739,7 +751,12 @@ fn truncated_wal_head_reopens_213() {
         esuyo_tsdb::repl::log::crc32c(out.as_bytes())
     ));
     std::fs::write(&state_path, out).expect("rewrite repl_state");
-    // Delete all but the last two WAL segments (the #213 head shape).
+    // Compact away all but the last two WAL segments (the #213 head
+    // shape). #405 step 2: the shape is produced through
+    // `compact_before` now — hand-deleting segment files under a
+    // stale BASE header is (correctly) a refused invariant violation
+    // at open, covered as such in repl/log.rs
+    // (`base_invariant_violation_refuses_open_405_2`).
     let wal_dir = root.join("wal");
     let mut segs: Vec<_> = std::fs::read_dir(&wal_dir)
         .expect("read wal dir")
@@ -753,9 +770,16 @@ fn truncated_wal_head_reopens_213() {
         "precondition: many segments, got {}",
         segs.len()
     );
-    for p in &segs[..segs.len() - 2] {
-        std::fs::remove_file(p).expect("delete segment");
-    }
+    let keep_from: u64 = segs[segs.len() - 2]
+        .file_stem()
+        .expect("seg stem")
+        .to_str()
+        .expect("seg stem utf8")
+        .parse()
+        .expect("seg first seq");
+    let wal = Wal::open(&wal_dir, cfg(1024, WalSync::Batch)).expect("open wal for compact");
+    wal.compact_before(keep_from).expect("compact head away");
+    wal.close().expect("close wal");
     // Reopen must succeed (pre-fix: LogGap from the startup tx scan).
     let state2 = ReplState::new(root.clone(), rcfg).expect("reopen state");
     let engine2 = Engine::open_with_options(
