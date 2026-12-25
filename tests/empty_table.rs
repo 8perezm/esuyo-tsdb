@@ -607,6 +607,11 @@ fn set_persisted_applied_seq(root: &Path, applied: u64) {
     let text = fs::read_to_string(&path).expect(".repl_state");
     let mut out = String::new();
     for line in text.lines() {
+        // Strip the stale CRC trailer; a fresh one is recomputed
+        // over the rewritten body below (loader requires it).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("applied_seq=") {
             let _ = rest;
             out.push_str(&format!("applied_seq={applied}"));
@@ -615,6 +620,10 @@ fn set_persisted_applied_seq(root: &Path, applied: u64) {
         }
         out.push('\n');
     }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
     fs::write(&path, out).expect("rewrite .repl_state");
 }
 

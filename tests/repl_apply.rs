@@ -2083,6 +2083,11 @@ fn tx_restart_scan_finds_open_tx_behind_long_tail() {
     let text = std::fs::read_to_string(&state_path).expect("read state");
     let mut out = String::new();
     for line in text.lines() {
+        // Strip the stale CRC trailer; a fresh one is recomputed
+        // over the rewritten body below (loader requires it).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if let Some((k, _)) = line.split_once('=') {
             match k {
                 "applied_seq" => {
@@ -2099,6 +2104,10 @@ fn tx_restart_scan_finds_open_tx_behind_long_tail() {
         out.push_str(line);
         out.push('\n');
     }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
     std::fs::write(&state_path, out).expect("rewrite state");
     let (engine, state) = repl_engine(&root, Role::Replica, "tx-long-tail");
     assert_eq!(

@@ -31,8 +31,8 @@ use crate::error::{Error, Result};
 use crate::partition::{
     cleanup_orphan_partition_skeletons, cleanup_partition_generations, cleanup_tx_staging,
     recover_copy_journals_with_roots, recover_delete_journals, recover_deleted_pointers,
-    recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_update_journals,
-    recover_updated_pointers, RecoveryReport,
+    recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_partition_dir_for_boot,
+    recover_update_journals, recover_updated_pointers, RecoveryReport,
 };
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
@@ -981,6 +981,29 @@ impl Database {
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
     ) -> Result<Self> {
+        Self::open_with_tiers_inner(root, configured_tiers, false)
+    }
+
+    /// `open_with_tiers` with the #397 Step 1c boot-cut decision:
+    /// `allow_boot_cut` is true only when the caller will replay
+    /// the WAL right after this open (replicated engine opens), so
+    /// the destructive manifest cut/restore runs BEFORE table
+    /// discovery seeds visible counts from physical lengths.
+    /// Plain opens (no replay follows: library opens, backup
+    /// staging stats opens) pass false and get legacy recovery.
+    pub(crate) fn open_with_tiers_boot_cut(
+        root: impl AsRef<Path>,
+        configured_tiers: &[(String, PathBuf)],
+        allow_boot_cut: bool,
+    ) -> Result<Self> {
+        Self::open_with_tiers_inner(root, configured_tiers, allow_boot_cut)
+    }
+
+    fn open_with_tiers_inner(
+        root: impl AsRef<Path>,
+        configured_tiers: &[(String, PathBuf)],
+        allow_boot_cut: bool,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         // F-03: restore/refuse before creating anything (see
         // `reconcile_snapshot_root`).
@@ -1014,7 +1037,18 @@ impl Database {
         };
         if !read_only {
             db.tiers.recover_moves()?;
-            let reports = db.recover_all()?;
+            // The manifest boot cut/restore is destructive without
+            // a following WAL replay, so it runs here only when
+            // the caller guaranteed replay (`allow_boot_cut`:
+            // replicated engine opens, which replay in
+            // `init_replication`); every other open (plain library
+            // opens, backup staging stats opens) gets legacy
+            // recovery — see `recover_all_legacy`.
+            let reports = if allow_boot_cut {
+                db.recover_all()?
+            } else {
+                db.recover_all_legacy()?
+            };
             for report in &reports {
                 if let Some(error) = &report.skipped_error {
                     eprintln!(
@@ -1456,7 +1490,7 @@ impl Database {
         table: &str,
         date: crate::types::Date,
     ) -> Result<RecoveryReport> {
-        self.recover_partition_inner(table, date, true)
+        self.recover_partition_inner(table, date, true, None)
     }
 
     fn recover_partition_inner(
@@ -1464,6 +1498,9 @@ impl Database {
         table: &str,
         date: crate::types::Date,
         cleanup_gens: bool,
+        // `Some(floor)` = boot recovery (`recover_all`): the only
+        // form applying the #397 Step 1c manifest boot cut.
+        boot_floor: Option<u64>,
     ) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only open must never run it.
         self.ensure_writable()?;
@@ -1501,7 +1538,12 @@ impl Database {
                 skipped_error: None,
             });
         };
-        if cleanup_gens {
+        if let Some(floor) = boot_floor {
+            // #397 Step 1c: startup recovery is the only form that
+            // applies the manifest boot cut (runtime recovery would
+            // cut rows acked after the certification).
+            recover_partition_dir_for_boot(&path, &schema, cleanup_gens, floor)
+        } else if cleanup_gens {
             recover_partition_dir(&path, &schema)
         } else {
             recover_partition_dir_deferred_cleanup(&path, &schema)
@@ -1523,7 +1565,68 @@ impl Database {
     /// (the root itself unreadable) and the read-only refusal
     /// propagate as `Err`.
     pub fn recover_all(&self) -> Result<Vec<RecoveryReport>> {
+        self.recover_all_inner(true)
+    }
+
+    /// Legacy-form recovery (`None` floor: no manifest boot cut).
+    /// Used by plain `Database::open`: that path is not followed by
+    /// WAL replay (plain `Engine::open`, backup staging stats
+    /// opens, offline tools), so the destructive boot cut/restore
+    /// must not run there — it would remove overlays/rows that no
+    /// replay re-lands (backup_short_334 regression: staging-open
+    /// strict restore deleted a committed `.deleted` overlay and
+    /// its `.bm` payload). The replication-open path calls
+    /// [`Database::recover_all`] (boot form) immediately before
+    /// `replay_wal`, which is the only form allowed to cut.
+    pub(crate) fn recover_all_legacy(&self) -> Result<Vec<RecoveryReport>> {
+        self.recover_all_inner(false)
+    }
+
+    fn recover_all_inner(&self, boot_cut: bool) -> Result<Vec<RecoveryReport>> {
         self.ensure_writable()?;
+        // #397 Step 1c: the persisted replay floor gates the manifest
+        // boot cut (only manifests covering the floor may cut — see
+        // `manifest_recovery::prepare_boot_cut`). Best-effort read:
+        // the replication state loader validates the file (CRC
+        // trailer, strict fields) before replay trusts it; a missing
+        // or unparseable file gates every cut off via floor 0 only
+        // when no synced watermark exists to protect.
+        let boot_floor: Option<u64> = if boot_cut {
+            // Gate floor from `manifest_recovery::cut_floor`:
+            // manifests may cut only when they cover every
+            // persisted-applied record and the WAL covers the
+            // persisted watermark (else legacy recovery owns it).
+            // The watermarks are trusted only from a CRC-verified
+            // `.repl_state`: a present-but-torn state file (missing
+            // or mismatched trailer) gates every cut off here, and
+            // the replication loader refuses it outright at replay
+            // init — it is never accepted as a legacy shape. An
+            // absent file has no watermarks to protect (floor 0).
+            // WAL coverage is the bounded tail check, not a full
+            // segment scan (#448).
+            match fs::read_to_string(self.root.join(".repl_state")) {
+                Err(_) => Some(0),
+                Ok(text) if !crate::repl::state::repl_state_crc_verified(&text) => Some(u64::MAX),
+                Ok(text) => {
+                    let field = |key: &str| -> u64 {
+                        text.lines()
+                            .find_map(|l| {
+                                l.strip_prefix(key)
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                            })
+                            .unwrap_or(0)
+                    };
+                    let applied = field("applied_seq=");
+                    Some(crate::manifest_recovery::cut_floor(
+                        field("synced_seq="),
+                        applied,
+                        crate::manifest_recovery::wal_covers_applied(&self.root, applied),
+                    ))
+                }
+            }
+        } else {
+            None
+        };
         // Complete any table DROP whose partition deletion was interrupted
         // by a crash BEFORE scanning/discovering partitions: otherwise a
         // half-deleted table is discovered from its lingering `.schema`
@@ -1584,7 +1687,7 @@ impl Database {
                     }
                     let partition_path = date_dir.join(&table_name);
                     partition_roots.push(partition_path.clone());
-                    match self.recover_partition_inner(&table_name, date, false) {
+                    match self.recover_partition_inner(&table_name, date, false, boot_floor) {
                         Ok(report) => reports.push(report),
                         Err(e) => {
                             reports.push(RecoveryReport::skipped(partition_path, e.to_string()))

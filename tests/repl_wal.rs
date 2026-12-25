@@ -708,6 +708,11 @@ fn truncated_wal_head_reopens_213() {
     let text = std::fs::read_to_string(&state_path).expect("read repl_state");
     let mut out = String::new();
     for line in text.lines() {
+        // Strip the stale CRC trailer; a fresh one is recomputed
+        // over the rewritten body below (loader requires it).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if let Some((k, _)) = line.split_once('=') {
             if matches!(k.trim(), "applied_seq" | "synced_seq" | "seal_synced_seq") {
                 out.push_str(&format!("{}=1\n", k.trim()));
@@ -717,6 +722,10 @@ fn truncated_wal_head_reopens_213() {
         out.push_str(line);
         out.push('\n');
     }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
     std::fs::write(&state_path, out).expect("rewrite repl_state");
     // Delete all but the last two WAL segments (the #213 head shape).
     let wal_dir = root.join("wal");
