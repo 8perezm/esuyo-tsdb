@@ -5340,19 +5340,38 @@ fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> O
             ))
         }
     };
-    let blob = if blob_file.metadata().map_or(0, |m| m.len()) == 0 {
+    // #458: register this transient audit mapping like a cell pin
+    // (local guard held across the read below); on conflict with
+    // an in-flight in-place cut, remap from the now-current length.
+    let blob_file_meta = blob_file.metadata().ok();
+    let mut blob_pin: Option<Arc<PinGuard>> = None;
+    let blob = if blob_file_meta.as_ref().map_or(0, |m| m.len()) == 0 {
         None
     } else {
-        match unsafe { Mmap::map(&blob_file) } {
-            Ok(m) => Some(m),
-            Err(e) => {
-                return Some(format!(
-                    "column {:?} text-var blob unreadable: {e}",
-                    def.name
-                ))
+        let mut mapped = None;
+        for _attempt in 0..1000 {
+            let m = match unsafe { Mmap::map(&blob_file) } {
+                Ok(m) => m,
+                Err(e) => {
+                    return Some(format!(
+                        "column {:?} text-var blob unreadable: {e}",
+                        def.name
+                    ))
+                }
+            };
+            let key = blob_file_meta.as_ref().map_or((0, 0), mapping_key);
+            match try_pin_mapping(key, m.len() as u64) {
+                PinOutcome::Pinned(pin) => {
+                    blob_pin = Some(pin);
+                    mapped = Some(m);
+                    break;
+                }
+                PinOutcome::Conflict => continue,
             }
         }
+        mapped
     };
+    let _blob_pin = blob_pin;
     let bytes: &[u8] = blob.as_ref().map_or(&[], |b| &b[..]);
     crate::types::text_var_pair_first_bad_row(&offsets, bytes).map(|row| {
         format!(
@@ -10701,6 +10720,192 @@ fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) 
 
 static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Process-wide registry of live column mappings (#458 speed fix).
+///
+/// Every `Partition` column mapping (`mmap_for_index`, the
+/// variable-numeric offsets/blob pair) registers a pin keyed by the
+/// file's `(device, inode)` with its mapped length, held by an
+/// [`Arc<PinGuard>`] stored in the mmap cell, so the pin lives
+/// exactly as long as the mapping is reachable from a cached cell
+/// (snapshot clones share the cells, hence share the pin). A
+/// shrink may cut in place — main's O(1) metadata cost — only when
+/// the file is singly linked and no registered mapping reaches
+/// past the new end; otherwise it pays the COW copy (or fails
+/// loudly under ENOSPC, #429).
+///
+/// Race protocol (no reader/cutter window): both sides serialise
+/// on this one mutex, which is a leaf lock (never held across I/O
+/// or any other lock).
+/// * Mapper: `Mmap::map` first, then [`try_pin_mapping`]. If a cut
+///   to `D < len` is in progress the pin is refused (`Conflict`)
+///   and the mapper drops the mapping and retries from a fresh
+///   metadata read — it never keeps a mapping past a new end.
+/// * Cutter (callers hold the writer guard):
+///   [`try_begin_in_place_cut`] checks the pins and marks the
+///   inode "cutting to `desired`" under the same lock hold, then
+///   `set_len`s and [`end_in_place_cut`]s. A pin registered before
+///   the mark is seen by the check (→ COW); a pin attempted after
+///   the mark conflicts iff it reaches past `desired`. There is
+///   no interleaving in which a mapping longer than `desired`
+///   survives an in-place cut to `desired`.
+///
+/// Scope: in-process mappings only (the engine is a single
+/// server process; previous-incarnation readers are handles in
+/// this process and register like any other). Transient maps
+/// under the writer guard (seal-time `cluster::map_column`, the
+/// `.attrs` reader) cannot race a cut because the cutter holds
+/// the same guard; the checksum audit's blob map registers
+/// explicitly. Compressed `.cz` containers are immutable and
+/// never cut, so they are not registered.
+#[cfg(unix)]
+type MappingKey = (u64, u64);
+
+#[cfg(not(unix))]
+type MappingKey = (u64, u64);
+
+#[cfg(unix)]
+#[derive(Default)]
+struct MappingRegistry {
+    /// Live pins per inode: mapped length -> pin count.
+    pins: HashMap<MappingKey, BTreeMap<u64, usize>>,
+    /// Inodes with an in-place cut in flight: inode -> new length.
+    cutting: HashMap<MappingKey, u64>,
+}
+
+#[cfg(unix)]
+static MAPPING_REGISTRY: OnceLock<Mutex<MappingRegistry>> = OnceLock::new();
+
+#[cfg(unix)]
+fn mapping_registry() -> &'static Mutex<MappingRegistry> {
+    MAPPING_REGISTRY.get_or_init(|| Mutex::new(MappingRegistry::default()))
+}
+
+/// `(device, inode)` identity of a file's metadata (dummy `(0, 0)`
+/// off Unix, where the registry is inert and cuts always COW).
+fn mapping_key(meta: &fs::Metadata) -> MappingKey {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+/// One registered live mapping; dropping the last `Arc` unregisters.
+#[derive(Debug)]
+struct PinGuard {
+    key: MappingKey,
+    len: u64,
+}
+
+#[cfg(unix)]
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        let mut reg = crate::lock(mapping_registry());
+        if let Some(lens) = reg.pins.get_mut(&self.key) {
+            if let Some(count) = lens.get_mut(&self.len) {
+                *count -= 1;
+                if *count == 0 {
+                    lens.remove(&self.len);
+                }
+            }
+            if lens.is_empty() {
+                reg.pins.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for PinGuard {}
+
+fn dummy_pin() -> Arc<PinGuard> {
+    Arc::new(PinGuard {
+        key: (0, 0),
+        len: 0,
+    })
+}
+
+enum PinOutcome {
+    Pinned(Arc<PinGuard>),
+    /// An in-place cut to below `len` is in flight; the caller must
+    /// drop its mapping and retry from a fresh metadata read.
+    Conflict,
+}
+
+#[cfg(unix)]
+fn try_pin_mapping(key: MappingKey, len: u64) -> PinOutcome {
+    let mut reg = crate::lock(mapping_registry());
+    if let Some(&cutting_to) = reg.cutting.get(&key) {
+        if cutting_to < len {
+            return PinOutcome::Conflict;
+        }
+    }
+    *reg.pins.entry(key).or_default().entry(len).or_insert(0) += 1;
+    PinOutcome::Pinned(Arc::new(PinGuard { key, len }))
+}
+
+#[cfg(not(unix))]
+fn try_pin_mapping(key: MappingKey, len: u64) -> PinOutcome {
+    let _ = (key, len);
+    PinOutcome::Pinned(dummy_pin())
+}
+
+/// Whether any live registered mapping of `key` reaches past
+/// `desired` (checked and, on success, marked atomically by
+/// [`try_begin_in_place_cut`]; this helper is the read-only half
+/// used by tests).
+#[cfg(unix)]
+#[allow(dead_code)] // read-only half of the atomic check; tests assert on it
+fn mapping_pinned_beyond(key: MappingKey, desired: u64) -> bool {
+    let reg = crate::lock(mapping_registry());
+    reg.pins
+        .get(&key)
+        .and_then(|lens| lens.keys().next_back())
+        .is_some_and(|&max| max > desired)
+}
+
+#[cfg(not(unix))]
+fn mapping_pinned_beyond(_key: MappingKey, _desired: u64) -> bool {
+    false
+}
+
+/// Atomically: if no live mapping of `key` reaches past `desired`,
+/// mark an in-place cut to `desired` in flight and return `true`
+/// (the caller must [`end_in_place_cut`] after the `set_len` +
+/// sync). Otherwise return `false` and the caller COWs.
+#[cfg(unix)]
+fn try_begin_in_place_cut(key: MappingKey, desired: u64) -> bool {
+    let mut reg = crate::lock(mapping_registry());
+    let pinned_beyond = reg
+        .pins
+        .get(&key)
+        .and_then(|lens| lens.keys().next_back())
+        .is_some_and(|&max| max > desired);
+    if pinned_beyond {
+        return false;
+    }
+    reg.cutting.insert(key, desired);
+    true
+}
+
+#[cfg(not(unix))]
+fn try_begin_in_place_cut(_key: MappingKey, _desired: u64) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn end_in_place_cut(key: MappingKey) {
+    crate::lock(mapping_registry()).cutting.remove(&key);
+}
+
+#[cfg(not(unix))]
+fn end_in_place_cut(_key: MappingKey) {}
+
 /// Cut a column file to exactly `desired` bytes with a sync (#420 /
 /// #397 Step 1c boot cut; #428/#429 closure).
 ///
@@ -10738,6 +10943,17 @@ static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// Growing (zero-fill extension of a partial torn row) stays
 /// in-place: extending an inode cannot strand a mapping. Callers
 /// hold the writer guard; no live writer exists for the file.
+///
+/// Fast path (#458): a singly-linked file that no live registered
+/// mapping reaches past `desired` is also cut in place — the check
+/// and the `set_len` run under the caller's writer guard with the
+/// registry mark held across both (see [`MappingRegistry`]), so a
+/// concurrent first-time mapper either pins before the check
+/// (→ COW below) or conflicts and retries after the cut. The copy
+/// is paid only when a pin or a hardlink actually requires it;
+/// on ENOSPC the unpinned in-place cut needs no free space at all,
+/// which also completes the #429 rollback shape whenever nothing
+/// is pinned.
 pub(crate) fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<()> {
     let meta = fs::metadata(file_path)?;
     if meta.len() == desired {
@@ -10748,6 +10964,25 @@ pub(crate) fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<(
         file.set_len(desired)?;
         file.sync_all()?;
         return Ok(());
+    }
+    // Fast path (#458): singly linked, nothing pinned past the new
+    // end -> in-place metadata cut at main's cost.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() == 1 {
+            let key = (meta.dev(), meta.ino());
+            if try_begin_in_place_cut(key, desired) {
+                let step: Result<()> = (|| {
+                    let file = OpenOptions::new().write(true).open(file_path)?;
+                    file.set_len(desired)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                end_in_place_cut(key);
+                return step;
+            }
+        }
     }
     // Shrink: every hardlinked sibling name first (each gets its
     // own COW inode at `desired`), the live name last. A failure
@@ -11694,6 +11929,15 @@ fn recover_partition_dir_inner(
     Ok(report)
 }
 
+/// One cached fixed-width column mapping plus its registry pin
+/// (#458): the pin lives in the cell, so it is held exactly while
+/// the mapping is reachable (snapshot clones share the cells).
+#[derive(Debug)]
+struct MmapCell {
+    mmap: Arc<Mmap>,
+    _pin: Arc<PinGuard>,
+}
+
 /// Cached mmap pair for one variable numeric column: `(offsets, blob)`.
 /// The blob is `None` for an empty (all-NULL / zero-row) blob, which
 /// cannot be memory-mapped. `dense` is the round-3 dense-id cache
@@ -11705,6 +11949,10 @@ fn recover_partition_dir_inner(
 struct VarPairMmap {
     offsets: Arc<Mmap>,
     blob: Option<Arc<Mmap>>,
+    /// Registry pins for the offsets/blob mappings (#458), shared
+    /// by clones via `Arc` so the pin drops with the mapping.
+    _offsets_pin: Arc<PinGuard>,
+    _blob_pin: Arc<PinGuard>,
     dense: Option<Arc<crate::types::TextVarDenseOwned>>,
     /// Generation directory the pair was validated against.
     storage_dir: PathBuf,
@@ -11741,7 +11989,7 @@ pub struct Partition {
     // attribute caches and build counter live in `Arc`s so a per-query
     // snapshot handle can share the expensive state while keeping its
     // own opened-columns list and row-count watermark.
-    mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
+    mmaps: Arc<Vec<OnceLock<Option<MmapCell>>>>,
     /// Blob mmaps for variable numeric columns (`None` cell = fixed
     /// column). Each `Some` holds `(offsets mmap, blob mmap)`; the blob
     /// is itself `None` for an empty (all-NULL / zero-row) blob, which
@@ -12715,7 +12963,7 @@ impl Partition {
                 self.record_opened(&column.name.clone());
             }
             return Ok(match cached {
-                Some(mmap) => Some(Arc::clone(mmap)),
+                Some(cell) => Some(Arc::clone(&cell.mmap)),
                 None => None,
             });
         }
@@ -12724,59 +12972,82 @@ impl Partition {
             None => return Err(Error::UnknownColumn(format!("#{idx}"))),
         };
         let path = self.storage_dir.join(&column.name);
-        let initialized: Option<Arc<Mmap>> = match fs::metadata(&path) {
-            Ok(metadata) => {
-                let len = metadata.len();
-                if len == 0 {
-                    None
-                } else {
-                    let width = column.require_fixed_width()? as u64;
-                    if !len.is_multiple_of(width) {
+        // #458: register the pin immediately after mapping, before
+        // the mapping is reachable. If an in-place cut to below the
+        // mapped length is in flight, the pin conflicts: drop the
+        // mapping and retry from a fresh metadata read (the cut is
+        // a single set_len+sync under the writer guard, so this
+        // converges immediately).
+        let mut attempts = 0u32;
+        let initialized: Option<MmapCell> = 'attempt: loop {
+            attempts += 1;
+            if attempts > 1000 {
+                return Err(Error::Io(std::io::Error::other(
+                    "column mapping kept racing a concurrent cut",
+                )));
+            }
+            let v: Option<MmapCell> = match fs::metadata(&path) {
+                Ok(metadata) => {
+                    let len = metadata.len();
+                    if len == 0 {
+                        None
+                    } else {
+                        let width = column.require_fixed_width()? as u64;
+                        if !len.is_multiple_of(width) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: length {len} is not a multiple of width {width}",
+                                path.display()
+                            )));
+                        }
+                        let file = File::open(&path)?;
+                        // SAFETY: the file was just opened read-only and its length
+                        // checked non-zero and width-aligned above. The pin below
+                        // registers the mapping before it is stored or read, and
+                        // a concurrent cut either COWs (pin seen) or conflicts
+                        // this pin (mapping dropped + retried).
+                        let mmap =
+                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+                        match try_pin_mapping(mapping_key(&metadata), mmap.len() as u64) {
+                            PinOutcome::Pinned(pin) => Some(MmapCell {
+                                mmap: Arc::new(mmap),
+                                _pin: pin,
+                            }),
+                            PinOutcome::Conflict => continue 'attempt,
+                        }
+                    }
+                }
+                // Missing file: an empty column only when the snapshot
+                // holds zero rows (visible-watermark rule, design
+                // §4.8: a snapshot with rows > 0 must never read a
+                // missing file as empty — a renamed-away partition dir
+                // presents exactly this way). Unpinned snapshots fall
+                // back to the nonempty-sibling check (same invariant as
+                // recovery).
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let hint = *crate::lock(&self.row_count_hint);
+                    let missing_is_corrupt = match hint {
+                        Some(0) => false,
+                        Some(_) => true,
+                        None => self.partition_has_nonempty_column(),
+                    };
+                    if missing_is_corrupt {
                         return Err(Error::CorruptColumnFile(format!(
-                            "{}: length {len} is not a multiple of width {width}",
-                            path.display()
+                            "column file {} is missing beside nonempty columns \
+                         in partition {}",
+                            path.display(),
+                            self.path.display()
                         )));
                     }
-                    let file = File::open(&path)?;
-                    // SAFETY: the file was just opened read-only and its length
-                    // checked non-zero and width-aligned above. (A concurrent
-                    // truncating writer could still invalidate the mapping;
-                    // partitions are immutable once written — see crate docs.)
-                    let mmap =
-                        unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
-                    Some(Arc::new(mmap))
+                    None
                 }
-            }
-            // Missing file: an empty column only when the snapshot
-            // holds zero rows (visible-watermark rule, design
-            // §4.8: a snapshot with rows > 0 must never read a
-            // missing file as empty — a renamed-away partition dir
-            // presents exactly this way). Unpinned snapshots fall
-            // back to the nonempty-sibling check (same invariant as
-            // recovery).
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let hint = *crate::lock(&self.row_count_hint);
-                let missing_is_corrupt = match hint {
-                    Some(0) => false,
-                    Some(_) => true,
-                    None => self.partition_has_nonempty_column(),
-                };
-                if missing_is_corrupt {
-                    return Err(Error::CorruptColumnFile(format!(
-                        "column file {} is missing beside nonempty columns \
-                         in partition {}",
-                        path.display(),
-                        self.path.display()
-                    )));
-                }
-                None
-            }
-            Err(e) => return Err(Error::Io(e)),
+                Err(e) => return Err(Error::Io(e)),
+            };
+            break v;
         };
         self.record_opened(&column.name.clone());
         let stored = cell.get_or_init(|| initialized);
         Ok(match stored {
-            Some(mmap) => Some(Arc::clone(mmap)),
+            Some(cell) => Some(Arc::clone(&cell.mmap)),
             None => None,
         })
     }
@@ -13267,149 +13538,175 @@ impl Partition {
         let blob_path = PathBuf::from(crate::types::var_blob_file_name(
             &offsets_path.to_string_lossy(),
         ));
-        let initialized: Option<VarPairMmap> = match fs::metadata(&offsets_path) {
-            Ok(ometa) => {
-                let olen = ometa.len();
-                if olen == 0 {
-                    None
-                } else {
-                    if !olen.is_multiple_of(8) {
-                        return Err(Error::CorruptColumnFile(format!(
-                            "{}: numeric-var offsets length {olen} is not a multiple of 8",
-                            offsets_path.display()
-                        )));
-                    }
-                    let blen = fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
-                    let file = File::open(&offsets_path)?;
-                    let mmap =
-                        unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
-                    let offsets: &[u64] = unsafe { Self::cast_slice(&mmap, &column.name)? };
-                    // offsets[0] must be 0 and the offsets must be
-                    // non-decreasing and within the blob (design §5.4).
-                    if offsets.first() != Some(&0) {
-                        return Err(Error::CorruptColumnFile(format!(
-                            "{}: numeric-var offsets[0] is not 0",
-                            offsets_path.display()
-                        )));
-                    }
-                    let mut prev = 0u64;
-                    for (i, &off) in offsets.iter().enumerate() {
-                        if off < prev || off > blen {
+        // #458: pin both mappings immediately after mapping them,
+        // before any validation byte is read through them; a pin
+        // conflict (in-place cut in flight below the mapped
+        // length) drops everything and retries fresh.
+        let mut attempts = 0u32;
+        let initialized: Option<VarPairMmap> = 'attempt: loop {
+            attempts += 1;
+            if attempts > 1000 {
+                return Err(Error::Io(std::io::Error::other(
+                    "numeric-var mapping kept racing a concurrent cut",
+                )));
+            }
+            let v: Option<VarPairMmap> = match fs::metadata(&offsets_path) {
+                Ok(ometa) => {
+                    let olen = ometa.len();
+                    if olen == 0 {
+                        None
+                    } else {
+                        if !olen.is_multiple_of(8) {
                             return Err(Error::CorruptColumnFile(format!(
-                                "{}: numeric-var offset[{i}]={off} invalid \
-                                 (previous {prev}, blob length {blen})",
+                                "{}: numeric-var offsets length {olen} is not a multiple of 8",
                                 offsets_path.display()
                             )));
                         }
-                        prev = off;
-                    }
-                    let blob_mmap = if blen == 0 {
-                        None
-                    } else {
-                        let blob_file = File::open(&blob_path)?;
-                        Some(Arc::new(
-                            unsafe { Mmap::map(&blob_file) }
-                                .map_err(|e| Error::Mmap(e.to_string()))?,
-                        ))
-                    };
-                    // A zero-length span is the only NULL encoding. Any
-                    // non-empty span must hold exactly one canonical
-                    // record (design §6.3): a torn write leaves a short
-                    // or malformed record here. Reject it now instead
-                    // of letting a decoder failure degrade to NULL —
-                    // otherwise corruption silently destroys values.
-                    if let Some(blob) = &blob_mmap {
-                        let bytes: &[u8] = blob;
-                        // Issue #280: text-var pairs get the
-                        // pair-level exact-literal-boundary walk
-                        // (one sequential pass collecting literal
-                        // boundaries in this same validation walk):
-                        // a dictionary reference that does not name
-                        // exactly one whole literal record — e.g.
-                        // an interior 0x01 byte of a literal — is
-                        // corruption on an unprotected file too, not
-                        // a silently truncated value. The dense
-                        // build below re-checks refs it resolves;
-                        // this gate is what refuses the file.
-                        if column.is_text_var_column() {
-                            if let Some(row) =
-                                crate::types::text_var_pair_first_bad_row(offsets, bytes)
-                            {
-                                let lo = offsets.get(row).copied().unwrap_or(0);
-                                let hi = offsets.get(row + 1).copied().unwrap_or(lo);
+                        let bmeta = fs::metadata(&blob_path).ok();
+                        let blen = bmeta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let file = File::open(&offsets_path)?;
+                        let mmap =
+                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+                        let offsets_pin =
+                            match try_pin_mapping(mapping_key(&ometa), mmap.len() as u64) {
+                                PinOutcome::Pinned(pin) => pin,
+                                PinOutcome::Conflict => continue 'attempt,
+                            };
+                        let offsets: &[u64] = unsafe { Self::cast_slice(&mmap, &column.name)? };
+                        // offsets[0] must be 0 and the offsets must be
+                        // non-decreasing and within the blob (design §5.4).
+                        if offsets.first() != Some(&0) {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: numeric-var offsets[0] is not 0",
+                                offsets_path.display()
+                            )));
+                        }
+                        let mut prev = 0u64;
+                        for (i, &off) in offsets.iter().enumerate() {
+                            if off < prev || off > blen {
                                 return Err(Error::CorruptColumnFile(format!(
-                                    "{}: var record for row {row} at {lo}..{hi} \
-                                     is torn or malformed (text-var reference does not \
-                                     point at an exact literal record)",
+                                    "{}: numeric-var offset[{i}]={off} invalid \
+                                 (previous {prev}, blob length {blen})",
                                     offsets_path.display()
                                 )));
                             }
+                            prev = off;
                         }
-                        for (i, w) in offsets.windows(2).enumerate() {
-                            let (lo, hi) = (w[0], w[1]);
-                            if lo == hi {
-                                continue; // NULL
+                        let (blob_mmap, blob_pin) = if blen == 0 {
+                            (None, dummy_pin())
+                        } else {
+                            let blob_file = File::open(&blob_path)?;
+                            let bmap = unsafe { Mmap::map(&blob_file) }
+                                .map_err(|e| Error::Mmap(e.to_string()))?;
+                            let bkey = bmeta.as_ref().map_or((0, 0), mapping_key);
+                            match try_pin_mapping(bkey, bmap.len() as u64) {
+                                PinOutcome::Pinned(pin) => (Some(Arc::new(bmap)), pin),
+                                PinOutcome::Conflict => continue 'attempt,
                             }
-                            let span = bytes.get(lo as usize..hi as usize).ok_or_else(|| {
-                                Error::CorruptColumnFile(format!(
+                        };
+                        // A zero-length span is the only NULL encoding. Any
+                        // non-empty span must hold exactly one canonical
+                        // record (design §6.3): a torn write leaves a short
+                        // or malformed record here. Reject it now instead
+                        // of letting a decoder failure degrade to NULL —
+                        // otherwise corruption silently destroys values.
+                        if let Some(blob) = &blob_mmap {
+                            let bytes: &[u8] = blob;
+                            // Issue #280: text-var pairs get the
+                            // pair-level exact-literal-boundary walk
+                            // (one sequential pass collecting literal
+                            // boundaries in this same validation walk):
+                            // a dictionary reference that does not name
+                            // exactly one whole literal record — e.g.
+                            // an interior 0x01 byte of a literal — is
+                            // corruption on an unprotected file too, not
+                            // a silently truncated value. The dense
+                            // build below re-checks refs it resolves;
+                            // this gate is what refuses the file.
+                            if column.is_text_var_column() {
+                                if let Some(row) =
+                                    crate::types::text_var_pair_first_bad_row(offsets, bytes)
+                                {
+                                    let lo = offsets.get(row).copied().unwrap_or(0);
+                                    let hi = offsets.get(row + 1).copied().unwrap_or(lo);
+                                    return Err(Error::CorruptColumnFile(format!(
+                                        "{}: var record for row {row} at {lo}..{hi} \
+                                     is torn or malformed (text-var reference does not \
+                                     point at an exact literal record)",
+                                        offsets_path.display()
+                                    )));
+                                }
+                            }
+                            for (i, w) in offsets.windows(2).enumerate() {
+                                let (lo, hi) = (w[0], w[1]);
+                                if lo == hi {
+                                    continue; // NULL
+                                }
+                                let span =
+                                    bytes.get(lo as usize..hi as usize).ok_or_else(|| {
+                                        Error::CorruptColumnFile(format!(
                                     "{}: numeric-var span {lo}..{hi} for row {i} exceeds blob",
                                     offsets_path.display()
                                 ))
-                            })?;
-                            let record_ok = if column.is_text_var_column() {
-                                crate::types::text_var_record_ok_at(span, bytes)
-                            } else {
-                                crate::decimal::Decimal::var_blob_record_len(span)
-                                    == Some(span.len())
-                            };
-                            if !record_ok {
-                                return Err(Error::CorruptColumnFile(format!(
-                                    "{}: var record for row {i} at {lo}..{hi} \
+                                    })?;
+                                let record_ok = if column.is_text_var_column() {
+                                    crate::types::text_var_record_ok_at(span, bytes)
+                                } else {
+                                    crate::decimal::Decimal::var_blob_record_len(span)
+                                        == Some(span.len())
+                                };
+                                if !record_ok {
+                                    return Err(Error::CorruptColumnFile(format!(
+                                        "{}: var record for row {i} at {lo}..{hi} \
                                      is torn or malformed",
-                                    offsets_path.display()
-                                )));
+                                        offsets_path.display()
+                                    )));
+                                }
                             }
                         }
+                        // Round 3 (#226): build the dense-id cache now
+                        // that every span validated, keyed by this
+                        // generation (`storage_dir`) and the file lengths
+                        // captured above (`olen`/`blen`). `None` past the
+                        // distinct cap (span kernels serve the column).
+                        let dense = if column.is_text_var_column() {
+                            let blob_bytes: &[u8] = blob_mmap.as_ref().map_or(&[], |b| &b[..]);
+                            crate::types::text_var_build_dense(offsets, blob_bytes).map(Arc::new)
+                        } else {
+                            None
+                        };
+                        Some(VarPairMmap {
+                            offsets: Arc::new(mmap),
+                            blob: blob_mmap,
+                            _offsets_pin: offsets_pin,
+                            _blob_pin: blob_pin,
+                            dense,
+                            storage_dir: self.storage_dir.clone(),
+                            offsets_len: olen,
+                            blob_len: blen,
+                        })
                     }
-                    // Round 3 (#226): build the dense-id cache now
-                    // that every span validated, keyed by this
-                    // generation (`storage_dir`) and the file lengths
-                    // captured above (`olen`/`blen`). `None` past the
-                    // distinct cap (span kernels serve the column).
-                    let dense = if column.is_text_var_column() {
-                        let blob_bytes: &[u8] = blob_mmap.as_ref().map_or(&[], |b| &b[..]);
-                        crate::types::text_var_build_dense(offsets, blob_bytes).map(Arc::new)
-                    } else {
-                        None
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let hint = *crate::lock(&self.row_count_hint);
+                    let missing_is_corrupt = match hint {
+                        Some(0) => false,
+                        Some(_) => true,
+                        None => self.partition_has_nonempty_column(),
                     };
-                    Some(VarPairMmap {
-                        offsets: Arc::new(mmap),
-                        blob: blob_mmap,
-                        dense,
-                        storage_dir: self.storage_dir.clone(),
-                        offsets_len: olen,
-                        blob_len: blen,
-                    })
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let hint = *crate::lock(&self.row_count_hint);
-                let missing_is_corrupt = match hint {
-                    Some(0) => false,
-                    Some(_) => true,
-                    None => self.partition_has_nonempty_column(),
-                };
-                if missing_is_corrupt {
-                    return Err(Error::CorruptColumnFile(format!(
-                        "numeric-var column file {} is missing beside nonempty \
+                    if missing_is_corrupt {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "numeric-var column file {} is missing beside nonempty \
                          columns in partition {}",
-                        offsets_path.display(),
-                        self.path.display()
-                    )));
+                            offsets_path.display(),
+                            self.path.display()
+                        )));
+                    }
+                    None
                 }
-                None
-            }
-            Err(e) => return Err(Error::Io(e)),
+                Err(e) => return Err(Error::Io(e)),
+            };
+            break v;
         };
         self.record_opened(&column.name);
         Ok(cell.get_or_init(|| initialized).clone())
@@ -13814,6 +14111,49 @@ mod tests {
         drop(off_file);
         expect_dense_none(&part, "template handle");
         expect_dense_none(&snap, "snapshot clone sharing the cell");
+    }
+
+    /// #458 registry protocol: the atomic check-and-mark, the
+    /// mapper-side conflict for a pin reaching past an in-flight
+    /// cut, and pin release on guard drop. Key is a fake inode no
+    /// real file maps (parallel tests cannot collide on it).
+    #[cfg(unix)]
+    #[test]
+    fn mapping_registry_pin_conflict_protocol() {
+        let key: MappingKey = (u64::MAX - 1, 424_242_423);
+        assert!(!mapping_pinned_beyond(key, 4096), "no pins yet");
+        assert!(
+            try_begin_in_place_cut(key, 4096),
+            "unpinned inode may begin an in-place cut"
+        );
+        assert!(
+            matches!(try_pin_mapping(key, 4160), PinOutcome::Conflict),
+            "pin reaching past the in-flight cut must conflict (mapper retries)"
+        );
+        let within = match try_pin_mapping(key, 4096) {
+            PinOutcome::Pinned(guard) => guard,
+            PinOutcome::Conflict => panic!("pin at exactly the cut length must be allowed"),
+        };
+        end_in_place_cut(key);
+        let beyond = match try_pin_mapping(key, 4160) {
+            PinOutcome::Pinned(guard) => guard,
+            PinOutcome::Conflict => panic!("pin after the cut cleared must be allowed"),
+        };
+        assert!(
+            mapping_pinned_beyond(key, 4096),
+            "long pin registered -> next cut must COW"
+        );
+        assert!(
+            !mapping_pinned_beyond(key, 4160),
+            "pin at exactly len does not reach past len"
+        );
+        drop(beyond);
+        assert!(
+            !mapping_pinned_beyond(key, 4096),
+            "dropping the long pin releases the inode"
+        );
+        drop(within);
+        println!("mapping_registry_pin_conflict_protocol N=1 conflict+release ok");
     }
 
     #[test]

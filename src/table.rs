@@ -5117,6 +5117,64 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// #458 speed shape: with no pinned snapshot and `nlink == 1`,
+    /// the cut is in-place (same inode, main's O(1) metadata cost)
+    /// — the registry fast path, not a prefix copy. Fails on any
+    /// always-COW implementation (inode changes); passes on main
+    /// (where every cut is in-place) by design: this guards the
+    /// fast path, the pinned tests above guard the slow path.
+    #[test]
+    fn cut420_unpinned_cut_in_place_keeps_inode() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, _part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        use std::os::unix::fs::MetadataExt as _;
+        let ts_path = storage.join("ts");
+        let ino_before = fs::metadata(&ts_path).expect("ts meta").ino();
+        table.truncate_partition_to(date, 512).expect("cut");
+        let ino_after = fs::metadata(&ts_path).expect("ts meta").ino();
+        assert_eq!(
+            ino_after, ino_before,
+            "unpinned singly-linked cut must stay in-place (#458 fast path)"
+        );
+        assert_eq!(
+            fs::metadata(&ts_path).expect("ts meta").len(),
+            4096,
+            "live ts cut to 512 rows"
+        );
+        let live = table.partition(date).expect("partition");
+        let got = live.timestamp_column("ts").expect("ts values");
+        assert_eq!(got.len(), 512);
+        assert_eq!(got[511], base_ts + 511);
+        println!("cut420_unpinned_cut_in_place_keeps_inode N=1 ino={ino_before} len=4096");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #458 counterpart: with a snapshot pinned past the new end,
+    /// the registry must force the COW path (inode changes) and
+    /// the pinned row stays intact. On the pre-fix tree the inode
+    /// is unchanged (in-place) — the assertion fails cleanly
+    /// before any pinned read can SIGBUS.
+    #[test]
+    fn cut420_pinned_cut_cow_replaces_inode() {
+        let _serial = writer_guard_test_serial();
+        let (table, root, _part_root, storage, base_ts) = cut420_setup520();
+        let date = date_at(0);
+        let snap = cut420_pin520(&table, date);
+        use std::os::unix::fs::MetadataExt as _;
+        let ts_path = storage.join("ts");
+        let ino_before = fs::metadata(&ts_path).expect("ts meta").ino();
+        table.truncate_partition_to(date, 512).expect("cut");
+        let ino_after = fs::metadata(&ts_path).expect("ts meta").ino();
+        assert_ne!(
+            ino_after, ino_before,
+            "pinned cut must take the COW path (registry saw the pin)"
+        );
+        cut420_assert_pinned(&snap, base_ts);
+        println!("cut420_pinned_cut_cow_replaces_inode N=1 ino {ino_before}->{ino_after}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// #287 round 3 (reviewer matrix N=4/N=5): complete segment
     /// files of a STALE other txid, or of MIXED txids, beside a torn
     /// live generation must be loud at BOTH truncate sites with the
