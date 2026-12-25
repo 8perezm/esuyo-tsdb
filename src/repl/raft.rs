@@ -10070,10 +10070,23 @@ mod tests {
         let runtime = start_raft_node(Arc::clone(&engine), state, rcfg)
             .await
             .expect("raft node starts");
+        // #453: release the hold on unwind too, so a failed assert
+        // cannot leave the single bg-seal worker parked for the
+        // next test. Sample `builds_before` BEFORE scheduling —
+        // after scheduling, the worker may already have counted
+        // this job's build, and the loop below would then wait for
+        // a second build that never comes.
+        struct HoldGuard;
+        impl Drop for HoldGuard {
+            fn drop(&mut self) {
+                crate::bg_seal::set_hold_stream_for_root(false, None);
+            }
+        }
+        let _hold_guard = HoldGuard;
+        let builds_before = crate::bg_seal::stats().builds;
         crate::bg_seal::set_hold_stream_for_root(true, Some(&bg_root));
         crate::bg_seal::schedule_handle_at(Arc::clone(&handle), date, true, 0, None, None)
             .expect("schedule bg seal");
-        let builds_before = crate::bg_seal::stats().builds;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while crate::bg_seal::stats().builds <= builds_before
             && std::time::Instant::now() < deadline
@@ -10180,10 +10193,23 @@ mod tests {
         let runtime = start_raft_node(Arc::clone(&engine), state, rcfg)
             .await
             .expect("raft node starts");
+        // #453: release the hold on unwind too, so a failed assert
+        // cannot leave the single bg-seal worker parked for the
+        // next test. Sample `builds_before` BEFORE scheduling —
+        // after scheduling, the worker may already have counted
+        // this job's build, and the loop below would then wait for
+        // a second build that never comes.
+        struct HoldGuard;
+        impl Drop for HoldGuard {
+            fn drop(&mut self) {
+                crate::bg_seal::set_hold_stream_for_root(false, None);
+            }
+        }
+        let _hold_guard = HoldGuard;
+        let builds_before = crate::bg_seal::stats().builds;
         crate::bg_seal::set_hold_stream_for_root(true, Some(&bg_root));
         crate::bg_seal::schedule_handle_at(Arc::clone(&handle), date, true, 0, None, None)
             .expect("schedule bg seal");
-        let builds_before = crate::bg_seal::stats().builds;
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while crate::bg_seal::stats().builds <= builds_before
             && std::time::Instant::now() < deadline

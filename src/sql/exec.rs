@@ -61179,6 +61179,12 @@ mod tests {
 
     #[test]
     fn delete_auto_seal_defers_during_scan_then_filters() {
+        // #453: the tail waits on the single bg-seal worker
+        // (`wait_all` below); take the hook-serialization lock first
+        // (no test takes DELETE_PAUSE_SERIAL then serial366_lock, so
+        // this order cannot deadlock) so no foreign pause/hold park
+        // can starve that wait past its timeout.
+        let _hook_serial = crate::bg_seal::serial366_lock();
         let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -61209,6 +61215,7 @@ mod tests {
             "INSERT INTO pause_autoseal_t VALUES ('2026-12-12 10:00:00', 'A', 9.0)",
         );
         let day_files = del_part_files(&root, "2026.12.11", "pause_autoseal_t");
+        eprintln!("EXP453 delete_auto_seal defer check N=1");
         assert!(
             !day_files.iter().any(|f| f.contains("parted")),
             "auto-seal deferred while DELETE open, found {day_files:?}"
