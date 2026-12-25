@@ -5656,7 +5656,7 @@ fn execute_delete(
     maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::{
-        current_layout_desc, deleted_bitmap_file_name, live_generation_name, write_deleted_bitmap,
+        current_layout_desc, deleted_bitmap_file_name, live_generation_name,
         DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState,
     };
 
@@ -6163,10 +6163,19 @@ fn execute_delete(
         return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
-    // §6.2 step 2: bitmap files durable before the marker.
+    // §6.2 step 2: stage the bitmap files (`.tmp` + fsync, durable
+    // before the marker) OUTSIDE the commit closure (#435 round 2,
+    // review #437: INSERTs have priority, so flush/sync/artifact
+    // work must not lengthen the commit_guard section). Only the
+    // rename -> pointer-flip window runs under the writer guards
+    // inside the closure (`publish_staged_deleted_bitmap`); see
+    // `gc_inert_overlay_artifacts` for why the sweep then cannot
+    // unlink a staged-but-not-yet-flipped artifact.
     for s in &staged {
         if let Some(bm) = &s.bitmap {
-            if let Err(e) = write_deleted_bitmap(&s.part_root, txid, bm.as_bytes()) {
+            if let Err(e) =
+                crate::partition::stage_deleted_bitmap(&s.part_root, txid, bm.as_bytes())
+            {
                 cleanup_delete_bitmaps(&staged, txid);
                 return Err(e);
             }
@@ -6189,6 +6198,20 @@ fn execute_delete(
         }
     }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
+
+    // Pre-resolve the staged partitions' writer-guard entries
+    // (sorted by part_root) OUTSIDE the commit closure: resolving
+    // canonicalizes paths, and that work must not lengthen the
+    // commit_guard section (#435 round 2 speed). The closure only
+    // locks the pre-resolved entries around rename + flips.
+    let mut guard_roots: Vec<std::path::PathBuf> =
+        staged.iter().map(|s| s.part_root.clone()).collect();
+    guard_roots.sort();
+    guard_roots.dedup();
+    let guard_entries: Vec<_> = guard_roots
+        .iter()
+        .map(|r| crate::partition::writer_guard_entry(r))
+        .collect();
 
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("DELETE requires a disk-backed engine".to_string()))?;
@@ -6275,21 +6298,52 @@ fn execute_delete(
         })?;
         delete_fault_after_marker(DELETE_FAULT_AFTER_JOURNAL, txid)?;
 
-        // Step 4: flip pointers (temp + fsync + rename + dir sync).
-        for (i, s) in staged.iter().enumerate() {
-            s.pointer.write_atomic(&s.part_root).map_err(|e| {
-                Error::OutcomeUnknown(format!(
-                    "DELETE tx {txid} committed but publishing tombstones for \
-                     partition {} failed ({e}); recovery will complete the \
-                     delete on next open",
-                    s.date
-                ))
-            })?;
-            if i + 1 < staged.len() {
-                delete_fault_after_marker(DELETE_FAULT_BETWEEN_FLIPS, txid)?;
+        // Step 4: rename staged bitmaps + flip pointers (temp +
+        // fsync + rename + dir sync), all inside the brief
+        // writer-guard window (#435 round 2): every staged
+        // partition's writer guard (sorted by part_root, after
+        // commit_guard per the documented order) is held from the
+        // bitmap renames until the flips complete, then dropped
+        // BEFORE the publish-gate hold below (writer_guard is
+        // innermost). The orphan sweep holds the same guard across
+        // its pointer read + unlink, so it can neither observe a
+        // renamed bitmap without its pointer nor unlink one
+        // between rename and flip; a staging `.tmp` it took earlier
+        // is re-staged from memory by `publish_staged_*`.
+        {
+            let _writer_guards: Vec<_> = guard_entries.iter().map(|e| e.mutex.lock()).collect();
+            for s in &staged {
+                if let Some(bm) = &s.bitmap {
+                    crate::partition::publish_staged_deleted_bitmap(
+                        &s.part_root,
+                        txid,
+                        bm.as_bytes(),
+                    )
+                    .map_err(|e| {
+                        Error::OutcomeUnknown(format!(
+                            "DELETE tx {txid} committed but publishing bitmap for \
+                                 partition {} failed ({e}); recovery will complete the \
+                                 delete on next open",
+                            s.date
+                        ))
+                    })?;
+                }
             }
+            for (i, s) in staged.iter().enumerate() {
+                s.pointer.write_atomic(&s.part_root).map_err(|e| {
+                    Error::OutcomeUnknown(format!(
+                        "DELETE tx {txid} committed but publishing tombstones for \
+                         partition {} failed ({e}); recovery will complete the \
+                         delete on next open",
+                        s.date
+                    ))
+                })?;
+                if i + 1 < staged.len() {
+                    delete_fault_after_marker(DELETE_FAULT_BETWEEN_FLIPS, txid)?;
+                }
+            }
+            delete_fault_after_marker(DELETE_FAULT_AFTER_FLIPS, txid)?;
         }
-        delete_fault_after_marker(DELETE_FAULT_AFTER_FLIPS, txid)?;
 
         // Step 5: publish all partitions under one gate hold.
         let targets: Vec<(Date, Arc<DeletedState>)> = staged
@@ -7217,6 +7271,8 @@ fn commit_delete_replicated(
             s.pointer.snapshot_end,
         )?;
     }
+    #[cfg(any(test, feature = "fault-inject"))]
+    crate::partition::run_post_presync_hook();
     commit_delete_chunked(
         engine,
         table,
@@ -8427,8 +8483,8 @@ fn execute_update(
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, encode_updated_patches, live_generation_name, updated_patch_file_name,
-        updated_patch_staging_name, write_updated_patch_file, UpdateJournalPartition,
-        UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+        updated_patch_staging_name, UpdateJournalPartition, UpdatedColumnPatch, UpdatedPointer,
+        UpdatedState,
     };
 
     let handle = engine.lookup_table(table)?;
@@ -9021,6 +9077,10 @@ fn execute_update(
         state: UpdatedState,
         part_root: std::path::PathBuf,
         prev_txid: Option<u64>,
+        // Encoded patch image (kept for re-staging inside the flip
+        // window if a concurrent sweep took the staging `.tmp`;
+        // #435 round 2).
+        bytes: Vec<u8>,
     }
     let mut staged_files: Vec<StagedFiles> = Vec::with_capacity(staged.len());
     let cleanup_files = |staged_files: &[StagedFiles], staged: &[StagedUpdate]| {
@@ -9062,7 +9122,10 @@ fn execute_update(
             }
         }
         let bytes = encode_updated_patches(&patches);
-        if let Err(e) = write_updated_patch_file(&s.part_root, txid, &bytes) {
+        // Stage the patch file (`.tmp` + fsync) outside the commit
+        // closure (#435 round 2, DELETE twin); only the rename ->
+        // flip window runs under the writer guards below.
+        if let Err(e) = crate::partition::stage_updated_patch_file(&s.part_root, txid, &bytes) {
             cleanup_files(&staged_files, &staged);
             return Err(e);
         }
@@ -9079,12 +9142,23 @@ fn execute_update(
             pointer,
             part_root: s.part_root.clone(),
             prev_txid: s.prev_txid,
+            bytes,
         });
     }
     if let Err(e) = update_fault_checkpoint(UPDATE_FAULT_AFTER_STAGING) {
         cleanup_files(&staged_files, &staged);
         return Err(e);
     }
+    // Pre-resolve writer-guard entries outside the commit closure
+    // (DELETE twin, #435 round 2 speed).
+    let mut guard_roots: Vec<std::path::PathBuf> =
+        staged_files.iter().map(|f| f.part_root.clone()).collect();
+    guard_roots.sort();
+    guard_roots.dedup();
+    let guard_entries: Vec<_> = guard_roots
+        .iter()
+        .map(|r| crate::partition::writer_guard_entry(r))
+        .collect();
 
     let root = engine_disk_root(engine)
         .ok_or_else(|| Error::Unsupported("UPDATE requires a disk-backed engine".to_string()))?;
@@ -9167,19 +9241,37 @@ fn execute_update(
             ))
         })?;
         update_fault_after_marker(UPDATE_FAULT_AFTER_JOURNAL, txid)?;
-        for (i, f) in staged_files.iter().enumerate() {
-            f.pointer.write_atomic(&f.part_root).map_err(|e| {
-                Error::OutcomeUnknown(format!(
-                    "UPDATE tx {txid} committed but publishing patches for \
-                     partition failed ({e}); recovery will complete the \
-                     update on next open"
-                ))
-            })?;
-            if i + 1 < staged_files.len() {
-                update_fault_after_marker(UPDATE_FAULT_BETWEEN_FLIPS, txid)?;
+        // Brief writer-guard window (#435 round 2, DELETE twin):
+        // rename staged patch files + flip pointers under every
+        // staged partition's writer guard (sorted part_root order,
+        // after commit_guard), dropped before the publish-gate
+        // hold below.
+        {
+            let _writer_guards: Vec<_> = guard_entries.iter().map(|e| e.mutex.lock()).collect();
+            for f in &staged_files {
+                crate::partition::publish_staged_updated_patch_file(&f.part_root, txid, &f.bytes)
+                    .map_err(|e| {
+                    Error::OutcomeUnknown(format!(
+                        "UPDATE tx {txid} committed but publishing patch file for \
+                             partition failed ({e}); recovery will complete the \
+                             update on next open"
+                    ))
+                })?;
             }
+            for (i, f) in staged_files.iter().enumerate() {
+                f.pointer.write_atomic(&f.part_root).map_err(|e| {
+                    Error::OutcomeUnknown(format!(
+                        "UPDATE tx {txid} committed but publishing patches for \
+                         partition failed ({e}); recovery will complete the \
+                         update on next open"
+                    ))
+                })?;
+                if i + 1 < staged_files.len() {
+                    update_fault_after_marker(UPDATE_FAULT_BETWEEN_FLIPS, txid)?;
+                }
+            }
+            update_fault_after_marker(UPDATE_FAULT_AFTER_FLIPS, txid)?;
         }
-        update_fault_after_marker(UPDATE_FAULT_AFTER_FLIPS, txid)?;
         let targets: Vec<(Date, Arc<UpdatedState>)> = staged_files
             .iter()
             .zip(staged.iter())
@@ -9910,6 +10002,8 @@ fn commit_update_replicated(
             s.snapshot_end as u64,
         )?;
     }
+    #[cfg(any(test, feature = "fault-inject"))]
+    crate::partition::run_post_presync_hook();
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let state = engine

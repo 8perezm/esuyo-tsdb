@@ -1,7 +1,8 @@
 //! #382 step 1 (advice-382): the leader DELETE/UPDATE column fsyncs
 //! run BEFORE `repl_write_lock` under the delete guard, recorded in
 //! an in-memory per-partition watermark; apply skips its own column
-//! sync when the watermark covers it. The watermark is memory-only
+//! fsyncs when the watermark covers it (the #388 verify and sidecar
+//! write stay at apply). The watermark is memory-only
 //! on purpose: pre-sync and apply run in the same leader process,
 //! and followers/replay/a restarted process find no entry and sync
 //! as before (see `ColsyncWatermark` in partition.rs).
@@ -405,4 +406,43 @@ fn presync_update_refuses_flipped_certified_byte_382() {
     // (No restore-retry assertion: see the DELETE twin — the
     // process-lifetime memoised sidecar verdict refuses in-process
     // on main too; clean retry is pinned at the presync layer.)
+}
+
+/// Second partition-sharing form of the exit test: the concurrent
+/// INSERT goes to the SAME partition the DELETE is syncing. Its
+/// append runs under `repl_write_lock` and takes the partition
+/// writer guard, so the pre-sync must not hold that guard across
+/// its fsyncs.
+#[test]
+fn presync_delay_does_not_block_same_partition_insert_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = leader_engine(dir.path());
+    seed(&engine, 2_000);
+
+    let eng = Arc::clone(&engine);
+    let deleter = std::thread::spawn(move || {
+        esuyo_tsdb::set_sync_live_delay_ms(10_000);
+        let r = eng.execute("DELETE FROM trades WHERE px < 500");
+        esuyo_tsdb::set_sync_live_delay_ms(0);
+        r
+    });
+    std::thread::sleep(Duration::from_millis(700));
+
+    let t0 = Instant::now();
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'NEW', 99999.0)")
+        .expect("concurrent insert");
+    let elapsed = t0.elapsed();
+    eprintln!(
+        "stall382: same-partition INSERT during 10s column-sync delay took {elapsed:?} (N=1)"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "same-partition INSERT blocked {elapsed:?} behind the DELETE column sync"
+    );
+
+    let del = deleter.join().expect("deleter thread");
+    del.expect("delete completes");
+    assert_eq!(count(&engine, "px < 500"), 0, "tombstones published");
+    assert_eq!(count(&engine, "sym = 'NEW'"), 1, "inserted row kept");
 }

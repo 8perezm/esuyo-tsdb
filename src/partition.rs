@@ -337,6 +337,23 @@ pub fn set_staging_sync_fault(on: bool) {
 thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SYNC_LIVE_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static POST_PRESYNC_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `hook` once on the calling thread, after the next replicated
+/// DELETE/UPDATE has finished its #382 pre-lock sync and before it
+/// logs or applies anything.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_post_presync_hook(hook: impl FnOnce() + 'static) {
+    POST_PRESYNC_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn run_post_presync_hook() {
+    if let Some(hook) = POST_PRESYNC_HOOK.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Arm/disarm a sleep at the entry of every live-column sync on the
@@ -1656,6 +1673,29 @@ pub(crate) fn write_deleted_bitmap(
     txid: u64,
     bytes: &[u8],
 ) -> Result<PathBuf> {
+    stage_deleted_bitmap(partition_root, txid, bytes)?;
+    rename_staged_deleted_bitmap(partition_root, txid)?;
+    Ok(partition_root.join(deleted_bitmap_file_name(txid)))
+}
+
+/// Write + fsync the staging bitmap `.del-<txid>.bm.tmp` (and sync
+/// the directory so the staging name itself is durable), WITHOUT
+/// renaming it to the final `.del-<txid>.bm`. Splitting staging from
+/// the rename lets publishers do the expensive write outside every
+/// lock (#435 review round 2: INSERTs have priority — the F7
+/// flush/sync and artifact writes must not lengthen the
+/// `commit_guard` section) and take the partition writer guard only
+/// for the brief rename → pointer-flip window
+/// ([`publish_staged_deleted_bitmap`]). A crash after staging but
+/// before the journal is an uncommitted orphan (recovery GCs it);
+/// a crash after the journal but before the rename is completed by
+/// roll-forward renaming the staged file (see
+/// `validate_delete_journal_bitmap`).
+pub(crate) fn stage_deleted_bitmap(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<PathBuf> {
     use std::io::Write;
     let staging = partition_root.join(deleted_bitmap_staging_name(txid));
     {
@@ -1663,11 +1703,55 @@ pub(crate) fn write_deleted_bitmap(
         f.write_all(bytes)?;
         f.sync_all()?;
     }
+    sync_dir(partition_root)?;
+    Ok(staging)
+}
+
+/// Rename a staged bitmap to its final name + dir sync (strict: a
+/// pointer must never outlive the bitmap it names). Callers hold the
+/// partition writer guard (see [`stage_deleted_bitmap`]).
+pub(crate) fn rename_staged_deleted_bitmap(partition_root: &Path, txid: u64) -> Result<()> {
+    let staging = partition_root.join(deleted_bitmap_staging_name(txid));
     let target = partition_root.join(deleted_bitmap_file_name(txid));
     fs::rename(&staging, &target)?;
-    // Strict: a pointer must never outlive the bitmap it names.
     sync_dir(partition_root)?;
-    Ok(target)
+    Ok(())
+}
+
+/// Publish a staged bitmap under the writer guard: rename the
+/// staging file if present, else (a concurrent sweep with
+/// `clean_temps` may have unlinked the staging file while the
+/// publisher worked outside the guard) re-stage from `bytes` and
+/// rename. The caller holds the writer guard across this call and
+/// the following pointer flip, so the sweep — which holds the same
+/// guard across its pointer read + unlink — can neither observe the
+/// final bitmap without its pointer nor delete it between the
+/// rename and the flip.
+pub(crate) fn publish_staged_deleted_bitmap(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    let staging = partition_root.join(deleted_bitmap_staging_name(txid));
+    let target = partition_root.join(deleted_bitmap_file_name(txid));
+    match fs::rename(&staging, &target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if target.is_file() {
+                Ok(())
+            } else {
+                stage_deleted_bitmap(partition_root, txid, bytes)?;
+                fs::rename(&staging, &target)?;
+                Ok(())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+    // No directory sync here: the caller flips the pointer next
+    // (`write_atomic` ends with a same-directory sync), which makes
+    // this rename durable in the same batch; a crash before that
+    // sync leaves the staged name (durable since staging synced
+    // the directory) for roll-forward to rename.
 }
 
 /// Read a whole bitmap file (task 3 recovery/seeding validates it
@@ -2408,6 +2492,38 @@ fn run_overlay_load_pause_hook(partition_root: &Path) {
     }
 }
 
+/// Test pause inside [`gc_inert_overlay_artifacts`], fired after the
+/// pointer reads and before the directory sweep, scoped to one
+/// partition root. Lets a test race a successor publish into exactly
+/// the window #435 describes (the sweep has fixed its keep-set from a
+/// pointer snapshot that a concurrent DELETE/UPDATE publish then
+/// supersedes).
+#[cfg(any(test, feature = "fault-inject"))]
+type OverlayGcPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static OVERLAY_GC_PAUSE_HOOK: Mutex<Option<OverlayGcPauseHook>> = Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: armed by tests
+pub fn set_overlay_gc_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *crate::lock(&OVERLAY_GC_PAUSE_HOOK) = Some((path, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_overlay_gc_pause_hook(partition_root: &Path) {
+    let hook = {
+        let mut slot = crate::lock(&OVERLAY_GC_PAUSE_HOOK);
+        match slot.as_ref() {
+            Some((p, _)) if p.as_path() == partition_root => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 pub(crate) fn load_deleted_state(
     partition_root: &Path,
     physical_rows: u64,
@@ -2538,7 +2654,21 @@ pub(crate) fn updated_patch_staging_name(txid: u64) -> String {
 
 /// Write a patch file durably for the pointer flip (staging `.tmp`,
 /// fsync, rename, dir fsync — all before the commit marker).
+#[allow(dead_code)] // test-seed helper now that publishers stage+rename in two steps
 pub(crate) fn write_updated_patch_file(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    stage_updated_patch_file(partition_root, txid, bytes)?;
+    rename_staged_updated_patch_file(partition_root, txid)?;
+    Ok(partition_root.join(updated_patch_file_name(txid)))
+}
+
+/// Write + fsync the staging patch `.upd-<txid>.bin.tmp` (+ dir
+/// sync), WITHOUT renaming it to the final `.upd-<txid>.bin`.
+/// UPDATE twin of [`stage_deleted_bitmap`] (#435 review round 2).
+pub(crate) fn stage_updated_patch_file(
     partition_root: &Path,
     txid: u64,
     bytes: &[u8],
@@ -2550,10 +2680,44 @@ pub(crate) fn write_updated_patch_file(
         f.write_all(bytes)?;
         f.sync_all()?;
     }
+    sync_dir(partition_root)?;
+    Ok(staging)
+}
+
+/// Rename a staged patch file to its final name + dir sync.
+/// Callers hold the partition writer guard.
+pub(crate) fn rename_staged_updated_patch_file(partition_root: &Path, txid: u64) -> Result<()> {
+    let staging = partition_root.join(updated_patch_staging_name(txid));
     let target = partition_root.join(updated_patch_file_name(txid));
     fs::rename(&staging, &target)?;
     sync_dir(partition_root)?;
-    Ok(target)
+    Ok(())
+}
+
+/// Publish a staged patch file under the writer guard (rename, or
+/// re-stage from `bytes` if a concurrent sweep took the staging
+/// file). UPDATE twin of [`publish_staged_deleted_bitmap`].
+pub(crate) fn publish_staged_updated_patch_file(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    let staging = partition_root.join(updated_patch_staging_name(txid));
+    let target = partition_root.join(updated_patch_file_name(txid));
+    match fs::rename(&staging, &target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if target.is_file() {
+                Ok(())
+            } else {
+                stage_updated_patch_file(partition_root, txid, bytes)?;
+                fs::rename(&staging, &target)?;
+                Ok(())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+    // No directory sync here (see `publish_staged_deleted_bitmap`).
 }
 
 /// Encode successor patches into the `.upd-<txid>.bin` image:
@@ -4451,23 +4615,27 @@ fn colsync_registry() -> &'static std::sync::Mutex<HashMap<PathBuf, ColsyncWater
     REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-/// #382 step 1: fsync every live column file of a partition and
-/// run the strict checksum-sidecar rewrite, then record the
-/// in-memory watermark (generation, writer-guard epoch, layout
-/// descriptor, covered row count, per-column lengths; see
-/// `ColsyncWatermark`). I.e. this performs
-/// [`sync_live_partition`]'s full work — moved earlier, under
-/// the table delete guard BEFORE `repl_write_lock` — so the
-/// apply can skip its own sync when [`live_partition_covered`]
-/// matches (followers and replay, which never pre-synced, sync
-/// as before) without losing the sync's #388
-/// verify-before-re-certify refusal or its synchronous sidecar
-/// (see the inline #397 merge-check note). A failed fsync,
-/// sidecar verify, or sidecar write returns before the
-/// watermark is written, so a failure never advances it. Lock:
-/// the partition writer guard (leaf, as in
-/// [`sync_live_partition`]); callers hold only the delete guard
-/// outside it.
+/// #382 step 1: fsync every live column file of a partition plus
+/// its directories, then record the in-memory watermark
+/// (generation, writer-guard epoch, layout descriptor, covered row
+/// count, per-column lengths; see `ColsyncWatermark`). Runs under
+/// the table delete guard BEFORE `repl_write_lock`, so the apply
+/// ([`sync_live_partition_presynced`]) has no column data left to
+/// flush while it holds that lock.
+///
+/// Deliberately NOT done here: the #388 verify and the checksum
+/// sidecar write. They stay at apply, immediately before the
+/// pointer publishes; done here, a byte corrupted between this call
+/// and the apply would be published unverified.
+///
+/// The writer guard is held only to open the files and sample
+/// epoch and lengths, never across an fsync: an INSERT into this
+/// partition appends under `repl_write_lock`, so waiting for the
+/// guard there would stall every INSERT. Sampling before the fsync
+/// is sound: the fsync covers at least the sampled lengths,
+/// appends only extend, and every non-append mutation bumps the
+/// epoch (see [`live_partition_covered`]). A failed fsync returns
+/// before the watermark is written.
 pub(crate) fn presync_live_partition(
     partition_root: &Path,
     schema: &[ColumnDef],
@@ -4483,64 +4651,48 @@ pub(crate) fn presync_live_partition(
         )));
     }
     let writer_guard = writer_guard_entry(partition_root);
-    let _writer_guard_lock = writer_guard.mutex.lock();
-    #[cfg(any(test, feature = "fault-inject"))]
-    sync_live_delay_hook();
-    let storage = resolve_storage_dir(partition_root);
-    // #382/#397 merge-check fix: the apply skips
-    // `sync_live_partition` when this watermark covers it, so the
-    // pre-sync must do that sync's FULL work here — fsyncs plus
-    // the strict sidecar rewrite — or two main behaviours are
-    // lost behind the skip: (1) the #388 verify-before-re-certify
-    // refusal of a DELETE/UPDATE over a flipped certified byte
-    // (the strict write refuses prefix mismatches/shrunk/missing
-    // recorded files BEFORE publishing a new sidecar, so the old
-    // sidecar — and the 1b manifest, untouched on this path —
-    // stay byte-identical and the leader aborts pre-marker,
-    // exactly as a refused apply sync does on main); (2) the
-    // synchronous `.checksums` sidecar the apply sync writes on
-    // every node — with 1b's deferred certification the leader
-    // would otherwise lag the follower's apply-time sidecar and
-    // leader/follower trees diverge (`raft_cluster`
-    // byte-identical compares). Doing the same work here keeps
-    // it under the delete guard BEFORE `repl_write_lock`, so
-    // pipelined INSERTs still do not park behind it; appends to
-    // THIS partition wait on the writer guard as they did for
-    // the fsyncs alone.
-    if storage.is_dir() {
+    let mut files = Vec::with_capacity(schema.len());
+    let mut lens = std::collections::HashMap::new();
+    let (storage, epoch) = {
+        let _writer_guard_lock = writer_guard.mutex.lock();
+        let storage = resolve_storage_dir(partition_root);
         for def in schema {
             let path = storage.join(&def.name);
+            let mut len = 0;
             if path.exists() {
                 let f = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(&path)
                     .map_err(|e| crate::error::io_path(e, &path))?;
-                f.sync_all().map_err(|e| crate::error::io_path(e, &path))?;
+                len = f
+                    .metadata()
+                    .map_err(|e| crate::error::io_path(e, &path))?
+                    .len();
+                files.push((f, path));
             }
+            lens.insert(def.name.clone(), len);
         }
+        (storage, writer_guard.epoch.load(Ordering::SeqCst))
+    };
+    #[cfg(any(test, feature = "fault-inject"))]
+    sync_live_delay_hook();
+    for (f, path) in &files {
+        f.sync_all().map_err(|e| crate::error::io_path(e, path))?;
     }
-    sync_dir(&storage)?;
-    sync_dir(partition_root)?;
-    // Strict sidecar rewrite (see above): verifies the previously
-    // certified prefix in the same streaming pass it certifies
-    // the current bytes, refusing corruption/shrinkage/missing
-    // recorded files with the old sidecar left untouched.
-    write_partition_checksums(&storage, schema)?;
-    // Record the just-fsynced lengths + writer epoch AFTER the
-    // syncs succeed: the watermark must only ever certify bytes
-    // that reached durable storage in this call (see
-    // `ColsyncWatermark` for why memory suffices).
-    let mut lens = std::collections::HashMap::new();
-    for def in schema {
-        let len = fs::metadata(storage.join(&def.name))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        lens.insert(def.name.clone(), len);
+    for dir in [storage.as_path(), partition_root] {
+        if let Err(e) = sync_dir(dir) {
+            // Removed by a publish or tier MOVE since the sample:
+            // record nothing, the apply syncs what is live then.
+            if !dir.exists() {
+                return Ok(());
+            }
+            return Err(e);
+        }
     }
     let watermark = ColsyncWatermark {
         gen_name: gen_name.to_string(),
-        epoch: writer_guard.epoch.load(Ordering::SeqCst),
+        epoch,
         layout: *layout,
         rows,
         lens,
@@ -4550,6 +4702,27 @@ pub(crate) fn presync_live_partition(
     let mut map = crate::lock(registry);
     map.insert(key, watermark);
     Ok(())
+}
+
+/// The DELETE/UPDATE apply form of [`sync_live_partition`]: when a
+/// pre-lock [`presync_live_partition`] covers this apply, skip only
+/// the column and directory fsyncs. The #388
+/// verify-before-re-certify and the sidecar write always run.
+/// Without coverage (follower, replay, any non-append change since
+/// the pre-sync) this is exactly [`sync_live_partition`].
+pub(crate) fn sync_live_partition_presynced(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    gen_name: &str,
+    layout: &LayoutDesc,
+    rows: u64,
+) -> Result<()> {
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
+    if !live_partition_covered(partition_root, schema, gen_name, layout, rows) {
+        return sync_live_partition(partition_root, schema);
+    }
+    write_partition_checksums(&resolve_storage_dir(partition_root), schema)
 }
 
 /// Whether a [`presync_live_partition`] watermark on this node
@@ -9117,6 +9290,17 @@ fn validate_delete_journal_bitmap(partition_root: &Path, pointer: &DeletedPointe
         return Ok(());
     }
     let path = pointer.bitmap_path(partition_root);
+    // #435 round 2: a crash after the journal fsync but before the
+    // publisher's rename (rename now runs in the brief writer-guard
+    // window before the flip) leaves the staged bitmap in place;
+    // complete the rename before validating, idempotently.
+    if !path.is_file()
+        && partition_root
+            .join(deleted_bitmap_staging_name(pointer.txid))
+            .is_file()
+    {
+        rename_staged_deleted_bitmap(partition_root, pointer.txid)?;
+    }
     let bytes = fs::read(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             deleted_corrupt(format!(
@@ -9523,6 +9707,15 @@ pub(crate) fn journal_parse_update(bytes: &[u8]) -> Vec<UpdateCommitRecord> {
 /// agree with the journal pointer) before roll-forward flips.
 fn validate_update_journal_patch(partition_root: &Path, pointer: &UpdatedPointer) -> Result<()> {
     let path = pointer.patch_path(partition_root);
+    // #435 round 2: complete a crash-interrupted staged rename
+    // (journal durable, rename not yet run) before validating.
+    if !path.is_file()
+        && partition_root
+            .join(updated_patch_staging_name(pointer.txid))
+            .is_file()
+    {
+        rename_staged_updated_patch_file(partition_root, pointer.txid)?;
+    }
     let bytes = fs::read(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             updated_corrupt(format!(
@@ -9719,7 +9912,36 @@ pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDe
 /// failure of a pointer leaves that overlay family untouched for
 /// recovery to report; `clean_temps` controls removal of staging
 /// `.tmp` files independently of pointer GC.
+///
+/// #435 lock contract (round 2 — INSERTs have priority, review
+/// #437): the whole sweep (pointer reads, keep-set, directory
+/// unlink) runs under the partition's writer guard
+/// ([`writer_guard_entry`], reentrant, so the seal/vacuum callers
+/// that already hold it are unaffected). Publishers do the
+/// expensive work — column flush/sync and artifact staging writes
+/// (`.tmp` + fsync) — OUTSIDE every lock, exactly as before this
+/// fix, and take the writer guard only for the brief
+/// artifact-rename → pointer-flip window
+/// ([`publish_staged_deleted_bitmap`] /
+/// [`publish_staged_updated_patch_file`] + `pointer.write_atomic`).
+/// Why the sweep then cannot delete a written-but-not-yet-flipped
+/// artifact: the final artifact name only appears at the rename,
+/// which runs under the writer guard, and the guard is held
+/// continuously until the pointer flip rename completes. The sweep
+/// holds the same guard across its pointer read and unlink, so it
+/// either runs entirely before the publisher's rename (the final
+/// name does not exist yet; a staging `.tmp` it may unlink is
+/// harmless — the publisher re-stages from its in-memory bytes
+/// under the guard) or entirely after the flip (its pointer read
+/// then names the new artifact and keeps it). Lock order (never
+/// inverted; see [`WriterGuardEntry`]): tier write guards / delete
+/// -> commit -> seal_publish -> publish_gate -> writers ->
+/// writer_guard. The writer guard is innermost and is released
+/// before the publish-gate hold; nothing under it may take any of
+/// those locks.
 pub(crate) fn gc_inert_overlay_artifacts(partition_root: &Path, clean_temps: bool) {
+    let _writer_entry = writer_guard_entry(partition_root);
+    let _writer_guard = _writer_entry.mutex.lock();
     let mut gc_deleted = true;
     let mut gc_updated = true;
     let mut keep_deleted: Option<u64> = None;
@@ -9798,6 +10020,8 @@ pub(crate) fn gc_inert_overlay_artifacts(partition_root: &Path, clean_temps: boo
         gc_updated = false;
     }
 
+    #[cfg(any(test, feature = "fault-inject"))]
+    run_overlay_gc_pause_hook(partition_root);
     let Ok(entries) = fs::read_dir(partition_root) else {
         if removed_any {
             sync_dir_best_effort(partition_root);
@@ -14828,6 +15052,270 @@ mod tests {
         assert!(!dir.path().join(".upd-77.bin").exists());
     }
 
+    // #435 regression tests (round 2 discipline). Publisher threads
+    // stage the artifact `.tmp` outside every lock, then hold the
+    // writer guard only across rename -> pointer flip — exactly
+    // like the patched production publishers. The sweep holds the
+    // same guard across its pointer read + unlink, so it can
+    // neither observe a renamed artifact without its pointer nor
+    // unlink one between rename and flip. On the pre-fix tree the
+    // sweep takes no guard, the publisher completes inside the
+    // window, and each test fails with a live pointer whose
+    // artifact was swept.
+    fn write_valid_live_updated(dir: &std::path::Path, txid: u64) {
+        let bytes = encode_updated_patches(&[]);
+        write_updated_patch_file(dir, txid, &bytes).expect("write patch");
+        let ptr = UpdatedPointer::from_patches(
+            txid,
+            live_generation_name(dir),
+            current_layout_desc(dir).expect("layout"),
+            0,
+            &[],
+            &bytes,
+        );
+        ptr.write_atomic(dir).expect("write pointer");
+    }
+
+    // The GC pause hook is a single process-wide slot, so the four
+    // race tests below must not run concurrently with each other
+    // (a parallel test would overwrite another's hook). Assertions
+    // are unchanged; this only serializes the interception point.
+    static GC_SWEEP_RACE_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn wait_flag(flag: &std::sync::atomic::AtomicBool, dur: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + dur;
+        while std::time::Instant::now() < deadline {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn gc_sweep_keeps_deleted_successor_published_after_pointer_read() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 80, 10, &[1]);
+        let root = dir.path().to_path_buf();
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_root = root.clone();
+        let hook_published = std::sync::Arc::clone(&published);
+        set_overlay_gc_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let done = std::sync::Arc::clone(&hook_published);
+                std::thread::spawn(move || {
+                    // Stage outside the guard, then rename + flip
+                    // under it (round-2 publisher discipline).
+                    let mut bm = DeletedBitmap::new(10);
+                    bm.set(1);
+                    bm.set(2);
+                    let bytes = bm.as_bytes().to_vec();
+                    stage_deleted_bitmap(&hook_root, 81, &bytes).expect("stage bm 81");
+                    let ptr = DeletedPointer::from_bitmap(
+                        81,
+                        live_generation_name(&hook_root),
+                        current_layout_desc(&hook_root).expect("layout"),
+                        &bm,
+                    );
+                    let entry = writer_guard_entry(&hook_root);
+                    let _g = entry.mutex.lock();
+                    publish_staged_deleted_bitmap(&hook_root, 81, &bytes).expect("publish bm 81");
+                    ptr.write_atomic(&hook_root).expect("flip pointer 81");
+                    let _ = fs::remove_file(hook_root.join(deleted_bitmap_file_name(80)));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                // Pre-fix: the publisher finishes inside the window.
+                // Fixed: it blocks on the writer guard the sweep
+                // holds, so this wait simply times out.
+                let _ = wait_flag(&hook_published, std::time::Duration::from_secs(2));
+            }),
+        );
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(
+            wait_flag(&published, std::time::Duration::from_secs(5)),
+            "publisher thread never published"
+        );
+        assert!(
+            dir.path().join(deleted_bitmap_file_name(81)).exists(),
+            "sweep unlinked the successor bitmap (#435)"
+        );
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 81);
+    }
+
+    #[test]
+    fn gc_sweep_keeps_updated_successor_published_after_pointer_read() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_valid_live_updated(dir.path(), 90);
+        let root = dir.path().to_path_buf();
+        let published = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_root = root.clone();
+        let hook_published = std::sync::Arc::clone(&published);
+        set_overlay_gc_pause_hook(
+            root.clone(),
+            Box::new(move || {
+                let done = std::sync::Arc::clone(&hook_published);
+                std::thread::spawn(move || {
+                    let bytes = encode_updated_patches(&[]);
+                    stage_updated_patch_file(&hook_root, 91, &bytes).expect("stage patch 91");
+                    let ptr = UpdatedPointer::from_patches(
+                        91,
+                        live_generation_name(&hook_root),
+                        current_layout_desc(&hook_root).expect("layout"),
+                        0,
+                        &[],
+                        &bytes,
+                    );
+                    let entry = writer_guard_entry(&hook_root);
+                    let _g = entry.mutex.lock();
+                    publish_staged_updated_patch_file(&hook_root, 91, &bytes)
+                        .expect("publish patch 91");
+                    ptr.write_atomic(&hook_root).expect("flip pointer 91");
+                    let _ = fs::remove_file(hook_root.join(updated_patch_file_name(90)));
+                    done.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                let _ = wait_flag(&hook_published, std::time::Duration::from_secs(2));
+            }),
+        );
+        gc_inert_overlay_artifacts(dir.path(), true);
+        assert!(
+            wait_flag(&published, std::time::Duration::from_secs(5)),
+            "publisher thread never published"
+        );
+        assert!(
+            dir.path().join(updated_patch_file_name(91)).exists(),
+            "sweep unlinked the successor patch (#435)"
+        );
+        let state = load_updated_state(dir.path(), 10, &schema())
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 91);
+    }
+
+    #[test]
+    fn gc_sweep_keeps_deleted_artifact_written_before_pointer_flip() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_tombstone(dir.path(), 80, 10, &[1]);
+        let root = dir.path().to_path_buf();
+        let artifact_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flipped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_root = root.clone();
+        let pub_written = std::sync::Arc::clone(&artifact_written);
+        let pub_release = std::sync::Arc::clone(&release);
+        let pub_flipped = std::sync::Arc::clone(&flipped);
+        let publisher = std::thread::spawn(move || {
+            // Stage outside the guard, then rename under it and
+            // pause before the flip: the exact window a lock-free
+            // sweep would unlink .del-81.bm in.
+            let bytes = fs::read(pub_root.join(deleted_bitmap_file_name(80))).expect("read bm");
+            stage_deleted_bitmap(&pub_root, 81, &bytes).expect("stage bm 81");
+            let entry = writer_guard_entry(&pub_root);
+            let _g = entry.mutex.lock();
+            rename_staged_deleted_bitmap(&pub_root, 81).expect("rename bm 81");
+            pub_written.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(wait_flag(&pub_release, std::time::Duration::from_secs(30)));
+            let mut ptr = DeletedPointer::read_from(&pub_root)
+                .expect("read ptr")
+                .expect("ptr");
+            ptr.txid = 81;
+            ptr.write_atomic(&pub_root).expect("flip pointer");
+            pub_flipped.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(
+            wait_flag(&artifact_written, std::time::Duration::from_secs(5)),
+            "publisher never wrote the artifact"
+        );
+        let gc_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gc_root = root.clone();
+        let gc_flag = std::sync::Arc::clone(&gc_done);
+        let gc_thread = std::thread::spawn(move || {
+            gc_inert_overlay_artifacts(&gc_root, true);
+            gc_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        // Fixed: the sweep blocks on the writer guard until the
+        // publisher flips. Pre-fix: it completes and unlinks the
+        // staged artifact inside the window.
+        let sweep_blocked = !wait_flag(&gc_done, std::time::Duration::from_secs(2));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher.join().expect("publisher panicked");
+        gc_thread.join().expect("gc panicked");
+        assert!(flipped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            dir.path().join(deleted_bitmap_file_name(81)).exists(),
+            "sweep unlinked staged artifact before its flip (#435); sweep_blocked={sweep_blocked}"
+        );
+        let state = load_deleted_state(dir.path(), 10)
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 81);
+    }
+
+    #[test]
+    fn gc_sweep_keeps_updated_artifact_written_before_pointer_flip() {
+        let _serial = crate::lock(&GC_SWEEP_RACE_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_partition_rows(dir.path(), 10);
+        write_valid_live_updated(dir.path(), 90);
+        let root = dir.path().to_path_buf();
+        let artifact_written = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pub_root = root.clone();
+        let pub_written = std::sync::Arc::clone(&artifact_written);
+        let pub_release = std::sync::Arc::clone(&release);
+        let publisher = std::thread::spawn(move || {
+            let bytes = fs::read(pub_root.join(updated_patch_file_name(90))).expect("read patch");
+            stage_updated_patch_file(&pub_root, 91, &bytes).expect("stage patch 91");
+            let entry = writer_guard_entry(&pub_root);
+            let _g = entry.mutex.lock();
+            rename_staged_updated_patch_file(&pub_root, 91).expect("rename patch 91");
+            pub_written.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(wait_flag(&pub_release, std::time::Duration::from_secs(30)));
+            let ptr = UpdatedPointer::from_patches(
+                91,
+                live_generation_name(&pub_root),
+                current_layout_desc(&pub_root).expect("layout"),
+                0,
+                &[],
+                &bytes,
+            );
+            ptr.write_atomic(&pub_root).expect("flip pointer");
+        });
+        assert!(
+            wait_flag(&artifact_written, std::time::Duration::from_secs(5)),
+            "publisher never wrote the artifact"
+        );
+        let gc_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gc_root = root.clone();
+        let gc_flag = std::sync::Arc::clone(&gc_done);
+        let gc_thread = std::thread::spawn(move || {
+            gc_inert_overlay_artifacts(&gc_root, true);
+            gc_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let sweep_blocked = !wait_flag(&gc_done, std::time::Duration::from_secs(2));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        publisher.join().expect("publisher panicked");
+        gc_thread.join().expect("gc panicked");
+        assert!(
+            dir.path().join(updated_patch_file_name(91)).exists(),
+            "sweep unlinked staged patch before its flip (#435); sweep_blocked={sweep_blocked}"
+        );
+        let state = load_updated_state(dir.path(), 10, &schema())
+            .expect("load successor")
+            .expect("successor state");
+        assert_eq!(state.txid, 91);
+    }
+
     fn write_delete_journal(
         root: &std::path::Path,
         txid: u64,
@@ -15896,14 +16384,13 @@ mod tests {
         );
     }
 
-    /// #382/#397 merge-check (sidecar alone, no manifest involved):
-    /// a flipped certified byte must make the pre-sync refuse —
-    /// the apply-time skip of `sync_live_partition` must not
-    /// bypass main's #388 verify-before-re-certify refusal. The
-    /// sidecar stays byte-identical and no watermark is recorded;
+    /// #382 (sidecar alone, no manifest involved): a certified byte
+    /// flipped before or after the pre-sync must make the apply-time
+    /// sync refuse even though the watermark covers it (main's #388
+    /// verify-before-re-certify). The sidecar stays byte-identical;
     /// restoring the byte lets a retry certify cleanly.
     #[test]
-    fn presync_refuses_flipped_certified_byte_and_leaves_sidecar_382() {
+    fn presynced_apply_refuses_flipped_certified_byte_382() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("2026.12.11").join("t");
         let part = write_raw_partition(&root);
@@ -15911,29 +16398,32 @@ mod tests {
         let layout = LayoutDesc::default();
         write_partition_checksums(&part, &schema).expect("seed sidecar");
         let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read seed sidecar");
-        flip_file_byte(&part.join("px"), 0);
-        let err = presync_live_partition(&part, &schema, "-", &layout, 2)
-            .expect_err("presync must refuse over a flipped certified byte");
-        assert!(
-            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
-            "refusal must be the #388 prefix-CRC mismatch, got {err:?}"
-        );
-        assert_eq!(
-            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after"),
-            sidecar_before,
-            "refused presync leaves the sidecar untouched"
-        );
-        assert!(
-            !live_partition_covered(&part, &schema, "-", &layout, 2),
-            "refused presync records no covering watermark"
-        );
-        // Restoring the byte (flip it back) lets the retry certify.
-        flip_file_byte(&part.join("px"), 0);
-        presync_live_partition(&part, &schema, "-", &layout, 2).expect("clean retry presync");
-        assert!(
-            live_partition_covered(&part, &schema, "-", &layout, 2),
-            "clean retry covers again"
-        );
+        for flip_before_presync in [true, false] {
+            if flip_before_presync {
+                flip_file_byte(&part.join("px"), 0);
+            }
+            presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+            if !flip_before_presync {
+                flip_file_byte(&part.join("px"), 0);
+            }
+            assert!(
+                live_partition_covered(&part, &schema, "-", &layout, 2),
+                "the refusal must not depend on losing coverage"
+            );
+            let err = sync_live_partition_presynced(&part, &schema, "-", &layout, 2)
+                .expect_err("apply must refuse over a flipped certified byte");
+            assert!(
+                matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+                "refusal must be the #388 prefix-CRC mismatch, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after"),
+                sidecar_before,
+                "refused apply leaves the sidecar untouched"
+            );
+            flip_file_byte(&part.join("px"), 0);
+            sync_live_partition_presynced(&part, &schema, "-", &layout, 2).expect("clean retry");
+        }
     }
 
     /// #388: a checkpoint must NOT re-certify already-certified
