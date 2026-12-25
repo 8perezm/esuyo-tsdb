@@ -1532,28 +1532,26 @@ impl Engine {
             // overlap with already-applied column data idempotent).
             return Ok(());
         }
-        // Restored-backup / snapshot-installed shape (manual mode):
-        // the tree is complete through the snapshot base
-        // (`applied_seq == snap_base_seq`) but the WAL directory is
-        // empty — restore ships no WAL, and a snapshot install's
-        // `reset_to` is in-memory only, so a reopened WAL starts at
-        // seq 1 while the leader's tail starts at `applied + 1`.
-        // Every tail record then fails `append_at` as a gap
-        // ("expected seq 1, got {applied+1}") and the node wedges
-        // at the base seq forever (round-3 review:
-        // `follower-backup-into-new-follower-converges`,
-        // `restore-onto-live-cluster-node`, both frozen with
-        // `wal_last_seq=0`). Raft mode handles the same shape in
-        // `seed_backup_log_base`; here, reset the empty WAL's floor
-        // to the snapshot base so the next append is `applied + 1`.
-        // The shape is exact: empty WAL, positive base, base ==
-        // applied. A node with retained records, or whose applied
-        // watermark has moved past its base, is untouched.
+        // Restored-backup shape (manual mode): the tree is complete
+        // through the snapshot base (`applied_seq == snap_base_seq`)
+        // but the WAL directory is empty — restore ships no WAL.
+        // #405 step 2: a snapshot install's `reset_to` is durable in
+        // the BASE header now, so the installed shape needs no
+        // repair and is never touched here (the guard below keys on
+        // the header base differing). What remains is only the
+        // restored-tree shape, whose WAL floor this sets to the
+        // snapshot base so the next append is `applied + 1`; step
+        // 405-3 makes restore write the BASE header itself and
+        // deletes this branch. The shape is exact: empty WAL,
+        // positive base, base == applied, header not already there.
         if let Some(wal) = state.wal() {
             if wal.last_seq() == 0 {
-                if let Some((base_seq, _, _)) = state.snapshot_base() {
-                    if base_seq > 0 && base_seq == state.applied_seq() {
-                        wal.reset_to(base_seq)?;
+                if let Some((base_seq, base_term, _)) = state.snapshot_base() {
+                    if base_seq > 0
+                        && base_seq == state.applied_seq()
+                        && wal.wal_base().0 != base_seq
+                    {
+                        wal.reset_to(base_seq, base_term, 0)?;
                     }
                 }
             }

@@ -1950,7 +1950,14 @@ pub fn install_snapshot(
     let reopened = (|| -> Result<()> {
         state.set_term(manifest.term)?;
         let wal = Wal::open(state.wal_dir(), state.config().wal_config())?;
-        wal.reset_to(manifest.seq)?;
+        // #405 step 2: the reset is durable (BASE header), with the
+        // base identity from the manifest (`base_leader` is `None`
+        // only for manual-mode packages, where leader 0 is correct).
+        wal.reset_to(
+            manifest.seq,
+            manifest.term,
+            manifest.base_leader.unwrap_or(0),
+        )?;
         state.attach_wal(wal);
         engine.reopen_after_snapshot_swap()
     })();
