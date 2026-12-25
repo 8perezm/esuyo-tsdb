@@ -1,4 +1,5 @@
-//! A SEAL racing a DELETE makes the DELETE retryable; it never removes
+//! A SEAL racing a DELETE is retried internally (#465): the DELETE
+//! succeeds exactly once against the new layout and never removes
 //! other rows.
 
 #![cfg(feature = "server")]
@@ -50,7 +51,7 @@ fn count(engine: &Engine) -> i64 {
 }
 
 #[test]
-fn seal_during_delete_scan_reports_corruption_instead_of_retryable_abort() {
+fn seal_during_delete_scan_retries_internally_and_removes_only_intended_rows() {
     let _serial = DELETE_PAUSE_SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, _state) = open(dir.path());
@@ -78,22 +79,29 @@ fn seal_during_delete_scan_reports_corruption_instead_of_retryable_abort() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    // The seal wins: it permutes the partition and must make the in-flight
-    // DELETE abort cleanly (40001), leaving its rows alone.
+    // The seal permutes the partition under the paused DELETE (#465):
+    // the server must retry the DELETE internally against the new
+    // layout, applying it exactly once to its intended rows.
     engine
         .execute("SEAL TABLE t FOR DATE '2026-12-11'")
         .expect("seal");
     release_delete_pause();
     let result = delete.join().expect("delete thread");
 
-    assert!(
-        matches!(result, Err(Error::SchemaChanged(_))),
-        "seal during DELETE must abort the DELETE with SchemaChanged, got {result:?}"
-    );
+    match result {
+        Ok(QueryResult::Command { tag, rows_affected }) => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(
+                rows_affected, 4,
+                "exactly the four A rows, once (N=8 seeded)"
+            );
+        }
+        other => panic!("seal during DELETE must succeed internally, got {other:?}"),
+    }
     assert_eq!(
         count(&engine),
-        8,
-        "a discarded DELETE must not remove any rows"
+        4,
+        "only the seal-targeted DELETE's rows are gone"
     );
 }
 

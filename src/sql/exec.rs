@@ -5649,7 +5649,112 @@ fn scan_staged_delete_partition(
     }))
 }
 
+/// #465: how many times a disk UPDATE/DELETE that lost a layout race
+/// (seal/compress/vacuum/tier-move publish landed between its snapshot
+/// and its commit recheck) is re-run inside the server before the
+/// retryable `SchemaChanged` is allowed to surface. Every such fence
+/// fires BEFORE the statement's marker (standalone journal / WAL
+/// record), so a re-run re-snapshots the new layout and applies the
+/// statement exactly once — the client never sees the race for
+/// routine maintenance. The bound keeps pathological layout churn
+/// finite.
+const LAYOUT_RACE_MAX_RETRIES: u32 = 16;
+
+/// True for the pre-marker layout-fence `SchemaChanged` messages
+/// raised by the UPDATE/DELETE scan, RETURNING capture and commit
+/// rechecks (and the replicated apply fence that truncates the
+/// raced record and reports `... layout mismatch; retry ...`).
+fn schema_changed_is_layout_race(msg: &str) -> bool {
+    msg.contains("changed layout during UPDATE")
+        || msg.contains("changed layout during DELETE")
+        || msg.contains("changed layout during captured")
+        || msg.contains("layout mismatch")
+        || msg.contains("changed during UPDATE; retry")
+        || msg.contains("changed during DELETE; retry")
+}
+
+/// Identity captured before the first attempt of an UPDATE/DELETE:
+/// the table handle plus the logical-schema coordinates a layout-only
+/// maintenance publish (seal/compress/vacuum/tier move) does NOT
+/// change. A retry is only sound while all four still match — a real
+/// ALTER (schema version/columns), RENAME/DROP (handle retired or
+/// replaced) or TRUNCATE (layout generation bump) keeps the original
+/// retryable error client-visible, as before #465.
+type LayoutRaceIdentity = (Arc<TableHandle>, u64, u64, Vec<ColumnDef>);
+
+fn layout_race_identity(engine: &crate::Engine, table: &str) -> Option<LayoutRaceIdentity> {
+    engine.lookup_table(table).ok().map(|h| {
+        (
+            Arc::clone(&h),
+            h.schema_version(),
+            h.layout_generation(),
+            h.schema().to_vec(),
+        )
+    })
+}
+
+fn layout_race_schema_unchanged(
+    engine: &crate::Engine,
+    table: &str,
+    before: &Option<LayoutRaceIdentity>,
+) -> bool {
+    let Some((handle, schema_version, layout_generation, schema)) = before else {
+        return false;
+    };
+    engine.lookup_table(table).is_ok_and(|fresh| {
+        Arc::ptr_eq(&fresh, handle)
+            && !fresh.is_retired()
+            && fresh.schema_version() == *schema_version
+            && fresh.layout_generation() == *layout_generation
+            && fresh.schema() == schema.as_slice()
+    })
+}
+
 fn execute_delete(
+    engine: &crate::Engine,
+    table: &str,
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    returning: &[ProjectionItem],
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+    maintain_pk_index: bool,
+) -> Result<QueryResult> {
+    let before = layout_race_identity(engine, table);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let stats_before = stats.clone();
+        match execute_delete_once(
+            engine,
+            table,
+            where_expr,
+            referenced_cols,
+            returning,
+            dict,
+            now_ns,
+            stats,
+            maintain_pk_index,
+        ) {
+            Err(Error::SchemaChanged(ref msg))
+                if attempt <= LAYOUT_RACE_MAX_RETRIES
+                    && schema_changed_is_layout_race(msg)
+                    && layout_race_schema_unchanged(engine, table, &before) =>
+            {
+                *stats = stats_before;
+                if let Some(token) = stats.cancel_token.as_deref() {
+                    check_token(Some(token))?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt.min(8))));
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn execute_delete_once(
     engine: &crate::Engine,
     table: &str,
     where_expr: Option<&Expr>,
@@ -8475,6 +8580,56 @@ fn unique_index_defs(engine: &crate::Engine, table: &str) -> Vec<super::indexes:
 }
 
 fn execute_update(
+    engine: &crate::Engine,
+    table: &str,
+    assignments: &[(usize, Expr)],
+    where_expr: Option<&Expr>,
+    referenced_cols: &BTreeSet<usize>,
+    returning: &[ProjectionItem],
+    dict: &Arc<SymSnapshot>,
+    now_ns: i64,
+    stats: &mut ExecStats,
+    batch: Option<&BatchConflictUpdate>,
+) -> Result<QueryResult> {
+    // #465 twin of `execute_delete`: a layout-only maintenance publish
+    // racing the scan/commit recheck is retried internally against the
+    // new layout (see `LAYOUT_RACE_MAX_RETRIES`); a real schema change
+    // keeps the retryable error client-visible.
+    let before = layout_race_identity(engine, table);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let stats_before = stats.clone();
+        match execute_update_once(
+            engine,
+            table,
+            assignments,
+            where_expr,
+            referenced_cols,
+            returning,
+            dict,
+            now_ns,
+            stats,
+            batch,
+        ) {
+            Err(Error::SchemaChanged(ref msg))
+                if attempt <= LAYOUT_RACE_MAX_RETRIES
+                    && schema_changed_is_layout_race(msg)
+                    && layout_race_schema_unchanged(engine, table, &before) =>
+            {
+                *stats = stats_before;
+                if let Some(token) = stats.cancel_token.as_deref() {
+                    check_token(Some(token))?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt.min(8))));
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn execute_update_once(
     engine: &crate::Engine,
     table: &str,
     assignments: &[(usize, Expr)],
