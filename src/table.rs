@@ -3324,16 +3324,13 @@ impl Table {
         Ok((root, self.schema.clone()))
     }
 
-    /// `(source_desc, expected_desc)` for a replicated vacuum of
-    /// `date` (leader prediction; equal descs = nothing to log).
-    pub(crate) fn vacuum_source_desc(
+    /// Log-position fence for a replicated vacuum of `date`
+    /// (#404 F1: source layout + overlay identities, no predicted
+    /// post-state; `None` = nothing reclaimable, log nothing).
+    pub(crate) fn vacuum_record_fence(
         &self,
         date: Date,
-    ) -> Result<(
-        crate::partition::LayoutDesc,
-        crate::partition::LayoutDesc,
-        usize,
-    )> {
+    ) -> Result<Option<crate::vacuum::VacuumRecordFence>> {
         // Fence the by-path descriptor read (#250).
         let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date)?;
@@ -3344,7 +3341,7 @@ impl Table {
                 self.name
             )));
         }
-        crate::vacuum::predict_vacuum_desc(&root, &self.schema)
+        crate::vacuum::vacuum_record_fence(&root, &self.schema)
     }
 
     /// Synchronously vacuum `date`: build lock-free, publish under

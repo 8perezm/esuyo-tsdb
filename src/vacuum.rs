@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::partition::{
-    current_layout_desc, deleted_bitmap_file_name, flip_current, is_generation_name,
+    crc32c_fast, current_layout_desc, deleted_bitmap_file_name, flip_current, is_generation_name,
     live_generation_name, live_partition_rows, load_deleted_state, load_updated_state,
     next_generation_name, resolve_storage_dir, sync_dir, updated_patch_file_name, CompressionPlan,
     DeletedState, LayoutDesc, UpdatedState, DELETED_POINTER_FILE, UPDATED_POINTER_FILE,
@@ -80,6 +80,123 @@ pub(crate) struct VacuumFence {
     /// instead of being silently dropped by the flip.
     pub updated: Option<Arc<UpdatedState>>,
     pub schema_version: u64,
+}
+
+/// Log-position identity of one replicated vacuum (#404 F1): the
+/// source layout plus the tombstone/UPDATE overlay identities the
+/// survivor rewrite is computed against. Both overlay ids come from
+/// earlier log records (the DELETE/UPDATE commits that published
+/// the states), so they are identical on every node and cheap to
+/// read — deriving a predicted post-vacuum descriptor instead
+/// rewrote every survivor column (decode + re-encode when
+/// compressed) on the leader under the write gate and again inside
+/// apply on every follower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VacuumRecordFence {
+    pub source_desc: LayoutDesc,
+    pub deleted_txid: Option<u64>,
+    pub deleted_count: u64,
+    pub updated_txid: Option<u64>,
+    /// CRC-32C over the tombstone bitmap bytes (the value stored in
+    /// the `.deleted` pointer; 0 in whole mode / when absent).
+    pub deleted_crc32c: u64,
+    /// Patch-file CRC-32C stored in the `.updated` pointer (0 absent).
+    pub updated_crc32c: u64,
+    /// Post-vacuum parted identity derived from stored offsets +
+    /// bitmap (0/0 when no parted index survives: plain raw,
+    /// unclustered compressed, or a cluster-column bake).
+    pub post_body_rows: u64,
+    pub post_parted_crc: u32,
+}
+
+/// Tombstoned rows in `[lo, hi)` by 64-row word windows — one pass
+/// over the bitmap range, never a per-slice prefix popcount.
+fn deleted_in_range(d: &DeletedState, lo: usize, hi: usize) -> usize {
+    let mut count = 0usize;
+    let mut start = lo;
+    while start < hi {
+        let take = (hi - start).min(64);
+        let mask = if take >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << take) - 1
+        };
+        count += (d.deleted_word(start) & mask).count_ones() as usize;
+        start += take;
+    }
+    count
+}
+
+/// The [`VacuumRecordFence`] for `root` when there is reclaimable
+/// work (tombstones below the live row count, or a live UPDATE
+/// overlay to bake); `None` when a vacuum would be a no-op and the
+/// leader must log nothing. Reads the layout descriptor and the
+/// overlay pointer states only — never a column byte.
+pub(crate) fn vacuum_record_fence(
+    root: &Path,
+    schema: &[ColumnDef],
+) -> Result<Option<VacuumRecordFence>> {
+    let rows = live_partition_rows(root, schema);
+    let source_desc = current_layout_desc(root)?;
+    let deleted = load_deleted_state(root, rows as u64)?;
+    let updated = load_updated_state(root, rows as u64, schema)?;
+    let below = deleted.as_ref().map_or(0, |d| d.deleted_below(rows));
+    if below == 0 && updated.is_none() {
+        return Ok(None);
+    }
+    // Stored pointer CRCs (#456): the bitmap CRC is the value the
+    // `.deleted` pointer stores over exactly these bitmap bytes
+    // (whole mode stores 0 over empty bytes); the patch CRC is the
+    // `.updated` pointer's file CRC carried on the loaded state.
+    let deleted_crc32c = deleted
+        .as_ref()
+        .map_or(0, |d| crc32c_fast(&d.bitmap) as u64);
+    let updated_crc32c = updated.as_ref().map_or(0, |u| u.file_crc32c as u64);
+    // Post-vacuum parted identity from stored metadata only: mirror
+    // the build's offsets derivation (survivor_perm) but touch no
+    // column byte — one word-window pass over the bitmap slices.
+    // A bake patching the cluster column drops the parted index in
+    // the build, so it predicts 0/0 here too.
+    let (post_body_rows, post_parted_crc) = if cluster_column_patched(root, updated.as_deref()) {
+        (0, 0)
+    } else {
+        let storage = resolve_storage_dir(root);
+        match load_parted(&storage, root)? {
+            None => (0, 0),
+            Some(pi) => {
+                let body_rows = pi.body_rows().min(rows);
+                let num_symbols = pi.num_symbols();
+                let mut offsets = Vec::with_capacity(num_symbols + 2);
+                offsets.push(0u64);
+                let mut acc: u64 = 0;
+                for s in 0..=num_symbols {
+                    let lo = pi.offsets()[s] as usize;
+                    let hi = (pi.offsets()[s + 1] as usize).min(body_rows);
+                    let gone = deleted.as_ref().map_or(0, |d| deleted_in_range(d, lo, hi));
+                    acc += (hi - lo - gone) as u64;
+                    offsets.push(acc);
+                }
+                let post = crate::cluster::layout_desc_for_body(
+                    root,
+                    source_desc.epoch.saturating_add(1),
+                    &offsets,
+                    acc as usize,
+                    0,
+                );
+                (post.body_rows, post.parted_crc)
+            }
+        }
+    };
+    Ok(Some(VacuumRecordFence {
+        source_desc,
+        deleted_txid: deleted.as_ref().map(|d| d.txid),
+        deleted_count: deleted.as_ref().map_or(0, |d| d.deleted_count as u64),
+        updated_txid: updated.as_ref().map(|u| u.txid),
+        deleted_crc32c,
+        updated_crc32c,
+        post_body_rows,
+        post_parted_crc,
+    }))
 }
 
 pub(crate) fn vacuum_fence_of(
@@ -251,8 +368,6 @@ pub(crate) struct BuiltVacuum {
     pub codec_crc: u32,
     /// Rows already tail-merged into `tmp_dir` (fence.rows initially).
     pub tail_merged_to: usize,
-    /// Replicated fence: published desc must equal this, else discard.
-    pub expected_desc: Option<LayoutDesc>,
 }
 
 impl BuiltVacuum {
@@ -477,7 +592,6 @@ fn build_vacuum_generation_inner(
         new_offsets,
         compressed,
         codec_crc,
-        expected_desc: None,
     })
 }
 
@@ -522,17 +636,13 @@ pub(crate) fn publish_built_vacuum(
         }
         return Err(fence_changed(root));
     }
-    // Replicated fence: deterministic bytes must match the leader's
-    // predicted descriptor exactly, else discard (never diverge).
+    // #404 F1: no predicted-descriptor compare at publish. The
+    // apply-time fence (source layout + overlay identities from the
+    // log) ran before scheduling, and the same-state revalidation
+    // above pins the build to its fence; a locally divergent build
+    // is caught by the next positional record's full-descriptor
+    // check (or open/scrub checksums), not by a prediction here.
     let desc = built.out_desc(root);
-    if let Some(expected) = &built.expected_desc {
-        if *expected != desc {
-            if let Some(d) = &built.decoded_dir {
-                let _ = fs::remove_dir_all(d);
-            }
-            return Err(fence_changed(root));
-        }
-    }
     // Tail-merge late appends (raw/open only; compressed = closed).
     let mut out_rows = built.survivors;
     if !built.compressed && live_rows > built.tail_merged_to {
@@ -701,164 +811,6 @@ pub fn vacuum_partition_dir(
         }
     }
     Err(fence_changed(root))
-}
-
-/// Leader-side prediction for a replicated vacuum: `(source_desc,
-/// expected_desc)`. When nothing is reclaimable, expected == source
-/// and callers log nothing.
-pub(crate) fn predict_vacuum_desc(
-    root: &Path,
-    schema: &[ColumnDef],
-) -> Result<(LayoutDesc, LayoutDesc, usize)> {
-    let rows = live_partition_rows(root, schema);
-    let source = current_layout_desc(root)?;
-    let deleted = load_deleted_state(root, rows as u64)?;
-    let updated = load_updated_state(root, rows as u64, schema)?;
-    let below = deleted.as_ref().map_or(0, |d| d.deleted_below(rows));
-    if below == 0 && updated.is_none() {
-        return Ok((source, source, 0));
-    }
-    let storage = resolve_storage_dir(root);
-    let compressed = CompressionPlan::load(&storage, schema)?.is_some();
-    let parted = load_parted(&storage, root)?;
-    let (perm, mut new_offsets, mut body_survivors, _ns) =
-        survivor_perm(rows, deleted.as_deref(), parted.as_ref());
-    // Mirror the build (see `cluster_column_patched`): a baked
-    // cluster-column patch must predict the plain (no-parted)
-    // descriptor, or followers fence every vacuum out.
-    if cluster_column_patched(root, updated.as_deref()) {
-        new_offsets = None;
-        body_survivors = 0;
-    }
-    let epoch = source.epoch.saturating_add(1);
-    // Published body CRC (must equal the follower build's): a
-    // compressed output publishes the run-based CRC over the new
-    // offsets; a raw output publishes the writers' full-body
-    // content CRC, predicted below by staging the survivor body
-    // (placeholder 0 until then).
-    let predicted_body_crc = match &new_offsets {
-        Some(offsets) if compressed => {
-            crate::partition::body_crc(offsets, &crate::partition::dictionary_strings(root))
-        }
-        _ => 0,
-    };
-    let mut expected = match &new_offsets {
-        Some(offsets) => crate::cluster::layout_desc_for_body(
-            root,
-            epoch,
-            offsets,
-            body_survivors,
-            predicted_body_crc,
-        ),
-        None => LayoutDesc {
-            epoch,
-            body_rows: 0,
-            parted_crc: 0,
-            body_crc: 0,
-            codec_crc: 0,
-        },
-    };
-    if compressed {
-        // Materialise decoded, filter into a staging dir, predict the
-        // codec_crc the recompression will publish, then clean up.
-        let gen = next_generation_name(root);
-        let decoded_dir = root.join(format!(".vacuum-decoded-{gen}"));
-        let staging = root.join(format!(".vacuum-tmp-predict-{gen}"));
-        let result = (|| -> Result<u32> {
-            crate::compression::materialize_decoded_generation(
-                &storage,
-                root,
-                schema,
-                &decoded_dir,
-            )?;
-            let perm: Vec<u32> = (0..rows)
-                .filter(|&r| !deleted.as_ref().is_some_and(|d| d.is_deleted(r)))
-                .map(|r| r as u32)
-                .collect();
-            if staging.exists() {
-                let _ = fs::remove_dir_all(&staging);
-            }
-            fs::create_dir_all(&staging)?;
-            for def in schema {
-                // Bake identically to the build (see
-                // `build_vacuum_generation_inner`) or the predicted
-                // codec_crc fences every follower out.
-                let patch = patch_for(updated.as_deref(), def);
-                if def.is_var_blob_storage() {
-                    crate::cluster::write_permuted_var_column(
-                        &decoded_dir,
-                        def,
-                        &perm,
-                        &staging.join(&def.name),
-                        &mut crate::partition::Crc32cStream::new(),
-                        patch,
-                        body_survivors,
-                    )?;
-                } else {
-                    crate::cluster::write_permuted_column(
-                        &decoded_dir,
-                        def,
-                        &perm,
-                        &staging.join(&def.name),
-                        &mut crate::partition::Crc32cStream::new(),
-                        patch,
-                        body_survivors,
-                    )?;
-                }
-            }
-            crate::compression::predict_raw_directory_crc(
-                &staging,
-                schema,
-                perm.len() as u64,
-                &crate::compress::DEFAULT_SUITE,
-            )
-        })();
-        let _ = fs::remove_dir_all(&staging);
-        let _ = fs::remove_dir_all(&decoded_dir);
-        expected.codec_crc = result?;
-    } else if new_offsets.is_some() {
-        // RAW output: stage the survivor body exactly as the build
-        // writes it (same perm, same UPDATE bake) and accumulate
-        // the writers' content CRC — the value every follower's
-        // build will publish and the derivation will recompute.
-        let gen = next_generation_name(root);
-        let staging = root.join(format!(".vacuum-tmp-predict-{gen}"));
-        let result = (|| -> Result<u32> {
-            if staging.exists() {
-                let _ = fs::remove_dir_all(&staging);
-            }
-            fs::create_dir_all(&staging)?;
-            let mut stream = crate::partition::Crc32cStream::new();
-            for def in schema {
-                let patch = patch_for(updated.as_deref(), def);
-                if def.is_var_blob_storage() {
-                    crate::cluster::write_permuted_var_column(
-                        &storage,
-                        def,
-                        &perm,
-                        &staging.join(&def.name),
-                        &mut stream,
-                        patch,
-                        body_survivors,
-                    )?;
-                } else {
-                    crate::cluster::write_permuted_column(
-                        &storage,
-                        def,
-                        &perm,
-                        &staging.join(&def.name),
-                        &mut stream,
-                        patch,
-                        body_survivors,
-                    )?;
-                }
-            }
-            Ok(stream.finish())
-        })();
-        let _ = fs::remove_dir_all(&staging);
-        expected.body_crc = result?;
-    }
-    Ok((source, expected, below))
 }
 
 #[cfg(test)]
@@ -1111,18 +1063,30 @@ mod tests {
         }
         .write_atomic(&root)
         .expect("pointer");
-        let (source, expected, below) = predict_vacuum_desc(&root, &schema).expect("predict");
-        assert_eq!(source, layout);
-        assert_eq!(below, 1);
-        assert_eq!(expected.epoch, layout.epoch + 1);
-        assert_eq!(expected.body_rows, 3);
+        // #404 F1: the record fence carries only the source layout and
+        // the overlay identities — no predicted post-state.
+        let fence = vacuum_record_fence(&root, &schema)
+            .expect("record fence")
+            .expect("reclaimable: 1 tombstone");
+        assert_eq!(fence.source_desc, layout);
+        assert_eq!(fence.deleted_txid, Some(21));
+        assert_eq!(fence.deleted_count, 1);
+        assert_eq!(fence.updated_txid, None);
+        // #456 stored-CRC fence + post-state identity: the bitmap CRC
+        // is the pointer's stored CRC over the one bitmap byte, and
+        // the post parted fields describe the 3-survivor body.
+        assert_eq!(fence.deleted_crc32c, crc as u64);
+        assert_eq!(fence.updated_crc32c, 0);
+        assert_eq!(fence.post_body_rows, 3);
 
         let out = vacuum_partition_dir(&root, &schema, 1).expect("vacuum");
         assert_eq!(out.rows, 5);
         let published = current_layout_desc(&root).expect("published layout");
+        assert_eq!(published.epoch, layout.epoch + 1, "epoch+1 at publish");
+        assert_eq!(published.body_rows, 3, "3 body survivors");
         assert_eq!(
-            published, expected,
-            "published descriptor must match prediction"
+            fence.post_parted_crc, published.parted_crc,
+            "carried post parted_crc must equal the published layout's"
         );
         let live = resolve_storage_dir(&root);
         assert_eq!(

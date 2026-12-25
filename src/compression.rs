@@ -374,19 +374,6 @@ pub(crate) fn compress_raw_directory(
     Ok(crc)
 }
 
-/// Predict codec_crc for encoding `dir`'s raw columns at `rows`
-/// (leader-side vacuum prediction without writing anything).
-pub(crate) fn predict_raw_directory_crc(
-    dir: &Path,
-    schema: &[ColumnDef],
-    rows: u64,
-    suite: &SuiteConfig,
-) -> Result<u32> {
-    let encoded = encode_source_columns(dir, schema, rows, suite)?;
-    let manifest = build_manifest(rows, schema, &encoded, suite)?;
-    Ok(codec_crc_of(&manifest, &encoded))
-}
-
 /// Eligibility check shared by the SQL path, the leader preflight and
 /// replica apply. Returns the source `LayoutDesc` when eligible.
 pub(crate) fn check_compressible(

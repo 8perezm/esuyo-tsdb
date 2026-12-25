@@ -7,8 +7,9 @@
 //! publish shrinks the physical row count coordinates address).
 //!
 //! Replication: a logged `VacuumPartition` record schedules the same
-//! deterministic build on every node (slot dedup by record seq);
-//! the published descriptor must equal the record's expected desc.
+//! deterministic build on every node (slot dedup by record seq).
+//! The apply-time fence is the record's source layout + overlay
+//! identities (#404 F1); there is no predicted post-state.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::partition::LayoutDesc;
 use crate::table::Table;
 use crate::types::{ColumnDef, Date};
 use crate::vacuum::{VacuumFence, VacuumOutcome};
@@ -30,7 +30,6 @@ struct Job {
     date: Date,
     schema: Vec<ColumnDef>,
     fence: VacuumFence,
-    expected_desc: Option<LayoutDesc>,
     attempts: u32,
     explicit: bool,
     /// Per-date layout guard held for the whole job (detached from
@@ -266,7 +265,6 @@ fn schedule(
     date: Date,
     schema: Vec<ColumnDef>,
     fence: VacuumFence,
-    expected_desc: Option<LayoutDesc>,
     explicit: bool,
     record_seq: u64,
     layout: Option<crate::tiering::TierLayoutGuard>,
@@ -312,7 +310,6 @@ fn schedule(
         date,
         schema,
         fence,
-        expected_desc,
         attempts: 0,
         explicit,
         layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
@@ -338,16 +335,15 @@ fn schedule(
     }
 }
 
-/// Schedule a handle vacuum. `expected_desc` is set for replicated
-/// jobs (the publish must reproduce it exactly).
+/// Schedule a handle vacuum (replicated jobs carry their record
+/// seq for watermark clamping and slot dedup).
 pub(crate) fn schedule_handle_at(
     handle: Arc<crate::sql::catalog::TableHandle>,
     date: Date,
     explicit: bool,
     record_seq: u64,
-    expected_desc: Option<LayoutDesc>,
 ) -> Result<()> {
-    schedule_handle_inner(handle, date, explicit, record_seq, expected_desc, false)
+    schedule_handle_inner(handle, date, explicit, record_seq, false)
 }
 
 /// Best-effort background auto-vacuum: skips instead of blocking when a
@@ -356,7 +352,7 @@ pub(crate) fn schedule_handle_auto(
     handle: Arc<crate::sql::catalog::TableHandle>,
     date: Date,
 ) -> Result<()> {
-    schedule_handle_inner(handle, date, false, 0, None, true)
+    schedule_handle_inner(handle, date, false, 0, true)
 }
 
 fn schedule_handle_inner(
@@ -364,7 +360,6 @@ fn schedule_handle_inner(
     date: Date,
     explicit: bool,
     record_seq: u64,
-    expected_desc: Option<LayoutDesc>,
     best_effort: bool,
 ) -> Result<()> {
     if handle.is_in_memory() {
@@ -399,7 +394,6 @@ fn schedule_handle_inner(
         date,
         handle.schema().to_vec(),
         fence,
-        expected_desc,
         explicit,
         record_seq,
         layout,
@@ -412,7 +406,7 @@ pub(crate) fn schedule_handle(
     date: Date,
     explicit: bool,
 ) -> Result<()> {
-    schedule_handle_at(handle, date, explicit, 0, None)
+    schedule_handle_at(handle, date, explicit, 0)
 }
 
 fn signal_for(root: &Path, date: Date) -> Option<DoneSignal> {
@@ -758,7 +752,6 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 date: job.date,
                 schema: job.schema.clone(),
                 fence: job.fence.clone(),
-                expected_desc: job.expected_desc,
                 attempts: job.attempts,
                 explicit: job.explicit,
                 layout: job.layout.take(),
@@ -806,7 +799,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
             job.explicit,
         );
         stats_add(|s| s.last_build_ms = t0.elapsed().as_millis() as u64);
-        let mut built = match built {
+        let built = match built {
             Ok(b) => b,
             Err(e) => {
                 stats_add(|s| s.retries += 1);
@@ -820,7 +813,6 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 return;
             }
         };
-        built.expected_desc = job.expected_desc;
         stats_add(|s| s.builds += 1);
         pause(2, &job.root);
         let tmp_dir = built.tmp_dir.clone();
@@ -848,21 +840,12 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 }
                 stats_add(|s| s.rebuilds += 1);
                 job.attempts += 1;
-                // Replicated jobs: a persistent expected-desc mismatch
-                // is divergence, not a transient fence — surface it
-                // instead of rebuilding forever.
-                if job.expected_desc.is_some() && job.attempts >= 3 {
-                    mark_done(
-                        &job.done,
-                        Some((
-                            std::io::ErrorKind::Other,
-                            "background vacuum: published descriptor diverges from log expectation"
-                                .into(),
-                        )),
-                        None,
-                    );
-                    return;
-                }
+                // #404 F1: there is no predicted descriptor to diverge
+                // from; a fence mismatch is a transient state change
+                // (a concurrent overlay publish), so refresh and
+                // rebuild against the current fence. Divergence of
+                // the published bytes themselves is fenced by the
+                // next positional record's full-descriptor check.
                 if refresh_fence(job)
                     && (fence_vacuum(&job.fence) > 0 || job.fence.updated.is_some())
                 {
