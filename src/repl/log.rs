@@ -123,17 +123,26 @@ fn preallocate_segment(file: &File, logical_len: u64, segment_bytes: u64) -> std
     if logical_len >= segment_bytes || file.metadata()?.len() >= segment_bytes {
         return Ok(());
     }
-    // 8 MiB chunks: same total work as one big write, but no huge
-    // kernel write and a bounded per-chunk fault-injection point (F7/F8).
+    // 8 MiB logical chunks: same total work as one big write, but
+    // no huge kernel write and a bounded per-chunk fault-injection
+    // point (F7/F8). The zeros come from a static buffer, NOT an
+    // 8 MiB heap allocation per call: the background standby fill
+    // holds this buffer across its whole sync_all, so every segment
+    // rotation spiked live heap by 8 MiB (even for a 256 KiB
+    // segment) for as long as the fill took — pure overhead, and it
+    // made retained-memory measurement depend on fill timing (#335).
+    static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
     const CHUNK: u64 = 8 * 1024 * 1024;
-    let zeros = vec![0u8; CHUNK as usize];
     let mut at = logical_len;
     while at < segment_bytes {
         #[cfg(any(test, debug_assertions))]
         fault::check(2)?;
-        let n = (segment_bytes - at).min(CHUNK) as usize;
-        file.write_all_at(&zeros[..n], at)?;
-        at += n as u64;
+        let chunk_end = (at + CHUNK).min(segment_bytes);
+        while at < chunk_end {
+            let n = (chunk_end - at).min(ZEROS.len() as u64) as usize;
+            file.write_all_at(&ZEROS[..n], at)?;
+            at += n as u64;
+        }
     }
     // One full fsync per segment, not per commit.
     file.sync_all()
