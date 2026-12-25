@@ -415,7 +415,11 @@ static HOLD_STREAM: AtomicBool = AtomicBool::new(false);
 static HOLD_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 /// Serializes the #366 tests, which arm the process-global pause /
 /// hold / gather hooks above (two hook tests arming different roots
-/// would clobber each other's scope).
+/// would clobber each other's scope). Every test that arms one of
+/// those hooks — or waits on this single worker while one could be
+/// armed — must hold this lock (#453): a park holds the one worker
+/// thread for up to 30 s, so an unserialized park starves unrelated
+/// tests past their (shorter) waits.
 #[cfg(any(test, feature = "fault-inject"))]
 static SERIAL366: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(any(test, feature = "fault-inject"))]

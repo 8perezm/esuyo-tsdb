@@ -6039,6 +6039,25 @@ pub fn archive_wal_segments_with_lineage(
         report.copied += 1;
         report.bytes += valid_len;
     }
+    // #405 step 2: the archived dir carries the source WAL's BASE
+    // header alongside its segments, so it stays a self-describing
+    // WAL dir (PITR re-derives the base from the first archived
+    // segment before opening it — see `restore_backup_until`).
+    let src_base = wal_dir.join(crate::repl::log::WAL_BASE_FILE);
+    if src_base.is_file() {
+        let bytes = fs::read(&src_base)?;
+        let dst_base = archive_dir.join(crate::repl::log::WAL_BASE_FILE);
+        if fs::read(&dst_base).ok().as_deref() != Some(bytes.as_slice()) {
+            let tmp = archive_dir.join(format!(
+                ".{}.tmp-{}",
+                crate::repl::log::WAL_BASE_FILE,
+                unique_tmp_suffix()
+            ));
+            fs::write(&tmp, &bytes)?;
+            set_file_mode_0600(&tmp);
+            fs::rename(&tmp, &dst_base)?;
+        }
+    }
     if let Some(id) = lineage_id.filter(|s| !s.is_empty()) {
         let path = archive_dir.join(WAL_LINEAGE_FILE);
         let want = format!("{id}\n");
@@ -6219,6 +6238,29 @@ pub fn restore_backup_until_allow_corrupt(
         }
     };
     let replay = (|| -> OpsResult<()> {
+        // #405 step 2: an archived segment dir is not a live WAL
+        // (its source may have compacted past the backup point, and
+        // segments below the source base are exactly what PITR still
+        // needs). Derive the archive-local base — first archived
+        // segment - 1 — before opening, so `Wal::open`'s invariant
+        // holds and nothing archived is swept. The anchor checks
+        // above already verified the backup-base record's identity
+        // from the archived frames themselves; PITR reads only
+        // records above this derived base.
+        {
+            let mut firsts: Vec<u64> = Vec::new();
+            if let Ok(rd) = fs::read_dir(archive_wal) {
+                for e in rd.flatten() {
+                    if let Some(f) = segment_first_seq(&e.path()) {
+                        firsts.push(f);
+                    }
+                }
+            }
+            if let Some(f) = firsts.iter().min().copied() {
+                crate::repl::log::write_live_base_header(archive_wal, f.saturating_sub(1), 0, 0)
+                    .map_err(|e| invalid(format!("pitr: cannot write archived WAL base: {e}")))?;
+            }
+        }
         let wal = crate::repl::log::Wal::open(archive_wal, crate::repl::log::WalConfig::default())
             .map_err(|e| invalid(format!("cannot open WAL archive {archive_wal:?}: {e}")))?;
         let cfg = crate::ReplConfig {

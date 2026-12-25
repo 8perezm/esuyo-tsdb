@@ -3300,7 +3300,7 @@ pub(crate) fn patch_cells_from_values(
 /// Validate decoded patches against a schema: every name must be a
 /// schema column and every width must match the column's storage
 /// (`0` exactly for variable numerics).
-fn validate_updated_patches_against_schema(
+pub(crate) fn validate_updated_patches_against_schema(
     patches: &[UpdatedColumnPatch],
     schema: &[ColumnDef],
 ) -> Result<()> {
@@ -11655,6 +11655,12 @@ pub struct Partition {
     gidx_cache: Arc<Mutex<HashMap<String, Arc<GroupIndex>>>>,
     gidx_builds: Arc<AtomicUsize>,
     row_count_hint: Mutex<Option<usize>>,
+    /// §5.2 step 4 (read-only opens only): cap on the row counts
+    /// this handle exposes, from the partition manifest's certified
+    /// row count. `None` on every writer handle. Physical counts
+    /// (`row_count`) are never capped; only the scan-facing
+    /// `live_row_count` / `physical_min_row_count` are.
+    manifest_row_cap: Option<usize>,
     /// Loaded parted indexes by column (only `Some` entries cached;
     /// absence is rechecked cheaply via file existence at load time).
     parted_cache: Arc<Mutex<HashMap<String, Arc<PartedIndex>>>>,
@@ -11751,6 +11757,7 @@ impl Partition {
             gidx_cache: Arc::new(Mutex::new(HashMap::new())),
             gidx_builds: Arc::new(AtomicUsize::new(0)),
             row_count_hint: Mutex::new(None),
+            manifest_row_cap: None,
             parted_cache: Arc::new(Mutex::new(HashMap::new())),
             cluster_cache: Arc::new(Mutex::new(None)),
             deleted_state: None,
@@ -11758,6 +11765,20 @@ impl Partition {
             updated_cache: Mutex::new(HashMap::new()),
             updated_var_cache: Mutex::new(HashMap::new()),
             tier_pin: None,
+        }
+    }
+
+    /// Cap the rows this (read-only) handle exposes at the
+    /// manifest-certified count (§5.2 step 4). Set by
+    /// `Table::partition` on read-only opens only.
+    pub(crate) fn set_manifest_row_cap(&mut self, rows: usize) {
+        self.manifest_row_cap = Some(rows);
+    }
+
+    fn capped(&self, n: usize) -> usize {
+        match self.manifest_row_cap {
+            Some(cap) => n.min(cap),
+            None => n,
         }
     }
 
@@ -11894,6 +11915,7 @@ impl Partition {
             gidx_cache: Arc::clone(&self.gidx_cache),
             gidx_builds: Arc::clone(&self.gidx_builds),
             row_count_hint: Mutex::new(Some(row_count)),
+            manifest_row_cap: self.manifest_row_cap,
             parted_cache: Arc::clone(&self.parted_cache),
             cluster_cache: Arc::clone(&self.cluster_cache),
             deleted_state: self.deleted_state.clone(),
@@ -12302,7 +12324,7 @@ impl Partition {
             };
             min_rows = Some(min_rows.map_or(count, |m: usize| m.min(count)));
         }
-        Ok(min_rows.unwrap_or(0))
+        Ok(self.capped(min_rows.unwrap_or(0)))
     }
 
     /// Row count for snapshot construction: visible (scan)
@@ -12353,7 +12375,7 @@ impl Partition {
             };
             min_rows = Some(min_rows.map_or(count, |m: usize| m.min(count)));
         }
-        min_rows.unwrap_or(0)
+        self.capped(min_rows.unwrap_or(0))
     }
 
     /// Row count from column-file lengths, retrying briefly on a
@@ -17314,6 +17336,9 @@ mod tests {
             );
         }
         std::fs::write(wal_dir.join("00000000000000000001.seg"), bytes).expect("wal segment");
+        // #405 step 2: a hand-built segment dir carries its BASE
+        // header (genesis base 0) like every Wal::open-created dir.
+        crate::repl::log::write_live_base_header(&wal_dir, 0, 0, 0).expect("wal base header");
     }
 
     fn create_rec(seq: u64, table: &str) -> crate::repl::LogRecord {
