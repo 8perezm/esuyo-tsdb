@@ -3748,9 +3748,9 @@ fn truncate_partition_tail_inner(
             let desired = keep_rows.saturating_add(1).saturating_mul(8);
             if let Ok(meta) = fs::metadata(&file_path) {
                 if meta.len() > desired {
-                    let file = OpenOptions::new().write(true).open(&file_path)?;
-                    file.set_len(desired)?;
-                    file.sync_all()?;
+                    // #420: COW cut (pinned mmaps keep the old inode;
+                    // hardlinked siblings cut along, #428).
+                    cut_column_file_to_len(&file_path, desired)?;
                     cut_any = true;
                 }
                 // Trim the blob to the surviving prefix. Read the
@@ -3761,9 +3761,7 @@ fn truncate_partition_tail_inner(
                 if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, cut) {
                     if let Ok(bmeta) = fs::metadata(&blob_path) {
                         if bmeta.len() > blob_len {
-                            let file = OpenOptions::new().write(true).open(&blob_path)?;
-                            file.set_len(blob_len)?;
-                            file.sync_all()?;
+                            cut_column_file_to_len(&blob_path, blob_len)?;
                             cut_any = true;
                         }
                     }
@@ -3773,9 +3771,7 @@ fn truncate_partition_tail_inner(
             let desired = keep_rows.saturating_mul(def.width() as u64);
             if let Ok(meta) = fs::metadata(&file_path) {
                 if meta.len() > desired {
-                    let file = OpenOptions::new().write(true).open(&file_path)?;
-                    file.set_len(desired)?;
-                    file.sync_all()?;
+                    cut_column_file_to_len(&file_path, desired)?;
                     cut_any = true;
                 }
             }
@@ -10706,27 +10702,43 @@ fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) 
 static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Cut a column file to exactly `desired` bytes with a sync (#420 /
-/// #397 Step 1c boot cut). Shrinking uses copy-on-write — copy the
-/// surviving prefix to a temp sibling, fsync, rename over the live
-/// name, sync the directory — so a pinned snapshot mmap (including one
-/// from a previous engine incarnation in this process) keeps the old
-/// inode and stays readable across the cut instead of SIGBUSing on an
-/// in-place `set_len` (#420). Two documented residuals remain:
+/// #397 Step 1c boot cut; #428/#429 closure).
 ///
-/// * hardlinked files (`nlink > 1`): in-place `set_len`, so a staged
-///   generation sharing the inode sees the cut and recovery adoption
-///   cannot resurrect cut rows (#420 second half; the pinned-reader
-///   SIGBUS window for that shape is #428, still open);
-/// * copy failure (ENOSPC): fall back to in-place `set_len`, which
-///   needs no free space, so a rollback/cut can always complete
-///   (#429 residual: under disk-full plus a concurrent pinned reader
-///   the SIGBUS window reopens — accepted, the alternative is a cut
-///   that cannot complete on a full disk).
+/// Shrinking is copy-on-write: the surviving prefix is materialised
+/// as a fresh inode (reflink clone where the filesystem offers one,
+/// byte copy otherwise), fsynced, renamed over the name and the
+/// directory synced, so a pinned snapshot mmap — including one from
+/// a previous engine incarnation in this process — keeps the old
+/// inode and stays readable across the cut instead of SIGBUSing on
+/// an in-place `set_len` (#420). Two further shapes:
 ///
-/// Growing (zero-fill extension of a partial torn row) stays in-place.
-/// Callers hold the writer guard; no live writer exists for the file.
-fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<()> {
-    use std::io::{Read, Write};
+/// * **Hardlinks (#428 + #420 second half).** Every other name of
+///   the same inode under the partition root (staged generations
+///   built by `link_or_copy`, `gen-*` dirs) is cut to the same
+///   length first, each by its own COW rename: the sibling then
+///   agrees with the live file, so generation cleanup/adoption can
+///   never resurrect the cut rows from a still-full sibling, and no
+///   name of the old inode is shortened in place under a pinned
+///   mmap. Callers hold the writer guard, so no new link appears
+///   mid-cut; a retry after a partial failure re-derives the
+///   remaining names (already-cut siblings carry a fresh inode and
+///   no longer match the live identity).
+/// * **ENOSPC / EFBIG (#429).** A reflink clone shares extents and
+///   needs no free data blocks, so the cut completes space-free
+///   where the filesystem supports it (xfs/btrfs). Where neither
+///   clone nor copy can materialise the prefix (ext4 under a full
+///   disk), the cut fails loudly with the file unchanged — never
+///   the previous in-place fallback, which traded the rollback for
+///   a SIGBUS in any pinned reader, and never a silent keep-long,
+///   which would resurrect rolled-back rows at the next recovery.
+///   The loud error lets the caller poison/mark-dirty and boot
+///   recovery retry the cut when space returns. A cut to zero
+///   needs no data copy at all (empty temp rename).
+///
+/// Growing (zero-fill extension of a partial torn row) stays
+/// in-place: extending an inode cannot strand a mapping. Callers
+/// hold the writer guard; no live writer exists for the file.
+pub(crate) fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<()> {
     let meta = fs::metadata(file_path)?;
     if meta.len() == desired {
         return Ok(());
@@ -10737,19 +10749,101 @@ fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<()> {
         file.sync_all()?;
         return Ok(());
     }
-    #[cfg(unix)]
-    let hardlinked = {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.nlink() > 1
-    };
-    #[cfg(not(unix))]
-    let hardlinked = false;
-    if hardlinked {
-        let file = OpenOptions::new().write(true).open(file_path)?;
-        file.set_len(desired)?;
-        file.sync_all()?;
-        return Ok(());
+    // Shrink: every hardlinked sibling name first (each gets its
+    // own COW inode at `desired`), the live name last. A failure
+    // stops before the live name is touched and propagates loudly.
+    let mut names = cut_sibling_names(file_path, &meta);
+    names.push(file_path.to_path_buf());
+    for name in &names {
+        cow_cut_one_name(name, desired)?;
     }
+    Ok(())
+}
+
+/// Every other name of `file_path`'s inode under the partition root:
+/// the storage dir itself plus each immediate subdir of the root
+/// (`gen-*`, `.alter-tmp-*`, `.seal-*`, … staging shapes), filtered
+/// by device+inode identity and the same basename. Empty on
+/// non-Unix targets and for singly-linked files.
+#[cfg(unix)]
+fn cut_sibling_names(file_path: &Path, meta: &fs::Metadata) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    if meta.nlink() <= 1 {
+        return Vec::new();
+    }
+    let identity = (meta.dev(), meta.ino());
+    let Some(base) = file_path.file_name() else {
+        return Vec::new();
+    };
+    let Some(storage) = file_path.parent() else {
+        return Vec::new();
+    };
+    let storage_name = storage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let root: &Path = if is_generation_name(storage_name) || storage_name.starts_with('.') {
+        storage.parent().unwrap_or(storage)
+    } else {
+        storage
+    };
+    let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        let cand = dir.join(base);
+        if cand == file_path {
+            continue;
+        }
+        if let Ok(m) = fs::metadata(&cand) {
+            if m.is_file() && (m.dev(), m.ino()) == identity {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn cut_sibling_names(_file_path: &Path, _meta: &fs::Metadata) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Materialise `tmp_path` as a reflink clone of `src_path` truncated
+/// to `desired` bytes and fsynced. `Ok(true)` when the clone landed;
+/// `Ok(false)` when the filesystem refuses cloning (the caller then
+/// byte-copies). Space-free where supported (#429 ENOSPC shape).
+#[cfg(target_os = "linux")]
+fn reflink_clone_prefix(src_path: &Path, tmp_path: &Path, desired: u64) -> Result<bool> {
+    use std::os::unix::io::AsRawFd as _;
+    let src = File::open(src_path)?;
+    let dst = File::create(tmp_path)?;
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+    if rc != 0 {
+        return Ok(false);
+    }
+    dst.set_len(desired)?;
+    dst.sync_all()?;
+    Ok(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reflink_clone_prefix(_src_path: &Path, _tmp_path: &Path, _desired: u64) -> Result<bool> {
+    Ok(false)
+}
+
+/// COW-cut one name of a column file to `desired` bytes: build the
+/// replacement inode beside it (reflink clone, else prefix copy),
+/// fsync, rename over the name, sync the directory. Any failure
+/// removes the temp and propagates — no in-place fallback (#429).
+fn cow_cut_one_name(file_path: &Path, desired: u64) -> Result<()> {
+    use std::io::{Read, Write};
     let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = file_path
         .file_name()
@@ -10762,44 +10856,48 @@ fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<()> {
     );
     let tmp_path = dir.join(&tmp_name);
     let cow_result: Result<()> = (|| {
-        let mut src = File::open(file_path)?;
-        let mut dst = File::create(&tmp_path)?;
-        let mut remaining = desired;
-        let mut buf = vec![0u8; 1024 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(buf.len() as u64) as usize;
-            let n = src.read(&mut buf[..want])?;
-            if n == 0 {
-                break;
+        if desired == 0 {
+            let dst = File::create(&tmp_path)?;
+            dst.sync_all()?;
+            drop(dst);
+        } else if reflink_clone_prefix(file_path, &tmp_path, desired)? {
+            // Clone already truncated to `desired` and fsynced.
+        } else {
+            let mut src = File::open(file_path)?;
+            let mut dst = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            let mut remaining = desired;
+            let mut buf = vec![0u8; 1024 * 1024];
+            while remaining > 0 {
+                let want = remaining.min(buf.len() as u64) as usize;
+                let n = src.read(&mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                dst.write_all(&buf[..n])?;
+                remaining -= n as u64;
             }
-            dst.write_all(&buf[..n])?;
-            remaining -= n as u64;
+            if remaining != 0 {
+                return Err(Error::CorruptColumnFile(format!(
+                    "copy-on-write cut of {} ran short: {remaining} of {desired} bytes unread",
+                    file_path.display()
+                )));
+            }
+            dst.sync_all()?;
+            drop(dst);
+            drop(src);
         }
-        if remaining != 0 {
-            return Err(Error::CorruptColumnFile(format!(
-                "copy-on-write cut of {} ran short: {remaining} of {desired} bytes unread",
-                file_path.display()
-            )));
-        }
-        dst.sync_all()?;
-        drop(dst);
-        drop(src);
         fs::rename(&tmp_path, file_path)?;
         sync_dir(dir)?;
         Ok(())
     })();
-    match cow_result {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // Copy/rename failed (ENOSPC class): remove the temp and
-            // fall back to the in-place cut, which needs no space.
-            let _ = fs::remove_file(&tmp_path);
-            let file = OpenOptions::new().write(true).open(file_path)?;
-            file.set_len(desired)?;
-            file.sync_all()?;
-            Ok(())
-        }
+    if cow_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    cow_result
 }
 
 /// Byte length a column file must have for `rows` complete rows after
@@ -11377,10 +11475,10 @@ fn recover_partition_dir_inner(
             let desired = column_desired_len(column, min_rows);
             if meta.len() != desired {
                 // #420/#397 Step 1c: copy-on-write cut (pinned mmaps
-                // keep the old inode; hardlink/ENOSPC fall back
-                // in-place, documented residuals #428/#429). The
-                // helper syncs, preserving the F-06 durability unit
-                // with the `.attrs` repair below.
+                // keep the old inode; hardlinked siblings cut along
+                // and an unmaterialisable copy fails loudly, #428/
+                // #429). The helper syncs, preserving the F-06
+                // durability unit with the `.attrs` repair below.
                 cut_column_file_to_len(&file_path, desired)?;
                 recovery_changed_any = true;
             }
