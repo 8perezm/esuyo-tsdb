@@ -981,6 +981,29 @@ impl Database {
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
     ) -> Result<Self> {
+        Self::open_with_tiers_inner(root, configured_tiers, false)
+    }
+
+    /// `open_with_tiers` with the #397 Step 1c boot-cut decision:
+    /// `allow_boot_cut` is true only when the caller will replay
+    /// the WAL right after this open (replicated engine opens), so
+    /// the destructive manifest cut/restore runs BEFORE table
+    /// discovery seeds visible counts from physical lengths.
+    /// Plain opens (no replay follows: library opens, backup
+    /// staging stats opens) pass false and get legacy recovery.
+    pub(crate) fn open_with_tiers_boot_cut(
+        root: impl AsRef<Path>,
+        configured_tiers: &[(String, PathBuf)],
+        allow_boot_cut: bool,
+    ) -> Result<Self> {
+        Self::open_with_tiers_inner(root, configured_tiers, allow_boot_cut)
+    }
+
+    fn open_with_tiers_inner(
+        root: impl AsRef<Path>,
+        configured_tiers: &[(String, PathBuf)],
+        allow_boot_cut: bool,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         // F-03: restore/refuse before creating anything (see
         // `reconcile_snapshot_root`).
@@ -1014,7 +1037,18 @@ impl Database {
         };
         if !read_only {
             db.tiers.recover_moves()?;
-            let reports = db.recover_all()?;
+            // The manifest boot cut/restore is destructive without
+            // a following WAL replay, so it runs here only when
+            // the caller guaranteed replay (`allow_boot_cut`:
+            // replicated engine opens, which replay in
+            // `init_replication`); every other open (plain library
+            // opens, backup staging stats opens) gets legacy
+            // recovery — see `recover_all_legacy`.
+            let reports = if allow_boot_cut {
+                db.recover_all()?
+            } else {
+                db.recover_all_legacy()?
+            };
             for report in &reports {
                 if let Some(error) = &report.skipped_error {
                     eprintln!(
@@ -1531,6 +1565,24 @@ impl Database {
     /// (the root itself unreadable) and the read-only refusal
     /// propagate as `Err`.
     pub fn recover_all(&self) -> Result<Vec<RecoveryReport>> {
+        self.recover_all_inner(true)
+    }
+
+    /// Legacy-form recovery (`None` floor: no manifest boot cut).
+    /// Used by plain `Database::open`: that path is not followed by
+    /// WAL replay (plain `Engine::open`, backup staging stats
+    /// opens, offline tools), so the destructive boot cut/restore
+    /// must not run there — it would remove overlays/rows that no
+    /// replay re-lands (backup_short_334 regression: staging-open
+    /// strict restore deleted a committed `.deleted` overlay and
+    /// its `.bm` payload). The replication-open path calls
+    /// [`Database::recover_all`] (boot form) immediately before
+    /// `replay_wal`, which is the only form allowed to cut.
+    pub(crate) fn recover_all_legacy(&self) -> Result<Vec<RecoveryReport>> {
+        self.recover_all_inner(false)
+    }
+
+    fn recover_all_inner(&self, boot_cut: bool) -> Result<Vec<RecoveryReport>> {
         self.ensure_writable()?;
         // #397 Step 1c: the persisted replay floor gates the manifest
         // boot cut (only manifests covering the floor may cut — see
@@ -1539,7 +1591,7 @@ impl Database {
         // trailer, strict fields) before replay trusts it; a missing
         // or unparseable file gates every cut off via floor 0 only
         // when no synced watermark exists to protect.
-        let boot_floor = {
+        let boot_floor: Option<u64> = if boot_cut {
             let state_text = fs::read_to_string(self.root.join(".repl_state")).ok();
             let field = |key: &str| -> u64 {
                 state_text
@@ -1556,11 +1608,13 @@ impl Database {
             // manifests may cut only when they cover every
             // persisted-applied record and the WAL covers the
             // persisted watermark (else legacy recovery owns it).
-            crate::manifest_recovery::cut_floor(
+            Some(crate::manifest_recovery::cut_floor(
                 field("synced_seq="),
                 field("applied_seq="),
                 crate::manifest_recovery::wal_last_seq(&self.root),
-            )
+            ))
+        } else {
+            None
         };
         // Complete any table DROP whose partition deletion was interrupted
         // by a crash BEFORE scanning/discovering partitions: otherwise a
@@ -1622,7 +1676,7 @@ impl Database {
                     }
                     let partition_path = date_dir.join(&table_name);
                     partition_roots.push(partition_path.clone());
-                    match self.recover_partition_inner(&table_name, date, false, Some(boot_floor)) {
+                    match self.recover_partition_inner(&table_name, date, false, boot_floor) {
                         Ok(report) => reports.push(report),
                         Err(e) => {
                             reports.push(RecoveryReport::skipped(partition_path, e.to_string()))

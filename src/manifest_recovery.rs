@@ -511,6 +511,11 @@ pub(crate) fn restore_certified_state(path: &Path, cut: &BootCut) -> Result<()> 
         None => {
             let p = path.join(DELETED_POINTER_FILE);
             if p.exists() {
+                eprintln!(
+                    "[bootcut] {}: strict restore removing uncertified .deleted (manifest lsn={}, replay re-lands it)",
+                    path.display(),
+                    manifest.lsn
+                );
                 std::fs::remove_file(&p)?;
                 sync_dir(path)?;
             }

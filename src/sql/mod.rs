@@ -546,7 +546,17 @@ impl Engine {
         crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
         mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let root_buf = root.as_ref().to_path_buf();
-        let db = Database::open_with_tiers(&root_buf, &options.tiers)?;
+        // #397 Step 1c: the manifest boot cut may run at Database
+        // open only when WAL replay follows it in this same open
+        // (replication configured — `init_replication` replays
+        // right after its own boot-form recover_all). Plain opens
+        // get legacy recovery so no-replay callers (backup staging
+        // stats) never lose overlays/rows to a cut nothing re-lands.
+        let db = Database::open_with_tiers_boot_cut(
+            &root_buf,
+            &options.tiers,
+            options.replication.is_some(),
+        )?;
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
         // changes its layout on its own. The leader logs SealPartition
         // records that every node applies at the same log position;

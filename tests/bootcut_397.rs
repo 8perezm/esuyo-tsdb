@@ -242,6 +242,43 @@ fn boot_cut_removes_uncertified_tail() {
     eprintln!("boot_cut_removes_uncertified_tail cases examined: N=1 (cut + exact rows)");
 }
 
+/// Plain `Engine::open` (no replication, no WAL replay after
+/// recovery) must never run the destructive manifest boot cut —
+/// backup staging stats opens showed strict restore deleting a
+/// committed `.deleted` overlay (+ payload GC) from a snapshot
+/// staging tree (backup_short_334 regression). The replicated
+/// open, which replays the WAL right after boot recovery, cuts.
+#[test]
+fn plain_open_never_cuts_replicated_open_does() {
+    let (_dir, root) = checkpointed_tree();
+    drop_wal(&root);
+    // Plain open: legacy recovery only — the uncertified tail row
+    // the manifest does not certify is still physically served
+    // (exactly main's behavior), nothing is truncated away.
+    let engine = esuyo_tsdb::Engine::open(&root).expect("plain open");
+    let rows = engine
+        .execute("SELECT px FROM trades ORDER BY px")
+        .expect("select after plain open");
+    let text = format!("{rows:?}");
+    assert!(
+        text.contains("9.9"),
+        "plain open must not boot-cut (no replay follows): {text}"
+    );
+    drop(engine);
+    // Replicated open replays the WAL after boot recovery, so the
+    // boot cut applies and the uncertified row is gone.
+    let (engine, _state) = open(&root);
+    let rows = engine
+        .execute("SELECT px FROM trades ORDER BY px")
+        .expect("select after replicated open");
+    let text = format!("{rows:?}");
+    assert!(
+        text.contains("1.5") && text.contains("3.5") && !text.contains("9.9"),
+        "replicated open must boot-cut the uncertified row: {text}"
+    );
+    eprintln!("plain_open_never_cuts cases examined: N=1 (plain keeps, replicated cuts)");
+}
+
 #[test]
 fn boot_cut_refuses_short_and_flipped_without_sidecar() {
     // Short file: certified bytes lost -> loud refusal.
