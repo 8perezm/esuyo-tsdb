@@ -272,6 +272,107 @@ fn certified_torn_partition_refuses_every_read_path() {
     eprintln!("certified_torn_partition_refuses_every_read_path cases examined: N={n}");
 }
 
+/// #472: the same torn certified partition, but with the persisted
+/// WAL watermarks rewound (bootcut_397 pattern) so startup replay
+/// MUST re-apply the Append for the damaged partition (on the
+/// pre-fix tree `Engine::open_with_options` fails there with
+/// `CorruptColumnFile` from `replay_physical_count` — the ~1-in-30
+/// flake this test makes deterministic). Intended behaviour: the
+/// database opens, the damaged partition refuses every read and
+/// write, healthy tables/partitions work, and a second open behaves
+/// identically.
+#[test]
+fn damaged_partition_replay_still_opens_472() {
+    let (_dir, root) = certified_tree();
+    let torn_dir = tempfile::tempdir().expect("torn copy");
+    let troot = torn_dir.path().to_path_buf();
+    copy_tree(&root, &troot);
+    tear_column(&troot, "t", "2026.12.12", "ts", 100 * 8);
+
+    // Rewind the persisted floors so replay starts before the
+    // INSERT-120 record (the loader requires a verifying CRC
+    // trailer; recompute it over the rewound body).
+    let state_path = troot.join(".repl_state");
+    let text = std::fs::read_to_string(&state_path).expect("repl_state");
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.starts_with("crc=") {
+            continue;
+        }
+        if line.starts_with("applied_seq=") {
+            out.push_str("applied_seq=1\n");
+        } else if line.starts_with("synced_seq=") {
+            out.push_str("synced_seq=0\n");
+        } else if line.starts_with("seal_synced_seq=") {
+            out.push_str("seal_synced_seq=0\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
+    std::fs::write(&state_path, out).expect("rewind floors");
+
+    let mut n = 0usize;
+    // The open itself must succeed despite replay having to cross
+    // the damaged partition.
+    let (engine, state) = open_repl(&troot);
+    n += 1;
+    // Reads of the damaged partition still refuse loudly (#468).
+    let res = engine.execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 120");
+    assert!(
+        res.is_err(),
+        "damaged partition read must refuse, got {res:?}"
+    );
+    n += 1;
+    // Writes into the damaged partition refuse too.
+    let res = engine.execute("INSERT INTO t VALUES ('2026-12-12 01:00:00', 'S0', 5000, 1.0)");
+    assert!(
+        res.is_err(),
+        "damaged partition write must refuse, got {res:?}"
+    );
+    n += 1;
+    // Healthy tables and the healthy partition of the same table work.
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12 00:01:00', 31, 3.6)")
+        .expect("healthy table write must work");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 1001, 9.6)")
+        .expect("healthy partition of t must accept writes");
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("healthy table read must work");
+    assert!(
+        format!("{cnt:?}").contains('2'),
+        "quotes count after insert: {cnt:?}"
+    );
+    n += 3;
+    drop(engine);
+    drop(state);
+
+    // Deterministic: a second open (watermarks now past the skipped
+    // record) opens the same way and serves the healthy writes.
+    let (engine, _state) = open_repl(&troot);
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("second open: healthy read");
+    assert!(
+        format!("{cnt:?}").contains('2'),
+        "second open quotes count: {cnt:?}"
+    );
+    assert!(
+        engine
+            .execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 120")
+            .is_err(),
+        "second open: damaged partition still refuses"
+    );
+    n += 2;
+    eprintln!("damaged_partition_replay_still_opens_472 cases examined: N={n}");
+}
+
 /// Uncertified damage: a missing column file beside nonempty columns
 /// (recovery skips the partition). Reads must refuse, not serve the
 /// minimum (0) rows; other tables stay usable.

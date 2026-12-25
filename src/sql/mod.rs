@@ -1481,15 +1481,15 @@ impl Engine {
             // visible here only once the writer applies them.
             //
             // Damaged partitions are skipped by `recover_all` (with
-            // `skipped_error` reports; the open already warned). WAL
-            // replay into a skipped partition must NOT silently drop
-            // its records: `apply_append` re-derives the damage on
-            // access (`CorruptColumnFile`/`InvalidSchemaFile` from
-            // `row_count_for_date`) and the error propagates out of
-            // `replay_wal` without advancing `applied_seq` — the
-            // engine refuses to open rather than lose log records.
-            // (In Raft mode the same applies when committed entries
-            // are re-applied after startup.)
+            // `skipped_error` reports; the open already warned).
+            // #472 (superseding the earlier refuse-the-open policy):
+            // startup replay skips records targeting a damaged
+            // partition loudly (`replay_wal_skipping_damaged` below)
+            // instead of failing the whole open — the partition
+            // stays registered damaged and refuses every read/write,
+            // healthy tables work. Live-stream replay is unchanged.
+            // (In Raft mode the WAL is not replayed wholesale here;
+            // SM re-apply after startup keeps its own fencing.)
             if let Backend::Disk { db } = self.backend() {
                 if db.is_read_only() {
                     return Ok(());
@@ -1538,7 +1538,25 @@ impl Engine {
         // replayed frame), so `Wal::open` above already rests an
         // empty restored WAL at `applied + 1` — the shape this
         // deleted repair used to manufacture at startup.
-        self.replay_wal()?;
+        // #472: when recovery skipped a partition as damaged, startup
+        // replay must not fail the whole open on a record targeting
+        // that partition (the #468 damaged verdict makes the physical
+        // count/apply refuse, which used to brick `Engine::open`
+        // whenever the WAL still held an Append for the partition
+        // above the synced floor — a ~1-in-30 flake in
+        // `partial_read_468`). The damaged-tolerant replay below
+        // skips exactly those records (loudly, advancing `applied`
+        // past them) and applies everything else in order; the
+        // damaged partition itself keeps refusing every read/write
+        // through the registry, and healthy partitions are
+        // unaffected. With no damaged partition the unchanged
+        // `replay_wal` runs.
+        let damaged_open = matches!(self.backend(), Backend::Disk { db } if db.damaged_nonempty());
+        if damaged_open {
+            self.replay_wal_skipping_damaged(&state)?;
+        } else {
+            self.replay_wal()?;
+        }
         // Replay of an uncommitted matview build's staging-table
         // `CreateTable`/`Append` records recreates the staging
         // table + directory *after* `discover_disk_tables` swept
@@ -1548,6 +1566,170 @@ impl Engine {
         self.cleanup_orphan_matview_staging_dirs();
         let _ = state.apply_retention();
         Ok(())
+    }
+
+    /// Startup WAL replay for a tree with a recovery-skipped damaged
+    /// partition (#472; leader decision: the database opens, the
+    /// damaged partition refuses every read/write, healthy tables
+    /// work). Mirrors `replay_wal`'s loop (open-tx cut, seal floor,
+    /// snapshot fence, end-of-replay abort + checkpoint) with one
+    /// difference: a record whose apply refuses because its target
+    /// partition is registered damaged is skipped loudly and
+    /// `applied_seq` advances past it, instead of failing the open.
+    /// A `Batch` record failing that way is retried entry by entry
+    /// so healthy entries in the same batch still land. Every other
+    /// error propagates exactly as in `replay_wal`. Startup-only:
+    /// live-stream apply keeps its loud refusal (a live record for a
+    /// damaged partition must not be dropped silently — the node
+    /// fences/heals by snapshot instead).
+    fn replay_wal_skipping_damaged(
+        &self,
+        state: &std::sync::Arc<crate::repl::ReplState>,
+    ) -> Result<usize> {
+        use crate::repl::record::{LogRecord, RecordKind};
+
+        // A refusal counts as damaged-partition fallout when the
+        // registry is nonempty and the error is either the #468
+        // damaged verdict or the checkpoint's #388 refusal to
+        // re-certify the shrunk/torn bytes of that same partition
+        // (a checkpoint triggered mid-replay by an unrelated healthy
+        // record still walks every dirty partition, and the damaged
+        // one can never certify). Live paths keep both refusals.
+        let damaged_nonempty =
+            matches!(self.backend(), Backend::Disk { db } if db.damaged_nonempty());
+        fn damaged_refusal(err: &Error, damaged_nonempty: bool) -> bool {
+            damaged_nonempty
+                && matches!(err, Error::CorruptColumnFile(msg)
+                    if msg.contains("is damaged (skipped by recovery)")
+                        || msg.contains("refusing to re-certify"))
+        }
+
+        let wal = match state.wal() {
+            Some(w) => w,
+            None => return Ok(0),
+        };
+        let _lock = self.repl_write_lock().lock();
+        // No manifest certification during replay (same rule as
+        // `replay_wal`): the guard clears before the checkpoint.
+        let _replay_guard = state.begin_replay();
+        crate::manifest_recovery::clear_manifest_lsn_cache();
+        self.recover_open_txs_from_wal()?;
+        if state.needs_snapshot() {
+            return Ok(0);
+        }
+        let mut applied = state.applied_seq();
+        let seal_floor = state.seal_replay_floor();
+        if seal_floor < applied {
+            applied = seal_floor;
+        }
+        let first = wal.first_seq();
+        if first > applied + 1 {
+            applied = first - 1;
+            state.set_applied(applied)?;
+        }
+        let mut count = 0usize;
+        let mut skipped = 0usize;
+        loop {
+            let next = applied + 1;
+            let last = wal.last_seq();
+            if next > last {
+                break;
+            }
+            let record = match wal.read_at(next)? {
+                Some(r) => r,
+                None => {
+                    return Err(Error::LogGap(format!(
+                        "WAL replay missing seq {next} (first={}, last={last})",
+                        wal.first_seq(),
+                    )));
+                }
+            };
+            match self.apply_log_record_locked_from_wal(&record) {
+                Ok(()) => {}
+                Err(e) if damaged_refusal(&e, damaged_nonempty) => {
+                    // A batch may mix healthy and damaged targets:
+                    // retry entry by entry so the healthy entries
+                    // still land (positional idempotence makes the
+                    // re-apply of the pre-failure prefix safe).
+                    let mut batch_entries: Vec<RecordKind> = Vec::new();
+                    if let RecordKind::Batch { entries } = &record.kind {
+                        if entries.len() > 1 {
+                            batch_entries = entries.clone();
+                        }
+                    }
+                    if !batch_entries.is_empty() {
+                        for entry in batch_entries {
+                            let sub = LogRecord {
+                                seq: record.seq,
+                                term: record.term,
+                                leader: record.leader,
+                                kind: entry,
+                            };
+                            match self.apply_log_record_locked_from_wal(&sub) {
+                                Ok(()) => {}
+                                Err(e2) if damaged_refusal(&e2, damaged_nonempty) => {
+                                    skipped += 1;
+                                    eprintln!(
+                                        "[repl] startup replay: skipping Batch entry at seq {} \
+                                         targeting a damaged partition (#472): {e2}",
+                                        record.seq
+                                    );
+                                }
+                                Err(e2) => return Err(e2),
+                            }
+                        }
+                    } else {
+                        skipped += 1;
+                        eprintln!(
+                            "[repl] startup replay: skipping record seq {} targeting a damaged \
+                             partition (#472): {e}",
+                            record.seq
+                        );
+                    }
+                    if record.seq > state.applied_seq() {
+                        state.set_applied(record.seq)?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            applied = record.seq;
+            count += 1;
+            if count > 10_000_000 {
+                break;
+            }
+        }
+        if state.is_write_allowed() {
+            self.abort_open_txs()?;
+        }
+        if applied > state.applied_seq() {
+            state.set_applied(applied)?;
+        }
+        drop(_replay_guard);
+        if count > 0 {
+            // The end-of-replay checkpoint certifies every dirty
+            // partition; a damaged one can never certify (#388) and
+            // must not fail the open it just survived. Its old
+            // manifest/sidecar stay untouched, so recovery keeps
+            // reporting the damage on every open.
+            match self.checkpoint_applied() {
+                Ok(()) => {}
+                Err(e) if damaged_refusal(&e, damaged_nonempty) => {
+                    eprintln!(
+                        "[repl] startup replay (#472): end-of-replay checkpoint refused on the \
+                         damaged partition; continuing without certifying it: {e}"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if skipped > 0 {
+            eprintln!(
+                "[repl] startup replay (#472): skipped {skipped} record(s) targeting damaged \
+                 partition(s); those partitions keep refusing reads/writes until restored or \
+                 healed from a peer"
+            );
+        }
+        Ok(count)
     }
 
     /// Close handles for a root-directory swap (snapshot install), then
