@@ -720,6 +720,28 @@ pub(crate) fn auto_seal_vacuum_risk(handle: &TableHandle, date: Date) -> bool {
     !matches!(snap.partition.cluster_parted_index(), Ok(Some(_)))
 }
 
+/// Whether a background publish (seal / vacuum / compress / tier-move
+/// finalize) for `(handle, date)` would materialize live DELETE or
+/// UPDATE overlays into a rewritten body, so pre-publish appends must
+/// already be certified (`synced_seq` past them) before the publish
+/// lands (#476). Without that barrier a crash between the publish
+/// flip and the publish's own post-checkpoint lets restart replay
+/// re-land a pre-publish Append into the rewritten body, which
+/// refuses boot at `verify_overlapping_prefix`. Scoped to partitions
+/// carrying live overlays: an overlay-free publish rewrites bytes
+/// idempotently, so plain publishes stay off the synchronous path.
+pub(crate) fn overlay_publish_risk(handle: &TableHandle, date: Date) -> bool {
+    if handle.is_in_memory() {
+        return false;
+    }
+    let snaps = handle.disk_snapshots_grouped(&[date]);
+    let Some(Ok(snap)) = snaps.first() else {
+        return false;
+    };
+    snap.deleted.as_ref().is_some_and(|d| d.deleted_count > 0)
+        || snap.updated.as_ref().is_some_and(|u| !u.patches.is_empty())
+}
+
 /// Every table name a record touches (including Batch entries).
 fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
     match kind {
@@ -1713,6 +1735,40 @@ impl crate::Engine {
         out
     }
 
+    /// Whether this record's background publish would materialize
+    /// live overlays into a rewritten body and therefore needs the
+    /// synchronous certification barrier at apply (#476): the
+    /// checkpoint below certifies every record below this one
+    /// (`synced_seq`/`seal_synced_seq` capped just under the pending
+    /// publish seq), so a crash after the publish flips but before
+    /// its own post-publish checkpoint still cannot replay
+    /// pre-publish appends into the rewritten body. Computed
+    /// pre-apply from the record's own fenced overlay identities
+    /// (vacuum), the live overlay snapshot (seal/close), or the
+    /// layout delta (compress — a genuine publish always rewrites
+    /// the body encoding). Overlay-free publishes stay deferred:
+    /// DELETE/UPDATE latency (#382) is unaffected.
+    fn publish_barrier(&self, kind: &RecordKind) -> bool {
+        match kind {
+            RecordKind::VacuumPartition {
+                deleted_count,
+                updated_txid,
+                ..
+            } => *deleted_count > 0 || updated_txid.is_some(),
+            RecordKind::CompressPartition {
+                source_desc,
+                expected_desc,
+                ..
+            } => source_desc != expected_desc,
+            RecordKind::SealPartition { table, date, .. }
+            | RecordKind::ClosePartition { table, date } => self
+                .lookup_table(table)
+                .is_ok_and(|h| overlay_publish_risk(&h, *date)),
+            RecordKind::Batch { entries } => entries.iter().any(|e| self.publish_barrier(e)),
+            _ => false,
+        }
+    }
+
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
     pub fn apply_log_record(&self, record: &LogRecord) -> Result<()> {
@@ -1815,6 +1871,9 @@ impl crate::Engine {
         // removes rows, so replay of earlier appends into the sealed
         // tree would false-diverge. Checkpoint after apply if one did.
         let vacuum_watch = self.vacuum_watch(&record.kind);
+        // Pre-apply publish-risk snapshot for the certification
+        // barrier below (#476, see `publish_barrier`).
+        let publish_barrier = self.publish_barrier(&record.kind);
         // Background-seal determinism barrier. A `SealPartition`
         // record at an earlier log position only SCHEDULED a build on
         // this node; the publish (generation flip, and tombstone
@@ -2169,6 +2228,10 @@ impl crate::Engine {
         // before its background publish can flip the generation —
         // so filtering seals stay covered exactly as before, and
         // the checkpoint moves off the DELETE statement itself.
+        // Explicit Vacuum/Compress records and seals carrying live
+        // UPDATE overlays take the same barrier at their own apply
+        // (`publish_barrier`, #476) — scoped to overlay-carrying
+        // publishes only, so plain DELETE/UPDATE stay deferred.
         // (2) *Chunked-delete staging anchors*: released below
         // without the checkpoint (their overlays are already
         // strict-published; `blocked_before` unpins in memory and
@@ -2183,11 +2246,16 @@ impl crate::Engine {
         let vacuumed = vacuum_watch
             .iter()
             .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
-        // A `VacuumPartition` record never checkpoints at apply time:
-        // its bg publish checkpoints after the flip is durable
-        // (`bg_seal::checkpoint_after_vacuum`, DELETE §9.5) — for a
-        // Batch carrying one, no other trigger here fires either
-        // (vacuum_watch only watches top-level seal/close kinds).
+        // A `VacuumPartition` record checkpoints at apply time only
+        // when its publish would materialize live overlays
+        // (`publish_barrier`, #476): its bg publish checkpoints after
+        // the flip is durable (`bg_seal::checkpoint_after_vacuum`,
+        // DELETE §9.5), but a kill in that window used to leave
+        // `synced_seq` below the pre-vacuum appends, so restart
+        // replay re-landed them into the rewritten body and refused
+        // boot. The barrier checkpoint is capped just under the
+        // pending publish seq, certifying exactly those appends.
+        // Overlay-free vacuums keep the deferred path.
         let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
         // Table-name removal keeps its synchronous checkpoint: the
         // name may be reused immediately, and earlier records must
@@ -2195,7 +2263,8 @@ impl crate::Engine {
         // Pure-insert TxDmlCommits never checkpointed here either —
         // the WAL owns their durability and the throttled detached
         // checkpoint bounds the replay tail (#209).
-        let need_checkpoint = !is_vacuum_record && (removes_a_table_name(&record.kind) || vacuumed);
+        let need_checkpoint = publish_barrier
+            || (!is_vacuum_record && (removes_a_table_name(&record.kind) || vacuumed));
         if need_checkpoint {
             self.checkpoint_applied()?;
         }

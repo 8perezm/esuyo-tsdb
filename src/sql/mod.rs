@@ -2570,6 +2570,33 @@ impl Engine {
                     finalize_check: Some(finalize_check),
                     ..Default::default()
                 };
+                // #476 barrier: moving finalizes/seals the date's
+                // partitions locally (no WAL record), materializing
+                // live overlays into the moved body. Certify first
+                // when overlays are live, so a kill after the move
+                // cannot replay pre-move appends into the sealed
+                // body on restart. Overlay-free moves stay deferred.
+                // The risk probe is the cheap file-state pair
+                // (live UPDATE overlay / tombstone waste): a full
+                // snapshot here would pin partition templates and
+                // block writers ahead of the move fence.
+                if self.replication().is_some() {
+                    let risky = {
+                        let catalog = self
+                            .catalog()
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        catalog.values().any(|h| {
+                            h.partition_has_live_update(date).unwrap_or(false)
+                                || h.vacuum_waste_for_date(date)
+                                    .and_then(Result::ok)
+                                    .is_some_and(|(_, deleted, _)| deleted > 0)
+                        })
+                    };
+                    if risky {
+                        self.checkpoint_applied()?;
+                    }
+                }
                 let outcome = db.move_partition(date, &tier, opts)?;
                 cmd("MOVE", if outcome.already_there { 0 } else { 1 })
             }
@@ -2631,6 +2658,25 @@ impl Engine {
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         for handle in catalog.values() {
                             handle.invalidate_date_bg(info.date);
+                        }
+                    }
+                    // #476 barrier (see MovePartition arm): certify
+                    // overlay-carrying partitions before the move.
+                    if self.replication().is_some() {
+                        let risky = {
+                            let catalog = self
+                                .catalog()
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            catalog.values().any(|h| {
+                                h.partition_has_live_update(info.date).unwrap_or(false)
+                                    || h.vacuum_waste_for_date(info.date)
+                                        .and_then(Result::ok)
+                                        .is_some_and(|(_, deleted, _)| deleted > 0)
+                            })
+                        };
+                        if risky {
+                            self.checkpoint_applied()?;
                         }
                     }
                     let outcome = tiers.move_date(info.date, &tier, opts)?;
