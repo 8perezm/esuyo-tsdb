@@ -5304,6 +5304,12 @@ pub(crate) fn write_seeded_repl_state(
     if !lineage_id.is_empty() {
         body.push_str(&format!("lineage_id={lineage_id}\n"));
     }
+    // #397 Step 1c (§2.3): seeded state carries the same CRC trailer
+    // as `persist_locked` writes.
+    body.push_str(&format!(
+        "crc={:08x}\n",
+        crate::repl::log::crc32c(body.as_bytes())
+    ));
     let path = dest.join(".repl_state");
     fs::write(&path, body)?;
     set_file_mode_0600(&path);

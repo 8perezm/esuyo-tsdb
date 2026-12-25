@@ -8825,6 +8825,12 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect(".repl_state exists");
         let mut out = String::new();
         for line in text.lines() {
+            // Strip the stale CRC trailer; a fresh one is
+            // recomputed over the rewritten body below (the
+            // loader requires a verifying trailer).
+            if line.starts_with("crc=") {
+                continue;
+            }
             if line.starts_with("applied_seq=") {
                 out.push_str(&format!("applied_seq={wal_seq}"));
             } else {
@@ -8832,6 +8838,10 @@ mod tests {
             }
             out.push('\n');
         }
+        out.push_str(&format!(
+            "crc={:08x}\n",
+            crate::repl::log::crc32c(out.as_bytes())
+        ));
         std::fs::write(&path, out).expect("rewrite .repl_state");
     }
 
@@ -8858,12 +8868,23 @@ mod tests {
             let _ = std::fs::remove_dir_all(root.join("wal"));
             set_persisted_applied_seq(root, applied);
             let path = root.join(".repl_state");
-            let mut text = std::fs::read_to_string(&path).expect(".repl_state");
+            let text = std::fs::read_to_string(&path).expect(".repl_state");
             if !text.contains("snap_base_seq=") {
-                text.push_str(&format!(
+                // Strip the CRC trailer set_persisted_applied_seq
+                // sealed, append the snap-base lines, and reseal.
+                let mut body: String = text
+                    .lines()
+                    .filter(|l| !l.starts_with("crc="))
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+                body.push_str(&format!(
                     "snap_base_seq={snap_base}\nsnap_base_term=1\nsnap_base_crc=00000001\n"
                 ));
-                std::fs::write(&path, text).expect("rewrite .repl_state");
+                body.push_str(&format!(
+                    "crc={:08x}\n",
+                    crate::repl::log::crc32c(body.as_bytes())
+                ));
+                std::fs::write(&path, body).expect("rewrite .repl_state");
             }
         }
 

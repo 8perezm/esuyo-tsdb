@@ -1,0 +1,1241 @@
+//! Step 1c boot cut + piece-skip support (#397, plan §5.2 steps 1–4).
+//!
+//! The checkpoint writer (Step 1b, [`crate::manifest_writer`]) certifies
+//! each partition's durable state in its `.manifest`: generation, schema
+//! pin, per-column lengths/CRCs, overlay pointers, and the partition
+//! `lsn`. Before Step 1c nothing read those records at boot: torn-tail
+//! recovery equalized column files to the minimum column length and the
+//! visible watermark seeded from whatever physical lengths survived —
+//! including rows from records the boot replay had not reached yet
+//! (power-loss frontier surplus, #424 seeds 3007/3016/3017), which then
+//! refused at the TxCommit allocated-start guard.
+//!
+//! This module is the read side:
+//!
+//! * [`prepare_boot_cut`] classifies a partition's manifest against the
+//!   live generation/schema. **Strict** (manifest generation is the
+//!   resolved storage generation and its `schema_crc` matches the
+//!   partition `.schema`): recovery cuts column files to the recorded
+//!   lengths after verifying every recorded prefix CRC, and restores
+//!   overlay pointers / `.closed` / `CURRENT` / a lost `.attrs` from
+//!   the manifest (§5.2 step 3). A short file or prefix-CRC mismatch is
+//!   a loud refusal — bytes a manifest certified were synced before
+//!   its rename, so their loss is genuine corruption, not a torn tail.
+//! * **Stale schema, same generation** (`.schema` rewritten after
+//!   certification but no publish flipped the generation — the
+//!   transitional Stage-1 state until Step 2b makes the manifest
+//!   rename the publish commit point): only the certified *row
+//!   count* is applied, and only when the live files physically hold
+//!   at least that many rows. The physical prefix is still the
+//!   certified prefix in an unchanged generation (appends only grow
+//!   it), so a row-count cut is sound. Overlays/markers belong to the
+//!   successor state and are left alone (overshot uncertified
+//!   pointers are dropped — see [`drop_overshot_pointers`]).
+//! * **Stale generation** (a publish flipped `CURRENT` after
+//!   certification): no boot cut at all. A successor generation is a
+//!   rewrite — seal/vacuum/ALTER republishes can reorder rows — so
+//!   its physical prefix is NOT the certified prefix even when it
+//!   holds ≥ certified rows (seed 3017: cutting the post-vacuum
+//!   generation to the pre-ALTER manifest's 9 rows kept later ops'
+//!   rows inside the "prefix" and replay then re-landed them,
+//!   duplicating rids). Legacy recovery plus the TxCommit surplus
+//!   path (verify `[start,end)` against the segment, else truncate
+//!   to `start` and merge) owns this case. The manifest `lsn`
+//!   remains valid for piece-skip either way: the successor
+//!   generation reflects every record ≤ lsn.
+//! * No manifest: legacy torn-tail recovery, unchanged (Step 1c keeps
+//!   the existing guards alongside; the manifest is an additional,
+//!   stronger record, never a prerequisite for opening a directory).
+//!
+//! Piece-skip (§5.2 step 5, alongside the existing guards): replay
+//! consults [`cached_manifest_lsn`] per partition; a piece whose record
+//! `seq <= lsn` was already reflected when the manifest was certified
+//! and is skipped whole — no shape conversion, no population-count
+//! discard. The cache is process-local and keyed by partition path;
+//! manifest `lsn` only ever advances for a given path within one WAL
+//! epoch, and a stale-low entry merely falls back to the guards, so a
+//! missed invalidation can at worst lose the shortcut, never skip a
+//! piece that still needs landing. [`clear_manifest_lsn_cache`] runs
+//! at the start of every `replay_wal` (manifests are static during
+//! replay: rule 6 forbids certification then).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+use crate::manifest::{ManifestColumnKind, ManifestState, PartitionManifest};
+use crate::partition::{
+    crc32c_fast, deleted_bitmap_file_name, sync_dir, DeletedPointer, UpdatedPointer,
+    DELETED_POINTER_FILE, UPDATED_POINTER_FILE,
+};
+use crate::repl::log::crc32c;
+use crate::types::{parse_schema_file_text, var_blob_file_name, ColumnDef};
+
+/// Classification of one partition's `.manifest` for the boot cut.
+#[derive(Debug, Clone)]
+pub(crate) struct BootCut {
+    /// The loaded manifest.
+    pub manifest: PartitionManifest,
+    /// True when the manifest names the resolved storage generation
+    /// and the current `.schema` bytes match its pin: recorded
+    /// lengths/CRCs are authoritative for the live files.
+    pub strict: bool,
+    /// Certified physical row count (`manifest.rows`).
+    pub target_rows: usize,
+}
+
+fn refuse(what: String) -> Error {
+    Error::CorruptColumnFile(format!("boot cut (#397 Step 1c): {what}"))
+}
+
+/// Effective boot-cut gate floor (#397 Step 1c) from the persisted
+/// `.repl_state` watermarks and the WAL tip.
+///
+/// Cutting rows of records in `(lsn, applied]` is unsound:
+/// `replay_wal` resumes at `applied + 1` (Raft redelivery likewise
+/// starts above the applied watermark), so already-applied records
+/// are never re-delivered. And when the WAL tip lags the persisted
+/// `applied` (a node that applied records directly without writing
+/// them to its WAL, or a torn-away WAL tail), rows beyond the
+/// manifest may belong to applied-but-unlogged records — cutting
+/// loses acked rows silently (replay_idempotence seed 2: strict
+/// manifest lsn=22, persisted applied=22, wal tip=0, cut removed an
+/// applied seq-23 insert no replay could re-land). So: cut only
+/// when the manifest covers every persisted-applied record
+/// (`lsn >= applied`) AND the WAL covers the persisted watermark
+/// (`wal_last >= applied`); otherwise the floor is raised past any
+/// manifest (`u64::MAX`) and legacy recovery + the surplus paths
+/// own the partition. In the allowed case, surplus rows beyond
+/// `lsn` can only come from records `> applied` — the torn
+/// power-loss frontier — which replay lands exactly once.
+pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: bool) -> u64 {
+    if wal_covers_applied {
+        synced_seq.max(applied_seq)
+    } else {
+        u64::MAX
+    }
+}
+
+/// Bounded check: does the WAL under `<root>/wal` provably cover
+/// the persisted `applied` watermark (a valid frame with
+/// `seq >= applied` exists)? This replaces the original
+/// `wal_last_seq` full-segment read+CRC (review #448: +33% boot
+/// latency — every replicated boot paid one extra 64 MiB read and
+/// CRC pass before the WAL's own open scan).
+///
+/// Soundness is positive-evidence only: `true` requires either
+/// segment-name arithmetic (`last_first > applied` ⇒ the tip is at
+/// least `last_first - 1 >= applied`; the empty-active-segment
+/// bound, contiguity re-validated by the real WAL open) or a
+/// CRC-valid frame at/after `applied`. Every inconclusive path
+/// returns `false` (no cut; legacy recovery owns the partition),
+/// so the safety gate is exactly as strong as before — only the
+/// *cost* of proving coverage is bounded:
+///
+/// * Phase A (forward header walk): reads 24-byte frame headers
+///   only (len + seq), seeking over bodies without reading or
+///   CRC-ing them, until a frame reaches `applied`; that single
+///   candidate frame is then CRC-verified (bodies over the cap
+///   fall through to Phase B). A torn/implausible/gap header
+///   before `applied` stops the walk with `false` — the exact
+///   sequential-tip semantics of `repl::log::scan_segment`. The
+///   walk is budget-capped in frames, so a segment of many tiny
+///   frames falls through instead of paying per-frame syscalls
+///   without bound.
+/// * Phase B (bounded tail search): probes backward from the
+///   physical EOF in fixed chunks for the topmost non-zero chunk
+///   (segments are presized with a zero tail past the logical
+///   end), then scans a bounded window around it backward for a
+///   CRC-valid frame with `seq >= applied` that is chain-linked
+///   to a valid predecessor (`seq - 1` ending exactly at its
+///   start, or the segment's first frame at offset 0) — a lone
+///   CRC-valid frame after torn garbage does not count.
+pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
+    if applied_seq == 0 {
+        return true;
+    }
+    const WALK_FRAME_BUDGET: usize = 8192;
+    const CANDIDATE_CRC_CAP: usize = 4 * 1024 * 1024;
+    const PROBE_CHUNK: u64 = 1024 * 1024;
+    const PROBE_BUDGET: u64 = 16 * PROBE_CHUNK;
+    const TAIL_SLACK: u64 = 2 * 1024 * 1024;
+
+    let wal_dir = root.join("wal");
+    let Ok(rd) = std::fs::read_dir(&wal_dir) else {
+        return false;
+    };
+    let mut segments: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|x| x == "seg")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.len() == 24 && n[..20].bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    segments.sort();
+    let Some(last_seg) = segments.last() else {
+        return false;
+    };
+    let last_first: u64 = last_seg
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n[..20].parse().unwrap_or(0))
+        .unwrap_or(0);
+    if last_first > applied_seq {
+        return true;
+    }
+    // applied >= last_first: the covering frame, if any, is in the
+    // last segment.
+    let Ok(mut file) = std::fs::File::open(last_seg) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if file_len < 25 {
+        return false;
+    }
+    let max_seq = last_first.saturating_add(file_len / 25 + 1);
+
+    // ---- Phase A: forward header walk (no payload reads/CRCs
+    // except the single candidate frame that reaches `applied`).
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut off: u64 = 0;
+        let mut expected: u64 = last_first;
+        let mut walked: usize = 0;
+        let mut fallthrough = false;
+        while walked < WALK_FRAME_BUDGET {
+            walked += 1;
+            let mut header = [0u8; 24];
+            if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
+                return false; // EOF before `applied`: tip < applied
+            }
+            let len = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4])) as usize;
+            if !(21..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
+                return false; // torn/zero tail before `applied`
+            }
+            let seq = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+            if seq != expected {
+                return false; // gap/corruption: sequential tip < applied
+            }
+            if seq >= applied_seq {
+                if len > CANDIDATE_CRC_CAP {
+                    fallthrough = true;
+                    break;
+                }
+                // Body is `len - 4` bytes at `off + 8`; the first
+                // 16 body bytes (term+seq) are already in hand.
+                let mut body = vec![0u8; len - 4];
+                body[..16].copy_from_slice(&header[8..24]);
+                if file.read_exact(&mut body[16..]).is_err() {
+                    return false;
+                }
+                let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
+                return crc32c(&body) == crc_stored;
+            }
+            expected += 1;
+            off += 4 + len as u64;
+        }
+        if walked >= WALK_FRAME_BUDGET {
+            fallthrough = true;
+        }
+        if !fallthrough {
+            return false;
+        }
+    }
+
+    // ---- Phase B: bounded tail search around the logical end.
+    use std::io::{Read, Seek, SeekFrom};
+    // Probe backward for the topmost non-zero chunk.
+    let mut probe_end = file_len;
+    let mut top_chunk: Option<(u64, u64)> = None;
+    let mut probed: u64 = 0;
+    let mut buf = vec![0u8; PROBE_CHUNK as usize];
+    while probe_end > 0 && probed <= PROBE_BUDGET {
+        let start = probe_end.saturating_sub(PROBE_CHUNK);
+        let want = (probe_end - start) as usize;
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf[..want]).is_err()
+        {
+            return false;
+        }
+        probed += want as u64;
+        if buf[..want].iter().any(|&b| b != 0) {
+            top_chunk = Some((start, probe_end));
+            break;
+        }
+        probe_end = start;
+    }
+    let Some((chunk_start, chunk_end)) = top_chunk else {
+        return false;
+    };
+    let window_start = chunk_start.saturating_sub(TAIL_SLACK);
+    let window_end = (chunk_end + TAIL_SLACK).min(file_len);
+    let window_len = (window_end - window_start) as usize;
+    if window_len < 25 {
+        return false;
+    }
+    let mut window = vec![0u8; window_len];
+    if file.seek(SeekFrom::Start(window_start)).is_err() || file.read_exact(&mut window).is_err() {
+        return false;
+    }
+    // CRC-valid frame at `off` in the window: (seq, end offset).
+    // Cheap filters first (len, seq range), CRC last.
+    let valid_frame = |off: usize| -> Option<(u64, usize)> {
+        if window.len() - off < 25 {
+            return None;
+        }
+        let len = u32::from_le_bytes(window[off..off + 4].try_into().ok()?) as usize;
+        if !(21..=512 * 1024 * 1024).contains(&len) {
+            return None;
+        }
+        let end = off + 4 + len;
+        if end > window.len() {
+            return None;
+        }
+        let seq = u64::from_le_bytes(window[off + 16..off + 24].try_into().ok()?);
+        if !(last_first..=max_seq).contains(&seq) {
+            return None;
+        }
+        let crc_stored = u32::from_le_bytes(window[off + 4..off + 8].try_into().ok()?);
+        if crc32c(&window[off + 8..off + 4 + len]) != crc_stored {
+            return None;
+        }
+        Some((seq, end))
+    };
+    let mut off = window.len() - 25;
+    loop {
+        if let Some((seq, _)) = valid_frame(off) {
+            if seq >= applied_seq {
+                let file_off = window_start + off as u64;
+                if file_off == 0 {
+                    if seq == last_first {
+                        return true;
+                    }
+                } else {
+                    // Chain: a valid predecessor (seq-1) must end
+                    // exactly at this frame's start.
+                    let mut p = off.saturating_sub(25);
+                    loop {
+                        if let Some((pseq, pend)) = valid_frame(p) {
+                            if pend == off && pseq + 1 == seq {
+                                return true;
+                            }
+                        }
+                        if p == 0 {
+                            break;
+                        }
+                        p -= 1;
+                    }
+                }
+            }
+        }
+        if off == 0 {
+            break;
+        }
+        off -= 1;
+    }
+    false
+}
+
+/// Load `.manifest` at `path` and classify it against the resolved
+/// `storage` generation and the partition's `schema` (§5.2 steps 1–2).
+/// `Ok(None)` = no manifest; legacy recovery applies unchanged.
+/// A manifest that exists but does not parse is a loud refusal (the
+/// atomic rename means a torn manifest is corruption, not a crash
+/// artifact), as are identity mismatches.
+pub(crate) fn prepare_boot_cut(
+    path: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    replay_floor: u64,
+) -> Result<Option<BootCut>> {
+    let Some(manifest) = PartitionManifest::read_from(path)? else {
+        return Ok(None);
+    };
+    // Transitional Step-1c gate: while the persisted `synced_seq`
+    // floor still drives replay skipping (Step 2a replaces it with
+    // derived positions), cutting to a manifest whose lsn lags the
+    // floor would destroy rows in (lsn, floor] that replay will not
+    // re-land. Only cut when the manifest covers the floor: every
+    // record ≤ lsn is piece-skipped or floor-skipped, everything
+    // above replays. Legacy recovery + guards own the lagging case.
+    if manifest.lsn < replay_floor {
+        eprintln!(
+            "[bootcut] {}: manifest lsn {} lags replay floor {}; leaving legacy recovery",
+            path.display(),
+            manifest.lsn,
+            replay_floor
+        );
+        return Ok(None);
+    }
+    if manifest.state == ManifestState::Removed {
+        // Step 2c owns removal records; a removed partition is empty
+        // by definition and the legacy path (plus the table-level
+        // floor fence) handles its leftovers. Never cut to 0 here.
+        return Ok(None);
+    }
+    manifest.verify_partition_path(path)?;
+    // Identity: the manifest's table incarnation must be the one the
+    // partition's `.schema` names (#415 N3 carry-over). A zero on
+    // either side (legacy accumulators) cannot be compared.
+    let schema_bytes = std::fs::read(path.join(".schema"))?;
+    let schema_text = std::str::from_utf8(&schema_bytes)
+        .map_err(|_| refuse(format!("{}: .schema is not UTF-8", path.display())))?;
+    let parsed = parse_schema_file_text(schema_text)?;
+    if manifest.table_id != 0
+        && parsed
+            .table_id
+            .is_some_and(|id| id != 0 && id != manifest.table_id)
+    {
+        return Err(refuse(format!(
+            "manifest table_id {} != .schema table_id {:?} at {} (stale incarnation record)",
+            manifest.table_id,
+            parsed.table_id,
+            path.display()
+        )));
+    }
+    // Generation identity: the resolved storage dir must be the
+    // manifest's named generation (legacy gen 0 = the root itself).
+    let generation_matches = match &manifest.generation {
+        Some(gen) => storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == gen),
+        None => storage == path,
+    };
+    let schema_matches = crc32c(&schema_bytes) == manifest.schema_crc;
+    let strict = generation_matches && schema_matches && manifest.layout.codec_crc == 0;
+    if strict {
+        verify_manifest_columns(&manifest, schema, path)?;
+    } else if !generation_matches {
+        // Stale-generation manifest (seed 3017 mechanism, module
+        // docs): the live generation is a rewrite whose physical
+        // prefix need not be the certified prefix, so a row-count
+        // cut can keep later records' rows and replay duplicates
+        // them. Legacy recovery + the TxCommit surplus path own
+        // this partition; piece-skip still uses the manifest lsn.
+        eprintln!(
+            "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) names a superseded \
+             generation vs live storage {}; leaving legacy recovery",
+            path.display(),
+            manifest.lsn,
+            manifest.schema_version,
+            manifest.generation,
+            storage.display()
+        );
+        return Ok(None);
+    } else {
+        eprintln!(
+            "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) is stale vs live \
+             schema; applying certified row count only",
+            path.display(),
+            manifest.lsn,
+            manifest.schema_version,
+            manifest.generation,
+        );
+    }
+    let target_rows = usize::try_from(manifest.rows).map_err(|_| {
+        refuse(format!(
+            "manifest rows {} overflows usize at {}",
+            manifest.rows,
+            path.display()
+        ))
+    })?;
+    Ok(Some(BootCut {
+        manifest,
+        strict,
+        target_rows,
+    }))
+}
+
+/// Strict-case shape check (§5.2 step 2): manifest column lines must
+/// match the schema in name/order/kind, fixed lengths must be exactly
+/// `rows * width`, varoff lengths `8 * (rows + 1)`.
+fn verify_manifest_columns(
+    manifest: &PartitionManifest,
+    schema: &[ColumnDef],
+    path: &Path,
+) -> Result<()> {
+    let mut expected: Vec<(String, ManifestColumnKind)> = Vec::new();
+    for def in schema {
+        if def.is_var_blob_storage() {
+            expected.push((def.name.clone(), ManifestColumnKind::VarOffset));
+            expected.push((var_blob_file_name(&def.name), ManifestColumnKind::VarBlob));
+        } else {
+            expected.push((def.name.clone(), ManifestColumnKind::Fixed));
+        }
+    }
+    if manifest.columns.len() != expected.len() {
+        return Err(refuse(format!(
+            "manifest has {} column lines, schema {} implies {} at {}",
+            manifest.columns.len(),
+            manifest.schema_version,
+            expected.len(),
+            path.display()
+        )));
+    }
+    for (col, (want_name, want_kind)) in manifest.columns.iter().zip(expected.iter()) {
+        if &col.name != want_name || col.kind != *want_kind {
+            return Err(refuse(format!(
+                "manifest column {:?}/{:?} != schema {:?}/{:?} at {}",
+                col.name,
+                col.kind,
+                want_name,
+                want_kind,
+                path.display()
+            )));
+        }
+        let bad_len = match col.kind {
+            ManifestColumnKind::Fixed => {
+                let def = schema
+                    .iter()
+                    .find(|d| !d.is_var_blob_storage() && d.name == col.name)
+                    .expect("matched above");
+                let width = def.require_fixed_width().map_err(|_| {
+                    refuse(format!(
+                        "column {:?} has no fixed width at {}",
+                        col.name,
+                        path.display()
+                    ))
+                })? as u64;
+                col.len != manifest.rows.saturating_mul(width)
+            }
+            ManifestColumnKind::VarOffset => col.len != (manifest.rows + 1).saturating_mul(8),
+            ManifestColumnKind::VarBlob => false,
+        };
+        if bad_len {
+            return Err(refuse(format!(
+                "manifest len {} for {:?} inconsistent with rows={} at {}",
+                col.len,
+                col.name,
+                manifest.rows,
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict case: every recorded file must still hold at least its
+/// recorded length with a matching prefix CRC (§5.2 step 3). Called
+/// before any truncation modifies files. A var-blob's recorded length
+/// must also equal the blob prefix the (verified) offsets imply at
+/// `target_rows`.
+pub(crate) fn verify_boot_cut_prefix(
+    cut: &BootCut,
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Result<()> {
+    debug_assert!(cut.strict);
+    let manifest = &cut.manifest;
+    for col in &manifest.columns {
+        let file_path = storage.join(&col.name);
+        let meta = match std::fs::metadata(&file_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && col.len == 0 && col.crc == 0 => {
+                continue;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        if meta.len() < col.len {
+            return Err(refuse(format!(
+                "column file {} is {} bytes, shorter than the manifest-certified {} \
+                 (certified bytes lost — refusing to guess)",
+                file_path.display(),
+                meta.len(),
+                col.len
+            )));
+        }
+        if col.len > 0 {
+            let bytes = std::fs::read(&file_path)?;
+            if crc32c_fast(&bytes[..col.len as usize]) != col.crc {
+                return Err(refuse(format!(
+                    "column file {} prefix CRC mismatch against the partition manifest \
+                     (certified bytes diverged — refusing to open)",
+                    file_path.display()
+                )));
+            }
+        }
+    }
+    // Var-blob recorded lengths must match the offsets-implied prefix.
+    for def in schema.iter().filter(|d| d.is_var_blob_storage()) {
+        let blob_name = var_blob_file_name(&def.name);
+        let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
+            continue;
+        };
+        let offsets_path = storage.join(&def.name);
+        let blob_path = storage.join(&blob_name);
+        if let Ok(want) =
+            crate::partition::var_blob_len_at(&offsets_path, &blob_path, manifest.rows)
+        {
+            if want != recorded.len {
+                return Err(refuse(format!(
+                    "var blob {} recorded {} bytes but offsets imply {} at rows={} ({})",
+                    blob_path.display(),
+                    recorded.len,
+                    want,
+                    manifest.rows,
+                    storage.display()
+                )));
+            }
+        }
+        // An unreadable offsets file already failed its own prefix
+        // verification above when recorded; nothing more to prove here.
+    }
+    // Sealed layout: the cluster column's `.parted` is manifest-pinned
+    // (§5.2 step 2) — absent/corrupt under a sealed manifest refuses,
+    // never silently discards.
+    if manifest.layout.body_rows > 0 {
+        let Some(cluster) = &manifest.cluster_col else {
+            return Err(refuse(format!(
+                "sealed manifest (body_rows={}) without a cluster column at {}",
+                manifest.layout.body_rows,
+                storage.display()
+            )));
+        };
+        let parted_path = crate::attributes::PartedIndex::file_path(storage, cluster);
+        let loaded = crate::attributes::PartedIndex::load(storage, cluster).map_err(|e| {
+            refuse(format!(
+                "sealed manifest requires a loadable .parted {}: {e}",
+                parted_path.display()
+            ))
+        })?;
+        let Some(pi) = loaded else {
+            return Err(refuse(format!(
+                "sealed manifest requires .parted {} but none is stored",
+                parted_path.display()
+            )));
+        };
+        // `parted_crc` pins the serialized offsets table (design
+        // §4.6), not the whole `.parted` file (header excluded).
+        let mut offset_bytes = Vec::with_capacity(pi.offsets().len() * 8);
+        for o in pi.offsets() {
+            offset_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        if crc32c_fast(&offset_bytes) != manifest.layout.parted_crc
+            || pi.body_rows() as u64 != manifest.layout.body_rows
+        {
+            return Err(refuse(format!(
+                ".parted {} disagrees with the sealed partition manifest layout",
+                parted_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict case, after the truncation loop (§5.2 step 3): restore the
+/// overlay pointer files from the certified pointer bytes (or remove
+/// them when the manifest certifies none), restore `.closed`,
+/// rewrite `CURRENT` from the manifest generation, and rebuild a
+/// missing/torn `.attrs` from the embedded flags (CRC must reproduce
+/// `attrs_crc`, else refuse).
+pub(crate) fn restore_certified_state(path: &Path, cut: &BootCut) -> Result<()> {
+    debug_assert!(cut.strict);
+    let manifest = &cut.manifest;
+    // Deleted overlay.
+    match &manifest.deleted {
+        Some(overlay) => {
+            let text = std::str::from_utf8(&overlay.pointer_bytes).map_err(|_| {
+                refuse(format!(
+                    "{}: certified .deleted is not UTF-8",
+                    path.display()
+                ))
+            })?;
+            let ptr = DeletedPointer::parse_line(text)?;
+            if overlay.payload_len > 0 {
+                let payload = path.join(deleted_bitmap_file_name(overlay.txid));
+                let bytes = std::fs::read(&payload)?;
+                if bytes.len() as u64 != overlay.payload_len
+                    || crc32c_fast(&bytes) != overlay.payload_crc
+                {
+                    return Err(refuse(format!(
+                        "certified deleted bitmap {} len/CRC mismatch at {}",
+                        payload.display(),
+                        path.display()
+                    )));
+                }
+            }
+            ptr.write_atomic(path)?;
+        }
+        None => {
+            let p = path.join(DELETED_POINTER_FILE);
+            if p.exists() {
+                eprintln!(
+                    "[bootcut] {}: strict restore removing uncertified .deleted (manifest lsn={}, replay re-lands it)",
+                    path.display(),
+                    manifest.lsn
+                );
+                std::fs::remove_file(&p)?;
+                sync_dir(path)?;
+            }
+        }
+    }
+    // Updated overlay.
+    match &manifest.updated {
+        Some(overlay) => {
+            let text = std::str::from_utf8(&overlay.pointer_bytes).map_err(|_| {
+                refuse(format!(
+                    "{}: certified .updated is not UTF-8",
+                    path.display()
+                ))
+            })?;
+            let ptr = UpdatedPointer::parse_line(text)?;
+            if overlay.payload_len > 0 {
+                // The primary patch payload is pinned by len+CRC in
+                // the manifest (writer capture: `ptr.file_len` /
+                // `ptr.crc32c` over `ptr.patch_path`).
+                let payload = ptr.patch_path(path);
+                let bytes = std::fs::read(&payload)?;
+                if bytes.len() as u64 != overlay.payload_len
+                    || crc32c_fast(&bytes) != overlay.payload_crc
+                {
+                    return Err(refuse(format!(
+                        "certified updated patch {} len/CRC mismatch at {}",
+                        payload.display(),
+                        path.display()
+                    )));
+                }
+            }
+            ptr.write_atomic(path)?;
+        }
+        None => {
+            let p = path.join(UPDATED_POINTER_FILE);
+            if p.exists() {
+                std::fs::remove_file(&p)?;
+                sync_dir(path)?;
+            }
+        }
+    }
+    // Closed marker.
+    let closed_path = path.join(".closed");
+    if manifest.closed {
+        crate::partition::write_closed_marker(path)?;
+    } else if closed_path.exists() {
+        std::fs::remove_file(&closed_path)?;
+        sync_dir(path)?;
+    }
+    // CURRENT cache from the manifest generation (recovery trusts
+    // the manifest over CURRENT; in the strict case they already
+    // agree, so this only fires when a torn CURRENT write predates
+    // the flush that certified it).
+    if let Some(gen) = &manifest.generation {
+        let current = std::fs::read_to_string(path.join(crate::partition::CURRENT_FILE))
+            .ok()
+            .map(|t| t.trim().to_string());
+        if current.as_deref() != Some(gen.as_str()) {
+            crate::partition::flip_current(path, gen)?;
+        }
+    }
+    // `.attrs`: rebuild from embedded flags when missing/torn; the
+    // re-rendered bytes must reproduce the certified CRC.
+    let attrs_path = path.join(".attrs");
+    let attrs_ok = std::fs::read(&attrs_path)
+        .map(|b| crc32c_fast(&b) == manifest.attrs_crc)
+        .unwrap_or(false);
+    if !attrs_ok && manifest.attrs_crc != 0 {
+        let rendered = crate::attributes::format_attrs_full(
+            &manifest.sorted_attrs,
+            &manifest.grouped_attrs,
+            manifest.cluster_col.as_deref(),
+        );
+        if crc32c_fast(rendered.as_bytes()) != manifest.attrs_crc {
+            return Err(refuse(format!(
+                ".attrs at {} is missing/torn and the manifest-embedded flags do not \
+                 reproduce attrs_crc {:08x} — refusing to guess attributes",
+                path.display(),
+                manifest.attrs_crc
+            )));
+        }
+        crate::attributes::write_attrs_atomic_full(
+            path,
+            &manifest.sorted_attrs,
+            &manifest.grouped_attrs,
+            manifest.cluster_col.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Non-strict cut aftermath: an on-disk overlay pointer whose
+/// `snapshot_end` exceeds the cut row count names rows the cut just
+/// removed; left in place it hard-fails pointer validation at boot
+/// (`snapshot_end exceeds recovered physical rows`). Such a pointer
+/// is uncertified (its delete/update record is above the manifest
+/// lsn — the gate in [`prepare_boot_cut`] guarantees the floor does
+/// not cover it either) and WAL replay re-lands it after the append
+/// pieces rebuild the rows, so drop the pointer file now. Payload
+/// files become orphans for the existing pointer GC.
+pub(crate) fn drop_overshot_pointers(path: &Path, target_rows: usize) -> Result<()> {
+    let target = target_rows as u64;
+    if let Some(ptr) = DeletedPointer::read_from(path)? {
+        if ptr.snapshot_end > target {
+            let p = path.join(DELETED_POINTER_FILE);
+            std::fs::remove_file(&p)?;
+            sync_dir(path)?;
+            eprintln!(
+                "[bootcut] {}: dropping uncertified .deleted (snapshot_end {} > cut rows {})",
+                path.display(),
+                ptr.snapshot_end,
+                target
+            );
+        }
+    }
+    if let Some(ptr) = UpdatedPointer::read_from(path)? {
+        if ptr.snapshot_end > target {
+            let p = path.join(UPDATED_POINTER_FILE);
+            std::fs::remove_file(&p)?;
+            sync_dir(path)?;
+            eprintln!(
+                "[bootcut] {}: dropping uncertified .updated (snapshot_end {} > cut rows {})",
+                path.display(),
+                ptr.snapshot_end,
+                target
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Compressed-generation manifest gate (§5.2 steps 2–3, compressed
+/// arm): no cut ever applies to an immutable compressed generation;
+/// a manifest naming this generation must agree on rows and codec
+/// CRC, else refuse. A manifest naming a superseded generation is a
+/// stale transitional cache and is ignored (the flipped CURRENT is
+/// the publish, Step 2b owns that commit point).
+pub(crate) fn verify_compressed_manifest(
+    path: &Path,
+    storage: &Path,
+    plan_rows: u64,
+    computed_codec_crc: u32,
+    replay_floor: u64,
+) -> Result<()> {
+    let Some(manifest) = PartitionManifest::read_from(path)? else {
+        return Ok(());
+    };
+    if manifest.lsn < replay_floor {
+        // Transitional gate (see `prepare_boot_cut`): legacy owns it.
+        return Ok(());
+    }
+    if manifest.state == ManifestState::Removed {
+        return Ok(());
+    }
+    manifest.verify_partition_path(path)?;
+    let generation_matches = match &manifest.generation {
+        Some(gen) => storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == gen),
+        None => storage == path,
+    };
+    if !generation_matches {
+        eprintln!(
+            "[bootcut] {}: compressed manifest names another generation; ignoring stale record",
+            path.display()
+        );
+        return Ok(());
+    }
+    if manifest.layout.codec_crc != 0 && manifest.layout.codec_crc != computed_codec_crc {
+        return Err(refuse(format!(
+            "manifest codec_crc {:08x} != compressed generation {:08x} at {}",
+            manifest.layout.codec_crc,
+            computed_codec_crc,
+            path.display()
+        )));
+    }
+    if manifest.rows != plan_rows {
+        return Err(refuse(format!(
+            "manifest rows {} != compressed generation rows {} at {}",
+            manifest.rows,
+            plan_rows,
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Piece-skip cache (§5.2 step 5)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// `(partition_root) -> (table_id, lsn, rows)`; `None` lsn entries
+    /// are stored as `(table_id, 0, 0)` with presence marking "loaded,
+    /// no manifest". Bounded by clearing at every `replay_wal` start.
+    static MANIFEST_LSN_CACHE: RefCell<HashMap<PathBuf, (u64, u64, u64)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Drop every cached manifest lsn. Called at the start of `replay_wal`
+/// (manifests cannot change during replay — rule 6) so a restart in
+/// the same process/thread always re-reads the files as they are.
+pub(crate) fn clear_manifest_lsn_cache() {
+    MANIFEST_LSN_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// The certified `(lsn, rows)` for one partition (loaded once per
+/// process/thread from `<partition_root>/.manifest`), or `None` when
+/// no manifest exists or it belongs to a different table incarnation
+/// (`table_id` mismatch — DROP+CREATE reusing the path). A corrupt
+/// manifest also reads as `None`: boot recovery already refused or
+/// skipped the partition loudly before replay reaches it, and the
+/// piece guards remain the authority.
+pub(crate) fn cached_manifest_lsn(part_root: &Path, table_id: u64) -> Option<(u64, u64)> {
+    let hit = MANIFEST_LSN_CACHE.with(|c| c.borrow().get(part_root).copied());
+    let entry = match hit {
+        Some(e) => e,
+        None => {
+            let loaded = match PartitionManifest::read_from(part_root) {
+                Ok(Some(m)) => (m.table_id, m.lsn, m.rows),
+                _ => (0, 0, 0),
+            };
+            MANIFEST_LSN_CACHE.with(|c| {
+                c.borrow_mut().insert(part_root.to_path_buf(), loaded);
+                loaded
+            })
+        }
+    };
+    let (recorded_table_id, lsn, rows) = entry;
+    if lsn == 0 && rows == 0 {
+        return None;
+    }
+    if table_id != 0 && recorded_table_id != 0 && recorded_table_id != table_id {
+        return None;
+    }
+    Some((lsn, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_loads_and_clears() {
+        // Build a tiny manifest-shaped partition dir in a tempdir:
+        // cache miss with no manifest reads None; after writing a
+        // manifest the cleared cache picks it up.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_root = dir.path().join("2026.12.11").join("trades");
+        std::fs::create_dir_all(&part_root).expect("mkdir");
+        clear_manifest_lsn_cache();
+        assert_eq!(cached_manifest_lsn(&part_root, 7), None);
+        let manifest = crate::manifest::PartitionManifest {
+            table: "trades".to_string(),
+            table_id: 7,
+            lineage: String::new(),
+            name_epoch_seq: 1,
+            disk_format: crate::types::DISK_FORMAT_VERSION,
+            date: crate::types::Date::parse("2026.12.11").expect("date"),
+            lsn: 42,
+            lsn_term: 1,
+            state: ManifestState::Live,
+            generation: None,
+            schema_version: 1,
+            schema_crc: 0,
+            cluster_col: None,
+            // Canonical empty rendering (validate() cross-checks it).
+            attrs_crc: crate::partition::crc32c_fast(
+                crate::attributes::format_attrs_full(
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                )
+                .as_bytes(),
+            ),
+            layout: Default::default(),
+            rows: 3,
+            closed: false,
+            sym_len: 0,
+            sym_crc: 0,
+            sorted_attrs: Default::default(),
+            grouped_attrs: Default::default(),
+            columns: Vec::new(),
+            deleted: None,
+            updated: None,
+        };
+        manifest.write_atomic(&part_root).expect("write manifest");
+        // Still loaded as absent until cleared (documented cache
+        // semantics: replay clears at start).
+        assert_eq!(cached_manifest_lsn(&part_root, 7), None);
+        clear_manifest_lsn_cache();
+        assert_eq!(cached_manifest_lsn(&part_root, 7), Some((42, 3)));
+        // Wrong incarnation never skips.
+        assert_eq!(cached_manifest_lsn(&part_root, 8), None);
+    }
+
+    /// Seed 3017 regression: a manifest naming a superseded
+    /// generation must NOT cut the live (rewritten, possibly
+    /// row-reordered) generation to the certified row count — its
+    /// physical prefix is not the certified prefix, and replay
+    /// would duplicate the later records' rows it kept. Same
+    /// generation + stale schema still gets the non-strict
+    /// row-count cut.
+    #[test]
+    fn stale_generation_manifest_never_cuts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_root = dir.path().join("2026.12.11").join("trades");
+        std::fs::create_dir_all(part_root.join("gen-000001")).expect("mkdir gen1");
+        std::fs::create_dir_all(part_root.join("gen-000003")).expect("mkdir gen3");
+        std::fs::write(
+            part_root.join(".schema"),
+            "ESUYO-FORMAT-9-REQUIRES-V9-OR-NEWER\n#table 7\n#version 1\npx:float#1\n",
+        )
+        .expect("write schema");
+        let manifest = crate::manifest::PartitionManifest {
+            table: "trades".to_string(),
+            table_id: 7,
+            lineage: String::new(),
+            name_epoch_seq: 1,
+            disk_format: crate::types::DISK_FORMAT_VERSION,
+            date: crate::types::Date::parse("2026.12.11").expect("date"),
+            lsn: 3,
+            lsn_term: 1,
+            state: ManifestState::Live,
+            generation: Some("gen-000001".to_string()),
+            schema_version: 1,
+            // Deliberately wrong: even the same-generation arm
+            // below is non-strict (schema moved on).
+            schema_crc: 0,
+            cluster_col: None,
+            attrs_crc: crate::partition::crc32c_fast(
+                crate::attributes::format_attrs_full(
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                )
+                .as_bytes(),
+            ),
+            layout: Default::default(),
+            rows: 9,
+            closed: false,
+            sym_len: 0,
+            sym_crc: 0,
+            sorted_attrs: Default::default(),
+            grouped_attrs: Default::default(),
+            columns: Vec::new(),
+            deleted: None,
+            updated: None,
+        };
+        manifest.write_atomic(&part_root).expect("write manifest");
+
+        // Live generation is a later rewrite: no cut.
+        let live = part_root.join("gen-000003");
+        let cut = prepare_boot_cut(&part_root, &live, &[], 0).expect("prepare");
+        assert!(
+            cut.is_none(),
+            "stale-generation manifest must never cut gen-000003"
+        );
+
+        // Same generation, stale schema: non-strict row-count cut.
+        let same = part_root.join("gen-000001");
+        let cut = prepare_boot_cut(&part_root, &same, &[], 0)
+            .expect("prepare same-gen")
+            .expect("same-generation stale-schema manifest still cuts");
+        assert!(!cut.strict, "schema_crc deliberately mismatched");
+        assert_eq!(cut.target_rows, 9);
+    }
+
+    /// Seed 3017 surplus fallback: segment rows already live in a
+    /// reordered generation (here: live rows reversed, text cells
+    /// dictionary references instead of segment literals) verify
+    /// present as a logical multiset; a genuinely absent segment
+    /// row does not.
+    #[test]
+    fn segment_rows_present_verifies_reordered_live_rows() {
+        use crate::types::{ColumnType, TEXT_VAR_TAG};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_root = dir.path().join("2026.12.11").join("trades");
+        let storage = part_root.join("gen-000002");
+        std::fs::create_dir_all(&storage).expect("mkdir storage");
+        let schema = vec![
+            ColumnDef {
+                name: "rid".to_string(),
+                ty: ColumnType::Long,
+                id: 1,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "label".to_string(),
+                // Declared TEXT: Symbol storage with the text typmod
+                // marker (per-partition offsets+blob text-var).
+                ty: ColumnType::Symbol,
+                id: 2,
+                default: None,
+                typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+            },
+        ];
+        let seg_name = |col: &str| part_root.join(crate::partition::seg_file_name(77, col));
+        // Segment: rid [10, 20], label literals ["aa", "bb"].
+        let mut seg_rid = Vec::new();
+        for v in [10i64, 20] {
+            seg_rid.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(seg_name("rid"), &seg_rid).expect("seg rid");
+        let seg_blob = vec![TEXT_VAR_TAG, b'a', b'a', TEXT_VAR_TAG, b'b', b'b'];
+        let mut seg_off = Vec::new();
+        for v in [0u64, 3, 6] {
+            seg_off.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(seg_name("label"), &seg_off).expect("seg label offsets");
+        std::fs::write(
+            part_root.join(crate::types::var_blob_file_name(
+                &seg_name("label").to_string_lossy(),
+            )),
+            &seg_blob,
+        )
+        .expect("seg label blob");
+        // Live: rid [30, 20, 10] (reordered), label rows are
+        // dictionary references to literals "bb"@0, "aa"@3, "cc"@6.
+        let mut live_rid = Vec::new();
+        for v in [30i64, 20, 10] {
+            live_rid.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(storage.join("rid"), &live_rid).expect("live rid");
+        // Live blob layout: literal records first ("bb"@0, "aa"@3,
+        // "cc"@6), then one reference record per row; offsets span
+        // the reference records.
+        let mut live_blob = vec![
+            TEXT_VAR_TAG,
+            b'b',
+            b'b',
+            TEXT_VAR_TAG,
+            b'a',
+            b'a',
+            TEXT_VAR_TAG,
+            b'c',
+            b'c',
+        ];
+        let mut spans = Vec::new();
+        for target in [6u32, 0, 3] {
+            let mut one = Vec::new();
+            crate::types::text_var_encode_ref(target, 2, &mut one);
+            spans.extend_from_slice(&one);
+        }
+        let span_len = (spans.len() / 3) as u64;
+        live_blob.extend_from_slice(&spans);
+        let mut live_off = vec![9u64];
+        for i in 1..=3u64 {
+            live_off.push(9 + span_len * i);
+        }
+        let mut off_bytes = Vec::new();
+        for v in &live_off {
+            off_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(storage.join("label"), &off_bytes).expect("live label offsets");
+        std::fs::write(
+            storage.join(crate::types::var_blob_file_name("label")),
+            &live_blob,
+        )
+        .expect("live label blob");
+
+        assert!(
+            crate::partition::segment_rows_present(&part_root, &storage, &schema, 77, 2),
+            "segment rows live (reordered, ref-encoded) must verify present"
+        );
+        // Break membership: rid 20 -> 21 in the live generation.
+        let mut live_rid = Vec::new();
+        for v in [30i64, 21, 10] {
+            live_rid.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(storage.join("rid"), &live_rid).expect("live rid broken");
+        assert!(
+            !crate::partition::segment_rows_present(&part_root, &storage, &schema, 77, 2),
+            "absent segment row must not verify present"
+        );
+    }
+
+    /// Boot-cut gate floor: cut only when the WAL covers the
+    /// persisted applied watermark; floor is `max(synced, applied)`
+    /// then, else past any manifest (replay_idempotence seed 2
+    /// regression: wal tip 0 < applied 22 blocked the cut).
+    #[test]
+    fn cut_floor_blocks_cut_when_wal_lags_applied() {
+        assert_eq!(cut_floor(3, 12, true), 12);
+        assert_eq!(cut_floor(15, 12, true), 15);
+        assert_eq!(cut_floor(3, 12, false), u64::MAX);
+        assert_eq!(cut_floor(0, 0, true), 0);
+        assert_eq!(cut_floor(0, 0, false), u64::MAX);
+    }
+
+    #[test]
+    fn wal_covers_applied_bounded_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = dir.path().join("wal");
+        std::fs::create_dir_all(&wal).expect("mkdir wal");
+        assert!(
+            wal_covers_applied(dir.path(), 0),
+            "zero watermark vacuously covered"
+        );
+        assert!(!wal_covers_applied(dir.path(), 5), "no segments yet");
+        let frame = |seq: u64| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(0); // kind byte (not decoded by the walk)
+            body.push(9); // 1 payload byte
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let mut bytes = frame(5);
+        bytes.extend_from_slice(&frame(6));
+        // Torn tail: header claims more than remains.
+        bytes.extend_from_slice(&999u32.to_le_bytes());
+        bytes.extend_from_slice(&frame(7));
+        std::fs::write(wal.join("00000000000000000005.seg"), &bytes).expect("write seg");
+        assert!(wal_covers_applied(dir.path(), 6), "valid frame 6 reaches");
+        assert!(!wal_covers_applied(dir.path(), 7), "stops at torn frame");
+        // A later empty segment: contiguity bounds the tip at 6.
+        std::fs::write(wal.join("00000000000000000007.seg"), b"").expect("write empty seg");
+        assert!(
+            wal_covers_applied(dir.path(), 6),
+            "empty seg: tip >= 6 by name bound"
+        );
+        assert!(
+            !wal_covers_applied(dir.path(), 7),
+            "empty seg: tip == 6 < 7"
+        );
+        // No wal dir at all.
+        let bare = tempfile::tempdir().expect("tempdir");
+        assert!(!wal_covers_applied(bare.path(), 1));
+        assert!(wal_covers_applied(bare.path(), 0));
+        // Presized zero tail past the logical end (live segment
+        // shape): the walk stops at the zero header, tip settles.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let wal2 = dir2.path().join("wal");
+        std::fs::create_dir_all(&wal2).expect("mkdir wal2");
+        let mut padded = frame(1);
+        padded.extend_from_slice(&frame(2));
+        padded.resize(padded.len() + 64 * 1024, 0u8);
+        std::fs::write(wal2.join("00000000000000000001.seg"), &padded).expect("write padded seg");
+        assert!(
+            wal_covers_applied(dir2.path(), 2),
+            "zero tail after frame 2"
+        );
+        assert!(!wal_covers_applied(dir2.path(), 3), "zero tail: no frame 3");
+
+        // Walk-budget exhaustion falls through to the bounded tail
+        // search: more tiny frames than the forward-walk budget,
+        // applied at the tip. (Budget is 8192 frames.)
+        let dir3 = tempfile::tempdir().expect("tempdir");
+        let wal3 = dir3.path().join("wal");
+        std::fs::create_dir_all(&wal3).expect("mkdir wal3");
+        let mut many = Vec::new();
+        for seq in 1..=8193u64 {
+            many.extend_from_slice(&frame(seq));
+        }
+        std::fs::write(wal3.join("00000000000000000001.seg"), &many).expect("write many seg");
+        assert!(
+            wal_covers_applied(dir3.path(), 8193),
+            "tail search finds the tip frame past the walk budget"
+        );
+        assert!(!wal_covers_applied(dir3.path(), 8194), "past the tip");
+    }
+}
