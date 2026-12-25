@@ -1439,6 +1439,34 @@ impl TierRegistry {
         }
     }
 
+    /// Pin one specific `(date, tier)` location, identified by the
+    /// tier root holding the captured copy (#446). Manifest
+    /// certification captures a partition by path (`<root>/<date>/<t>`)
+    /// and then reads its files off-lock; pinning the captured
+    /// location keeps a concurrent MOVE from deleting that copy
+    /// mid-certification (the move switches location freely and
+    /// defers the source deletion until the pin drops). `None` when
+    /// `root` is not a configured tier root.
+    pub fn pin_for_root(self: &Arc<Self>, date: Date, root: &Path) -> Option<TierPin> {
+        let target = canonical_or_absolute(root);
+        let tier = self
+            .tiers()
+            .into_iter()
+            .find(|(_, r)| canonical_or_absolute(r) == target)?
+            .0;
+        {
+            let mut pins = crate::lock(&self.pins);
+            *pins.entry((date, tier.clone())).or_insert(0) += 1;
+        }
+        Some(TierPin {
+            inner: Some(Arc::new(PinInner {
+                registry: Arc::clone(self),
+                date,
+                tier,
+            })),
+        })
+    }
+
     /// An empty pin (no tiering / no registry).
     pub fn no_pin() -> TierPin {
         TierPin::none()

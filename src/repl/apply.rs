@@ -2323,6 +2323,7 @@ impl crate::Engine {
                     crate::manifest_writer::CertifyMode::Strict,
                     Some(self.repl_write_lock()),
                     &move || crate::manifest_writer::lock_sample_of(&st),
+                    self.tier_registry(),
                     &|table| match state.name_epoch(table) {
                         Some((seq, id)) => (id, seq),
                         None => (0, 0),
@@ -2501,6 +2502,7 @@ impl crate::Engine {
                 sym,
                 mode: crate::manifest_writer::CertifyMode::Strict,
                 write_lock: Some(self.repl_write_lock()),
+                tier_registry: self.tier_registry(),
                 sample: &sample,
             };
             let outcome = crate::manifest_writer::certify_partition(&req)?;
@@ -2666,6 +2668,7 @@ impl crate::Engine {
             return;
         };
         let write_lock = self.repl_write_lock_arc();
+        let tier_registry = self.tier_registry();
         let spawned = std::thread::Builder::new()
             .name("esuyo-checkpoint".to_string())
             .spawn(move || {
@@ -2711,6 +2714,7 @@ impl crate::Engine {
                         crate::manifest_writer::CertifyMode::BestEffort,
                         Some(write_lock.as_ref()),
                         &move || crate::manifest_writer::lock_sample_of(&st2),
+                        tier_registry,
                         &move |table| match st.name_epoch(table) {
                             Some((seq, id)) => (id, seq),
                             None => (0, 0),
@@ -11989,6 +11993,179 @@ mod tests {
             .checkpoint_applied()
             .expect("checkpoint recovers once tier root is back");
         assert!(state.persisted_synced_seq() > synced_ok);
+    }
+
+    /// #446: a tier move that switches location and deletes the
+    /// source copy while the synchronous checkpoint's manifest
+    /// certification is parked between capture and its overlay
+    /// payload read must not lose the UPDATE overlay or fail the
+    /// checkpoint (on the base this is exactly the leader's
+    /// `overlay payload ... unreadable — refusing to certify`
+    /// failed-stop). The acknowledged update must read back from the
+    /// live (warm) copy, and a genuinely missing payload under an
+    /// unchanged live pointer must still be refused.
+    #[test]
+    fn tier_move_during_certify_keeps_update_overlay_446() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let warm = dir.path().join("tier-warm");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&warm).expect("warm");
+        let state = ReplState::new(
+            root.clone(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "tier-update-446".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                &root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    tiers: vec![("warm".to_string(), warm.clone())],
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES ('2026-12-11T10:00:00', 1.5), \
+                 ('2026-12-11T10:01:00', 2.5)",
+            )
+            .expect("insert");
+        let date = crate::types::Date::new(2026, 12, 11).expect("date");
+        let part_root = root.join("2026.12.11").join("trades");
+
+        // Park the UPDATE's checkpoint certification after capture,
+        // before the overlay-payload read.
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        crate::manifest_writer::set_certify_pause_hook(
+            part_root.clone(),
+            Box::new(move || {
+                let _ = parked_tx.send(());
+                let _ = release_rx.recv();
+            }),
+        );
+        // Drive the apply the way the raft SM thread does — a
+        // hand-built UpdateCommit through log_and_apply_locked — so
+        // no originator scan snapshot pin is alive during certify
+        // (an execute()-driven UPDATE keeps its scan pin in frame
+        // and would mask the race).
+        crate::bg_seal::wait_all_settled(&root);
+        crate::bg_vacuum::wait_all_settled(&root);
+        let handle = engine.lookup_table("trades").expect("handle");
+        let layout = handle
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+        let record = crate::repl::RecordKind::UpdateCommit {
+            txid: 446_001,
+            table: "trades".to_string(),
+            schema_version: handle.schema_version(),
+            now_ns: 0,
+            partitions: vec![crate::repl::UpdatePartitionCommit {
+                date,
+                layout,
+                snapshot_end: physical,
+                patches: vec![crate::repl::UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![0],
+                    values: crate::types::ColumnData::Float(vec![9.5]),
+                }],
+            }],
+        };
+        let eng = Arc::clone(&engine);
+        let updater = std::thread::spawn(move || {
+            let _lock = eng.repl_write_lock().lock();
+            eng.log_and_apply_locked(record)
+        });
+        parked_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("certification parked after capture (#446 hook)");
+
+        // Move the partition hot -> warm while certification is
+        // parked: the mover switches location and tries to delete
+        // the captured hot source.
+        let tiers = engine.tier_registry().expect("tier registry");
+        let outcome = tiers
+            .move_date(
+                date,
+                "warm",
+                crate::tiering::MoveOptions {
+                    rate_bytes_per_sec: 0,
+                    pin_wait: Duration::from_millis(300),
+                    finalize_check: None,
+                },
+            )
+            .expect("tier move while certify parked");
+        eprintln!("446 tier-move outcome while parked: {outcome:?} (N=1 race)");
+        let _ = release_tx.send(());
+        let updated = updater
+            .join()
+            .expect("updater thread")
+            .expect("UPDATE apply + checkpoint must survive the tier move (#446)");
+        let _ = updated;
+
+        // The acknowledged update reads back from the live copy.
+        let rows = match engine
+            .execute("SELECT px FROM trades ORDER BY ts")
+            .expect("select after move")
+        {
+            crate::QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r.into_iter().next().flatten())
+                .collect::<Vec<Option<String>>>(),
+            other => panic!("expected rows, got {other:?}"),
+        };
+        assert_eq!(
+            rows,
+            vec![Some("9.5".to_string()), Some("2.5".to_string())],
+            "acknowledged UPDATE must survive the tier move"
+        );
+        let warm_part = warm.join("2026.12.11").join("trades");
+        assert!(
+            warm_part.join(".updated").is_file(),
+            "live warm copy must carry the .updated pointer"
+        );
+        let payloads: Vec<std::path::PathBuf> = std::fs::read_dir(&warm_part)
+            .expect("warm part")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                n.starts_with(".upd-") && n.ends_with(".bin")
+            })
+            .collect();
+        assert_eq!(payloads.len(), 1, "warm copy payloads: {payloads:?}");
+
+        // Genuine loss (payload gone, pointer unchanged, no move)
+        // must still refuse certification — the fix must not mask
+        // corruption by skipping every missing payload.
+        std::fs::remove_file(&payloads[0]).expect("delete warm payload");
+        let err = engine
+            .checkpoint_applied()
+            .expect_err("missing payload under a live pointer must refuse");
+        assert!(
+            err.to_string().contains("overlay payload"),
+            "expected overlay-payload refusal, got: {err}"
+        );
+        eprintln!("446 cases examined: N=2 (move-during-certify race preserved, genuine payload loss refused)");
     }
 
     /// #412/#397 Step 1b: a checkpoint sampled while a transaction is
