@@ -331,7 +331,8 @@ mod tests {
         super::super::roles::clear_identity_snapshot(prev_identity);
     }
 
-    /// Parallel-site census for `src/sql/exec.rs` and
+    /// Parallel-site census for `src/sql/exec/` (post-split layout;
+    /// pre-split `src/sql/exec.rs`) and
     /// `src/pg/copy.rs`: adding a `par_iter`/`into_par_iter` site
     /// fails this test until the site is audited — either it
     /// enters a [`StmtContext`] (because it can evaluate
@@ -368,16 +369,39 @@ mod tests {
             ("src/pg/mod.rs", EXPECTED_PG_MOD),
             ("src/pg/select_out.rs", EXPECTED_SELECT_OUT),
         ] {
-            let text = std::fs::read_to_string(format!("{root}/{rel}"))
-                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
-            // Only the non-test part of the file.
-            let body = text
-                .split("#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap_or(&text);
-            let n_par = body.matches("par_iter").count();
-            let n_par_chunks = body.matches("par_chunks").count();
-            let n_par_sort = body.matches("par_sort_by").count();
+            // exec.rs is split into exec/*.rs: census every module file
+            // except the extracted tests.rs (the pre-split file's
+            // #[cfg(test)] mod tests body moves there verbatim).
+            let texts: Vec<String> = if rel == "src/sql/exec.rs" {
+                let dir = format!("{root}/src/sql/exec");
+                let mut paths: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.extension().is_some_and(|x| x == "rs")
+                            && p.file_name().is_some_and(|n| n != "tests.rs")
+                    })
+                    .collect();
+                paths.sort();
+                paths
+                    .iter()
+                    .map(|p| {
+                        std::fs::read_to_string(p)
+                            .unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+                    })
+                    .collect()
+            } else {
+                vec![std::fs::read_to_string(format!("{root}/{rel}"))
+                    .unwrap_or_else(|e| panic!("read {rel}: {e}"))]
+            };
+            let (mut n_par, mut n_par_chunks, mut n_par_sort) = (0usize, 0usize, 0usize);
+            for text in &texts {
+                // Only the non-test part of the file.
+                let body = text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text);
+                n_par += body.matches("par_iter").count();
+                n_par_chunks += body.matches("par_chunks").count();
+                n_par_sort += body.matches("par_sort_by").count();
+            }
             let total = n_par + n_par_chunks + n_par_sort;
             assert_eq!(
                 total, want,
