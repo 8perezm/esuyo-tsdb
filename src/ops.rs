@@ -6418,6 +6418,7 @@ pub fn restore_backup_until_allow_corrupt(
         // from the WAL position it claims.
         crate::bg_seal::wait_all_settled(dest);
         crate::bg_vacuum::wait_all_settled(dest);
+        crate::bg_compress::wait_all_settled(dest);
         if let Some(e) = crate::bg_seal::settled_error(dest) {
             return Err(corrupt(format!(
                 "point-in-time recovery: background seal failed during replay: {e}"
@@ -6426,6 +6427,11 @@ pub fn restore_backup_until_allow_corrupt(
         if let Some(e) = crate::bg_vacuum::settled_error(dest) {
             return Err(corrupt(format!(
                 "point-in-time recovery: background vacuum failed during replay: {e}"
+            )));
+        }
+        if let Some(e) = crate::bg_compress::settled_error(dest) {
+            return Err(corrupt(format!(
+                "point-in-time recovery: background compress failed during replay: {e}"
             )));
         }
         drop(_replay_guard);
