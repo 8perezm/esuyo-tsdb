@@ -2713,6 +2713,20 @@ impl Table {
                 }
             }
         }
+        // #434: any cut that actually changed a live file's length
+        // (shrink, or the validated zero-placeholder extension) is a
+        // non-append mutation — bump the writer-guard epoch under
+        // the guard held above, on the error path too (earlier
+        // files may already be cut), so a `#382` pre-sync watermark
+        // recorded before this rollback truncate can never cover
+        // bytes an INSERT later regrows to the recorded length
+        // (reviewer case 3; this inner serves the replicated
+        // TxCommit rollback at `sql/tx.rs` ~2382). `shrank_any`
+        // alone would miss the extension-only shape, hence the
+        // `actual != desired` test over every planned cut.
+        if cuts.iter().any(|c| c.actual != c.desired) {
+            writer_guard.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         match cut_err {
             None => {
                 if shrank_any && storage.join(crate::partition::CHECKSUMS_FILE).exists() {
@@ -2990,7 +3004,11 @@ impl Table {
                         // it with zeros (that fabricates rows) —
                         // record the loss and keep cutting the rest.
                         let mut rollback_err: Option<Error> = None;
-                        let cut_one = |p: &PathBuf, len: u64, rollback_err: &mut Option<Error>| {
+                        let mut rollback_cut_any = false;
+                        let cut_one = |p: &PathBuf,
+                                       len: u64,
+                                       rollback_err: &mut Option<Error>,
+                                       cut_any: &mut bool| {
                             let step: Result<()> = (|| {
                                 let actual = fs::metadata(p)?.len();
                                 if actual < len {
@@ -3001,6 +3019,7 @@ impl Table {
                                         )));
                                 }
                                 if actual > len {
+                                    *cut_any = true;
                                     let f = OpenOptions::new().write(true).open(p)?;
                                     f.set_len(len)?;
                                     f.sync_all()?;
@@ -3014,14 +3033,26 @@ impl Table {
                             }
                         };
                         for (p, len) in paths.iter().zip(pre_byte_lens.iter()) {
-                            cut_one(p, *len, &mut rollback_err);
+                            cut_one(p, *len, &mut rollback_err, &mut rollback_cut_any);
                         }
                         for (p, len) in blob_paths
                             .iter()
                             .zip(pre_blob_lens.iter())
                             .filter_map(|(p, l)| p.as_ref().map(|p| (p, l)))
                         {
-                            cut_one(p, *len, &mut rollback_err);
+                            cut_one(p, *len, &mut rollback_err, &mut rollback_cut_any);
+                        }
+                        // #434: rolling a failed batch back is a
+                        // truncate of live column files under the
+                        // writer guard held by this append — bump
+                        // the epoch when any file was actually cut,
+                        // so a `#382` watermark recorded before the
+                        // failed batch cannot cover the regrown
+                        // tail. The writer was already evicted
+                        // above, so no live writer goes stale here
+                        // beyond the designed reopen.
+                        if rollback_cut_any {
+                            writer_guard.epoch.fetch_add(1, Ordering::SeqCst);
                         }
                         let rollback: Result<()> = match rollback_err {
                             None => Ok(()),
@@ -4799,6 +4830,63 @@ mod tests {
         .expect("tail keep_rows=0 COPY segment-rollback shape (txid + start meta) must succeed");
         assert_eq!(cut, 0);
         assert_eq!(live_ts_values(&part_root3), Vec::<i64>::new());
+    }
+
+    /// #434 reviewer case 3 through the real rollback path:
+    /// presync a watermark, cut the partition with the rollback
+    /// truncate (`truncate_partition_to_inner` — the inner behind
+    /// `truncate_partition_date_for_commit_record`, which the
+    /// replicated TxCommit rollback in `src/sql/tx.rs` calls),
+    /// then regrow with a product INSERT append to the recorded
+    /// length. The pre-fix length-only watermark covered again;
+    /// the cut's writer-epoch bump must invalidate it, so a
+    /// marker apply after this sequence syncs before publishing
+    /// its pointer (F7).
+    #[test]
+    fn presync_watermark_invalidated_by_rollback_truncate_and_append() {
+        let _serial = writer_guard_test_serial();
+        let (_dir, mut table, date, part_root) = make_gen_table("wmregrow");
+        let layout = crate::partition::LayoutDesc::default();
+        crate::partition::presync_live_partition(
+            &part_root,
+            &table.schema,
+            "gen-000001",
+            &layout,
+            2,
+        )
+        .expect("presync");
+        assert!(
+            crate::partition::live_partition_covered(
+                &part_root,
+                &table.schema,
+                "gen-000001",
+                &layout,
+                2,
+            ),
+            "recorded sync covers its apply"
+        );
+        table.truncate_partition_to(date, 1).expect("rollback cut");
+        table
+            .append(
+                date,
+                crate::types::Batch::new(vec![
+                    ColumnData::Timestamp(vec![99]),
+                    ColumnData::Float(vec![9.0]),
+                ]),
+            )
+            .expect("regrow append");
+        table.flush_buffers().expect("flush regrow");
+        assert!(
+            !crate::partition::live_partition_covered(
+                &part_root,
+                &table.schema,
+                "gen-000001",
+                &layout,
+                2,
+            ),
+            "#434 case 3 (product path): truncate-then-regrow must not \
+             resurrect coverage"
+        );
     }
 
     /// #287 round 3 (reviewer matrix N=4/N=5): complete segment
