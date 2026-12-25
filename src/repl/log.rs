@@ -2566,10 +2566,21 @@ impl Wal {
         let mut deleted_any = false;
         let mut advanced: Option<(u64, u64, u64)> = None;
         if !to_delete.is_empty() {
-            // The new base is the last seq of the last segment being
-            // dropped; its frame is still indexed here, before any
-            // removal, so its (term, leader) is exact.
-            if let Some(&new_first) = g.segments.keys().find(|f| !to_delete.contains(f)) {
+            // The new base is the last seq before the first RETAINED
+            // segment; its frame is still indexed here, before any
+            // removal, so its (term, leader) is exact. Retained =
+            // not unlinked below: the active segment is never
+            // unlinked even when `before_seq` is past its last seq
+            // (review #463 — deriving the base from "not in
+            // to_delete" alone found no retained segment in that
+            // shape, skipped the header, and the next open refused
+            // the directory). The Raft purge reaches exactly that
+            // shape when applied == last_seq (before == last+1).
+            if let Some(&new_first) = g
+                .segments
+                .keys()
+                .find(|f| **f == g.active_first || !to_delete.contains(f))
+            {
                 let new_base = new_first - 1;
                 if new_base > g.base_seq {
                     let (term, leader) = g
@@ -4114,6 +4125,120 @@ mod tests {
         assert!(wal.read_at(base_seq).expect("read").is_none());
         assert!(wal.read_at(new_first).expect("read").is_some());
         println!("405-2 compact-base cases N=18 appends, base_seq={base_seq}");
+    }
+
+    /// Review #463 regression: `before_seq` at/past the active
+    /// segment's last seq puts the active segment in `to_delete`
+    /// too, but the unlink loop always retains it — the new base
+    /// must be derived from the RETAINED segments (active included)
+    /// and published before any unlink, or the next open refuses
+    /// the directory (`first_seq - 1 != base_seq`). The Raft purge
+    /// reaches this shape when applied == last_seq
+    /// (before == last+1).
+    #[test]
+    fn compact_before_past_active_last_advances_base_405_2() {
+        for trial in 0..3u64 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+            // trial 2: a single segment only (no sealed segments).
+            let n = if trial == 2 { 3 } else { 14 };
+            for seq in 1..=n {
+                let (term, leader) = if seq <= 9 { (1, 3) } else { (2, 4) };
+                wal.append_with_leader(RecordKind::Noop, term, leader)
+                    .expect("append");
+            }
+            let infos = wal.segment_infos();
+            let active_first = infos.last().expect("active segment").0;
+            let expect_base = active_first - 1;
+            let (expect_term, expect_leader) = if expect_base == 0 {
+                (0, 0)
+            } else {
+                wal.term_leader_at(expect_base)
+                    .expect("frame at retained base still indexed")
+            };
+            let last = wal.last_seq();
+            let before = match trial {
+                0 => last + 1,
+                1 => u64::MAX - 1,
+                _ => last + 1,
+            };
+            wal.compact_before(before)
+                .expect("compact past active last");
+            assert_eq!(
+                wal.wal_base(),
+                (expect_base, expect_term, expect_leader),
+                "trial {trial}: base advanced to retained active segment"
+            );
+            assert_eq!(wal.first_seq() - 1, wal.wal_base().0, "trial {trial}");
+            assert_eq!(wal.first_seq(), active_first, "trial {trial}");
+            for (f, _, _) in &infos[..infos.len() - 1] {
+                assert!(
+                    !dir.path().join(segment_name(*f)).exists(),
+                    "trial {trial}: sealed segment {f} unlinked"
+                );
+            }
+            assert!(
+                dir.path().join(segment_name(active_first)).exists(),
+                "trial {trial}: active segment retained"
+            );
+            wal.close().expect("close");
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("reopen after compact");
+            assert_eq!(wal.wal_base(), (expect_base, expect_term, expect_leader));
+            assert_eq!(wal.first_seq(), active_first);
+            assert_eq!(wal.last_seq(), last);
+            assert!(wal.read_at(last).expect("read").is_some());
+            let rec = wal
+                .append_with_leader(RecordKind::Noop, 2, 4)
+                .expect("append after reopen");
+            assert_eq!(rec.seq, last + 1);
+        }
+        println!("405-2 compact-past-active cases N=3 (last+1, beyond, single-segment)");
+    }
+
+    /// Review #463 kill stages for the past-active shape: crash
+    /// after the header-first write, before/within the unlinks —
+    /// the reopen must sweep to the retained segment and verify.
+    #[test]
+    fn compact_past_active_header_first_crash_windows_reopen_405_2() {
+        for stage in 0..2u64 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (active_first, expect_base, expect_term, expect_leader, first_seg);
+            {
+                let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+                for seq in 1..=14u64 {
+                    let (term, leader) = if seq <= 9 { (1, 3) } else { (2, 4) };
+                    wal.append_with_leader(RecordKind::Noop, term, leader)
+                        .expect("append");
+                }
+                let infos = wal.segment_infos();
+                active_first = infos.last().expect("active").0;
+                first_seg = infos[0].0;
+                expect_base = active_first - 1;
+                let tl = wal
+                    .term_leader_at(expect_base)
+                    .expect("frame at retained base");
+                expect_term = tl.0;
+                expect_leader = tl.1;
+                wal.close().expect("close");
+            }
+            // Stage 0: crash after header write, before any unlink.
+            // Stage 1: crash after the first sealed unlink.
+            write_live_base_header(dir.path(), expect_base, expect_term, expect_leader)
+                .expect("write advanced header");
+            if stage == 1 {
+                std::fs::remove_file(dir.path().join(segment_name(first_seg)))
+                    .expect("unlink first sealed segment");
+            }
+            let wal = Wal::open(dir.path(), base_cfg(200))
+                .expect("reopen sweeps to retained active segment");
+            assert_eq!(wal.wal_base(), (expect_base, expect_term, expect_leader));
+            assert_eq!(wal.first_seq(), active_first);
+            assert_eq!(wal.last_seq(), 14);
+            assert!(wal.read_at(14).expect("read").is_some());
+            let remaining = wal_segment_files(dir.path());
+            assert_eq!(remaining.len(), 1, "stage {stage}: only active retained");
+        }
+        println!("405-2 past-active crash windows N=2 (post-header, mid-unlink)");
     }
 
     /// Crash between the compaction header write and the unlinks:

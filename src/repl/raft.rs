@@ -9018,6 +9018,89 @@ mod tests {
         );
     }
 
+    /// Review #463 regression at the Raft purge call site
+    /// (`before = log_id.index + 2` capped by `retention_floor_cap`):
+    /// when applied == last_seq and the sync floors are caught up,
+    /// `before == last_seq + 1` — past the active segment's last
+    /// seq. The purge must advance the durable WAL base to the
+    /// retained active segment BEFORE unlinking the sealed ones,
+    /// or the next `Wal::open` refuses the directory. Small
+    /// segments so the active segment is not the first.
+    #[tokio::test]
+    async fn purge_to_last_entry_reopens_with_exact_base_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let rcfg = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: "1".to_string(),
+            initial_role: Some(crate::repl::state::Role::Replica),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 512,
+            ..Default::default()
+        };
+        let state = Arc::new(ReplState::new(root.clone(), rcfg).expect("raft repl state"));
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine open"),
+        );
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        append_blanks(&wal, &meta, 0, 40);
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::new(FaultControl::new()),
+        );
+        let entries: Vec<RaftEntry> = (0..40).map(|i| blank_entry(1, 1, i)).collect();
+        sm.apply(entries).await.expect("apply blanks");
+        assert_eq!(state.applied_seq(), 40);
+        let infos = wal.segment_infos();
+        assert!(infos.len() >= 2, "need sealed + active: {infos:?}");
+        let active_first = infos.last().expect("active").0;
+
+        let mut log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        log_store
+            .save_committed(Some(make_log_id(1, 1, 39)))
+            .await
+            .expect("save committed");
+        // applied == last_seq: purge computes before == 41 == last+1,
+        // past the active segment's last seq (40).
+        log_store
+            .purge(make_log_id(1, 1, 39))
+            .await
+            .expect("purge to last entry");
+
+        assert_eq!(
+            wal.first_seq() - 1,
+            wal.wal_base().0,
+            "in-memory floor must sit exactly on the durable base"
+        );
+        assert_eq!(wal.wal_base(), (active_first - 1, 1, 1));
+        assert_eq!(
+            wal.segment_infos().len(),
+            1,
+            "only the active segment retained"
+        );
+        let wal_dir = state.wal_dir();
+        let wal_cfg = state.config().wal_config();
+        wal.close().expect("close wal");
+        let reopened = crate::repl::log::Wal::open(&wal_dir, wal_cfg).expect("reopen after purge");
+        assert_eq!(reopened.wal_base(), (active_first - 1, 1, 1));
+        assert_eq!(reopened.first_seq(), active_first);
+        assert_eq!(reopened.last_seq(), 40);
+        eprintln!(
+            "405-2 raft purge-to-last cases N=1 (reopen base_seq={})",
+            active_first - 1
+        );
+    }
+
     /// F-04: Raft meta persistence must surface a failed
     /// parent-directory sync after the rename, so the
     /// marker-before-compaction purge ordering is power-loss safe.
