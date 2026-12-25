@@ -270,20 +270,20 @@ pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
         // other partitions keep applying while the sync runs and are not
         // certified by it. And certify nothing if the sync failed.
         let upto = repl.applied_seq_now();
-        // #392 S5 + #439/#443: verify-before-certify through the
-        // single gated entry point. This function runs only after
-        // the vacuum/seal publish landed durable, and the publish
-        // CRC'd the bytes it wrote for its trusted sidecar — stamp
-        // the focus partition as verified at that moment (its
-        // incremental state). Every other partition is then
-        // stamp-trusted iff its column files are unchanged since
-        // its last verification in this process (seeded at open
-        // from partition recovery); any stamp mismatch (a flipped
-        // tier byte, an appended-to file) is reread in full below.
-        // A mismatched recorded prefix (or a failed sync)
+        // #392 S5 + #439/#449: verify-before-certify, scoped to
+        // what this checkpoint (re)certifies. The publish already
+        // (re)certified its focus partition (new generation +
+        // sidecar); before the synced floor advances over it, the
+        // focus partition's recorded prefixes are CRC-verified —
+        // in its hot or tier root alike, with no stamp trust (the
+        // pre-#449 bug stamped the focus as verified without
+        // verifying it, re-opening #439 for exactly this
+        // partition). Every other partition is not reread and
+        // keeps its previous certification: this call publishes no
+        // new per-partition record for them, and the floor advance
+        // adds none. A mismatched focus prefix (or a failed sync)
         // certifies nothing this round.
-        repl.mark_partition_verified(part_root);
-        if !repl.verify_and_mark_synced_to(upto) {
+        if !repl.verify_and_mark_synced_to_focus(upto, part_root) {
             eprintln!(
                 "esuyo: post-vacuum checkpoint verification/sync failed (#439); watermark not advanced"
             )

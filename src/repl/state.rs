@@ -192,51 +192,6 @@ pub struct ReplicaInfo {
 pub(crate) type CheckpointStamps =
     std::collections::HashMap<std::path::PathBuf, (u64, u64, u64, i64, u32, i64, u32)>;
 
-/// Metadata-only stamp walk over `roots` (same tuple as
-/// `scoped_checkpoint_sync` stores), for populating the verified
-/// map after a successful verify pass (#443). Empty off unix.
-fn stamp_tree(roots: &[PathBuf]) -> CheckpointStamps {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let mut out: CheckpointStamps = Default::default();
-        let mut stack: Vec<PathBuf> = roots.to_vec();
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in rd.flatten() {
-                let Ok(ty) = entry.file_type() else { continue };
-                let path = entry.path();
-                if ty.is_dir() {
-                    stack.push(path);
-                } else if ty.is_file() {
-                    if let Ok(m) = std::fs::metadata(&path) {
-                        out.insert(
-                            path,
-                            (
-                                m.dev(),
-                                m.ino(),
-                                m.len(),
-                                m.mtime(),
-                                m.mtime_nsec() as u32,
-                                m.ctime(),
-                                m.ctime_nsec() as u32,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        out
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = roots;
-        Default::default()
-    }
-}
-
 struct Inner {
     mode: ReplMode,
     role: Role,
@@ -438,15 +393,6 @@ pub struct ReplState {
     /// commit. Taken out (emptied) while a checkpoint runs, so a
     /// concurrent checkpoint sees an empty map and sweeps fully.
     checkpoint_stamps: Mutex<CheckpointStamps>,
-    /// Incremental verified-stamp map (#443): per-file stamps of
-    /// partitions whose recorded prefixes were verified (or
-    /// certified) in this process and not changed since. Separate
-    /// from `checkpoint_stamps` (the scoped checkpoint's dirty
-    /// detection, which deliberately drops skipped partitions): a
-    /// partition here may be trusted-skipped by the verify gate,
-    /// while the scoped checkpoint still retries its manifest
-    /// certification. Cleared by `forget_synced`.
-    verified_stamps: Mutex<CheckpointStamps>,
     /// A detached throttled checkpoint is currently running for
     /// this state (see `Engine::spawn_throttled_checkpoint`); a
     /// claim while set lapses instead of stacking syncs.
@@ -496,6 +442,15 @@ pub struct ReplState {
     /// (see `Engine::refresh_sync_roots`); empty in the common
     /// single-root case, where certification is unchanged.
     sync_roots: RwLock<Vec<PathBuf>>,
+    /// Tier registry (#446, threaded for #399's verify passes):
+    /// the off-lock verify-before-certify walks in
+    /// `manifest_writer` pin the captured `(date, tier)` location
+    /// through this registry so a concurrent tier MOVE cannot
+    /// delete the captured copy mid-read. Set by
+    /// `Engine::refresh_sync_roots` alongside `sync_roots`;
+    /// `None` until then (standalone/no-tier engines), in which
+    /// case the verify passes rely on their retry/defer rule.
+    tier_registry: RwLock<Option<Arc<crate::tiering::TierRegistry>>>,
 }
 
 /// RAII guard for a manual-pipeline barrier (see
@@ -646,7 +601,6 @@ impl ReplState {
             poison_mirror: Default::default(),
             last_checkpoint_ms: Default::default(),
             checkpoint_stamps: Default::default(),
-            verified_stamps: Default::default(),
             checkpoint_in_flight: Default::default(),
             last_checkpoint_seq: Default::default(),
             checkpoint_dirty_bytes: Default::default(),
@@ -656,6 +610,7 @@ impl ReplState {
             serves_replicas: Default::default(),
             last_retention_ms: std::sync::atomic::AtomicU64::new(0),
             sync_roots: RwLock::new(Vec::new()),
+            tier_registry: RwLock::new(None),
         });
         if !root.as_os_str().is_empty() {
             let had_file = state.state_path().exists();
@@ -1315,13 +1270,18 @@ impl ReplState {
     /// Verify-before-certify core (#399/#439): every partition under
     /// the hot root and every registered tier root must still
     /// reproduce the prefix CRCs its manifest and/or `.checksums`
-    /// sidecar recorded. Writes nothing. This is the single
-    /// verification core every `synced_seq` advancement is gated
-    /// on: `verify_and_mark_synced_to` (retention/purge/throttled/
-    /// post-vacuum), and — for the dirty set it newly certifies —
-    /// newly certifies — the synchronous `checkpoint_applied`'s
-    /// Strict scoped certify, whose stamp map feeds the verified
-    /// trust basis used here (#443).
+    /// sidecar recorded. Writes nothing. This is the verification
+    /// core for the `synced_seq` advancements that hold no engine
+    /// write lock: `verify_and_mark_synced_to` (retention/purge/
+    /// throttled — whole-tree scope) and
+    /// `verify_and_mark_synced_to_focus` (post-vacuum — focus
+    /// partition only, #449). The synchronous `checkpoint_applied`
+    /// instead verifies exactly the dirty set it (re)certifies via
+    /// its Strict scoped certify-all pass (main's protocol, hot and
+    /// tier roots alike); partitions it does not (re)certify keep
+    /// their previous manifest/sidecar certification untouched —
+    /// the floor advance publishes no new per-partition record for
+    /// them (see the `#449` note at `mark_synced` there).
     fn checkpoint_roots(&self) -> Vec<PathBuf> {
         let mut roots: Vec<PathBuf> = Vec::new();
         if !self.root.as_os_str().is_empty() {
@@ -1333,58 +1293,66 @@ impl ReplState {
 
     pub(crate) fn verify_checkpoint_prefixes(&self) -> Result<()> {
         let roots = self.checkpoint_roots();
-        // #443 incremental trust: partitions whose files still
-        // stamp exactly as at their last verification/certification
-        // in this process (`verified_stamps`) are not reread;
-        // everything else (dirty, new, moved, never verified —
-        // including the first verification after a restart, when
-        // the map is empty) takes the full prefix verify inside
-        // `verify_recorded_prefixes`.
-        let stamps = self.verified_stamps_snapshot();
-        crate::manifest_writer::verify_recorded_prefixes(&roots, Some(&stamps)).map(|_| ())
+        // #449: no stamp trust anywhere in this gate — every
+        // covered partition's recorded prefixes are CRC-checked
+        // (an mmap write on tmpfs changes bytes without changing
+        // inode stamps; that falsified the #443 trust basis).
+        // Scope, not trust, bounds the cost: callers that only
+        // (re)certify one partition use the focus entry point.
+        // #446: the walk reads files by path off-lock, so each
+        // captured partition is tier-pinned for its whole verify
+        // (registry registered by `refresh_sync_roots`); a MOVE
+        // finalizing mid-pass defers its source deletion instead
+        // of ENOENT-ing the reads into a refusal.
+        let reg = self.tier_registry();
+        crate::manifest_writer::verify_recorded_prefixes(&roots, reg.as_ref()).map(|_| ())
     }
 
-    /// After a successful verification/certification, record the
-    /// current stamps of every file under the checkpoint roots as
-    /// verified (#443): later certifications trust partitions
-    /// whose stamps still match exactly. Metadata-only walk.
-    pub(crate) fn merge_verified_stamps_now(&self) {
-        let stamps = stamp_tree(&self.checkpoint_roots());
-        if stamps.is_empty() {
-            return;
-        }
-        let mut g = match self.verified_stamps.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        };
-        g.extend(stamps);
-    }
-
-    /// The one verify-then-certify entry point for paths that hold
-    /// no engine write lock (#439): verify every recorded prefix
-    /// under the hot + tier roots, sync those trees, then
-    /// `mark_synced_to(upto)`. Any failure returns `false` with
-    /// watermarks unchanged — no path may advance `synced_seq`
-    /// without this verification. Callers: retention sync
-    /// (`sync_and_mark_synced_to_inner`, both refresh modes — the
-    /// verify writes nothing, so the Raft purge path's
-    /// byte-identical-tree argument is preserved) and the
-    /// detached throttled checkpoint, and the post-vacuum
-    /// checkpoint. Incremental trust (#443): partitions stamp-
-    /// matching `verified_stamps` (seeded at open from recovery,
-    /// merged on every successful certification) are not reread;
-    /// any partition whose stamps moved — the vacuumed one, a
-    /// flipped tier byte, an appended-to file — is reread in full
-    /// before the floor advances. Partitions not reread stay safe
-    /// because their recorded-prefix bytes are provably unchanged
-    /// since the verification that stamped them: every in-process
-    /// byte change (append, flip, replacement, generation flip,
-    /// tier move) breaks at least one stamped component, and
-    /// appends never rewrite a recorded prefix.
+    /// The whole-tree verify-then-certify entry point for paths
+    /// that hold no engine write lock (#439): verify every recorded
+    /// prefix under the hot + tier roots by CRC (#449 — no stamp
+    /// trust), sync those trees, then `mark_synced_to(upto)`. Any
+    /// failure returns `false` with watermarks unchanged. Callers:
+    /// retention sync (`sync_and_mark_synced_to_inner`, both refresh
+    /// modes — the verify writes nothing, so the Raft purge path's
+    /// byte-identical-tree argument is preserved) and the detached
+    /// throttled checkpoint. These paths certify the synced floor
+    /// over records touching any partition, so their covered set
+    /// is the whole tree; the cost is background (retention/
+    /// throttle cadence), never a synchronous DELETE/ALTER/VACUUM
+    /// statement.
     pub(crate) fn verify_and_mark_synced_to(&self, upto: u64) -> bool {
         if self.verify_checkpoint_prefixes().is_err() {
             return false;
         }
+        self.sync_and_mark_after_verify(upto)
+    }
+
+    /// Focus-scoped verify-then-certify for the post-vacuum
+    /// checkpoint (#449): the vacuum publish (re)certified exactly
+    /// one partition — its focus — so verify-before-certify covers
+    /// exactly that partition: CRC-check its recorded manifest/
+    /// sidecar prefixes (hot or tier root alike), then sync the
+    /// trees and `mark_synced_to(upto)`. Every other partition
+    /// keeps its previous certification untouched (this call writes
+    /// no manifest/sidecar for any partition) and is not reread —
+    /// the floor advance certifies no new per-partition record for
+    /// them. Verifying the focus by CRC (never by stamping it
+    /// first, the #449 hole) is what refuses a focus byte flipped
+    /// after the publish on any filesystem, mmap included.
+    pub(crate) fn verify_and_mark_synced_to_focus(&self, upto: u64, focus: &Path) -> bool {
+        let reg = self.tier_registry();
+        if crate::manifest_writer::verify_partition_prefixes(focus, reg.as_ref()).is_err() {
+            return false;
+        }
+        self.sync_and_mark_after_verify(upto)
+    }
+
+    /// Sync-then-mark tail shared by the verify entry points above:
+    /// fsync the hot root and every registered tier root, then
+    /// advance the synced floor to `upto`. Any failure certifies
+    /// nothing (watermarks unchanged).
+    fn sync_and_mark_after_verify(&self, upto: u64) -> bool {
         if !self.root.as_os_str().is_empty() && super::apply::sync_filesystem(&self.root).is_err() {
             return false;
         }
@@ -1395,12 +1363,7 @@ impl ReplState {
         if self.sync_extra_roots().is_err() {
             return false;
         }
-        if self.mark_synced_to(upto).is_ok() {
-            self.merge_verified_stamps_now();
-            true
-        } else {
-            false
-        }
+        self.mark_synced_to(upto).is_ok()
     }
 
     fn sync_and_mark_synced_to_inner(&self, upto: u64, refresh_sidecars: bool) -> bool {
@@ -1420,6 +1383,24 @@ impl ReplState {
     /// its tier registry at checkpoint/heal entry points, so the set
     /// tracks tier (de)configuration without a callback into this
     /// type.
+    /// Register the engine's tier registry for #446 pins in the
+    /// off-lock verify passes (#399): `verify_checkpoint_prefixes`
+    /// and the post-vacuum focus verify pin each captured
+    /// `(date, tier)` location before reading its files by path.
+    pub(crate) fn set_tier_registry(&self, reg: Option<Arc<crate::tiering::TierRegistry>>) {
+        *self
+            .tier_registry
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reg;
+    }
+
+    pub(crate) fn tier_registry(&self) -> Option<Arc<crate::tiering::TierRegistry>> {
+        self.tier_registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub(crate) fn set_sync_roots(&self, roots: Vec<PathBuf>) {
         let mut deduped: Vec<PathBuf> = Vec::new();
         for r in roots {
@@ -1891,10 +1872,6 @@ impl ReplState {
         // tree from scratch instead of trusting stale stamps
         // (#332 round 5).
         match self.checkpoint_stamps.lock() {
-            Ok(mut m) => m.clear(),
-            Err(p) => p.into_inner().clear(),
-        }
-        match self.verified_stamps.lock() {
             Ok(mut m) => m.clear(),
             Err(p) => p.into_inner().clear(),
         }
@@ -2564,50 +2541,6 @@ impl ReplState {
             Err(p) => p.into_inner(),
         };
         std::mem::take(&mut *g)
-    }
-
-    /// Snapshot (clone) of the verified-stamp map (#443), the trust
-    /// basis for the incremental verify gate.
-    pub(crate) fn verified_stamps_snapshot(&self) -> CheckpointStamps {
-        let g = match self.verified_stamps.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        };
-        g.clone()
-    }
-
-    /// Merge a certified stamp map into `verified_stamps` (#443):
-    /// called by `checkpoint_applied` with the scoped checkpoint's
-    /// returned map (which excludes skipped partitions), so later
-    /// verify gates trust exactly the partitions that checkpoint
-    /// certified or found unchanged.
-    /// Stamp one partition's files as verified (#443): called by
-    /// the post-vacuum checkpoint for the just-published partition
-    /// — the publish's trusted sidecar pass CRC'd the bytes it
-    /// wrote moments earlier in the same job, so recording their
-    /// current stamps is exactly that verification's incremental
-    /// state. Metadata-only walk of the one partition.
-    pub(crate) fn mark_partition_verified(&self, part_root: &Path) {
-        let stamps = stamp_tree(&[part_root.to_path_buf()]);
-        if stamps.is_empty() {
-            return;
-        }
-        let mut g = match self.verified_stamps.lock() {
-            Ok(v) => v,
-            Err(p) => p.into_inner(),
-        };
-        g.extend(stamps);
-    }
-
-    pub(crate) fn merge_verified_stamps(&self, m: &CheckpointStamps) {
-        if m.is_empty() {
-            return;
-        }
-        let mut g = match self.verified_stamps.lock() {
-            Ok(v) => v,
-            Err(p) => p.into_inner(),
-        };
-        g.extend(m.iter().map(|(k, v)| (k.clone(), *v)));
     }
 
     /// Store the file-stamp map of a completed scoped checkpoint

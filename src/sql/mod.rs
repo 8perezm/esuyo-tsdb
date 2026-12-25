@@ -614,15 +614,13 @@ impl Engine {
         engine.load_functions();
         engine.load_indexes();
         if let Some(state) = engine.replication() {
-            // #443: seed the incremental verified-stamp map from
-            // the just-recovered tree. Partition recovery during
-            // discovery verified every discovered partition's
-            // recorded sidecar prefixes (`verify_partition_checksums`
-            // hard-refuses mismatch), so stamping the recovered
-            // files now makes later verify gates trust exactly the
-            // partitions recovery proved, until their stamps change.
+            // #449: no verified-stamp seeding at open — stamps do
+            // not prove byte identity (mmap writes on tmpfs evade
+            // them), and seeding stamped even partitions with no
+            // recorded sidecar at all. Recovery's sidecar gate
+            // still hard-refuses mismatched recorded prefixes at
+            // open; every later certification verifies by CRC.
             engine.refresh_sync_roots(&state);
-            state.merge_verified_stamps_now();
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
             // publish (see `bg_seal::checkpoint_after_vacuum`).
