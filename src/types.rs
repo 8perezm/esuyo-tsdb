@@ -1505,14 +1505,16 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// refusal as above; no migration — a v8-or-older marked directory is
 /// refused loudly.
 ///
-/// v10 was taken by #405 step 1 (WAL frames) on main. v11 (issue
-/// #404 F1+#456): the `VacuumPartition` WAL record (kind 21) drops
-/// its predicted post-state descriptor for the source layout plus
-/// tombstone/UPDATE overlay identities and their stored pointer
-/// CRCs, so the kind-21 payload shape changes again vs both v9 and
-/// the interim v10 shape. Exact-version refusal as above; no
-/// migration — a v10-or-older marked directory (and its WAL) is
-/// refused loudly instead of being misdecoded.
+/// v10 (issue #405 step 405-1) frames carry the proposing leader id
+/// (WAL frame v3) and `term_leaders` is deleted; pre-v10 WALs/data
+/// dirs are refused loudly by the existing exact-version guards.
+/// v11 (issue #404 F1+#456): the `VacuumPartition` WAL record
+/// (kind 21) drops its predicted post-state descriptor for the
+/// source layout plus tombstone/UPDATE overlay identities and
+/// their stored pointer CRCs, so the kind-21 payload shape changes
+/// again vs both v9 and the v10 shape. Exact-version refusal as
+/// above; no migration — a v10-or-older marked directory (and its
+/// WAL) is refused loudly instead of being misdecoded.
 pub const DISK_FORMAT_VERSION: u32 = 11;
 
 /// First token of the on-disk format marker line.

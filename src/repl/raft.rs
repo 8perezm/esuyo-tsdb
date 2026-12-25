@@ -750,18 +750,10 @@ struct RaftMeta {
     /// (legacy: such a node never votes, exactly as before).
     #[serde(default)]
     fenced_committed: Option<LogId<u64>>,
-    /// term -> leader node id, recorded on every log append BEFORE
-    /// the WAL write. WAL records carry only the term, but Openraft
-    /// `LogId`s also carry the proposing leader's node id and must
-    /// compare/hash identically after a restart.
-    #[serde(default)]
-    term_leaders: BTreeMap<u64, u64>,
-}
-
-impl RaftMeta {
-    fn leader_node(&self, term: u64) -> u64 {
-        self.term_leaders.get(&term).copied().unwrap_or(0)
-    }
+    // Issue #405 step 405-1: there is deliberately no term->leader
+    // side map. WAL frame v3 carries the proposing leader id in
+    // every frame, so every reconstructed `LogId` takes its leader
+    // from the frame/record/header value — never fabricated.
 }
 
 pub(crate) struct RaftMetaFile {
@@ -1126,22 +1118,16 @@ fn entry_to_record(entry: &RaftEntry) -> std::result::Result<LogRecord, StorageE
             RecordKind::RaftMembership { bytes }
         }
     };
-    Ok(LogRecord::new(
+    Ok(LogRecord::new_with_leader(
         entry.log_id.index.saturating_add(1),
         entry.log_id.leader_id.term,
+        entry.log_id.leader_id.node_id,
         kind,
     ))
 }
 
-fn record_to_entry(
-    rec: &LogRecord,
-    meta: &RaftMeta,
-) -> std::result::Result<RaftEntry, StorageError<u64>> {
-    let log_id = make_log_id(
-        rec.term,
-        meta.leader_node(rec.term),
-        rec.seq.saturating_sub(1),
-    );
+fn record_to_entry(rec: &LogRecord) -> std::result::Result<RaftEntry, StorageError<u64>> {
+    let log_id = make_log_id(rec.term, rec.leader, rec.seq.saturating_sub(1));
     let payload = match &rec.kind {
         RecordKind::Noop => EntryPayload::Blank,
         RecordKind::RaftMembership { bytes } => {
@@ -1172,7 +1158,7 @@ fn record_to_entry(
 }
 
 /// Build a log entry directly from a stored WAL frame's bytes
-/// (`[len u32][crc u32][term u64][seq u64][kind u8|flag][payload]`),
+/// (`[len u32][crc u32][term u64][leader u64][seq u64][kind u8|flag][payload]`, v3),
 /// skipping the decode-payload → re-encode-payload round trip of
 /// [`record_to_entry`]: for `Normal` kinds the Raft entry payload is
 /// `[kind u8][payload]`, which is exactly the frame's kind+payload
@@ -1185,24 +1171,28 @@ fn record_to_entry(
 /// that seq, preserving the old semantics (including its errors)
 /// byte-for-byte. Length and CRC are validated exactly as
 /// `decode_frame` does, so a corrupt frame never takes the fast path.
-fn raw_frame_to_entry(frame: &[u8], expected_seq: u64, meta: &RaftMeta) -> Option<RaftEntry> {
-    if frame.len() < 25 {
+fn raw_frame_to_entry(frame: &[u8], expected_seq: u64) -> Option<RaftEntry> {
+    if frame.len() < 33 {
         return None;
     }
     let len = u32::from_le_bytes(frame[0..4].try_into().ok()?) as usize;
-    if frame.len() != 4 + len || len < 21 {
+    if frame.len() != 4 + len || len < 29 {
         return None;
     }
     let crc_stored = u32::from_le_bytes(frame[4..8].try_into().ok()?);
     if super::log::crc32c(&frame[8..]) != crc_stored {
         return None;
     }
+    if frame[32] & super::log::FRAME_VERSION_V3_FLAG == 0 {
+        return None;
+    }
     let term = u64::from_le_bytes(frame[8..16].try_into().ok()?);
-    let seq = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    let leader = u64::from_le_bytes(frame[16..24].try_into().ok()?);
+    let seq = u64::from_le_bytes(frame[24..32].try_into().ok()?);
     if seq != expected_seq {
         return None;
     }
-    let kind_byte = frame[24] & 0x7F;
+    let kind_byte = frame[32] & 0x3F;
     // A CRC-valid frame can still carry an unknown kind (forged payload,
     // or a future version whose kind byte decoding changed). The slow
     // path rejects those at `decode_payload`; refuse them here too so a
@@ -1211,12 +1201,12 @@ fn raw_frame_to_entry(frame: &[u8], expected_seq: u64, meta: &RaftMeta) -> Optio
     if kind_byte == 0 || kind_byte > KIND_DELETE_ABORT {
         return None;
     }
-    let log_id = make_log_id(term, meta.leader_node(term), seq.saturating_sub(1));
+    let log_id = make_log_id(term, leader, seq.saturating_sub(1));
     let payload = match kind_byte {
         KIND_NOOP => EntryPayload::Blank,
         KIND_RAFT_MEMBERSHIP => return None,
         _ => {
-            let mut data = frame[24..].to_vec();
+            let mut data = frame[32..].to_vec();
             data[0] = kind_byte;
             EntryPayload::Normal(RaftData(data))
         }
@@ -1265,12 +1255,26 @@ fn last_log_id_of(
     if last == 0 {
         return Ok(meta.purged.or(meta.snapshot));
     }
-    let term = wal.term_at(last).unwrap_or_else(|| state.term());
-    Ok(Some(make_log_id(
-        term,
-        meta.leader_node(term),
-        last.saturating_sub(1),
-    )))
+    let index = last.saturating_sub(1);
+    if let Some((term, leader)) = wal.term_leader_at(last) {
+        return Ok(Some(make_log_id(term, leader, index)));
+    }
+    // Degenerate hole (index has no entry for a seq `last_seq` claims):
+    // a persisted whole LogId at this index is the only truthful
+    // remaining source. With neither, fail loud — issue #405 forbids
+    // inventing a leader (no `(current term, 0)` fabrication).
+    for persisted in [meta.purged, meta.snapshot].into_iter().flatten() {
+        if persisted.index == index {
+            return Ok(Some(persisted));
+        }
+    }
+    Err(io_subject(
+        openraft::ErrorSubject::LogIndex(index),
+        openraft::ErrorVerb::Read,
+        format!(
+            "no frame or persisted LogId for last WAL seq {last}: leader unknown, refusing to fabricate"
+        ),
+    ))
 }
 
 /// The highest log id whose entries are provably reflected in the
@@ -1346,11 +1350,7 @@ fn scan_membership(
         if let RecordKind::RaftMembership { bytes } = &rec.kind {
             if let Ok(m) = serde_json::from_slice::<Membership<u64, BasicNode>>(bytes) {
                 best = StoredMembership::new(
-                    Some(make_log_id(
-                        rec.term,
-                        meta.leader_node(rec.term),
-                        rec.seq.saturating_sub(1),
-                    )),
+                    Some(make_log_id(rec.term, rec.leader, rec.seq.saturating_sub(1))),
                     m,
                 );
             }
@@ -1431,10 +1431,10 @@ impl RaftLogReaderImpl {
         let mut out = Vec::with_capacity(frames.len());
         for (i, frame) in frames.iter().enumerate() {
             let seq = from + i as u64;
-            match raw_frame_to_entry(frame, seq, &meta) {
+            match raw_frame_to_entry(frame, seq) {
                 Some(entry) => out.push(entry),
                 None => match wal.read_at(seq) {
-                    Ok(Some(rec)) => out.push(record_to_entry(&rec, &meta)?),
+                    Ok(Some(rec)) => out.push(record_to_entry(&rec)?),
                     Ok(None) => break,
                     Err(e) => {
                         return Err(map_storage_err(
@@ -1580,37 +1580,28 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
 
     async fn save_vote(&mut self, vote: &Vote<u64>) -> std::result::Result<(), StorageError<u64>> {
         let v = *vote;
-        let term = v.leader_id().term;
-        let node = v.leader_id().node_id;
         // Off the async worker: the meta persist fsyncs, and under
         // io saturation parks in D-state — on a runtime worker that
-        // starves the Raft core itself.
+        // starves the Raft core itself. (Issue #405: the vote no
+        // longer seeds any term->leader map; frame v3 carries the
+        // leader id, so a pre-vote can never poison a LogId.)
         let meta = Arc::clone(&self.meta);
-        tokio::task::spawn_blocking(move || {
-            meta.update(|m| {
-                m.vote = Some(v);
-                // Only a committed vote identifies the term's leader.
-                // Pre-votes (committed=false) are probes for candidates
-                // that may never lead; recording them would poison
-                // term_leaders and fabricate wrong LogIds for entries
-                // already in the WAL. Log append overwrites this from
-                // the entry's own leader id regardless.
-                if v.is_committed() {
-                    m.term_leaders.insert(term, node);
-                }
+        tokio::task::spawn_blocking(move || meta.update(|m| m.vote = Some(v)))
+            .await
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Vote,
+                    openraft::ErrorVerb::Write,
+                    std::io::Error::other(format!("meta persist task panicked: {e}")),
+                )
+            })?
+            .map_err(|e| {
+                StorageError::from_io_error(
+                    openraft::ErrorSubject::Vote,
+                    openraft::ErrorVerb::Write,
+                    e,
+                )
             })
-        })
-        .await
-        .map_err(|e| {
-            StorageError::from_io_error(
-                openraft::ErrorSubject::Vote,
-                openraft::ErrorVerb::Write,
-                std::io::Error::other(format!("meta persist task panicked: {e}")),
-            )
-        })?
-        .map_err(|e| {
-            StorageError::from_io_error(openraft::ErrorSubject::Vote, openraft::ErrorVerb::Write, e)
-        })
     }
 
     async fn read_vote(&mut self) -> std::result::Result<Option<Vote<u64>>, StorageError<u64>> {
@@ -1668,47 +1659,11 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
         I::IntoIter: openraft::OptionalSend,
     {
         let entries: Vec<RaftEntry> = entries.into_iter().collect();
-        // Persist term -> leader node BEFORE the WAL write, so a
-        // restarted node reconstructs identical LogIds for entries
-        // that may already be durable in the WAL. Fail-stop on error:
-        // never let the WAL hold an entry we could not name correctly.
-        {
-            let cur = self.meta.snapshot();
-            let mut additions: Vec<(u64, u64)> = Vec::new();
-            for e in &entries {
-                let t = e.log_id.leader_id.term;
-                let n = e.log_id.leader_id.node_id;
-                if cur.leader_node(t) != n && !additions.iter().any(|&(at, _)| at == t) {
-                    additions.push((t, n));
-                }
-            }
-            if !additions.is_empty() {
-                // Off the async worker: the meta persist fsyncs;
-                // see `save_vote`.
-                let meta = Arc::clone(&self.meta);
-                let persist = tokio::task::spawn_blocking(move || {
-                    meta.update(|m| {
-                        for (t, n) in &additions {
-                            m.term_leaders.insert(*t, *n);
-                        }
-                    })
-                })
-                .await
-                .map_err(|e| {
-                    std::io::Error::other(format!("term-leader persist task panicked: {e}"))
-                })
-                .and_then(|r| r);
-                if let Err(e) = persist {
-                    let se = StorageError::from_io_error(
-                        openraft::ErrorSubject::Store,
-                        openraft::ErrorVerb::Write,
-                        e,
-                    );
-                    callback.log_io_completed(Err(std::io::Error::other(se.to_string())));
-                    return Err(se);
-                }
-            }
-        }
+        // Issue #405: no term->leader persist before the WAL write —
+        // frame v3 stamps each entry's leader node id (from its
+        // `LogId`, via `entry_to_record`) into the frame itself, so a
+        // restarted node reconstructs identical LogIds from the WAL
+        // alone and the per-append meta persist wave is gone.
         let wal = match get_wal(&self.state) {
             Ok(w) => w,
             Err(e) => {
@@ -2667,13 +2622,16 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 Some(l)
             } else if let Some(l) = meta.purged.filter(|l| l.index == raft_index) {
                 Some(l)
+            } else if let Some((term, leader)) =
+                self.state.wal().and_then(|w| w.term_leader_at(applied))
+            {
+                Some(make_log_id(term, leader, raft_index))
             } else {
-                let term = self
-                    .state
-                    .wal()
-                    .and_then(|w| w.term_at(applied))
-                    .unwrap_or_else(|| self.state.term());
-                Some(make_log_id(term, meta.leader_node(term), raft_index))
+                // No frame at `applied` and no persisted LogId at this
+                // index: never invent a leader (#405). Fall back to
+                // purge coverage (clamped in below) or `None` —
+                // openraft then re-delivers from a truthful point.
+                coverage
             }
         };
         if let Some(cov) = coverage {
@@ -3201,9 +3159,10 @@ impl SnapshotBuilderImpl {
 ///
 /// The entry at `seq` (raft index `seq - 1`) keeps the term that
 /// created it forever; the node's CURRENT term is never a substitute.
-/// When the WAL record is still retained, its term wins. When it has
+/// When the WAL record is still retained, its `(term, leader)` from
+/// the v3 frame wins. When it has
 /// been purged — the snapshot-rebuild-at-startup shape after a
-/// snapshot install reset the WAL — `term_at` is `None` and the only
+/// snapshot install reset the WAL — that lookup is `None` and the only
 /// truthful source is the persisted whole `LogId` for this index:
 /// `snapshot_installed` / `purged` first (both are written from a
 /// leader-supplied snapshot), then the install crash-window
@@ -3211,20 +3170,25 @@ impl SnapshotBuilderImpl {
 /// claims e.g. `(term3, idx7)` over `committed (term2, idx7)`, which
 /// openraft's state validation rejects (`snapshot_last_log_id <=
 /// committed`) and the restarted node panics in a core worker.
-/// `manifest_term` (the term at snapshot-capture time) remains only
-/// as a last resort when neither source exists.
+/// Leader source order (issue #405, no invented leaders): the
+/// frame at `seq`, then a persisted whole `LogId` at this index,
+/// then the snapshot manifest (`manifest_term` +
+/// `manifest_base_leader`, moved into 405-1), else `None` — callers
+/// treat `None` as the loud error path (no snapshot claim), never
+/// as a fabricated `(term, 0)`.
 fn snapshot_last_log_id_for(
     seq: u64,
-    wal_term: Option<u64>,
+    wal_term_leader: Option<(u64, u64)>,
     meta: &RaftMeta,
     manifest_term: u64,
+    manifest_base_leader: Option<u64>,
 ) -> Option<LogId<u64>> {
     if seq == 0 {
         return None;
     }
     let index = seq - 1;
-    if let Some(term) = wal_term {
-        return Some(make_log_id(term, meta.leader_node(term), index));
+    if let Some((term, leader)) = wal_term_leader {
+        return Some(make_log_id(term, leader, index));
     }
     for persisted in [meta.snapshot_installed, meta.purged, meta.snapshot]
         .into_iter()
@@ -3234,11 +3198,7 @@ fn snapshot_last_log_id_for(
             return Some(persisted);
         }
     }
-    Some(make_log_id(
-        manifest_term,
-        meta.leader_node(manifest_term),
-        index,
-    ))
+    manifest_base_leader.map(|leader| make_log_id(manifest_term, leader, index))
 }
 
 impl SnapshotBuilderImpl {
@@ -3486,8 +3446,14 @@ impl SnapshotBuilderImpl {
         // snapshot's last log id must never be fabricated from the
         // current term when the covered record has been purged
         // (see `snapshot_last_log_id_for`).
-        let wal_term = self.state.wal().and_then(|w| w.term_at(seq));
-        let last_log_id = snapshot_last_log_id_for(seq, wal_term, &meta_snapshot, manifest.term);
+        let wal_term = self.state.wal().and_then(|w| w.term_leader_at(seq));
+        let last_log_id = snapshot_last_log_id_for(
+            seq,
+            wal_term,
+            &meta_snapshot,
+            manifest.term,
+            manifest.base_leader,
+        );
         let term = last_log_id
             .map(|l| l.leader_id.term)
             .unwrap_or(manifest.term);
@@ -4118,8 +4084,9 @@ fn try_load_persisted_snapshot(
         );
         return None;
     }
-    let wal_term = state.wal().and_then(|w| w.term_at(seq));
-    let last_log_id = snapshot_last_log_id_for(seq, wal_term, meta, manifest.term)?;
+    let wal_term = state.wal().and_then(|w| w.term_leader_at(seq));
+    let last_log_id =
+        snapshot_last_log_id_for(seq, wal_term, meta, manifest.term, manifest.base_leader)?;
     if let Some(cov) = coverage {
         if last_log_id.index < cov.index {
             eprintln!(
@@ -5017,12 +4984,12 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
         // dropped session is retried, never fatal to progress.
         let meta = snapshot.meta.clone();
         let data = *snapshot.snapshot;
-        // Sender's term->leader map: the installer's WAL will hold
-        // entries from terms it may never have appended itself, and
-        // it must fabricate identical LogIds for them (including if
-        // it later becomes leader and replicates them). Sent once, on
-        // the first chunk.
-        let tl_json = serde_json::to_vec(&self.meta.snapshot().term_leaders).unwrap_or_default();
+        // Issue #405: no sender term->leader map is sent any more —
+        // frame v3 in the installed WAL carries each entry's leader
+        // id, so the installer reconstructs identical LogIds without
+        // it. The chunk header's (now always empty) tl field remains
+        // for framing; the receiver ignores its bytes.
+        let tl_json: Vec<u8> = Vec::new();
         let chunk_size = option
             .snapshot_chunk_size()
             .filter(|&n| n > 0)
@@ -6037,23 +6004,11 @@ impl RaftRuntime {
         // Fresh receive state at offset 0 (also aborts any previous
         // transfer — its receive file is unlinked on drop).
         if offset == 0 {
-            if tl_len > 0 {
-                let sender_term_leaders: std::collections::BTreeMap<u64, u64> =
-                    serde_json::from_slice(tl_bytes)
-                        .map_err(|e| format!("bad snapshot term_leaders: {e}"))?;
-                // Merge BEFORE installing: the installed WAL holds
-                // entries whose terms this node may never have
-                // appended; the sender's map is authoritative for
-                // fabricating their LogIds. Persist failure aborts
-                // the RPC (fail-stop).
-                self.meta
-                    .update(|m| {
-                        for (t, n) in &sender_term_leaders {
-                            m.term_leaders.insert(*t, *n);
-                        }
-                    })
-                    .map_err(|e| format!("persist snapshot term_leaders: {e}"))?;
-            }
+            // Issue #405: the legacy sender term->leader bytes
+            // (`tl_bytes`, always empty from a v10 sender) are
+            // ignored — frame v3 carries each entry's leader id.
+            let _ = tl_len;
+            let _ = tl_bytes;
             let boxed = self
                 .raft
                 .begin_receiving_snapshot()
@@ -7669,7 +7624,6 @@ fn seed_backup_log_base(
         m.snapshot = Some(lid);
         m.snapshot_installed = Some(lid);
         m.committed = Some(lid);
-        m.term_leaders.insert(term, raft_id);
         if let Some(sm) = membership_seed {
             m.membership = Some(sm);
         }
@@ -8241,15 +8195,12 @@ mod tests {
 
     /// Append `count` Blank entries (raft indexes `start..start+count`,
     /// term 1 / leader 1) directly to the WAL, mirroring what
-    /// `RaftLogStore::append` persists (term->leader map first).
-    fn append_blanks(wal: &Wal, meta: &RaftMetaFile, start: u64, count: u64) {
-        meta.update(|m| {
-            m.term_leaders.insert(1, 1);
-        })
-        .expect("persist term_leaders");
+    /// `RaftLogStore::append` persists (frame v3 stamps leader 1).
+    /// `meta` is kept for call-site compatibility and no longer used.
+    fn append_blanks(wal: &Wal, _meta: &RaftMetaFile, start: u64, count: u64) {
         for i in 0..count {
             let index = start + i;
-            let rec = LogRecord::new(index + 1, 1, RecordKind::Noop);
+            let rec = LogRecord::new_with_leader(index + 1, 1, 1, RecordKind::Noop);
             assert!(wal.append_at(&rec).expect("wal append_at"), "fresh seq");
         }
         wal.sync().expect("wal sync");
@@ -9218,21 +9169,26 @@ mod tests {
             let st = Arc::clone(&state);
             joins.push(std::thread::spawn(move || {
                 let term = 1000 + idx;
+                // #405: `term_leaders` is deleted; `committed` is the
+                // arbitrary persisted field this test updates per
+                // writer (with the wave's own term/leader/index).
+                let want = make_log_id(term, idx + 1, 0);
                 m.update(|mm| {
-                    mm.term_leaders.insert(term, idx + 1);
+                    mm.committed = Some(want);
                 })
                 .expect("group update");
                 // Durability-before-return: our own entry is in
-                // the persisted file now.
+                // the persisted file now. (Another concurrent wave
+                // may already have overwritten `committed` with its
+                // own value, so only the final check below is exact;
+                // here the file must parse and hold *some* writer's
+                // committed id for this burst.)
                 let on_disk = RaftMetaFile::open(&st)
                     .expect("reopen")
                     .snapshot()
-                    .term_leaders
-                    .get(&term)
-                    .copied();
-                assert_eq!(
-                    on_disk,
-                    Some(idx + 1),
+                    .committed;
+                assert!(
+                    on_disk.is_some(),
                     "update {idx} returned before its wave persisted it"
                 );
             }));
@@ -9242,13 +9198,19 @@ mod tests {
         }
         let elapsed = t0.elapsed();
         let snap = RaftMetaFile::open(&state).expect("reopen").snapshot();
-        for idx in 0..N {
-            assert_eq!(
-                snap.term_leaders.get(&(1000 + idx)),
-                Some(&(idx + 1)),
-                "burst update {idx} lost"
-            );
-        }
+        // `committed` is single-valued (the deleted `term_leaders`
+        // map held one entry per writer): the surviving value must
+        // be one writer's burst value, and the elapsed bound below
+        // is the group-commit proof (serialized waves >= 3.2 s).
+        let survivors: Vec<_> = (0..N)
+            .map(|idx| make_log_id(1000 + idx, idx + 1, 0))
+            .collect();
+        assert!(
+            snap.committed.is_some_and(|c| survivors.contains(&c)),
+            "burst updates lost: committed={:?}",
+            snap.committed
+        );
+        println!("meta group-commit N={N} survivors={:?}", snap.committed);
         eprintln!(
             "332r3: N={N} concurrent meta updates coalesced in {:?} (injected wave 400 ms; serialized would be >= {:?})",
             elapsed,
@@ -9303,10 +9265,10 @@ mod tests {
             ticks >= 20,
             "worker occupied by persist: only {ticks} ticks during 400 ms save_vote"
         );
-        // And the vote really persisted.
+        // And the vote really persisted. (#405: no term->leader map
+        // is seeded by save_vote any more — the frame carries it.)
         let snap = meta.snapshot();
         assert_eq!(snap.vote, Some(Vote::new_committed(9, 1)));
-        assert_eq!(snap.term_leaders.get(&9), Some(&1));
     }
 
     /// Regression (d): a not-due `save_committed` must not enter
@@ -9432,18 +9394,16 @@ mod tests {
         let installed = make_log_id(2, 21, 7);
         // The corrupt `snapshot` field an unfixed binary persisted on
         // the restart rebuild (and the value the panic named).
-        let mut meta = RaftMeta {
+        let meta = RaftMeta {
             purged: Some(installed),
             snapshot_installed: Some(installed),
             snapshot: Some(bad_snapshot),
             ..Default::default()
         };
-        meta.term_leaders.insert(2, 21);
-        meta.term_leaders.insert(3, 21);
         // Exact bad shape: seq 8 (index 7), record purged, current
         // (manifest) term 3.
         assert_eq!(
-            snapshot_last_log_id_for(8, None, &meta, 3),
+            snapshot_last_log_id_for(8, None, &meta, 3, None),
             Some(installed),
             "purged record: persisted term2 log id must win over current term3"
         );
@@ -9451,39 +9411,47 @@ mod tests {
         // for the index exists (log may have been truncated and
         // re-appended under a new leader).
         assert_eq!(
-            snapshot_last_log_id_for(8, Some(2), &meta, 3),
+            snapshot_last_log_id_for(8, Some((2, 21)), &meta, 3, None),
             Some(installed)
         );
         assert_eq!(
-            snapshot_last_log_id_for(8, Some(3), &meta, 3),
+            snapshot_last_log_id_for(8, Some((3, 21)), &meta, 3, None),
             Some(bad_snapshot),
             "retained term3 record must be reported as term3"
         );
         // Install crash window: only the leader-supplied snapshot id
         // is persisted (no purged / snapshot_installed yet).
-        let mut crash = RaftMeta {
+        let crash = RaftMeta {
             snapshot: Some(installed),
             ..Default::default()
         };
-        crash.term_leaders.insert(2, 21);
         assert_eq!(
-            snapshot_last_log_id_for(8, None, &crash, 3),
+            snapshot_last_log_id_for(8, None, &crash, 3, None),
             Some(installed)
         );
-        // No persisted id at a different index may be borrowed.
-        let mut other = RaftMeta {
+        // No persisted id at a different index may be borrowed. With
+        // no frame and no persisted id, the snapshot manifest is the
+        // next source (#405: `base_leader` moved into 405-1).
+        let other = RaftMeta {
             purged: Some(make_log_id(2, 21, 5)),
             ..Default::default()
         };
-        other.term_leaders.insert(3, 21);
         assert_eq!(
-            snapshot_last_log_id_for(8, None, &other, 3),
+            snapshot_last_log_id_for(8, None, &other, 3, Some(21)),
             Some(make_log_id(3, 21, 7)),
-            "last-resort fallback only when nothing persisted covers the index"
+            "manifest base_leader is the fallback source"
+        );
+        // No frame, no persisted id, no manifest leader: None (the
+        // loud error path), never an invented (term, 0).
+        let bare = RaftMeta::default();
+        assert_eq!(
+            snapshot_last_log_id_for(8, None, &bare, 3, None),
+            None,
+            "no source for the leader must yield None, never fabricated 0"
         );
         // Empty log.
-        assert_eq!(snapshot_last_log_id_for(0, None, &meta, 3), None);
-        println!("snapshot_last_log_id_for: N=6 cases, bad shape repaired to term2");
+        assert_eq!(snapshot_last_log_id_for(0, None, &meta, 3, None), None);
+        println!("snapshot_last_log_id_for: N=7 cases, bad shape repaired to term2");
     }
 
     /// Regression (killed-node restart, exact field signature):
@@ -9660,13 +9628,11 @@ mod tests {
             let (engine, state) = make_engine_and_state(&root, 1);
             engine.init_replication().expect("init replication");
             let meta = RaftMetaFile::open(&state).expect("meta open");
-            meta.update(|m| {
-                m.term_leaders.insert(1, 1);
-            })
-            .expect("term leaders");
             let wal = state.wal().expect("wal attached");
             for kind in kinds {
-                let rec = wal.append_no_wait(kind, 1).expect("wal append");
+                let rec = wal
+                    .append_no_wait_with_leader(kind, 1, 1)
+                    .expect("wal append");
                 engine.apply_log_record(&rec).expect("apply record");
             }
             state.set_applied(3).expect("set applied");
@@ -9722,11 +9688,10 @@ mod tests {
         // Re-deliver exactly what Openraft would: committed WAL
         // entries above the reported index, through the real SM apply.
         let wal = state.wal().expect("wal attached on restart");
-        let meta_snap = meta.snapshot();
         let mut entries: Vec<RaftEntry> = Vec::new();
         for seq in 1..=3u64 {
             let rec = wal.read_at(seq).expect("wal read").expect("record present");
-            entries.push(record_to_entry(&rec, &meta_snap).expect("entry"));
+            entries.push(record_to_entry(&rec).expect("entry"));
         }
         sm.apply(entries).await.expect("SM re-apply");
         let rows = match engine
@@ -9858,13 +9823,9 @@ mod tests {
         let (engine, state) = make_engine_and_state(&root, 1);
         engine.init_replication().expect("init replication");
         let meta = RaftMetaFile::open(&state).expect("meta open");
-        meta.update(|m| {
-            m.term_leaders.insert(1, 1);
-        })
-        .expect("term leaders");
         let wal = state.wal().expect("wal attached");
         let create = wal
-            .append_no_wait(
+            .append_no_wait_with_leader(
                 RecordKind::CreateTable {
                     name: "trades".to_string(),
                     schema: schema.clone(),
@@ -9872,21 +9833,21 @@ mod tests {
                     primary_key: Vec::new(),
                 },
                 1,
+                1,
             )
             .expect("create append");
         engine.apply_log_record(&create).expect("apply create");
         let first = wal
-            .append_no_wait(append_kind(0), 1)
+            .append_no_wait_with_leader(append_kind(0), 1, 1)
             .expect("append append");
         engine.apply_log_record(&first).expect("apply first append");
         state.set_applied(2).expect("set applied");
         // Overlapping re-apply of the same append (the re-delivery
         // shape): verification pins a physical snapshot, then parks.
         let overlap_rec = wal
-            .append_no_wait(append_kind(0), 1)
+            .append_no_wait_with_leader(append_kind(0), 1, 1)
             .expect("overlap append");
-        let meta_snap = meta.snapshot();
-        let entry = record_to_entry(&overlap_rec, &meta_snap).expect("entry");
+        let entry = record_to_entry(&overlap_rec).expect("entry");
         drop(wal);
         let mut sm = RaftSM::new(
             Arc::clone(&engine),
@@ -10755,9 +10716,6 @@ mod tests {
     /// header/index seq disagreement.
     #[test]
     fn raw_frame_to_entry_matches_decode_path() {
-        let mut meta = RaftMeta::default();
-        meta.term_leaders.insert(7, 3);
-
         let append = RecordKind::Append {
             table: "t".to_string(),
             date: Date::parse("2026.12.11").expect("date"),
@@ -10780,46 +10738,132 @@ mod tests {
             (3u64, batch),
             (4u64, RecordKind::TermStart { term: 7 }),
         ] {
-            let rec = LogRecord::new(seq, 7, kind);
+            let rec = LogRecord::new_with_leader(seq, 7, 3, kind);
             let frame = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
-            let fast = raw_frame_to_entry(&frame, seq, &meta)
+            let fast = raw_frame_to_entry(&frame, seq)
                 .unwrap_or_else(|| panic!("fast path must accept kind at seq {seq}"));
-            let slow = record_to_entry(&rec, &meta).expect("decode path");
+            let slow = record_to_entry(&rec).expect("decode path");
             assert_eq!(fast, slow, "seq {seq}: fast entry must equal decode entry");
         }
 
         // Membership entries stay on the decode path (parsed Membership).
-        let mrec = LogRecord::new(9, 7, RecordKind::RaftMembership { bytes: vec![1, 2] });
+        let mrec =
+            LogRecord::new_with_leader(9, 7, 3, RecordKind::RaftMembership { bytes: vec![1, 2] });
         let mframe = crate::repl::log::encode_frame_bytes(&mrec).expect("encode membership frame");
         assert!(
-            raw_frame_to_entry(&mframe, 9, &meta).is_none(),
+            raw_frame_to_entry(&mframe, 9).is_none(),
             "membership must fall back to the decode path"
         );
 
         // CRC damage and seq disagreement refuse the fast path.
-        let rec = LogRecord::new(2, 7, append);
+        let rec = LogRecord::new_with_leader(2, 7, 3, append);
         let mut damaged = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
         let last = damaged.len() - 1;
         damaged[last] ^= 0xFF;
-        assert!(raw_frame_to_entry(&damaged, 2, &meta).is_none());
+        assert!(raw_frame_to_entry(&damaged, 2).is_none());
         let good = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
-        assert!(raw_frame_to_entry(&good, 3, &meta).is_none());
-        assert!(raw_frame_to_entry(&good[..10], 2, &meta).is_none());
+        assert!(raw_frame_to_entry(&good, 3).is_none());
+        assert!(raw_frame_to_entry(&good[..10], 2).is_none());
     }
 
-    /// Build a WAL frame with an arbitrary kind byte (used to model
-    /// pre-v2 frames whose version bit is clear, and forged/forward
-    /// version kind bytes) without going through `encode_frame`.
-    fn raw_frame(kind_byte: u8, payload: &[u8], term: u64, seq: u64) -> Vec<u8> {
-        let mut body = Vec::with_capacity(17 + payload.len());
+    /// 405-1 regression for S405-1 (the 405-0(i) probe on main
+    /// fabricated leader 0 here: `term_leaders` had no entry for
+    /// term 7 — see the harness probe log). Frame v3 now carries
+    /// the leader in every frame, so reconstruction must return the
+    /// stored leader (3), never 0, with no meta side map at all.
+    /// Negative control: on the pre-fix tree this same shape
+    /// produced `LogId(7, 0, 0)` (probe409 log: fabricated
+    /// leader_node=0, N=1, PASS on main).
+    #[test]
+    fn frame_v3_leader_preserved_in_reconstructed_log_id() {
+        let rec = LogRecord::new_with_leader(1, 7, 3, RecordKind::Noop);
+        let frame = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
+        // v3 flag + v2 flag set on the kind byte at frame offset 32.
+        assert_ne!(frame[32] & 0x40, 0, "v3 flag must be set");
+        assert_ne!(frame[32] & 0x80, 0, "v2 flag remains set");
+        let entry = raw_frame_to_entry(&frame, 1).expect("fast path");
+        let decoded = crate::repl::log::decode_frame_bytes(&frame)
+            .expect("decode")
+            .expect("record");
+        let via_decode = record_to_entry(&decoded).expect("decode path");
+        println!(
+            "405-1 frame-v3 leader check N=3 (raw, decode, entry_to_record) leader={} log_id={:?}",
+            entry.log_id.leader_id.node_id, entry.log_id
+        );
+        assert_eq!(
+            entry.log_id.leader_id.node_id, 3,
+            "leader must come from the frame"
+        );
+        assert_eq!(decoded.leader, 3);
+        assert_eq!(via_decode.log_id.leader_id.node_id, 3);
+        assert_eq!(entry, via_decode);
+        // Follower-side stamp: an entry carrying LogId(7,3) stores
+        // leader 3 in its WAL record (and a different leader would
+        // be a different record at the same seq — see log.rs tests).
+        let stored = entry_to_record(&entry).expect("entry to record");
+        assert_eq!((stored.term, stored.leader, stored.seq), (7, 3, 1));
+    }
+
+    /// Issue #405 leader note 3: openraft does not enable
+    /// `single-term-leader`, so `LeaderId` is `(term, node_id)` and
+    /// ONE term can have more than one leader (split vote / leader
+    /// completeness edge). The deleted `term_leaders: BTreeMap<term,
+    /// node>` could not represent that at all; frame v3 carries the
+    /// leader per frame. Two leaders (3 and 4) in term 7 must both
+    /// survive the WAL (append_at + reopen) with exact distinct
+    /// LogIds. N=2 records.
+    #[test]
+    fn two_leaders_one_term_survive_in_frames_405() {
+        use crate::repl::log::{Wal, WalConfig, WalSync};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = || WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::Batch,
+        };
+        let r1 = LogRecord::new_with_leader(1, 7, 3, RecordKind::Noop);
+        let r2 = LogRecord::new_with_leader(2, 7, 4, RecordKind::Noop);
+        {
+            let wal = Wal::open(dir.path(), cfg()).expect("open wal");
+            assert!(wal.append_at(&r1).expect("append r1"));
+            assert!(wal.append_at(&r2).expect("append r2"));
+            assert_eq!(wal.term_leader_at(1), Some((7, 3)));
+            assert_eq!(wal.term_leader_at(2), Some((7, 4)));
+            wal.close().expect("close");
+        }
+        let wal = Wal::open(dir.path(), cfg()).expect("reopen wal");
+        assert_eq!(wal.term_leader_at(1), Some((7, 3)), "leader 3 after reopen");
+        assert_eq!(wal.term_leader_at(2), Some((7, 4)), "leader 4 after reopen");
+        for (seq, leader) in [(1u64, 3u64), (2, 4)] {
+            let rec = wal.read_at(seq).expect("read").expect("record");
+            assert_eq!((rec.term, rec.leader), (7, leader));
+            let frame = crate::repl::log::encode_frame_bytes(&rec).expect("encode");
+            let entry = raw_frame_to_entry(&frame, seq).expect("fast path");
+            assert_eq!(
+                entry.log_id,
+                make_log_id(7, leader, seq - 1),
+                "exact LogId for leader {leader} in term 7"
+            );
+            assert_eq!(entry_to_record(&entry).expect("entry").leader, leader);
+        }
+        wal.close().expect("close reopened");
+        println!("405-1 two-leaders-one-term cases N=2 (leaders 3,4 in term 7)");
+    }
+
+    /// Build a v3 WAL frame with an arbitrary kind byte (used to model
+    /// old-version payloads in a v3 header, and forged/forward kind
+    /// bytes) without going through `encode_frame`. The kind byte is
+    /// stored with the v2+v3 flag bits set, as `encode_frame` does.
+    fn raw_frame(kind_byte: u8, payload: &[u8], term: u64, leader: u64, seq: u64) -> Vec<u8> {
+        let mut body = Vec::with_capacity(25 + payload.len());
         body.extend_from_slice(&term.to_le_bytes());
+        body.extend_from_slice(&leader.to_le_bytes());
         body.extend_from_slice(&seq.to_le_bytes());
-        body.push(kind_byte);
+        body.push(kind_byte | 0xC0);
         body.extend_from_slice(payload);
         let crc = crate::repl::log::crc32c(&body);
         let mut frame = Vec::with_capacity(8 + body.len());
-        // The length field counts the CRC word too (crc + term + seq +
-        // kind + payload), exactly like `log::encode_frame`.
+        // The length field counts the CRC word too (crc + term +
+        // leader + seq + kind + payload), like `log::encode_frame`.
         frame.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
         frame.extend_from_slice(&crc.to_le_bytes());
         frame.extend_from_slice(&body);
@@ -10845,8 +10889,6 @@ mod tests {
         use crate::partition::LayoutDesc;
         use crate::types::{ColumnDef, ColumnType};
 
-        let mut meta = RaftMeta::default();
-        meta.term_leaders.insert(7, 3);
         let date = Date::parse("2026.12.11").expect("date");
         let schema = vec![
             ColumnDef::new("ts", ColumnType::Timestamp).expect("col"),
@@ -11005,9 +11047,9 @@ mod tests {
         ];
         for (i, (_byte, kind)) in kinds.into_iter().enumerate() {
             let seq = i as u64 + 1;
-            let rec = LogRecord::new(seq, 7, kind);
+            let rec = LogRecord::new_with_leader(seq, 7, 3, kind);
             let frame = crate::repl::log::encode_frame_bytes(&rec).expect("encode frame");
-            let fast = raw_frame_to_entry(&frame, seq, &meta)
+            let fast = raw_frame_to_entry(&frame, seq)
                 .unwrap_or_else(|| panic!("fast path refused kind byte at seq {seq}"));
             let decoded = crate::repl::log::decode_frame_bytes(&frame)
                 .expect("decode frame")
@@ -11018,33 +11060,35 @@ mod tests {
                 format!("{:?}", decoded.kind),
                 "seq {seq}: fast path must replay to the decoded record"
             );
-            assert_eq!((replayed.seq, replayed.term), (decoded.seq, decoded.term));
-            // Current encoders write version-2 payloads, so the fast
-            // path is byte-identical to the decode+re-encode path.
+            assert_eq!(
+                (replayed.seq, replayed.term, replayed.leader),
+                (decoded.seq, decoded.term, decoded.leader)
+            );
+            // Current encoders write v3 frames, so the fast path is
+            // byte-identical to the decode+re-encode path.
             assert_eq!(
                 fast,
-                record_to_entry(&decoded, &meta).expect("decode path"),
+                record_to_entry(&decoded).expect("decode path"),
                 "seq {seq}: fast path must equal the decode path byte-for-byte"
             );
         }
     }
 
-    /// Version-bit and old-version frames: clearing the v2 flag (and
-    /// recomputing the CRC) must not change the entry the state machine
-    /// replays. A pre-v2 CREATE_TABLE *payload* decodes to the same
-    /// record but is re-encoded as v2 by the slow path, so the two
-    /// entry byte strings differ; what matters is that both replay to
-    /// the same record. Unknown kind bytes (forged or from a future
-    /// version) must refuse the fast path and fall back.
+    /// Version-bit and old-version frames (updated for frame v3,
+    /// #405): clearing the v2 flag (bit 7, CRC recomputed) must not
+    /// change the entry, but clearing the v3 flag (bit 6) makes the
+    /// frame pre-v3 and both paths must refuse it — old formats are
+    /// refused loudly, never guessed. A pre-v2 CREATE_TABLE *payload*
+    /// inside a v3 header decodes to the same record but is
+    /// re-encoded to current form by the slow path; both must replay
+    /// to the same record. Unknown kind bytes refuse the fast path.
     #[test]
     fn raw_frame_to_entry_version_bits_and_old_version_payload() {
-        let mut meta = RaftMeta::default();
-        meta.term_leaders.insert(7, 3);
-
-        // (a) A current v2 frame with the version bit set.
-        let rec = LogRecord::new(
+        // (a) A current v3 frame carries both flag bits.
+        let rec = LogRecord::new_with_leader(
             1,
             7,
+            3,
             RecordKind::Append {
                 table: "t".into(),
                 date: Date::parse("2026.12.11").expect("date"),
@@ -11052,21 +11096,37 @@ mod tests {
                 columns: vec![crate::ColumnData::Long(vec![1])],
             },
         );
-        let v2 = crate::repl::log::encode_frame_bytes(&rec).expect("encode");
-        assert_ne!(v2[24] & 0x80, 0, "current frames carry the v2 flag");
-        let fast_v2 = raw_frame_to_entry(&v2, 1, &meta).expect("v2 fast path");
+        let v3 = crate::repl::log::encode_frame_bytes(&rec).expect("encode");
+        assert_ne!(v3[32] & 0x80, 0, "current frames carry the v2 flag");
+        assert_ne!(v3[32] & 0x40, 0, "current frames carry the v3 flag");
+        let fast_v3 = raw_frame_to_entry(&v3, 1).expect("v3 fast path");
 
-        // (b) The same frame with the version bit cleared (v1 header).
-        let mut v1 = v2.clone();
-        v1[24] &= 0x7F;
-        let body_crc = crate::repl::log::crc32c(&v1[8..]);
-        v1[4..8].copy_from_slice(&body_crc.to_le_bytes());
-        let fast_v1 = raw_frame_to_entry(&v1, 1, &meta).expect("v1 fast path");
-        assert_eq!(fast_v1, fast_v2, "version bit must not change the entry");
+        // (b) Clearing only the v2 flag keeps the v3 header valid.
+        let mut no_v2 = v3.clone();
+        no_v2[32] &= 0x7F;
+        let body_crc = crate::repl::log::crc32c(&no_v2[8..]);
+        no_v2[4..8].copy_from_slice(&body_crc.to_le_bytes());
+        let fast_no_v2 = raw_frame_to_entry(&no_v2, 1).expect("v3 fast path without v2 bit");
+        assert_eq!(fast_no_v2, fast_v3, "v2 bit must not change the entry");
         assert_eq!(
-            format!("{:?}", entry_to_record(&fast_v1).expect("replay v1").kind),
-            format!("{:?}", entry_to_record(&fast_v2).expect("replay v2").kind),
+            format!("{:?}", entry_to_record(&fast_no_v2).expect("replay").kind),
+            format!("{:?}", entry_to_record(&fast_v3).expect("replay v3").kind),
         );
+
+        // (b2) Clearing the v3 flag: pre-v3 frame, refused everywhere.
+        let mut pre_v3 = v3.clone();
+        pre_v3[32] &= !0x40;
+        let body_crc = crate::repl::log::crc32c(&pre_v3[8..]);
+        pre_v3[4..8].copy_from_slice(&body_crc.to_le_bytes());
+        assert!(
+            raw_frame_to_entry(&pre_v3, 1).is_none(),
+            "pre-v3 frame must refuse the fast path"
+        );
+        assert!(
+            crate::repl::log::decode_frame_bytes(&pre_v3).is_err(),
+            "pre-v3 frame must refuse decode (old format refused)"
+        );
+        println!("405-1 version-bit cases N=4 (v3, no-v2, pre-v3 fast, pre-v3 decode)");
 
         // (c) A genuine pre-v2 CREATE_TABLE payload (no marker, no
         // typmods/ids/defaults, trailing cluster flag). Decode path
@@ -11083,8 +11143,8 @@ mod tests {
         p.extend_from_slice(b"sym");
         p.push(3); // symbol
         p.push(0); // no cluster column
-        let old = raw_frame(super::super::record::KIND_CREATE_TABLE, &p, 7, 2);
-        let fast_old = raw_frame_to_entry(&old, 2, &meta).expect("old fast path");
+        let old = raw_frame(super::super::record::KIND_CREATE_TABLE, &p, 7, 3, 2);
+        let fast_old = raw_frame_to_entry(&old, 2).expect("old fast path");
         let decoded_old = crate::repl::log::decode_frame_bytes(&old)
             .expect("decode old")
             .expect("record");
@@ -11098,10 +11158,10 @@ mod tests {
         // (d) Unknown kind bytes refuse the fast path (regression:
         // they used to be shipped verbatim while the decode path
         // rejected them on the leader).
-        let unknown = raw_frame(99, &[], 7, 3);
-        assert!(raw_frame_to_entry(&unknown, 3, &meta).is_none());
-        let reserved = raw_frame(0, &[], 7, 3);
-        assert!(raw_frame_to_entry(&reserved, 3, &meta).is_none());
+        let unknown = raw_frame(63, &[], 7, 3, 3);
+        assert!(raw_frame_to_entry(&unknown, 3).is_none());
+        let reserved = raw_frame(0, &[], 7, 3, 3);
+        assert!(raw_frame_to_entry(&reserved, 3).is_none());
     }
 
     /// A batch with a failing entry in the middle must apply the
@@ -11171,6 +11231,7 @@ mod tests {
         crate::repl::snapshot::SnapshotManifest {
             seq: 1,
             term: 1,
+            base_leader: None,
             entries,
             visible: Vec::new(),
             open_tx: Vec::new(),

@@ -33,7 +33,7 @@ dictionary-reference records inside that per-partition blob: while a
 partition column holds at most 16,384 distinct values, repeats are
 stored as 9-byte references to the first-occurrence literal (the local
 dictionary lives in the blob itself); past the threshold writers store
-literals only. No global dictionary is ever used for these columns. Disk format v9 adds the per-partition `.manifest` and per-table `<table>.durable` records. Disk format v10 (protocol v10) is the WAL-frame change (#405 step 1). Disk format v11 (protocol v11) changes the kind-21 vacuum record payload: it now carries the source layout plus tombstone/UPDATE overlay identities and their stored pointer CRCs instead of a predicted post-vacuum layout. There is no backwards compatibility and no conversion: this
+literals only. No global dictionary is ever used for these columns. Disk format v9 adds the per-partition `.manifest` and per-table `<table>.durable` records. Disk format v10 (protocol v10) makes WAL frames v3: every frame carries the proposing leader id, and pre-v10 WALs/data directories are refused loudly. Disk format v11 (protocol v11) changes the kind-21 vacuum record payload: it now carries the source layout plus tombstone/UPDATE overlay identities and their stored pointer CRCs instead of a predicted post-vacuum layout. There is no backwards compatibility and no conversion: this
 build refuses any other marked format version with a clear error, so a
 v5 (or older) data directory must be recreated — stop every node,
 upgrade all binaries, and reload the data. Disk format v4 is the standalone

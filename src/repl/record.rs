@@ -807,12 +807,29 @@ pub enum RecordKind {
 pub struct LogRecord {
     pub seq: u64,
     pub term: u64,
+    /// Proposing leader's node id (frame v3, issue #405). `0` only for
+    /// manual mode, which has no u64 node id; Raft records carry the
+    /// leader id from their `LogId`.
+    pub leader: u64,
     pub kind: RecordKind,
 }
 
 impl LogRecord {
     pub fn new(seq: u64, term: u64, kind: RecordKind) -> Self {
-        LogRecord { seq, term, kind }
+        LogRecord {
+            seq,
+            term,
+            leader: 0,
+            kind,
+        }
+    }
+    pub fn new_with_leader(seq: u64, term: u64, leader: u64, kind: RecordKind) -> Self {
+        LogRecord {
+            seq,
+            term,
+            leader,
+            kind,
+        }
     }
     pub fn kind_byte(&self) -> u8 {
         kind_byte_of(&self.kind)
@@ -2560,9 +2577,10 @@ fn decode_alter_table_body(r: &mut Reader, v21: bool) -> Result<RecordKind> {
 }
 
 pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
-    // WAL frame format version 2 sets bit 7 of the kind byte (see
-    // `crate::repl::log`); version-1 frames leave it clear. Both decode.
-    let kind_byte = kind_byte & 0x7F;
+    // WAL frame format v2 sets bit 7 and v3 (issue #405) sets bit 6 of
+    // the kind byte (see `crate::repl::log`); strip both flag bits.
+    // Batch sub-entries carry raw kind bytes with neither flag set.
+    let kind_byte = kind_byte & 0x3F;
     let mut r = Reader::new(payload);
     let kind = match kind_byte {
         KIND_NOOP => RecordKind::Noop,

@@ -42,6 +42,8 @@ fn step_count() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IndexEntry {
     pub term: u64,
+    /// Proposing leader node id from the frame (frame v3, #405).
+    pub leader: u64,
     pub segment_first: u64,
     pub offset: u64,
     /// Including the 4-byte length prefix.
@@ -153,8 +155,8 @@ impl Run {
 pub(crate) struct WalIndex {
     /// Keyed by the segment's first seq (its file name).
     runs: BTreeMap<u64, Run>,
-    /// `(first seq of the run, term)`, ascending.
-    terms: Vec<(u64, u64)>,
+    /// `(first seq of the run, term, leader)`, ascending.
+    terms: Vec<(u64, u64, u64)>,
 }
 
 impl WalIndex {
@@ -191,8 +193,12 @@ impl WalIndex {
             return false;
         }
         run.push(offset, e.total_len);
-        if self.terms.last().is_none_or(|&(_, t)| t != e.term) {
-            self.terms.push((seq, e.term));
+        if self
+            .terms
+            .last()
+            .is_none_or(|&(_, t, l)| t != e.term || l != e.leader)
+        {
+            self.terms.push((seq, e.term, e.leader));
         }
         true
     }
@@ -245,9 +251,11 @@ impl WalIndex {
         let (segment_first, run) = self.locate(seq)?;
         let i = usize::try_from(seq - run.base).ok()?;
         let (offset, total_len) = run.frame(i);
-        let t = self.terms.partition_point(|&(start, _)| start <= seq);
+        let t = self.terms.partition_point(|&(start, _, _)| start <= seq);
+        let &(_, term, leader) = self.terms.get(t.checked_sub(1)?)?;
         Some(IndexEntry {
-            term: self.terms.get(t.checked_sub(1)?)?.1,
+            term,
+            leader,
             segment_first,
             offset,
             total_len,
@@ -304,7 +312,7 @@ impl WalIndex {
         if start > to || run.len == 0 {
             return cursor;
         }
-        let term_idx = match self.terms.partition_point(|&(s, _)| s <= start) {
+        let term_idx = match self.terms.partition_point(|&(s, _, _)| s <= start) {
             0 => return cursor,
             t => t - 1,
         };
@@ -328,7 +336,7 @@ impl WalIndex {
         if self.runs.is_empty() {
             self.terms.clear();
         } else {
-            self.terms.retain(|&(start, _)| start <= seq);
+            self.terms.retain(|&(start, _, _)| start <= seq);
         }
     }
 
@@ -343,7 +351,7 @@ impl WalIndex {
             r.drop_front((seq - r.base) as usize);
         }
         let first = r.base;
-        let covering = self.terms.partition_point(|&(start, _)| start <= first);
+        let covering = self.terms.partition_point(|&(start, _, _)| start <= first);
         self.terms.drain(..covering.saturating_sub(1));
     }
 
@@ -432,6 +440,7 @@ impl Iterator for WalCursor<'_> {
         }
         let entry = IndexEntry {
             term: self.index.terms[self.term_idx].1,
+            leader: self.index.terms[self.term_idx].2,
             segment_first: self.segment_first,
             offset: self.offset,
             total_len: self.total_len,
@@ -552,6 +561,7 @@ mod tests {
                     for _ in 0..next(1500) {
                         let e = IndexEntry {
                             term,
+                            leader: term,
                             segment_first: segment,
                             offset,
                             // Mostly short frames, some with 3-byte lengths.
@@ -578,6 +588,7 @@ mod tests {
         for seq in 1..=n {
             let e = IndexEntry {
                 term: 7,
+                leader: 3,
                 segment_first: 1,
                 offset: (seq - 1) * 64,
                 total_len: 64,
@@ -586,6 +597,7 @@ mod tests {
         }
         let gap = IndexEntry {
             term: 7,
+            leader: 3,
             segment_first: 1,
             offset: n * 64,
             total_len: 64,
@@ -614,6 +626,7 @@ mod tests {
         for k in 0..count {
             let e = IndexEntry {
                 term,
+                leader: term,
                 segment_first: segment,
                 offset: *offset,
                 total_len: lens[(k as usize) % lens.len()],

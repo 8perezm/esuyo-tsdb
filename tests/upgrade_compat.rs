@@ -479,7 +479,8 @@ fn replication_protocol_covers_layout_record_kinds() {
     // peer would misread the new partition files. v9 (disk format v7,
     // issue #226 round 2) fences in-blob dictionary-reference text
     // records: a v8 peer would reject/misread such partition files.
-    // v10 was taken by #405 step 1 (WAL frames) on main. v11 (disk
+    // v10 (disk format v10, issue #405) fences WAL frame v3, which
+    // carries the proposing leader id in every frame. v11 (disk
     // format v11, issue #404 F1+#456) fences the changed kind-21
     // VacuumPartition payload: a v10 peer would misdecode it.
     assert_eq!(
