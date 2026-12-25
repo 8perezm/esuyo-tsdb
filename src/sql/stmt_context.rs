@@ -368,16 +368,50 @@ mod tests {
             ("src/pg/mod.rs", EXPECTED_PG_MOD),
             ("src/pg/select_out.rs", EXPECTED_SELECT_OUT),
         ] {
-            let text = std::fs::read_to_string(format!("{root}/{rel}"))
-                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
-            // Only the non-test part of the file.
-            let body = text
-                .split("#[cfg(test)]\nmod tests")
-                .next()
-                .unwrap_or(&text);
-            let n_par = body.matches("par_iter").count();
-            let n_par_chunks = body.matches("par_chunks").count();
-            let n_par_sort = body.matches("par_sort_by").count();
+            // `src/pg/mod.rs` is split into sibling modules in the
+            // same directory (`src/pg/*.rs`, plus `tests.rs`): census
+            // the parent and every split module except the test
+            // block and the pre-existing sibling files (counted on
+            // their own entries above), or the audited site in
+            // `encoding.rs` would silently drop out of the count.
+            let mut texts = vec![std::fs::read_to_string(format!("{root}/{rel}"))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"))];
+            if rel == "src/pg/mod.rs" {
+                const PRE_EXISTING: [&str; 7] = [
+                    "mod.rs",
+                    "tests.rs",
+                    "copy.rs",
+                    "copy_file.rs",
+                    "copy_out.rs",
+                    "select_out.rs",
+                    "subscription.rs",
+                ];
+                let dir = format!("{root}/src/pg");
+                let mut paths: Vec<_> = std::fs::read_dir(&dir)
+                    .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.extension().is_some_and(|x| x == "rs")
+                            && p.file_name()
+                                .is_some_and(|n| !PRE_EXISTING.iter().any(|x| x == &n))
+                    })
+                    .collect();
+                paths.sort();
+                for p in paths {
+                    texts.push(
+                        std::fs::read_to_string(&p)
+                            .unwrap_or_else(|e| panic!("read {}: {e}", p.display())),
+                    );
+                }
+            }
+            // Only the non-test part of each file.
+            let (mut n_par, mut n_par_chunks, mut n_par_sort) = (0, 0, 0);
+            for text in &texts {
+                let body = text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text);
+                n_par += body.matches("par_iter").count();
+                n_par_chunks += body.matches("par_chunks").count();
+                n_par_sort += body.matches("par_sort_by").count();
+            }
             let total = n_par + n_par_chunks + n_par_sort;
             assert_eq!(
                 total, want,
