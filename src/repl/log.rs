@@ -637,7 +637,7 @@ impl WalBase {
 
 /// Read the BASE header: `Ok(None)` when the file is absent (a new
 /// wal dir), a loud corruption error when present but unreadable.
-fn read_base_header(dir: &Path) -> Result<Option<WalBase>> {
+pub(crate) fn read_base_header(dir: &Path) -> Result<Option<WalBase>> {
     match fs::read_to_string(dir.join(WAL_BASE_FILE)) {
         Ok(text) => Ok(Some(WalBase::parse(&text)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

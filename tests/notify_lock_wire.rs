@@ -1890,9 +1890,11 @@ async fn explicit_writes_fail_commit_after_replacing_ddl() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ddl_locks_cover_create_or_replace_seal_compress() {
-    // N6 round 2: CREATE OR REPLACE TABLE, SEAL TABLE and
-    // COMPRESS TABLE all take ACCESS EXCLUSIVE and wait behind an
-    // explicit FOR UPDATE lock.
+    // N6 round 2: CREATE OR REPLACE TABLE and SEAL TABLE take
+    // ACCESS EXCLUSIVE and wait behind an explicit FOR UPDATE lock.
+    // COMPRESS TABLE is the #447 exception: it no longer takes
+    // AccessExclusive (that held same-table INSERTs for the whole
+    // encode), so it must NOT wait behind the holder.
     let engine = Engine::in_memory();
     for sql in [
         "CREATE TABLE cr (ts TIMESTAMP, id LONG, v DOUBLE)",
@@ -1937,9 +1939,31 @@ async fn ddl_locks_cover_create_or_replace_seal_compress() {
     )
     .await;
     blocked_then_release(addr, "sc", "SEAL TABLE sc FOR DATE '2026-12-10'", true).await;
-    // COMPRESS TABLE requires a disk-backed table, so its in-memory
-    // execution errors after the lock; the lock wait is what we test.
-    blocked_then_release(addr, "sc", "COMPRESS TABLE sc FOR DATE '2026-12-10'", false).await;
+    // #447: COMPRESS TABLE takes no AccessExclusive lock, so it
+    // proceeds immediately behind a FOR UPDATE holder instead of
+    // waiting for it. (It then errors: COMPRESS requires a
+    // disk-backed table and `sc` is in-memory — the no-wait is the
+    // behavior under test.)
+    {
+        let mut locker = raw_connect(addr).await;
+        raw_simple(&mut locker, "BEGIN").await;
+        let msgs = raw_simple(&mut locker, "SELECT * FROM sc FOR UPDATE").await;
+        assert!(error_code(&msgs).is_none(), "lock sc: {msgs:?}");
+        let pending = spawn_query(
+            raw_connect(addr).await,
+            "COMPRESS TABLE sc FOR DATE '2026-12-10'",
+        );
+        let (_stream, msgs) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .expect("COMPRESS must not wait behind FOR UPDATE (#447)")
+            .expect("ddl task");
+        assert!(
+            error_code(&msgs).is_some(),
+            "in-memory COMPRESS errors after proceeding: {msgs:?}"
+        );
+        raw_simple(&mut locker, "COMMIT").await;
+        drop(locker);
+    }
 
     handle.shutdown().await;
 }

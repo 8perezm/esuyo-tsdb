@@ -72,6 +72,7 @@
 //! `VERIFY TABLE` / `admin verify-data` report it precisely.
 mod attributes;
 pub mod auth_throttle;
+pub mod bg_compress;
 pub mod bg_seal;
 pub mod bg_vacuum;
 pub mod cluster;
