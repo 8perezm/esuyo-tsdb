@@ -72,11 +72,12 @@ use crate::LogRecord;
 /// dictionary-reference records; a v8 peer would reject/misread such
 /// partition files (snapshot install copies them), so mixed pairs are
 /// refused fail-closed.
-/// v10 (disk format v10, issue #404 F1): the `VacuumPartition`
-/// record payload shape changes (overlay identities instead of a
-/// predicted descriptor); a v9 peer would misdecode kind 21, so
-/// mixed pairs are refused fail-closed.
-pub const PROTO_VERSION: u32 = 10;
+/// v10 was taken by #405 step 1 (WAL frames) on main. v11 (disk
+/// format v11, issue #404 F1+#456): the `VacuumPartition` record
+/// payload changes (source layout + overlay identities and stored
+/// pointer CRCs instead of a predicted descriptor); a v10 peer
+/// would misdecode kind 21, so mixed pairs are refused fail-closed.
+pub const PROTO_VERSION: u32 = 11;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript

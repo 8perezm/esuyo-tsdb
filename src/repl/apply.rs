@@ -4044,15 +4044,23 @@ impl crate::Engine {
                 deleted_txid,
                 deleted_count,
                 updated_txid,
+                deleted_crc32c,
+                updated_crc32c,
+                post_body_rows,
+                post_parted_crc,
             } => {
-                // DELETE §9 fence, #404 F1 shape: verify the source
-                // layout and the tombstone/UPDATE overlay identities
-                // (fixed by earlier records, cheap to read), then
-                // schedule the bg build. No predicted post-state is
+                // DELETE §9 fence, #404 F1+#456 shape: verify the
+                // source layout, the tombstone/UPDATE overlay
+                // identities and their stored pointer CRCs (all fixed
+                // by earlier records, O(1) to read), then schedule the
+                // bg build. No predicted post-state descriptor is
                 // computed here — predicting it rewrote every survivor
                 // column inside apply, under the table lock INSERTs
-                // take, on every node. Any divergence fences this
-                // replica for snapshot resync, never a silent apply.
+                // take, on every node. The stored bitmap/patch CRCs
+                // fence a node whose overlay *bytes* differ (same
+                // txid/popcount) at this log position — the check
+                // main's predicted descriptor used to make — without
+                // reading a column byte.
                 // Missing table: poison-skip no-op (dropped table).
                 // In-memory: successful no-op (DELETE reclaims there;
                 // the leader never logs a record for mem tables).
@@ -4064,11 +4072,37 @@ impl crate::Engine {
                     } else {
                         let cur = handle.current_layout_desc_for_date(*date)?;
                         if cur.epoch > source_desc.epoch {
-                            // Already done (SealPartition rule): this
-                            // vacuum — or a later layout event that
-                            // superseded it — already published here;
-                            // a restart replay behind disk state must
-                            // not schedule a second epoch+1 publish.
+                            // Already-published replay: skip ONLY when
+                            // the live layout is verifiably this
+                            // vacuum's output (#456 — an unconditional
+                            // epoch skip also accepted a divergent
+                            // local publish). The record carries the
+                            // post-vacuum body_rows/parted_crc derived
+                            // from stored offsets + bitmap; a
+                            // generation published from different
+                            // survivors has different parted offsets.
+                            // 0/0 means no parted index survives (plain
+                            // raw / unclustered compressed / cluster
+                            // bake): no stored post-state value exists
+                            // for those kinds, so epoch+1 alone is the
+                            // check — main's exact behaviour there.
+                            let post_matches = cur.epoch == source_desc.epoch.saturating_add(1)
+                                && ((*post_body_rows == 0 && *post_parted_crc == 0)
+                                    || (cur.body_rows == *post_body_rows
+                                        && cur.parted_crc == *post_parted_crc));
+                            if !post_matches {
+                                return Err(self.layout_mismatch(
+                                    record_seq,
+                                    &format!(
+                                        "VacuumPartition for {table:?} at {date}: source layout {cur:?} != recorded {source_desc:?} \
+                                         (epoch advanced past the vacuum without its post-state \
+                                         body_rows={post_body_rows} parted_crc={post_parted_crc:08x})"
+                                    ),
+                                ));
+                            }
+                            // Verified already-published: a restart
+                            // replay behind disk state must not
+                            // schedule a second epoch+1 publish.
                         } else if cur != *source_desc {
                             return Err(self.layout_mismatch(
                                 record_seq,
@@ -4113,17 +4147,33 @@ impl crate::Engine {
                             let local_deleted_count =
                                 local.deleted.as_ref().map_or(0, |d| d.deleted_count as u64);
                             let local_updated_txid = local.updated.as_ref().map(|u| u.txid);
+                            // Stored pointer CRCs (#456): bitmap CRC
+                            // over the loaded bitmap bytes (the same
+                            // value the `.deleted` pointer stores;
+                            // whole mode is empty ⇒ 0) and the patch
+                            // CRC carried on the loaded updated state.
+                            let local_deleted_crc = local
+                                .deleted
+                                .as_ref()
+                                .map_or(0, |d| crate::partition::crc32c_fast(&d.bitmap) as u64);
+                            let local_updated_crc =
+                                local.updated.as_ref().map_or(0, |u| u.file_crc32c as u64);
                             if local_deleted_txid != *deleted_txid
                                 || local_deleted_count != *deleted_count
                                 || local_updated_txid != *updated_txid
+                                || local_deleted_crc != *deleted_crc32c
+                                || local_updated_crc != *updated_crc32c
                             {
                                 return Err(self.layout_mismatch(
                                     record_seq,
                                     &format!(
                                         "VacuumPartition for {table:?} at {date}: overlay identity mismatch \
                                          (local deleted_txid={local_deleted_txid:?} deleted_count={local_deleted_count} \
-                                         updated_txid={local_updated_txid:?} != recorded deleted_txid={deleted_txid:?} \
-                                         deleted_count={deleted_count} updated_txid={updated_txid:?})"
+                                         deleted_crc32c={local_deleted_crc:016x} updated_txid={local_updated_txid:?} \
+                                         updated_crc32c={local_updated_crc:016x} != recorded \
+                                         deleted_txid={deleted_txid:?} deleted_count={deleted_count} \
+                                         deleted_crc32c={deleted_crc32c:016x} updated_txid={updated_txid:?} \
+                                         updated_crc32c={updated_crc32c:016x})"
                                     ),
                                 ));
                             }
@@ -9767,6 +9817,10 @@ mod tests {
                         deleted_txid: None,
                         deleted_count: 0,
                         updated_txid: None,
+                        deleted_crc32c: 0,
+                        updated_crc32c: 0,
+                        post_body_rows: 0,
+                        post_parted_crc: 0,
                     },
                     1,
                 )
@@ -10499,6 +10553,10 @@ mod tests {
                 deleted_txid: Some(9),
                 deleted_count: 1,
                 updated_txid: None,
+                deleted_crc32c: 0xabcd,
+                updated_crc32c: 0,
+                post_body_rows: 4,
+                post_parted_crc: 0x1234,
             },
             4,
             FLOOR,

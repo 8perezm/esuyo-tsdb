@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::partition::{
-    current_layout_desc, deleted_bitmap_file_name, flip_current, is_generation_name,
+    crc32c_fast, current_layout_desc, deleted_bitmap_file_name, flip_current, is_generation_name,
     live_generation_name, live_partition_rows, load_deleted_state, load_updated_state,
     next_generation_name, resolve_storage_dir, sync_dir, updated_patch_file_name, CompressionPlan,
     DeletedState, LayoutDesc, UpdatedState, DELETED_POINTER_FILE, UPDATED_POINTER_FILE,
@@ -97,6 +97,34 @@ pub(crate) struct VacuumRecordFence {
     pub deleted_txid: Option<u64>,
     pub deleted_count: u64,
     pub updated_txid: Option<u64>,
+    /// CRC-32C over the tombstone bitmap bytes (the value stored in
+    /// the `.deleted` pointer; 0 in whole mode / when absent).
+    pub deleted_crc32c: u64,
+    /// Patch-file CRC-32C stored in the `.updated` pointer (0 absent).
+    pub updated_crc32c: u64,
+    /// Post-vacuum parted identity derived from stored offsets +
+    /// bitmap (0/0 when no parted index survives: plain raw,
+    /// unclustered compressed, or a cluster-column bake).
+    pub post_body_rows: u64,
+    pub post_parted_crc: u32,
+}
+
+/// Tombstoned rows in `[lo, hi)` by 64-row word windows — one pass
+/// over the bitmap range, never a per-slice prefix popcount.
+fn deleted_in_range(d: &DeletedState, lo: usize, hi: usize) -> usize {
+    let mut count = 0usize;
+    let mut start = lo;
+    while start < hi {
+        let take = (hi - start).min(64);
+        let mask = if take >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << take) - 1
+        };
+        count += (d.deleted_word(start) & mask).count_ones() as usize;
+        start += take;
+    }
+    count
 }
 
 /// The [`VacuumRecordFence`] for `root` when there is reclaimable
@@ -116,11 +144,58 @@ pub(crate) fn vacuum_record_fence(
     if below == 0 && updated.is_none() {
         return Ok(None);
     }
+    // Stored pointer CRCs (#456): the bitmap CRC is the value the
+    // `.deleted` pointer stores over exactly these bitmap bytes
+    // (whole mode stores 0 over empty bytes); the patch CRC is the
+    // `.updated` pointer's file CRC carried on the loaded state.
+    let deleted_crc32c = deleted
+        .as_ref()
+        .map_or(0, |d| crc32c_fast(&d.bitmap) as u64);
+    let updated_crc32c = updated.as_ref().map_or(0, |u| u.file_crc32c as u64);
+    // Post-vacuum parted identity from stored metadata only: mirror
+    // the build's offsets derivation (survivor_perm) but touch no
+    // column byte — one word-window pass over the bitmap slices.
+    // A bake patching the cluster column drops the parted index in
+    // the build, so it predicts 0/0 here too.
+    let (post_body_rows, post_parted_crc) = if cluster_column_patched(root, updated.as_deref()) {
+        (0, 0)
+    } else {
+        let storage = resolve_storage_dir(root);
+        match load_parted(&storage, root)? {
+            None => (0, 0),
+            Some(pi) => {
+                let body_rows = pi.body_rows().min(rows);
+                let num_symbols = pi.num_symbols();
+                let mut offsets = Vec::with_capacity(num_symbols + 2);
+                offsets.push(0u64);
+                let mut acc: u64 = 0;
+                for s in 0..=num_symbols {
+                    let lo = pi.offsets()[s] as usize;
+                    let hi = (pi.offsets()[s + 1] as usize).min(body_rows);
+                    let gone = deleted.as_ref().map_or(0, |d| deleted_in_range(d, lo, hi));
+                    acc += (hi - lo - gone) as u64;
+                    offsets.push(acc);
+                }
+                let post = crate::cluster::layout_desc_for_body(
+                    root,
+                    source_desc.epoch.saturating_add(1),
+                    &offsets,
+                    acc as usize,
+                    0,
+                );
+                (post.body_rows, post.parted_crc)
+            }
+        }
+    };
     Ok(Some(VacuumRecordFence {
         source_desc,
         deleted_txid: deleted.as_ref().map(|d| d.txid),
         deleted_count: deleted.as_ref().map_or(0, |d| d.deleted_count as u64),
         updated_txid: updated.as_ref().map(|u| u.txid),
+        deleted_crc32c,
+        updated_crc32c,
+        post_body_rows,
+        post_parted_crc,
     }))
 }
 
@@ -997,12 +1072,22 @@ mod tests {
         assert_eq!(fence.deleted_txid, Some(21));
         assert_eq!(fence.deleted_count, 1);
         assert_eq!(fence.updated_txid, None);
+        // #456 stored-CRC fence + post-state identity: the bitmap CRC
+        // is the pointer's stored CRC over the one bitmap byte, and
+        // the post parted fields describe the 3-survivor body.
+        assert_eq!(fence.deleted_crc32c, crc as u64);
+        assert_eq!(fence.updated_crc32c, 0);
+        assert_eq!(fence.post_body_rows, 3);
 
         let out = vacuum_partition_dir(&root, &schema, 1).expect("vacuum");
         assert_eq!(out.rows, 5);
         let published = current_layout_desc(&root).expect("published layout");
         assert_eq!(published.epoch, layout.epoch + 1, "epoch+1 at publish");
         assert_eq!(published.body_rows, 3, "3 body survivors");
+        assert_eq!(
+            fence.post_parted_crc, published.parted_crc,
+            "carried post parted_crc must equal the published layout's"
+        );
         let live = resolve_storage_dir(&root);
         assert_eq!(
             published.body_crc,

@@ -982,7 +982,10 @@ mod tests {
         std::fs::create_dir_all(part_root.join("gen-000003")).expect("mkdir gen3");
         std::fs::write(
             part_root.join(".schema"),
-            "ESUYO-FORMAT-9-REQUIRES-V9-OR-NEWER\n#table 7\n#version 1\npx:float#1\n",
+            format!(
+                "{}\n#table 7\n#version 1\npx:float#1\n",
+                crate::types::disk_format_marker_line()
+            ),
         )
         .expect("write schema");
         let manifest = crate::manifest::PartitionManifest {

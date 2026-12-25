@@ -79,18 +79,20 @@ pub const KIND_COMPRESS_PARTITION: u8 = 20;
 /// vacuum one partition — rewrite its live generation with only the
 /// survivors of its tombstone bitmap, in storage order (a sealed
 /// body's cluster order is preserved and its `.parted` recomputed).
-/// Payload `[table][date][source_desc][deleted_txid?][deleted_count][updated_txid?]`
+/// Payload `[table][date][source_desc][deleted_txid?][deleted_count][updated_txid?][deleted_crc32c u64][updated_crc32c u64][post_body_rows u64][post_parted_crc u32]`
 /// where a desc is
 /// `[epoch u64][body_rows u64][parted_crc u32][body_crc u32][codec_crc u32]`
 /// and a `?` txid is `[flag u8][txid u64]` (flag 0 = absent).
-/// Apply verifies the source descriptor and the tombstone/UPDATE
-/// overlay identities (all fixed by earlier records, O(1) to read),
-/// then rebuilds deterministically (background worker, §9.5) —
-/// #404 F1: no predicted post-state descriptor is computed or
-/// checked, so apply never rewrites the partition. Any later
-/// positional record still fences on the full published layout
-/// descriptor, so a divergent local build cannot pass silently
-/// past the next layout-bearing record.
+/// Apply verifies the source descriptor, the tombstone/UPDATE
+/// overlay identities and their stored pointer CRCs (all fixed by
+/// earlier records, O(1) to read), then rebuilds deterministically
+/// (background worker, §9.5) — #404 F1/#456: no predicted post-state
+/// descriptor is computed or checked, so apply never rewrites the
+/// partition; the stored CRCs fence a divergent bitmap/patch at this
+/// log position, and `post_body_rows`/`post_parted_crc` (derived
+/// from stored offsets + bitmap only) verify an already-published
+/// replay. Any later positional record still fences on the full
+/// published layout descriptor.
 pub const KIND_VACUUM_PARTITION: u8 = 21;
 /// UPDATE commit marker (UPDATE design §7). One record carries the
 /// whole statement's successor sparse patches per partition (symbol
@@ -514,10 +516,32 @@ pub enum RecordKind {
     /// against (the DELETE txid that produced the bitmap and its
     /// popcount below `snapshot_end`; `None`/0 when there is no live
     /// tombstone state) and `updated_txid` identifies the live
-    /// UPDATE overlay to bake (`None` when absent). All three are
-    /// fixed by earlier records, so every node reads the same values
-    /// in O(1); apply fences on any mismatch — never a silent local
-    /// rewrite — but computes no predicted post-state (#404 F1).
+    /// UPDATE overlay to bake (`None` when absent). All are fixed by
+    /// earlier records, so every node reads the same values in O(1);
+    /// apply fences on any mismatch — never a silent local rewrite —
+    /// but computes no predicted post-state descriptor (#404 F1).
+    ///
+    /// Stored-CRC fence (#456, after review): `deleted_crc32c` is the
+    /// CRC-32C stored in the `.deleted` pointer over the bitmap bytes
+    /// (0 = whole-partition mode or no tombstone state) and
+    /// `updated_crc32c` the patch-file CRC stored in the `.updated`
+    /// pointer (0 = absent). A node whose bitmap bytes differ from
+    /// the leader's — same txid, same popcount — fails these CRCs at
+    /// apply instead of publishing divergent survivors. Both CRCs are
+    /// read from small pointer files: O(1) in partition size, no
+    /// recompute, no prediction.
+    ///
+    /// Replay-skip identity: `post_body_rows`/`post_parted_crc` are
+    /// the body-row count and parted-offsets CRC of the vacuum's
+    /// published layout, derived at log time from the *stored* source
+    /// parted offsets and tombstone bitmap only (one bitmap-word pass;
+    /// no column byte is read, decoded or encoded). They are 0/0 when
+    /// no parted index survives (plain raw partition, unclustered
+    /// compressed partition, or a bake that patches the cluster
+    /// column) — for those kinds no stored post-state value exists,
+    /// and the already-published skip falls back to epoch+1 only,
+    /// exactly as on main; the source-side CRC fence above still
+    /// applies on the scheduled path for every kind.
     VacuumPartition {
         table: String,
         date: Date,
@@ -525,6 +549,17 @@ pub enum RecordKind {
         deleted_txid: Option<u64>,
         deleted_count: u64,
         updated_txid: Option<u64>,
+        /// CRC-32C of the tombstone bitmap bytes as stored in the
+        /// `.deleted` pointer (0 = whole mode / no tombstone state).
+        deleted_crc32c: u64,
+        /// CRC-32C of the UPDATE patch file as stored in the
+        /// `.updated` pointer (0 = no live overlay).
+        updated_crc32c: u64,
+        /// Body survivors and parted-offsets CRC of the published
+        /// (epoch+1) layout, derived from stored offsets + bitmap;
+        /// both 0 when no parted index survives the vacuum.
+        post_body_rows: u64,
+        post_parted_crc: u32,
     },
     /// A whole statement (e.g. a multi-partition INSERT) as one atomic
     /// log record. Entries are applied entry-by-entry, idempotently,
@@ -1620,6 +1655,10 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             deleted_txid,
             deleted_count,
             updated_txid,
+            deleted_crc32c,
+            updated_crc32c,
+            post_body_rows,
+            post_parted_crc,
         } => {
             check_name(table)?;
             w_str(&mut out, table);
@@ -1640,6 +1679,10 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
                 }
                 None => w_u8(&mut out, 0),
             }
+            w_u64(&mut out, *deleted_crc32c);
+            w_u64(&mut out, *updated_crc32c);
+            w_u64(&mut out, *post_body_rows);
+            w_u32(&mut out, *post_parted_crc);
         }
         RecordKind::Batch { entries } => {
             if entries.is_empty() {
@@ -2617,6 +2660,10 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 1 => Some(r.u64()?),
                 flag => return Err(corrupt(format!("bad VacuumPartition updated flag {flag}"))),
             };
+            let deleted_crc32c = r.u64()?;
+            let updated_crc32c = r.u64()?;
+            let post_body_rows = r.u64()?;
+            let post_parted_crc = r.u32()?;
             RecordKind::VacuumPartition {
                 table,
                 date,
@@ -2624,6 +2671,10 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 deleted_txid,
                 deleted_count,
                 updated_txid,
+                deleted_crc32c,
+                updated_crc32c,
+                post_body_rows,
+                post_parted_crc,
             }
         }
         KIND_BATCH => {
@@ -4225,6 +4276,10 @@ mod tests {
                 deleted_txid,
                 deleted_count,
                 updated_txid,
+                deleted_crc32c: 0x1234_5678_9abc_def0,
+                updated_crc32c: 0x0fed_cba9_8765_4321,
+                post_body_rows: 60,
+                post_parted_crc: 0xcafe_f00d,
             };
             assert_eq!(kind_byte_of(&kind), KIND_VACUUM_PARTITION);
             assert_eq!(KIND_VACUUM_PARTITION, 21);

@@ -3243,6 +3243,10 @@ fn vacuum_entries(
                 deleted_txid: fence.deleted_txid,
                 deleted_count: fence.deleted_count,
                 updated_txid: fence.updated_txid,
+                deleted_crc32c: fence.deleted_crc32c,
+                updated_crc32c: fence.updated_crc32c,
+                post_body_rows: fence.post_body_rows,
+                post_parted_crc: fence.post_parted_crc,
             });
         }
     }

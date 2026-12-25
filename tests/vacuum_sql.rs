@@ -442,25 +442,35 @@ fn vacuum_replicates_kind21_and_follower_converges() {
     // replayed only up to the vacuum record — each forgery variant
     // (tombstone txid, tombstone popcount, UPDATE txid) must fence
     // with the layout-mismatch error, never a silent apply.
-    let (real_deleted_txid, real_deleted_count, real_updated_txid) = match &vac_rec.kind {
-        RecordKind::VacuumPartition {
-            deleted_txid,
-            deleted_count,
-            updated_txid,
-            ..
-        } => (*deleted_txid, *deleted_count, *updated_txid),
-        other => panic!("unexpected record {other:?}"),
-    };
+    let (real_deleted_txid, real_deleted_count, real_updated_txid, real_deleted_crc) =
+        match &vac_rec.kind {
+            RecordKind::VacuumPartition {
+                deleted_txid,
+                deleted_count,
+                updated_txid,
+                deleted_crc32c,
+                ..
+            } => (
+                *deleted_txid,
+                *deleted_count,
+                *updated_txid,
+                *deleted_crc32c,
+            ),
+            other => panic!("unexpected record {other:?}"),
+        };
     assert!(
-        real_deleted_txid.is_some() && real_deleted_count > 0,
-        "seed delete must produce a tombstone identity, got txid={real_deleted_txid:?} count={real_deleted_count}"
+        real_deleted_txid.is_some() && real_deleted_count > 0 && real_deleted_crc != 0,
+        "seed delete must produce a tombstone identity+CRC, got txid={real_deleted_txid:?} count={real_deleted_count} crc={real_deleted_crc:x}"
     );
     let forges: Vec<(&str, RecordKind)> = {
-        let base = |deleted_txid, deleted_count, updated_txid| match &vac_rec.kind {
+        let base = |deleted_txid, deleted_count, updated_txid, deleted_crc32c| match &vac_rec.kind {
             RecordKind::VacuumPartition {
                 table,
                 date,
                 source_desc,
+                updated_crc32c,
+                post_body_rows,
+                post_parted_crc,
                 ..
             } => RecordKind::VacuumPartition {
                 table: table.clone(),
@@ -469,6 +479,10 @@ fn vacuum_replicates_kind21_and_follower_converges() {
                 deleted_txid,
                 deleted_count,
                 updated_txid,
+                deleted_crc32c,
+                updated_crc32c: *updated_crc32c,
+                post_body_rows: *post_body_rows,
+                post_parted_crc: *post_parted_crc,
             },
             other => panic!("unexpected record {other:?}"),
         };
@@ -479,15 +493,36 @@ fn vacuum_replicates_kind21_and_follower_converges() {
                     Some(real_deleted_txid.unwrap() + 1),
                     real_deleted_count,
                     real_updated_txid,
+                    real_deleted_crc,
                 ),
             ),
             (
                 "deleted_count",
-                base(real_deleted_txid, real_deleted_count + 1, real_updated_txid),
+                base(
+                    real_deleted_txid,
+                    real_deleted_count + 1,
+                    real_updated_txid,
+                    real_deleted_crc,
+                ),
             ),
             (
                 "updated_txid",
-                base(real_deleted_txid, real_deleted_count, Some(424_242)),
+                base(
+                    real_deleted_txid,
+                    real_deleted_count,
+                    Some(424_242),
+                    real_deleted_crc,
+                ),
+            ),
+            (
+                // #456: same txid + popcount, different bitmap bytes.
+                "deleted_crc32c",
+                base(
+                    real_deleted_txid,
+                    real_deleted_count,
+                    real_updated_txid,
+                    real_deleted_crc ^ 0x5a5a_5a5a,
+                ),
             ),
         ]
     };
@@ -515,6 +550,181 @@ fn vacuum_replicates_kind21_and_follower_converges() {
             "forged {label}: fence must name the overlay identity, got {err:?}"
         );
     }
+}
+
+/// Invert a DeleteChunk's bitmap bytes within `snapshot_end` bits
+/// only (bits past the end must stay zero or the delete itself is
+/// rejected as corrupt before the vacuum ever arrives).
+fn invert_bitmap_chunk(bytes: &[u8], offset: u64, snapshot_end: usize) -> Vec<u8> {
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let byte_idx = offset as usize + i;
+            let valid = snapshot_end.saturating_sub(byte_idx * 8).min(8);
+            let mask: u8 = if valid >= 8 { 0xff } else { (1u8 << valid) - 1 };
+            (b & !mask) | (!b & mask)
+        })
+        .collect()
+}
+
+/// #456 regression (review attack 1): a replica whose tombstone
+/// bitmap BYTES differ from the leader's — same txid, same popcount,
+/// same source layout, delivered by inverting a `DeleteChunk` in
+/// flight — must fence at the vacuum record on the stored bitmap
+/// CRC, not publish divergent survivors. Covers the plain-raw kind
+/// (sealed/compressed share the same CRC compare; their source
+/// layout CRCs already fence column divergence).
+#[test]
+fn vacuum_fences_divergent_bitmap_bytes() {
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(&leader, "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG)");
+    seed(&leader, 11, 100);
+    ok(&leader, "DELETE FROM t WHERE n % 2 = 0");
+    ok(&leader, "VACUUM TABLE t FOR DATE '2026-12-11'");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 10_000).expect("read leader wal");
+    assert!(
+        records
+            .iter()
+            .any(|r| matches!(&r.kind, RecordKind::DeleteChunk { .. })),
+        "setup must produce a chunked DeleteChunk bitmap record"
+    );
+    let (replica, _rstate) = repl_engine(rdir.path(), Role::Replica, "replica");
+    let mut saw_inverted = false;
+    let mut fence: Option<esuyo_tsdb::Error> = None;
+    for rec in &records {
+        let rec_to_apply = match &rec.kind {
+            RecordKind::DeleteChunk {
+                txid,
+                date,
+                offset,
+                bytes,
+            } => {
+                saw_inverted = true;
+                LogRecord::new(
+                    rec.seq,
+                    rec.term,
+                    RecordKind::DeleteChunk {
+                        txid: *txid,
+                        date: *date,
+                        offset: *offset,
+                        bytes: invert_bitmap_chunk(bytes, *offset, 100),
+                    },
+                )
+            }
+            _ => rec.clone(),
+        };
+        match replica.apply_log_record(&rec_to_apply) {
+            Ok(()) => {}
+            Err(e) => {
+                fence = Some(e);
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_inverted,
+        "DeleteChunk must have been inverted in flight"
+    );
+    let err = fence.expect("divergent bitmap must fence at the vacuum record");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::CorruptLog(_)),
+        "expected layout fence CorruptLog, got {err:?}"
+    );
+    assert!(
+        format!("{err}").contains("overlay identity"),
+        "fence must name the overlay identity (bitmap CRC), got {err:?}"
+    );
+}
+
+/// #456 regression (review attack 2): a node that already published
+/// its OWN divergent vacuum (epoch advanced past the record's
+/// source epoch, different survivors) must fence when the leader's
+/// vacuum record arrives — the already-published skip verifies the
+/// carried post-vacuum parted identity instead of accepting any
+/// higher epoch. Sealed kind (post parted fields are carried).
+#[test]
+fn vacuum_fences_epoch_skip_with_divergent_poststate() {
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let (leader, lstate) = repl_engine(ldir.path(), Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)",
+    );
+    seed(&leader, 11, 100);
+    ok(&leader, "SEAL TABLE t FOR DATE '2026-12-11'");
+    ok(&leader, "DELETE FROM t WHERE n % 2 = 0");
+    ok(&leader, "VACUUM TABLE t FOR DATE '2026-12-11'");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 10_000).expect("read leader wal");
+    let vac_idx = records
+        .iter()
+        .position(|r| matches!(r.kind, RecordKind::VacuumPartition { .. }))
+        .expect("vacuum record");
+    let vac_rec = records[vac_idx].clone();
+    // The leader's record must carry a verifiable post-state
+    // identity for the sealed kind.
+    match &vac_rec.kind {
+        RecordKind::VacuumPartition {
+            post_body_rows,
+            post_parted_crc,
+            ..
+        } => assert!(
+            *post_body_rows > 0 && *post_parted_crc != 0,
+            "sealed vacuum must carry post parted identity, got rows={post_body_rows} crc={post_parted_crc:x}"
+        ),
+        other => panic!("unexpected record {other:?}"),
+    }
+
+    // Replica runs as its own leader so it can publish a local
+    // vacuum, but applies the leader's WAL records manually.
+    let (replica, _rstate) = repl_engine(rdir.path(), Role::Leader, "replica");
+    for rec in &records[..vac_idx] {
+        let rec_to_apply = match &rec.kind {
+            RecordKind::DeleteChunk {
+                txid,
+                date,
+                offset,
+                bytes,
+            } => LogRecord::new(
+                rec.seq,
+                rec.term,
+                RecordKind::DeleteChunk {
+                    txid: *txid,
+                    date: *date,
+                    offset: *offset,
+                    bytes: invert_bitmap_chunk(bytes, *offset, 100),
+                },
+            ),
+            _ => rec.clone(),
+        };
+        replica
+            .apply_log_record(&rec_to_apply)
+            .expect("replica replay (inverted chunk)");
+    }
+    // Publish the replica's own divergent vacuum (inverted bitmap
+    // survivors), advancing the epoch past the leader record's
+    // source epoch with a different post-state.
+    ok(&replica, "VACUUM TABLE t FOR DATE '2026-12-11'");
+    let err = replica
+        .apply_log_record(&vac_rec)
+        .expect_err("divergent epoch-advanced node must fence, not silently skip");
+    assert!(
+        matches!(err, esuyo_tsdb::Error::CorruptLog(_)),
+        "expected layout fence CorruptLog, got {err:?}"
+    );
+    assert!(
+        format!("{err}").contains("post-state"),
+        "fence must name the vacuum post-state, got {err:?}"
+    );
 }
 
 /// #404 F1 regression: applying a `VacuumPartition` record must NOT
