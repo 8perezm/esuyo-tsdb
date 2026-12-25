@@ -164,14 +164,18 @@ fn repl_state_missing_new_fields_defaults_to_full_replay() {
     // `.repl_state` written by an earlier build: it has no `synced_seq`,
     // `needs_snapshot_seq` or `needs_snapshot_reason` fields. The current
     // build must default those to zero (full WAL replay, no fence).
+    // The CRC trailer is required (#448 follow-up: no legacy
+    // trailer-less shape), so the fixture seals its body with a
+    // fresh trailer — the missing-fields intent is unchanged.
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
-    fs::write(
-        root.join(".repl_state"),
-        "mode=manual\nrole=leader\nterm=3\nnode_id=old-leader\n\
-         applied_seq=12\nlast_write_seq=12\nleader=\n",
-    )
-    .expect("state");
+    let body = "mode=manual\nrole=leader\nterm=3\nnode_id=old-leader\n\
+                applied_seq=12\nlast_write_seq=12\nleader=\n";
+    let sealed = format!(
+        "{body}crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(body.as_bytes())
+    );
+    fs::write(root.join(".repl_state"), sealed).expect("state");
     let state = esuyo_tsdb::ReplState::new(root, Default::default()).expect("reopen state");
     assert_eq!(state.applied_seq(), 12);
     assert!(!state.needs_snapshot());
@@ -384,14 +388,22 @@ fn epochless_renamed_tree_backfills_name_epochs_on_writer_open() {
     );
     let t2_id = header_id(&root.join("1970.01.01/t2"));
     // Simulate the pre-epoch tree: strip every name_epoch line.
+    // The stale crc= trailer is stripped with them and a fresh
+    // one recomputed over the stripped body (the loader requires
+    // a verifying trailer; epoch-less state still loads).
     {
         let path = root.join(".repl_state");
         let text = fs::read_to_string(&path).expect("state");
         let kept: Vec<&str> = text
             .lines()
-            .filter(|l| !l.starts_with("name_epoch="))
+            .filter(|l| !l.starts_with("name_epoch=") && !l.starts_with("crc="))
             .collect();
-        fs::write(&path, kept.join("\n") + "\n").expect("strip lines");
+        let body = kept.join("\n") + "\n";
+        let sealed = format!(
+            "{body}crc={:08x}\n",
+            esuyo_tsdb::repl::log::crc32c(body.as_bytes())
+        );
+        fs::write(&path, sealed).expect("strip lines");
     }
     assert!(epoch_lines(&root).is_empty(), "lines stripped");
     // Untouched pre-epoch tree: offline verify still rc=0 (fallback).

@@ -6673,10 +6673,37 @@ static CHECKSUM_VERDICTS: OnceLock<Mutex<HashMap<ChecksumVerdictKey, Option<Stri
 /// Memoized hard-corruption verdict for one storage dir: `Some`
 /// when the sidecar is malformed or a checkpointed column file
 /// fails its recorded CRC (see [`PartitionChecksumReport::corruption`]).
-/// Absent sidecar (pre-F3 dir) or an Io error reading the files
-/// yields `None` (unverified here; recovery owns those verdicts).
+/// Absent sidecar (pre-F3 dir) falls back to a strict partition
+/// manifest's recorded prefixes (#397 Step 1c); no certification
+/// record at all yields `None` (unverified here; recovery owns
+/// those verdicts).
 fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> Option<String> {
-    let sidecar_bytes = fs::read(storage.join(CHECKSUMS_FILE)).ok()?;
+    let sidecar_bytes = match fs::read(storage.join(CHECKSUMS_FILE)) {
+        Ok(b) => b,
+        Err(_) => {
+            // #397 Step 1c: without a sidecar, a strict partition
+            // manifest is the certification record — a recorded
+            // prefix that no longer verifies is the same
+            // hard-corruption verdict the sidecar would carry (F3
+            // parity for manifest-only trees). Legacy unverified
+            // dirs (no manifest either) still read as `None`.
+            let root = match storage.file_name().and_then(|n| n.to_str()) {
+                Some(name) if is_generation_name(name) => storage
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| storage.to_path_buf()),
+                _ => storage.to_path_buf(),
+            };
+            return match crate::manifest_recovery::prepare_boot_cut(&root, storage, schema, 0) {
+                Ok(Some(cut)) if cut.strict => {
+                    crate::manifest_recovery::verify_boot_cut_prefix(&cut, storage, schema)
+                        .err()
+                        .map(|e| e.to_string())
+                }
+                _ => None,
+            };
+        }
+    };
     let key = (storage.to_path_buf(), crc32c_fast(&sidecar_bytes));
     let cache = CHECKSUM_VERDICTS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(verdict) = crate::lock(cache).get(&key) {
@@ -7323,6 +7350,15 @@ pub(crate) fn is_checksums_staging_name(name: &str) -> bool {
     name == ".checksums.tmp"
         || checksums_staging_pid(name).is_some()
         || is_manifest_staging_name(name)
+        || is_truncate_cow_name(name)
+}
+
+/// Whether `name` is a boot-cut copy-on-write temp
+/// (`.<column>.truncate-cow-<pid>-<n>`, #397 Step 1c / #420): crash
+/// leftovers of [`cut_column_file_to_len`] are unpublished staging,
+/// never snapshot/backup data, and are swept at boot recovery.
+pub(crate) fn is_truncate_cow_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".truncate-cow-")
 }
 
 /// Whether `name` is a manifest-record write-staging temp
@@ -8274,6 +8310,262 @@ pub(crate) fn merge_segment_into_live(
     }
     sync_dir(partition_root)?;
     Ok(())
+}
+
+/// Whether live rows `[start_row, start_row + row_count)` already
+/// hold exactly segment `txid`'s bytes (#397 Step 1c TxCommit
+/// surplus verification, #424): fixed columns compare raw segment
+/// bytes; variable columns compare through the same deterministic
+/// text transform the merge applies (`merge_var_segment_in_place`),
+/// seeded from the live head — a completed merge's window bytes are
+/// exactly that transform, and later appends/merges never rewrite
+/// earlier windows. Any read/shape problem reads as "no match"; the
+/// caller truncates to the segment start and re-merges from the
+/// durable segment (or fails loudly there).
+pub(crate) fn segment_window_matches(
+    partition_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    start_row: u64,
+    row_count: u64,
+) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    fn one(
+        partition_root: &Path,
+        storage: &Path,
+        def: &ColumnDef,
+        txid: u64,
+        start_row: u64,
+        row_count: u64,
+    ) -> Result<bool> {
+        let end = start_row.saturating_add(row_count);
+        if def.is_var_blob_storage() {
+            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
+                &seg_path.to_string_lossy(),
+            ));
+            let live_path = storage.join(&def.name);
+            let live_blob = PathBuf::from(crate::types::var_blob_file_name(
+                &live_path.to_string_lossy(),
+            ));
+            let seg_offsets = read_var_offsets(&seg_path)?;
+            if seg_offsets.len() as u64 != row_count.saturating_add(1) {
+                return Ok(false);
+            }
+            let seg_blob_bytes = fs::read(&seg_blob)?;
+            let live_offsets = read_var_offsets(&live_path)?;
+            if (live_offsets.len() as u64) <= end {
+                return Ok(false);
+            }
+            let base = live_offsets[start_row as usize];
+            let live_blob_bytes = fs::read(&live_blob).unwrap_or_default();
+            if base > live_blob_bytes.len() as u64 {
+                return Ok(false);
+            }
+            let (eff_blob, eff_offsets) = if def.is_text_var_column() {
+                let mut dict = crate::types::TextLocalDict::new();
+                if start_row > 0 {
+                    dict.seed_from(
+                        &live_offsets[..(start_row as usize).saturating_add(1)],
+                        &live_blob_bytes[..base as usize],
+                    );
+                }
+                transform_text_segment(&seg_offsets, &seg_blob_bytes, &mut dict, base)
+            } else {
+                (seg_blob_bytes, seg_offsets)
+            };
+            let eff_end = base.saturating_add(eff_blob.len() as u64);
+            if eff_end > live_blob_bytes.len() as u64 {
+                return Ok(false);
+            }
+            let want_offsets: Vec<u64> =
+                eff_offsets.iter().map(|o| o.saturating_add(base)).collect();
+            Ok(
+                &live_offsets[start_row as usize..=(end as usize)] == want_offsets.as_slice()
+                    && &live_blob_bytes[base as usize..eff_end as usize] == eff_blob.as_slice(),
+            )
+        } else {
+            let width = def.require_fixed_width()? as u64;
+            let want = row_count.saturating_mul(width);
+            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+            let seg_bytes = fs::read(&seg_path)?;
+            if seg_bytes.len() as u64 != want {
+                return Ok(false);
+            }
+            let live_path = storage.join(&def.name);
+            let mut live = File::open(&live_path)?;
+            live.seek(SeekFrom::Start(start_row.saturating_mul(width)))?;
+            let mut window = vec![0u8; want as usize];
+            live.read_exact(&mut window)?;
+            Ok(window == seg_bytes)
+        }
+    }
+    for def in schema {
+        if !one(partition_root, storage, def, txid, start_row, row_count).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every row of segment `txid` is already present (as a
+/// logical multiset) among the live partition's rows, regardless of
+/// position (#397 Step 1c TxCommit surplus fallback, seed 3017):
+/// when a later publish (seal/vacuum/ALTER) rewrote the live
+/// generation, rows are physically reordered, so the positional
+/// window check in [`segment_window_matches`] cannot match even
+/// though the segment's rows are live exactly once — and
+/// truncate-to-`start` + merge would then duplicate the segment
+/// rows that the reordered prefix already contains. Cells compare
+/// logically: fixed columns by raw bytes (segment merges copy them
+/// verbatim, and rewrites preserve symbol codes from the append-only
+/// dictionary), numeric-var by span bytes, text-var by decoded
+/// string bytes (local-dictionary encodings differ between segment
+/// and live). Any read/shape problem reads as "not present"; the
+/// caller falls back to truncate + merge from the durable segment.
+/// Boot-replay surplus path only; the key map holds one entry per
+/// live row.
+pub(crate) fn segment_rows_present(
+    partition_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    row_count: u64,
+) -> bool {
+    fn cell_key(out: &mut Vec<u8>, cell: Option<&[u8]>) {
+        match cell {
+            None => out.extend_from_slice(&u64::MAX.to_le_bytes()),
+            Some(bytes) => {
+                out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    fn column_cells(
+        def: &ColumnDef,
+        offsets_path: &Path,
+        blob_path: &Path,
+        rows: u64,
+    ) -> Result<Vec<Vec<u8>>> {
+        let raw = fs::read(offsets_path)?;
+        let width = if def.is_var_blob_storage() {
+            0
+        } else {
+            def.require_fixed_width()?
+        };
+        if def.is_var_blob_storage() {
+            let offsets = read_var_offsets(offsets_path)?;
+            if offsets.len() as u64 != rows.saturating_add(1) {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: offsets {} entries for {rows} rows",
+                    offsets_path.display(),
+                    offsets.len()
+                )));
+            }
+            let blob = fs::read(blob_path)?;
+            let text = def.is_text_var_column();
+            let mut cells = Vec::with_capacity(rows as usize);
+            for w in offsets.windows(2) {
+                let span = blob
+                    .get(w[0] as usize..w[1] as usize)
+                    .ok_or_else(|| Error::CorruptColumnFile("var span outside blob".into()))?;
+                let mut key = Vec::new();
+                if text {
+                    match crate::types::text_var_resolved_bytes(span, &blob)? {
+                        None => cell_key(&mut key, None),
+                        Some(b) => cell_key(&mut key, Some(b)),
+                    }
+                } else {
+                    cell_key(&mut key, Some(span));
+                }
+                cells.push(key);
+            }
+            Ok(cells)
+        } else {
+            if raw.len() as u64 != rows.saturating_mul(width as u64) {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: {} bytes for {rows} rows",
+                    offsets_path.display(),
+                    raw.len()
+                )));
+            }
+            Ok(raw
+                .chunks_exact(width)
+                .map(|c| {
+                    let mut key = Vec::with_capacity(8 + c.len());
+                    cell_key(&mut key, Some(c));
+                    key
+                })
+                .collect())
+        }
+    }
+    fn live_rows(def: &ColumnDef, path: &Path) -> Result<u64> {
+        let len = fs::metadata(path)?.len();
+        if def.is_var_blob_storage() {
+            Ok(read_var_offsets(path)?.len().saturating_sub(1) as u64)
+        } else {
+            let width = def.require_fixed_width()? as u64;
+            if width == 0 || len % width != 0 {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: length {len} not a multiple of width {width}",
+                    path.display()
+                )));
+            }
+            Ok(len / width)
+        }
+    }
+    let check = || -> Result<bool> {
+        // Live row count must be unambiguous across columns.
+        let mut counts = schema
+            .iter()
+            .map(|def| live_rows(def, &storage.join(&def.name)));
+        let first = match counts.next() {
+            Some(r) => r?,
+            None => 0,
+        };
+        for c in counts {
+            if c? != first {
+                return Ok(false);
+            }
+        }
+        let live_total = first;
+        // Per-column logical cells: segment rows and live rows.
+        let mut seg_keys: Vec<Vec<u8>> = vec![Vec::new(); row_count as usize];
+        let mut live_counts: std::collections::HashMap<Vec<u8>, usize> =
+            std::collections::HashMap::new();
+        let mut live_keys: Vec<Vec<u8>> = vec![Vec::new(); live_total as usize];
+        for def in schema {
+            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
+                &seg_path.to_string_lossy(),
+            ));
+            let seg_cells = column_cells(def, &seg_path, &seg_blob, row_count)?;
+            let live_path = storage.join(&def.name);
+            let live_blob = PathBuf::from(crate::types::var_blob_file_name(
+                &live_path.to_string_lossy(),
+            ));
+            let live_cells = column_cells(def, &live_path, &live_blob, live_total)?;
+            for (i, cell) in seg_cells.iter().enumerate() {
+                seg_keys[i].extend_from_slice(cell);
+            }
+            for (i, cell) in live_cells.iter().enumerate() {
+                live_keys[i].extend_from_slice(cell);
+            }
+        }
+        for key in &live_keys {
+            *live_counts.entry(key.clone()).or_insert(0) += 1;
+        }
+        for key in &seg_keys {
+            let remaining = live_counts.entry(key.clone()).or_insert(0);
+            if *remaining == 0 {
+                return Ok(false);
+            }
+            *remaining -= 1;
+        }
+        Ok(true)
+    };
+    check().unwrap_or(false)
 }
 
 /// Remove an orphan partition skeleton left by a rolled-back
@@ -10411,6 +10703,105 @@ fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) 
     }
 }
 
+static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cut a column file to exactly `desired` bytes with a sync (#420 /
+/// #397 Step 1c boot cut). Shrinking uses copy-on-write — copy the
+/// surviving prefix to a temp sibling, fsync, rename over the live
+/// name, sync the directory — so a pinned snapshot mmap (including one
+/// from a previous engine incarnation in this process) keeps the old
+/// inode and stays readable across the cut instead of SIGBUSing on an
+/// in-place `set_len` (#420). Two documented residuals remain:
+///
+/// * hardlinked files (`nlink > 1`): in-place `set_len`, so a staged
+///   generation sharing the inode sees the cut and recovery adoption
+///   cannot resurrect cut rows (#420 second half; the pinned-reader
+///   SIGBUS window for that shape is #428, still open);
+/// * copy failure (ENOSPC): fall back to in-place `set_len`, which
+///   needs no free space, so a rollback/cut can always complete
+///   (#429 residual: under disk-full plus a concurrent pinned reader
+///   the SIGBUS window reopens — accepted, the alternative is a cut
+///   that cannot complete on a full disk).
+///
+/// Growing (zero-fill extension of a partial torn row) stays in-place.
+/// Callers hold the writer guard; no live writer exists for the file.
+fn cut_column_file_to_len(file_path: &Path, desired: u64) -> Result<()> {
+    use std::io::{Read, Write};
+    let meta = fs::metadata(file_path)?;
+    if meta.len() == desired {
+        return Ok(());
+    }
+    if desired > meta.len() {
+        let file = OpenOptions::new().write(true).open(file_path)?;
+        file.set_len(desired)?;
+        file.sync_all()?;
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let hardlinked = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let hardlinked = false;
+    if hardlinked {
+        let file = OpenOptions::new().write(true).open(file_path)?;
+        file.set_len(desired)?;
+        file.sync_all()?;
+        return Ok(());
+    }
+    let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("column");
+    let tmp_name = format!(
+        ".{file_name}.truncate-cow-{}-{}",
+        std::process::id(),
+        TRUNCATE_COW_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp_path = dir.join(&tmp_name);
+    let cow_result: Result<()> = (|| {
+        let mut src = File::open(file_path)?;
+        let mut dst = File::create(&tmp_path)?;
+        let mut remaining = desired;
+        let mut buf = vec![0u8; 1024 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = src.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+            remaining -= n as u64;
+        }
+        if remaining != 0 {
+            return Err(Error::CorruptColumnFile(format!(
+                "copy-on-write cut of {} ran short: {remaining} of {desired} bytes unread",
+                file_path.display()
+            )));
+        }
+        dst.sync_all()?;
+        drop(dst);
+        drop(src);
+        fs::rename(&tmp_path, file_path)?;
+        sync_dir(dir)?;
+        Ok(())
+    })();
+    match cow_result {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Copy/rename failed (ENOSPC class): remove the temp and
+            // fall back to the in-place cut, which needs no space.
+            let _ = fs::remove_file(&tmp_path);
+            let file = OpenOptions::new().write(true).open(file_path)?;
+            file.set_len(desired)?;
+            file.sync_all()?;
+            Ok(())
+        }
+    }
+}
+
 /// Byte length a column file must have for `rows` complete rows after
 /// recovery (variable numeric keeps `rows + 1` offset entries).
 fn column_desired_len(column: &ColumnDef, rows: usize) -> u64 {
@@ -10608,7 +10999,22 @@ fn is_sorted_i64_file(path: &Path) -> Option<bool> {
 /// drops its writer first). The data-dir writer lock (see
 /// `Database::open`) keeps a second process from racing this.
 pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, true)
+    recover_partition_dir_inner(path, schema, true, None)
+}
+
+/// Boot-recovery form (#397 Step 1c): the ONLY caller allowed to
+/// apply the manifest boot cut. `Database::recover_all` at startup
+/// passes `true`; every runtime caller (writer reopen, admin
+/// recover, tests) keeps the legacy torn-tail behavior — cutting to
+/// a checkpoint-lagged manifest at runtime would destroy rows acked
+/// after the certification whose WAL redo only exists at boot.
+pub(crate) fn recover_partition_dir_for_boot(
+    path: &Path,
+    schema: &[ColumnDef],
+    cleanup_gens: bool,
+    replay_floor: u64,
+) -> Result<RecoveryReport> {
+    recover_partition_dir_inner(path, schema, cleanup_gens, Some(replay_floor))
 }
 
 /// Like [`recover_partition_dir`] but defers superseded-generation
@@ -10621,7 +11027,7 @@ pub(crate) fn recover_partition_dir_deferred_cleanup(
     path: &Path,
     schema: &[ColumnDef],
 ) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, false)
+    recover_partition_dir_inner(path, schema, false, None)
 }
 
 /// Heal the root `.layout` from the descriptor marker a flip
@@ -10652,6 +11058,10 @@ fn recover_partition_dir_inner(
     path: &Path,
     schema: &[ColumnDef],
     cleanup_gens: bool,
+    // `Some(floor)` = boot recovery with that replay floor (the only
+    // form applying the manifest boot cut, and only for manifests
+    // covering the floor); `None` = runtime legacy recovery.
+    replay_floor: Option<u64>,
 ) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::empty(path.to_path_buf());
     if !path.is_dir() {
@@ -10675,6 +11085,17 @@ fn recover_partition_dir_inner(
     // divide the file length by their fixed width. Both cases are
     // handled uniformly by `column_rows_and_partial`.
     let mut storage = resolve_storage_dir(path);
+    // #397 Step 1c: sweep crash leftovers of boot-cut COW temps in the
+    // live generation (an interrupted cut never published: the live
+    // file is intact and the redo below re-cuts it).
+    if let Ok(rd) = fs::read_dir(&storage) {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(is_truncate_cow_name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     // Descriptor-marker heal (see heal_layout_from_generation_marker):
     // runs before either branch so a flipped-but-unrecorded layout
     // event is exact on every path, compressed or raw.
@@ -10760,6 +11181,16 @@ fn recover_partition_dir_inner(
                 desc.write_atomic(path)?;
             }
         }
+        // #397 Step 1c: a manifest naming THIS compressed generation
+        // must agree on rows/codec (no cut ever applies here — the
+        // generation is immutable); a stale-generation manifest is a
+        // transitional cache and is ignored. Boot form only (see
+        // `recover_partition_dir_for_boot`).
+        if let Some(floor) = replay_floor {
+            crate::manifest_recovery::verify_compressed_manifest(
+                path, &storage, plan.rows, computed, floor,
+            )?;
+        }
         if cleanup_gens {
             // Superseded-generation cleanup runs BEFORE the layout
             // heal above would be wrong order — heal already wrote
@@ -10771,7 +11202,7 @@ fn recover_partition_dir_inner(
             // passes cleanup_gens=false.
             let adopted = cleanup_partition_generations(path, Some(schema))?;
             if adopted {
-                return recover_partition_dir_inner(path, schema, false);
+                return recover_partition_dir_inner(path, schema, false, replay_floor);
             }
         }
         report.row_count = plan.rows_usize();
@@ -10861,6 +11292,17 @@ fn recover_partition_dir_inner(
             }
         }
     }
+    // #397 Step 1c boot cut (plan §5.2 steps 1–3): classify the
+    // partition manifest against the resolved generation + schema
+    // BEFORE any truncation modifies files. Strict manifests (same
+    // generation, schema pin matches) are verified against their
+    // recorded prefix CRCs below and cut to certified lengths;
+    // stale-generation/schema manifests contribute only their
+    // certified row count. No manifest = legacy torn-tail recovery.
+    let boot_cut = match replay_floor {
+        Some(floor) => crate::manifest_recovery::prepare_boot_cut(path, &storage, schema, floor)?,
+        None => None,
+    };
     // F3 (durability audit): verify checkpointed column bytes
     // against the `.checksums` sidecar BEFORE any truncation
     // modifies them — a mismatch is genuine corruption of
@@ -10874,14 +11316,39 @@ fn recover_partition_dir_inner(
     // that a later checkpoint would have to refuse or bless.
     let sidecar_existed = storage.join(CHECKSUMS_FILE).exists();
     let mut recovery_changed_any = false;
-    let min_rows = row_counts.iter().copied().min().unwrap_or(0);
+    let torn_min_rows = row_counts.iter().copied().min().unwrap_or(0);
+    // #397 Step 1c: the cut target. Strict manifests verify every
+    // recorded prefix before this point and cut to their certified
+    // row count; stale manifests cut surplus only when the live
+    // files physically hold the certified count (a successor
+    // vacuum/publish may legitimately hold fewer).
+    let min_rows = match &boot_cut {
+        Some(cut) if cut.strict => {
+            crate::manifest_recovery::verify_boot_cut_prefix(cut, &storage, schema)?;
+            if torn_min_rows != cut.target_rows {
+                eprintln!(
+                    "[bootcut] {}: strict manifest (lsn={}, gen={:?}) cutting {} torn rows to certified {}",
+                    path.display(),
+                    cut.manifest.lsn,
+                    cut.manifest.generation,
+                    torn_min_rows,
+                    cut.target_rows
+                );
+            }
+            cut.target_rows
+        }
+        Some(cut) if torn_min_rows >= cut.target_rows => cut.target_rows,
+        _ => torn_min_rows,
+    };
     report.row_count = min_rows;
     let mut rows_dropped_total: usize = 0;
     for &rows in row_counts.iter() {
         rows_dropped_total = rows_dropped_total.saturating_add(rows.saturating_sub(min_rows));
     }
     report.rows_dropped = rows_dropped_total;
-    let implausible = rows_dropped_total > IMPLAUSIBLE_TORN_ROWS;
+    // A manifest-certified cut is proven state, not a torn tail:
+    // never quarantine its surplus suffixes.
+    let implausible = boot_cut.is_none() && rows_dropped_total > IMPLAUSIBLE_TORN_ROWS;
     if implausible {
         for (column, &rows) in schema.iter().zip(row_counts.iter()) {
             if rows > min_rows {
@@ -10909,14 +11376,13 @@ fn recover_partition_dir_inner(
         if let Ok(meta) = fs::metadata(&file_path) {
             let desired = column_desired_len(column, min_rows);
             if meta.len() != desired {
-                let file = OpenOptions::new().write(true).open(&file_path)?;
-                file.set_len(desired)?;
+                // #420/#397 Step 1c: copy-on-write cut (pinned mmaps
+                // keep the old inode; hardlink/ENOSPC fall back
+                // in-place, documented residuals #428/#429). The
+                // helper syncs, preserving the F-06 durability unit
+                // with the `.attrs` repair below.
+                cut_column_file_to_len(&file_path, desired)?;
                 recovery_changed_any = true;
-                // F-06: sync each truncation so it is durable as a
-                // unit with the `.attrs` repair it justifies below;
-                // an unsynced set_len can revert on power loss
-                // while the repaired flag persists (stale sorted).
-                file.sync_all()?;
             }
         }
         if column.is_var_blob_storage() {
@@ -10928,9 +11394,7 @@ fn recover_partition_dir_inner(
             if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, min_rows as u64) {
                 if let Ok(bmeta) = fs::metadata(&blob_path) {
                     if bmeta.len() > blob_len {
-                        let file = OpenOptions::new().write(true).open(&blob_path)?;
-                        file.set_len(blob_len)?;
-                        file.sync_all()?;
+                        cut_column_file_to_len(&blob_path, blob_len)?;
                         recovery_changed_any = true;
                     }
                 }
@@ -10979,6 +11443,20 @@ fn recover_partition_dir_inner(
     };
     if (recovery_changed_any || sidecar_stale_short) && sidecar_existed {
         write_partition_checksums_trusted(&storage, schema)?;
+    }
+    // #397 Step 1c strict restore (§5.2 step 3): certified overlay
+    // pointers, `.closed`, `CURRENT` and a lost/torn `.attrs` come
+    // from the manifest, never from uncertified on-disk pointers.
+    if let Some(cut) = &boot_cut {
+        if cut.strict {
+            crate::manifest_recovery::restore_certified_state(path, cut)?;
+        } else {
+            // Non-strict cut: uncertified overlay pointers spanning
+            // beyond the cut rows would hard-fail validation below;
+            // replay re-lands them (their records are above the
+            // manifest lsn by the floor gate).
+            crate::manifest_recovery::drop_overshot_pointers(path, cut.target_rows)?;
+        }
     }
     // Repair a stale `.attrs` WITHOUT reading column data on the
     // healthy path: the ts column is only scanned when this recovery

@@ -84,6 +84,7 @@ mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
 pub mod manifest;
+pub(crate) mod manifest_recovery;
 pub(crate) mod manifest_writer;
 pub mod ops;
 mod partition;

@@ -94,6 +94,11 @@ fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
     let text = std::fs::read_to_string(&path).expect(".repl_state exists");
     let mut out = String::new();
     for line in text.lines() {
+        // Strip the stale CRC trailer; a fresh one is recomputed
+        // over the rewritten body below (loader requires it).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if line.starts_with("applied_seq=") {
             out.push_str(&format!("applied_seq={wal_seq}"));
         } else {
@@ -101,6 +106,10 @@ fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
         }
         out.push('\n');
     }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
     std::fs::write(&path, out).expect("rewrite .repl_state");
 }
 

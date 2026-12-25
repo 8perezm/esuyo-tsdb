@@ -3449,7 +3449,8 @@ impl crate::Engine {
                 // Byte moves happen inside; publish targets are
                 // published by apply_log_record_inner after the
                 // whole record succeeds (deferred publish, §3.6).
-                let targets = self.apply_tx_commit(*txid, table, *schema_version, partitions)?;
+                let targets =
+                    self.apply_tx_commit(*txid, table, *schema_version, partitions, record_seq)?;
                 // Heal-marker lifecycle (#383): a landed TxCommit
                 // advances/clears the marker exactly like an Append
                 // land in `apply_append`. Discarded commits (dropped
@@ -6115,6 +6116,43 @@ impl crate::Engine {
                 }
             },
         };
+        // #397 Step 1c piece-skip (§5.2 step 5): a piece at or below
+        // this partition's certified manifest lsn is already reflected
+        // in the generation the manifest names (the boot cut truncated
+        // the files to the certified lengths) — skip it whole, BEFORE
+        // the shape/overlap guards below consult it. This is what
+        // closes the pre-ALTER Append hole (seed 3019): certify-before-
+        // rewrite (schema_alter) leaves lsn covering the piece, so the
+        // superseded-shape guards never see it. Live records always
+        // carry seq > lsn; synthetic seq 0 never skips. The existing
+        // guards stay on for every piece the manifest does not cover.
+        if record_seq > 0 {
+            if let Ok(Some(part_root)) = self.tx_partition_root(table, date) {
+                if let Some((lsn, rows)) =
+                    crate::manifest_recovery::cached_manifest_lsn(&part_root, handle.table_id())
+                {
+                    // Only skip when the certified rows are PHYSICALLY
+                    // present: if a successor generation was torn below
+                    // the certified count, fall through to the guards
+                    // below, which refuse loudly instead of silently
+                    // dropping acked rows (seed 3019's torn 03.10).
+                    let piece_end =
+                        start_row.saturating_add(columns.first().map_or(0, |c| c.len() as u64));
+                    let physically_present = piece_end <= rows
+                        && handle
+                            .physical_row_count_for_date(date)
+                            .map(|cur| (cur as u64) >= piece_end)
+                            .unwrap_or(false);
+                    if record_seq <= lsn && physically_present {
+                        eprintln!(
+                            "[bootcut] skipping Append piece for {table:?} at {date} \
+                             (seq {record_seq} <= manifest lsn {lsn}, certified rows {rows})"
+                        );
+                        return Ok(Some((Arc::clone(&handle), date, rows as usize)));
+                    }
+                }
+            }
+        }
         // A record at or below the applied watermark is a re-apply. A
         // stale generation (name reset later) is already skipped whole
         // at the apply entry point via the durable epoch map. `replay`
@@ -7237,6 +7275,11 @@ impl crate::Engine {
         // clears just before the single end-of-replay checkpoint
         // below, which certifies replay-written bytes only.
         let _replay_guard = state.begin_replay();
+        // #397 Step 1c: manifests are static during replay (rule 6 —
+        // nothing certifies while this loop applies), so drop any
+        // piece-skip cache a previous replay/live apply on this thread
+        // loaded and re-read the certified lsns as they are now.
+        crate::manifest_recovery::clear_manifest_lsn_cache();
         // Cut the landed rows of unresolved txs first: visible counts
         // load from file lengths, and the replay below re-lands them.
         self.recover_open_txs_from_wal()?;
@@ -7503,6 +7546,10 @@ impl crate::Engine {
     /// guessing — SM apply remains the authority and fails loudly
     /// on its own. Startup-only: the live stream never heals.
     pub fn heal_excess_rows_beyond_log(&self, coverage_seq: u64) -> Result<()> {
+        // #397 Step 1c: Raft SM re-apply after this heal consults the
+        // piece-skip cache on its own thread; clear ours so the heal
+        // thread itself never acts on a pre-restart snapshot.
+        crate::manifest_recovery::clear_manifest_lsn_cache();
         let Some(state) = self.replication() else {
             return Ok(());
         };
@@ -13516,6 +13563,19 @@ mod tests {
         let text = std::fs::read_to_string(&state_path).expect("read state");
         let bad = text.replace("name_epoch=7432\t2\t", "name_epoch=7432\t3\t");
         assert_ne!(bad, text, "expected t2 epoch line in state:\n{text}");
+        // Strip the stale CRC trailer and recompute a fresh one
+        // over the rewritten body (the loader requires it; the
+        // epoch fault below must be what refuses the boot).
+        let bad_body: String = bad
+            .lines()
+            .filter(|l| !l.starts_with("crc="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let bad = format!(
+            "{bad_body}crc={:08x}\n",
+            crate::repl::log::crc32c(bad_body.as_bytes())
+        );
         std::fs::write(&state_path, bad).expect("write bad state");
         let state = make_state(&root2, "fr1-invalid-epoch");
         let err = match open_engine(&root2, &state) {
@@ -14157,6 +14217,18 @@ mod tests {
                 ("synced_seq", last_chunk),
                 ("seal_synced_seq", last_chunk),
             ],
+        );
+        // Strip the stale CRC trailer and recompute a fresh one
+        // over the rewritten body (the loader requires it).
+        let bad_body: String = bad
+            .lines()
+            .filter(|l| !l.starts_with("crc="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let bad = format!(
+            "{bad_body}crc={:08x}\n",
+            crate::repl::log::crc32c(bad_body.as_bytes())
         );
         std::fs::write(&state_path, bad).expect("write split state");
         let state = make_state(&root, "split-watermark");

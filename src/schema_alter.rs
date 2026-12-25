@@ -5468,6 +5468,25 @@ pub(crate) fn apply_alter_table_record(
     // base. Without this the base is short by the missing count
     // and the flush verification passes against the wrong base.
     flush_live_generation_alter_symbols(engine, table)?;
+    // #397 Step 1c (ALTER hole — advice-424, plan "Open before Step
+    // 1c"): certify the table's partitions BEFORE the schema rewrite
+    // publishes. The checkpoint is scoped to dirty partitions; the
+    // manifest writer captures lsn from the apply lock sample, which
+    // at this point is still the pre-ALTER applied seq (the record's
+    // seq lands in `applied_seq` only after this apply returns), and
+    // it defers entirely during WAL replay (rule 6), so replaying
+    // this very record certifies nothing. After a crash around the
+    // publish, the surviving manifest's lsn covers every pre-ALTER
+    // Append piece: boot piece-skip (§5.2 step 5) then skips those
+    // pieces whole against the new schema instead of the
+    // discard-or-refuse poison guard (seed 3019). WAL modes only —
+    // the manifest programme covers WAL first (Step 0 decision);
+    // no-WAL engines have no replication state and skip this.
+    if let Some(state) = engine.replication() {
+        if !state.replay_in_progress() {
+            engine.checkpoint_applied()?;
+        }
+    }
     let ctx = AlterCtx::for_engine(engine);
     publish_and_swap(engine, &ctx, &spec, &handle)
 }

@@ -697,7 +697,7 @@ impl crate::Engine {
         }
     }
 
-    fn tx_partition_root(&self, table: &str, date: Date) -> Result<Option<PathBuf>> {
+    pub(crate) fn tx_partition_root(&self, table: &str, date: Date) -> Result<Option<PathBuf>> {
         let Some(root) = self.root() else {
             return Ok(None);
         };
@@ -1708,8 +1708,9 @@ impl crate::Engine {
         table: &str,
         schema_version: u64,
         partitions: &[TxPartitionCommit],
+        record_seq: u64,
     ) -> Result<Vec<PublishTarget>> {
-        self.apply_tx_commit_inner(txid, table, schema_version, partitions, false)
+        self.apply_tx_commit_inner(txid, table, schema_version, partitions, false, record_seq)
     }
 
     /// Commit apply. With `defer_live_sync` (standalone journal
@@ -1730,6 +1731,7 @@ impl crate::Engine {
         schema_version: u64,
         partitions: &[TxPartitionCommit],
         defer_live_sync: bool,
+        record_seq: u64,
     ) -> Result<Vec<PublishTarget>> {
         if self.tx_outcome_peek(txid).is_some() {
             // Already resolved (redo): physical state / flips are
@@ -1765,6 +1767,58 @@ impl crate::Engine {
             self.tx_drain_pending()?;
             return Ok(Vec::new());
         }
+        // #397 Step 1c piece-skip (§5.2 step 5): a TxCommit piece at or
+        // below its partition's certified manifest lsn is already
+        // reflected in the named generation (the boot cut truncated
+        // the files to the certified lengths) — skip those pieces
+        // whole, before any placement guard consults them. Live
+        // records always carry seq > lsn, so this only fires on
+        // replay/redo.
+        let manifest_covered = |part: &TxPartitionCommit| -> bool {
+            if record_seq == 0 || handle.is_in_memory() {
+                return false;
+            }
+            let Ok(Some(part_root)) = self.tx_partition_root(table, part.date) else {
+                return false;
+            };
+            // Physically-present guard (mirrors the Append piece-skip):
+            // a covered piece whose certified end rows are not on disk
+            // falls through to the placement guards, which refuse
+            // loudly, instead of being skipped into silent loss.
+            let end = part.start_row.saturating_add(part.row_count);
+            crate::manifest_recovery::cached_manifest_lsn(&part_root, handle.table_id())
+                .is_some_and(|(lsn, rows)| {
+                    record_seq <= lsn
+                        && end <= rows
+                        && handle
+                            .physical_row_count_for_date(part.date)
+                            .map(|cur| (cur as u64) >= end)
+                            .unwrap_or(false)
+                })
+        };
+        let original_partitions = partitions;
+        let all_manifest_covered = !partitions.is_empty()
+            && !handle.is_in_memory()
+            && partitions.iter().all(manifest_covered);
+        let filtered_partitions: Vec<TxPartitionCommit>;
+        let partitions: &[TxPartitionCommit] = if !all_manifest_covered
+            && !handle.is_in_memory()
+            && partitions.iter().any(manifest_covered)
+        {
+            filtered_partitions = partitions
+                .iter()
+                .filter(|p| !manifest_covered(p))
+                .cloned()
+                .collect();
+            eprintln!(
+                "[bootcut] TxCommit tx {txid} seq {record_seq}: skipping {} \
+                 manifest-covered piece(s)",
+                original_partitions.len() - filtered_partitions.len()
+            );
+            &filtered_partitions
+        } else {
+            partitions
+        };
         // N2: explicit/COPY transaction commit is a direct partition
         // writer (segment merges / new-partition publish / staging
         // deletes / rollback). Hold tier write guards for every touched
@@ -1774,11 +1828,13 @@ impl crate::Engine {
         } else {
             self.tier_write_guards(partitions.iter().map(|p| p.date))?
         };
-        if !handle.is_in_memory() && self.tx_already_merged(&handle, partitions)? {
+        if !handle.is_in_memory()
+            && (all_manifest_covered || self.tx_already_merged(&handle, original_partitions)?)
+        {
             // Nothing to move. Drop the staging and the registry entry
             // without the truncation an abort would do.
             self.tx_registry_lock().txs.remove(&txid);
-            for part in partitions {
+            for part in original_partitions {
                 if part.placement == TxPlacement::InPlace {
                     handle.set_auto_seal_hold(part.date, false);
                 }
@@ -2130,37 +2186,112 @@ impl crate::Engine {
                                     handle.physical_row_count_for_date(part.date)? as u64;
                                 let already = visible == end && physical == end;
                                 if !already {
+                                    let mut surplus_done = false;
                                     if visible != start {
-                                        return Err(Error::LogGap(format!(
+                                        if visible < start {
+                                            return Err(Error::LogGap(format!(
                                     "TxCommit Segment tx {txid} partition {}: visible={visible} \
                                      != allocated start={start} (predecessor commit missing?)",
                                     part.date
                                 )));
+                                        }
+                                        // #397 Step 1c surplus (#424 seeds
+                                        // 3007/3016/3017): visible > start
+                                        // at boot replay means the live
+                                        // files already hold this commit's
+                                        // window (and possibly later
+                                        // records' rows) — the power-loss
+                                        // frontier persisted merge writes
+                                        // whose WAL commit record also
+                                        // survived. The manifest boot cut
+                                        // removes the surplus where a
+                                        // manifest exists; where none does
+                                        // (no checkpoint yet), verify the
+                                        // [start, end) window against the
+                                        // durable segment: on match the
+                                        // rows are live exactly once and
+                                        // the merge is skipped; on mismatch
+                                        // truncate to `start` and merge
+                                        // from the segment — the segment +
+                                        // this commit record are the
+                                        // authority, and every later record
+                                        // replays after them in WAL order.
+                                        // Never a bare guard loosening:
+                                        // unverified surplus is not blessed.
+                                        let storage = partition::resolve_storage_dir(&part_root);
+                                        let window_matches = visible >= end
+                                            && (partition::segment_window_matches(
+                                                &part_root,
+                                                &storage,
+                                                handle.schema(),
+                                                txid,
+                                                start,
+                                                part.row_count,
+                                            ) || partition::segment_rows_present(
+                                                &part_root,
+                                                &storage,
+                                                handle.schema(),
+                                                txid,
+                                                part.row_count,
+                                            ));
+                                        if window_matches {
+                                            eprintln!(
+                                                "[bootcut] TxCommit Segment tx {txid} partition {}: \
+                                                 surplus visible={visible} verified against segment \
+                                                 window [{start},{end}); skipping merge",
+                                                part.date
+                                            );
+                                            surplus_done = true;
+                                        } else {
+                                            eprintln!(
+                                                "[bootcut] TxCommit Segment tx {txid} partition {}: \
+                                                 surplus visible={visible} NOT verified against \
+                                                 segment window [{start},{end}); truncating to \
+                                                 start and re-merging from segment",
+                                                part.date
+                                            );
+                                            handle.drop_partition_writer(part.date)?;
+                                            handle.truncate_partition_date(part.date, start)?;
+                                            let mut on_renamed =
+                                                || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
+                                            partition::merge_segment_into_live(
+                                                &part_root,
+                                                handle.schema(),
+                                                txid,
+                                                start,
+                                                part.row_count,
+                                                !defer_live_sync,
+                                                &mut on_renamed,
+                                            )?;
+                                            surplus_done = true;
+                                        }
                                     }
-                                    // Drop the cached writer BEFORE the
-                                    // merge in every case: (a) a zero-copy
-                                    // rename inside the merge would strand
-                                    // the writer on an unlinked inode, and
-                                    // (b) a surviving writer's cached
-                                    // ts_sorted/last_ts (and its `.attrs`
-                                    // persist on eviction) would go stale
-                                    // across the merged rows. Dropping
-                                    // flushes buffers without persisting
-                                    // the flag; the merge writes the final
-                                    // `.attrs` itself, and the next writer
-                                    // re-reads it.
-                                    handle.drop_partition_writer(part.date)?;
-                                    let mut on_renamed =
-                                        || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
-                                    partition::merge_segment_into_live(
-                                        &part_root,
-                                        handle.schema(),
-                                        txid,
-                                        start,
-                                        part.row_count,
-                                        !defer_live_sync,
-                                        &mut on_renamed,
-                                    )?;
+                                    if !surplus_done {
+                                        // Drop the cached writer BEFORE the
+                                        // merge in every case: (a) a zero-copy
+                                        // rename inside the merge would strand
+                                        // the writer on an unlinked inode, and
+                                        // (b) a surviving writer's cached
+                                        // ts_sorted/last_ts (and its `.attrs`
+                                        // persist on eviction) would go stale
+                                        // across the merged rows. Dropping
+                                        // flushes buffers without persisting
+                                        // the flag; the merge writes the final
+                                        // `.attrs` itself, and the next writer
+                                        // re-reads it.
+                                        handle.drop_partition_writer(part.date)?;
+                                        let mut on_renamed =
+                                            || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
+                                        partition::merge_segment_into_live(
+                                            &part_root,
+                                            handle.schema(),
+                                            txid,
+                                            start,
+                                            part.row_count,
+                                            !defer_live_sync,
+                                            &mut on_renamed,
+                                        )?;
+                                    }
                                 }
                                 end as usize
                             }
@@ -2309,7 +2440,7 @@ impl crate::Engine {
         schema_version: u64,
         partitions: &[TxPartitionCommit],
     ) -> Result<Vec<PublishTarget>> {
-        self.apply_tx_commit_inner(txid, table, schema_version, partitions, true)
+        self.apply_tx_commit_inner(txid, table, schema_version, partitions, true, 0)
     }
 
     /// Deferred-sync completion for standalone commits: fsync every
@@ -3235,7 +3366,7 @@ mod tests {
             .apply_tx_chunk(9999, 1, &[tx_test_chunk(date, 4, 2)])
             .expect("unknown-tx chunk 1 skipped via recorded outcome");
         let published = engine
-            .apply_tx_commit(9999, "trades", 1, &[])
+            .apply_tx_commit(9999, "trades", 1, &[], 0)
             .expect("unknown-tx commit poison-skips");
         assert!(published.is_empty(), "discarded tx publishes nothing");
         match engine.take_tx_outcome(9999) {
@@ -3514,6 +3645,7 @@ mod tests {
                     start_row: 0,
                     row_count: 2,
                 }],
+                0,
             )
             .expect("segment commit");
         assert!(part_root.join(".schema").exists(), "commit writes .schema");
