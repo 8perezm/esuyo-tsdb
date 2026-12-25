@@ -5340,18 +5340,19 @@ fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> O
             ))
         }
     };
-    // #458: register this transient audit mapping like a cell pin
-    // (local guard held across the read below); on conflict with
-    // an in-flight in-place cut, remap from the now-current length.
+    // #458/#464: register this transient audit mapping with a
+    // weak pin held across the read below (the `Arc<Mmap>` below
+    // is the live pin); on conflict with an in-flight in-place
+    // cut, remap from the now-current length. Identity comes from
+    // the opened descriptor's metadata.
     let blob_file_meta = blob_file.metadata().ok();
-    let mut blob_pin: Option<Arc<PinGuard>> = None;
     let blob = if blob_file_meta.as_ref().map_or(0, |m| m.len()) == 0 {
         None
     } else {
         let mut mapped = None;
         for _attempt in 0..1000 {
             let m = match unsafe { Mmap::map(&blob_file) } {
-                Ok(m) => m,
+                Ok(m) => Arc::new(m),
                 Err(e) => {
                     return Some(format!(
                         "column {:?} text-var blob unreadable: {e}",
@@ -5360,18 +5361,24 @@ fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> O
                 }
             };
             let key = blob_file_meta.as_ref().map_or((0, 0), mapping_key);
-            match try_pin_mapping(key, m.len() as u64) {
-                PinOutcome::Pinned(pin) => {
-                    blob_pin = Some(pin);
+            match try_pin_mapping(key, m.len() as u64, Arc::downgrade(&m)) {
+                PinOutcome::Pinned => {
                     mapped = Some(m);
                     break;
                 }
                 PinOutcome::Conflict => continue,
             }
         }
+        if mapped.is_none() {
+            // 1000 conflicts: a cut kept landing in the window.
+            // Fail the audit loudly instead of auditing empty bytes.
+            return Some(format!(
+                "column {:?} text-var blob unreadable: mapping kept racing a concurrent cut",
+                def.name
+            ));
+        }
         mapped
     };
-    let _blob_pin = blob_pin;
     let bytes: &[u8] = blob.as_ref().map_or(&[], |b| &b[..]);
     crate::types::text_var_pair_first_bad_row(&offsets, bytes).map(|row| {
         format!(
@@ -10724,10 +10731,12 @@ static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 ///
 /// Every `Partition` column mapping (`mmap_for_index`, the
 /// variable-numeric offsets/blob pair) registers a pin keyed by the
-/// file's `(device, inode)` with its mapped length, held by an
-/// [`Arc<PinGuard>`] stored in the mmap cell, so the pin lives
-/// exactly as long as the mapping is reachable from a cached cell
-/// (snapshot clones share the cells, hence share the pin). A
+/// file's `(device, inode)` with its mapped length: the registry
+/// holds a [`std::sync::Weak`] to the mapping itself, so the pin
+/// is live exactly while any `Arc<Mmap>` clone of that mapping
+/// lives — a cached cell, a snapshot clone, or a raw mapping a
+/// caller is still holding (#464). A pin tied to the cell alone
+/// would silently expire while a held mapping remained. A
 /// shrink may cut in place — main's O(1) metadata cost — only when
 /// the file is singly linked and no registered mapping reaches
 /// past the new end; otherwise it pays the COW copy (or fails
@@ -10766,10 +10775,39 @@ type MappingKey = (u64, u64);
 #[cfg(unix)]
 #[derive(Default)]
 struct MappingRegistry {
-    /// Live pins per inode: mapped length -> pin count.
-    pins: HashMap<MappingKey, BTreeMap<u64, usize>>,
+    /// Live pins per inode: mapped length -> weak refs to the
+    /// mappings. Dead weaks are pruned at check time (and swept
+    /// wholesale when the map grows large in `try_begin_...`), so
+    /// an entry exists only while some `Arc<Mmap>` clone lives.
+    pins: HashMap<MappingKey, BTreeMap<u64, Vec<std::sync::Weak<Mmap>>>>,
     /// Inodes with an in-place cut in flight: inode -> new length.
     cutting: HashMap<MappingKey, u64>,
+}
+
+#[cfg(unix)]
+impl MappingRegistry {
+    /// Drop dead weak refs (and now-empty lengths/inodes) for `key`.
+    fn prune_key(&mut self, key: &MappingKey) {
+        if let Some(lens) = self.pins.get_mut(key) {
+            lens.retain(|_, weaks| {
+                weaks.retain(|w| w.upgrade().is_some());
+                !weaks.is_empty()
+            });
+            if lens.is_empty() {
+                self.pins.remove(key);
+            }
+        }
+    }
+
+    /// Drop dead weak refs across all inodes (bounded sweep so
+    /// long-lived servers do not accumulate dead entries per
+    /// generation ever mapped).
+    fn prune_all(&mut self) {
+        let keys: Vec<MappingKey> = self.pins.keys().copied().collect();
+        for key in &keys {
+            self.prune_key(key);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -10795,64 +10833,39 @@ fn mapping_key(meta: &fs::Metadata) -> MappingKey {
     }
 }
 
-/// One registered live mapping; dropping the last `Arc` unregisters.
-#[derive(Debug)]
-struct PinGuard {
-    key: MappingKey,
-    len: u64,
-}
-
-#[cfg(unix)]
-impl Drop for PinGuard {
-    fn drop(&mut self) {
-        let mut reg = crate::lock(mapping_registry());
-        if let Some(lens) = reg.pins.get_mut(&self.key) {
-            if let Some(count) = lens.get_mut(&self.len) {
-                *count -= 1;
-                if *count == 0 {
-                    lens.remove(&self.len);
-                }
-            }
-            if lens.is_empty() {
-                reg.pins.remove(&self.key);
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for PinGuard {}
-
-fn dummy_pin() -> Arc<PinGuard> {
-    Arc::new(PinGuard {
-        key: (0, 0),
-        len: 0,
-    })
-}
-
 enum PinOutcome {
-    Pinned(Arc<PinGuard>),
+    Pinned,
     /// An in-place cut to below `len` is in flight; the caller must
-    /// drop its mapping and retry from a fresh metadata read.
+    /// drop its mapping and retry from a fresh open.
     Conflict,
 }
 
+/// Register `weak` (a downgrade of the just-created mapping) under
+/// `key` at mapped length `len`, unless an in-place cut to below
+/// `len` is in flight for that inode (then `Conflict`: the caller
+/// drops the mapping and retries). Identity must come from the
+/// opened file descriptor, never from pre-open path metadata (#464).
 #[cfg(unix)]
-fn try_pin_mapping(key: MappingKey, len: u64) -> PinOutcome {
+fn try_pin_mapping(key: MappingKey, len: u64, weak: std::sync::Weak<Mmap>) -> PinOutcome {
     let mut reg = crate::lock(mapping_registry());
     if let Some(&cutting_to) = reg.cutting.get(&key) {
         if cutting_to < len {
             return PinOutcome::Conflict;
         }
     }
-    *reg.pins.entry(key).or_default().entry(len).or_insert(0) += 1;
-    PinOutcome::Pinned(Arc::new(PinGuard { key, len }))
+    reg.pins
+        .entry(key)
+        .or_default()
+        .entry(len)
+        .or_default()
+        .push(weak);
+    PinOutcome::Pinned
 }
 
 #[cfg(not(unix))]
-fn try_pin_mapping(key: MappingKey, len: u64) -> PinOutcome {
-    let _ = (key, len);
-    PinOutcome::Pinned(dummy_pin())
+fn try_pin_mapping(key: MappingKey, len: u64, weak: std::sync::Weak<Mmap>) -> PinOutcome {
+    let _ = (key, len, weak);
+    PinOutcome::Pinned
 }
 
 /// Whether any live registered mapping of `key` reaches past
@@ -10862,7 +10875,8 @@ fn try_pin_mapping(key: MappingKey, len: u64) -> PinOutcome {
 #[cfg(unix)]
 #[allow(dead_code)] // read-only half of the atomic check; tests assert on it
 fn mapping_pinned_beyond(key: MappingKey, desired: u64) -> bool {
-    let reg = crate::lock(mapping_registry());
+    let mut reg = crate::lock(mapping_registry());
+    reg.prune_key(&key);
     reg.pins
         .get(&key)
         .and_then(|lens| lens.keys().next_back())
@@ -10881,6 +10895,10 @@ fn mapping_pinned_beyond(_key: MappingKey, _desired: u64) -> bool {
 #[cfg(unix)]
 fn try_begin_in_place_cut(key: MappingKey, desired: u64) -> bool {
     let mut reg = crate::lock(mapping_registry());
+    if reg.pins.len() > 4096 {
+        reg.prune_all();
+    }
+    reg.prune_key(&key);
     let pinned_beyond = reg
         .pins
         .get(&key)
@@ -11929,15 +11947,6 @@ fn recover_partition_dir_inner(
     Ok(report)
 }
 
-/// One cached fixed-width column mapping plus its registry pin
-/// (#458): the pin lives in the cell, so it is held exactly while
-/// the mapping is reachable (snapshot clones share the cells).
-#[derive(Debug)]
-struct MmapCell {
-    mmap: Arc<Mmap>,
-    _pin: Arc<PinGuard>,
-}
-
 /// Cached mmap pair for one variable numeric column: `(offsets, blob)`.
 /// The blob is `None` for an empty (all-NULL / zero-row) blob, which
 /// cannot be memory-mapped. `dense` is the round-3 dense-id cache
@@ -11949,10 +11958,6 @@ struct MmapCell {
 struct VarPairMmap {
     offsets: Arc<Mmap>,
     blob: Option<Arc<Mmap>>,
-    /// Registry pins for the offsets/blob mappings (#458), shared
-    /// by clones via `Arc` so the pin drops with the mapping.
-    _offsets_pin: Arc<PinGuard>,
-    _blob_pin: Arc<PinGuard>,
     dense: Option<Arc<crate::types::TextVarDenseOwned>>,
     /// Generation directory the pair was validated against.
     storage_dir: PathBuf,
@@ -11989,7 +11994,7 @@ pub struct Partition {
     // attribute caches and build counter live in `Arc`s so a per-query
     // snapshot handle can share the expensive state while keeping its
     // own opened-columns list and row-count watermark.
-    mmaps: Arc<Vec<OnceLock<Option<MmapCell>>>>,
+    mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
     /// Blob mmaps for variable numeric columns (`None` cell = fixed
     /// column). Each `Some` holds `(offsets mmap, blob mmap)`; the blob
     /// is itself `None` for an empty (all-NULL / zero-row) blob, which
@@ -12963,7 +12968,7 @@ impl Partition {
                 self.record_opened(&column.name.clone());
             }
             return Ok(match cached {
-                Some(cell) => Some(Arc::clone(&cell.mmap)),
+                Some(mmap) => Some(Arc::clone(mmap)),
                 None => None,
             });
         }
@@ -12972,50 +12977,29 @@ impl Partition {
             None => return Err(Error::UnknownColumn(format!("#{idx}"))),
         };
         let path = self.storage_dir.join(&column.name);
-        // #458: register the pin immediately after mapping, before
-        // the mapping is reachable. If an in-place cut to below the
-        // mapped length is in flight, the pin conflicts: drop the
-        // mapping and retry from a fresh metadata read (the cut is
-        // a single set_len+sync under the writer guard, so this
-        // converges immediately).
+        // #458/#464: open FIRST, then take identity and length from
+        // the opened descriptor (`file.metadata()`), never from a
+        // path metadata taken before the open — a COW rename in
+        // between would otherwise register the mapping under the
+        // old inode while mapping the new one (wrong-key pin →
+        // SIGBUS on a later in-place cut). Register the pin
+        // immediately after mapping, before the mapping is stored
+        // or read: if an in-place cut to below the mapped length
+        // is in flight, the pin conflicts, the mapping is dropped
+        // and creation retries from a fresh open (the cut is a
+        // single set_len+sync under the writer guard, so this
+        // converges immediately). Register-vs-cut is atomic under
+        // the registry mutex (see `MappingRegistry`).
         let mut attempts = 0u32;
-        let initialized: Option<MmapCell> = 'attempt: loop {
+        let initialized: Option<Arc<Mmap>> = 'attempt: loop {
             attempts += 1;
             if attempts > 1000 {
                 return Err(Error::Io(std::io::Error::other(
                     "column mapping kept racing a concurrent cut",
                 )));
             }
-            let v: Option<MmapCell> = match fs::metadata(&path) {
-                Ok(metadata) => {
-                    let len = metadata.len();
-                    if len == 0 {
-                        None
-                    } else {
-                        let width = column.require_fixed_width()? as u64;
-                        if !len.is_multiple_of(width) {
-                            return Err(Error::CorruptColumnFile(format!(
-                                "{}: length {len} is not a multiple of width {width}",
-                                path.display()
-                            )));
-                        }
-                        let file = File::open(&path)?;
-                        // SAFETY: the file was just opened read-only and its length
-                        // checked non-zero and width-aligned above. The pin below
-                        // registers the mapping before it is stored or read, and
-                        // a concurrent cut either COWs (pin seen) or conflicts
-                        // this pin (mapping dropped + retried).
-                        let mmap =
-                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
-                        match try_pin_mapping(mapping_key(&metadata), mmap.len() as u64) {
-                            PinOutcome::Pinned(pin) => Some(MmapCell {
-                                mmap: Arc::new(mmap),
-                                _pin: pin,
-                            }),
-                            PinOutcome::Conflict => continue 'attempt,
-                        }
-                    }
-                }
+            let file = match File::open(&path) {
+                Ok(file) => file,
                 // Missing file: an empty column only when the snapshot
                 // holds zero rows (visible-watermark rule, design
                 // §4.8: a snapshot with rows > 0 must never read a
@@ -13038,16 +13022,47 @@ impl Partition {
                             self.path.display()
                         )));
                     }
-                    None
+                    break 'attempt None;
                 }
                 Err(e) => return Err(Error::Io(e)),
             };
-            break v;
+            let metadata = match file.metadata() {
+                Ok(meta) => meta,
+                Err(e) => return Err(Error::Io(e)),
+            };
+            let len = metadata.len();
+            if len == 0 {
+                break 'attempt None;
+            }
+            let width = column.require_fixed_width()? as u64;
+            if !len.is_multiple_of(width) {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: length {len} is not a multiple of width {width}",
+                    path.display()
+                )));
+            }
+            // SAFETY: the opened file's length was just checked
+            // non-zero and width-aligned via its own descriptor.
+            // The pin below registers this exact inode before the
+            // mapping is stored or read; a concurrent cut either
+            // COWs (pin seen), conflicts this pin (dropped +
+            // retried), or already renamed (fd still names the
+            // mapped inode — pin key is the fd's, correct either way).
+            let mmap =
+                Arc::new(unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?);
+            match try_pin_mapping(
+                mapping_key(&metadata),
+                mmap.len() as u64,
+                Arc::downgrade(&mmap),
+            ) {
+                PinOutcome::Pinned => break 'attempt Some(mmap),
+                PinOutcome::Conflict => continue 'attempt,
+            }
         };
         self.record_opened(&column.name.clone());
         let stored = cell.get_or_init(|| initialized);
         Ok(match stored {
-            Some(cell) => Some(Arc::clone(&cell.mmap)),
+            Some(mmap) => Some(Arc::clone(mmap)),
             None => None,
         })
     }
@@ -13562,16 +13577,33 @@ impl Partition {
                                 offsets_path.display()
                             )));
                         }
-                        let bmeta = fs::metadata(&blob_path).ok();
-                        let blen = bmeta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        // #464: identity/length from the OPENED
+                        // descriptors, never from path metadata taken
+                        // before the open (a COW rename in between
+                        // would pin the wrong inode). The blob file
+                        // is opened now and reused for its mapping
+                        // below, so `blen` is the mapped file's own
+                        // length. (The path-metadata `olen` above is
+                        // only an early width/zero check; the slice
+                        // cast revalidates the actual mapping.)
                         let file = File::open(&offsets_path)?;
-                        let mmap =
-                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
-                        let offsets_pin =
-                            match try_pin_mapping(mapping_key(&ometa), mmap.len() as u64) {
-                                PinOutcome::Pinned(pin) => pin,
-                                PinOutcome::Conflict => continue 'attempt,
-                            };
+                        let mmap = Arc::new(
+                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?,
+                        );
+                        match try_pin_mapping(
+                            mapping_key(&file.metadata().map_err(Error::Io)?),
+                            mmap.len() as u64,
+                            Arc::downgrade(&mmap),
+                        ) {
+                            PinOutcome::Pinned => {}
+                            PinOutcome::Conflict => continue 'attempt,
+                        }
+                        let blob_file_early = File::open(&blob_path).ok();
+                        let blen = blob_file_early
+                            .as_ref()
+                            .and_then(|f| f.metadata().ok())
+                            .map(|m| m.len())
+                            .unwrap_or(0);
                         let offsets: &[u64] = unsafe { Self::cast_slice(&mmap, &column.name)? };
                         // offsets[0] must be 0 and the offsets must be
                         // non-decreasing and within the blob (design §5.4).
@@ -13592,15 +13624,27 @@ impl Partition {
                             }
                             prev = off;
                         }
-                        let (blob_mmap, blob_pin) = if blen == 0 {
-                            (None, dummy_pin())
+                        let blob_mmap = if blen == 0 {
+                            None
                         } else {
-                            let blob_file = File::open(&blob_path)?;
-                            let bmap = unsafe { Mmap::map(&blob_file) }
-                                .map_err(|e| Error::Mmap(e.to_string()))?;
-                            let bkey = bmeta.as_ref().map_or((0, 0), mapping_key);
-                            match try_pin_mapping(bkey, bmap.len() as u64) {
-                                PinOutcome::Pinned(pin) => (Some(Arc::new(bmap)), pin),
+                            // Reuse the descriptor opened above (its
+                            // identity is stable); fall back to a
+                            // fresh open only if that raced a delete.
+                            let blob_file = match blob_file_early {
+                                Some(f) => f,
+                                None => File::open(&blob_path)?,
+                            };
+                            let bmap = Arc::new(
+                                unsafe { Mmap::map(&blob_file) }
+                                    .map_err(|e| Error::Mmap(e.to_string()))?,
+                            );
+                            let bmeta_now = blob_file.metadata().map_err(Error::Io)?;
+                            match try_pin_mapping(
+                                mapping_key(&bmeta_now),
+                                bmap.len() as u64,
+                                Arc::downgrade(&bmap),
+                            ) {
+                                PinOutcome::Pinned => Some(bmap),
                                 PinOutcome::Conflict => continue 'attempt,
                             }
                         };
@@ -13676,10 +13720,8 @@ impl Partition {
                             None
                         };
                         Some(VarPairMmap {
-                            offsets: Arc::new(mmap),
+                            offsets: mmap,
                             blob: blob_mmap,
-                            _offsets_pin: offsets_pin,
-                            _blob_pin: blob_pin,
                             dense,
                             storage_dir: self.storage_dir.clone(),
                             offsets_len: olen,
@@ -14113,13 +14155,32 @@ mod tests {
         expect_dense_none(&snap, "snapshot clone sharing the cell");
     }
 
-    /// #458 registry protocol: the atomic check-and-mark, the
+    /// #458/#464 registry protocol: the atomic check-and-mark, the
     /// mapper-side conflict for a pin reaching past an in-flight
-    /// cut, and pin release on guard drop. Key is a fake inode no
-    /// real file maps (parallel tests cannot collide on it).
+    /// cut, and pin release when the last `Arc<Mmap>` clone drops
+    /// (weak-ref pins). Key is a fake inode no real file maps
+    /// (parallel tests cannot collide on it); the mappings are
+    /// real temp files so `Weak<Mmap>` lifetimes are genuine.
     #[cfg(unix)]
     #[test]
     fn mapping_registry_pin_conflict_protocol() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_map = |name: &str, len: usize| -> Arc<Mmap> {
+            let path = dir.path().join(name);
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("create");
+            f.write_all(&vec![0u8; len]).expect("write");
+            f.sync_all().expect("sync");
+            Arc::new(unsafe { Mmap::map(&f) }.expect("map"))
+        };
+        let within_map = make_map("within", 4096);
+        let beyond_map = make_map("beyond", 4160);
         let key: MappingKey = (u64::MAX - 1, 424_242_423);
         assert!(!mapping_pinned_beyond(key, 4096), "no pins yet");
         assert!(
@@ -14127,18 +14188,21 @@ mod tests {
             "unpinned inode may begin an in-place cut"
         );
         assert!(
-            matches!(try_pin_mapping(key, 4160), PinOutcome::Conflict),
+            matches!(
+                try_pin_mapping(key, 4160, Arc::downgrade(&beyond_map)),
+                PinOutcome::Conflict
+            ),
             "pin reaching past the in-flight cut must conflict (mapper retries)"
         );
-        let within = match try_pin_mapping(key, 4096) {
-            PinOutcome::Pinned(guard) => guard,
+        match try_pin_mapping(key, 4096, Arc::downgrade(&within_map)) {
+            PinOutcome::Pinned => {}
             PinOutcome::Conflict => panic!("pin at exactly the cut length must be allowed"),
-        };
+        }
         end_in_place_cut(key);
-        let beyond = match try_pin_mapping(key, 4160) {
-            PinOutcome::Pinned(guard) => guard,
+        match try_pin_mapping(key, 4160, Arc::downgrade(&beyond_map)) {
+            PinOutcome::Pinned => {}
             PinOutcome::Conflict => panic!("pin after the cut cleared must be allowed"),
-        };
+        }
         assert!(
             mapping_pinned_beyond(key, 4096),
             "long pin registered -> next cut must COW"
@@ -14147,12 +14211,19 @@ mod tests {
             !mapping_pinned_beyond(key, 4160),
             "pin at exactly len does not reach past len"
         );
-        drop(beyond);
+        // A raw clone held beyond any cell keeps the pin live.
+        let held = Arc::clone(&beyond_map);
+        drop(beyond_map);
+        assert!(
+            mapping_pinned_beyond(key, 4096),
+            "held Arc clone keeps the weak pin live"
+        );
+        drop(held);
         assert!(
             !mapping_pinned_beyond(key, 4096),
-            "dropping the long pin releases the inode"
+            "dropping the last mapping clone releases the inode"
         );
-        drop(within);
+        drop(within_map);
         println!("mapping_registry_pin_conflict_protocol N=1 conflict+release ok");
     }
 

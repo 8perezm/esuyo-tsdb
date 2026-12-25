@@ -4732,6 +4732,14 @@ impl TableHandle {
             }
             TableKind::Disk(disk) => {
                 let _gate = self.publish_gate.write();
+                // #464: drop the cached template BEFORE the cut
+                // decides COW vs in-place, under the write gate (no
+                // new snapshot can re-pin in between: acquisition
+                // takes the read gate). A snapshot clone that is
+                // still live keeps the cells — and their registry
+                // pins — alive, so a truly live reader still forces
+                // COW; a merely cached template no longer does.
+                disk.invalidate_date(date);
                 // No visible-map check here (#414): this is a tx
                 // rollback to the tx's allocated start recorded in
                 // the commit record (`committed_start == keep_rows`
@@ -4820,6 +4828,13 @@ impl TableHandle {
                 if !allow_below_published {
                     check_live_cut_above_published(disk, &self.name, date, keep_rows)?;
                 }
+                // #464: drop the cached template before the cut
+                // decides COW vs in-place (see the commit-record
+                // variant): cached-template pins must not force a
+                // prefix copy when no live reader exists. Still
+                // under the write gate, so no new pin can land
+                // between this and the writer-guarded cut below.
+                disk.invalidate_date(date);
                 {
                     let table = disk.lock();
                     match rollback_txid {
@@ -7005,6 +7020,98 @@ mod tests {
                 .expect("boot cut below W"),
             1
         );
+    }
+
+    /// #464/#458: a merely CACHED query template must not force
+    /// the COW copy on rollback cuts. Warming the template with
+    /// SELECTs pins its cells; the truncate dispatch invalidates
+    /// the template under the write gate BEFORE the cut decides,
+    /// so with no live snapshot the cut is in-place (inode kept).
+    /// A snapshot still held across the cut keeps its cells (and
+    /// pins) alive, so that cut COWs and the snapshot keeps its
+    /// 520 rows. N=1 partition each phase.
+    #[test]
+    fn cut420_template_invalidation_restores_in_place() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open");
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        let handle = engine.lookup_table("trades").expect("lookup");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let base_ts = 1_767_225_600_000_000_000i64;
+        let append_rows = |from: i64, count: i64| {
+            handle
+                .append_columns_data(
+                    date,
+                    vec![
+                        crate::types::ColumnData::Timestamp(
+                            (0..count).map(|i| base_ts + from + i).collect(),
+                        ),
+                        crate::types::ColumnData::Long((0..count).map(|i| from + i).collect()),
+                    ],
+                    None,
+                )
+                .expect("append")
+        };
+        assert_eq!(append_rows(0, 520), 520);
+        handle.publish_visible(date, 520);
+        let storage = crate::partition::resolve_storage_dir(
+            &dir.path().join(date.to_string()).join("trades"),
+        );
+        let ts_path = storage.join("ts");
+        let ino = |p: &std::path::Path| std::fs::metadata(p).expect("meta").ino();
+        // Warm the cached template (pins every column cell).
+        for _ in 0..3 {
+            engine
+                .execute("SELECT count(*), sum(n) FROM trades")
+                .expect("warm query");
+        }
+        let ino_warm = ino(&ts_path);
+        // Rollback cut (txid-exempt, the A4 shape): cached template
+        // dropped pre-decision -> in-place, inode preserved.
+        assert_eq!(
+            handle
+                .truncate_partition_date_for_txid(date, 512, Some(1))
+                .expect("rollback cut"),
+            512
+        );
+        assert_eq!(
+            ino(&ts_path),
+            ino_warm,
+            "cached-template pins must not force COW after pre-cut invalidation (#464)"
+        );
+        assert_eq!(std::fs::metadata(&ts_path).expect("meta").len(), 4096);
+        // Regrow + warm again, then hold a live snapshot across the
+        // next rollback: its cells keep pins alive -> COW, snapshot
+        // still sees its 520 rows intact.
+        assert_eq!(append_rows(512, 8), 8);
+        handle.publish_visible(date, 520);
+        engine
+            .execute("SELECT count(*), sum(n) FROM trades")
+            .expect("warm query B");
+        let snap = handle.disk_snapshot(date).expect("live snapshot");
+        assert_eq!(
+            snap.partition.timestamp_column("ts").expect("ts").len(),
+            520
+        );
+        let ino_before_b = ino(&ts_path);
+        assert_eq!(
+            handle
+                .truncate_partition_date_for_txid(date, 512, Some(2))
+                .expect("rollback cut B"),
+            512
+        );
+        assert_ne!(
+            ino(&ts_path),
+            ino_before_b,
+            "a truly live snapshot must still force COW"
+        );
+        let pinned = snap.partition.timestamp_column("ts").expect("ts after cut");
+        assert_eq!(pinned.len(), 520, "live snapshot keeps its rows");
+        assert_eq!(pinned[519], base_ts + 519);
+        println!("cut420_template_invalidation_restores_in_place N=1 inplace_after_warm=True cow_with_live_reader=True");
     }
 
     /// Public write-path audit (A1 continuation): every catalog write
