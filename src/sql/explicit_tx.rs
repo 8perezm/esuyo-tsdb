@@ -4659,6 +4659,13 @@ mod tests {
         use std::sync::Arc as StdArc;
         use std::time::{Duration, Instant};
 
+        // #453: this test arms the process-global bg-seal pause hook,
+        // which parks the single bg-seal worker for up to 30 s. It must
+        // hold the same serial lock as every other pause/hold/gather
+        // hook test — without it, this park starves unrelated tests
+        // waiting on the worker (their shorter waits expire first).
+        let _ser = crate::bg_seal::serial366_lock();
+
         struct PauseGuard;
         impl Drop for PauseGuard {
             fn drop(&mut self) {
