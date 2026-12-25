@@ -146,9 +146,9 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 /// as strong as before — only the *cost* of proving coverage is
 /// bounded:
 ///
-/// * Phase A (forward header walk): reads 24-byte frame headers
-///   only (len + seq), seeking over bodies without reading or
-///   CRC-ing them, until a frame reaches `applied`; that single
+/// * Phase A (forward header walk): reads 33-byte frame headers
+///   only (len + seq + kind), seeking over bodies without reading
+///   or CRC-ing them, until a frame reaches `applied`; that single
 ///   candidate frame is then CRC+kind verified (bodies over the
 ///   cap fall through to Phase B). A torn/implausible/gap header
 ///   before `applied` stops the walk. The walk is budget-capped
@@ -156,6 +156,13 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 ///   frames falls through instead of paying per-frame syscalls
 ///   without bound — coverage proofs needing more degrade to
 ///   no-cut (main's legacy behavior), never to an unsafe cut.
+///   Frames are v3 (#405): a frame without the v3 flag is never
+///   trusted — `false` here means no boot cut, and the real WAL
+///   open then hard-errors on the pre-v3 frame. Earlier (sealed)
+///   segments are body-verified frame by frame (zero tail =
+///   clean end, exactly `scan_segment`'s sealed semantics), so a
+///   torn/bad-kind/CRC-corrupt sealed segment cannot prove
+///   coverage through its header tip (review-heal-397-2a F1).
 /// * Phase B (bounded tail search): probes backward from the
 ///   physical EOF in fixed chunks for the topmost non-zero chunk
 ///   (segments are presized with a zero tail past the logical
@@ -177,9 +184,13 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     // (a CRC-valid frame with an invalid kind byte stops the real
     // WAL tip — C10 shape).
     fn frame_body_valid(stored_crc: u32, body: &[u8]) -> bool {
-        body.len() >= 17
+        // v3 body: term(8) + leader(8) + seq(8) + kind(1) + payload;
+        // the kind byte also carries the v2/v3 flag bits — a frame
+        // without the v3 flag is pre-v3 and never trusted (#405).
+        body.len() >= 25
+            && body[24] & crate::repl::log::FRAME_VERSION_V3_FLAG != 0
             && crc32c(body) == stored_crc
-            && crate::repl::record::decode_payload(body[16], &body[17..]).is_ok()
+            && crate::repl::record::decode_payload(body[24], &body[25..]).is_ok()
     }
     enum Walk {
         /// Walked to a torn/EOF end; value is the last seq seen.
@@ -197,12 +208,25 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         /// validate (real tip stops below it).
         CandidateBad,
     }
-    // Header-only sequential walk of one segment from offset 0:
-    // 24-byte headers, bodies seeked over. `stop_at` (last segment
-    // only) ends the walk at the first frame reaching it, whose
-    // whole body is then CRC+kind verified (cap: larger candidates
-    // report `Budget` so the tail search below decides).
-    fn walk_headers(path: &Path, first_seq: u64, stop_at: Option<u64>, budget: &mut usize) -> Walk {
+    // Sequential walk of one segment from offset 0 over 33-byte v3
+    // headers (len + crc + term + leader + seq + kind), bodies
+    // seeked over. `stop_at` (last segment only) ends the walk at
+    // the first frame reaching it, whose whole body is then
+    // CRC+kind verified (cap: larger candidates report `Budget` so
+    // the tail search below decides). In sealed mode (earlier
+    // segments) EVERY frame body is CRC+kind verified and the walk
+    // must end at a clean EOF or an all-zero presized tail —
+    // exactly `scan_segment`'s sealed-segment semantics — so a
+    // torn/bad-kind/CRC-corrupt sealed segment yields `Bad`, never
+    // a header tip (review-heal-397-2a F1). A frame without the v3
+    // flag is `Bad` in both modes: pre-v3 is never trusted (#405).
+    fn walk_headers(
+        path: &Path,
+        first_seq: u64,
+        stop_at: Option<u64>,
+        sealed: bool,
+        budget: &mut usize,
+    ) -> Walk {
         use std::io::{Read, Seek, SeekFrom};
         let Ok(mut file) = std::fs::File::open(path) else {
             return Walk::Bad;
@@ -213,6 +237,39 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         if file_len == 0 {
             return Walk::Empty;
         }
+        // Sealed-mode clean end at `off`: everything from there to
+        // EOF is the presized zero tail (scan_segment's zero_tail).
+        fn zero_tail_from(file: &mut std::fs::File, from: u64, file_len: u64) -> bool {
+            use std::io::{Read, Seek, SeekFrom};
+            if file.seek(SeekFrom::Start(from)).is_err() {
+                return false;
+            }
+            let mut left = file_len - from;
+            let mut buf = [0u8; 65536];
+            while left > 0 {
+                let want = left.min(buf.len() as u64) as usize;
+                if file.read_exact(&mut buf[..want]).is_err() {
+                    return false;
+                }
+                if buf[..want].iter().any(|&b| b != 0) {
+                    return false;
+                }
+                left -= want as u64;
+            }
+            true
+        }
+        let torn_end = |file: &mut std::fs::File, off: u64, tip: Option<u64>| -> Walk {
+            if sealed && zero_tail_from(file, off, file_len) {
+                return match tip {
+                    Some(t) => Walk::Tip(t),
+                    None => Walk::Empty,
+                };
+            }
+            match tip {
+                Some(t) if !sealed => Walk::Tip(t),
+                _ => Walk::Bad,
+            }
+        };
         let mut off: u64 = 0;
         let mut expected: u64 = first_seq;
         let mut tip: Option<u64> = None;
@@ -221,43 +278,51 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
                 return Walk::Budget;
             }
             *budget -= 1;
-            let mut header = [0u8; 24];
-            if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
+            if off == file_len {
                 return match tip {
                     Some(t) => Walk::Tip(t),
-                    None => Walk::Bad,
+                    None => Walk::Empty,
                 };
+            }
+            let mut header = [0u8; 33];
+            if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
+                return torn_end(&mut file, off, tip);
             }
             let len = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4])) as usize;
-            if !(21..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
-                return match tip {
-                    Some(t) => Walk::Tip(t),
-                    None => Walk::Bad,
-                };
+            if !(29..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
+                return torn_end(&mut file, off, tip);
             }
-            let seq = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+            if header[32] & crate::repl::log::FRAME_VERSION_V3_FLAG == 0 {
+                return Walk::Bad;
+            }
+            let seq = u64::from_le_bytes(header[24..32].try_into().unwrap_or([0; 8]));
             if seq != expected {
                 return Walk::Bad;
             }
-            tip = Some(seq);
-            if let Some(want) = stop_at {
-                if seq >= want {
-                    if len > CANDIDATE_CRC_CAP {
-                        return Walk::Budget;
-                    }
-                    let mut body = vec![0u8; len - 4];
-                    body[..16].copy_from_slice(&header[8..24]);
-                    if file.read_exact(&mut body[16..]).is_err() {
-                        return Walk::Bad;
-                    }
-                    let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
-                    return if frame_body_valid(crc_stored, &body) {
+            let is_candidate = stop_at.is_some_and(|want| seq >= want);
+            if sealed || is_candidate {
+                if len > CANDIDATE_CRC_CAP {
+                    return Walk::Budget;
+                }
+                let mut body = vec![0u8; len - 4];
+                body[..25].copy_from_slice(&header[8..33]);
+                if file.read_exact(&mut body[25..]).is_err() {
+                    return Walk::Bad;
+                }
+                let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
+                let valid = frame_body_valid(crc_stored, &body);
+                if is_candidate && !sealed {
+                    return if valid {
                         Walk::CandidateOk
                     } else {
                         Walk::CandidateBad
                     };
                 }
+                if !valid {
+                    return Walk::Bad;
+                }
             }
+            tip = Some(seq);
             expected += 1;
             off += 4 + len as u64;
         }
@@ -300,7 +365,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     let mut prev_tip: Option<u64> = None;
     for seg in &segments[..segments.len() - 1] {
         let first = seg_first(seg);
-        match walk_headers(seg, first, None, &mut budget) {
+        match walk_headers(seg, first, None, true, &mut budget) {
             Walk::Empty => {
                 if let Some(t) = prev_tip {
                     if t + 1 != first {
@@ -332,7 +397,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     // exhaustion (many tiny frames, or a >cap candidate frame)
     // falls through to the bounded tail search (the only arm
     // that reaches past this match).
-    match walk_headers(last_seg, last_first, Some(applied_seq), &mut budget) {
+    match walk_headers(last_seg, last_first, Some(applied_seq), false, &mut budget) {
         Walk::CandidateOk => return true,
         Walk::CandidateBad | Walk::Bad => return false,
         // Empty active segment: the tip is the verified previous
@@ -355,10 +420,11 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
-    if file_len < 25 {
+    // v3 wire minimum: len+crc+term+leader+seq+kind = 33 bytes.
+    if file_len < 33 {
         return false;
     }
-    let max_seq = last_first.saturating_add(file_len / 25 + 1);
+    let max_seq = last_first.saturating_add(file_len / 33 + 1);
     use std::io::{Read, Seek, SeekFrom};
     // Probe backward for the topmost non-zero chunk.
     let mut probe_end = file_len;
@@ -385,7 +451,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     let window_start = chunk_start.saturating_sub(TAIL_SLACK);
     let window_end = (chunk_end + TAIL_SLACK).min(file_len);
     let window_len = (window_end - window_start) as usize;
-    if window_len < 25 {
+    if window_len < 33 {
         return false;
     }
     let mut window = vec![0u8; window_len];
@@ -395,18 +461,24 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     // CRC+kind-valid frame at `off` in the window: (seq, end offset).
     // Cheap filters first (len, seq range), CRC last.
     let valid_frame = |off: usize| -> Option<(u64, usize)> {
-        if window.len() - off < 25 {
+        if window.len() - off < 33 {
             return None;
         }
         let len = u32::from_le_bytes(window[off..off + 4].try_into().ok()?) as usize;
-        if !(21..=512 * 1024 * 1024).contains(&len) {
+        if !(29..=512 * 1024 * 1024).contains(&len) {
             return None;
         }
         let end = off + 4 + len;
         if end > window.len() {
             return None;
         }
-        let seq = u64::from_le_bytes(window[off + 16..off + 24].try_into().ok()?);
+        // v3 flag first: a CRC-valid pre-v3 frame forged to carry
+        // a plausible seq at the v3 offset must not count as
+        // coverage (its CRC is checked only after this gate).
+        if window[off + 32] & crate::repl::log::FRAME_VERSION_V3_FLAG == 0 {
+            return None;
+        }
+        let seq = u64::from_le_bytes(window[off + 24..off + 32].try_into().ok()?);
         if !(last_first..=max_seq).contains(&seq) {
             return None;
         }
@@ -416,7 +488,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         }
         Some((seq, end))
     };
-    let mut off = window.len() - 25;
+    let mut off = window.len() - 33;
     loop {
         if let Some((seq, _)) = valid_frame(off) {
             if seq >= applied_seq {
@@ -1235,7 +1307,10 @@ mod tests {
         std::fs::create_dir_all(part_root.join("gen-000003")).expect("mkdir gen3");
         std::fs::write(
             part_root.join(".schema"),
-            "ESUYO-FORMAT-9-REQUIRES-V9-OR-NEWER\n#table 7\n#version 1\npx:float#1\n",
+            format!(
+                "{}\n#table 7\n#version 1\npx:float#1\n",
+                crate::types::disk_format_marker_line()
+            ),
         )
         .expect("write schema");
         let manifest = crate::manifest::PartitionManifest {
@@ -1425,14 +1500,16 @@ mod tests {
             "zero watermark vacuously covered"
         );
         assert!(!wal_covers_applied(dir.path(), 5), "no segments yet");
-        // Valid NOOP frames (kind 1, empty payload) — the shape the
-        // real WAL writes; the predicate now kind-validates frames
-        // (#450 C10), so invalid-kind fixtures would prove nothing.
+        // Valid v3 NOOP frames (kind 1 with v2+v3 flags, empty
+        // payload) — the shape the real WAL writes; the predicate
+        // kind-validates frames (#450 C10), so invalid-kind fixtures
+        // would prove nothing.
         let frame = |seq: u64| -> Vec<u8> {
             let mut body = Vec::new();
             body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader
             body.extend_from_slice(&seq.to_le_bytes());
-            body.push(crate::repl::record::KIND_NOOP);
+            body.push(crate::repl::record::KIND_NOOP | 0xC0);
             let mut out = Vec::new();
             out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
             out.extend_from_slice(&crc32c(&body).to_le_bytes());
@@ -1448,6 +1525,12 @@ mod tests {
         assert!(wal_covers_applied(dir.path(), 6), "valid frame 6 reaches");
         assert!(!wal_covers_applied(dir.path(), 7), "stops at torn frame");
         // A later empty segment: contiguity bounds the tip at 6.
+        // The earlier segment is clean (frames 5,6 only) for this
+        // control — with the torn tail above it would be a torn
+        // SEALED segment, which `Wal::open` refuses (F1 below).
+        let mut clean = frame(5);
+        clean.extend_from_slice(&frame(6));
+        std::fs::write(wal.join("00000000000000000005.seg"), &clean).expect("rewrite clean seg");
         std::fs::write(wal.join("00000000000000000007.seg"), b"").expect("write empty seg");
         assert!(
             wal_covers_applied(dir.path(), 6),
@@ -1456,6 +1539,13 @@ mod tests {
         assert!(
             !wal_covers_applied(dir.path(), 7),
             "empty seg: tip == 6 < 7"
+        );
+        // F1: torn tail in the now-sealed earlier segment — the
+        // real WAL open refuses it, so it proves nothing.
+        std::fs::write(wal.join("00000000000000000005.seg"), &bytes).expect("rewrite torn seg");
+        assert!(
+            !wal_covers_applied(dir.path(), 6),
+            "empty seg: torn sealed predecessor proves nothing (F1)"
         );
         // No wal dir at all.
         let bare = tempfile::tempdir().expect("tempdir");
@@ -1505,6 +1595,7 @@ mod tests {
         fn frame(seq: u64, kind: u8, payload: &[u8]) -> Vec<u8> {
             let mut body = Vec::new();
             body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader (v3)
             body.extend_from_slice(&seq.to_le_bytes());
             body.push(kind);
             body.extend_from_slice(payload);
@@ -1515,11 +1606,11 @@ mod tests {
             out
         }
         fn noop(seq: u64) -> Vec<u8> {
-            frame(seq, crate::repl::record::KIND_NOOP, &[])
+            frame(seq, crate::repl::record::KIND_NOOP | 0xC0, &[])
         }
         fn bad_kind(seq: u64) -> Vec<u8> {
-            // CRC-valid body, invalid kind byte 0.
-            frame(seq, 0, &[9])
+            // CRC-valid v3 body, kind bits 0 (invalid kind).
+            frame(seq, 0xC0, &[9])
         }
         fn seg_name(first: u64) -> String {
             format!("{first:020}.seg")
@@ -1620,6 +1711,157 @@ mod tests {
                 "C13: stale frames past a torn+zero barrier must not count"
             );
         }
+        // F1 (review-heal-397-2a residual on #450): a torn,
+        // bad-kind, or CRC-corrupt EARLIER (sealed) segment must
+        // not prove coverage via its header tip — the real
+        // `Wal::open` refuses a sealed segment that is not a clean
+        // sequence of valid frames (zero tail allowed).
+        // Torn earlier segment.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut b1 = noop(1);
+            b1.extend_from_slice(&noop(2));
+            b1.extend_from_slice(&[0xFFu8; 8]);
+            std::fs::write(wal.join(seg_name(1)), &b1).expect("write seg1");
+            let mut b3 = noop(3);
+            b3.extend_from_slice(&noop(4));
+            std::fs::write(wal.join(seg_name(3)), &b3).expect("write seg3");
+            assert!(
+                !wal_covers_applied(dir.path(), 4),
+                "F1: torn sealed segment must not prove coverage"
+            );
+            assert!(
+                !wal_covers_applied(dir.path(), 2),
+                "F1: torn sealed segment proves nothing"
+            );
+        }
+        // Bad-kind frame inside an earlier segment.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut b1 = noop(1);
+            b1.extend_from_slice(&bad_kind(2));
+            std::fs::write(wal.join(seg_name(1)), &b1).expect("write seg1");
+            std::fs::write(wal.join(seg_name(3)), noop(3)).expect("write seg3");
+            assert!(
+                !wal_covers_applied(dir.path(), 3),
+                "F1: bad-kind sealed frame must not prove coverage"
+            );
+        }
+        // CRC-corrupt frame inside an earlier segment (header
+        // fields intact, body byte flipped).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut corrupt2 = noop(2);
+            corrupt2[8] ^= 0xFF; // first body byte (term): CRC breaks
+            let mut b1 = noop(1);
+            b1.extend_from_slice(&corrupt2);
+            std::fs::write(wal.join(seg_name(1)), &b1).expect("write seg1");
+            std::fs::write(wal.join(seg_name(3)), noop(3)).expect("write seg3");
+            assert!(
+                !wal_covers_applied(dir.path(), 3),
+                "F1: CRC-corrupt sealed frame must not prove coverage"
+            );
+        }
+    }
+
+    /// Frame v3 gate (#405, #451 class): a CRC-valid pre-v3 frame
+    /// must never count as boot coverage — in the Phase A walk
+    /// (long form, `len >= 29`, flag clear) nor in the Phase B
+    /// tail search (a frame forged so the v3 seq offset carries
+    /// the wanted seq). `false` is the safe answer: no boot cut,
+    /// and the real WAL open hard-errors on the pre-v3 frame.
+    #[test]
+    fn wal_covers_applied_refuses_pre_v3_frames() {
+        let frame_v3 = |seq: u64| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(0xC1); // KIND_NOOP with v2+v3 flags (empty NOOP payload)
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // CRC-valid LONG pre-v3 (v2) frame: term + seq + kind|0x80
+        // + 12 payload bytes, so `len` = 33 - 4 = 29+ passes the
+        // length gate and only the flag gate can refuse it. The
+        // byte at wire offset 32 is payload[7] = 0 (flag clear).
+        let frame_v2_long = |seq: u64| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(0x80); // kind with v2 flag only
+            body.extend_from_slice(&[0u8; 12]);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // Phase A: single pre-v3 long frame at seq 5.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = dir.path().join("wal");
+        std::fs::create_dir_all(&wal).expect("mkdir wal");
+        std::fs::write(wal.join("00000000000000000005.seg"), frame_v2_long(5))
+            .expect("write v2 seg");
+        assert!(
+            !wal_covers_applied(dir.path(), 5),
+            "CRC-valid pre-v3 long frame is not coverage (phase A)"
+        );
+        // Positive control: the same slot with a v3 frame covers.
+        std::fs::write(wal.join("00000000000000000005.seg"), frame_v3(5)).expect("rewrite v3 seg");
+        assert!(
+            wal_covers_applied(dir.path(), 5),
+            "v3 frame at seq 5 covers (phase A control)"
+        );
+        // Phase B: exhaust the 8192-frame walk budget with v3
+        // frames 1..=8192, then a forged long frame at seq 8193:
+        // the v3 seq offset (wire 24..32) reads 8193, the CRC is
+        // valid, `len` is in range and the predecessor chain links
+        // — everything Phase B checks EXCEPT the v3 flag on the
+        // kind byte at wire offset 32 (0x80: v2 flag only).
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let wal2 = dir2.path().join("wal");
+        std::fs::create_dir_all(&wal2).expect("mkdir wal2");
+        let mut many = Vec::new();
+        for seq in 1..=8192u64 {
+            many.extend_from_slice(&frame_v3(seq));
+        }
+        let forged = {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader slot
+            body.extend_from_slice(&8193u64.to_le_bytes()); // seq at v3 offset
+            body.push(0x80); // kind, v2 flag only (v3 flag clear)
+            body.extend_from_slice(&[0u8; 4]);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // Sanity on the forgery shape: v3 seq offset reads 8193,
+        // wire offset 32 (the v3 flag byte position) is clear.
+        assert_eq!(
+            u64::from_le_bytes(forged[24..32].try_into().expect("seq bytes")),
+            8193
+        );
+        assert_eq!(forged[32] & 0x40, 0, "forged frame lacks the v3 flag");
+        many.extend_from_slice(&forged);
+        std::fs::write(wal2.join("00000000000000000001.seg"), &many).expect("write forged seg");
+        assert!(
+            !wal_covers_applied(dir2.path(), 8193),
+            "CRC-valid pre-v3 frame forged at the v3 seq offset is not coverage (phase B)"
+        );
+        assert!(
+            wal_covers_applied(dir2.path(), 8192),
+            "v3 tip at 8192 still covers (phase B control)"
+        );
     }
 
     /// §5.2 step 6: the WAL-scan definition of `certified_global`
