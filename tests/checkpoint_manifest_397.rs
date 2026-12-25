@@ -236,3 +236,152 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
     );
     eprintln!("checkpoint_manifest_397 cases examined: N=3 (certify, advance, refuse-on-flip)");
 }
+
+/// Sorted debug rendering of every row of `table` (self-oracle for
+/// reopen-exactness: captured before the restart, compared after).
+fn rows_of(engine: &Engine, table: &str) -> Vec<String> {
+    match engine.execute(&format!("SELECT * FROM {table}")) {
+        Ok(esuyo_tsdb::QueryResult::Rows(rs)) => {
+            let mut rows: Vec<String> = rs.rows().iter().map(|r| format!("{r:?}")).collect();
+            rows.sort();
+            rows
+        }
+        other => panic!("SELECT * FROM {table} unexpected: {other:?}"),
+    }
+}
+
+/// #397 Step 2a remainder: positional DELETE/UPDATE commits must
+/// NOT checkpoint synchronously (the O(tree) walk measured
+/// 273/535/1064 ms at 1.1/2.2/4.3 GB), and the deferred state must
+/// still reopen byte-exact — plain delete redo, update redo, and
+/// delete-then-seal (the kept vacuum-risk synchronous checkpoint).
+/// Negative control: on the pre-fix tree the delete/update DOES
+/// advance `persisted_synced_seq` (and writes a manifest) before
+/// returning, so the deferral assertions fail there for exactly
+/// the reason this change exists.
+#[test]
+fn positional_commits_defer_checkpoint_and_reopen_exact_397_2a() {
+    // Case 1: plain DELETE defers; reopen replays/redoes exact.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open(&root);
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11T10:00:00','AAA',1.5), \
+                 ('2026-12-11T10:01:00','BBB',2.5), \
+                 ('2026-12-11T10:02:00','CCC',3.5)",
+            )
+            .expect("insert 3");
+        let synced_before = state.persisted_synced_seq();
+        engine
+            .execute("DELETE FROM trades WHERE px = 2.5")
+            .expect("delete");
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "DELETE must not synchronously checkpoint (synced advanced \
+             past the delete: {} -> {})",
+            synced_before,
+            state.persisted_synced_seq()
+        );
+        assert!(
+            !root.join("2026.12.11/trades/.manifest").exists(),
+            "no manifest may be certified by the DELETE itself"
+        );
+        let want = rows_of(&engine, "trades");
+        assert_eq!(want.len(), 2, "one row deleted live: {want:?}");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open(&root);
+        assert_eq!(
+            rows_of(&engine, "trades"),
+            want,
+            "reopen after deferred DELETE must be exact"
+        );
+    }
+
+    // Case 2: UPDATE defers the same way; reopen exact.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open(&root);
+        engine
+            .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO trades VALUES \
+                 ('2026-12-11T10:00:00','AAA',1.5), \
+                 ('2026-12-11T10:01:00','BBB',2.5)",
+            )
+            .expect("insert 2");
+        let synced_before = state.persisted_synced_seq();
+        engine
+            .execute("UPDATE trades SET px = 9.9 WHERE px = 1.5")
+            .expect("update");
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "UPDATE must not synchronously checkpoint"
+        );
+        let want = rows_of(&engine, "trades");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open(&root);
+        assert_eq!(
+            rows_of(&engine, "trades"),
+            want,
+            "reopen after deferred UPDATE must be exact"
+        );
+    }
+
+    // Case 3: DELETE then SEAL on a clustered table. The seal is
+    // the vacuum-risk point: its apply still checkpoints
+    // synchronously before the publish can vacuum tombstones, so
+    // the reopened (possibly vacuumed) tree is exact.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open(&root);
+        engine
+            .execute(
+                "CREATE TABLE ct (ts TIMESTAMP, sym SYMBOL, px DOUBLE) \
+                 CLUSTER BY (sym)",
+            )
+            .expect("create clustered");
+        engine
+            .execute(
+                "INSERT INTO ct VALUES \
+                 ('2026-12-11T10:00:00','AAA',1.5), \
+                 ('2026-12-11T10:01:00','BBB',2.5), \
+                 ('2026-12-11T10:02:00','AAA',3.5)",
+            )
+            .expect("insert 3");
+        engine
+            .execute("DELETE FROM ct WHERE px = 2.5")
+            .expect("delete");
+        engine
+            .execute("SEAL TABLE ct FOR DATE '2026-12-11'")
+            .expect("seal after deferred delete");
+        let want = rows_of(&engine, "ct");
+        assert_eq!(want.len(), 2, "sealed rows after delete: {want:?}");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open(&root);
+        assert_eq!(
+            rows_of(&engine, "ct"),
+            want,
+            "reopen after deferred DELETE + SEAL must be exact"
+        );
+    }
+
+    eprintln!(
+        "positional_commits_defer_checkpoint_397_2a cases examined: \
+         N=3 (delete defer+reopen, update defer+reopen, delete+seal+reopen)"
+    );
+}

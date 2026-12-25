@@ -2583,7 +2583,19 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         // Entries between the clamped report and the committed
         // index are re-delivered by Openraft and re-land
         // positionally (`is_on_disk` uses the synced replay floor).
-        let synced = self.state.persisted_synced_seq();
+        // #397 Step 2a remainder (§5.2 step 6): the startup-derived
+        // manifest floor (`certified_floor`, computed in
+        // `load_replay_scope` from the live partitions' fsynced
+        // manifest renames) is the same kind of proof as `synced`
+        // and covers the window where certification landed but
+        // `mark_synced_to` did not. `max` keeps the watermark path
+        // byte-identical whenever it is ahead; the derived floor
+        // is reset by every wholesale tree replacement, so it can
+        // never name the discarded tree's positions.
+        let synced = self
+            .state
+            .persisted_synced_seq()
+            .max(self.state.certified_floor());
         let coverage_seq = purged_log_id_of(&self.state, &meta)?
             .map(|l| l.index.saturating_add(1))
             .unwrap_or(0);
