@@ -335,6 +335,16 @@ fn signals_for(engine_root: &Path, targets: &[(String, Date)]) -> Vec<DoneSignal
 /// date)` partitions has settled (published or failed), including
 /// jobs scheduled while waiting. Mirrors
 /// `bg_vacuum::wait_partitions_settled`.
+/// Non-blocking snapshot (#404 F2): whether any compress job for
+/// `targets` is in flight right now. The explicit-SEAL/VACUUM
+/// leader paths use this under the write gate as part of their
+/// recheck guard (any in-flight layout job means "drop the gate,
+/// settle gate-free, recapture") instead of waiting for a build
+/// while holding the gate.
+pub(crate) fn any_inflight(root: &Path, targets: &[(String, Date)]) -> bool {
+    !signals_for(root, targets).is_empty()
+}
+
 pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
     loop {
         let signals = signals_for(root, targets);

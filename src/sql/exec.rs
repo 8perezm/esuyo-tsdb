@@ -2124,6 +2124,86 @@ fn partitions_with_rows(
     Ok(count)
 }
 
+/// One partition's seal fence capture (#404 F2): the physical row
+/// count and next layout epoch the `SealPartition` record will
+/// fence on. Captured gate-free by the explicit-SEAL path and
+/// rechecked under the gate before logging (see `repl_seal`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SealCapture {
+    date: crate::types::Date,
+    target_rows: u64,
+    expected_epoch: u64,
+}
+
+/// Capture seal fences for `dates` with NO settle wait (the caller
+/// owns settling). Reads only the cached physical row count and
+/// the stored layout epoch.
+fn capture_seal_entries(
+    handle: &TableHandle,
+    dates: &[crate::types::Date],
+) -> Result<Vec<SealCapture>> {
+    let mut out = Vec::with_capacity(dates.len());
+    for d in dates {
+        out.push(SealCapture {
+            date: *d,
+            target_rows: handle.physical_row_count_for_date(*d)? as u64,
+            expected_epoch: handle.current_layout_desc_for_date(*d)?.epoch + 1,
+        });
+    }
+    Ok(out)
+}
+
+fn seal_entries_from_captures(
+    table_name: &str,
+    captures: &[SealCapture],
+) -> Vec<crate::repl::RecordKind> {
+    captures
+        .iter()
+        .map(|c| crate::repl::RecordKind::SealPartition {
+            table: table_name.to_string(),
+            date: c.date,
+            target_rows: Some(c.target_rows),
+            expected_epoch: Some(c.expected_epoch),
+        })
+        .collect()
+}
+
+/// Settle every in-flight layout job (seal/vacuum/compress) for
+/// `(table, dates)` WITHOUT holding the write gate/barrier or the
+/// repl write lock (#404 F2). Explicit SEAL/VACUUM statements call
+/// this gate-free before capturing their log fences, so INSERTs
+/// keep flowing while a previous partition build finishes; the
+/// under-gate recheck (plus the non-blocking `any_layout_inflight`
+/// guard) then proves no publish can land between the recheck and
+/// the log write. Must be called holding no commit/layout guard a
+/// publish needs.
+fn settle_layout_partitions(
+    engine: &crate::Engine,
+    table_name: &str,
+    dates: &[crate::types::Date],
+) {
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_seal::wait_partitions_settled(root, &targets);
+        crate::bg_vacuum::wait_partitions_settled(root, &targets);
+        crate::bg_compress::wait_partitions_settled(root, &targets);
+    }
+}
+
+/// Non-blocking snapshot: is any layout job (seal/vacuum/compress)
+/// for these partitions in flight right now? Called under the gate
+/// only to decide "log now" vs "drop the gate, settle gate-free,
+/// recapture" (#404 F2) — never to wait.
+fn any_layout_inflight(engine: &crate::Engine, targets: &[(String, crate::types::Date)]) -> bool {
+    let Some(root) = engine.root() else {
+        return false;
+    };
+    crate::bg_seal::any_inflight(root, targets)
+        || crate::bg_vacuum::any_inflight(root, targets)
+        || crate::bg_compress::any_inflight(root, targets)
+}
+
 /// Build the `SealPartition` records for `dates`, fencing each with
 /// the physical row count and the next layout epoch observed on
 /// this (leader) node. Callers hold the pipeline barrier + repl
@@ -2137,6 +2217,12 @@ fn partitions_with_rows(
 /// rows and publishes exactly `expected_epoch`, even when its
 /// on-disk files already contain later tail rows (restart replay
 /// past an uncheckpointed publish).
+///
+/// The auto-seal paths (preflight/post-append) keep this form.
+/// The explicit `SEAL TABLE` path (`repl_seal`) captures gate-free
+/// via `capture_seal_entries` + `settle_layout_partitions` and
+/// rechecks under the gate (#404 F2), so it never waits for a
+/// build while holding the gate.
 fn seal_entries(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -2148,24 +2234,23 @@ fn seal_entries(
             dates.iter().map(|d| (table_name.to_string(), *d)).collect();
         crate::bg_seal::wait_partitions_settled(root, &targets);
     }
-    let mut out = Vec::with_capacity(dates.len());
-    for d in dates {
-        let target_rows = handle.physical_row_count_for_date(*d)? as u64;
-        let expected_epoch = handle.current_layout_desc_for_date(*d)?.epoch + 1;
-        out.push(crate::repl::RecordKind::SealPartition {
-            table: table_name.to_string(),
-            date: *d,
-            target_rows: Some(target_rows),
-            expected_epoch: Some(expected_epoch),
-        });
-    }
-    Ok(out)
+    let captures = capture_seal_entries(handle, dates)?;
+    Ok(seal_entries_from_captures(table_name, &captures))
 }
 
 /// Replicated `SEAL TABLE` (Phase 7a): one `SealPartition` log entry
-/// per date, applied synchronously (and therefore deterministically)
-/// on every node. Sealing rewrites a partition, so applying is
-/// heavier than an append — documented in `docs/CLUSTERING.md`.
+/// per date, applied deterministically on every node (background
+/// build per node). #404 F2: this statement never waits for a
+/// build while holding the write gate/barrier or repl write lock.
+/// Each attempt (1) settles prior layout jobs and captures the
+/// seal fences gate-free, then (2) under the gate/barrier drains
+/// apply, validates sealability, and rechecks that the captured
+/// rows/epoch still hold exactly and no layout job for these
+/// partitions is in flight; a mismatch drops the gate and retries
+/// the whole capture (bounded, then a loud retryable
+/// `SchemaChanged`). After logging, the gate is dropped before
+/// waiting for this statement's own bg publishes, so leader
+/// INSERTs flow during the seal build.
 fn repl_seal(
     engine: &crate::Engine,
     table: &str,
@@ -2186,57 +2271,109 @@ fn repl_seal(
     }
     let tname = handle.name().to_string();
     let dates = dates_with_physical_rows(&handle, seal_dates(engine, table, date)?)?;
-    #[cfg(feature = "server")]
-    if let Some(rt) = engine.raft_runtime() {
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-        // Validate BEFORE proposing (under the gate, against the
-        // post-barrier catalog): every date must be sealable —
-        // table CLUSTER BY, or a disk partition's own persisted
-        // cluster line — exactly what apply will require. An invalid
-        // seal must never reach the log (it would wedge replay).
-        let handle = engine.lookup_table(table)?;
-        for d in &dates {
-            handle.validate_sealable(*d)?;
-        }
-        if dates.is_empty() {
-            return Ok(QueryResult::Command {
-                tag: "SEAL TABLE".to_string(),
-                rows_affected: 0,
-            });
-        }
-        check_token(cancel)?;
-        let sealed = partitions_with_rows(engine, table, &dates)?;
-        rt.propose_blocking(seal_entries(engine, &handle, &tname, &dates)?)?;
-        wait_bg_seals(engine, &tname, &dates)?;
-        return Ok(QueryResult::Command {
-            tag: "SEAL TABLE".to_string(),
-            rows_affected: sealed,
-        });
-    }
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
     if dates.is_empty() {
         return Ok(QueryResult::Command {
             tag: "SEAL TABLE".to_string(),
             rows_affected: 0,
         });
     }
-    // Validate BEFORE logging (same rule as the Raft path above, and
-    // under the write lock so the catalog cannot change under us).
-    let handle = engine.lookup_table(table)?;
-    for d in &dates {
-        handle.validate_sealable(*d)?;
+    let capture_changed = || {
+        Error::SchemaChanged(format!(
+            "table {tname:?} layout changed during SEAL TABLE; retry SEAL TABLE"
+        ))
+    };
+    // Gate-free capture: settle prior builds first (INSERTs flow
+    // meanwhile), then snapshot rows/epoch per date.
+    let capture = |engine: &crate::Engine| -> Result<Vec<SealCapture>> {
+        settle_layout_partitions(engine, &tname, &dates);
+        let handle = engine.lookup_table(table)?;
+        capture_seal_entries(&handle, &dates)
+    };
+    #[cfg(feature = "server")]
+    if let Some(rt) = engine.raft_runtime() {
+        for _attempt in 0..3 {
+            check_token(cancel)?;
+            let captures = capture(engine)?;
+            let mut sealed: Option<u64> = None;
+            {
+                let _gate = rt.lock_write_gate();
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                // Validate BEFORE proposing (under the gate, against
+                // the post-barrier catalog): every date must be
+                // sealable — table CLUSTER BY, or a disk partition's
+                // own persisted cluster line — exactly what apply
+                // will require. An invalid seal must never reach
+                // the log (it would wedge replay).
+                let handle = engine.lookup_table(table)?;
+                for d in &dates {
+                    handle.validate_sealable(*d)?;
+                }
+                // Recheck (no waiting): captured fences must still
+                // hold exactly and no layout job may be in flight
+                // for these partitions (a publish landing after
+                // this point would move epoch/rows under the
+                // fenced values; with apply drained and the gate
+                // held, no new job can start meanwhile).
+                let targets: Vec<(String, crate::types::Date)> =
+                    dates.iter().map(|d| (tname.clone(), *d)).collect();
+                if !any_layout_inflight(engine, &targets)
+                    && capture_seal_entries(&handle, &dates)? == captures
+                {
+                    check_token(cancel)?;
+                    sealed = Some(partitions_with_rows(engine, table, &dates)?);
+                    rt.propose_blocking(seal_entries_from_captures(&tname, &captures))?;
+                }
+            }
+            if let Some(sealed) = sealed {
+                // Gate released: wait unlocked for the bg publishes
+                // this statement's records scheduled.
+                wait_bg_seals(engine, &tname, &dates)?;
+                return Ok(QueryResult::Command {
+                    tag: "SEAL TABLE".to_string(),
+                    rows_affected: sealed,
+                });
+            }
+        }
+        return Err(capture_changed());
     }
-    let sealed = partitions_with_rows(engine, table, &dates)?;
-    let rec = engine.log_and_apply_batch_locked(seal_entries(engine, &handle, &tname, &dates)?)?;
-    engine.wait_ack_mode(rec.seq)?;
-    wait_bg_seals(engine, &tname, &dates)?;
-    Ok(QueryResult::Command {
-        tag: "SEAL TABLE".to_string(),
-        rows_affected: sealed,
-    })
+    for _attempt in 0..3 {
+        check_token(cancel)?;
+        let captures = capture(engine)?;
+        let mut sealed: Option<u64> = None;
+        {
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            // Validate BEFORE logging (same rule as the Raft path
+            // above, and under the write lock so the catalog cannot
+            // change under us).
+            let handle = engine.lookup_table(table)?;
+            for d in &dates {
+                handle.validate_sealable(*d)?;
+            }
+            let targets: Vec<(String, crate::types::Date)> =
+                dates.iter().map(|d| (tname.clone(), *d)).collect();
+            if !any_layout_inflight(engine, &targets)
+                && capture_seal_entries(&handle, &dates)? == captures
+            {
+                check_token(cancel)?;
+                sealed = Some(partitions_with_rows(engine, table, &dates)?);
+                let rec = engine
+                    .log_and_apply_batch_locked(seal_entries_from_captures(&tname, &captures))?;
+                engine.wait_ack_mode(rec.seq)?;
+            }
+        }
+        if let Some(sealed) = sealed {
+            // Locks released: wait unlocked for the bg publishes.
+            wait_bg_seals(engine, &tname, &dates)?;
+            return Ok(QueryResult::Command {
+                tag: "SEAL TABLE".to_string(),
+                rows_affected: sealed,
+            });
+        }
+    }
+    Err(capture_changed())
 }
 
 /// Leader-side auto-seal preflight (DELETE design §8.4.3 rule 2).
@@ -3437,21 +3574,39 @@ fn publish_vacuum_stats(engine: &crate::Engine, tables: &[String], date: Option<
     }
 }
 
-/// Leader-side `VacuumPartition` entries: source layout + overlay
-/// identities per reclaimable partition (#404 F1: no predicted
-/// post-state; the fence is captured after the execute/repl
-/// barriers settled pending layout events).
-fn vacuum_entries(
+/// One partition's vacuum fence capture (#404 F2): source layout
+/// and overlay identities for one reclaimable partition. Captured
+/// gate-free by `repl_vacuum` and rechecked under the gate before
+/// logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VacuumCapture {
+    table: String,
+    date: Date,
+    fence: crate::vacuum::VacuumRecordFence,
+}
+
+/// Capture vacuum fences for every reclaimable target partition
+/// (#404 F1: no predicted post-state). With `settle`, first waits
+/// (gate-free — the caller holds no gate/barrier/lock) for every
+/// in-flight seal/vacuum/compress publish under the engine root to
+/// land, so the fences name published layouts; without `settle`
+/// (the under-gate recheck) it only reads current state. The
+/// flush per partition is `prepare_vacuum_date`, as before.
+fn capture_vacuums(
     engine: &crate::Engine,
     tables: &[String],
     date: Option<Date>,
-) -> Result<Vec<crate::repl::RecordKind>> {
-    if let Some(root) = engine.root() {
-        crate::bg_seal::wait_all_settled(root);
-        crate::bg_vacuum::wait_all_settled(root);
+    settle: bool,
+) -> Result<Vec<VacuumCapture>> {
+    if settle {
+        if let Some(root) = engine.root() {
+            crate::bg_seal::wait_all_settled(root);
+            crate::bg_vacuum::wait_all_settled(root);
+            crate::bg_compress::wait_all_settled(root);
+        }
     }
     let targets = vacuum_targets(engine, tables, date)?;
-    let mut entries = Vec::new();
+    let mut captures = Vec::new();
     for (handle, dates) in &targets {
         if handle.is_in_memory() {
             continue;
@@ -3469,27 +3624,47 @@ fn vacuum_entries(
             let Some(fence) = handle.vacuum_record_fence_for_date(*d)? else {
                 continue; // nothing reclaimable: log nothing
             };
-            entries.push(crate::repl::RecordKind::VacuumPartition {
+            captures.push(VacuumCapture {
                 table: tname.clone(),
                 date: *d,
-                source_desc: fence.source_desc,
-                deleted_txid: fence.deleted_txid,
-                deleted_count: fence.deleted_count,
-                updated_txid: fence.updated_txid,
-                deleted_crc32c: fence.deleted_crc32c,
-                updated_crc32c: fence.updated_crc32c,
-                post_body_rows: fence.post_body_rows,
-                post_parted_crc: fence.post_parted_crc,
+                fence,
             });
         }
     }
-    Ok(entries)
+    Ok(captures)
+}
+
+fn vacuum_entries_from_captures(captures: &[VacuumCapture]) -> Vec<crate::repl::RecordKind> {
+    captures
+        .iter()
+        .map(|c| crate::repl::RecordKind::VacuumPartition {
+            table: c.table.clone(),
+            date: c.date,
+            source_desc: c.fence.source_desc,
+            deleted_txid: c.fence.deleted_txid,
+            deleted_count: c.fence.deleted_count,
+            updated_txid: c.fence.updated_txid,
+            deleted_crc32c: c.fence.deleted_crc32c,
+            updated_crc32c: c.fence.updated_crc32c,
+            post_body_rows: c.fence.post_body_rows,
+            post_parted_crc: c.fence.post_parted_crc,
+        })
+        .collect()
 }
 
 /// Replicated `VACUUM` (DELETE design §9): one `VacuumPartition` log
 /// entry per reclaimable partition, applied deterministically (bg
 /// build; apply fences on source layout + overlay identities,
-/// #404 F1) on every node.
+/// #404 F1) on every node. #404 F2: this statement never waits for
+/// a build while holding the write gate/barrier or repl write
+/// lock. Each attempt (1) settles prior layout builds and captures
+/// the fences gate-free, then (2) under the gate/barrier drains
+/// apply and rechecks that the captured fences still hold exactly
+/// and no layout job for these partitions is in flight; a mismatch
+/// drops the gate and retries the whole capture (bounded, then a
+/// loud retryable `SchemaChanged`). After logging, the gate is
+/// dropped before waiting for this statement's own bg publishes,
+/// so leader INSERTs flow during the vacuum build.
 fn repl_vacuum(
     engine: &crate::Engine,
     tables: &[String],
@@ -3499,64 +3674,89 @@ fn repl_vacuum(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    let capture_changed = || {
+        Error::SchemaChanged("layout changed during VACUUM TABLE; retry VACUUM TABLE".to_string())
+    };
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         rt.ensure_leader_for_write()?;
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-        let entries = vacuum_entries(engine, tables, date)?;
-        if entries.is_empty() {
+        for _attempt in 0..3 {
+            check_token(cancel)?;
+            let captures = capture_vacuums(engine, tables, date, true)?;
+            if captures.is_empty() {
+                return Ok(QueryResult::Command {
+                    tag: "VACUUM".to_string(),
+                    rows_affected: 0,
+                });
+            }
+            let waits: Vec<(String, Date)> =
+                captures.iter().map(|c| (c.table.clone(), c.date)).collect();
+            let mut logged = false;
+            {
+                let _gate = rt.lock_write_gate();
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                // Recheck (no waiting): fences must still hold
+                // exactly and no layout job may be in flight for
+                // these partitions (see `repl_seal`).
+                if !any_layout_inflight(engine, &waits)
+                    && capture_vacuums(engine, tables, date, false)? == captures
+                {
+                    check_token(cancel)?;
+                    rt.propose_blocking(vacuum_entries_from_captures(&captures))?;
+                    logged = true;
+                }
+            }
+            if logged {
+                // Gate released: wait unlocked for the bg publishes.
+                for (t, d) in &waits {
+                    wait_bg_vacuums(engine, t, &[*d])?;
+                }
+                return Ok(QueryResult::Command {
+                    tag: "VACUUM".to_string(),
+                    rows_affected: 0,
+                });
+            }
+        }
+        return Err(capture_changed());
+    }
+    for _attempt in 0..3 {
+        check_token(cancel)?;
+        let captures = capture_vacuums(engine, tables, date, true)?;
+        if captures.is_empty() {
             return Ok(QueryResult::Command {
                 tag: "VACUUM".to_string(),
                 rows_affected: 0,
             });
         }
-        check_token(cancel)?;
-        // Dates waited on below (one per entry, canonical table name).
-        let waits: Vec<(String, Date)> = entries
-            .iter()
-            .map(|e| match e {
-                crate::repl::RecordKind::VacuumPartition { table, date, .. } => {
-                    (table.clone(), *date)
-                }
-                _ => unreachable!(),
-            })
-            .collect();
-        rt.propose_blocking(entries)?;
-        for (t, d) in &waits {
-            wait_bg_vacuums(engine, t, &[*d])?;
+        let waits: Vec<(String, Date)> =
+            captures.iter().map(|c| (c.table.clone(), c.date)).collect();
+        let mut logged = false;
+        {
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            if !any_layout_inflight(engine, &waits)
+                && capture_vacuums(engine, tables, date, false)? == captures
+            {
+                let rec =
+                    engine.log_and_apply_batch_locked(vacuum_entries_from_captures(&captures))?;
+                engine.wait_ack_mode(rec.seq)?;
+                logged = true;
+            }
         }
-        return Ok(QueryResult::Command {
-            tag: "VACUUM".to_string(),
-            rows_affected: 0,
-        });
+        if logged {
+            // Locks released: wait unlocked for the bg publishes.
+            for (t, d) in &waits {
+                wait_bg_vacuums(engine, t, &[*d])?;
+            }
+            return Ok(QueryResult::Command {
+                tag: "VACUUM".to_string(),
+                rows_affected: 0,
+            });
+        }
     }
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    let entries = vacuum_entries(engine, tables, date)?;
-    if entries.is_empty() {
-        return Ok(QueryResult::Command {
-            tag: "VACUUM".to_string(),
-            rows_affected: 0,
-        });
-    }
-    let waits: Vec<(String, Date)> = entries
-        .iter()
-        .map(|e| match e {
-            crate::repl::RecordKind::VacuumPartition { table, date, .. } => (table.clone(), *date),
-            _ => unreachable!(),
-        })
-        .collect();
-    let rec = engine.log_and_apply_batch_locked(entries)?;
-    engine.wait_ack_mode(rec.seq)?;
-    for (t, d) in &waits {
-        wait_bg_vacuums(engine, t, &[*d])?;
-    }
-    Ok(QueryResult::Command {
-        tag: "VACUUM".to_string(),
-        rows_affected: 0,
-    })
+    Err(capture_changed())
 }
 
 /// Auto-vacuum candidates for one table (thresholds from engine
