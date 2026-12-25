@@ -260,9 +260,14 @@ fn wal_batch_record_roundtrip_and_torn_batch_is_atomic() {
 }
 
 #[test]
-fn wal_v1_frames_remain_readable() {
-    // Hand-build a version-1 frame (kind byte without the v2 flag) the
-    // way Phase 5a wrote it, and require the v2 reader to accept it.
+fn wal_v1_frames_are_refused_405() {
+    // Issue #405: pre-v3 frames are refused loudly (no compatibility;
+    // DISK_FORMAT_VERSION is now 10). This test used to require the
+    // v1 frame to remain readable; the expectation changed with the
+    // format bump — a CRC-valid v1 frame is a hard error at open and
+    // the segment must be left byte-identical, never truncated.
+    // Hand-build a version-1 frame (kind byte without any flag) the
+    // way Phase 5a wrote it.
     use esuyo_tsdb::repl::record::encode_payload;
     let dir = tempfile::tempdir().expect("tempdir");
     let wal_dir = dir.path().join("wal");
@@ -278,18 +283,25 @@ fn wal_v1_frames_remain_readable() {
     frame.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
     frame.extend_from_slice(&crc.to_le_bytes());
     frame.extend_from_slice(&body);
-    std::fs::write(wal_dir.join(format!("{:020}.seg", 1)), &frame).expect("write seg");
-    let wal = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("open v1 segment");
-    assert_eq!(wal.last_seq(), 1);
-    let got = wal.read_at(1).expect("read").expect("record");
-    assert_eq!(got.term, 1);
-    assert!(matches!(got.kind, RecordKind::Noop));
-    // New appends are v2 and the segment stays readable across reopen.
-    wal.append(RecordKind::Noop, 1).expect("v2 append");
-    wal.close().expect("close");
-    let wal2 = Wal::open(&wal_dir, cfg(4096, WalSync::Always)).expect("reopen");
-    assert_eq!(wal2.last_seq(), 2);
-    wal2.close().expect("close2");
+    let seg = wal_dir.join(format!("{:020}.seg", 1));
+    std::fs::write(&seg, &frame).expect("write seg");
+    let err = match Wal::open(&wal_dir, cfg(4096, WalSync::Always)) {
+        Ok(_) => panic!("v1 segment must be refused at open (#405)"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("pre-v3"),
+        "expected pre-v3 refusal, got {err} (N=1 frame)"
+    );
+    assert_eq!(
+        std::fs::read(&seg).expect("read seg after refusal"),
+        frame,
+        "segment must be left byte-identical (no torn-tail truncation)"
+    );
+    assert!(esuyo_tsdb::repl::log::scan_wal_dir_read_only(&wal_dir)
+        .expect_err("read-only scan must refuse v1 frames")
+        .to_string()
+        .contains("pre-v3"));
 }
 
 #[test]

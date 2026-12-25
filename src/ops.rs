@@ -5828,8 +5828,8 @@ fn segment_first_seq(path: &Path) -> Option<u64> {
     stem.parse::<u64>().ok()
 }
 
-/// Valid frame prefix of a WAL segment file (HIGH-5): frames are
-/// `[len u32 LE][crc32c u32 LE][term u64][seq u64][kind u8][payload]`
+/// Valid frame prefix of a WAL segment file (HIGH-5): frames are v3
+/// `[len u32 LE][crc32c u32 LE][term u64][leader u64][seq u64][kind u8][payload]`
 /// with `len` counting everything after the length field and the CRC
 /// covering `term..payload`. Returns `(valid_len, crc32c_of_prefix)`
 /// for the longest prefix of complete, CRC-valid, seq-contiguous
@@ -5855,7 +5855,19 @@ fn wal_valid_prefix(path: &Path) -> OpsResult<(u64, u32)> {
         let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
         // body = frame minus len+crc fields: len-4 bytes must exist.
-        if !(21..=(1usize << 31)).contains(&len) {
+        // v3 minimum body after len+crc: term+leader+seq+kind = 25.
+        if !(29..=(1usize << 31)).contains(&len) {
+            // CRC-valid short frame = complete pre-v3 frame: hard
+            // error, never a silently truncated archival prefix.
+            if (21..29).contains(&len) {
+                let mut short_body = vec![0u8; len - 4];
+                if file.read_exact(&mut short_body).is_ok() && crc32c(&short_body) == crc_stored {
+                    return Err(corrupt(format!(
+                        "archived WAL {}: CRC-valid pre-v3 frame (len {len}); old WAL format refused",
+                        path.display()
+                    )));
+                }
+            }
             break;
         }
         let body_len = len - 4;
@@ -5866,7 +5878,17 @@ fn wal_valid_prefix(path: &Path) -> OpsResult<(u64, u32)> {
         if crc32c(&body) != crc_stored {
             break;
         }
-        let seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+        if body[24] & crate::repl::log::FRAME_VERSION_V3_FLAG == 0 {
+            // CRC-valid pre-v3 frame (the CRC check above passed):
+            // a good CRC is not a torn write. Hard error, never a
+            // silently truncated archival prefix (#405 leader
+            // note 1, #451) — matching `repl::log::scan_segment`.
+            return Err(corrupt(format!(
+                "archived WAL {}: CRC-valid pre-v3 frame without leader flag; old WAL format refused",
+                path.display()
+            )));
+        }
+        let seq = u64::from_le_bytes(body[16..24].try_into().unwrap_or([0u8; 8]));
         if seq != expect_seq {
             break;
         }
@@ -6034,12 +6056,17 @@ pub fn archive_wal_segments_with_lineage(
 /// Anchor identity of archived WAL record `seq` (HIGH-6): scans
 /// segment files' valid frame prefixes for the record and returns
 /// `(term, crc32c(payload))` — the payload CRC is the same value a
-/// snapshot manifest records as `base_crc` for that seq. `None`
-/// when the archive does not hold the record.
-fn archive_record_anchor(archive_dir: &Path, seq: u64) -> Option<(u64, u32)> {
+/// snapshot manifest records as `base_crc` for that seq. `Ok(None)`
+/// when the archive does not hold the record. A CRC-valid pre-v3
+/// frame met before `seq` is a hard error (#405 leader note 1),
+/// never a silent stop that would just look like a missing record.
+fn archive_record_anchor(archive_dir: &Path, seq: u64) -> OpsResult<Option<(u64, u32)>> {
     use std::io::Read;
     let mut segs: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(archive_dir).ok()?.flatten() {
+    let Ok(rd) = fs::read_dir(archive_dir) else {
+        return Ok(None);
+    };
+    for entry in rd.flatten() {
         let p = entry.path();
         if p.extension().map(|e| e == "seg").unwrap_or(false) && p.is_file() {
             segs.push(p);
@@ -6060,26 +6087,44 @@ fn archive_record_anchor(archive_dir: &Path, seq: u64) -> Option<(u64, u32)> {
             }
             let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
             let crc_stored = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-            if !(21..=(1usize << 31)).contains(&len) {
+            if !(29..=(1usize << 31)).contains(&len) {
+                // CRC-valid short frame = complete pre-v3 frame:
+                // hard error before the anchor, like the long form.
+                if (21..29).contains(&len) {
+                    let mut short_body = vec![0u8; len - 4];
+                    if file.read_exact(&mut short_body).is_ok() && crc32c(&short_body) == crc_stored
+                    {
+                        return Err(corrupt(format!(
+                            "archived WAL {}: CRC-valid pre-v3 frame (len {len}); old WAL format refused",
+                            path.display()
+                        )));
+                    }
+                }
                 break;
             }
             let mut body = vec![0u8; len - 4];
             if file.read_exact(&mut body).is_err() || crc32c(&body) != crc_stored {
                 break;
             }
-            let rec_seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0u8; 8]));
+            if body[24] & crate::repl::log::FRAME_VERSION_V3_FLAG == 0 {
+                return Err(corrupt(format!(
+                    "archived WAL {}: CRC-valid pre-v3 frame without leader flag; old WAL format refused",
+                    path.display()
+                )));
+            }
+            let rec_seq = u64::from_le_bytes(body[16..24].try_into().unwrap_or([0u8; 8]));
             if rec_seq == seq {
                 let term = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0u8; 8]));
-                // Payload = frame body after term+seq+kind.
-                return Some((term, crc32c(&body[17..])));
+                // Payload = frame body after term+leader+seq+kind (v3).
+                return Ok(Some((term, crc32c(&body[25..]))));
             }
             _expect = _expect.saturating_add(1);
             if rec_seq > seq {
-                return None;
+                return Ok(None);
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Point-in-time restore: restore the base backup `src_backup`
@@ -6143,7 +6188,7 @@ pub fn restore_backup_until_allow_corrupt(
         }
         if let Some(want_crc) = leaf.base_crc {
             if base_seq > 0 {
-                match archive_record_anchor(archive_wal, base_seq) {
+                match archive_record_anchor(archive_wal, base_seq)? {
                     Some((_term, payload_crc)) if payload_crc == want_crc => {}
                     Some(_) => {
                         return Err(corrupt(format!(
@@ -6328,6 +6373,104 @@ mod tests {
         h.update(b"1234");
         h.update(b"56789");
         assert_eq!(h.finish(), crate::repl::log::crc32c(b"123456789"));
+    }
+
+    /// #451 regression: a CRC-valid pre-v3 frame of the LONG form
+    /// (`len >= 29`, v3 flag clear) after valid v3 frames must be
+    /// a hard error from `archive_wal_segments` — never a silently
+    /// truncated archive prefix returned as `Ok`. Before the fix
+    /// this exact shape returned `Ok(copied=1, bytes=74)` from a
+    /// 107-byte source (review probe, N=1).
+    #[test]
+    fn archive_refuses_crc_valid_pre_v3_long_frame() {
+        // Raw frame builders (the prefix scan checks len/CRC/seq/
+        // v3 flag; it does not decode payloads).
+        let frame_v3 = |seq: u64, payload: &[u8]| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&3u64.to_le_bytes()); // leader
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(1 | 0xC0); // Noop kind with v2+v3 flags
+            body.extend_from_slice(payload);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // v2 long frame: term + seq + kind|0x80 + 8 payload bytes
+        // (wire 33 B, len 29). Wire offset 32 = body[24] =
+        // payload[7] = 0, so the v3 flag is clear.
+        let frame_v2_long = |seq: u64| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(1 | 0x80); // Noop kind, v2 flag only
+            body.extend_from_slice(&[0u8; 8]);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = dir.path().join("wal");
+        let archive_dir = dir.path().join("archive");
+        std::fs::create_dir_all(&wal_dir).expect("mkdir wal");
+        let mut src = frame_v3(1, &[]);
+        src.extend_from_slice(&frame_v3(2, &[9u8; 8]));
+        src.extend_from_slice(&frame_v2_long(3));
+        assert_eq!(src.len(), 33 + 41 + 33, "review-probe shape (107 B, N=1)");
+        let seg_name = "00000000000000000001.seg";
+        std::fs::write(wal_dir.join(seg_name), &src).expect("write seg");
+        let err = archive_wal_segments(&wal_dir, &archive_dir)
+            .expect_err("CRC-valid pre-v3 long frame must hard-error, not truncate");
+        assert!(
+            err.to_string().contains("pre-v3"),
+            "error names the refusal: {err}"
+        );
+        assert!(
+            !archive_dir.join(seg_name).exists(),
+            "no truncated segment written to the archive"
+        );
+        // Positive control: the two v3 frames alone archive cleanly.
+        let mut good = frame_v3(1, &[]);
+        good.extend_from_slice(&frame_v3(2, &[9u8; 8]));
+        std::fs::write(wal_dir.join(seg_name), &good).expect("rewrite v3-only seg");
+        let report = archive_wal_segments(&wal_dir, &archive_dir).expect("v3-only archives");
+        assert_eq!((report.copied, report.bytes), (1, 74));
+        assert_eq!(
+            std::fs::read(archive_dir.join(seg_name)).expect("archived seg"),
+            good
+        );
+        // The PITR anchor scan meets the same frame: hard error,
+        // not a silent "missing record" stop.
+        let anchor_dir = dir.path().join("anchor-archive");
+        std::fs::create_dir_all(&anchor_dir).expect("mkdir anchor archive");
+        std::fs::write(anchor_dir.join(seg_name), &src).expect("write anchor seg");
+        let err = archive_record_anchor(&anchor_dir, 3)
+            .expect_err("anchor scan must hard-error on CRC-valid pre-v3");
+        assert!(err.to_string().contains("pre-v3"), "anchor error: {err}");
+        assert_eq!(
+            archive_record_anchor(&anchor_dir, 1).expect("anchor before pre-v3"),
+            Some((1, crc32c(&[]))),
+            "anchor finds v3 record 1 before the pre-v3 frame"
+        );
+        // Torn-tail control: CRC-invalid tail bytes still stop the
+        // prefix silently (a torn write is not an old format).
+        let mut torn = good.clone();
+        torn.extend_from_slice(&frame_v3(3, &[9u8; 8]));
+        let last = torn.len() - 1;
+        torn[last] ^= 0xFF; // break frame 3's CRC
+        std::fs::write(wal_dir.join(seg_name), &torn).expect("rewrite torn seg");
+        let archive_dir2 = dir.path().join("archive2");
+        let report =
+            archive_wal_segments(&wal_dir, &archive_dir2).expect("torn tail archives prefix");
+        assert_eq!(
+            (report.copied, report.bytes),
+            (1, 74),
+            "torn tail: valid prefix only, still Ok"
+        );
     }
 
     /// Review-backup5 F2: backup parallelism is bounded by default

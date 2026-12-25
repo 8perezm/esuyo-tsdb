@@ -133,16 +133,18 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 /// so the safety gate is exactly as strong as before — only the
 /// *cost* of proving coverage is bounded:
 ///
-/// * Phase A (forward header walk): reads 24-byte frame headers
-///   only (len + seq), seeking over bodies without reading or
-///   CRC-ing them, until a frame reaches `applied`; that single
+/// * Phase A (forward header walk): reads 33-byte frame headers
+///   only (len + seq + kind), seeking over bodies without reading
+///   or CRC-ing them, until a frame reaches `applied`; that single
 ///   candidate frame is then CRC-verified (bodies over the cap
 ///   fall through to Phase B). A torn/implausible/gap header
 ///   before `applied` stops the walk with `false` — the exact
 ///   sequential-tip semantics of `repl::log::scan_segment`. The
 ///   walk is budget-capped in frames, so a segment of many tiny
 ///   frames falls through instead of paying per-frame syscalls
-///   without bound.
+///   without bound. Frames are v3 (#405): a candidate without the
+///   v3 flag is never trusted — `false` here means no boot cut,
+///   and the real WAL open then hard-errors on the pre-v3 frame.
 /// * Phase B (bounded tail search): probes backward from the
 ///   physical EOF in fixed chunks for the topmost non-zero chunk
 ///   (segments are presized with a zero tail past the logical
@@ -195,10 +197,11 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     let Ok(file_len) = file.metadata().map(|m| m.len()) else {
         return false;
     };
-    if file_len < 25 {
+    // v3 wire minimum: len+crc+term+leader+seq+kind = 33 bytes.
+    if file_len < 33 {
         return false;
     }
-    let max_seq = last_first.saturating_add(file_len / 25 + 1);
+    let max_seq = last_first.saturating_add(file_len / 33 + 1);
 
     // ---- Phase A: forward header walk (no payload reads/CRCs
     // except the single candidate frame that reaches `applied`).
@@ -210,15 +213,22 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         let mut fallthrough = false;
         while walked < WALK_FRAME_BUDGET {
             walked += 1;
-            let mut header = [0u8; 24];
+            let mut header = [0u8; 33];
             if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
                 return false; // EOF before `applied`: tip < applied
             }
             let len = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4])) as usize;
-            if !(21..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
+            if !(29..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
                 return false; // torn/zero tail before `applied`
             }
-            let seq = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+            // v3 flag (kind byte at header offset 32) must be set
+            // before the seq field is trusted at all: a CRC-valid
+            // pre-v3 frame is not coverage; `false` declines the
+            // cut and the real WAL open hard-errors on it.
+            if header[32] & crate::repl::log::FRAME_VERSION_V3_FLAG == 0 {
+                return false;
+            }
+            let seq = u64::from_le_bytes(header[24..32].try_into().unwrap_or([0; 8]));
             if seq != expected {
                 return false; // gap/corruption: sequential tip < applied
             }
@@ -228,10 +238,10 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
                     break;
                 }
                 // Body is `len - 4` bytes at `off + 8`; the first
-                // 16 body bytes (term+seq) are already in hand.
+                // 25 body bytes (term+leader+seq+kind) are in hand.
                 let mut body = vec![0u8; len - 4];
-                body[..16].copy_from_slice(&header[8..24]);
-                if file.read_exact(&mut body[16..]).is_err() {
+                body[..25].copy_from_slice(&header[8..33]);
+                if file.read_exact(&mut body[25..]).is_err() {
                     return false;
                 }
                 let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
@@ -275,7 +285,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     let window_start = chunk_start.saturating_sub(TAIL_SLACK);
     let window_end = (chunk_end + TAIL_SLACK).min(file_len);
     let window_len = (window_end - window_start) as usize;
-    if window_len < 25 {
+    if window_len < 33 {
         return false;
     }
     let mut window = vec![0u8; window_len];
@@ -285,18 +295,24 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     // CRC-valid frame at `off` in the window: (seq, end offset).
     // Cheap filters first (len, seq range), CRC last.
     let valid_frame = |off: usize| -> Option<(u64, usize)> {
-        if window.len() - off < 25 {
+        if window.len() - off < 33 {
             return None;
         }
         let len = u32::from_le_bytes(window[off..off + 4].try_into().ok()?) as usize;
-        if !(21..=512 * 1024 * 1024).contains(&len) {
+        if !(29..=512 * 1024 * 1024).contains(&len) {
             return None;
         }
         let end = off + 4 + len;
         if end > window.len() {
             return None;
         }
-        let seq = u64::from_le_bytes(window[off + 16..off + 24].try_into().ok()?);
+        // v3 flag first: a CRC-valid pre-v3 frame forged to carry
+        // a plausible seq at the v3 offset must not count as
+        // coverage (its CRC is checked only after this gate).
+        if window[off + 32] & crate::repl::log::FRAME_VERSION_V3_FLAG == 0 {
+            return None;
+        }
+        let seq = u64::from_le_bytes(window[off + 24..off + 32].try_into().ok()?);
         if !(last_first..=max_seq).contains(&seq) {
             return None;
         }
@@ -306,7 +322,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         }
         Some((seq, end))
     };
-    let mut off = window.len() - 25;
+    let mut off = window.len() - 33;
     loop {
         if let Some((seq, _)) = valid_frame(off) {
             if seq >= applied_seq {
@@ -318,7 +334,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
                 } else {
                     // Chain: a valid predecessor (seq-1) must end
                     // exactly at this frame's start.
-                    let mut p = off.saturating_sub(25);
+                    let mut p = off.saturating_sub(33);
                     loop {
                         if let Some((pseq, pend)) = valid_frame(p) {
                             if pend == off && pseq + 1 == seq {
@@ -982,7 +998,10 @@ mod tests {
         std::fs::create_dir_all(part_root.join("gen-000003")).expect("mkdir gen3");
         std::fs::write(
             part_root.join(".schema"),
-            "ESUYO-FORMAT-9-REQUIRES-V9-OR-NEWER\n#table 7\n#version 1\npx:float#1\n",
+            format!(
+                "{}\n#table 7\n#version 1\npx:float#1\n",
+                crate::types::disk_format_marker_line()
+            ),
         )
         .expect("write schema");
         let manifest = crate::manifest::PartitionManifest {
@@ -1172,11 +1191,13 @@ mod tests {
             "zero watermark vacuously covered"
         );
         assert!(!wal_covers_applied(dir.path(), 5), "no segments yet");
+        // v3 frame (#405): term + leader + seq + kind|0xC0 + payload.
         let frame = |seq: u64| -> Vec<u8> {
             let mut body = Vec::new();
             body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader
             body.extend_from_slice(&seq.to_le_bytes());
-            body.push(0); // kind byte (not decoded by the walk)
+            body.push(0xC0); // kind byte with v2+v3 flags (not decoded)
             body.push(9); // 1 payload byte
             let mut out = Vec::new();
             out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
@@ -1237,5 +1258,103 @@ mod tests {
             "tail search finds the tip frame past the walk budget"
         );
         assert!(!wal_covers_applied(dir3.path(), 8194), "past the tip");
+    }
+
+    /// Frame v3 gate (#405, #451 class): a CRC-valid pre-v3 frame
+    /// must never count as boot coverage — in the Phase A walk
+    /// (long form, `len >= 29`, flag clear) nor in the Phase B
+    /// tail search (a frame forged so the v3 seq offset carries
+    /// the wanted seq). `false` is the safe answer: no boot cut,
+    /// and the real WAL open hard-errors on the pre-v3 frame.
+    #[test]
+    fn wal_covers_applied_refuses_pre_v3_frames() {
+        let frame_v3 = |seq: u64| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(0xC0); // kind with v2+v3 flags
+            body.push(9);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // CRC-valid LONG pre-v3 (v2) frame: term + seq + kind|0x80
+        // + 12 payload bytes, so `len` = 33 - 4 = 29+ passes the
+        // length gate and only the flag gate can refuse it. The
+        // byte at wire offset 32 is payload[7] = 0 (flag clear).
+        let frame_v2_long = |seq: u64| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(0x80); // kind with v2 flag only
+            body.extend_from_slice(&[0u8; 12]);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // Phase A: single pre-v3 long frame at seq 5.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = dir.path().join("wal");
+        std::fs::create_dir_all(&wal).expect("mkdir wal");
+        std::fs::write(wal.join("00000000000000000005.seg"), frame_v2_long(5))
+            .expect("write v2 seg");
+        assert!(
+            !wal_covers_applied(dir.path(), 5),
+            "CRC-valid pre-v3 long frame is not coverage (phase A)"
+        );
+        // Positive control: the same slot with a v3 frame covers.
+        std::fs::write(wal.join("00000000000000000005.seg"), frame_v3(5)).expect("rewrite v3 seg");
+        assert!(
+            wal_covers_applied(dir.path(), 5),
+            "v3 frame at seq 5 covers (phase A control)"
+        );
+        // Phase B: exhaust the 8192-frame walk budget with v3
+        // frames 1..=8192, then a forged long frame at seq 8193:
+        // the v3 seq offset (wire 24..32) reads 8193, the CRC is
+        // valid, `len` is in range and the predecessor chain links
+        // — everything Phase B checks EXCEPT the v3 flag on the
+        // kind byte at wire offset 32 (0x80: v2 flag only).
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let wal2 = dir2.path().join("wal");
+        std::fs::create_dir_all(&wal2).expect("mkdir wal2");
+        let mut many = Vec::new();
+        for seq in 1..=8192u64 {
+            many.extend_from_slice(&frame_v3(seq));
+        }
+        let forged = {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&7u64.to_le_bytes()); // leader slot
+            body.extend_from_slice(&8193u64.to_le_bytes()); // seq at v3 offset
+            body.push(0x80); // kind, v2 flag only (v3 flag clear)
+            body.extend_from_slice(&[0u8; 4]);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        // Sanity on the forgery shape: v3 seq offset reads 8193,
+        // wire offset 32 (the v3 flag byte position) is clear.
+        assert_eq!(
+            u64::from_le_bytes(forged[24..32].try_into().expect("seq bytes")),
+            8193
+        );
+        assert_eq!(forged[32] & 0x40, 0, "forged frame lacks the v3 flag");
+        many.extend_from_slice(&forged);
+        std::fs::write(wal2.join("00000000000000000001.seg"), &many).expect("write forged seg");
+        assert!(
+            !wal_covers_applied(dir2.path(), 8193),
+            "CRC-valid pre-v3 frame forged at the v3 seq offset is not coverage (phase B)"
+        );
+        assert!(
+            wal_covers_applied(dir2.path(), 8192),
+            "v3 tip at 8192 still covers (phase B control)"
+        );
     }
 }

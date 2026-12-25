@@ -1,16 +1,21 @@
 //! Write-ahead log: segmented, CRC32C-framed, contiguous `seq` from 1.
 //!
-//! Frame: `[len u32 LE][crc32c u32 LE][term u64][seq u64][kind u8][payload]`
-//! where `len` counts bytes after the length field and the CRC covers
-//! `term..payload` (everything after the CRC field). Segments live in
+//! Frame v3 (issue #405): `[len u32 LE][crc32c u32 LE][term u64]
+//! [leader u64][seq u64][kind u8][payload]` (33-byte header) where
+//! `len` counts bytes after the length field (minimum 29) and the CRC
+//! covers `term..payload` (everything after the CRC field). `leader`
+//! is the proposing leader's node id (`0` only for manual mode, which
+//! has no u64 node id), so a Raft `LogId` reconstructs exactly from
+//! the frame alone. Segments live in
 //! `<wal_dir>/<first_seq:020>.seg` and rotate at `segment_bytes`.
 //!
-//! Frame format **version 2** (Phase 5b) sets bit 7 of the kind byte on
-//! every frame written by this version; version-1 frames (bit 7 clear)
-//! remain readable. The payload encoding is unchanged between versions
-//! apart from the new `Batch` kind (7), which carries a whole statement
-//! in one frame under one CRC (crash-atomic), with sub-entries encoded
-//! as `[kind u8][len u32][payload]` (raw kind bytes, no version flag).
+//! Frame format **version 3** sets bit 6 (`0x40`) of the kind byte on
+//! every frame (bit 7, the v2 flag, is also set); frames without the
+//! v3 bit are refused loudly — there is no compatibility with
+//! pre-v3 formats (no users yet, worker-rules v4.12). The `Batch`
+//! kind carries a whole statement in one frame under one CRC
+//! (crash-atomic), with sub-entries encoded as
+//! `[kind u8][len u32][payload]` (raw kind bytes, no version flag).
 //!
 //! `--wal-sync batch` is true group commit: the first committer that
 //! finds no fsync in flight starts one immediately (no coalescing
@@ -118,17 +123,26 @@ fn preallocate_segment(file: &File, logical_len: u64, segment_bytes: u64) -> std
     if logical_len >= segment_bytes || file.metadata()?.len() >= segment_bytes {
         return Ok(());
     }
-    // 8 MiB chunks: same total work as one big write, but no huge
-    // kernel write and a bounded per-chunk fault-injection point (F7/F8).
+    // 8 MiB logical chunks: same total work as one big write, but
+    // no huge kernel write and a bounded per-chunk fault-injection
+    // point (F7/F8). The zeros come from a static buffer, NOT an
+    // 8 MiB heap allocation per call: the background standby fill
+    // holds this buffer across its whole sync_all, so every segment
+    // rotation spiked live heap by 8 MiB (even for a 256 KiB
+    // segment) for as long as the fill took — pure overhead, and it
+    // made retained-memory measurement depend on fill timing (#335).
+    static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
     const CHUNK: u64 = 8 * 1024 * 1024;
-    let zeros = vec![0u8; CHUNK as usize];
     let mut at = logical_len;
     while at < segment_bytes {
         #[cfg(any(test, debug_assertions))]
         fault::check(2)?;
-        let n = (segment_bytes - at).min(CHUNK) as usize;
-        file.write_all_at(&zeros[..n], at)?;
-        at += n as u64;
+        let chunk_end = (at + CHUNK).min(segment_bytes);
+        while at < chunk_end {
+            let n = (chunk_end - at).min(ZEROS.len() as u64) as usize;
+            file.write_all_at(&ZEROS[..n], at)?;
+            at += n as u64;
+        }
     }
     // One full fsync per segment, not per commit.
     file.sync_all()
@@ -469,6 +483,14 @@ impl WalInner {
 
 /// Bit 7 of the frame kind byte: set on every format-version-2 frame.
 pub const FRAME_VERSION_V2_FLAG: u8 = 0x80;
+/// Bit 6 of the frame kind byte: set on every format-version-3 frame
+/// (issue #405; the frame carries the proposing `leader` u64).
+/// Decoders refuse frames without this bit.
+pub const FRAME_VERSION_V3_FLAG: u8 = 0x40;
+/// Smallest valid v3 frame body (`len` field): crc+term+leader+seq+kind.
+const FRAME_V3_MIN_BODY: usize = 29;
+/// Smallest valid v3 frame on the wire (`len` field included).
+const FRAME_V3_MIN_WIRE: usize = 33;
 
 pub struct Wal {
     inner: Arc<Mutex<WalInner>>,
@@ -517,10 +539,11 @@ fn checked_frame_len(body_len: usize) -> Result<u32> {
 
 fn encode_frame(record: &LogRecord) -> Result<Vec<u8>> {
     let payload = encode_payload(&record.kind)?;
-    let mut body = Vec::with_capacity(21 + payload.len());
+    let mut body = Vec::with_capacity(FRAME_V3_MIN_BODY + payload.len());
     body.extend_from_slice(&record.term.to_le_bytes());
+    body.extend_from_slice(&record.leader.to_le_bytes());
     body.extend_from_slice(&record.seq.to_le_bytes());
-    body.push(kind_byte_of(&record.kind) | FRAME_VERSION_V2_FLAG);
+    body.push(kind_byte_of(&record.kind) | FRAME_VERSION_V2_FLAG | FRAME_VERSION_V3_FLAG);
     body.extend_from_slice(&payload);
     let crc = crc32c(&body);
     let mut frame = Vec::with_capacity(8 + body.len());
@@ -556,8 +579,31 @@ fn scan_segment(
         }
         let len = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
             as usize;
-        // len = crc(4)+term(8)+seq(8)+kind(1)+payload
-        if !(21..=512 * 1024 * 1024).contains(&len) {
+        // len = crc(4)+term(8)+leader(8)+seq(8)+kind(1)+payload (v3)
+        if !(FRAME_V3_MIN_BODY..=512 * 1024 * 1024).contains(&len) {
+            // A short (21..29) frame whose CRC validates over its
+            // body is a complete pre-v3 frame (e.g. a v2 WAL of only
+            // Noop frames), not a torn write: hard error in EVERY
+            // segment, never a torn tail that open would truncate
+            // (issue #405 leader note 1). Zero-filled preallocation
+            // tails (len 0) and CRC-invalid short bytes stay torn.
+            if (21..FRAME_V3_MIN_BODY).contains(&len)
+                && bytes.len() - off - 4 >= len
+                && bytes.len() - off >= 8
+            {
+                let crc_stored = u32::from_le_bytes([
+                    bytes[off + 4],
+                    bytes[off + 5],
+                    bytes[off + 6],
+                    bytes[off + 7],
+                ]);
+                if crc32c(&bytes[off + 8..off + 4 + len]) == crc_stored {
+                    return Err(corrupt(format!(
+                        "segment {} at offset {start}: CRC-valid pre-v3 frame (len {len} < {FRAME_V3_MIN_BODY}); old WAL format refused, segment left intact",
+                        path.display()
+                    )));
+                }
+            }
             torn_at = Some(start);
             break;
         }
@@ -577,9 +623,20 @@ fn scan_segment(
             break;
         }
         let term = u64::from_le_bytes(body[0..8].try_into().unwrap_or([0; 8]));
-        let seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0; 8]));
-        let kind_byte = body[16];
-        let payload = &body[17..];
+        let leader = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0; 8]));
+        let seq = u64::from_le_bytes(body[16..24].try_into().unwrap_or([0; 8]));
+        let kind_byte = body[24];
+        if kind_byte & FRAME_VERSION_V3_FLAG == 0 {
+            // CRC-valid pre-v3 frame (the CRC check above passed):
+            // a good CRC is not a torn write. Hard error in every
+            // segment — never a torn tail open would truncate, and
+            // never a guessed leader from a side map (#405).
+            return Err(corrupt(format!(
+                "segment {} seq {seq}: CRC-valid pre-v3 frame without leader flag; old WAL format refused, segment left intact",
+                path.display()
+            )));
+        }
+        let payload = &body[25..];
         // Validate payload now so corrupt sealed segments fail at open.
         if let Err(e) = decode_payload(kind_byte, payload) {
             torn_at = Some(start);
@@ -614,6 +671,7 @@ fn scan_segment(
             seq,
             IndexEntry {
                 term,
+                leader,
                 segment_first: first_seq,
                 offset: start as u64,
                 total_len: (4 + len) as u64,
@@ -979,6 +1037,12 @@ impl Wal {
         self.lock().index.get(seq).map(|e| e.term)
     }
 
+    /// `(term, leader)` stored in the frame at `seq` (frame v3, #405):
+    /// the exact pair a Raft `LogId` for that seq must carry.
+    pub fn term_leader_at(&self, seq: u64) -> Option<(u64, u64)> {
+        self.lock().index.get(seq).map(|e| (e.term, e.leader))
+    }
+
     pub fn segment_infos(&self) -> Vec<(u64, u64, u64)> {
         // (first_seq, last_seq, file_len)
         self.lock()
@@ -1266,13 +1330,25 @@ impl Wal {
     /// keeps its inline sync). Under `None` it returns after the OS
     /// write.
     pub fn append(&self, kind: RecordKind, term: u64) -> Result<LogRecord> {
+        self.append_with_leader(kind, term, 0)
+    }
+
+    /// [`Self::append`] with an explicit proposing-leader node id
+    /// stamped into the v3 frame (Raft paths; manual mode uses
+    /// [`Self::append`], whose leader is `0` — it has no u64 id).
+    pub fn append_with_leader(
+        &self,
+        kind: RecordKind,
+        term: u64,
+        leader: u64,
+    ) -> Result<LogRecord> {
         let (record, sync_mode) = {
             let mut g = self.lock();
             if g.closed {
                 return Err(Error::Repl("wal is closed".into()));
             }
             let seq = g.next_seq;
-            let record = LogRecord::new(seq, term, kind);
+            let record = LogRecord::new_with_leader(seq, term, leader, kind);
             let sync_mode = g.config.sync;
             // Phase 7b: leader-side appends group-commit under both
             // Batch and Always (the flusher fsyncs without the inner
@@ -1300,11 +1376,22 @@ impl Wal {
     /// "nothing logged" by comparing [`Self::last_seq`] against the
     /// value before the call, exactly like `log_and_apply_locked`.
     pub fn append_no_wait(&self, kind: RecordKind, term: u64) -> Result<LogRecord> {
+        self.append_no_wait_with_leader(kind, term, 0)
+    }
+
+    /// [`Self::append_no_wait`] with an explicit leader node id
+    /// stamped into the v3 frame (see [`Self::append_with_leader`]).
+    pub fn append_no_wait_with_leader(
+        &self,
+        kind: RecordKind,
+        term: u64,
+        leader: u64,
+    ) -> Result<LogRecord> {
         let mut g = self.lock();
         if g.closed {
             return Err(Error::Repl("wal is closed".into()));
         }
-        let record = LogRecord::new(g.next_seq, term, kind);
+        let record = LogRecord::new_with_leader(g.next_seq, term, leader, kind);
         self.append_locked(&mut g, &record, false)?;
         Ok(record)
     }
@@ -1424,10 +1511,10 @@ impl Wal {
         }
         if record.seq < g.next_seq {
             if let Some(e) = g.index.get(record.seq) {
-                if e.term != record.term {
+                if e.term != record.term || e.leader != record.leader {
                     return Err(corrupt(format!(
-                        "seq {} term mismatch: stored {}, incoming {}",
-                        record.seq, e.term, record.term
+                        "seq {} (term,leader) mismatch: stored ({},{}), incoming ({},{})",
+                        record.seq, e.term, e.leader, record.term, record.leader
                     )));
                 }
                 return Ok(false);
@@ -1578,6 +1665,7 @@ impl Wal {
         let offset = g.active_len;
         let entry = IndexEntry {
             term: record.term,
+            leader: record.leader,
             segment_first: seg_first,
             offset,
             total_len: frame_len,
@@ -2401,7 +2489,25 @@ pub fn scan_wal_dir_read_only(dir: &Path) -> Result<Vec<LogRecord>> {
             let len =
                 u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
                     as usize;
-            if !(21..=512 * 1024 * 1024).contains(&len) {
+            if !(FRAME_V3_MIN_BODY..=512 * 1024 * 1024).contains(&len) {
+                // CRC-valid short frame = complete pre-v3 frame:
+                // hard error here too (never silently stop as torn).
+                if (21..FRAME_V3_MIN_BODY).contains(&len)
+                    && bytes.len().saturating_sub(off) >= 4 + len
+                {
+                    let crc_stored = u32::from_le_bytes([
+                        bytes[off + 4],
+                        bytes[off + 5],
+                        bytes[off + 6],
+                        bytes[off + 7],
+                    ]);
+                    if crc32c(&bytes[off + 8..off + 4 + len]) == crc_stored {
+                        return Err(corrupt(format!(
+                            "segment {} at offset {off}: CRC-valid pre-v3 frame (len {len}); old WAL format refused",
+                            path.display()
+                        )));
+                    }
+                }
                 break;
             }
             let total = 4 + len;
@@ -2411,6 +2517,7 @@ pub fn scan_wal_dir_read_only(dir: &Path) -> Result<Vec<LogRecord>> {
             let frame = &bytes[off..off + total];
             match decode_frame_bytes(frame) {
                 Ok(Some(rec)) => out.push(rec),
+                Err(e) if e.to_string().contains("not v3") => return Err(e),
                 _ => break,
             }
             off += total;
@@ -2426,11 +2533,16 @@ pub fn scan_wal_dir_read_only(dir: &Path) -> Result<Vec<LogRecord>> {
 /// exactly as the old `read_at` + `decode_frame` path refused it,
 /// instead of being shipped verbatim to a follower.
 fn raw_frame_structurally_valid(buf: &[u8]) -> bool {
-    if buf.len() < 25 {
+    if buf.len() < FRAME_V3_MIN_WIRE {
         return false;
     }
     let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if buf.len() != 4 + len || len < 21 {
+    if buf.len() != 4 + len || len < FRAME_V3_MIN_BODY {
+        return false;
+    }
+    // v3 only (issue #405): the kind byte at frame offset 32 must carry
+    // the v3 flag; a pre-v3 frame is refused, never shipped.
+    if buf[32] & FRAME_VERSION_V3_FLAG == 0 {
         return false;
     }
     let crc_stored = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -2438,14 +2550,14 @@ fn raw_frame_structurally_valid(buf: &[u8]) -> bool {
 }
 
 fn decode_frame(buf: &[u8]) -> Result<Option<LogRecord>> {
-    if buf.len() < 25 {
+    if buf.len() < FRAME_V3_MIN_WIRE {
         return Err(corrupt("frame too short"));
     }
     let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     if buf.len() != 4 + len {
         return Err(corrupt("frame length mismatch"));
     }
-    if len < 21 {
+    if len < FRAME_V3_MIN_BODY {
         return Err(corrupt("frame body too short"));
     }
     let crc_stored = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
@@ -2453,10 +2565,20 @@ fn decode_frame(buf: &[u8]) -> Result<Option<LogRecord>> {
     if crc32c(body) != crc_stored {
         return Err(corrupt("frame crc mismatch"));
     }
+    if body[24] & FRAME_VERSION_V3_FLAG == 0 {
+        return Err(corrupt(
+            "frame is not v3 (missing leader flag); old WAL format refused",
+        ));
+    }
     let term = u64::from_le_bytes(body[0..8].try_into().map_err(|_| corrupt("term bytes"))?);
-    let seq = u64::from_le_bytes(body[8..16].try_into().map_err(|_| corrupt("seq bytes"))?);
-    let kind = decode_payload(body[16], &body[17..])?;
-    Ok(Some(LogRecord::new(seq, term, kind)))
+    let leader = u64::from_le_bytes(
+        body[8..16]
+            .try_into()
+            .map_err(|_| corrupt("leader bytes"))?,
+    );
+    let seq = u64::from_le_bytes(body[16..24].try_into().map_err(|_| corrupt("seq bytes"))?);
+    let kind = decode_payload(body[24], &body[25..])?;
+    Ok(Some(LogRecord::new_with_leader(seq, term, leader, kind)))
 }
 
 #[cfg(test)]
@@ -2516,6 +2638,121 @@ mod tests {
                 "crc mismatch at len {len}"
             );
         }
+    }
+
+    /// Issue #405 step 405-1: frame v3 carries (term, leader); the
+    /// leader must survive a WAL close/reopen exactly (no side map),
+    /// `append_at` must refuse a different leader at an existing seq,
+    /// and a pre-v3 frame (v2 header, no leader field) must be
+    /// refused by decode. N=4 cases.
+    #[test]
+    fn frame_v3_leader_survives_reopen_and_mismatch_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = || WalConfig {
+            segment_bytes: 1 << 20,
+            sync: WalSync::Batch,
+        };
+        {
+            let wal = Wal::open(dir.path(), cfg()).expect("open wal");
+            let rec = wal
+                .append_with_leader(RecordKind::Noop, 7, 3)
+                .expect("append with leader");
+            assert_eq!((rec.term, rec.leader, rec.seq), (7, 3, 1));
+            assert_eq!(wal.term_leader_at(1), Some((7, 3)));
+            // Same seq, same (term,leader): idempotent duplicate.
+            let dup = LogRecord::new_with_leader(1, 7, 3, RecordKind::Noop);
+            assert!(
+                !wal.append_at(&dup).expect("append_at dup"),
+                "dup stored=false"
+            );
+            // Same seq, different leader: refused (follower cross-check).
+            let wrong = LogRecord::new_with_leader(1, 7, 9, RecordKind::Noop);
+            let err = wal
+                .append_at(&wrong)
+                .expect_err("leader mismatch must be refused");
+            assert!(
+                err.to_string().contains("(term,leader) mismatch"),
+                "expected leader mismatch, got {err}"
+            );
+            wal.close().expect("close");
+        }
+        // Reopen: index scan and read path both recover (7,3) from
+        // the frame itself; the read-only scan agrees.
+        let wal = Wal::open(dir.path(), cfg()).expect("reopen wal");
+        assert_eq!(wal.term_leader_at(1), Some((7, 3)), "leader after reopen");
+        let rec = wal.read_at(1).expect("read_at").expect("record present");
+        assert_eq!((rec.term, rec.leader, rec.seq), (7, 3, 1));
+        wal.close().expect("close reopened");
+        let scanned = scan_wal_dir_read_only(dir.path()).expect("read-only scan");
+        assert_eq!(scanned.len(), 1, "N=1 scanned record");
+        assert_eq!(
+            (scanned[0].term, scanned[0].leader, scanned[0].seq),
+            (7, 3, 1)
+        );
+
+        // Pre-v3 frame: v2 header (term+seq+kind|0x80, no leader
+        // field, CRC valid for that body) must be refused by decode.
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u64.to_le_bytes());
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.push(kind_byte_of(&RecordKind::Noop) | FRAME_VERSION_V2_FLAG);
+        let mut old = Vec::new();
+        old.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        old.extend_from_slice(&crc32c(&body).to_le_bytes());
+        old.extend_from_slice(&body);
+        let err = decode_frame_bytes(&old).expect_err("pre-v3 frame must be refused");
+        assert!(
+            err.to_string().contains("not v3") || err.to_string().contains("too short"),
+            "expected pre-v3 refusal, got {err}"
+        );
+        println!("405-1 frame v3 log cases N=4 (reopen, mismatch, scan, pre-v3 refusal)");
+    }
+
+    /// Issue #405 leader note 1: a v2 WAL of only Noop frames (each
+    /// len=21, CRC-valid, short enough to fail the v3 length test
+    /// before any CRC check) must be refused at open as a hard error
+    /// and left byte-identical — never truncated as a torn tail.
+    /// N=3 frames.
+    #[test]
+    fn v2_only_noop_wal_refused_and_left_byte_identical_405() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg = dir.path().join("00000000000000000001.seg");
+        let mut bytes = Vec::new();
+        for seq in 1..=3u64 {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes()); // term
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(kind_byte_of(&RecordKind::Noop) | FRAME_VERSION_V2_FLAG);
+            bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            bytes.extend_from_slice(&crc32c(&body).to_le_bytes());
+            bytes.extend_from_slice(&body);
+        }
+        std::fs::write(&seg, &bytes).expect("write v2 segment");
+        let err = match Wal::open(
+            dir.path(),
+            WalConfig {
+                segment_bytes: 1 << 20,
+                sync: WalSync::Batch,
+            },
+        ) {
+            Ok(_) => panic!("v2-only WAL must be refused at open"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("pre-v3"),
+            "expected pre-v3 refusal, got {err}"
+        );
+        let after = std::fs::read(&seg).expect("read segment after refused open");
+        assert_eq!(
+            after, bytes,
+            "segment must be left byte-identical (no truncation)"
+        );
+        // The read-only scan refuses too (same hard error, N=3 frames).
+        assert!(scan_wal_dir_read_only(dir.path())
+            .expect_err("read-only scan must refuse pre-v3")
+            .to_string()
+            .contains("pre-v3"));
+        println!("405-1 v2-only-Noop WAL refusal cases N=3 frames, bytes identical");
     }
 
     /// Issue #430 (table test): a first `Wal::open` of a NEW wal
@@ -3271,11 +3508,14 @@ mod tests {
     /// never advance past a sealed segment whose sync failed.
     #[test]
     fn f01_rotation_sync_failure_fails_append_before_write() {
+        // segment_bytes=96: a v3 Noop frame is 33 wire bytes (was 25
+        // in v2), so 96 fits exactly two frames and the third append
+        // rotates (64 would rotate on the second v3 frame).
         let dir = tempfile::tempdir().expect("tempdir");
         let wal = Wal::open(
             dir.path(),
             WalConfig {
-                segment_bytes: 64,
+                segment_bytes: 96,
                 sync: WalSync::Batch,
             },
         )
@@ -3316,7 +3556,7 @@ mod tests {
         let wal = Wal::open(
             dir.path(),
             WalConfig {
-                segment_bytes: 64,
+                segment_bytes: 96,
                 sync: WalSync::Batch,
             },
         )

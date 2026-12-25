@@ -72,7 +72,10 @@ use crate::LogRecord;
 /// dictionary-reference records; a v8 peer would reject/misread such
 /// partition files (snapshot install copies them), so mixed pairs are
 /// refused fail-closed.
-pub const PROTO_VERSION: u32 = 9;
+/// v10 (disk format v10, issue #405 step 405-1): WAL frames are v3
+/// and carry the proposing leader id; a v9 peer cannot decode them,
+/// so mixed pairs are refused fail-closed at the handshake.
+pub const PROTO_VERSION: u32 = 10;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript
@@ -778,6 +781,9 @@ fn parse_snapshot_manifest(body: &[u8]) -> Result<SnapshotManifest> {
     Ok(SnapshotManifest {
         seq,
         term,
+        // Manual wire carries no u64 leader (manual mode has none);
+        // the text/Raft-package manifest carries `base_leader`.
+        base_leader: None,
         entries,
         visible,
         open_tx,
