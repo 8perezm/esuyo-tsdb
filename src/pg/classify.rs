@@ -1,0 +1,1106 @@
+use super::*;
+
+pub(super) fn strip_leading_comments(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            sql = match rest.find('\n') {
+                Some(pos) => &rest[(pos + 1).min(rest.len())..],
+                None => "",
+            };
+        } else if trimmed.starts_with("/*") {
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = trimmed.len();
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            sql = &trimmed[end.min(trimmed.len())..];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+pub(super) fn first_word(s: &str) -> (String, &str) {
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (s[..end].to_ascii_uppercase(), &s[end..])
+}
+
+pub(super) fn next_token(s: &str) -> (String, &str) {
+    let trimmed = s.trim_start();
+    let mut end = 0usize;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (trimmed[..end].to_string(), &trimmed[end..])
+}
+
+/// Parse a `LISTEN`/`NOTIFY` channel identifier at the head of
+/// `rest`: a double-quoted identifier (case preserved, `""`
+/// unescaped) or an unquoted one (folded to lowercase, as
+/// PostgreSQL folds identifiers). Returns the channel and the
+/// unconsumed remainder.
+fn parse_channel_token(rest: &str) -> Option<(String, &str)> {
+    let t = rest.trim_start();
+    if let Some(quoted) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '"' {
+                if quoted[i + 1..].starts_with('"') {
+                    out.push('"');
+                    // skip the escaped quote on the next iteration
+                    let _ = chars.next();
+                } else {
+                    return Some((out, &quoted[(i + 1).min(quoted.len())..]));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    } else {
+        let mut end = 0usize;
+        for (i, ch) in t.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+                end = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 {
+            return None;
+        }
+        Some((t[..end].to_ascii_lowercase(), &t[end..]))
+    }
+}
+
+fn parse_channel_ident(rest: &str) -> Option<String> {
+    let (ch, after) = parse_channel_token(rest)?;
+    let tail = after.trim().trim_end_matches(';').trim();
+    if tail.is_empty() && !ch.is_empty() {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
+/// Parse a string literal at the head of `rest`: `'...'`
+/// (`''` escape), `E'...'` (backslash escapes) or a
+/// dollar-quoted `$tag$...$tag$` literal.
+fn parse_string_literal(rest: &str) -> Option<(String, &str)> {
+    let t = rest.trim_start();
+    if let Some(dollar) = t.strip_prefix('$') {
+        let close = dollar.find('$')?;
+        let tag = &dollar[..close];
+        if tag.len() > 63 || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let marker = format!("${tag}$");
+        let body_start = t.len() - dollar.len() + close + 1;
+        let body = &t[body_start..];
+        let end = body.find(&marker)?;
+        return Some((body[..end].to_string(), &body[end + marker.len()..]));
+    }
+    let (bytes, escape) = if let Some(e) = t.strip_prefix("E'").or_else(|| t.strip_prefix("e'")) {
+        (e.as_bytes(), true)
+    } else {
+        let q = t.strip_prefix('\'')?;
+        (q.as_bytes(), false)
+    };
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escape && b == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1] as char;
+            match n {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                other => out.push(other),
+            }
+            i += 2;
+        } else if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+            } else {
+                let s = std::str::from_utf8(bytes).ok()?;
+                return Some((out, &s[(i + 1).min(s.len())..]));
+            }
+        } else {
+            // Copy one UTF-8 scalar (input is &str, so decode by char).
+            let s = &t[t.len() - bytes.len()..];
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    None
+}
+
+/// Parse `NOTIFY <channel> [, '<payload>']`.
+fn parse_notify(rest: &str) -> Option<(String, String)> {
+    let (channel, after) = parse_channel_token(rest)?;
+    if channel.is_empty() {
+        return None;
+    }
+    let t = after.trim_start();
+    if let Some(payload_part) = t.strip_prefix(',') {
+        let (payload, tail) = parse_string_literal(payload_part)?;
+        let tail = tail.trim().trim_end_matches(';').trim();
+        if tail.is_empty() {
+            Some((channel, payload))
+        } else {
+            None
+        }
+    } else {
+        let tail = t.trim_end_matches(';').trim();
+        if tail.is_empty() {
+            Some((channel, String::new()))
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_set(rest: &str) -> Vec<(String, String)> {
+    let mut s = rest;
+    for _ in 0..2 {
+        let (word, after) = first_word(s.trim_start());
+        if word == "LOCAL" || word == "SESSION" {
+            s = after;
+        } else {
+            break;
+        }
+    }
+    let (name, after_name) = next_token(s);
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let mut value_part = after_name.trim_start();
+    if let Some(stripped) = value_part.strip_prefix('=') {
+        value_part = stripped;
+    } else {
+        let (word, after) = first_word(value_part);
+        if word == "TO" {
+            value_part = after;
+        }
+    }
+    vec![(name.to_ascii_lowercase(), unquote_value(value_part))]
+}
+
+/// Parse `DECLARE <name> [WITH HOLD] CURSOR [WITH HOLD] FOR <select>`.
+fn parse_declare(rest: &str) -> Option<(String, String, bool)> {
+    let t = rest.trim();
+    let upper = t.to_ascii_uppercase();
+    let hold = upper.contains("WITH HOLD");
+    let for_pos = upper.find(" FOR ")?;
+    let head = t[..for_pos].trim();
+    let query = t[for_pos + 5..].trim().trim_end_matches(';').trim();
+    if query.is_empty() {
+        return None;
+    }
+    let head_up = head.to_ascii_uppercase();
+    let cursor_pos = head_up.find("CURSOR")?;
+    let mut name_part = head[..cursor_pos].trim();
+    // `DECLARE <name> WITH HOLD CURSOR ...` puts WITH HOLD between the name
+    // and CURSOR; strip it so the cursor is registered under its real name.
+    if let Some(pos) = name_part.to_ascii_uppercase().find("WITH HOLD") {
+        name_part = name_part[..pos].trim();
+    }
+    let name = if let Some(r) = name_part.strip_prefix('"') {
+        r.trim_end_matches('"').to_string()
+    } else {
+        name_part.to_string()
+    };
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, query.to_string(), hold))
+}
+
+fn parse_fetch_move(rest: &str) -> (String, FetchAmount, FetchDir) {
+    let mut t = rest.trim().trim_end_matches(';').trim();
+    let mut dir = FetchDir::Forward;
+    let mut amount = FetchAmount::Next;
+    loop {
+        let (w, after) = next_token(t);
+        if w.is_empty() {
+            break;
+        }
+        match w.to_ascii_uppercase().as_str() {
+            "FORWARD" => dir = FetchDir::Forward,
+            "NEXT" => amount = FetchAmount::Next,
+            "ALL" => amount = FetchAmount::All,
+            "PRIOR" | "LAST" | "FIRST" | "BACKWARD" | "RELATIVE" | "ABSOLUTE" => {
+                dir = FetchDir::Scroll
+            }
+            "FROM" | "IN" => {
+                t = after;
+                break;
+            }
+            _ => {
+                if w.chars().all(|c| c.is_ascii_digit()) {
+                    amount = FetchAmount::Count(w.parse::<usize>().unwrap_or(1));
+                } else {
+                    break; // the cursor name
+                }
+            }
+        }
+        t = after.trim_start();
+    }
+    (cursor_name_token(t), amount, dir)
+}
+
+/// Parse `LOCK [TABLE] <t>[, <t>...] [IN <mode> MODE] [NOWAIT]` (the
+/// text after the LOCK keyword) into normalised table names (schema
+/// prefix stripped, lowercased, unquoted) and the uppercased lock
+/// mode (PostgreSQL's default is ACCESS EXCLUSIVE).
+fn parse_lock_table(rest: &str) -> (Vec<String>, String) {
+    let mut s = rest.trim().trim_end_matches(';').trim();
+    if s.len() > 5 && s[..5].eq_ignore_ascii_case("TABLE") {
+        s = s[5..].trim_start();
+    }
+    let upper = s.to_ascii_uppercase();
+    let (tables_part, mode_part) = match upper.find(" IN ") {
+        Some(i) => (&s[..i], &s[i + 4..]),
+        None => (s, ""),
+    };
+    let mut mode = mode_part
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_ascii_uppercase();
+    if let Some(i) = mode.find("NOWAIT") {
+        mode = mode[..i].trim().to_string();
+    }
+    if mode.ends_with(" MODE") {
+        mode = mode[..mode.len() - 5].trim().to_string();
+    }
+    if mode.is_empty() {
+        mode = "ACCESS EXCLUSIVE".to_string();
+    }
+    let mode: String = mode.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tables = tables_part
+        .split(',')
+        .map(|t| {
+            let t = t.trim().trim_matches('"').trim_end_matches(';').trim();
+            let t = t.rsplit('.').next().unwrap_or(t);
+            t.trim_matches('"').to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    (tables, mode)
+}
+
+pub(super) fn classify(sql: &str) -> SessionCmd {
+    let s = strip_leading_comments(sql);
+    let (word, rest) = first_word(s);
+    match word.as_str() {
+        "SET" => {
+            // `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
+            // `SET SESSION AUTHORIZATION`: engine-owned identity.
+            {
+                let (w1, a1) = first_word(rest.trim_start());
+                let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
+                    first_word(a1.trim_start())
+                } else {
+                    (w1, a1)
+                };
+                if w1 == "ROLE" {
+                    return SessionCmd::RoleSet(sql.to_string());
+                }
+                if w1 == "SESSION" {
+                    let (w2, _) = first_word(a1.trim_start());
+                    if w2 == "AUTHORIZATION" {
+                        return SessionCmd::RoleSet(sql.to_string());
+                    }
+                }
+                if w1 == "AUTHORIZATION" {
+                    return SessionCmd::RoleSet(sql.to_string());
+                }
+            }
+            // `SET TRANSACTION ISOLATION LEVEL <level>` and
+            // `SET SESSION CHARACTERISTICS AS TRANSACTION
+            // ISOLATION LEVEL <level>` (pgjdbc's
+            // setTransactionIsolation): remember the level under
+            // `transaction_isolation` so SHOW reports it back.
+            let upper = rest.to_ascii_uppercase();
+            // `SET [SESSION|LOCAL] TIME ZONE 'zone'` is the long form
+            // of `SET timezone = 'zone'`.
+            {
+                let (w1, a1) = first_word(rest.trim_start());
+                let set_local = w1 == "LOCAL";
+                let (w1, a1) = if w1 == "SESSION" || w1 == "LOCAL" {
+                    first_word(a1.trim_start())
+                } else {
+                    (w1, a1)
+                };
+                // H3: `SET TIER POLICY ...` is an engine-level tiering
+                // statement, not a PostgreSQL GUC — forward it to the
+                // engine (which handles it before the general parser).
+                if w1 == "TIER" {
+                    return SessionCmd::Other;
+                }
+                if w1 == "TIME" {
+                    let (w2, a2) = first_word(a1.trim_start());
+                    if w2 == "ZONE" {
+                        let mut v = a2.trim_start();
+                        if let Some(stripped) = v.strip_prefix('=') {
+                            v = stripped.trim_start();
+                        } else {
+                            let (wt, at) = first_word(v);
+                            if wt == "TO" {
+                                v = at.trim_start();
+                            }
+                        }
+                        let value = if v.eq_ignore_ascii_case("default") {
+                            "UTC".to_string()
+                        } else {
+                            unquote_value(v)
+                        };
+                        let pairs = vec![("timezone".to_string(), value)];
+                        return if set_local {
+                            SessionCmd::SetLocal(pairs)
+                        } else {
+                            SessionCmd::Set(pairs)
+                        };
+                    }
+                }
+            }
+            if let Some(pos) = upper.find("ISOLATION LEVEL") {
+                let level = rest[pos + "ISOLATION LEVEL".len()..]
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                if !level.is_empty() {
+                    return SessionCmd::Set(vec![("transaction_isolation".to_string(), level)]);
+                }
+            }
+            let (w0, _) = first_word(rest.trim_start());
+            if w0 == "LOCAL" {
+                SessionCmd::SetLocal(parse_set(rest))
+            } else {
+                SessionCmd::Set(parse_set(rest))
+            }
+        }
+        "RESET" => {
+            let mut r = rest.trim_start();
+            for _ in 0..2 {
+                let (w, after) = first_word(r);
+                if w == "LOCAL" || w == "SESSION" {
+                    r = after.trim_start();
+                } else {
+                    break;
+                }
+            }
+            let (name, after_name) = next_token(r);
+            if name.eq_ignore_ascii_case("TIME") {
+                let (w2, _) = next_token(after_name);
+                if w2.eq_ignore_ascii_case("ZONE") {
+                    return SessionCmd::Reset(Some("timezone".to_string()));
+                }
+            }
+            if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
+                SessionCmd::Reset(None)
+            } else if name.eq_ignore_ascii_case("ROLE")
+                || name.eq_ignore_ascii_case("AUTHORIZATION")
+            {
+                // RESET ROLE / RESET SESSION AUTHORIZATION: engine-owned.
+                SessionCmd::RoleSet(sql.to_string())
+            } else {
+                SessionCmd::Reset(Some(name.to_ascii_lowercase()))
+            }
+        }
+        "SHOW" => {
+            let (name, _) = next_token(rest);
+            // H3: `SHOW TIERS` is an engine-level tiering statement,
+            // not an unknown GUC.
+            if name.eq_ignore_ascii_case("TIERS") {
+                return SessionCmd::Other;
+            }
+            // `SHOW TRANSACTION ISOLATION LEVEL` (pgjdbc's
+            // getTransactionIsolation) is PG's long form of
+            // `SHOW transaction_isolation`.
+            if name.eq_ignore_ascii_case("TRANSACTION")
+                && rest.to_ascii_uppercase().contains("ISOLATION")
+            {
+                return SessionCmd::Show("transaction_isolation".to_string());
+            }
+            // `SHOW TIME ZONE` is the long form of `SHOW timezone`.
+            if name.eq_ignore_ascii_case("TIME") {
+                let (_, after_name) = next_token(rest);
+                let (w2, _) = next_token(after_name);
+                if w2.eq_ignore_ascii_case("ZONE") {
+                    return SessionCmd::Show("timezone".to_string());
+                }
+            }
+            if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
+                SessionCmd::ShowAll
+            } else {
+                SessionCmd::Show(name.to_ascii_lowercase())
+            }
+        }
+        "BEGIN" => SessionCmd::Begin,
+        "LOCK" => {
+            let (tables, mode) = parse_lock_table(rest);
+            SessionCmd::LockTable { tables, mode }
+        }
+        "START" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "TRANSACTION" {
+                SessionCmd::Begin
+            } else {
+                SessionCmd::Other
+            }
+        }
+        "COMMIT" | "END" => SessionCmd::Commit,
+        "ROLLBACK" => {
+            let (w2, after) = first_word(rest.trim_start());
+            if w2 == "TO" {
+                // `ROLLBACK TO [SAVEPOINT] <name>`
+                let mut r = after.trim_start();
+                let (w3, after3) = first_word(r);
+                if w3 == "SAVEPOINT" {
+                    r = after3.trim_start();
+                }
+                SessionCmd::RollbackToSavepoint(savepoint_name_token(r))
+            } else {
+                SessionCmd::Rollback
+            }
+        }
+        "SAVEPOINT" => SessionCmd::Savepoint(savepoint_name_token(rest)),
+        "RELEASE" => {
+            // `RELEASE [SAVEPOINT] <name>`
+            let mut r = rest.trim_start();
+            let (w2, after) = first_word(r);
+            if w2 == "SAVEPOINT" {
+                r = after.trim_start();
+            }
+            SessionCmd::ReleaseSavepoint(savepoint_name_token(r))
+        }
+        "DISCARD" => {
+            let (w2, _) = first_word(rest.trim_start());
+            if w2 == "ALL" {
+                SessionCmd::DiscardAll
+            } else if matches!(w2.as_str(), "TEMP" | "PLANS" | "SEQUENCES") {
+                SessionCmd::DiscardOther(match w2.as_str() {
+                    "TEMP" => "TEMP",
+                    "PLANS" => "PLANS",
+                    _ => "SEQUENCES",
+                })
+            } else {
+                SessionCmd::Unsupported("DISCARD".to_string())
+            }
+        }
+        "DEALLOCATE" => {
+            let mut r = rest.trim_start();
+            let (w2, after) = first_word(r);
+            if w2 == "PREPARE" {
+                r = after;
+            }
+            let (name, _) = next_token(r);
+            if name.eq_ignore_ascii_case("ALL") || name.is_empty() {
+                SessionCmd::Deallocate(None)
+            } else {
+                SessionCmd::Deallocate(Some(name.trim_matches('"').to_string()))
+            }
+        }
+        "LISTEN" => match parse_channel_ident(rest) {
+            Some(ch) => SessionCmd::Listen(ch),
+            None => SessionCmd::ListenBad("syntax error in LISTEN".to_string()),
+        },
+        "UNLISTEN" => {
+            let t = rest.trim().trim_end_matches(';').trim();
+            if t.is_empty() || t == "*" {
+                SessionCmd::Unlisten(None)
+            } else {
+                match parse_channel_ident(rest) {
+                    Some(ch) => SessionCmd::Unlisten(Some(ch)),
+                    None => SessionCmd::ListenBad("syntax error in UNLISTEN".to_string()),
+                }
+            }
+        }
+        "NOTIFY" => match parse_notify(rest) {
+            Some((channel, payload)) => SessionCmd::Notify { channel, payload },
+            None => SessionCmd::ListenBad("syntax error in NOTIFY".to_string()),
+        },
+        "COPY" => match copy::parse_copy_spec(s) {
+            Ok(spec) => match spec.direction {
+                CopyDirection::In => SessionCmd::CopyIn(spec),
+                CopyDirection::Out => SessionCmd::CopyOut(spec),
+            },
+            Err(e) => SessionCmd::CopyBad(e.code, e.message),
+        },
+        "DECLARE" => match parse_declare(rest) {
+            Some((name, query, hold)) => SessionCmd::Declare { name, query, hold },
+            None => SessionCmd::Unsupported("DECLARE".to_string()),
+        },
+        "FETCH" => {
+            let (name, amount, dir) = parse_fetch_move(rest);
+            SessionCmd::Fetch { name, amount, dir }
+        }
+        "MOVE" => {
+            // Storage-tier statements (`MOVE PARTITION ... TO TIER ...`,
+            // `MOVE PARTITIONS OLDER THAN ...`) are an esuyo extension
+            // handled by the engine, not cursor moves: route them to
+            // the normal path (a cursor literally named `partition`
+            // consequently cannot be moved/fetched by that name).
+            let (w2, _) = first_word(rest.trim_start());
+            if w2.eq_ignore_ascii_case("PARTITION") || w2.eq_ignore_ascii_case("PARTITIONS") {
+                SessionCmd::Other
+            } else {
+                let (name, amount, dir) = parse_fetch_move(rest);
+                SessionCmd::Move { name, amount, dir }
+            }
+        }
+        "CLOSE" => {
+            let (name, _) = next_token(rest);
+            SessionCmd::Close(name.trim_matches('"').to_string())
+        }
+        _ => SessionCmd::Other,
+    }
+}
+
+/// Split a simple-query string on top-level semicolons, respecting
+/// single/double quotes, line and (nested) block comments, and
+/// dollar-quoted strings.
+pub(super) fn split_top_level(sql: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
+    let bytes = sql.as_bytes();
+    let mut state = State::Normal;
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match &state {
+            State::Normal => {
+                let b = bytes[i];
+                if b == b'\'' {
+                    state = State::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    state = State::Double;
+                    i += 1;
+                } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+                    state = State::LineComment;
+                    i += 2;
+                } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(1);
+                    i += 2;
+                } else if b == b'$' {
+                    if let Some(tag_len) = dollar_tag_len(bytes, i) {
+                        state = State::Dollar(bytes[i..i + tag_len].to_vec());
+                        i += tag_len;
+                    } else {
+                        i += 1;
+                    }
+                } else if b == b';' {
+                    let piece = sql[start..i].trim();
+                    if sql_has_content(piece) {
+                        pieces.push(piece.to_string());
+                    }
+                    i += 1;
+                    start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Single => {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::Double => {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::LineComment => {
+                if bytes[i] == b'\n' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::BlockComment(depth) => {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(depth + 1);
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    let next = depth.saturating_sub(1);
+                    state = if next == 0 {
+                        State::Normal
+                    } else {
+                        State::BlockComment(next)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Dollar(tag) => {
+                if bytes[i..].starts_with(tag.as_slice()) {
+                    i += tag.len();
+                    state = State::Normal;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let piece = sql[start..].trim();
+    if sql_has_content(piece) {
+        pieces.push(piece.to_string());
+    }
+    pieces
+}
+
+/// True when `sql` has at least one byte outside whitespace and
+/// comments. A comment-only tail (`SELECT 1; -- note`) is not a
+/// statement: PostgreSQL executes just the first statement instead
+/// of failing with "expected exactly one SQL statement".
+fn sql_has_content(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn dollar_tag_len(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i) == Some(&b'$') {
+        return Some(2);
+    }
+    if !matches!(bytes.get(i), Some(b) if b.is_ascii_alphabetic() || *b == b'_') {
+        return None;
+    }
+    while let Some(b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || *b == b'_' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if bytes.get(i) == Some(&b'$') {
+        Some(i + 1 - start)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+pub(super) fn err_info(code: &str, message: String) -> ErrorInfo {
+    ErrorInfo::new(SEVERITY_ERROR.to_string(), code.to_string(), message)
+}
+
+pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
+    let code = match e {
+        EngineError::Parse(_) => "42601",
+        // PostgreSQL raises 54001 (statement_too_complex) with the
+        // message "stack depth limit exceeded" for over-deep input.
+        EngineError::StackDepthExceeded(_) => "54001",
+        EngineError::TableNotFound(_) => "42P01",
+        EngineError::UnknownColumn(_) => "42703",
+        EngineError::TableExists(_) => "42P07",
+        EngineError::DivisionByZero => "22012",
+        EngineError::Overflow(msg)
+            if msg.contains("timestamp out of range") || msg.contains("date out of range") =>
+        {
+            "22008"
+        }
+        EngineError::FloatDomain(msg) if msg.starts_with("cannot take logarithm") => "2201E",
+        EngineError::FloatDomain(_) => "2201F",
+        EngineError::Overflow(_) => "22003",
+        // PostgreSQL reports an invalid `date_trunc` unit as
+        // `invalid_parameter_value` (22023), not feature-not-supported.
+        EngineError::Unsupported(msg) if msg.starts_with("date_trunc unit") => "22023",
+        EngineError::Unsupported(_) => "0A000",
+        EngineError::UndefinedFunction(_) => "42883",
+        // A rejected temporal cast from pg_cast is `cannot_coerce`
+        // (42846), not a generic datatype mismatch (42804).
+        EngineError::TypeError(msg)
+            if msg.starts_with("cannot cast type ")
+                || (msg.starts_with("cannot cast ")
+                    && (msg.contains(" to interval")
+                        || msg.starts_with("cannot cast interval to"))) =>
+        {
+            "42846"
+        }
+        // PostgreSQL raises these impossible-frame-ordering errors as
+        // `windowing_error` (42P20), not a generic datatype mismatch.
+        EngineError::TypeError(msg)
+            if msg.starts_with("frame starting from following row")
+                || msg.starts_with("frame starting from current row")
+                || msg.starts_with("frame ending at preceding row")
+                || msg.starts_with("cannot copy window") =>
+        {
+            "42P20"
+        }
+        // Scalar subquery cardinality violation (PostgreSQL 21000).
+        EngineError::TypeError(msg) if msg.contains("more than one row returned by a subquery") => {
+            "21000"
+        }
+        // Tier layout statements refused inside an explicit
+        // transaction (25001 active_sql_transaction).
+        EngineError::TypeError(msg) if msg.starts_with("tier layout statement") => "25001",
+        // ON CONFLICT DO UPDATE affecting one row twice (21000).
+        EngineError::TypeError(msg)
+            if msg == "ON CONFLICT DO UPDATE command cannot affect row a second time" =>
+        {
+            "21000"
+        }
+        EngineError::TypeError(msg)
+            if msg.starts_with("invalid input syntax for type json")
+                || (msg.starts_with("invalid ") && msg.contains(" literal:")) =>
+        {
+            // PostgreSQL reports malformed json/jsonb input, and malformed
+            // literal/parameter input phrased by the engine as
+            // "invalid long literal:...", as 22P02
+            // (invalid_text_representation), not a generic type error
+            // (review round 2: deferred INSERT decode must match PG).
+            "22P02"
+        }
+        // PostgreSQL classifies malformed input literals by target
+        // type: datetime-family types (date/timestamp/time/interval)
+        // are 22007 (invalid_datetime_format); every other type is
+        // 22P02 (invalid_text_representation). Verified against a
+        // PostgreSQL 18 oracle. Out-of-range strings for integer
+        // types never reach here (they are `Overflow` -> 22003).
+        EngineError::TypeError(msg) if msg.starts_with("invalid input syntax for type ") => {
+            let ty = msg
+                .strip_prefix("invalid input syntax for type ")
+                .unwrap_or_default();
+            if ty.starts_with("date")
+                || ty.starts_with("timestamp")
+                || ty.starts_with("time")
+                || ty.starts_with("interval")
+            {
+                "22007"
+            } else {
+                "22P02"
+            }
+        }
+        // PostgreSQL: a well-formed datetime literal whose field
+        // values are impossible (month 13, hour 25,...) is 22008
+        // (datetime_field_overflow), as is a value outside the
+        // representable timestamp range.
+        EngineError::TypeError(msg)
+            if msg.starts_with("date/time field value out of range")
+                || msg.starts_with("timestamp out of range")
+                || msg.starts_with("date out of range") =>
+        {
+            "22008"
+        }
+        EngineError::TypeError(msg) if msg.starts_with("invalid timestamp literal") => {
+            // PostgreSQL reports malformed timestamp literals as
+            // 22007 (invalid_datetime_format).
+            "22007"
+        }
+        // PostgreSQL: `cannot cast type X to Y` is 42846
+        // (cannot_coerce); float domain errors are 2201E/2201F.
+        EngineError::TypeError(msg) if msg.starts_with("cannot cast") => "42846",
+        EngineError::TypeError(msg) if msg.starts_with("cannot take logarithm") => "2201E",
+        EngineError::TypeError(msg) if msg.starts_with("cannot take square root") => "2201F",
+        EngineError::TypeError(msg) => {
+            if msg.starts_with("timestamp out of range")
+                || msg.contains("date field value out of range")
+                || msg.contains("time field value out of range")
+            {
+                // PostgreSQL datetime_field_overflow / datetime_value_out_of_range.
+                "22008"
+            } else if msg.contains("overflow") {
+                "22003"
+            } else if msg.contains("division by zero") {
+                "22012"
+            } else if msg.contains("time zone") && msg.contains("not recognized") {
+                // PostgreSQL: unknown time zone name (22023).
+                "22023"
+            } else if msg.contains("step size must not be zero") {
+                // PostgreSQL: invalid_parameter_value for a
+                // generate_series step of zero (F7).
+                "22023"
+            } else if msg.contains("ntile argument") || msg.contains("nth_value argument") {
+                // PostgreSQL: invalid_parameter_value for a
+                // non-positive ntile/nth_value argument.
+                "22023"
+            } else {
+                "42804"
+            }
+        }
+        EngineError::InvalidDate(_) => "22007",
+        EngineError::InvalidName(_) | EngineError::InvalidColumnType(_) => "22023",
+        EngineError::ReadOnlyReplica(_) => "25006",
+        EngineError::NotLeader(_) => "25006",
+        EngineError::Cancelled(_) => "57014",
+        EngineError::OutcomeUnknown(_) => "40001",
+        EngineError::SchemaChanged(_) => "40001",
+        EngineError::LogGap(_) => "55000",
+        EngineError::ResultTooLarge(_) => "53200",
+        EngineError::InvalidSavepoint(_) => "3B001",
+        EngineError::PayloadTooLong => "54000",
+        EngineError::LockNotAvailable(_) => "55P03",
+        EngineError::DeadlockDetected(_) => "40P01",
+        EngineError::InExplicitTransaction(_) => "25001",
+        EngineError::NoActiveTransaction(_) => "25P01",
+        // Schema-change / atomic-COPY mappings (design §6).
+        EngineError::DuplicateColumn(_) => "42701",
+        EngineError::DependentColumn(_) => "2BP01",
+        EngineError::DependentObjects(_) => "2BP01",
+        EngineError::MatViewNotPopulated(_) => "55000",
+        EngineError::WrongObjectType(_) => "42809",
+        EngineError::ActiveTransaction(_) => "25001",
+        EngineError::NotNull(_) => "23502",
+        EngineError::UniqueViolation(_) => "23505",
+        EngineError::CheckViolation(_) => "23514",
+        EngineError::FkViolation(_) => "23503",
+        EngineError::GeneratedColumn(_) => "428C9",
+        EngineError::UndefinedObject(_) => "42704",
+        EngineError::DuplicateObject(_) => "42710",
+        EngineError::InvalidObjectDefinition(_) => "42P17",
+        EngineError::GroupingError(_) => "42803",
+        EngineError::InvalidRecursion(_) => "42P19",
+        EngineError::InvalidTablesampleArgument(_) => "2202H",
+        EngineError::InvalidColumnReference(_) => "42P10",
+        EngineError::ConflictTargetMismatch(_) => "42P10",
+        EngineError::PkIndexLimit(_) => "53400",
+        EngineError::InvalidGrantOperation(_) => "0LP01",
+        EngineError::InvalidParameterValue(_) => "22023",
+        EngineError::ParameterCannotBeChanged(_) => "55P02",
+        EngineError::PermissionDenied(_) => "42501",
+        EngineError::UndefinedRole(_) => "42704",
+        EngineError::SeqUndefined(_) | EngineError::LastvalUndefined => "55000",
+        EngineError::PartitionClosed(_) => "55000",
+        EngineError::SchemaMismatch(_) => "55000",
+        EngineError::TierUnavailable(_) => "58030",
+        // A NUL byte in a SYMBOL/VARCHAR/TEXT value is rejected by the
+        // symbol dictionary (the PostgreSQL character-type rule): that
+        // is bad input data, not an engine fault. Only the
+        // dictionary-capacity case is internal.
+        EngineError::InvalidSymbol(msg) if msg.contains("dictionary exceeds") => "XX000",
+        EngineError::InvalidSymbol(_) => "22023",
+        // PostgreSQL's errcode_for_file_access() maps both ENOSPC
+        // (StorageFull) and EDQUOT (QuotaExceeded) to 53100 disk_full.
+        EngineError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) =>
+        {
+            "53100"
+        }
+        // F3 (durability audit): corrupt on-disk data files are
+        // data_corrupted (XX001), a corrupt replication log is
+        // XX002 — both distinct from the generic internal XX000 so
+        // operators can tell media corruption from engine bugs.
+        EngineError::CorruptColumnFile(_) => "XX001",
+        EngineError::CorruptLog(_) => "XX002",
+        _ => "XX000",
+    };
+    err_info(code, e.to_string())
+}
+
+/// Parse a PostgreSQL `statement_timeout` value (bare integer =
+/// milliseconds; suffixes `us`/`ms`/`s`/`min`/`h`/`d` and long forms)
+/// into milliseconds. `None` = unparseable (caller falls back to the
+/// server default).
+pub(super) fn parse_statement_timeout_value(raw: &str) -> Option<u64> {
+    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
+    if v.is_empty() || v.starts_with('-') {
+        return None;
+    }
+    const SUFFIXES: &[(&str, f64)] = &[
+        ("microseconds", 0.001),
+        ("microsecond", 0.001),
+        ("milliseconds", 1.0),
+        ("millisecond", 1.0),
+        ("seconds", 1_000.0),
+        ("second", 1_000.0),
+        ("minutes", 60_000.0),
+        ("minute", 60_000.0),
+        ("hours", 3_600_000.0),
+        ("hour", 3_600_000.0),
+        ("days", 86_400_000.0),
+        ("day", 86_400_000.0),
+        ("us", 0.001),
+        ("µs", 0.001),
+        ("ms", 1.0),
+        ("secs", 1_000.0),
+        ("sec", 1_000.0),
+        ("mins", 60_000.0),
+        ("min", 60_000.0),
+        ("hrs", 3_600_000.0),
+        ("hr", 3_600_000.0),
+        ("s", 1_000.0),
+        ("h", 3_600_000.0),
+        ("d", 86_400_000.0),
+    ];
+    let (num, mult) = SUFFIXES
+        .iter()
+        .find(|(suf, _)| v.ends_with(suf))
+        .map_or((v.as_str(), 1.0), |(suf, m)| {
+            (v[..v.len() - suf.len()].trim(), *m)
+        });
+    let n: f64 = num.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some((n * mult).round().min(u64::MAX as f64) as u64)
+}
+
+/// Parse a per-query result memory limit. A bare integer is bytes;
+/// suffixes `kb`/`mb`/`gb` (case-insensitive, optional `b`, optional
+/// spaces) scale to bytes. `None` = unparseable (caller falls back to
+/// the server default). `0` disables the guard.
+pub(super) fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
+    crate::sql::mem_budget::parse_limit(raw)
+}
+
+/// Parse a libpq-style startup `options` string (`-c name=value`
+/// repeated).
+pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
+    // Tokenise on whitespace outside single quotes.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for c in s.chars() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    toks.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if (t == "-c" || t == "--") && i + 1 < toks.len() {
+            let pair = &toks[i + 1];
+            if let Some(eq) = pair.find('=') {
+                out.push((
+                    pair[..eq].trim().to_ascii_lowercase(),
+                    pair[eq + 1..].trim().trim_matches('"').to_string(),
+                ));
+            }
+            i += 2;
+        } else if let Some(rest) = t.strip_prefix("-c") {
+            if let Some(eq) = rest.find('=') {
+                out.push((
+                    rest[..eq].trim().to_ascii_lowercase(),
+                    rest[eq + 1..].trim().trim_matches('"').to_string(),
+                ));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Remove and count pending ParseComplete markers queued *after*
+/// execute `seq` (Bug #22; see `SessionState::deferred_parse_complete_after`).
+/// Same FIFO/front-pop discipline as `take_no_data_markers`.
+pub(super) fn take_parse_complete_markers(
+    session: &std::sync::Mutex<SessionState>,
+    seq: usize,
+) -> usize {
+    let mut g = lock_session(session);
+    let mut n = 0;
+    while g.deferred_parse_complete_after.front() == Some(&seq) {
+        g.deferred_parse_complete_after.pop_front();
+        n += 1;
+    }
+    n
+}
