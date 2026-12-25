@@ -202,6 +202,12 @@ pub(crate) struct CertifyRequest<'a> {
     /// Engine repl write lock (reentrant): held (with the writer
     /// guard, innermost last) at capture and re-verification.
     pub write_lock: Option<&'a parking_lot::ReentrantMutex<()>>,
+    /// Tier registry (#446): when present, certification pins the
+    /// captured `(date, tier)` location for its whole duration so a
+    /// concurrent tier MOVE cannot switch and delete the captured
+    /// copy between capture and the off-lock payload/column reads
+    /// (the move still switches; only the source deletion waits).
+    pub tier_registry: Option<std::sync::Arc<crate::tiering::TierRegistry>>,
     /// Lock-consistent state sample (called only under `write_lock`).
     pub sample: &'a dyn Fn() -> LockSample,
 }
@@ -630,6 +636,38 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
     Ok(Some(target))
 }
 
+/// Test pause inside [`certify_partition`], fired after capture and
+/// the column CRC pass, immediately before the overlay-payload reads,
+/// scoped to one partition root. Lets a test move/delete the captured
+/// copy in exactly the window #446 describes (a tier move switches
+/// and deletes the source while certification holds only captured
+/// paths, not the copy itself).
+#[cfg(any(test, feature = "fault-inject"))]
+type CertifyPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static CERTIFY_PAUSE_HOOK: std::sync::Mutex<Option<CertifyPauseHook>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: armed by tests
+pub(crate) fn set_certify_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *crate::lock(&CERTIFY_PAUSE_HOOK) = Some((path, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_certify_pause_hook(part_root: &Path) {
+    let hook = {
+        let mut slot = crate::lock(&CERTIFY_PAUSE_HOOK);
+        match slot.as_ref() {
+            Some((p, _)) if p.as_path() == part_root => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Write the candidate manifest with the rule-8 uncertain-publish
 /// discipline: on [`Error::UncertainPublish`] (rename landed, dir
 /// fsync failed) re-read the target; retry idempotently when the
@@ -667,6 +705,19 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
             "no repl write-lock sample available (rows-at-lsn unprovable)".to_string(),
         ));
     };
+    // #446: pin the captured tier location before capture and hold
+    // it to the end of certification. Capture and the phase-2 reads
+    // address the copy by path; without the pin a MOVE finalizing in
+    // that window switches the live location and deletes this copy,
+    // so the payload read fails ENOENT and strict certification
+    // refuses the whole checkpoint (raft failed-stop). With the pin
+    // the source deletion defers until certification drops it; the
+    // next round certifies the live copy at its new location.
+    let _tier_pin = req.tier_registry.as_ref().and_then(|reg| {
+        let date_dir = req.part_root.parent()?;
+        let date = crate::types::Date::parse(date_dir.file_name()?.to_str()?).ok()?;
+        reg.pin_for_root(date, date_dir.parent()?)
+    });
 
     // ---- Phase 1 (under write lock + writer guard): sample, capture.
     // The write lock makes applied/blocked/pending/replay consistent
@@ -849,12 +900,54 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
             sidecar_entries.push((sidecar_name.clone(), len, crc));
         }
     }
+    #[cfg(any(test, feature = "fault-inject"))]
+    run_certify_pause_hook(req.part_root);
     // Overlay payloads must match their pointers before certifying.
     for overlay in [&cap.deleted, &cap.updated] {
         let Some(overlay) = overlay else { continue };
         if let Some(path) = &overlay.payload_path {
             let bytes = match fs::read(path) {
                 Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // #446 (`load_deleted_state`/`load_updated_state`
+                    // twin): a payload that vanished because its
+                    // pointer was superseded/removed (publish GC) or
+                    // the whole captured copy was tier-moved away is
+                    // not corruption of this candidate — defer to the
+                    // re-verification / next round at the live
+                    // location. Still missing under the
+                    // byte-identical pointer is genuine loss and
+                    // refuses exactly as before.
+                    match fs::read(&overlay.pointer_path) {
+                        Ok(now) if now == overlay.overlay.pointer_bytes => {
+                            return fail(format!(
+                                "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
+                                path.display(),
+                                overlay.overlay.txid
+                            ));
+                        }
+                        Ok(_) => {
+                            return Ok(CertifyOutcome::Skipped(
+                                "overlay pointer changed during certification (retry next round)"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(CertifyOutcome::Skipped(
+                                "overlay vanished during certification \
+                                 (publish or tier move raced capture; retry next round)"
+                                    .to_string(),
+                            ));
+                        }
+                        Err(pe) => {
+                            return fail(format!(
+                                "{}: overlay pointer unreadable during certification: {pe} \
+                                 — refusing to certify (#397 Step 1b)",
+                                overlay.pointer_path.display()
+                            ));
+                        }
+                    }
+                }
                 Err(e) => {
                     return fail(format!(
                         "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
@@ -1162,6 +1255,7 @@ pub(crate) fn certify_all(
     mode: CertifyMode,
     write_lock: Option<&parking_lot::ReentrantMutex<()>>,
     sample: &dyn Fn() -> LockSample,
+    tier_registry: Option<std::sync::Arc<crate::tiering::TierRegistry>>,
     identity: &dyn Fn(&str) -> (u64, u64),
 ) -> Result<usize> {
     let mut written = 0usize;
@@ -1206,6 +1300,7 @@ pub(crate) fn certify_all(
                     sym,
                     mode,
                     write_lock,
+                    tier_registry: tier_registry.clone(),
                     sample,
                 };
                 match certify_partition(&req) {

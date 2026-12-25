@@ -1421,6 +1421,7 @@ impl ReplState {
                     crate::manifest_writer::CertifyMode::BestEffort,
                     None,
                     &|| crate::manifest_writer::LockSample::default(),
+                    None,
                     &|table| match self.name_epoch(table) {
                         Some((seq, id)) => (id, seq),
                         None => (0, 0),
