@@ -5118,6 +5118,9 @@ async fn raft_node_reapplies_copy_over_newer_data() {
     if let Ok(text) = std::fs::read_to_string(&path) {
         let rewound: Vec<&str> = text
             .lines()
+            // #397 Step 1c oracle change: hand-rewritten state drops
+            // the CRC trailer (absent trailer = legacy fixture shape).
+            .filter(|l| !l.starts_with("crc="))
             .map(|l| {
                 if l.starts_with("applied_seq=") {
                     "applied_seq=0"

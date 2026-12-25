@@ -607,6 +607,11 @@ fn set_persisted_applied_seq(root: &Path, applied: u64) {
     let text = fs::read_to_string(&path).expect(".repl_state");
     let mut out = String::new();
     for line in text.lines() {
+        // #397 Step 1c oracle change: hand-rewritten state drops the
+        // CRC trailer (absent trailer = legacy fixture shape).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("applied_seq=") {
             let _ = rest;
             out.push_str(&format!("applied_seq={applied}"));

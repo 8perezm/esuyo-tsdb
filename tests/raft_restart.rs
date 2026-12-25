@@ -94,6 +94,11 @@ fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
     let text = std::fs::read_to_string(&path).expect(".repl_state exists");
     let mut out = String::new();
     for line in text.lines() {
+        // #397 Step 1c oracle change: hand-rewritten state drops the
+        // CRC trailer (absent trailer = legacy fixture shape).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if line.starts_with("applied_seq=") {
             out.push_str(&format!("applied_seq={wal_seq}"));
         } else {

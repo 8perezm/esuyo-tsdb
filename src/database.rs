@@ -31,8 +31,8 @@ use crate::error::{Error, Result};
 use crate::partition::{
     cleanup_orphan_partition_skeletons, cleanup_partition_generations, cleanup_tx_staging,
     recover_copy_journals_with_roots, recover_delete_journals, recover_deleted_pointers,
-    recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_update_journals,
-    recover_updated_pointers, RecoveryReport,
+    recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_partition_dir_for_boot,
+    recover_update_journals, recover_updated_pointers, RecoveryReport,
 };
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
@@ -1456,7 +1456,7 @@ impl Database {
         table: &str,
         date: crate::types::Date,
     ) -> Result<RecoveryReport> {
-        self.recover_partition_inner(table, date, true)
+        self.recover_partition_inner(table, date, true, None)
     }
 
     fn recover_partition_inner(
@@ -1464,6 +1464,9 @@ impl Database {
         table: &str,
         date: crate::types::Date,
         cleanup_gens: bool,
+        // `Some(floor)` = boot recovery (`recover_all`): the only
+        // form applying the #397 Step 1c manifest boot cut.
+        boot_floor: Option<u64>,
     ) -> Result<RecoveryReport> {
         // Recovery truncates files; a read-only open must never run it.
         self.ensure_writable()?;
@@ -1501,7 +1504,12 @@ impl Database {
                 skipped_error: None,
             });
         };
-        if cleanup_gens {
+        if let Some(floor) = boot_floor {
+            // #397 Step 1c: startup recovery is the only form that
+            // applies the manifest boot cut (runtime recovery would
+            // cut rows acked after the certification).
+            recover_partition_dir_for_boot(&path, &schema, cleanup_gens, floor)
+        } else if cleanup_gens {
             recover_partition_dir(&path, &schema)
         } else {
             recover_partition_dir_deferred_cleanup(&path, &schema)
@@ -1524,6 +1532,36 @@ impl Database {
     /// propagate as `Err`.
     pub fn recover_all(&self) -> Result<Vec<RecoveryReport>> {
         self.ensure_writable()?;
+        // #397 Step 1c: the persisted replay floor gates the manifest
+        // boot cut (only manifests covering the floor may cut — see
+        // `manifest_recovery::prepare_boot_cut`). Best-effort read:
+        // the replication state loader validates the file (CRC
+        // trailer, strict fields) before replay trusts it; a missing
+        // or unparseable file gates every cut off via floor 0 only
+        // when no synced watermark exists to protect.
+        let boot_floor = {
+            let state_text = fs::read_to_string(self.root.join(".repl_state")).ok();
+            let field = |key: &str| -> u64 {
+                state_text
+                    .as_deref()
+                    .and_then(|text| {
+                        text.lines().find_map(|l| {
+                            l.strip_prefix(key)
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                        })
+                    })
+                    .unwrap_or(0)
+            };
+            // Gate floor from `manifest_recovery::cut_floor`:
+            // manifests may cut only when they cover every
+            // persisted-applied record and the WAL covers the
+            // persisted watermark (else legacy recovery owns it).
+            crate::manifest_recovery::cut_floor(
+                field("synced_seq="),
+                field("applied_seq="),
+                crate::manifest_recovery::wal_last_seq(&self.root),
+            )
+        };
         // Complete any table DROP whose partition deletion was interrupted
         // by a crash BEFORE scanning/discovering partitions: otherwise a
         // half-deleted table is discovered from its lingering `.schema`
@@ -1584,7 +1622,7 @@ impl Database {
                     }
                     let partition_path = date_dir.join(&table_name);
                     partition_roots.push(partition_path.clone());
-                    match self.recover_partition_inner(&table_name, date, false) {
+                    match self.recover_partition_inner(&table_name, date, false, Some(boot_floor)) {
                         Ok(report) => reports.push(report),
                         Err(e) => {
                             reports.push(RecoveryReport::skipped(partition_path, e.to_string()))

@@ -708,6 +708,11 @@ fn truncated_wal_head_reopens_213() {
     let text = std::fs::read_to_string(&state_path).expect("read repl_state");
     let mut out = String::new();
     for line in text.lines() {
+        // #397 Step 1c oracle change: hand-rewritten state drops the
+        // CRC trailer (absent trailer = legacy fixture shape).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if let Some((k, _)) = line.split_once('=') {
             if matches!(k.trim(), "applied_seq" | "synced_seq" | "seal_synced_seq") {
                 out.push_str(&format!("{}=1\n", k.trim()));

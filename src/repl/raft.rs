@@ -8421,6 +8421,13 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect(".repl_state exists");
         let mut out = String::new();
         for line in text.lines() {
+            // #397 Step 1c oracle change: a hand-rewritten state file
+            // drops the CRC trailer (the loader accepts an absent
+            // trailer as the legacy fixture shape; a stale present
+            // trailer would correctly refuse).
+            if line.starts_with("crc=") {
+                continue;
+            }
             if line.starts_with("applied_seq=") {
                 out.push_str(&format!("applied_seq={wal_seq}"));
             } else {

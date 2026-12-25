@@ -384,12 +384,14 @@ fn epochless_renamed_tree_backfills_name_epochs_on_writer_open() {
     );
     let t2_id = header_id(&root.join("1970.01.01/t2"));
     // Simulate the pre-epoch tree: strip every name_epoch line.
+    // The crc= trailer is dropped too (#397 §2.3: hand-rewritten
+    // state files read as legacy absent-trailer state).
     {
         let path = root.join(".repl_state");
         let text = fs::read_to_string(&path).expect("state");
         let kept: Vec<&str> = text
             .lines()
-            .filter(|l| !l.starts_with("name_epoch="))
+            .filter(|l| !l.starts_with("name_epoch=") && !l.starts_with("crc="))
             .collect();
         fs::write(&path, kept.join("\n") + "\n").expect("strip lines");
     }

@@ -1082,7 +1082,9 @@ fn verify_data_flags_foreign_id_when_epoch_line_missing_or_zero() {
         });
         let mut lines: Vec<String> = text
             .lines()
-            .filter(|l| !l.starts_with("name_epoch=61\t"))
+            // #397 Step 1c oracle change: hand-rewritten state drops
+            // the CRC trailer (absent trailer = legacy fixture shape).
+            .filter(|l| !l.starts_with("name_epoch=61\t") && !l.starts_with("crc="))
             .map(str::to_string)
             .collect();
         if !lines.iter().any(|l| l.starts_with("name_epoch=62\t")) {

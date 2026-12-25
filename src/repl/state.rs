@@ -704,6 +704,91 @@ impl ReplState {
             return Ok(());
         }
         let text = fs::read_to_string(&path)?;
+        // #397 Step 1c (§2.3): CRC-32C trailer over every preceding
+        // byte. The applied/synced floors in this file drive replay
+        // and heal decisions, so a present trailer MUST verify — a
+        // mismatch is a torn or forged trust root and refuses loudly
+        // instead of being silently trusted. An absent trailer is
+        // the legacy hand-written fixture shape and is accepted
+        // (every writer since Step 1c emits the trailer).
+        {
+            let trailer_at = if text.starts_with("crc=") {
+                Some(0)
+            } else {
+                text.rfind("\ncrc=")
+            };
+            if let Some(pos) = trailer_at {
+                let line_start = if pos == 0 { 0 } else { pos + 1 };
+                let value = text[line_start + 4..].trim();
+                let expected = u32::from_str_radix(value, 16).map_err(|_| {
+                    Error::Repl(format!(
+                        ".repl_state crc trailer is malformed in {}",
+                        path.display()
+                    ))
+                })?;
+                let actual = crate::repl::log::crc32c(&text.as_bytes()[..line_start]);
+                if actual != expected {
+                    return Err(Error::Repl(format!(
+                        ".repl_state crc mismatch in {} (trailer {expected:08x}, \
+                         computed {actual:08x}) — refusing to trust applied/synced floors",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        // #397 Step 1c (§2.3): a KNOWN field with an unparseable value
+        // refuses loudly instead of being silently skipped (the old
+        // parser dropped the line and ran on defaults — a forged or
+        // torn floor could hide behind a typo). Unknown keys stay
+        // ignored (forward compatibility); absent keys keep defaults.
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let bad = |what: &str| -> Error {
+                Error::Repl(format!(
+                    ".repl_state: unparseable {what} value {v:?} in {}",
+                    path.display()
+                ))
+            };
+            match k.trim() {
+                "mode" => {
+                    if ReplMode::parse(v.trim()).is_none() {
+                        return Err(bad("mode"));
+                    }
+                }
+                "role" => {
+                    if Role::parse(v.trim()).is_none() {
+                        return Err(bad("role"));
+                    }
+                }
+                "term" | "applied_seq" | "synced_seq" | "seal_synced_seq" | "last_write_seq"
+                | "acked_floor" | "snap_base_seq" | "snap_base_term" | "needs_snapshot_seq" => {
+                    if v.trim().parse::<u64>().is_err() {
+                        return Err(bad(k.trim()));
+                    }
+                }
+                "snap_base_crc" => {
+                    if u32::from_str_radix(v.trim(), 16).is_err() {
+                        return Err(bad("snap_base_crc"));
+                    }
+                }
+                "name_epoch" => {
+                    let mut parts = v.trim_end().split('\t');
+                    let ok = matches!(
+                        (parts.next(), parts.next(), parts.next()),
+                        (Some(name), Some(seq), Some(id))
+                            if hex_decode(name).is_some()
+                                && seq.parse::<u64>().is_ok()
+                                && id.parse::<u64>().is_ok()
+                    );
+                    if !ok {
+                        return Err(bad("name_epoch"));
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut g = self.lock_inner();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
@@ -930,7 +1015,15 @@ impl ReplState {
                 use std::os::unix::fs::PermissionsExt;
                 f.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
-            f.write_all(body.as_bytes())?;
+            // #397 Step 1c (§2.3): CRC-32C trailer over the whole
+            // preceding body. The loader verifies a present trailer
+            // and refuses unparseable known fields, so the
+            // applied/synced floors cannot be silently forged/torn.
+            let with_trailer = format!(
+                "{body}crc={:08x}\n",
+                crate::repl::log::crc32c(body.as_bytes())
+            );
+            f.write_all(with_trailer.as_bytes())?;
             f.sync_all()?;
         }
         fs::rename(&tmp, self.state_path())?;

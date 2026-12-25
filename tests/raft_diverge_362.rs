@@ -304,6 +304,10 @@ impl Cluster {
             let text = std::fs::read_to_string(&state_path).expect("read .repl_state");
             let rewritten = text
                 .lines()
+                // #397 Step 1c oracle change: hand-rewritten state
+                // drops the CRC trailer (absent trailer = legacy
+                // fixture shape).
+                .filter(|l| !l.starts_with("crc="))
                 .map(|l| {
                     if l.starts_with("synced_seq=") {
                         format!("synced_seq={applied_now}")

@@ -2083,6 +2083,11 @@ fn tx_restart_scan_finds_open_tx_behind_long_tail() {
     let text = std::fs::read_to_string(&state_path).expect("read state");
     let mut out = String::new();
     for line in text.lines() {
+        // #397 Step 1c oracle change: hand-rewritten state drops the
+        // CRC trailer (absent trailer = legacy fixture shape).
+        if line.starts_with("crc=") {
+            continue;
+        }
         if let Some((k, _)) = line.split_once('=') {
             match k {
                 "applied_seq" => {
