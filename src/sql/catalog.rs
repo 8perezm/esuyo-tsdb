@@ -3252,18 +3252,15 @@ impl TableHandle {
         }
     }
 
-    /// `(source_desc, expected_desc)` pair for a replicated vacuum
-    /// of `date` (equal descs = nothing reclaimable).
-    pub(crate) fn vacuum_descs_for_date(
+    /// Log-position fence for a replicated vacuum of `date`
+    /// (#404 F1; `None` = in-memory or nothing reclaimable).
+    pub(crate) fn vacuum_record_fence_for_date(
         &self,
         date: Date,
-    ) -> Result<Option<(crate::partition::LayoutDesc, crate::partition::LayoutDesc)>> {
+    ) -> Result<Option<crate::vacuum::VacuumRecordFence>> {
         match &self.kind {
             TableKind::Mem(_) => Ok(None),
-            TableKind::Disk(disk) => {
-                let (source, expected, _below) = disk.lock().vacuum_source_desc(date)?;
-                Ok(Some((source, expected)))
-            }
+            TableKind::Disk(disk) => disk.lock().vacuum_record_fence(date),
         }
     }
 

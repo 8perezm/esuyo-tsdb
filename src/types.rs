@@ -1508,7 +1508,14 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// v10 (issue #405 step 405-1) frames carry the proposing leader id
 /// (WAL frame v3) and `term_leaders` is deleted; pre-v10 WALs/data
 /// dirs are refused loudly by the existing exact-version guards.
-pub const DISK_FORMAT_VERSION: u32 = 10;
+/// v11 (issue #404 F1+#456): the `VacuumPartition` WAL record
+/// (kind 21) drops its predicted post-state descriptor for the
+/// source layout plus tombstone/UPDATE overlay identities and
+/// their stored pointer CRCs, so the kind-21 payload shape changes
+/// again vs both v9 and the v10 shape. Exact-version refusal as
+/// above; no migration — a v10-or-older marked directory (and its
+/// WAL) is refused loudly instead of being misdecoded.
+pub const DISK_FORMAT_VERSION: u32 = 11;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -2687,8 +2694,8 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 10);
-        assert!(disk_format_marker_line().contains("FORMAT-10"));
+        assert_eq!(DISK_FORMAT_VERSION, 11);
+        assert!(disk_format_marker_line().contains(&format!("FORMAT-{DISK_FORMAT_VERSION}")));
     }
 
     #[test]
