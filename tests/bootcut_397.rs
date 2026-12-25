@@ -162,10 +162,12 @@ fn drop_wal(root: &Path) {
             let len =
                 u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
                     as usize;
-            if !(21..=512 * 1024 * 1024).contains(&len) || bytes.len() - off - 4 < len {
+            // v3 frames (#405): len >= 29, seq at frame offset
+            // 24..32 (the v2 offset 16..24 now reads the leader).
+            if !(29..=512 * 1024 * 1024).contains(&len) || bytes.len() - off - 4 < len {
                 break;
             }
-            let seq = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().expect("seq field"));
+            let seq = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().expect("seq field"));
             if first_seq.is_none() {
                 first_seq = Some(seq);
             }
