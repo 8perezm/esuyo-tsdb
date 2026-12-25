@@ -190,8 +190,9 @@ fn drop_wal(root: &Path) {
     }
     // The state file tears with the crash too: persisted watermarks
     // read back at their checkpoint values (the post-checkpoint
-    // insert's applied advance never persisted). The crc trailer
-    // is dropped (absent trailer = legacy fixture shape).
+    // insert's applied advance never persisted). A fresh CRC
+    // trailer is recomputed over the rewound body (the loader
+    // requires a verifying trailer; a torn-off trailer refuses).
     let state_path = root.join(".repl_state");
     if let Ok(text) = std::fs::read_to_string(&state_path) {
         let mut out = String::new();
@@ -210,6 +211,10 @@ fn drop_wal(root: &Path) {
                 out.push('\n');
             }
         }
+        out.push_str(&format!(
+            "crc={:08x}\n",
+            esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+        ));
         std::fs::write(&state_path, out).expect("rewind watermarks to checkpoint");
     }
 }
@@ -352,8 +357,8 @@ fn alter_certifies_before_publish_and_piece_skips_pre_alter_append() {
     drop(state);
 
     // Rewind the persisted floors to before the pre-ALTER INSERT
-    // (legacy fixture shape: strip the CRC trailer line hand-editing
-    // now bypasses; the loader accepts an absent trailer).
+    // (strip the stale CRC trailer line, recompute a fresh one
+    // over the rewound body below; the loader requires it).
     let state_path = root.join(".repl_state");
     let text = std::fs::read_to_string(&state_path).expect("repl_state");
     let mut out = String::new();
@@ -373,6 +378,10 @@ fn alter_certifies_before_publish_and_piece_skips_pre_alter_append() {
             out.push('\n');
         }
     }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
     std::fs::write(&state_path, out).expect("rewind floors");
 
     // Replay re-applies the pre-ALTER Append onto the v2 catalog:
@@ -420,8 +429,25 @@ fn repl_state_crc_refuses_tampered_floors() {
             "refusal names the CRC trailer: {e}"
         ),
     }
+    // Torn exactly at the CRC line (trailer missing entirely):
+    // must refuse as a missing trailer, never load as legacy.
+    let torn: String = text
+        .lines()
+        .filter(|l| !l.starts_with("crc="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&state_path, format!("{torn}\n")).expect("tear trailer");
+    match ReplState::new(root.clone(), rcfg.clone()) {
+        Ok(_) => panic!("trailer-less .repl_state must refuse to load"),
+        Err(e) => assert!(
+            format!("{e}").contains("crc"),
+            "refusal names the missing trailer: {e}"
+        ),
+    }
     // Unparseable known field also refuses instead of defaulting.
-    let garbled: String = text
+    // The trailer is recomputed over the garbled body so the load
+    // reaches field parsing and refuses on the field itself.
+    let garbled_body: String = text
         .lines()
         .filter(|l| !l.starts_with("crc="))
         .map(|l| {
@@ -433,7 +459,11 @@ fn repl_state_crc_refuses_tampered_floors() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    std::fs::write(&state_path, format!("{garbled}\n")).expect("garble");
+    let garbled = format!(
+        "{garbled_body}\ncrc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(format!("{garbled_body}\n").as_bytes())
+    );
+    std::fs::write(&state_path, garbled).expect("garble");
     match ReplState::new(root, rcfg) {
         Ok(_) => panic!("unparseable synced_seq must refuse to load"),
         Err(e) => assert!(
@@ -441,5 +471,7 @@ fn repl_state_crc_refuses_tampered_floors() {
             "refusal names the field: {e}"
         ),
     }
-    eprintln!("repl_state_crc cases examined: N=2 (tampered floor, garbled field)");
+    eprintln!(
+        "repl_state_crc cases examined: N=3 (tampered floor, missing trailer, garbled field)"
+    );
 }

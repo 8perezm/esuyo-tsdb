@@ -12668,14 +12668,19 @@ mod tests {
         let text = std::fs::read_to_string(&state_path).expect("read state");
         let bad = text.replace("name_epoch=7432\t2\t", "name_epoch=7432\t3\t");
         assert_ne!(bad, text, "expected t2 epoch line in state:\n{text}");
-        // #397 Step 1c oracle change: hand-rewritten state drops the
-        // CRC trailer (absent trailer = legacy fixture shape).
-        let bad: String = bad
+        // Strip the stale CRC trailer and recompute a fresh one
+        // over the rewritten body (the loader requires it; the
+        // epoch fault below must be what refuses the boot).
+        let bad_body: String = bad
             .lines()
             .filter(|l| !l.starts_with("crc="))
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
+        let bad = format!(
+            "{bad_body}crc={:08x}\n",
+            crate::repl::log::crc32c(bad_body.as_bytes())
+        );
         std::fs::write(&state_path, bad).expect("write bad state");
         let state = make_state(&root2, "fr1-invalid-epoch");
         let err = match open_engine(&root2, &state) {
@@ -13318,14 +13323,18 @@ mod tests {
                 ("seal_synced_seq", last_chunk),
             ],
         );
-        // #397 Step 1c oracle change: hand-rewritten state drops the
-        // CRC trailer (absent trailer = legacy fixture shape).
-        let bad: String = bad
+        // Strip the stale CRC trailer and recompute a fresh one
+        // over the rewritten body (the loader requires it).
+        let bad_body: String = bad
             .lines()
             .filter(|l| !l.starts_with("crc="))
             .collect::<Vec<_>>()
             .join("\n")
             + "\n";
+        let bad = format!(
+            "{bad_body}crc={:08x}\n",
+            crate::repl::log::crc32c(bad_body.as_bytes())
+        );
         std::fs::write(&state_path, bad).expect("write split state");
         let state = make_state(&root, "split-watermark");
         let engine = open_engine(&root, &state);

@@ -5118,8 +5118,8 @@ async fn raft_node_reapplies_copy_over_newer_data() {
     if let Ok(text) = std::fs::read_to_string(&path) {
         let rewound: Vec<&str> = text
             .lines()
-            // #397 Step 1c oracle change: hand-rewritten state drops
-            // the CRC trailer (absent trailer = legacy fixture shape).
+            // Strip the stale CRC trailer; a fresh one is
+            // recomputed over the rewound body below.
             .filter(|l| !l.starts_with("crc="))
             .map(|l| {
                 if l.starts_with("applied_seq=") {
@@ -5132,7 +5132,12 @@ async fn raft_node_reapplies_copy_over_newer_data() {
                 }
             })
             .collect();
-        std::fs::write(&path, rewound.join("\n") + "\n").expect("rewind");
+        let body = rewound.join("\n") + "\n";
+        let sealed = format!(
+            "{body}crc={:08x}\n",
+            esuyo_tsdb::repl::log::crc32c(body.as_bytes())
+        );
+        std::fs::write(&path, sealed).expect("rewind");
     }
     let root = cluster.nodes[follower].root.clone();
     let id = cluster.nodes[follower].id;

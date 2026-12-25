@@ -304,9 +304,8 @@ impl Cluster {
             let text = std::fs::read_to_string(&state_path).expect("read .repl_state");
             let rewritten = text
                 .lines()
-                // #397 Step 1c oracle change: hand-rewritten state
-                // drops the CRC trailer (absent trailer = legacy
-                // fixture shape).
+                // Strip the stale CRC trailer; a fresh one is
+                // recomputed over the rewritten body below.
                 .filter(|l| !l.starts_with("crc="))
                 .map(|l| {
                     if l.starts_with("synced_seq=") {
@@ -319,7 +318,12 @@ impl Cluster {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            std::fs::write(&state_path, rewritten + "\n").expect("rewrite synced");
+            let body = rewritten + "\n";
+            let sealed = format!(
+                "{body}crc={:08x}\n",
+                esuyo_tsdb::repl::log::crc32c(body.as_bytes())
+            );
+            std::fs::write(&state_path, sealed).expect("rewrite synced");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (engine, state) = make_engine(&root, id);

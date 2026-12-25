@@ -1082,8 +1082,9 @@ fn verify_data_flags_foreign_id_when_epoch_line_missing_or_zero() {
         });
         let mut lines: Vec<String> = text
             .lines()
-            // #397 Step 1c oracle change: hand-rewritten state drops
-            // the CRC trailer (absent trailer = legacy fixture shape).
+            // Hand-rewritten state: strip the stale CRC trailer
+            // here; a fresh one is recomputed over the rewritten
+            // body below (the loader requires a verifying trailer).
             .filter(|l| !l.starts_with("name_epoch=61\t") && !l.starts_with("crc="))
             .map(str::to_string)
             .collect();
@@ -1094,7 +1095,11 @@ fn verify_data_flags_foreign_id_when_epoch_line_missing_or_zero() {
             lines.push("name_epoch=61\t9\t0".to_string());
         }
         text = lines.join("\n") + "\n";
-        fs::write(&state_path, text).expect("write .repl_state");
+        let sealed = format!(
+            "{text}crc={:08x}\n",
+            esuyo_tsdb::repl::log::crc32c(text.as_bytes())
+        );
+        fs::write(&state_path, sealed).expect("write .repl_state");
 
         // Foreign id on every partition of `a` (uniformly flipped,
         // like case 07/12's single kept partition).

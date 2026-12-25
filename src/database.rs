@@ -1592,27 +1592,38 @@ impl Database {
         // or unparseable file gates every cut off via floor 0 only
         // when no synced watermark exists to protect.
         let boot_floor: Option<u64> = if boot_cut {
-            let state_text = fs::read_to_string(self.root.join(".repl_state")).ok();
-            let field = |key: &str| -> u64 {
-                state_text
-                    .as_deref()
-                    .and_then(|text| {
-                        text.lines().find_map(|l| {
-                            l.strip_prefix(key)
-                                .and_then(|v| v.trim().parse::<u64>().ok())
-                        })
-                    })
-                    .unwrap_or(0)
-            };
             // Gate floor from `manifest_recovery::cut_floor`:
             // manifests may cut only when they cover every
             // persisted-applied record and the WAL covers the
             // persisted watermark (else legacy recovery owns it).
-            Some(crate::manifest_recovery::cut_floor(
-                field("synced_seq="),
-                field("applied_seq="),
-                crate::manifest_recovery::wal_last_seq(&self.root),
-            ))
+            // The watermarks are trusted only from a CRC-verified
+            // `.repl_state`: a present-but-torn state file (missing
+            // or mismatched trailer) gates every cut off here, and
+            // the replication loader refuses it outright at replay
+            // init — it is never accepted as a legacy shape. An
+            // absent file has no watermarks to protect (floor 0).
+            // WAL coverage is the bounded tail check, not a full
+            // segment scan (#448).
+            match fs::read_to_string(self.root.join(".repl_state")) {
+                Err(_) => Some(0),
+                Ok(text) if !crate::repl::state::repl_state_crc_verified(&text) => Some(u64::MAX),
+                Ok(text) => {
+                    let field = |key: &str| -> u64 {
+                        text.lines()
+                            .find_map(|l| {
+                                l.strip_prefix(key)
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                            })
+                            .unwrap_or(0)
+                    };
+                    let applied = field("applied_seq=");
+                    Some(crate::manifest_recovery::cut_floor(
+                        field("synced_seq="),
+                        applied,
+                        crate::manifest_recovery::wal_covers_applied(&self.root, applied),
+                    ))
+                }
+            }
         } else {
             None
         };

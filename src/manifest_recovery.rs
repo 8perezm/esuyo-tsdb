@@ -109,23 +109,61 @@ fn refuse(what: String) -> Error {
 /// own the partition. In the allowed case, surplus rows beyond
 /// `lsn` can only come from records `> applied` — the torn
 /// power-loss frontier — which replay lands exactly once.
-pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_last_seq: u64) -> u64 {
-    if wal_last_seq < applied_seq {
-        u64::MAX
-    } else {
+pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: bool) -> u64 {
+    if wal_covers_applied {
         synced_seq.max(applied_seq)
+    } else {
+        u64::MAX
     }
 }
 
-/// Last valid WAL record seq under `<root>/wal` (0 when no segment
-/// or no valid frame): walks length-prefixed frames of the last
-/// segment only, stopping at the first torn/zero tail (mirrors
-/// `repl::log::scan_segment` framing without payload decoding).
-/// Read-only; the real WAL open later re-validates payloads.
-pub(crate) fn wal_last_seq(root: &Path) -> u64 {
+/// Bounded check: does the WAL under `<root>/wal` provably cover
+/// the persisted `applied` watermark (a valid frame with
+/// `seq >= applied` exists)? This replaces the original
+/// `wal_last_seq` full-segment read+CRC (review #448: +33% boot
+/// latency — every replicated boot paid one extra 64 MiB read and
+/// CRC pass before the WAL's own open scan).
+///
+/// Soundness is positive-evidence only: `true` requires either
+/// segment-name arithmetic (`last_first > applied` ⇒ the tip is at
+/// least `last_first - 1 >= applied`; the empty-active-segment
+/// bound, contiguity re-validated by the real WAL open) or a
+/// CRC-valid frame at/after `applied`. Every inconclusive path
+/// returns `false` (no cut; legacy recovery owns the partition),
+/// so the safety gate is exactly as strong as before — only the
+/// *cost* of proving coverage is bounded:
+///
+/// * Phase A (forward header walk): reads 24-byte frame headers
+///   only (len + seq), seeking over bodies without reading or
+///   CRC-ing them, until a frame reaches `applied`; that single
+///   candidate frame is then CRC-verified (bodies over the cap
+///   fall through to Phase B). A torn/implausible/gap header
+///   before `applied` stops the walk with `false` — the exact
+///   sequential-tip semantics of `repl::log::scan_segment`. The
+///   walk is budget-capped in frames, so a segment of many tiny
+///   frames falls through instead of paying per-frame syscalls
+///   without bound.
+/// * Phase B (bounded tail search): probes backward from the
+///   physical EOF in fixed chunks for the topmost non-zero chunk
+///   (segments are presized with a zero tail past the logical
+///   end), then scans a bounded window around it backward for a
+///   CRC-valid frame with `seq >= applied` that is chain-linked
+///   to a valid predecessor (`seq - 1` ending exactly at its
+///   start, or the segment's first frame at offset 0) — a lone
+///   CRC-valid frame after torn garbage does not count.
+pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
+    if applied_seq == 0 {
+        return true;
+    }
+    const WALK_FRAME_BUDGET: usize = 8192;
+    const CANDIDATE_CRC_CAP: usize = 4 * 1024 * 1024;
+    const PROBE_CHUNK: u64 = 1024 * 1024;
+    const PROBE_BUDGET: u64 = 16 * PROBE_CHUNK;
+    const TAIL_SLACK: u64 = 2 * 1024 * 1024;
+
     let wal_dir = root.join("wal");
     let Ok(rd) = std::fs::read_dir(&wal_dir) else {
-        return 0;
+        return false;
     };
     let mut segments: Vec<PathBuf> = rd
         .flatten()
@@ -139,52 +177,168 @@ pub(crate) fn wal_last_seq(root: &Path) -> u64 {
         .collect();
     segments.sort();
     let Some(last_seg) = segments.last() else {
-        return 0;
+        return false;
     };
-    let seg_first = |p: &Path| -> u64 {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n[..20].parse().unwrap_or(0))
-            .unwrap_or(0)
+    let last_first: u64 = last_seg
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n[..20].parse().unwrap_or(0))
+        .unwrap_or(0);
+    if last_first > applied_seq {
+        return true;
+    }
+    // applied >= last_first: the covering frame, if any, is in the
+    // last segment.
+    let Ok(mut file) = std::fs::File::open(last_seg) else {
+        return false;
     };
-    let Ok(bytes) = std::fs::read(last_seg) else {
-        return 0;
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
     };
-    let mut off: usize = 0;
-    let mut last: u64 = 0;
-    while bytes.len() - off >= 4 {
-        let len = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-            as usize;
-        if !(21..=512 * 1024 * 1024).contains(&len) || bytes.len() - off - 4 < len {
+    if file_len < 25 {
+        return false;
+    }
+    let max_seq = last_first.saturating_add(file_len / 25 + 1);
+
+    // ---- Phase A: forward header walk (no payload reads/CRCs
+    // except the single candidate frame that reaches `applied`).
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut off: u64 = 0;
+        let mut expected: u64 = last_first;
+        let mut walked: usize = 0;
+        let mut fallthrough = false;
+        while walked < WALK_FRAME_BUDGET {
+            walked += 1;
+            let mut header = [0u8; 24];
+            if file.seek(SeekFrom::Start(off)).is_err() || file.read_exact(&mut header).is_err() {
+                return false; // EOF before `applied`: tip < applied
+            }
+            let len = u32::from_le_bytes(header[0..4].try_into().unwrap_or([0; 4])) as usize;
+            if !(21..=512 * 1024 * 1024).contains(&len) || off + 4 + len as u64 > file_len {
+                return false; // torn/zero tail before `applied`
+            }
+            let seq = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
+            if seq != expected {
+                return false; // gap/corruption: sequential tip < applied
+            }
+            if seq >= applied_seq {
+                if len > CANDIDATE_CRC_CAP {
+                    fallthrough = true;
+                    break;
+                }
+                // Body is `len - 4` bytes at `off + 8`; the first
+                // 16 body bytes (term+seq) are already in hand.
+                let mut body = vec![0u8; len - 4];
+                body[..16].copy_from_slice(&header[8..24]);
+                if file.read_exact(&mut body[16..]).is_err() {
+                    return false;
+                }
+                let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
+                return crc32c(&body) == crc_stored;
+            }
+            expected += 1;
+            off += 4 + len as u64;
+        }
+        if walked >= WALK_FRAME_BUDGET {
+            fallthrough = true;
+        }
+        if !fallthrough {
+            return false;
+        }
+    }
+
+    // ---- Phase B: bounded tail search around the logical end.
+    use std::io::{Read, Seek, SeekFrom};
+    // Probe backward for the topmost non-zero chunk.
+    let mut probe_end = file_len;
+    let mut top_chunk: Option<(u64, u64)> = None;
+    let mut probed: u64 = 0;
+    let mut buf = vec![0u8; PROBE_CHUNK as usize];
+    while probe_end > 0 && probed <= PROBE_BUDGET {
+        let start = probe_end.saturating_sub(PROBE_CHUNK);
+        let want = (probe_end - start) as usize;
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf[..want]).is_err()
+        {
+            return false;
+        }
+        probed += want as u64;
+        if buf[..want].iter().any(|&b| b != 0) {
+            top_chunk = Some((start, probe_end));
             break;
         }
-        let body = &bytes[off + 8..off + 4 + len];
-        let crc_stored = u32::from_le_bytes([
-            bytes[off + 4],
-            bytes[off + 5],
-            bytes[off + 6],
-            bytes[off + 7],
-        ]);
-        if crc32c(body) != crc_stored {
+        probe_end = start;
+    }
+    let Some((chunk_start, chunk_end)) = top_chunk else {
+        return false;
+    };
+    let window_start = chunk_start.saturating_sub(TAIL_SLACK);
+    let window_end = (chunk_end + TAIL_SLACK).min(file_len);
+    let window_len = (window_end - window_start) as usize;
+    if window_len < 25 {
+        return false;
+    }
+    let mut window = vec![0u8; window_len];
+    if file.seek(SeekFrom::Start(window_start)).is_err() || file.read_exact(&mut window).is_err() {
+        return false;
+    }
+    // CRC-valid frame at `off` in the window: (seq, end offset).
+    // Cheap filters first (len, seq range), CRC last.
+    let valid_frame = |off: usize| -> Option<(u64, usize)> {
+        if window.len() - off < 25 {
+            return None;
+        }
+        let len = u32::from_le_bytes(window[off..off + 4].try_into().ok()?) as usize;
+        if !(21..=512 * 1024 * 1024).contains(&len) {
+            return None;
+        }
+        let end = off + 4 + len;
+        if end > window.len() {
+            return None;
+        }
+        let seq = u64::from_le_bytes(window[off + 16..off + 24].try_into().ok()?);
+        if !(last_first..=max_seq).contains(&seq) {
+            return None;
+        }
+        let crc_stored = u32::from_le_bytes(window[off + 4..off + 8].try_into().ok()?);
+        if crc32c(&window[off + 8..off + 4 + len]) != crc_stored {
+            return None;
+        }
+        Some((seq, end))
+    };
+    let mut off = window.len() - 25;
+    loop {
+        if let Some((seq, _)) = valid_frame(off) {
+            if seq >= applied_seq {
+                let file_off = window_start + off as u64;
+                if file_off == 0 {
+                    if seq == last_first {
+                        return true;
+                    }
+                } else {
+                    // Chain: a valid predecessor (seq-1) must end
+                    // exactly at this frame's start.
+                    let mut p = off.saturating_sub(25);
+                    loop {
+                        if let Some((pseq, pend)) = valid_frame(p) {
+                            if pend == off && pseq + 1 == seq {
+                                return true;
+                            }
+                        }
+                        if p == 0 {
+                            break;
+                        }
+                        p -= 1;
+                    }
+                }
+            }
+        }
+        if off == 0 {
             break;
         }
-        let seq = u64::from_le_bytes(body[8..16].try_into().unwrap_or([0; 8]));
-        if seq == 0 {
-            break;
-        }
-        last = seq;
-        off += 4 + len;
+        off -= 1;
     }
-    if last > 0 {
-        return last;
-    }
-    // Empty last segment: by contiguity the previous segment ended
-    // just below this segment's first seq.
-    if segments.len() > 1 {
-        seg_first(last_seg).saturating_sub(1)
-    } else {
-        0
-    }
+    false
 }
 
 /// Load `.manifest` at `path` and classify it against the resolved
@@ -1001,20 +1155,23 @@ mod tests {
     /// regression: wal tip 0 < applied 22 blocked the cut).
     #[test]
     fn cut_floor_blocks_cut_when_wal_lags_applied() {
-        assert_eq!(cut_floor(3, 12, 12), 12);
-        assert_eq!(cut_floor(3, 12, 20), 12);
-        assert_eq!(cut_floor(15, 12, 12), 15);
-        assert_eq!(cut_floor(3, 12, 0), u64::MAX);
-        assert_eq!(cut_floor(3, 12, 11), u64::MAX);
-        assert_eq!(cut_floor(0, 0, 0), 0);
+        assert_eq!(cut_floor(3, 12, true), 12);
+        assert_eq!(cut_floor(15, 12, true), 15);
+        assert_eq!(cut_floor(3, 12, false), u64::MAX);
+        assert_eq!(cut_floor(0, 0, true), 0);
+        assert_eq!(cut_floor(0, 0, false), u64::MAX);
     }
 
     #[test]
-    fn wal_last_seq_walks_frames_and_stops_at_torn_tail() {
+    fn wal_covers_applied_bounded_tail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wal = dir.path().join("wal");
         std::fs::create_dir_all(&wal).expect("mkdir wal");
-        assert_eq!(wal_last_seq(dir.path()), 0, "no segments yet");
+        assert!(
+            wal_covers_applied(dir.path(), 0),
+            "zero watermark vacuously covered"
+        );
+        assert!(!wal_covers_applied(dir.path(), 5), "no segments yet");
         let frame = |seq: u64| -> Vec<u8> {
             let mut body = Vec::new();
             body.extend_from_slice(&1u64.to_le_bytes()); // term
@@ -1033,12 +1190,52 @@ mod tests {
         bytes.extend_from_slice(&999u32.to_le_bytes());
         bytes.extend_from_slice(&frame(7));
         std::fs::write(wal.join("00000000000000000005.seg"), &bytes).expect("write seg");
-        assert_eq!(wal_last_seq(dir.path()), 6, "stops at torn frame");
+        assert!(wal_covers_applied(dir.path(), 6), "valid frame 6 reaches");
+        assert!(!wal_covers_applied(dir.path(), 7), "stops at torn frame");
         // A later empty segment: contiguity bounds the tip at 6.
         std::fs::write(wal.join("00000000000000000007.seg"), b"").expect("write empty seg");
-        assert_eq!(wal_last_seq(dir.path()), 6);
+        assert!(
+            wal_covers_applied(dir.path(), 6),
+            "empty seg: tip >= 6 by name bound"
+        );
+        assert!(
+            !wal_covers_applied(dir.path(), 7),
+            "empty seg: tip == 6 < 7"
+        );
         // No wal dir at all.
         let bare = tempfile::tempdir().expect("tempdir");
-        assert_eq!(wal_last_seq(bare.path()), 0);
+        assert!(!wal_covers_applied(bare.path(), 1));
+        assert!(wal_covers_applied(bare.path(), 0));
+        // Presized zero tail past the logical end (live segment
+        // shape): the walk stops at the zero header, tip settles.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let wal2 = dir2.path().join("wal");
+        std::fs::create_dir_all(&wal2).expect("mkdir wal2");
+        let mut padded = frame(1);
+        padded.extend_from_slice(&frame(2));
+        padded.resize(padded.len() + 64 * 1024, 0u8);
+        std::fs::write(wal2.join("00000000000000000001.seg"), &padded).expect("write padded seg");
+        assert!(
+            wal_covers_applied(dir2.path(), 2),
+            "zero tail after frame 2"
+        );
+        assert!(!wal_covers_applied(dir2.path(), 3), "zero tail: no frame 3");
+
+        // Walk-budget exhaustion falls through to the bounded tail
+        // search: more tiny frames than the forward-walk budget,
+        // applied at the tip. (Budget is 8192 frames.)
+        let dir3 = tempfile::tempdir().expect("tempdir");
+        let wal3 = dir3.path().join("wal");
+        std::fs::create_dir_all(&wal3).expect("mkdir wal3");
+        let mut many = Vec::new();
+        for seq in 1..=8193u64 {
+            many.extend_from_slice(&frame(seq));
+        }
+        std::fs::write(wal3.join("00000000000000000001.seg"), &many).expect("write many seg");
+        assert!(
+            wal_covers_applied(dir3.path(), 8193),
+            "tail search finds the tip frame past the walk budget"
+        );
+        assert!(!wal_covers_applied(dir3.path(), 8194), "past the tip");
     }
 }

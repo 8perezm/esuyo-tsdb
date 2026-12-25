@@ -540,6 +540,28 @@ fn generate_lineage_id(node_id: &str, root: &std::path::Path) -> String {
     )
 }
 
+/// Whether `text` (a `.repl_state` file body) carries a present,
+/// well-formed CRC-32C trailer that verifies over every preceding
+/// byte. Mirror of the loader's trailer gate in
+/// `load_persisted` (keep the two in sync): the manifest boot-cut
+/// floor reads watermarks straight from the file before the
+/// loader runs, and must trust them only under the same check.
+pub(crate) fn repl_state_crc_verified(text: &str) -> bool {
+    let trailer_at = if text.starts_with("crc=") {
+        Some(0)
+    } else {
+        text.rfind("\ncrc=")
+    };
+    let Some(pos) = trailer_at else {
+        return false;
+    };
+    let line_start = if pos == 0 { 0 } else { pos + 1 };
+    let Ok(expected) = u32::from_str_radix(text[line_start + 4..].trim(), 16) else {
+        return false;
+    };
+    crate::repl::log::crc32c(&text.as_bytes()[..line_start]) == expected
+}
+
 impl ReplState {
     pub fn new(root: PathBuf, config: ReplConfig) -> Result<Arc<Self>> {
         let mut inner = Inner {
@@ -706,17 +728,28 @@ impl ReplState {
         let text = fs::read_to_string(&path)?;
         // #397 Step 1c (§2.3): CRC-32C trailer over every preceding
         // byte. The applied/synced floors in this file drive replay
-        // and heal decisions, so a present trailer MUST verify — a
-        // mismatch is a torn or forged trust root and refuses loudly
-        // instead of being silently trusted. An absent trailer is
-        // the legacy hand-written fixture shape and is accepted
-        // (every writer since Step 1c emits the trailer).
+        // and heal decisions, so the trailer MUST be present and
+        // verify — a mismatch is a torn or forged trust root and
+        // refuses loudly instead of being silently trusted. An
+        // absent trailer also refuses (#448 follow-up): it used to
+        // be accepted as a legacy hand-written shape, which made a
+        // state file torn exactly at its CRC line indistinguishable
+        // from a legacy one. Every writer emits the trailer now
+        // and there are no legacy users left to stay compatible
+        // with.
         {
             let trailer_at = if text.starts_with("crc=") {
                 Some(0)
             } else {
                 text.rfind("\ncrc=")
             };
+            if trailer_at.is_none() {
+                return Err(Error::Repl(format!(
+                    ".repl_state crc trailer is missing in {} — refusing \
+                     to trust applied/synced floors",
+                    path.display()
+                )));
+            }
             if let Some(pos) = trailer_at {
                 let line_start = if pos == 0 { 0 } else { pos + 1 };
                 let value = text[line_start + 4..].trim();
