@@ -2223,7 +2223,7 @@ impl crate::Engine {
     /// replay-scope load) so the registered set tracks tier
     /// (de)configuration; with only the hot tier registered the set
     /// is empty and certification is byte-for-byte the old path.
-    fn refresh_sync_roots(&self, state: &crate::repl::ReplState) {
+    pub(crate) fn refresh_sync_roots(&self, state: &crate::repl::ReplState) {
         if let Some(reg) = self.tier_registry() {
             // #399: union with roots already registered on the state
             // (e.g. via set_sync_roots) instead of replacing them.
@@ -2290,7 +2290,14 @@ impl crate::Engine {
             {
                 let saved = state.take_checkpoint_stamps();
                 match self.scoped_checkpoint_sync(root, &saved, cand_lsn) {
-                    Ok(stamps) => state.store_checkpoint_stamps(stamps),
+                    Ok(stamps) => {
+                        // #443: partitions this scoped pass certified
+                        // (or found unchanged) are verified for the
+                        // incremental gate; skipped partitions are
+                        // absent from the returned map by construction.
+                        state.merge_verified_stamps(&stamps);
+                        state.store_checkpoint_stamps(stamps);
+                    }
                     Err(e) => {
                         state.store_checkpoint_stamps(saved);
                         return Err(e);
@@ -2319,6 +2326,7 @@ impl crate::Engine {
                         None => (0, 0),
                     },
                 )?;
+                state.merge_verified_stamps_now();
                 sync_filesystem(root)?;
             }
             // #392 S5 (main): tier-resident trees are outside
@@ -2336,14 +2344,21 @@ impl crate::Engine {
             // restart to replay from.
             return Ok(());
         }
-        // #439: the Strict certify above verified every *dirty*
-        // partition; gate the watermark on the same
-        // verify-before-certify core every other certification path
-        // uses, so no advancement happens over an unverified
-        // recorded prefix (hot or tier-resident). Cost: one reread
-        // of recorded prefixes per synchronous checkpoint (these
-        // are schema-epoch/delete/drop frequency, not per-insert).
-        state.verify_checkpoint_prefixes()?;
+        // #443: certification newly covers exactly the dirty set
+        // the scoped Strict certify above just verified (prefix
+        // verify + extension CRC in one pass per dirty partition,
+        // hot and tier roots alike) — that pass IS this path's
+        // verification; rereading every recorded prefix in every
+        // root here cost O(total bytes) per DELETE/ALTER (#443).
+        // Partitions not reread are safe to floor over because the
+        // stored stamp map proves them unchanged since the
+        // certification that stamped them: any append/flip/
+        // replacement/generation change alters (dev, ino, len,
+        // mtime or ctime) and would have made them dirty (and
+        // skipped partitions keep no stamps, so they re-dirty next
+        // round). After a restart the map is empty, so the first
+        // checkpoint certifies — and thereby fully verifies —
+        // every partition.
         state.mark_synced()
     }
 
@@ -12269,6 +12284,69 @@ mod tests {
             "post-vacuum checkpoint certified corrupt tier bytes (#439)"
         );
         eprintln!("tier439: N=1 post-vacuum corrupt byte refused, synced unchanged");
+    }
+
+    /// #443: the incremental verify must not transiently refuse
+    /// certification merely because a concurrent append landed
+    /// mid-verify. Writer thread appends (with pauses) while the
+    /// main thread calls `sync_and_mark_synced_to` N=20 times;
+    /// per-partition capture-retry absorbs the races, and a
+    /// quiescent sync afterwards must succeed.
+    #[test]
+    fn sync_and_mark_under_concurrent_appends_443() {
+        let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let (engine, state) = tier399_open(&root, None);
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, v DOUBLE)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11T10:00:00', 1.5)")
+            .expect("insert");
+        engine.checkpoint_applied().expect("baseline checkpoint");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let eng_w = Arc::clone(&engine);
+        let writer = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_w.load(std::sync::atomic::Ordering::Relaxed) && n < 400 {
+                let stmt = format!(
+                    "INSERT INTO t VALUES ('2026-12-11T10:00:{:02}', {})",
+                    (n % 60) + 1,
+                    n as f64
+                );
+                if eng_w.execute(&stmt).is_ok() {
+                    n += 1;
+                } else {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            n
+        });
+        let (mut ok, mut fail) = (0usize, 0usize);
+        for _ in 0..20 {
+            if state.sync_and_mark_synced_to(state.applied_seq_now()) {
+                ok += 1;
+            } else {
+                fail += 1;
+            }
+            std::thread::yield_now();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let writes = writer.join().expect("writer join");
+        let applied = state.applied_seq_now();
+        let recovered = state.sync_and_mark_synced_to(applied);
+        eprintln!(
+            "tier443: N=20 concurrent-append syncs ok={ok} fail={fail} writes={writes} recovered={recovered}"
+        );
+        assert!(writes > 0 && applied > 0, "appends must progress");
+        assert_eq!(
+            fail, 0,
+            "transient append races must not refuse certification (#443)"
+        );
+        assert!(recovered, "quiescent sync must recover");
     }
 
     /// #412/#397 Step 1b: a checkpoint sampled while a transaction is

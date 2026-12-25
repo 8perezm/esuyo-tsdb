@@ -270,12 +270,19 @@ pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
         // other partitions keep applying while the sync runs and are not
         // certified by it. And certify nothing if the sync failed.
         let upto = repl.applied_seq_now();
-        // #392 S5 + #439: verify-before-certify over the hot root
-        // and every registered tier root, then sync those trees,
-        // then advance the watermark — the single
-        // `verify_and_mark_synced_to` entry point every
-        // certification path shares. A mismatched recorded prefix
-        // (or a failed sync) certifies nothing this round.
+        // #392 S5 + #439/#443: verify-before-certify through the
+        // single gated entry point. This function runs only after
+        // the vacuum/seal publish landed durable, and the publish
+        // CRC'd the bytes it wrote for its trusted sidecar — stamp
+        // the focus partition as verified at that moment (its
+        // incremental state). Every other partition is then
+        // stamp-trusted iff its column files are unchanged since
+        // its last verification in this process (seeded at open
+        // from partition recovery); any stamp mismatch (a flipped
+        // tier byte, an appended-to file) is reread in full below.
+        // A mismatched recorded prefix (or a failed sync)
+        // certifies nothing this round.
+        repl.mark_partition_verified(part_root);
         if !repl.verify_and_mark_synced_to(upto) {
             eprintln!(
                 "esuyo: post-vacuum checkpoint verification/sync failed (#439); watermark not advanced"

@@ -1227,23 +1227,49 @@ pub(crate) fn certify_all(
 
 /// Verify-before-certify gate for checkpoint paths that hold no
 /// engine repl write lock and therefore cannot publish manifests
-/// (retention sync in `ReplState::sync_and_mark_synced_to`, the
-/// detached throttled checkpoint): every partition under `roots`
-/// (hot + registered tier roots, #399) must still reproduce the
-/// prefix CRCs its manifest and/or `.checksums` sidecar recorded.
-/// Nothing is written. Any mismatch, malformed record, missing
-/// recorded file, or file that changed under the verify is an
-/// `Err` — the caller must not advance `synced_seq` this round
-/// (the WAL still owns the bytes; the next checkpoint retries).
+/// (retention sync, the post-vacuum checkpoint, the detached
+/// throttled checkpoint, the Raft purge sync): every partition
+/// under `roots` (hot + registered tier roots, #399) must still
+/// reproduce the prefix CRCs its manifest and/or `.checksums`
+/// sidecar recorded, or be proven unchanged since it was last
+/// certified. Nothing is written. Any mismatch, malformed record
+/// or missing recorded file is an `Err` — the caller must not
+/// advance `synced_seq` this round (the WAL still owns the bytes;
+/// the next checkpoint retries).
+///
+/// Incremental trust (#443): when `trusted_stamps` is given (the
+/// stamp map stored by the last successful synchronous scoped
+/// checkpoint), a partition whose every file (schema, manifest,
+/// sidecar, captured column files, overlay pointers/payloads)
+/// still carries exactly its stamped `(dev, ino, len, mtime,
+/// ctime)` is skipped without a CRC reread: any bytes change the
+/// filesystem can make — append, in-place flip, same-size
+/// replacement, generation flip — changes at least one stamped
+/// component (ctime cannot be reset by userspace), so such a
+/// partition is byte-identical to the state that was certified
+/// and stamped. Partitions the stamp map does not prove unchanged
+/// (dirty, new, moved, skipped at the last certification, or any
+/// partition when the map is empty — e.g. the first certification
+/// after a restart) always take the full prefix verify below.
+///
+/// Transient changes (#443): a file that changes under the
+/// capture/CRC window (concurrent append or publish) yields
+/// `Retry` and this partition is re-captured and re-verified up
+/// to 3 times with small backoff before refusing, so a momentary
+/// overlay flip no longer rejects the whole round on the first
+/// race. A recorded-prefix *mismatch* is never retried.
 ///
 /// Manifest records superseded by a generation/schema/layout
 /// change are skipped exactly as in [`certify_partition`] (the
 /// publish owns the new generation; its sidecar, written at the
 /// flip, is still verified). Vanished partitions (no readable
 /// `.schema`/storage) are skipped, as the certify walk tolerates
-/// them. Cost: one streaming read of each recorded prefix — the
-/// same bytes a sidecar refresh read before Step 1b, no writes.
-pub(crate) fn verify_recorded_prefixes(roots: &[PathBuf]) -> Result<usize> {
+/// them. Cost: one streaming read of each *untrusted* partition's
+/// recorded prefixes; trusted partitions cost metadata only.
+pub(crate) fn verify_recorded_prefixes(
+    roots: &[PathBuf],
+    trusted_stamps: Option<&crate::repl::state::CheckpointStamps>,
+) -> Result<usize> {
     let mut verified = 0usize;
     for root in roots {
         let Ok(date_dirs) = fs::read_dir(root) else {
@@ -1262,107 +1288,209 @@ pub(crate) fn verify_recorded_prefixes(roots: &[PathBuf]) -> Result<usize> {
                 if !part_root.is_dir() || !part_root.join(".schema").is_file() {
                     continue;
                 }
-                let Some(cap) = capture(&part_root)? else {
-                    continue;
-                };
-                let prev_manifest = PartitionManifest::read_from(&part_root)?;
-                let manifest_applies = prev_manifest.as_ref().is_some_and(|p| {
-                    p.table == cap.table
-                        && p.date == cap.date
-                        && p.generation == cap.generation
-                        && p.schema_version == cap.schema_version
-                        && p.schema_crc == cap.schema_crc
-                        && p.layout == cap.layout
-                });
-                let prev_cols: std::collections::HashMap<String, (u64, u32)> = if manifest_applies {
-                    prev_manifest
-                        .as_ref()
-                        .map(|p| {
-                            p.columns
-                                .iter()
-                                .map(|c| (c.name.clone(), (c.len, c.crc)))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                let sidecar_recorded: std::collections::HashMap<String, (u64, u32)> =
-                    match fs::read(cap.storage.join(CHECKSUMS_FILE)) {
-                        Ok(bytes) => parse_checksums(&bytes)
-                            .map(|entries| {
-                                entries
-                                    .into_iter()
-                                    .map(|(n, len, crc)| (n, (len, crc)))
-                                    .collect()
-                            })
-                            .map_err(|detail| {
-                                Error::CorruptColumnFile(format!(
-                                    "{}: checksum sidecar corrupt: {detail} — refusing to certify partition bytes over a corrupt sidecar (#388/#399)",
-                                    cap.storage.display()
-                                ))
-                            })?,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
-                        Err(e) => return Err(Error::Io(e)),
-                    };
-                for col in &cap.columns {
-                    let recorded_manifest = prev_cols.get(&col.col.name).copied();
-                    let recorded_sidecar = if col.sidecar_name.is_some() {
-                        sidecar_recorded.get(&col.col.name).copied()
-                    } else {
-                        None
-                    };
-                    let Some(identity) = col.identity else {
-                        if recorded_manifest.is_some() || recorded_sidecar.is_some() {
-                            return Err(Error::CorruptColumnFile(format!(
-                                "{}: column file recorded in manifest/sidecar is missing — refusing to certify its absence (#388/#399)",
-                                col.file.display()
-                            )));
-                        }
-                        continue;
-                    };
-                    match compute_column_crc(
-                        &col.file,
-                        identity,
-                        recorded_manifest,
-                        recorded_sidecar,
-                    ) {
-                        Ok(_) => {}
-                        Err(ColumnCrcError::Corrupt(msg)) => {
-                            return Err(Error::CorruptColumnFile(msg));
-                        }
-                        Err(ColumnCrcError::Skip(reason)) => {
-                            return Err(Error::CorruptColumnFile(format!(
-                                "{reason} — refusing to certify unverified partition bytes (#399)"
-                            )));
-                        }
-                    }
+                if verify_partition_prefixes(&part_root, trusted_stamps)? {
+                    verified += 1;
                 }
-                for overlay in [&cap.deleted, &cap.updated] {
-                    let Some(overlay) = overlay else { continue };
-                    if let Some(path) = &overlay.payload_path {
-                        let bytes = fs::read(path).map_err(|e| {
-                            Error::CorruptColumnFile(format!(
-                                "{}: overlay payload {} unreadable: {e} — refusing to certify (#399)",
-                                path.display(),
-                                overlay.overlay.txid
-                            ))
-                        })?;
-                        if bytes.len() as u64 != overlay.overlay.payload_len
-                            || crc32c_fast(&bytes) != overlay.overlay.payload_crc
-                        {
-                            return Err(Error::CorruptColumnFile(format!(
-                                "{}: overlay payload checksum mismatch (recorded len {} crc {:08x}) — refusing to certify (#399)",
-                                path.display(),
-                                overlay.overlay.payload_len,
-                                overlay.overlay.payload_crc
-                            )));
-                        }
-                    }
-                }
-                verified += 1;
             }
         }
     }
     Ok(verified)
+}
+
+enum VerifyFail {
+    Retry(String),
+    Fatal(Error),
+}
+
+/// Verify one partition with transient-change retries (#443):
+/// re-capture and re-verify up to 3 times when a file changes
+/// under the capture/CRC window. Used by the whole-tree walk
+/// above and by the post-vacuum focus path (#443), which newly
+/// covers only the vacuumed partition.
+pub(crate) fn verify_partition_prefixes(
+    part_root: &Path,
+    trusted_stamps: Option<&crate::repl::state::CheckpointStamps>,
+) -> Result<bool> {
+    let mut attempt = 0usize;
+    loop {
+        match verify_partition_once(part_root, trusted_stamps) {
+            Ok(counted) => return Ok(counted),
+            Err(VerifyFail::Retry(reason)) => {
+                attempt += 1;
+                if attempt > 3 {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{reason} — refusing to certify unverified partition bytes (#399)"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1 << attempt));
+            }
+            Err(VerifyFail::Fatal(e)) => return Err(e),
+        }
+    }
+}
+
+/// One verify attempt over one partition. `Ok(true)` = verified or
+/// stamp-trusted this attempt; `Ok(false)` = nothing certifiable
+/// here (vanished partition), matching the certify walk tolerance.
+fn verify_partition_once(
+    part_root: &Path,
+    trusted_stamps: Option<&crate::repl::state::CheckpointStamps>,
+) -> std::result::Result<bool, VerifyFail> {
+    let fatal = |e: Error| VerifyFail::Fatal(e);
+    let cap = match capture(part_root) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(fatal(e)),
+    };
+    let prev_manifest = match PartitionManifest::read_from(part_root) {
+        Ok(p) => p,
+        Err(e) => return Err(fatal(e)),
+    };
+    let manifest_applies = prev_manifest.as_ref().is_some_and(|p| {
+        p.table == cap.table
+            && p.date == cap.date
+            && p.generation == cap.generation
+            && p.schema_version == cap.schema_version
+            && p.schema_crc == cap.schema_crc
+            && p.layout == cap.layout
+    });
+    let prev_cols: std::collections::HashMap<String, (u64, u32)> = if manifest_applies {
+        prev_manifest
+            .as_ref()
+            .map(|p| {
+                p.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), (c.len, c.crc)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let sidecar_path = cap.storage.join(CHECKSUMS_FILE);
+    let sidecar_recorded: std::collections::HashMap<String, (u64, u32)> =
+        match fs::read(&sidecar_path) {
+            Ok(bytes) => parse_checksums(&bytes)
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|(n, len, crc)| (n, (len, crc)))
+                        .collect()
+                })
+                .map_err(|detail| {
+                    Error::CorruptColumnFile(format!(
+                        "{}: checksum sidecar corrupt: {detail} — refusing to certify partition bytes over a corrupt sidecar (#388/#399)",
+                        cap.storage.display()
+                    ))
+                })
+                .map_err(fatal)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(fatal(Error::Io(e))),
+        };
+    // Incremental trust (#443): if every captured column file
+    // still stamps exactly as at its last verification, the
+    // recorded-prefix bytes are unchanged and the column CRC pass
+    // is skipped. Schema/sidecar/manifest/overlay file churn does
+    // not defeat trust (ALTER rewrites .schema, DELETE writes new
+    // overlay files — neither rewrites recorded column prefixes);
+    // overlay payloads are still CRC-checked below on every pass
+    // (their CRC lives in the pointer file and they are small).
+    let columns_trusted = trusted_stamps.is_some_and(|stamps| {
+        !cap.columns.is_empty()
+            && cap
+                .columns
+                .iter()
+                .all(|c| c.identity.is_some() && checkpoint_stamp_match(stamps, &c.file))
+    });
+    for col in &cap.columns {
+        if columns_trusted {
+            break;
+        }
+        let recorded_manifest = prev_cols.get(&col.col.name).copied();
+        let recorded_sidecar = if col.sidecar_name.is_some() {
+            sidecar_recorded.get(&col.col.name).copied()
+        } else {
+            None
+        };
+        let Some(identity) = col.identity else {
+            if recorded_manifest.is_some() || recorded_sidecar.is_some() {
+                return Err(fatal(Error::CorruptColumnFile(format!(
+                    "{}: column file recorded in manifest/sidecar is missing — refusing to certify its absence (#388/#399)",
+                    col.file.display()
+                ))));
+            }
+            continue;
+        };
+        match compute_column_crc(&col.file, identity, recorded_manifest, recorded_sidecar) {
+            Ok(_) => {}
+            Err(ColumnCrcError::Corrupt(msg)) => {
+                return Err(fatal(Error::CorruptColumnFile(msg)));
+            }
+            Err(ColumnCrcError::Skip(reason)) => {
+                return Err(VerifyFail::Retry(reason));
+            }
+        }
+    }
+    for overlay in [&cap.deleted, &cap.updated] {
+        let Some(overlay) = overlay else { continue };
+        if let Some(path) = &overlay.payload_path {
+            let bytes = match fs::read(path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(VerifyFail::Retry(format!(
+                        "{}: overlay payload vanished during verify",
+                        path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(fatal(Error::CorruptColumnFile(format!(
+                        "{}: overlay payload {} unreadable: {e} — refusing to certify (#399)",
+                        path.display(),
+                        overlay.overlay.txid
+                    ))));
+                }
+            };
+            if bytes.len() as u64 != overlay.overlay.payload_len
+                || crc32c_fast(&bytes) != overlay.overlay.payload_crc
+            {
+                return Err(fatal(Error::CorruptColumnFile(format!(
+                    "{}: overlay payload checksum mismatch (recorded len {} crc {:08x}) — refusing to certify (#399)",
+                    path.display(),
+                    overlay.overlay.payload_len,
+                    overlay.overlay.payload_crc
+                ))));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The stamp tuple `scoped_checkpoint_sync` stores per file
+/// (`(dev, ino, len, mtime_s, mtime_ns, ctime_s, ctime_ns)`);
+/// `None` off unix, where the stamp map is always empty and every
+/// partition takes the full verify.
+#[cfg(unix)]
+fn checkpoint_stamp_of(p: &Path) -> Option<(u64, u64, u64, i64, u32, i64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).ok()?;
+    Some((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec() as u32,
+        m.ctime(),
+        m.ctime_nsec() as u32,
+    ))
+}
+
+#[cfg(not(unix))]
+fn checkpoint_stamp_of(_p: &Path) -> Option<(u64, u64, u64, i64, u32, i64, u32)> {
+    None
+}
+
+/// True iff `p` currently stamps exactly as the verified map
+/// recorded it at its last verification/certification (#443).
+fn checkpoint_stamp_match(stamps: &crate::repl::state::CheckpointStamps, p: &Path) -> bool {
+    checkpoint_stamp_of(p).is_some_and(|s| stamps.get(p) == Some(&s))
 }
