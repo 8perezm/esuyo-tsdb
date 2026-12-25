@@ -2607,7 +2607,7 @@ mod tests {
         // no WAL record at seq 2 and no stored base identity.
         // Even a byte-identical leader record is unverifiable ->
         // manual mode resyncs.
-        wal.reset_to(2).expect("reset to snapshot base");
+        wal.reset_to(2, 1, 0).expect("reset to snapshot base");
         assert!(
             overlap_record_diverged(&state, &noop(2, 1)),
             "unverifiable snapshot-base probe must diverged in manual mode"
@@ -2648,7 +2648,7 @@ mod tests {
         rwal.append_at(&noop(1, 1)).expect("append 1");
         rwal.append_at(&noop(2, 1)).expect("append 2");
         rstate.set_applied_for_test(2).expect("applied 2");
-        rwal.reset_to(2).expect("reset to snapshot base");
+        rwal.reset_to(2, 1, 0).expect("reset to snapshot base");
         assert!(
             !overlap_record_diverged(&rstate, &noop(2, 1)),
             "raft mode must not force resync on unverifiable probe"

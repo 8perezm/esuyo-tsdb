@@ -7602,7 +7602,14 @@ fn seed_backup_log_base(
              was not modified."
         )));
     }
-    wal.reset_to(base_seq)?;
+    // #405 step 2: seeding the floor is durable now (BASE header).
+    // Guarded so a header a restore already wrote (step 405-3) is
+    // never overwritten; until 405-3 the restored tree has none and
+    // this reset supplies it, with the same (term, raft_id) identity
+    // the fabricated base LogId below has always carried.
+    if wal.wal_base().0 != base_seq {
+        wal.reset_to(base_seq, term, raft_id)?;
+    }
     let lid = make_log_id(term, raft_id, base_seq - 1);
     // The configured peers are the initial voter set of the new
     // cluster (the same set `initialize(peers_map)` installs on a
@@ -7732,30 +7739,11 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         || (wal_last == 0 && snapshot_wal > coverage_wal && snapshot_wal > snapshot_installed_wal)
         || empty_wal_unbacked_claim;
     if !damaged {
-        // #314 (installed shape): a snapshot install's
-        // `wal.reset_to(base)` is in-memory only, so a node that
-        // installed a snapshot and stopped before its first
-        // post-install append reopens an empty WAL at seq 1 while
-        // its applied watermark and meta coverage sit at the base.
-        // The leader's next entry is `base + 1`, again a gap fatal.
-        // Restore the floor exactly for the proven shape (manual
-        // mode does the same in `sql/mod.rs`): empty WAL, positive
-        // applied watermark equal to the persisted snapshot base.
-        // Anything else empty is either pristine (applied 0, no
-        // claims) or was fenced above.
-        if wal_last == 0
-            && applied_wal > 0
-            && state
-                .snapshot_base()
-                .is_some_and(|(base_seq, _, _)| base_seq == applied_wal)
-        {
-            eprintln!(
-                "esuyo-server: raft: empty WAL at snapshot base seq {applied_wal}; \
-                 restoring WAL floor (next append seq {})",
-                applied_wal.saturating_add(1)
-            );
-            wal.reset_to(applied_wal)?;
-        }
+        // #405 step 2: the installed shape this branch used to repair
+        // (empty WAL reopening at seq 1 under a snapshot base) is
+        // gone at the source — `reset_to` now advances the durable
+        // BASE header, so `Wal::open` restores the exact floor
+        // itself and no startup repair remains here.
         return Ok(());
     }
     eprintln!(
@@ -7770,7 +7758,7 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         "esuyo-server: raft: damaged log segments kept in {}",
         kept.display()
     );
-    wal.reset_to(0)?;
+    wal.reset_to(0, 0, 0)?;
     state.force_set_applied_persisted(0)?;
     // Keep the membership config, drop its log id (see above):
     // the replayed membership entry carries that same log id and
@@ -9030,6 +9018,105 @@ mod tests {
         );
     }
 
+    /// Review #463 regression at the Raft purge call site
+    /// (`before = log_id.index + 2` capped by `retention_floor_cap`):
+    /// when applied == last_seq and the sync floors are caught up,
+    /// `before == last_seq + 1` — past the active segment's last
+    /// seq. The purge must advance the durable WAL base to the
+    /// retained active segment BEFORE unlinking the sealed ones,
+    /// or the next `Wal::open` refuses the directory. Small
+    /// segments so the active segment is not the first.
+    #[tokio::test]
+    async fn purge_to_last_entry_reopens_with_exact_base_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let rcfg = ReplConfig {
+            mode: crate::repl::state::ReplMode::Raft,
+            node_id: "1".to_string(),
+            initial_role: Some(crate::repl::state::Role::Replica),
+            wal_sync: crate::repl::WalSync::Batch,
+            wal_segment_bytes: 512,
+            ..Default::default()
+        };
+        let state = Arc::new(ReplState::new(root.clone(), rcfg).expect("raft repl state"));
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            crate::Engine::open_with_options(root.to_str().expect("root utf8"), opts)
+                .expect("engine open"),
+        );
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        append_blanks(&wal, &meta, 0, 40);
+        let mut sm = RaftSM::new(
+            Arc::clone(&engine),
+            Arc::clone(&state),
+            Arc::clone(&meta),
+            Arc::new(FaultControl::new()),
+        );
+        let entries: Vec<RaftEntry> = (0..40).map(|i| blank_entry(1, 1, i)).collect();
+        sm.apply(entries).await.expect("apply blanks");
+        assert_eq!(state.applied_seq(), 40);
+        let infos = wal.segment_infos();
+        assert!(infos.len() >= 2, "need sealed + active: {infos:?}");
+        let active_first = infos.last().expect("active").0;
+
+        let mut log_store = RaftLogStore::new(Arc::clone(&state), Arc::clone(&meta));
+        log_store
+            .save_committed(Some(make_log_id(1, 1, 39)))
+            .await
+            .expect("save committed");
+        // applied == last_seq: purge computes before == 41 == last+1,
+        // past the active segment's last seq (40).
+        log_store
+            .purge(make_log_id(1, 1, 39))
+            .await
+            .expect("purge to last entry");
+
+        assert_eq!(
+            wal.first_seq() - 1,
+            wal.wal_base().0,
+            "in-memory floor must sit exactly on the durable base"
+        );
+        assert_eq!(wal.wal_base(), (active_first - 1, 1, 1));
+        assert_eq!(
+            wal.segment_infos().len(),
+            1,
+            "only the active segment retained"
+        );
+        // Review #466: the LIVE Wal must still serve its retained
+        // frames immediately after purge returns (no restart): the
+        // compaction trims the index to the durable floor, so the
+        // active segment's records stay readable on this Arc<Wal>.
+        let live_last = wal
+            .read_at(40)
+            .expect("live read_at(last) right after purge");
+        let live_rec = live_last.expect("live last frame retained after purge");
+        assert_eq!((live_rec.seq, live_rec.term, live_rec.leader), (40, 1, 1));
+        assert_eq!(wal.term_leader_at(40), Some((1, 1)));
+        assert!(
+            wal.read_at(active_first)
+                .expect("live read_at(first) right after purge")
+                .is_some(),
+            "live first retained frame readable after purge"
+        );
+        let wal_dir = state.wal_dir();
+        let wal_cfg = state.config().wal_config();
+        wal.close().expect("close wal");
+        let reopened = crate::repl::log::Wal::open(&wal_dir, wal_cfg).expect("reopen after purge");
+        assert_eq!(reopened.wal_base(), (active_first - 1, 1, 1));
+        assert_eq!(reopened.first_seq(), active_first);
+        assert_eq!(reopened.last_seq(), 40);
+        eprintln!(
+            "405-2 raft purge-to-last cases N=1 (reopen base_seq={})",
+            active_first - 1
+        );
+    }
+
     /// F-04: Raft meta persistence must surface a failed
     /// parent-directory sync after the rename, so the
     /// marker-before-compaction purge ordering is power-loss safe.
@@ -10238,7 +10325,7 @@ mod tests {
         })
         .expect("persist meta");
         // Damage: WAL floor jumps far past every coverage proof.
-        wal.reset_to(100_000).expect("damage wal floor");
+        wal.reset_to(100_000, 1, 1).expect("damage wal floor");
 
         reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
 
@@ -10307,12 +10394,16 @@ mod tests {
         assert_eq!(wal.next_seq(), 1, "leader snapshot/log heals from seq 1");
     }
 
-    /// #314 (installed shape): snapshot installed (applied ==
-    /// snapshot base == meta coverage), WAL reset in memory, then
+    /// #314 (installed shape), #405 step 2 form: snapshot installed
+    /// (applied == snapshot base == meta coverage), the install
+    /// `reset_to` advances the durable BASE header, then the
     /// process stops before any post-install append. On reopen the
-    /// empty WAL floors at seq 1, so the leader's `base + 1` entry
-    /// would gap-fatal. Reconcile must restore the WAL floor to
-    /// the base without fencing the intact node.
+    /// empty WAL floors at the base from the header itself — no
+    /// startup repair remains — and reconcile leaves the intact
+    /// node unfenced with the leader's `base + 1` entry appendable.
+    /// (The pre-#405 version of this test hand-built the old
+    /// in-memory-only reset shape, which the BASE header makes
+    /// impossible to produce; the shape here is the real install.)
     #[test]
     fn empty_wal_at_snapshot_base_restores_floor() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10334,6 +10425,20 @@ mod tests {
             .force_set_applied_persisted(10)
             .expect("applied at base");
         state.set_snapshot_base(10, 2, None).expect("snapshot base");
+        // Install-shape reset (durable since #405 step 2), then a
+        // cold reopen of the WAL from the header alone.
+        wal.reset_to(10, 2, 3).expect("durable reset to base");
+        let wal_dir = state.wal_dir();
+        let wal_cfg = state.config().wal_config();
+        wal.close().expect("close reset wal");
+        let wal = crate::repl::log::Wal::open(&wal_dir, wal_cfg).expect("reopen wal");
+        assert_eq!(
+            wal.wal_base(),
+            (10, 2, 3),
+            "header carries the base exactly"
+        );
+        state.attach_wal(wal);
+        let wal = state.wal().expect("wal attached");
 
         reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
 

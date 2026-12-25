@@ -550,7 +550,7 @@ async fn damaged_wal_floor_gap_boots_fenced_and_heals_from_snapshot() {
                 },
             )
             .expect("open wal for damage");
-            wal.reset_to(100_000).expect("damage: wal floor jump");
+            wal.reset_to(100_000, 1, 1).expect("damage: wal floor jump");
             wal.close().expect("close damaged wal");
         })
         .await;
