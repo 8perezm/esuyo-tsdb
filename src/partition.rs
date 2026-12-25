@@ -17314,6 +17314,9 @@ mod tests {
             );
         }
         std::fs::write(wal_dir.join("00000000000000000001.seg"), bytes).expect("wal segment");
+        // #405 step 2: a hand-built segment dir carries its BASE
+        // header (genesis base 0) like every Wal::open-created dir.
+        crate::repl::log::write_live_base_header(&wal_dir, 0, 0, 0).expect("wal base header");
     }
 
     fn create_rec(seq: u64, table: &str) -> crate::repl::LogRecord {

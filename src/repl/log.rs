@@ -22,6 +22,20 @@
 //! delay); committers arriving while it runs wait on the wake condvar
 //! for the *next* group and are released when their seq is synced.
 //! Appends return only once their seq is durable.
+//!
+//! **Durable WAL base (issue #405 step 2).** The base seq — the last
+//! seq no longer retained, with the exact `(term, leader)` of its
+//! frame — lives in the checksummed `BASE` header file in the wal
+//! dir, never only in memory. Invariant: `first_seq - 1 == base_seq`
+//! (an empty WAL has `first_seq == next_seq == base_seq + 1` and
+//! `last_seq == base_seq`). Every compaction that drops segments
+//! writes the new base header FIRST (term/leader read from the last
+//! frame about to be deleted), then unlinks; a crash between the
+//! header and the unlink is swept at open. `reset_to` uses a
+//! `resetting` header as its commit point, then rewrites `live`.
+//! Truncation never moves the base. A missing header with segments
+//! present, a CRC mismatch, or an invariant violation refuses the
+//! open loudly — the base is never guessed.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -414,6 +428,13 @@ struct WalInner {
     first_seq: u64, // first retained seq; equals base+1 when empty/reset
     next_seq: u64,
     last_seq: u64,
+    /// Durable WAL base (#405 step 2), mirrored from the `BASE`
+    /// header: `first_seq - 1 == base_seq` at all times, and
+    /// `(base_term, base_leader)` is the exact frame identity at
+    /// `base_seq` (0,0,0 only before the first record / manual mode).
+    base_seq: u64,
+    base_term: u64,
+    base_leader: u64,
     dirty: bool,
     dirty_seq: u64,
     synced_seq: u64,
@@ -525,6 +546,150 @@ fn parse_segment_name(name: &str) -> Option<u64> {
         return None;
     }
     stem.parse().ok()
+}
+
+/// WAL base header file (issue #405 step 2): `<wal_dir>/BASE`.
+pub(crate) const WAL_BASE_FILE: &str = "BASE";
+
+/// Durable WAL base (issue #405 step 2): the last seq no longer
+/// retained, with the exact `(term, leader)` its frame carried, so
+/// the base `LogId` is always reconstructible exactly — including
+/// for a non-empty compacted WAL whose frame at `seq` is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WalBase {
+    pub seq: u64,
+    pub term: u64,
+    pub leader: u64,
+    /// `resetting` while a `reset_to` advance is in flight: the
+    /// header rename is the commit point, so a crash in that state
+    /// completes the reset at open (sweep all segments, rewrite
+    /// `live`) instead of resurrecting the pre-reset segments.
+    pub resetting: bool,
+}
+
+impl WalBase {
+    fn serialize(&self) -> String {
+        let mut body = format!(
+            "# esuyo-wal-base v1\nbase_seq={}\nbase_term={}\nbase_leader={}\nstate={}\n",
+            self.seq,
+            self.term,
+            self.leader,
+            if self.resetting { "resetting" } else { "live" }
+        );
+        let crc = crc32c(body.as_bytes());
+        body.push_str(&format!("crc={crc:08x}\n"));
+        body
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let bad = |what: &str| corrupt(format!("wal BASE header corrupt: {what}"));
+        // The CRC line is last; everything before it is covered.
+        let crc_at = text
+            .rfind("\ncrc=")
+            .map(|i| i + 1)
+            .ok_or_else(|| bad("missing crc line"))?;
+        let (body, crc_line) = text.split_at(crc_at);
+        let crc_hex = crc_line
+            .trim()
+            .strip_prefix("crc=")
+            .ok_or_else(|| bad("bad crc line"))?;
+        if crc_hex.len() != 8 || !crc_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad("bad crc value"));
+        }
+        let stored = u32::from_str_radix(crc_hex, 16).map_err(|_| bad("bad crc value"))?;
+        if crc32c(body.as_bytes()) != stored {
+            return Err(bad("crc mismatch"));
+        }
+        let mut lines = body.lines();
+        if lines.next() != Some("# esuyo-wal-base v1") {
+            return Err(bad("bad header line"));
+        }
+        let (mut seq, mut term, mut leader, mut resetting) = (None, None, None, None);
+        for line in lines {
+            let num = |v: &str| {
+                v.trim()
+                    .parse::<u64>()
+                    .map_err(|_| bad("bad numeric field"))
+            };
+            match line.strip_prefix("base_seq=") {
+                Some(v) if seq.is_none() => seq = Some(num(v)?),
+                _ => match line.strip_prefix("base_term=") {
+                    Some(v) if term.is_none() => term = Some(num(v)?),
+                    _ => match line.strip_prefix("base_leader=") {
+                        Some(v) if leader.is_none() => leader = Some(num(v)?),
+                        _ => match line.strip_prefix("state=") {
+                            Some("live") if resetting.is_none() => resetting = Some(false),
+                            Some("resetting") if resetting.is_none() => resetting = Some(true),
+                            _ => return Err(bad(&format!("unexpected line {line:?}"))),
+                        },
+                    },
+                },
+            }
+        }
+        Ok(WalBase {
+            seq: seq.ok_or_else(|| bad("missing base_seq"))?,
+            term: term.ok_or_else(|| bad("missing base_term"))?,
+            leader: leader.ok_or_else(|| bad("missing base_leader"))?,
+            resetting: resetting.ok_or_else(|| bad("missing state"))?,
+        })
+    }
+}
+
+/// Read the BASE header: `Ok(None)` when the file is absent (a new
+/// wal dir), a loud corruption error when present but unreadable.
+fn read_base_header(dir: &Path) -> Result<Option<WalBase>> {
+    match fs::read_to_string(dir.join(WAL_BASE_FILE)) {
+        Ok(text) => Ok(Some(WalBase::parse(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Publish a BASE header durably: staging write + fsync + rename +
+/// directory fsync (manifest discipline). Deliberately NOT
+/// `write_atomic_file`: its post-rename `UncertainPublish` wrapper
+/// stringifies the io error and drops its kind, but the compaction
+/// contract maps a directory-sync ENOSPC to disk-full (53100) — the
+/// io error propagates here with its kind intact. Either on-disk
+/// outcome of a failed post-rename sync is safe for every caller:
+/// the new header may already be the directory entry (open sweeps
+/// segments at/below it) or power loss reverts it (no segment has
+/// been unlinked yet — the header always lands first).
+fn write_base_header(dir: &Path, base: WalBase) -> Result<()> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = dir.join(format!("BASE.tmp-{}-{n}", std::process::id()));
+    let target = dir.join(WAL_BASE_FILE);
+    let bytes = base.serialize();
+    let staged = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target)
+    })();
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    crate::partition::sync_dir(dir)?;
+    Ok(())
+}
+
+/// Write a `live` BASE header for a wal dir that has no writer of its
+/// own (PITR opening an archived segment dir, test helpers writing
+/// hand-built segment dirs). The caller owns deriving exact values;
+/// this only publishes them durably.
+pub(crate) fn write_live_base_header(dir: &Path, seq: u64, term: u64, leader: u64) -> Result<()> {
+    write_base_header(
+        dir,
+        WalBase {
+            seq,
+            term,
+            leader,
+            resetting: false,
+        },
+    )
 }
 
 /// Checked frame-length field (audit F-13): `len` counts bytes
@@ -750,14 +915,73 @@ impl Wal {
         })?;
         // Discover segments.
         let mut seg_files: Vec<(u64, PathBuf)> = Vec::new();
+        let mut removed_base_tmp = false;
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            // Stale staging files from a crashed BASE publish are
+            // never live headers: sweep them before resolving BASE.
+            if name_str.starts_with("BASE.tmp-") {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed_base_tmp = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                continue;
+            }
             if let Some(n) = name.to_str().and_then(parse_segment_name) {
                 seg_files.push((n, entry.path()));
             }
         }
+        if removed_base_tmp {
+            crate::partition::sync_dir(&dir)?;
+        }
         seg_files.sort();
+        // Resolve the durable WAL base (#405 step 2) BEFORE touching
+        // any segment: a corrupt header refuses with every segment
+        // byte-identical, and a `resetting` header (the reset_to
+        // commit point landed, the segment sweep did not) completes
+        // the reset now.
+        let mut header = match read_base_header(&dir)? {
+            Some(h) => h,
+            None if !seg_files.is_empty() => {
+                return Err(corrupt(format!(
+                    "wal BASE header missing in {} but {} segment(s) are present; \
+                     refusing to guess the WAL base",
+                    dir.display(),
+                    seg_files.len()
+                )));
+            }
+            None => {
+                // New/empty wal dir: create the genesis base durably.
+                let h = WalBase {
+                    seq: 0,
+                    term: 0,
+                    leader: 0,
+                    resetting: false,
+                };
+                write_base_header(&dir, h)?;
+                h
+            }
+        };
+        if header.resetting {
+            for (_, path) in &seg_files {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            seg_files.clear();
+            crate::partition::sync_dir(&dir)?;
+            let live = WalBase {
+                resetting: false,
+                ..header
+            };
+            write_base_header(&dir, live)?;
+            header = live;
+        }
         // Remove zero-length trailing segment files (created but never written).
         let mut index = WalIndex::default();
         let mut segments: BTreeMap<u64, SegmentInfo> = BTreeMap::new();
@@ -809,15 +1033,58 @@ impl Wal {
         if sweep_orphans(&dir, &segments) {
             crate::partition::sync_dir(&dir)?;
         }
+        // Crash window between a compaction's BASE write and its
+        // unlinks (#405 step 2): whole segments at or below the base
+        // are swept now. A segment straddling the base can never be
+        // produced by the compaction protocol (the base is always a
+        // segment boundary) — refuse rather than guess.
+        let base_seq = header.seq;
+        let mut swept_any = false;
+        let swept: Vec<u64> = segments
+            .iter()
+            .filter(|(_, s)| s.last_seq <= base_seq && s.first_seq <= base_seq)
+            .map(|(&f, _)| f)
+            .collect();
+        for (&f, s) in &segments {
+            if f <= base_seq && s.last_seq > base_seq {
+                return Err(corrupt(format!(
+                    "wal BASE header base_seq {base_seq} cuts segment starting {f} \
+                     (last seq {}); refusing to guess the WAL base",
+                    s.last_seq
+                )));
+            }
+        }
+        for f in swept {
+            if let Some(info) = segments.remove(&f) {
+                match fs::remove_file(&info.path) {
+                    Ok(()) => swept_any = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        if swept_any {
+            crate::partition::sync_dir(&dir)?;
+            index.remove_before(base_seq.saturating_add(1));
+        }
+        // Invariant: first_seq - 1 == base_seq. An empty WAL rests
+        // exactly at the base — this is the rule that replaces the
+        // three startup floor repairs.
         let (first_seq, next_seq, last_seq) = if let Some((&f, _)) = segments.iter().next() {
+            if f.checked_sub(1) != Some(base_seq) {
+                return Err(corrupt(format!(
+                    "wal BASE header base_seq {base_seq} does not match first retained \
+                     seq {f}; refusing to guess the WAL base"
+                )));
+            }
             let last = segments
                 .values()
                 .map(|s| s.last_seq)
                 .max()
-                .unwrap_or(f.saturating_sub(1));
+                .unwrap_or(base_seq);
             (f, last + 1, last)
         } else {
-            (1, 1, 0)
+            (base_seq + 1, base_seq + 1, base_seq)
         };
         // Contiguity across segments.
         if let Some(mut prev) = segments.keys().next().copied() {
@@ -868,6 +1135,9 @@ impl Wal {
                 first_seq,
                 next_seq,
                 last_seq,
+                base_seq: header.seq,
+                base_term: header.term,
+                base_leader: header.leader,
                 dirty: false,
                 dirty_seq: 0,
                 synced_seq: last_seq,
@@ -1004,6 +1274,13 @@ impl Wal {
     }
     pub fn next_seq(&self) -> u64 {
         self.lock().next_seq
+    }
+    /// The durable WAL base `(seq, term, leader)` from the BASE
+    /// header (#405 step 2): the exact identity of the last record
+    /// no longer retained. Always `first_seq() - 1 == seq`.
+    pub fn wal_base(&self) -> (u64, u64, u64) {
+        let g = self.lock();
+        (g.base_seq, g.base_term, g.base_leader)
     }
     /// Highest seq known durable on disk (fsynced) under the current
     /// sync policy. For `Batch`/`Always`, `append` returns only once
@@ -2128,8 +2405,12 @@ impl Wal {
     }
 
     /// Truncate everything after `seq` (divergent-tail removal).
+    /// Truncation never moves the durable base (#405 step 2): a
+    /// `seq` below the base clamps to the base, i.e. the WAL empties
+    /// with `first_seq == last_seq + 1 == base_seq + 1`.
     pub fn truncate_after(&self, seq: u64) -> Result<()> {
         let mut g = self.lock();
+        let seq = seq.max(g.base_seq);
         if seq >= g.last_seq {
             // Still sweep orphans: an earlier failed segment creation
             // may have left one even when there is nothing to truncate.
@@ -2263,6 +2544,17 @@ impl Wal {
     }
 
     /// Delete whole segments whose last seq is < `before_seq`.
+    ///
+    /// Every compaction that drops segments FIRST writes the new
+    /// durable base (#405 step 2, sonnet change): `BASE =
+    /// (new_first_seq - 1, term/leader of the frame about to be
+    /// deleted)`, fsynced before any unlink, so the invariant
+    /// `first_seq - 1 == base_seq` holds on disk at every instant
+    /// and the base LogId stays exact even for a non-empty
+    /// compacted WAL. A crash between the header write and the
+    /// unlinks is swept at open. A compaction that drops nothing
+    /// never touches the header (and never moves the floor of an
+    /// empty WAL).
     pub fn compact_before(&self, before_seq: u64) -> Result<()> {
         let mut g = self.lock();
         let to_delete: Vec<u64> = g
@@ -2272,6 +2564,32 @@ impl Wal {
             .map(|s| s.first_seq)
             .collect();
         let mut deleted_any = false;
+        let mut advanced: Option<(u64, u64, u64)> = None;
+        if !to_delete.is_empty() {
+            // The new base is the last seq of the last segment being
+            // dropped; its frame is still indexed here, before any
+            // removal, so its (term, leader) is exact.
+            if let Some(&new_first) = g.segments.keys().find(|f| !to_delete.contains(f)) {
+                let new_base = new_first - 1;
+                if new_base > g.base_seq {
+                    let (term, leader) = g
+                        .index
+                        .get(new_base)
+                        .map(|e| (e.term, e.leader))
+                        .unwrap_or((g.base_term, g.base_leader));
+                    write_base_header(
+                        &g.dir,
+                        WalBase {
+                            seq: new_base,
+                            term,
+                            leader,
+                            resetting: false,
+                        },
+                    )?;
+                    advanced = Some((new_base, term, leader));
+                }
+            }
+        }
         for f in to_delete {
             if g.active_first == f {
                 continue;
@@ -2295,20 +2613,44 @@ impl Wal {
         if deleted_any {
             crate::partition::sync_dir(&g.dir)?;
         }
+        if let Some((seq, term, leader)) = advanced {
+            g.base_seq = seq;
+            g.base_term = term;
+            g.base_leader = leader;
+        }
         g.index.remove_before(before_seq);
         if let Some(&f) = g.segments.keys().next() {
             g.first_seq = f;
-        } else if before_seq > g.first_seq {
-            g.first_seq = before_seq;
         }
+        // Empty WAL: first_seq stays base_seq + 1 (the pre-#405 code
+        // moved it to before_seq in memory only — exactly the
+        // in-memory-base class the BASE header deletes).
         Ok(())
     }
 
     /// Drop all segments; next appended seq will be `base_seq + 1`.
-    pub fn reset_to(&self, base_seq: u64) -> Result<()> {
+    ///
+    /// `advance_base` (#405 step 2): the durable base moves through
+    /// the resetting protocol — write `resetting(base)` (the commit
+    /// point), delete every segment, dirsync, then rewrite `live`.
+    /// A crash anywhere after the resetting write completes the
+    /// reset at the next open instead of resurrecting segments.
+    /// `(term, leader)` is the exact frame identity at `base_seq`,
+    /// supplied by the caller from its own exact source (snapshot
+    /// manifest, persisted LogId, …); the WAL never invents it.
+    pub fn reset_to(&self, base_seq: u64, term: u64, leader: u64) -> Result<()> {
         let mut g = self.lock();
         self.cancel_standby(&mut g, false);
         g.writer.take();
+        write_base_header(
+            &g.dir,
+            WalBase {
+                seq: base_seq,
+                term,
+                leader,
+                resetting: true,
+            },
+        )?;
         let files: Vec<PathBuf> = g.segments.values().map(|s| s.path.clone()).collect();
         for p in files {
             match fs::remove_file(p) {
@@ -2331,6 +2673,15 @@ impl Wal {
         }
         // F-04: journal the deletions before reporting the reset.
         crate::partition::sync_dir(&g.dir)?;
+        write_base_header(
+            &g.dir,
+            WalBase {
+                seq: base_seq,
+                term,
+                leader,
+                resetting: false,
+            },
+        )?;
         g.segments.clear();
         g.index.clear();
         g.active_first = 0;
@@ -2338,6 +2689,9 @@ impl Wal {
         g.first_seq = base_seq + 1;
         g.next_seq = base_seq + 1;
         g.last_seq = base_seq;
+        g.base_seq = base_seq;
+        g.base_term = term;
+        g.base_leader = leader;
         g.dirty = false;
         g.dirty_seq = base_seq;
         g.synced_seq = base_seq;
@@ -2728,6 +3082,10 @@ mod tests {
             bytes.extend_from_slice(&body);
         }
         std::fs::write(&seg, &bytes).expect("write v2 segment");
+        // #405 step 2: the dir carries a genesis BASE header like
+        // every format-10 wal dir, so the refusal below is the
+        // pre-v3 frame error, not the missing-header error.
+        write_live_base_header(dir.path(), 0, 0, 0).expect("write BASE");
         let err = match Wal::open(
             dir.path(),
             WalConfig {
@@ -3626,6 +3984,326 @@ mod tests {
             "compact_before must fail when the post-deletion dir sync fails"
         );
         wal.close().expect("close");
+    }
+
+    // --- #405 step 2: durable WAL BASE header -------------------------
+
+    fn base_cfg(segment_bytes: u64) -> WalConfig {
+        WalConfig {
+            segment_bytes,
+            sync: WalSync::Always,
+        }
+    }
+
+    #[test]
+    fn base_header_roundtrip_and_refusals_405_2() {
+        let live = WalBase {
+            seq: 5,
+            term: 2,
+            leader: 9,
+            resetting: false,
+        };
+        assert_eq!(WalBase::parse(&live.serialize()).expect("parse"), live);
+        let resetting = WalBase {
+            resetting: true,
+            ..live
+        };
+        assert_eq!(
+            WalBase::parse(&resetting.serialize()).expect("parse resetting"),
+            resetting
+        );
+        // CRC tamper refuses.
+        let tampered = live.serialize().replace("base_seq=5", "base_seq=6");
+        assert!(
+            WalBase::parse(&tampered).is_err(),
+            "crc mismatch must refuse"
+        );
+        // Unknown field refuses even with a valid CRC over the body.
+        let body =
+            "# esuyo-wal-base v1\nbase_seq=5\nbase_term=2\nbase_leader=9\nstate=live\nextra=1\n";
+        let forged = format!("{body}crc={:08x}\n", crc32c(body.as_bytes()));
+        assert!(
+            WalBase::parse(&forged).is_err(),
+            "unknown field must refuse"
+        );
+        println!("405-2 base header parse cases N=4 (live, resetting, crc, unknown)");
+    }
+
+    #[test]
+    fn base_header_created_on_first_open_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(dir.path(), base_cfg(4096)).expect("open");
+        assert_eq!(wal.wal_base(), (0, 0, 0), "genesis base");
+        assert_eq!(
+            read_base_header(dir.path()).expect("read"),
+            Some(WalBase {
+                seq: 0,
+                term: 0,
+                leader: 0,
+                resetting: false
+            })
+        );
+        wal.append_with_leader(RecordKind::Noop, 1, 3)
+            .expect("append");
+        wal.close().expect("close");
+        let wal = Wal::open(dir.path(), base_cfg(4096)).expect("reopen");
+        assert_eq!(wal.wal_base(), (0, 0, 0));
+        assert_eq!(wal.first_seq(), 1);
+        println!("405-2 genesis base cases N=2 (create, reopen)");
+    }
+
+    /// The regression this step exists for: reset, stop BEFORE the
+    /// first post-reset append, restart. Pre-#405 the reopened WAL
+    /// floored at seq 1 and the leader's `base + 1` entry gap-fataled
+    /// (the shape the three startup repairs papered over).
+    #[test]
+    fn reset_to_survives_restart_with_empty_wal_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let wal = Wal::open(dir.path(), base_cfg(4096)).expect("open");
+            for _ in 0..3 {
+                wal.append_with_leader(RecordKind::Noop, 7, 3)
+                    .expect("append");
+            }
+            wal.reset_to(100, 7, 3).expect("reset");
+            wal.close().expect("close");
+        }
+        let wal = Wal::open(dir.path(), base_cfg(4096)).expect("reopen");
+        assert_eq!(wal.wal_base(), (100, 7, 3), "base exact from header");
+        assert_eq!(wal.first_seq(), 101);
+        assert_eq!(wal.next_seq(), 101);
+        assert_eq!(wal.last_seq(), 100);
+        let rec = wal
+            .append_with_leader(RecordKind::Noop, 7, 3)
+            .expect("append at base+1 after restart");
+        assert_eq!(rec.seq, 101);
+        println!("405-2 reset-restart cases N=1 (empty WAL reopens at base 100)");
+    }
+
+    #[test]
+    fn compact_before_writes_exact_base_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+        for seq in 1..=18u64 {
+            let (term, leader) = if seq <= 9 { (1, 3) } else { (2, 4) };
+            wal.append_with_leader(RecordKind::Noop, term, leader)
+                .expect("append");
+        }
+        let infos = wal.segment_infos();
+        assert!(infos.len() >= 3, "need several segments: {infos:?}");
+        let new_first = infos[1].0;
+        let base_seq = new_first - 1;
+        let (expect_term, expect_leader) = wal
+            .term_leader_at(base_seq)
+            .expect("frame at new base still indexed");
+        wal.compact_before(new_first).expect("compact");
+        assert_eq!(wal.wal_base(), (base_seq, expect_term, expect_leader));
+        assert_eq!(wal.first_seq(), new_first);
+        assert!(
+            !dir.path().join(segment_name(infos[0].0)).exists(),
+            "dropped segment unlinked"
+        );
+        wal.close().expect("close");
+        let wal = Wal::open(dir.path(), base_cfg(200)).expect("reopen");
+        assert_eq!(
+            wal.wal_base(),
+            (base_seq, expect_term, expect_leader),
+            "base exact after reopen for non-empty compacted WAL"
+        );
+        assert_eq!(wal.first_seq(), new_first);
+        assert!(wal.read_at(base_seq).expect("read").is_none());
+        assert!(wal.read_at(new_first).expect("read").is_some());
+        println!("405-2 compact-base cases N=18 appends, base_seq={base_seq}");
+    }
+
+    /// Crash between the compaction header write and the unlinks:
+    /// segments at/below the base are swept at open.
+    #[test]
+    fn open_sweeps_segments_at_or_below_base_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (seg1_first, seg1_last, term, leader);
+        {
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+            for _ in 0..12 {
+                wal.append_with_leader(RecordKind::Noop, 4, 6)
+                    .expect("append");
+            }
+            let infos = wal.segment_infos();
+            seg1_first = infos[0].0;
+            seg1_last = infos[0].1;
+            let tl = wal.term_leader_at(seg1_last).expect("frame");
+            term = tl.0;
+            leader = tl.1;
+            wal.close().expect("close");
+        }
+        // Simulate the crash window: header advanced, unlink not done.
+        write_live_base_header(dir.path(), seg1_last, term, leader).expect("write header");
+        assert!(dir.path().join(segment_name(seg1_first)).exists());
+        let wal = Wal::open(dir.path(), base_cfg(200)).expect("reopen sweeps");
+        assert!(
+            !dir.path().join(segment_name(seg1_first)).exists(),
+            "segment at/below base swept at open"
+        );
+        assert_eq!(wal.wal_base(), (seg1_last, term, leader));
+        assert_eq!(wal.first_seq(), seg1_last + 1);
+        assert!(wal.read_at(seg1_last + 1).expect("read").is_some());
+        println!("405-2 sweep cases N=1 (seg1 last={seg1_last} swept)");
+    }
+
+    /// Crash after the resetting header (reset_to commit point),
+    /// before the segment sweep: open completes the reset.
+    #[test]
+    fn open_resolves_resetting_header_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let wal = Wal::open(dir.path(), base_cfg(4096)).expect("open");
+            for _ in 0..6 {
+                wal.append_with_leader(RecordKind::Noop, 2, 5)
+                    .expect("append");
+            }
+            wal.close().expect("close");
+        }
+        write_base_header(
+            dir.path(),
+            WalBase {
+                seq: 6,
+                term: 2,
+                leader: 5,
+                resetting: true,
+            },
+        )
+        .expect("write resetting");
+        assert!(!wal_segment_files(dir.path()).is_empty());
+        let wal = Wal::open(dir.path(), base_cfg(4096)).expect("reopen resolves");
+        assert_eq!(wal.wal_base(), (6, 2, 5));
+        assert_eq!(wal.first_seq(), 7);
+        assert_eq!(wal.last_seq(), 6);
+        assert!(wal_segment_files(dir.path()).is_empty(), "all swept");
+        let text = std::fs::read_to_string(dir.path().join(WAL_BASE_FILE)).expect("read");
+        assert!(text.contains("state=live"), "header rewritten live: {text}");
+        let rec = wal
+            .append_with_leader(RecordKind::Noop, 2, 5)
+            .expect("append at base+1");
+        assert_eq!(rec.seq, 7);
+        println!("405-2 resetting-resolve cases N=1 (base 6)");
+    }
+
+    fn wal_segment_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+            .collect()
+    }
+
+    #[test]
+    fn missing_or_corrupt_base_refuses_open_405_2() {
+        // Missing header with segments present: refuse, segments intact.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg_bytes;
+        {
+            let wal = Wal::open(dir.path(), base_cfg(4096)).expect("open");
+            wal.append(RecordKind::Noop, 1).expect("append");
+            wal.close().expect("close");
+            seg_bytes = std::fs::read(dir.path().join(segment_name(1))).expect("seg");
+            std::fs::remove_file(dir.path().join(WAL_BASE_FILE)).expect("remove BASE");
+        }
+        let err = match Wal::open(dir.path(), base_cfg(4096)) {
+            Ok(_) => panic!("missing BASE with segments must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("BASE"),
+            "refusal names BASE: {err}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(segment_name(1))).expect("seg after"),
+            seg_bytes,
+            "segments byte-identical after refusal"
+        );
+        // Corrupt CRC refuses before any segment is touched.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        {
+            let wal = Wal::open(dir2.path(), base_cfg(4096)).expect("open2");
+            wal.append(RecordKind::Noop, 1).expect("append");
+            wal.close().expect("close");
+            let text = std::fs::read_to_string(dir2.path().join(WAL_BASE_FILE)).expect("read");
+            std::fs::write(
+                dir2.path().join(WAL_BASE_FILE),
+                text.replace("base_seq=0", "base_seq=9"),
+            )
+            .expect("tamper");
+        }
+        let err = match Wal::open(dir2.path(), base_cfg(4096)) {
+            Ok(_) => panic!("corrupt BASE crc must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("crc"),
+            "refusal names the CRC: {err}"
+        );
+        println!("405-2 missing/corrupt BASE cases N=2 (missing, crc)");
+    }
+
+    #[test]
+    fn base_invariant_violation_refuses_open_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+            for _ in 0..12 {
+                wal.append(RecordKind::Noop, 1).expect("append");
+            }
+            wal.close().expect("close");
+        }
+        // Hand-delete the head segment: first-1 (genesis 0) no longer
+        // matches the retained head — refuse instead of guessing.
+        let mut segs = wal_segment_files(dir.path());
+        segs.sort();
+        assert!(segs.len() > 1);
+        std::fs::remove_file(&segs[0]).expect("delete head segment");
+        let err = match Wal::open(dir.path(), base_cfg(200)) {
+            Ok(_) => panic!("base invariant violation must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("BASE"),
+            "refusal names BASE: {err}"
+        );
+        println!("405-2 invariant-violation cases N=1");
+    }
+
+    #[test]
+    fn truncate_down_to_base_never_moves_base_405_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base;
+        {
+            let wal = Wal::open(dir.path(), base_cfg(200)).expect("open");
+            for _ in 0..12 {
+                wal.append_with_leader(RecordKind::Noop, 3, 7)
+                    .expect("append");
+            }
+            let new_first = wal.segment_infos()[1].0;
+            wal.compact_before(new_first).expect("compact");
+            base = wal.wal_base();
+            assert_eq!(base.0, new_first - 1);
+            wal.truncate_after(base.0).expect("truncate down to base");
+            assert_eq!(wal.wal_base(), base, "truncation never moves base");
+            assert_eq!(wal.first_seq(), base.0 + 1);
+            assert_eq!(wal.last_seq(), base.0);
+            // Below-base truncate clamps to the same state.
+            wal.truncate_after(0).expect("truncate below base clamps");
+            assert_eq!(wal.wal_base(), base);
+            assert_eq!(wal.last_seq(), base.0);
+            wal.close().expect("close");
+        }
+        let wal = Wal::open(dir.path(), base_cfg(200)).expect("reopen");
+        assert_eq!(wal.wal_base(), base);
+        let rec = wal
+            .append_with_leader(RecordKind::Noop, 3, 7)
+            .expect("append at base+1");
+        assert_eq!(rec.seq, base.0 + 1);
+        println!("405-2 truncate-to-base cases N=2 (to base, below base)");
     }
 
     /// F-12: `Wal::close` must report a failed final sync instead

@@ -7602,7 +7602,14 @@ fn seed_backup_log_base(
              was not modified."
         )));
     }
-    wal.reset_to(base_seq)?;
+    // #405 step 2: seeding the floor is durable now (BASE header).
+    // Guarded so a header a restore already wrote (step 405-3) is
+    // never overwritten; until 405-3 the restored tree has none and
+    // this reset supplies it, with the same (term, raft_id) identity
+    // the fabricated base LogId below has always carried.
+    if wal.wal_base().0 != base_seq {
+        wal.reset_to(base_seq, term, raft_id)?;
+    }
     let lid = make_log_id(term, raft_id, base_seq - 1);
     // The configured peers are the initial voter set of the new
     // cluster (the same set `initialize(peers_map)` installs on a
@@ -7732,30 +7739,11 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         || (wal_last == 0 && snapshot_wal > coverage_wal && snapshot_wal > snapshot_installed_wal)
         || empty_wal_unbacked_claim;
     if !damaged {
-        // #314 (installed shape): a snapshot install's
-        // `wal.reset_to(base)` is in-memory only, so a node that
-        // installed a snapshot and stopped before its first
-        // post-install append reopens an empty WAL at seq 1 while
-        // its applied watermark and meta coverage sit at the base.
-        // The leader's next entry is `base + 1`, again a gap fatal.
-        // Restore the floor exactly for the proven shape (manual
-        // mode does the same in `sql/mod.rs`): empty WAL, positive
-        // applied watermark equal to the persisted snapshot base.
-        // Anything else empty is either pristine (applied 0, no
-        // claims) or was fenced above.
-        if wal_last == 0
-            && applied_wal > 0
-            && state
-                .snapshot_base()
-                .is_some_and(|(base_seq, _, _)| base_seq == applied_wal)
-        {
-            eprintln!(
-                "esuyo-server: raft: empty WAL at snapshot base seq {applied_wal}; \
-                 restoring WAL floor (next append seq {})",
-                applied_wal.saturating_add(1)
-            );
-            wal.reset_to(applied_wal)?;
-        }
+        // #405 step 2: the installed shape this branch used to repair
+        // (empty WAL reopening at seq 1 under a snapshot base) is
+        // gone at the source — `reset_to` now advances the durable
+        // BASE header, so `Wal::open` restores the exact floor
+        // itself and no startup repair remains here.
         return Ok(());
     }
     eprintln!(
@@ -7770,7 +7758,7 @@ fn reconcile_damaged_log_at_startup(state: &ReplState, meta_file: &RaftMetaFile)
         "esuyo-server: raft: damaged log segments kept in {}",
         kept.display()
     );
-    wal.reset_to(0)?;
+    wal.reset_to(0, 0, 0)?;
     state.force_set_applied_persisted(0)?;
     // Keep the membership config, drop its log id (see above):
     // the replayed membership entry carries that same log id and
@@ -10212,7 +10200,7 @@ mod tests {
         })
         .expect("persist meta");
         // Damage: WAL floor jumps far past every coverage proof.
-        wal.reset_to(100_000).expect("damage wal floor");
+        wal.reset_to(100_000, 1, 1).expect("damage wal floor");
 
         reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
 
@@ -10281,12 +10269,16 @@ mod tests {
         assert_eq!(wal.next_seq(), 1, "leader snapshot/log heals from seq 1");
     }
 
-    /// #314 (installed shape): snapshot installed (applied ==
-    /// snapshot base == meta coverage), WAL reset in memory, then
+    /// #314 (installed shape), #405 step 2 form: snapshot installed
+    /// (applied == snapshot base == meta coverage), the install
+    /// `reset_to` advances the durable BASE header, then the
     /// process stops before any post-install append. On reopen the
-    /// empty WAL floors at seq 1, so the leader's `base + 1` entry
-    /// would gap-fatal. Reconcile must restore the WAL floor to
-    /// the base without fencing the intact node.
+    /// empty WAL floors at the base from the header itself — no
+    /// startup repair remains — and reconcile leaves the intact
+    /// node unfenced with the leader's `base + 1` entry appendable.
+    /// (The pre-#405 version of this test hand-built the old
+    /// in-memory-only reset shape, which the BASE header makes
+    /// impossible to produce; the shape here is the real install.)
     #[test]
     fn empty_wal_at_snapshot_base_restores_floor() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10308,6 +10300,20 @@ mod tests {
             .force_set_applied_persisted(10)
             .expect("applied at base");
         state.set_snapshot_base(10, 2, None).expect("snapshot base");
+        // Install-shape reset (durable since #405 step 2), then a
+        // cold reopen of the WAL from the header alone.
+        wal.reset_to(10, 2, 3).expect("durable reset to base");
+        let wal_dir = state.wal_dir();
+        let wal_cfg = state.config().wal_config();
+        wal.close().expect("close reset wal");
+        let wal = crate::repl::log::Wal::open(&wal_dir, wal_cfg).expect("reopen wal");
+        assert_eq!(
+            wal.wal_base(),
+            (10, 2, 3),
+            "header carries the base exactly"
+        );
+        state.attach_wal(wal);
+        let wal = state.wal().expect("wal attached");
 
         reconcile_damaged_log_at_startup(&state, &meta).expect("reconcile");
 
