@@ -262,7 +262,7 @@ fn wal_batch_record_roundtrip_and_torn_batch_is_atomic() {
 #[test]
 fn wal_v1_frames_are_refused_405() {
     // Issue #405: pre-v3 frames are refused loudly (no compatibility;
-    // DISK_FORMAT_VERSION is now 10). This test used to require the
+    // DISK_FORMAT_VERSION is now 11). This test used to require the
     // v1 frame to remain readable; the expectation changed with the
     // format bump — a CRC-valid v1 frame is a hard error at open and
     // the segment must be left byte-identical, never truncated.

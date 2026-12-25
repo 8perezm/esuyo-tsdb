@@ -197,10 +197,10 @@ pub(crate) struct TxRegistry {
     /// seal watermark stays clamped below this close until it has
     /// actually run (see `ReplState::note_seal_pending`).
     pending_closes: Vec<(String, Date, u64)>,
-    /// Deferred vacuums: `(table, date, expected_desc, record_seq)`
-    /// held while an in-place COPY tx is open on the partition
-    /// (a vacuum rewrite would scramble the invisible tail).
-    pending_vacuums: Vec<(String, Date, Option<crate::partition::LayoutDesc>, u64)>,
+    /// Deferred vacuums: `(table, date, record_seq)` held while an
+    /// in-place COPY tx is open on the partition (a vacuum rewrite
+    /// would scramble the invisible tail).
+    pending_vacuums: Vec<(String, Date, u64)>,
     /// Txids with a live COPY frontend on this node (registered by
     /// `CopyTxState::new`, removed on resolve/drop). The Raft
     /// orphan abort skips these: a transaction this node's own
@@ -2251,7 +2251,44 @@ impl crate::Engine {
                                                 part.date
                                             );
                                             handle.drop_partition_writer(part.date)?;
-                                            handle.truncate_partition_date(part.date, start)?;
+                                            // #454: the cut to `start` is
+                                            // proven by this commit record
+                                            // itself (the allocated pre-tx
+                                            // watermark the segment merge
+                                            // below re-lands from the
+                                            // durable segment), so it must
+                                            // not go through the strict
+                                            // live cut: at boot replay the
+                                            // visible watermark was seeded
+                                            // from the torn column files
+                                            // (599000 of 600000 in #454),
+                                            // and the #414 live guard then
+                                            // refused the whole boot. Cut
+                                            // boot-only during WAL replay
+                                            // (no reader of this incarnation
+                                            // exists yet); off replay use the
+                                            // tx-exempt variants, exactly as
+                                            // `tx_rollback_touched` cuts a
+                                            // failed Segment commit back to
+                                            // its allocated start.
+                                            let replaying = self
+                                                .replication()
+                                                .is_some_and(|s| s.replay_in_progress());
+                                            if replaying {
+                                                handle.truncate_partition_date_at_boot(
+                                                    part.date, start,
+                                                )?;
+                                            } else if defer_live_sync {
+                                                handle.truncate_partition_date_for_txid(
+                                                    part.date,
+                                                    start,
+                                                    Some(txid),
+                                                )?;
+                                            } else {
+                                                handle.truncate_partition_date_for_commit_record(
+                                                    part.date, start, txid, start,
+                                                )?;
+                                            }
                                             let mut on_renamed =
                                                 || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
                                             partition::merge_segment_into_live(
@@ -2619,19 +2656,10 @@ impl crate::Engine {
         }
     }
 
-    pub(crate) fn tx_defer_vacuum(
-        &self,
-        table: &str,
-        date: Date,
-        expected_desc: Option<crate::partition::LayoutDesc>,
-        record_seq: u64,
-    ) {
-        self.tx_registry_lock().pending_vacuums.push((
-            table.to_string(),
-            date,
-            expected_desc,
-            record_seq,
-        ));
+    pub(crate) fn tx_defer_vacuum(&self, table: &str, date: Date, record_seq: u64) {
+        self.tx_registry_lock()
+            .pending_vacuums
+            .push((table.to_string(), date, record_seq));
         if let Some(state) = self.replication() {
             state.note_seal_pending(record_seq);
         }
@@ -2667,8 +2695,7 @@ impl crate::Engine {
         };
         loop {
             // (kind, table, date, target_rows, expected_epoch, seq,
-            //  vacuum_expected_desc, vacuum_seq); seal entries carry
-            //  the record fence, vacuum entries the layout fence.
+            //  vacuum_seq); seal entries carry the record fence.
             let next = {
                 let mut reg = self.tx_registry_lock();
                 let seal = reg.pending_seals.iter().position(|s| {
@@ -2691,7 +2718,6 @@ impl crate::Engine {
                             s.target_rows,
                             s.expected_epoch,
                             s.record_seq,
-                            None,
                             0,
                         ))
                     }
@@ -2709,14 +2735,14 @@ impl crate::Engine {
                                 })
                                 .map(|i| {
                                     let (t, d, s) = reg.pending_closes.remove(i);
-                                    (1u8, t, d, None, None, s, None, 0)
+                                    (1u8, t, d, None, None, s, 0)
                                 });
                         match close {
                             Some(c) => Some(c),
                             None => reg
                                 .pending_vacuums
                                 .iter()
-                                .position(|(t, d, _, _)| {
+                                .position(|(t, d, _)| {
                                     !reg.txs.values().any(|tx| {
                                         tx.table == *t
                                             && tx.partitions.get(d).is_some_and(|p| {
@@ -2725,23 +2751,14 @@ impl crate::Engine {
                                     })
                                 })
                                 .map(|i| {
-                                    let (t, d, e, s) = reg.pending_vacuums.remove(i);
-                                    (0u8, t, d, None, None, 0, e, s)
+                                    let (t, d, s) = reg.pending_vacuums.remove(i);
+                                    (0u8, t, d, None, None, 0, s)
                                 }),
                         }
                     }
                 }
             };
-            let Some((
-                kind,
-                table,
-                date,
-                target_rows,
-                expected_epoch,
-                record_seq,
-                expected_desc,
-                vac_seq,
-            )) = next
+            let Some((kind, table, date, target_rows, expected_epoch, record_seq, vac_seq)) = next
             else {
                 return Ok(());
             };
@@ -2750,13 +2767,8 @@ impl crate::Engine {
                 continue; // table dropped meanwhile: seal/close is moot
             };
             if kind == 0 {
-                let _ = crate::bg_vacuum::schedule_handle_at(
-                    Arc::clone(&handle),
-                    date,
-                    false,
-                    vac_seq,
-                    expected_desc,
-                );
+                let _ =
+                    crate::bg_vacuum::schedule_handle_at(Arc::clone(&handle), date, false, vac_seq);
                 if handle.is_in_memory() {
                     // Mem scheduling is a synchronous no-op (no
                     // worker pass will ever release the clamp the

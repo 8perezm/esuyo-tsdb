@@ -3340,16 +3340,13 @@ impl Table {
         Ok((root, self.schema.clone()))
     }
 
-    /// `(source_desc, expected_desc)` for a replicated vacuum of
-    /// `date` (leader prediction; equal descs = nothing to log).
-    pub(crate) fn vacuum_source_desc(
+    /// Log-position fence for a replicated vacuum of `date`
+    /// (#404 F1: source layout + overlay identities, no predicted
+    /// post-state; `None` = nothing reclaimable, log nothing).
+    pub(crate) fn vacuum_record_fence(
         &self,
         date: Date,
-    ) -> Result<(
-        crate::partition::LayoutDesc,
-        crate::partition::LayoutDesc,
-        usize,
-    )> {
+    ) -> Result<Option<crate::vacuum::VacuumRecordFence>> {
         // Fence the by-path descriptor read (#250).
         let _tier_guard = self.tier_write_guard(date)?;
         let root = self.partition_path(date)?;
@@ -3360,7 +3357,7 @@ impl Table {
                 self.name
             )));
         }
-        crate::vacuum::predict_vacuum_desc(&root, &self.schema)
+        crate::vacuum::vacuum_record_fence(&root, &self.schema)
     }
 
     /// Synchronously vacuum `date`: build lock-free, publish under
@@ -3767,7 +3764,19 @@ impl Table {
         } else {
             self.schema.clone()
         };
-        let mut partition = Partition::new(path, date, self.name.clone(), schema);
+        let mut partition = Partition::new(path.clone(), date, self.name.clone(), schema);
+        // §5.2 step 4: a read-only handle exposes only the
+        // manifest-certified rows (never an uncertified tail a
+        // live writer appended). No file is touched.
+        if self.is_read_only() {
+            if let Some(view) = crate::manifest_recovery::read_only_manifest_view(
+                &path,
+                partition.storage_dir(),
+                partition.schema(),
+            ) {
+                partition.set_manifest_row_cap(view.rows);
+            }
+        }
         // Pin the resolved tier location for this snapshot's whole
         // lifetime (snapshot clones share the pin): a concurrent
         // tier move must not delete the files under this read.

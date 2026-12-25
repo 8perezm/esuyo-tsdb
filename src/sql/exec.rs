@@ -3073,7 +3073,7 @@ fn execute_vacuum(
                         // background worker rechecks before its build
                         // and again under the publish guards.
                         if engine.tx_must_defer_seal(handle, *d) {
-                            engine.tx_defer_vacuum(handle.name(), *d, None, 0);
+                            engine.tx_defer_vacuum(handle.name(), *d, 0);
                         } else {
                             crate::bg_vacuum::schedule_handle(Arc::clone(handle), *d, true)?;
                             mine.push(*d);
@@ -3204,9 +3204,10 @@ fn publish_vacuum_stats(engine: &crate::Engine, tables: &[String], date: Option<
     }
 }
 
-/// Leader-side `VacuumPartition` entries: source + predicted expected
-/// descriptors per reclaimable partition (fence captured after the
-/// execute/repl barriers settled pending layout events).
+/// Leader-side `VacuumPartition` entries: source layout + overlay
+/// identities per reclaimable partition (#404 F1: no predicted
+/// post-state; the fence is captured after the execute/repl
+/// barriers settled pending layout events).
 fn vacuum_entries(
     engine: &crate::Engine,
     tables: &[String],
@@ -3230,19 +3231,22 @@ fn vacuum_entries(
             if !root.is_dir() {
                 continue;
             }
-            // Flush writers so the fence/prediction sees landed rows.
+            // Flush writers so the fence sees landed rows.
             let _ = handle.prepare_vacuum_date(*d)?;
-            let Some((source_desc, expected_desc)) = handle.vacuum_descs_for_date(*d)? else {
-                continue;
-            };
-            if source_desc == expected_desc {
+            let Some(fence) = handle.vacuum_record_fence_for_date(*d)? else {
                 continue; // nothing reclaimable: log nothing
-            }
+            };
             entries.push(crate::repl::RecordKind::VacuumPartition {
                 table: tname.clone(),
                 date: *d,
-                source_desc,
-                expected_desc,
+                source_desc: fence.source_desc,
+                deleted_txid: fence.deleted_txid,
+                deleted_count: fence.deleted_count,
+                updated_txid: fence.updated_txid,
+                deleted_crc32c: fence.deleted_crc32c,
+                updated_crc32c: fence.updated_crc32c,
+                post_body_rows: fence.post_body_rows,
+                post_parted_crc: fence.post_parted_crc,
             });
         }
     }
@@ -3251,7 +3255,8 @@ fn vacuum_entries(
 
 /// Replicated `VACUUM` (DELETE design §9): one `VacuumPartition` log
 /// entry per reclaimable partition, applied deterministically (bg
-/// build + descriptor fence) on every node.
+/// build; apply fences on source layout + overlay identities,
+/// #404 F1) on every node.
 fn repl_vacuum(
     engine: &crate::Engine,
     tables: &[String],
@@ -3389,7 +3394,7 @@ pub(crate) fn run_auto_vacuum_sweep_table(engine: &crate::Engine, table: &str) {
             // Same in-place COPY deferral as explicit standalone
             // VACUUM: never flip a generation under an open tail.
             if engine.tx_must_defer_seal(&handle, d) {
-                engine.tx_defer_vacuum(table, d, None, 0);
+                engine.tx_defer_vacuum(table, d, 0);
             } else {
                 let _ = crate::bg_vacuum::schedule_handle_auto(Arc::clone(&handle), d);
             }
@@ -61179,6 +61184,12 @@ mod tests {
 
     #[test]
     fn delete_auto_seal_defers_during_scan_then_filters() {
+        // #453: the tail waits on the single bg-seal worker
+        // (`wait_all` below); take the hook-serialization lock first
+        // (no test takes DELETE_PAUSE_SERIAL then serial366_lock, so
+        // this order cannot deadlock) so no foreign pause/hold park
+        // can starve that wait past its timeout.
+        let _hook_serial = crate::bg_seal::serial366_lock();
         let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -61209,6 +61220,7 @@ mod tests {
             "INSERT INTO pause_autoseal_t VALUES ('2026-12-12 10:00:00', 'A', 9.0)",
         );
         let day_files = del_part_files(&root, "2026.12.11", "pause_autoseal_t");
+        eprintln!("EXP453 delete_auto_seal defer check N=1");
         assert!(
             !day_files.iter().any(|f| f.contains("parted")),
             "auto-seal deferred while DELETE open, found {day_files:?}"
