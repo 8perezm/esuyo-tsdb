@@ -255,10 +255,15 @@ impl crate::Engine {
         //   reservation side waits for too (see `exec.rs`
         //   `wait_pending_vacuum` at the reserve sites), so no publish
         //   ever falls between a reservation and its apply.
-        // * Every other record (DELETE, transactions, schema changes,
-        //   seal records themselves) waits for all in-flight seals to
-        //   settle: their positions/layouts are computed against the
-        //   settled post-seal generation.
+        // * Records that name the partitions they fence against
+        //   (DELETE/UPDATE/Tx commits, seal/vacuum/compress/close —
+        //   #404 F3, `collect_apply_barrier_targets`) wait only for
+        //   in-flight jobs on those partitions: a publish for an
+        //   unrelated partition cannot move their positions/layouts.
+        //   Chunked-delete staging records (`DeleteBegin`/`Chunk`/
+        //   `Abort`) wait for nothing. Everything else (schema
+        //   changes, DDL, …) still waits for all in-flight layout
+        //   jobs to settle root-wide.
         //
         // Both waits settle fully (no timeout escape): proceeding on
         // a timeout would apply positions against the wrong layout.
@@ -291,15 +296,18 @@ impl crate::Engine {
                 // names the pre-append source). Other partitions'
                 // appends never wait here.
                 crate::bg_compress::wait_pending_compress(root, &targets);
-            } else if collect_txdml_targets(&record.kind, &mut targets) {
-                // Targeted settle (txdml3 deadlock fix): a manual-mode
-                // leader applies inline on the commit thread, which
-                // must not hold the table commit guard across this
-                // apply (a bg publish needs it) — the commit paths
-                // settle these partitions before taking commit guards
-                // and drop them before logging, so this wait on the
-                // apply thread can always complete. Followers/Raft
-                // apply on other threads and never held the guard.
+            } else if collect_apply_barrier_targets(&record.kind, &mut targets) {
+                // Targeted settle (#404 F3; the TxDmlCommit arm keeps
+                // the txdml3 deadlock fix): a manual-mode leader
+                // applies inline on the commit thread, which must not
+                // hold the table commit guard across this apply (a bg
+                // publish needs it) — the commit paths settle these
+                // partitions before taking commit guards and drop
+                // them before logging, so this wait on the apply
+                // thread can always complete. Followers/Raft apply on
+                // other threads and never held the guard. An empty
+                // target list (chunked-delete staging records) waits
+                // for nothing.
                 targets.sort();
                 targets.dedup();
                 crate::bg_seal::wait_partitions_settled(root, &targets);
@@ -309,6 +317,13 @@ impl crate::Engine {
                 crate::bg_seal::wait_inflight_settled(root);
                 crate::bg_vacuum::wait_inflight_settled(root);
                 crate::bg_compress::wait_inflight_settled(root);
+            }
+            // #404 F4: every job this record had to wait for has
+            // settled; one that failed leaves its publish missing, so
+            // the record must not apply over it. A leader's own write
+            // was checked before it was logged.
+            if !leader_write {
+                crate::bg_latch::refuse_record(root, &record.kind, record.seq)?;
             }
         }
         // #483/#484 root ordering: certification must be durable
