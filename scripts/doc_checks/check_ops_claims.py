@@ -76,7 +76,11 @@ def static_checks(src):
     check("undecodable-record refusal text exists",
           "mixed-version" in net and "cannot decode a replication record" in net)
 
-    record = read(os.path.join(src, "src/repl/record.rs"))
+    record_dir = os.path.join(src, "src/repl/record")
+    record = "\n".join(
+        read(os.path.join(record_dir, fn))
+        for fn in sorted(os.listdir(record_dir))
+        if fn.endswith(".rs"))
     for name, num in [("KIND_COMPRESS_PARTITION", 20), ("KIND_VACUUM_PARTITION", 21),
                       ("KIND_UPDATE_COMMIT", 22), ("KIND_TX_DML_COMMIT", 38)]:
         check(f"WAL kind {num} ({name})",
