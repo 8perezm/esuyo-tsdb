@@ -91,6 +91,34 @@ impl Default for CompressOptions {
 #[allow(dead_code)]
 static COMPRESS_FAULT_POINT: AtomicU32 = AtomicU32::new(0);
 
+thread_local! {
+    /// #483/#484 round 2: optional publish-abort predicate for the
+    /// calling thread's `compress_partition_dir` publish phase. The
+    /// bg-compress worker installs one scoped to its record seq (see
+    /// `bg_compress::process_job`) so a barrier-checkpoint failure
+    /// can cancel the flip after the lock-free encode but before
+    /// `CURRENT` moves — the compress-side twin of the seal/vacuum
+    /// under-guard rechecks. `None` (every standalone path) never
+    /// aborts.
+    static PUBLISH_ABORT_CHECK: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or, with `None`, clear) the calling thread's publish
+/// abort predicate; see [`PUBLISH_ABORT_CHECK`].
+pub fn set_publish_abort_check(check: Option<Box<dyn Fn() -> bool>>) {
+    PUBLISH_ABORT_CHECK.with(|c| *c.borrow_mut() = check);
+}
+
+/// Clear the calling thread's publish abort predicate.
+pub fn clear_publish_abort_check() {
+    set_publish_abort_check(None);
+}
+
+fn publish_abort_requested() -> bool {
+    PUBLISH_ABORT_CHECK.with(|c| c.borrow().as_ref().is_some_and(|f| f()))
+}
+
 /// Arm a one-shot fault at checkpoint `point` (0 = disarmed):
 /// 1 = after staging dir creation, 2 = after columns+manifest
 /// written, 3 = after staging fsync (before the rename/flip),
@@ -718,6 +746,22 @@ pub(crate) fn compress_partition_dir_gated(
         // lock-free.
         let _writer_entry = crate::partition::writer_guard_entry(root);
         let _writer_guard = _writer_entry.mutex.lock();
+        // #483/#484 round 2: barrier-checkpoint cancellation. The
+        // predicate is consulted only now — after every publish
+        // guard (commit -> seal_publish -> publish_gate -> writers)
+        // is held and before revalidation/flip — so a cancellation
+        // registered while the apply held `seal_publish_guard` is
+        // either already visible here, or this publish acquired the
+        // guard first and the checkpoint certifies after the flip.
+        // Abort with the staging dir discarded; the source generation
+        // is untouched and the bg job settles with the error.
+        if publish_abort_requested() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(Error::Io(std::io::Error::other(
+                "compress publish cancelled: barrier checkpoint failed; \
+                 retry the statement",
+            )));
+        }
         // Revalidate under the publish lock: a SEAL/DELETE/ALTER that
         // landed while encoding ran lock-free must discard this build,
         // never be overwritten by the flip below.

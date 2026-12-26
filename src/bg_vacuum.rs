@@ -658,6 +658,12 @@ fn settled_ok(signal: &DoneSignal) -> bool {
     done.done && done.error.is_none()
 }
 
+/// Whether the job settled at all (success or error); the
+/// auto-seal-hold requeue returns unsettled and still in flight.
+fn is_settled(signal: &DoneSignal) -> bool {
+    signal.0.lock().expect("bg-vacuum done").done
+}
+
 /// Recorded error of the newest settled-failed vacuum under
 /// `root`, if any (#332 round 5, PITR restore; see
 /// `bg_seal::settled_error`).
@@ -708,6 +714,11 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         if job.record_seq > 0 && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
+        // #483/#484 round 2: forget this record's cancellation once
+        // settled (a requeued in-flight job must keep it).
+        if job.record_seq > 0 && is_settled(&job.done) {
+            crate::bg_seal::forget_cancelled_publish(&job.root, job.record_seq);
+        }
     }
 }
 
@@ -751,6 +762,24 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
     loop {
         if target_retired(job) {
             mark_done(&job.done, None, None);
+            return;
+        }
+        // #483/#484 round 2: cancelled by a failed barrier
+        // checkpoint (see `bg_seal::cancel_scheduled_publish`).
+        // Settle with an error before the auto-seal-hold deferral
+        // below can requeue us: the clamp stays, the record stays
+        // replayable, and the retry is a new record.
+        if crate::bg_seal::publish_cancelled(&job.root, job.record_seq) {
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "background vacuum publish cancelled: barrier checkpoint \
+                     failed; retry the statement"
+                        .into(),
+                )),
+                None,
+            );
             return;
         }
         // In-place COPY deferral, race-closing half: the schedule
@@ -853,6 +882,23 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 mark_done(&job.done, None, Some(outcome));
                 return;
             }
+            Err(PublishError::Cancelled) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                if let Some(d) = &decoded_dir {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                mark_done(
+                    &job.done,
+                    Some((
+                        std::io::ErrorKind::Other,
+                        "background vacuum publish cancelled: barrier checkpoint \
+                         failed; retry the statement"
+                            .into(),
+                    )),
+                    None,
+                );
+                return;
+            }
             Err(PublishError::Fence) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 if let Some(d) = &decoded_dir {
@@ -895,6 +941,10 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
 enum PublishError {
     Fence,
     Io(std::io::ErrorKind, String),
+    /// #483/#484 round 2: barrier-checkpoint cancellation (see
+    /// `crate::bg_seal::cancel_scheduled_publish`); settle with an
+    /// error, never retry in place.
+    Cancelled,
 }
 
 fn publish(
@@ -904,6 +954,11 @@ fn publish(
     pause(3, &job.root);
     if target_retired(job) {
         return Err(PublishError::Fence);
+    }
+    // #483/#484 round 2: cheap early-out; the authoritative recheck
+    // is under the publish guards below.
+    if crate::bg_seal::publish_cancelled(&job.root, job.record_seq) {
+        return Err(PublishError::Cancelled);
     }
     let table = &job.table;
     // Bulk late-tail merge outside every guard (raw/open only).
@@ -937,6 +992,12 @@ fn publish(
         let outcome = table.with_writers_for_seal(job.date, || {
             if target_retired(job) {
                 return Err(PublishError::Fence);
+            }
+            // #483/#484 round 2: authoritative cancellation recheck
+            // under commit -> seal_publish -> publish_gate -> writers
+            // (see `bg_seal::publish`).
+            if crate::bg_seal::publish_cancelled(&job.root, job.record_seq) {
+                return Err(PublishError::Cancelled);
             }
             // Publish-time COPY hold recheck (see the pre-build
             // defer in process_job): a chunk that landed during

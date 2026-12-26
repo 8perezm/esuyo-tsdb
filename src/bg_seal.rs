@@ -32,7 +32,7 @@
 //!   from the log schedules the same deterministic build on every node.
 //!   Applying the record is short; followers do not stall in apply.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -174,6 +174,12 @@ struct State {
     /// commit guard and the vacuum watermark adjustment (a leaked
     /// stale watermark reads as `visible > physical` corruption).
     handles: HashMap<PathBuf, std::sync::Weak<crate::sql::catalog::TableHandle>>,
+    /// #483/#484 round 2: `(engine root, record seq)` publishes the
+    /// barrier checkpoint cancelled after an fsync failure (see
+    /// [`cancel_scheduled_publish`]). Entries are forgotten by the
+    /// owning worker once the job settles; a retry is a NEW record
+    /// seq, so the entry can never suppress it.
+    cancelled_publishes: HashSet<(PathBuf, u64)>,
 }
 
 struct Coordinator {
@@ -330,6 +336,58 @@ pub(crate) fn note_seal_published_for(part_root: &Path, seq: u64) {
     if let Some((_, repl)) = repl_state_for_part_root(part_root) {
         repl.note_seal_published(seq);
     }
+}
+
+/// #483/#484 round 2: cancel the background publish scheduled by
+/// record `seq` on `engine_root`. Called by the apply thread when
+/// the barrier checkpoint fails (fsync ENOSPC/EIO) while it still
+/// holds `seal_publish_guard`: every flip path (seal / vacuum /
+/// compress) rechecks this registry — at the worker loop top and
+/// again under its publish guards — before flipping `CURRENT`, so
+/// a publish whose certification persist failed can never become
+/// durable beside lagging floors. The job then settles with an
+/// error (clamp kept, record replayable after restart) instead of
+/// flipping. Pure set insert: O(1), no wait, no guard acquisition,
+/// so it cannot stall or deadlock behind the publish it cancels.
+pub(crate) fn cancel_scheduled_publish(engine_root: &Path, seq: u64) {
+    if seq == 0 {
+        return;
+    }
+    coord()
+        .state
+        .lock()
+        .expect("bg-seal state")
+        .cancelled_publishes
+        .insert((engine_root.to_path_buf(), seq));
+}
+
+/// Whether the publish scheduled by record `seq` for the partition
+/// at `part_root` was cancelled (see [`cancel_scheduled_publish`]).
+/// Scoped by engine root: `part_root` must live under the cancelled
+/// record's engine root, so equal seqs of other engines are safe.
+pub(crate) fn publish_cancelled(part_root: &Path, seq: u64) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    let state = coord().state.lock().expect("bg-seal state");
+    state
+        .cancelled_publishes
+        .iter()
+        .any(|(root, s)| *s == seq && part_root.starts_with(root))
+}
+
+/// Forget a cancellation once its job has settled (all three bg
+/// workers call this): the settled job will never check again, and
+/// a replay of the same record in this process schedules a fresh
+/// job that must not inherit a stale cancellation.
+pub(crate) fn forget_cancelled_publish(part_root: &Path, seq: u64) {
+    if seq == 0 {
+        return;
+    }
+    let mut state = coord().state.lock().expect("bg-seal state");
+    state
+        .cancelled_publishes
+        .retain(|(root, s)| !(*s == seq && part_root.starts_with(root)));
 }
 
 fn coord() -> &'static Coordinator {
@@ -1358,6 +1416,12 @@ fn worker(rx: Receiver<Job>) {
         if job.record_seq > 0 && settled_ok(&job.done) {
             note_seal_published_for(&job.root, job.record_seq);
         }
+        // #483/#484 round 2: the job has settled, so it will never
+        // consult the cancellation registry again; forget its entry
+        // so a same-process replay of the record is not suppressed.
+        if job.record_seq > 0 && signal_done(&job.done) {
+            forget_cancelled_publish(&job.root, job.record_seq);
+        }
     }
 }
 
@@ -1676,6 +1740,26 @@ fn process_job(job: &mut Job) {
                 return;
             }
         }
+        // #483/#484 round 2: cancelled by a failed barrier
+        // checkpoint (registered while the apply held
+        // `seal_publish_guard`, so this job could not have flipped
+        // yet — and the epoch/heal checks above already passed, so
+        // nothing of this record is durably published). Settle with
+        // an error and keep the clamp: the record stays replayable
+        // and the statement retry is a new record that publishes
+        // normally. Never build a generation we must not flip.
+        if publish_cancelled(&job.root, job.record_seq) {
+            mark_done(
+                &job.done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "background seal publish cancelled: barrier checkpoint \
+                     failed; retry the statement"
+                        .into(),
+                )),
+            );
+            return;
+        }
         pause(1, &job.root);
         #[cfg(any(test, feature = "fault-inject"))]
         if FAIL_BUILD.swap(false, Ordering::SeqCst) {
@@ -1777,6 +1861,19 @@ fn process_job(job: &mut Job) {
                 mark_done(&job.done, None);
                 return;
             }
+            Err(PublishError::Cancelled) => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                mark_done(
+                    &job.done,
+                    Some((
+                        std::io::ErrorKind::Other,
+                        "background seal publish cancelled: barrier checkpoint \
+                         failed; retry the statement"
+                            .into(),
+                    )),
+                );
+                return;
+            }
             Err(PublishError::Fence) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 // Late DELETE / ALTER / another seal / truncation:
@@ -1826,6 +1923,10 @@ fn process_job(job: &mut Job) {
 enum PublishError {
     Fence,
     Io(std::io::ErrorKind, String),
+    /// #483/#484 round 2: the barrier checkpoint cancelled this
+    /// publish (see `cancel_scheduled_publish`); settle with an
+    /// error, never retry in place — the retry is a new record.
+    Cancelled,
 }
 
 /// True when the job's handle was retired by an ALTER/RENAME/DROP
@@ -1957,6 +2058,11 @@ fn publish(
     if target_retired(job) {
         return Err(PublishError::Fence);
     }
+    // #483/#484 round 2: cheap early-out before the merge/flip work;
+    // the authoritative recheck is under the publish guards below.
+    if publish_cancelled(&job.root, job.record_seq) {
+        return Err(PublishError::Cancelled);
+    }
     let started = Instant::now();
     let table = match &job.target {
         Target::Table(t) => t,
@@ -2055,6 +2161,15 @@ fn publish(
         // must still cancel the flip.
         if target_retired(job) || guard_handle.as_ref().is_some_and(|h| h.is_retired()) {
             return Err(PublishError::Fence);
+        }
+        // #483/#484 round 2: authoritative cancellation recheck,
+        // under commit -> seal_publish -> publish_gate -> writers.
+        // A barrier-checkpoint failure registers the cancellation
+        // while the apply holds `seal_publish_guard`, so it is
+        // either already visible here or this publish acquired the
+        // guard first (the checkpoint then certifies after the flip).
+        if publish_cancelled(&job.root, job.record_seq) {
+            return Err(PublishError::Cancelled);
         }
         let current = fence_of(&job.root, table, job.fence.schema_version)
             .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;

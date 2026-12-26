@@ -17,6 +17,37 @@ impl crate::Engine {
             .any(|name| state.name_epoch(name).is_some_and(|(s, _)| s > seq))
     }
 
+    /// #483/#484 round 2: tag a barrier-checkpoint failure so the
+    /// leader rollback (`rollback_failed_leader_record`) can tell
+    /// "certification fsync failed; the scheduled publish was
+    /// cancelled" apart from a genuine apply failure: the record
+    /// stays applied and replayable (no WAL truncate, no poison),
+    /// the statement returns this error, and the retry is a new
+    /// record. Only `Error::Io` is tagged; every other error kind
+    /// keeps its existing handling exactly (incl. the poison path).
+    fn barrier_checkpoint_tagged(e: Error) -> Error {
+        match e {
+            Error::Io(io) => Error::Io(std::io::Error::new(
+                io.kind(),
+                format!("barrier checkpoint failed (publish cancelled; retry the statement): {io}"),
+            )),
+            other => other,
+        }
+    }
+
+    /// #483/#484 round 2: cancel the background publish this record
+    /// scheduled (seal / vacuum / compress). Called while the apply
+    /// still holds `seal_publish_guard` on the barrier path, so the
+    /// publish cannot have flipped yet; its under-guard recheck
+    /// then settles it with an error instead of flipping `CURRENT`.
+    fn cancel_bg_publish_for_record(&self, record: &LogRecord) {
+        if record_has_bg_publish(&record.kind) {
+            if let Some(root) = self.root() {
+                crate::bg_seal::cancel_scheduled_publish(root, record.seq);
+            }
+        }
+    }
+
     /// Commit the generations established by a schema record after its
     /// data change was applied: fsync first, then persist the epoch map
     /// atomically with `synced_seq` so a crash never leaves a durable
@@ -303,7 +334,13 @@ impl crate::Engine {
         // guard itself; holding it across would deadlock).
         let sync_publish = publish_barrier && record_has_sync_publish(&record.kind);
         if sync_publish {
-            self.checkpoint_applied()?;
+            // #483/#484 round 2: a failed pre-apply certification
+            // (synchronous close) fails closed before anything is
+            // scheduled or applied for this record; tag IO failures
+            // so the leader rollback neither truncates nor poisons.
+            if let Err(e) = self.checkpoint_applied() {
+                return Err(Self::barrier_checkpoint_tagged(e));
+            }
         }
         let _seal_pub = if publish_barrier && !sync_publish && record_has_bg_publish(&record.kind) {
             Some(crate::cluster::seal_publish_guard())
@@ -673,10 +710,30 @@ impl crate::Engine {
             // barrier form keeps it held across this checkpoint's
             // `mark_synced` persist — the flip cannot become
             // durable before the certification it bakes under.
-            if _seal_pub.is_some() {
-                self.checkpoint_applied_barrier()?;
+            let checkpoint = if _seal_pub.is_some() {
+                self.checkpoint_applied_barrier()
             } else {
-                self.checkpoint_applied()?;
+                self.checkpoint_applied()
+            };
+            if let Err(e) = checkpoint {
+                if !publish_barrier {
+                    // Not a barrier checkpoint (table-name removal /
+                    // vacuumed-tail certification): unchanged
+                    // behavior, original error propagates as before.
+                    return Err(e);
+                }
+                // #483/#484 round 2: certification failed, so the
+                // publish this record scheduled must never flip.
+                // `_seal_pub` is still held here on the barrier path
+                // (the flip needs the same guard), so registering
+                // the cancellation now — a plain set insert, no wait
+                // — guarantees the publish's under-guard recheck
+                // observes it before `CURRENT` can move. Dropping
+                // the guard on the `?` path without cancelling was
+                // the round-1 wedge: the flip landed beside lagging
+                // floors and the leader rollback poisoned the node.
+                self.cancel_bg_publish_for_record(record);
+                return Err(Self::barrier_checkpoint_tagged(e));
             }
         }
         // heal-marker lifecycle: rewrite records
