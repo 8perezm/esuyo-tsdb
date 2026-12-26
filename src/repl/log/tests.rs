@@ -123,6 +123,31 @@ fn frame_v3_leader_survives_reopen_and_mismatch_is_refused() {
     println!("405-1 frame v3 log cases N=4 (reopen, mismatch, scan, pre-v3 refusal)");
 }
 
+/// #486 round 2: a frame whose body is intact but whose stored
+/// CRC differs from `crc32c(body)` must be refused by decode.
+/// Flipping only the stored-CRC field byte isolates the check:
+/// no other validation distinguishes the tampered frame, so
+/// removing the CRC comparison in `decode_frame` makes this
+/// test fail (the frame then decodes normally). N=2 cases
+/// (intact decodes; CRC-field flip refused).
+#[test]
+fn decode_frame_rejects_crc_mismatch_486() {
+    let rec = LogRecord::new_with_leader(3, 7, 3, RecordKind::Noop);
+    let frame = encode_frame(&rec).expect("encode");
+    let ok = decode_frame_bytes(&frame)
+        .expect("intact frame must decode")
+        .expect("intact frame must yield a record");
+    assert_eq!((ok.seq, ok.term, ok.leader), (3, 7, 3));
+    let mut bad = frame.clone();
+    bad[4] ^= 1; // stored CRC field only; body untouched
+    let err = decode_frame_bytes(&bad).expect_err("crc-mismatched frame must be refused");
+    assert!(
+        err.to_string().contains("crc mismatch"),
+        "expected crc refusal, got {err}"
+    );
+    println!("486 decode_frame crc-mismatch cases N=2 (intact, crc-flip)");
+}
+
 /// Issue #405 leader note 1: a v2 WAL of only Noop frames (each
 /// len=21, CRC-valid, short enough to fail the v3 length test
 /// before any CRC check) must be refused at open as a hard error
