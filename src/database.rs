@@ -1161,6 +1161,16 @@ impl Database {
         self.read_only.load(Ordering::SeqCst)
     }
 
+    /// Whether recovery skipped at least one partition as damaged
+    /// (#468 registry nonempty). Startup WAL replay consults this to
+    /// select the #472 damaged-tolerant replay: records that target
+    /// a damaged partition are skipped loudly there (without ever
+    /// advancing the durable watermarks past them) instead of
+    /// failing the whole engine open.
+    pub(crate) fn damaged_nonempty(&self) -> bool {
+        self.damaged.is_nonempty()
+    }
+
     /// Rebuild the damaged-partition registry read-only after the
     /// root tree was replaced wholesale (snapshot install, including
     /// the rollback-to-old-tree path): verdict caches from the old
@@ -1170,15 +1180,6 @@ impl Database {
     /// tree is re-registered. Runs under the install's write lock
     /// with no writers live, so length disagreement is damage, not
     /// a transient flush.
-    /// Whether recovery skipped at least one partition as damaged
-    /// (#468 registry nonempty). Startup WAL replay consults this to
-    /// select the #472 damaged-tolerant replay (#472): records that
-    /// target a damaged partition are skipped loudly there instead
-    /// of failing the whole engine open.
-    pub(crate) fn damaged_nonempty(&self) -> bool {
-        self.damaged.is_nonempty()
-    }
-
     pub(crate) fn refresh_damaged_partitions(&self) {
         crate::partition::clear_partition_checksum_verdicts();
         self.damaged.clear_all();
