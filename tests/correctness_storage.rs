@@ -1319,13 +1319,15 @@ fn unreadable_schema_partition_skipped_others_open() {
         .expect("restore schema perms");
 }
 
-/// Replicated startup decision: WAL replay into a skipped (damaged)
-/// partition must NOT silently drop its records. Replay re-derives
-/// the damage on access and fails loudly without advancing
-/// `applied_seq`, so the engine refuses to open instead of losing
-/// log records past the damage.
+/// Replicated startup decision (#472, superseding the earlier
+/// refuse-the-open policy): WAL replay crossing a skipped (damaged)
+/// partition skips that partition's records loudly and advances
+/// `applied_seq` past them, so the engine OPENS deterministically;
+/// the damaged partition refuses every read/write and healthy
+/// tables work. (Before #472 this test asserted the open itself
+/// failed with `CorruptColumnFile`.)
 #[test]
-fn repl_replay_into_skipped_partition_fails_loudly() {
+fn repl_replay_into_skipped_partition_opens_and_refuses() {
     let _serial = serial();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("node");
@@ -1353,11 +1355,30 @@ fn repl_replay_into_skipped_partition_fails_loudly() {
         replication: Some(state),
         ..EngineOptions::default()
     };
-    match Engine::open_with_options(&root, opts) {
-        Err(Error::CorruptColumnFile(_)) => {}
-        Err(e) => panic!("replay into skipped partition must fail loudly, got {e:?}"),
-        Ok(_) => panic!("replicated open must refuse instead of silently dropping WAL records"),
-    }
+    let engine = Engine::open_with_options(&root, opts)
+        .expect("replicated open must succeed despite replay into the damaged partition");
+    // The damaged partition refuses reads and writes loudly.
+    assert!(
+        engine.execute("SELECT COUNT(*) FROM trades").is_err(),
+        "damaged partition read must refuse, not serve partial rows"
+    );
+    assert!(
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-11 11:00:00','MSFT',2.5)")
+            .is_err(),
+        "damaged partition write must refuse"
+    );
+    // Healthy tables in the same engine work.
+    engine
+        .execute("CREATE TABLE good (ts TIMESTAMP, px DOUBLE)")
+        .expect("healthy create");
+    engine
+        .execute("INSERT INTO good VALUES ('2026-12-11 11:00:00', 2.5)")
+        .expect("healthy insert");
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM good")
+        .expect("healthy read");
+    assert!(format!("{cnt:?}").contains('1'), "healthy count: {cnt:?}");
 }
 
 // ---------------------------------------------------------------------

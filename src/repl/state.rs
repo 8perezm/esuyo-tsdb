@@ -205,6 +205,18 @@ struct Inner {
     /// compaction stay below this seq. In memory only, rebuilt by
     /// WAL replay / the Raft startup scan.
     blocked_before_seq: u64,
+    /// #472/#478 damaged-skip fence: the first WAL seq startup
+    /// replay skipped because its target partition is damaged
+    /// (`0` = none). Unlike `blocked_before_seq` (driven by the tx
+    /// registry, which overwrites it as transactions settle), this
+    /// fence is consulted at the watermark/purge choke points
+    /// themselves — `durable()`, `mark_synced_to()` and
+    /// `retention_floor_cap()` — so no persist, sync certification
+    /// or WAL purge can move past it until the engine clears it
+    /// after a healed replay. In memory only; the durable record
+    /// is the engine's `.damaged-skip-fence` marker, re-applied at
+    /// boot (see `sql::Engine::init_replication_inner`).
+    damaged_skip_floor: u64,
     /// Every record up to here is known to be on disk (see
     /// [`ReplState::mark_synced`]). Unlike the persisted
     /// `applied_seq`, an open transaction does not hold it back.
@@ -224,6 +236,34 @@ struct Inner {
     seal_synced_seq: u64,
     /// `seal_synced_seq` as it was when this process started.
     seal_replay_floor: u64,
+    /// Persisted `applied_seq` as it was when this process started
+    /// (#397 Step 2a remainder). Positional/tx record kinds judge
+    /// "already on disk" against THIS floor instead of the data
+    /// (`synced_seq`) floor: their publishes are strict
+    /// (fsync+rename+dirsync) and land before the applied persist
+    /// that covers them, so a record at/below this floor already
+    /// published — re-landing it during replay could overwrite a
+    /// NEWER pointer with its older bitmap/patch (the
+    /// `review_delete_manual` resurrection shape). Append-family
+    /// records keep judging against `replay_floor`: their column
+    /// bytes are only proven fsynced by the synced watermark.
+    /// Frozen at load (`set_replay_scope`); the in-memory
+    /// `applied_seq` keeps advancing during replay/live apply.
+    applied_replay_floor: u64,
+    /// #397 Step 2a remainder (§5.2 step 6): derived certified floor
+    /// computed at startup from the per-partition manifest `lsn`s
+    /// ([`crate::manifest_recovery::certified_global_floor`], the
+    /// min-lsn lower bound of the scan-defined `certified_global`).
+    /// In-memory only, recomputed by `load_replay_scope` /
+    /// the startup heal on every open, and reset by every wholesale
+    /// tree/log replacement (`forget_synced` &amp; friends): manifests
+    /// only advance within one tree epoch, so the stored value never
+    /// overstates what the current tree's manifests prove. Consumers
+    /// (`applied_state`, retention) take `max(synced_seq, floor)`:
+    /// the watermark path is unchanged when it is ahead, and the
+    /// manifest floor covers the window where certification landed
+    /// (manifest rename fsynced) but `mark_synced_to` did not.
+    certified_floor: u64,
     /// Log seqs of seal/vacuum/close records whose background
     /// publish has not landed yet (scheduled by apply, deferred by
     /// an open tx, or requeued inside a worker). In memory only:
@@ -581,10 +621,13 @@ impl ReplState {
             applied_seq: 0,
             last_write_seq: 0,
             blocked_before_seq: 0,
+            damaged_skip_floor: 0,
             synced_seq: 0,
             replay_floor: 0,
             seal_synced_seq: 0,
             seal_replay_floor: 0,
+            applied_replay_floor: 0,
+            certified_floor: 0,
             pending_seal_seqs: Default::default(),
             settled_txs: HashSet::new(),
             name_epoch: BTreeMap::new(),
@@ -861,6 +904,7 @@ impl ReplState {
                 "applied_seq" => {
                     if let Ok(n) = v.trim().parse() {
                         g.applied_seq = n;
+                        g.applied_replay_floor = n;
                     }
                 }
                 "synced_seq" => {
@@ -1291,11 +1335,18 @@ impl ReplState {
     /// the earliest record of any open transaction (design §5.2), so a
     /// restart replays that transaction from the log.
     fn durable(g: &Inner) -> u64 {
-        if g.blocked_before_seq > 0 {
+        let mut d = if g.blocked_before_seq > 0 {
             g.applied_seq.min(g.blocked_before_seq - 1)
         } else {
             g.applied_seq
+        };
+        // #472/#478: the damaged-skip fence caps the persisted
+        // applied seq below the first skipped record regardless of
+        // tx-driven blocked-watermark movement.
+        if g.damaged_skip_floor > 0 {
+            d = d.min(g.damaged_skip_floor - 1);
         }
+        d
     }
 
     /// See [`Self::durable`]. Use this, not [`Self::applied_seq`], to
@@ -1342,14 +1393,37 @@ impl ReplState {
     /// manual `compact` and the Raft purge all clamp through
     /// here so no deletion path can outrun the data sync.
     pub fn retention_floor_cap(&self) -> u64 {
+        // #397 Step 2a remainder (§5.2 step 6): the data-sync and
+        // seal-sync components also accept the startup-derived
+        // manifest floor (certification proven by fsynced manifest
+        // renames even where the synced watermarks lag — the
+        // writer caps every manifest `lsn` below the lowest pending
+        // seal publish, so `certified_floor >= a seal seq` proves
+        // that publish landed and was certified). The
+        // persisted-applied component still gates, and
+        // `certified_floor` is reset by every wholesale tree
+        // replacement, so this can only reach positions the current
+        // tree's manifests prove reflected.
+        let certified = self.lock_inner().certified_floor;
         let mut cap = self
             .persisted_applied_seq()
             .saturating_add(1)
-            .min(self.persisted_synced_seq().saturating_add(1))
-            .min(self.persisted_seal_synced_seq().saturating_add(1));
+            .min(self.persisted_synced_seq().max(certified).saturating_add(1))
+            .min(
+                self.persisted_seal_synced_seq()
+                    .max(certified)
+                    .saturating_add(1),
+            );
         let blocked = self.blocked_before_seq();
         if blocked > 0 {
             cap = cap.min(blocked);
+        }
+        // #472/#478: retention must never purge at/past the first
+        // record skipped for a damaged partition (it stays in the
+        // WAL until the partition is restored/healed and replays).
+        let fence = self.lock_inner().damaged_skip_floor;
+        if fence > 0 {
+            cap = cap.min(fence);
         }
         if let Some(p) = self.lowest_pending_seal_seq() {
             cap = cap.min(p);
@@ -1628,6 +1702,22 @@ impl ReplState {
         self.changed.notify_all();
     }
 
+    /// Set/clear the #472 damaged-skip fence (`0` clears): the
+    /// first WAL seq skipped for a damaged partition. Consulted by
+    /// `durable()`, `mark_synced_to()` and `retention_floor_cap()`
+    /// — the watermark/purge choke points — and by nothing on the
+    /// per-record apply/read hot paths. In memory only; the engine
+    /// re-applies it from its durable marker at boot and clears it
+    /// after a healed replay.
+    pub(crate) fn set_damaged_skip_floor(&self, seq: u64) {
+        self.lock_inner().damaged_skip_floor = seq;
+    }
+
+    /// Current #472 damaged-skip fence (`0` = none).
+    pub fn damaged_skip_floor(&self) -> u64 {
+        self.lock_inner().damaged_skip_floor
+    }
+
     /// Rewind `applied_seq` in memory only (never upwards, never
     /// persisted). Used by Raft startup (`applied_state`, #400):
     /// the persisted pair can claim `applied_seq` above the
@@ -1711,6 +1801,8 @@ impl ReplState {
             g.replay_floor = 0;
             g.seal_synced_seq = 0;
             g.seal_replay_floor = 0;
+            g.applied_replay_floor = 0;
+            g.certified_floor = 0;
             g.pending_seal_seqs.clear();
             g.settled_txs.clear();
             g.name_epoch.clear();
@@ -1756,6 +1848,8 @@ impl ReplState {
             g.replay_floor = seq;
             g.seal_synced_seq = seq;
             g.seal_replay_floor = seq;
+            g.applied_replay_floor = seq;
+            g.certified_floor = 0;
             g.blocked_before_seq = 0;
             g.pending_seal_seqs.clear();
             g.settled_txs.clear();
@@ -1797,6 +1891,7 @@ impl ReplState {
             // but never let a wholesale applied reset persist a
             // synced watermark above it.
             g.synced_seq = g.synced_seq.min(seq);
+            g.certified_floor = 0;
             self.persist_locked(&g)?;
         }
         self.applied_mirror
@@ -1893,7 +1988,14 @@ impl ReplState {
     /// floors (gate-r1 `restart_standalone` / `raft_diverge_362`).
     pub(crate) fn mark_synced_to(&self, upto: u64) -> Result<()> {
         let mut g = self.lock_inner();
-        let applied = g.applied_seq.min(upto);
+        // #472/#478: never certify synced past the damaged-skip
+        // fence — the skipped record must stay above the replay
+        // floor (and in the WAL) until it replays after a restore.
+        let applied = if g.damaged_skip_floor > 0 {
+            g.applied_seq.min(upto).min(g.damaged_skip_floor - 1)
+        } else {
+            g.applied_seq.min(upto)
+        };
         g.synced_seq = g.synced_seq.max(applied);
         // #412: the loaded pair may legitimately hold
         // `synced_seq > applied_seq` (persisted applied capped at
@@ -1966,6 +2068,10 @@ impl ReplState {
         g.replay_floor = 0;
         g.seal_synced_seq = 0;
         g.seal_replay_floor = 0;
+        g.applied_replay_floor = 0;
+        // The discarded tree's manifests prove nothing about the
+        // replacement tree (same reset as `synced_seq` above).
+        g.certified_floor = 0;
         g.pending_seal_seqs.clear();
         g.settled_txs.clear();
         g.name_epoch.clear();
@@ -2015,6 +2121,34 @@ impl ReplState {
         self.lock_inner().seal_replay_floor
     }
 
+    /// Positional/tx records at/below here already published
+    /// before this process started (persisted applied at load).
+    pub(crate) fn applied_replay_floor(&self) -> u64 {
+        self.lock_inner().applied_replay_floor
+    }
+
+    /// Startup-derived manifest floor (#397 Step 2a remainder):
+    /// every record at or below here is reflected in every live
+    /// partition manifest (min-lsn bound, conservative vs the
+    /// §5.2 scan definition). `0` until `load_replay_scope` (or the
+    /// startup heal) computes it on this process.
+    pub(crate) fn certified_floor(&self) -> u64 {
+        self.lock_inner().certified_floor
+    }
+
+    /// Record a freshly computed derived floor. Monotonic within a
+    /// process/tree epoch: manifests only advance, and a partition
+    /// created after the floor contributes no pieces at or below it
+    /// (the §5.2 scan definition), so a later recomputation that
+    /// drags the min-lsn bound down never lowers proven ground.
+    /// Wholesale replacements reset via `forget_synced` &amp; friends.
+    pub(crate) fn set_certified_floor(&self, seq: u64) {
+        let mut g = self.lock_inner();
+        if seq > g.certified_floor {
+            g.certified_floor = seq;
+        }
+    }
+
     /// The seq / table id of the last CREATE/DROP/RENAME for `name` on
     /// this node, or `None` if the node never saw that name. O(1) lookup.
     pub(crate) fn name_epoch(&self, name: &str) -> Option<(u64, u64)> {
@@ -2062,10 +2196,17 @@ impl ReplState {
     /// `seal_floor` is the same bound for seal/vacuum/close records,
     /// whose publishes may lag the data watermark (see
     /// `seal_synced_seq`).
-    pub(crate) fn set_replay_scope(&self, floor: u64, seal_floor: u64, settled_txs: HashSet<u64>) {
+    pub(crate) fn set_replay_scope(
+        &self,
+        floor: u64,
+        seal_floor: u64,
+        applied_floor: u64,
+        settled_txs: HashSet<u64>,
+    ) {
         let mut g = self.lock_inner();
         g.replay_floor = floor;
         g.seal_replay_floor = seal_floor;
+        g.applied_replay_floor = applied_floor;
         g.settled_txs = settled_txs;
     }
 
@@ -2075,13 +2216,29 @@ impl ReplState {
     /// and close records are judged against the (possibly lower)
     /// seal floor: their background publish may not have landed
     /// when the data watermark passed them, and skipping the record
-    /// would lose the publish for good.
+    /// would lose the publish for good. Positional/tx records are
+    /// judged against the persisted-applied floor (#397 Step 2a
+    /// remainder): their strict publishes landed before that
+    /// persist, and certification lag (`synced_seq` below them) must
+    /// not make replay re-land an older pointer over a newer one.
+    /// Everything else (appends) keeps the data floor.
     pub(crate) fn is_on_disk(&self, seq: u64, kind: &RecordKind) -> bool {
         let g = self.lock_inner();
         let floor = match kind {
             RecordKind::SealPartition { .. }
             | RecordKind::VacuumPartition { .. }
             | RecordKind::ClosePartition { .. } => g.seal_replay_floor,
+            RecordKind::TxBegin { .. }
+            | RecordKind::TxChunk { .. }
+            | RecordKind::TxCommit { .. }
+            | RecordKind::TxAbort { .. }
+            | RecordKind::DeleteBegin { .. }
+            | RecordKind::DeleteChunk { .. }
+            | RecordKind::DeleteCommitMarker { .. }
+            | RecordKind::DeleteAbort { .. }
+            | RecordKind::DeleteCommit { .. }
+            | RecordKind::UpdateCommit { .. }
+            | RecordKind::TxDmlCommit(_) => g.applied_replay_floor,
             _ => g.replay_floor,
         };
         if seq > floor {
@@ -2565,7 +2722,8 @@ impl ReplState {
     /// on the writer path; the sampled-seq certification replaces
     /// the old stable-under-lock invariant. Without a
     /// periodic claim, a plain-INSERT workload never checkpoints
-    /// (`mark_synced` fires only at schema/seal/delete boundaries),
+    /// (`mark_synced` fires only at schema/seal/table-removal boundaries;
+    /// positional delete/update defer here since #397 Step 2a),
     /// so a restart replays the whole WAL from a stale watermark.
     /// Mark a detached throttled checkpoint as running; `false`
     /// when one is already in flight for this state.
@@ -3173,6 +3331,35 @@ mod tests {
         assert_eq!(state.lowest_pending_seal_seq(), Some(9));
         state.note_seal_published(9);
         assert_eq!(state.lowest_pending_seal_seq(), None);
+    }
+
+    /// #397 Step 2a remainder: the startup-derived manifest floor
+    /// raises the retention cap's sync components (certification
+    /// proven by fsynced manifest renames where the watermarks lag),
+    /// is monotonic within a process, and resets with the tree.
+    #[test]
+    fn retention_cap_accepts_derived_certified_floor_397() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        state.set_applied(100).expect("applied");
+        state.mark_synced_to(60).expect("mark synced to 60");
+        assert_eq!(state.retention_floor_cap(), 61);
+        state.set_certified_floor(80);
+        assert_eq!(state.certified_floor(), 80);
+        assert_eq!(
+            state.retention_floor_cap(),
+            81,
+            "derived floor proves sync to 80 even though watermarks lag at 60"
+        );
+        state.set_certified_floor(1);
+        assert_eq!(
+            state.certified_floor(),
+            80,
+            "floor is monotonic within a tree epoch"
+        );
+        state.forget_synced();
+        assert_eq!(state.certified_floor(), 0, "wholesale replacement resets");
+        eprintln!("retention_cap_accepts_derived_certified_floor_397 cases examined: N=1");
     }
 
     /// Issue #234: the retention cap keys off the *persisted
