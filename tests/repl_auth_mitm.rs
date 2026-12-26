@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use esuyo_tsdb::repl::log::{crc32c, encode_frame_bytes};
+use esuyo_tsdb::repl::log::{crc32c, decode_frame_bytes, encode_frame_bytes};
 use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
 use esuyo_tsdb::{
     AckMode, ColumnData, ColumnDef, ColumnType, Date, Engine, EngineOptions, LogRecord,
@@ -147,9 +147,92 @@ enum Attack {
     BitFlipAdminResponse,
 }
 
+/// Evidence log for the proxy (#486): every leader->follower frame
+/// the proxy reads (upstream order) and the key delivery decisions,
+/// with secure-frame sequence numbers and the WAL record seqs inside
+/// Entries payloads. A failure message dumps this log so it shows
+/// what the follower was actually sent, in what order — not just
+/// "no second connection appeared".
+#[derive(Default)]
+struct MitmState {
+    lines: Vec<String>,
+    subscribed: bool,
+    held_first: bool,
+    reordered: bool,
+}
+
+type SharedMitmState = Arc<std::sync::Mutex<MitmState>>;
+
+fn mitm_log(state: &SharedMitmState, line: String) {
+    {
+        let mut g = state.lock().expect("mitm state");
+        g.lines.push(line.clone());
+    }
+    eprintln!("[mitm486] {line}");
+}
+
+fn secure_seq_of(raw: &[u8]) -> Option<u64> {
+    raw.get(4..12)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0u8; 8])))
+}
+
+/// WAL seqs inside an Entries payload (best effort; logging only).
+/// Payload is `[count u32]([len u32][frame bytes])*`; frame bytes
+/// decode to a `LogRecord` carrying its WAL seq.
+fn entries_wal_seqs(raw: &[u8], is_secure: bool) -> Vec<u64> {
+    let base = if is_secure { 13 } else { 5 };
+    let end = if is_secure {
+        raw.len().saturating_sub(32)
+    } else {
+        raw.len()
+    };
+    let mut seqs = Vec::new();
+    let Some(count_bytes) = raw.get(base..base + 4) else {
+        return seqs;
+    };
+    let count = u32::from_le_bytes(count_bytes.try_into().unwrap_or([0u8; 4])) as usize;
+    let mut off = base + 4;
+    for _ in 0..count {
+        let Some(len_bytes) = raw.get(off..off + 4) else {
+            break;
+        };
+        let len = u32::from_le_bytes(len_bytes.try_into().unwrap_or([0u8; 4])) as usize;
+        off += 4;
+        if len == 0 || off + len > end {
+            break;
+        }
+        match decode_frame_bytes(&raw[off..off + len]) {
+            Ok(Some(rec)) => seqs.push(rec.seq),
+            _ => seqs.push(u64::MAX),
+        }
+        off += len;
+    }
+    seqs
+}
+
+fn frame_desc(raw: &[u8], is_secure: bool, ty: u8) -> String {
+    let seq = if is_secure {
+        secure_seq_of(raw)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "?".into())
+    } else {
+        "-".into()
+    };
+    let wal = if ty == 5 {
+        format!(" wal={:?}", entries_wal_seqs(raw, is_secure))
+    } else {
+        String::new()
+    };
+    format!(
+        "seq={seq} ty={ty} secure={is_secure} len={}{wal}",
+        raw.len()
+    )
+}
+
 struct Mitm {
     addr: String,
     conns: Arc<AtomicUsize>,
+    state: SharedMitmState,
     _task: tokio::task::JoinHandle<()>,
 }
 
@@ -161,6 +244,8 @@ impl Mitm {
         let addr = listener.local_addr().expect("mitm addr").to_string();
         let conns = Arc::new(AtomicUsize::new(0));
         let attacked = Arc::new(AtomicBool::new(false));
+        let state: SharedMitmState = Arc::new(std::sync::Mutex::new(MitmState::default()));
+        let state_c = Arc::clone(&state);
         let conns_c = Arc::clone(&conns);
         let task = tokio::spawn(async move {
             loop {
@@ -168,9 +253,11 @@ impl Mitm {
                     break;
                 };
                 let _ = client.set_nodelay(true);
-                conns_c.fetch_add(1, Ordering::SeqCst);
+                let cid = conns_c.fetch_add(1, Ordering::SeqCst) + 1;
                 let target = target.clone();
                 let attacked = Arc::clone(&attacked);
+                let state = Arc::clone(&state_c);
+                mitm_log(&state, format!("conn={cid} accepted"));
                 tokio::spawn(async move {
                     let Ok(upstream) = tokio::net::TcpStream::connect(&target).await else {
                         return;
@@ -183,14 +270,43 @@ impl Mitm {
                     let secure = Arc::new(AtomicBool::new(false));
                     {
                         let secure = Arc::clone(&secure);
+                        let state_up = Arc::clone(&state);
                         tokio::spawn(async move {
                             while let Some(raw) = read_raw_frame(&mut c_read).await {
-                                if raw.len() >= 9 && raw[4] == 2 {
+                                // Only an (as yet unsecured) Hello is a
+                                // plain frame with type 2 at offset 4.
+                                // Once secure framing is negotiated,
+                                // offset 4 is the first byte of the
+                                // secure sequence number - it equals 2
+                                // for seq 2, 258, ... and must never
+                                // re-trigger Hello detection (which
+                                // would clear `secure` and make the
+                                // leader->follower direction misparse
+                                // frame types, silently disarming the
+                                // attack).
+                                if !secure.load(Ordering::SeqCst) && raw.len() >= 9 && raw[4] == 2 {
                                     let proto =
                                         u32::from_le_bytes(raw[5..9].try_into().unwrap_or([0; 4]));
-                                    secure.store(
-                                        proto == esuyo_tsdb::repl::net::PROTO_VERSION,
-                                        Ordering::SeqCst,
+                                    if proto == esuyo_tsdb::repl::net::PROTO_VERSION {
+                                        secure.store(true, Ordering::SeqCst);
+                                    }
+                                    mitm_log(
+                                        &state_up,
+                                        format!(
+                                            "conn={cid} client Hello proto={proto} len={}",
+                                            raw.len()
+                                        ),
+                                    );
+                                }
+                                if secure.load(Ordering::SeqCst) && raw.get(12).copied() == Some(4)
+                                {
+                                    state_up.lock().expect("mitm state").subscribed = true;
+                                    mitm_log(
+                                        &state_up,
+                                        format!(
+                                            "conn={cid} client SUBSCRIBE seq={:?}",
+                                            secure_seq_of(&raw)
+                                        ),
                                     );
                                 }
                                 if u_write.write_all(&raw).await.is_err() {
@@ -202,12 +318,16 @@ impl Mitm {
                     let mut held: Option<Vec<u8>> = None;
                     let mut buffered: Vec<Vec<u8>> = Vec::new();
                     let mut released = false;
+                    let mut up_idx = 0usize;
                     while let Some(mut raw) = read_raw_frame(&mut u_read).await {
                         let is_secure = secure.load(Ordering::SeqCst);
                         // Frame type offset: plain [len][ty].. vs
                         // secure [len][seq u64][ty]...
                         let ty_off = if is_secure { 12 } else { 4 };
                         let ty = raw.get(ty_off).copied().unwrap_or(0);
+                        up_idx += 1;
+                        let desc = frame_desc(&raw, is_secure, ty);
+                        mitm_log(&state, format!("conn={cid} up#{up_idx} {desc}"));
                         match attack {
                             Attack::BitFlipEntries
                                 if ty == 5 && !attacked.swap(true, Ordering::SeqCst) =>
@@ -244,11 +364,25 @@ impl Mitm {
                                     && held.is_none()
                                     && !attacked.load(Ordering::SeqCst) =>
                             {
+                                state.lock().expect("mitm state").held_first = true;
+                                mitm_log(&state, format!("conn={cid} HELD {desc}"));
                                 held = Some(raw);
                                 continue;
                             }
                             Attack::ReorderEntries if !released && ty == 5 && held.is_some() => {
                                 attacked.store(true, Ordering::SeqCst);
+                                {
+                                    let mut g = state.lock().expect("mitm state");
+                                    g.held_first = false;
+                                    g.reordered = true;
+                                }
+                                mitm_log(
+                                    &state,
+                                    format!(
+                                        "conn={cid} RELEASE second-before-first {desc} buffered={}",
+                                        buffered.len()
+                                    ),
+                                );
                                 if c_write.write_all(&raw).await.is_err() {
                                     break;
                                 }
@@ -270,6 +404,7 @@ impl Mitm {
                                 continue;
                             }
                             Attack::ReorderEntries if held.is_some() => {
+                                mitm_log(&state, format!("conn={cid} BUFFERED {desc}"));
                                 buffered.push(raw);
                                 continue;
                             }
@@ -286,6 +421,7 @@ impl Mitm {
                             }
                             _ => {}
                         }
+                        mitm_log(&state, format!("conn={cid} down {desc}"));
                         if c_write.write_all(&raw).await.is_err() {
                             break;
                         }
@@ -296,12 +432,34 @@ impl Mitm {
         Mitm {
             addr,
             conns,
+            state,
             _task: task,
         }
     }
 
     fn conn_count(&self) -> usize {
         self.conns.load(Ordering::SeqCst)
+    }
+
+    fn subscribed(&self) -> bool {
+        self.state.lock().expect("mitm state").subscribed
+    }
+
+    fn first_entries_held(&self) -> bool {
+        self.state.lock().expect("mitm state").held_first
+    }
+
+    fn reordered(&self) -> bool {
+        self.state.lock().expect("mitm state").reordered
+    }
+
+    fn log_text(&self) -> String {
+        let g = self.state.lock().expect("mitm state");
+        if g.lines.is_empty() {
+            "(proxy saw no frames)".to_string()
+        } else {
+            g.lines.join("\n")
+        }
     }
 }
 
@@ -403,8 +561,14 @@ async fn wait_reconnected(pair: &Pair) {
     assert!(
         ok,
         "tampered/replayed/reordered frame did not close the connection \
-         (proxy connections={}); the forged stream was accepted",
-        mitm.conn_count()
+         within 15s (proxy connections={}, leader applied={}, replica applied={}, \
+         attacked-and-reordered={}); the forged stream was accepted OR the \
+         attack was never actually delivered - see the proxy frame log:\n{}",
+        mitm.conn_count(),
+        pair.leader_state.applied_seq(),
+        pair.replica_state.applied_seq(),
+        mitm.reordered(),
+        mitm.log_text()
     );
 }
 
@@ -444,18 +608,49 @@ async fn mitm_replayed_entries_rejected_and_recovers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_reordered_entries_rejected_and_recovers() {
     let pair = pair_via_mitm(Attack::ReorderEntries, false).await;
-    // First Entries frame = CREATE TABLE; hold it in the proxy, then
-    // insert a row so a second Entries frame is streamed and the
-    // proxy delivers it *before* the first.
+    let mitm = pair._mitm.as_ref().expect("mitm");
+    // Deterministic synchronisation (#486): the leader batches every
+    // already-applied record into ONE Entries frame, so the CREATE
+    // and the INSERT must be in *different* frames for a reorder to
+    // exist at all. A fixed sleep between them does not guarantee
+    // that: if the leader's streaming task is scheduled late (loaded
+    // host, FULL-suite contention), both records are applied before
+    // it reads the WAL and it sends a single coalesced frame, which
+    // the proxy then holds forever - no reorder is ever injected,
+    // the follower receives nothing, and the old failure message
+    // ("the forged stream was accepted") misdescribes a stream that
+    // was never delivered. So: wait until the follower has actually
+    // subscribed, write the CREATE, and wait until the proxy has
+    // actually *held* the first Entries frame. Only then is the
+    // INSERT guaranteed to be streamed as a second, later frame.
+    assert!(
+        wait_until(|| mitm.subscribed(), Duration::from_secs(15)).await,
+        "follower never subscribed through the proxy within 15s; \
+         proxy frame log:\n{}",
+        mitm.log_text()
+    );
     pair.leader
         .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
         .expect("create");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        wait_until(|| mitm.first_entries_held(), Duration::from_secs(15)).await,
+        "proxy never held the first Entries frame within 15s \
+         (leader applied={}); the reorder was never injected - \
+         proxy frame log:\n{}",
+        pair.leader_state.applied_seq(),
+        mitm.log_text()
+    );
     pair.leader
         .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 100.0)")
         .expect("insert");
     let seq = pair.leader_state.applied_seq();
     wait_reconnected(&pair).await;
+    assert!(
+        mitm.reordered(),
+        "connection restarted without the proxy delivering a second \
+         Entries frame before the first; proxy frame log:\n{}",
+        mitm.log_text()
+    );
     assert!(
         pair.replica_state
             .wait_for_seq(seq, Duration::from_secs(20)),
