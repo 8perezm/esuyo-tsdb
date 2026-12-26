@@ -1259,7 +1259,7 @@ concurrently allocating thread, so anonymous RSS can stay well
 above the live working set after a peak — in constant-volume
 tests most of the post-seal anonymous growth was free pages
 stranded in fragmented arenas while live data stayed flat
-(dozens of arenas per process). To counter that, on Linux
+(dozens of arenas per process). To counter that, on Linux with glibc
 `esuyo-server` and `esuyo-gateway` apply allocator tuning at
 startup and run a small housekeeping thread:
 
@@ -1282,9 +1282,9 @@ part of this effect.
 Operators may override either knob with the environment
 (`MALLOC_ARENA_MAX`, `MALLOC_TRIM_THRESHOLD_`); a valid positive
 value there wins over the built-in default. Note that aggressive
-caps (`MALLOC_ARENA_MAX=2`..`8`) serialise allocation across the
-many concurrently running threads and were far slower on the
-query paths in speed tests, and lowering the mmap threshold
+caps (`MALLOC_ARENA_MAX` of 8 or less) serialise allocation across the
+many concurrently running threads and could slow the query paths
+in speed tests, and lowering the mmap threshold
 while capping arenas regressed queries by more than 25%, so the
 mmap threshold is left at the glibc default:
 

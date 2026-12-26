@@ -57,7 +57,7 @@ fn env_override(name: &str) -> Option<i64> {
 
 /// Apply the built-in mallopt tuning on Linux/glibc; a no-op elsewhere.
 /// Knobs with a valid environment override keep the environment value.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn tune_glibc_allocator() -> TuneReport {
     // SAFETY: mallopt is glibc's documented tuning entry point; it takes
     // the allocator's own locks. Called once at process startup, before
@@ -81,7 +81,7 @@ pub fn tune_glibc_allocator() -> TuneReport {
 }
 
 /// Non-Linux/glibc-mallopt build: tuning is a no-op (system allocator).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn tune_glibc_allocator() -> TuneReport {
     TuneReport::default()
 }
@@ -94,7 +94,7 @@ static TRIM_STARTED: std::sync::Once = std::sync::Once::new();
 pub fn init_allocator_tuning() {
     TRIM_STARTED.call_once(|| {
         let _ = tune_glibc_allocator();
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         std::thread::spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
             // SAFETY: glibc `malloc_trim(0)` on Linux; takes the
@@ -143,12 +143,12 @@ mod tests {
         let a = tune_glibc_allocator();
         let b = tune_glibc_allocator();
         assert_eq!(a, b);
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
             assert_eq!(a.arena_max_rc, 1, "M_ARENA_MAX mallopt refused");
             assert_eq!(a.trim_threshold_rc, 1, "M_TRIM_THRESHOLD mallopt refused");
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         assert_eq!(a, TuneReport::default());
     }
 
