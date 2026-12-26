@@ -173,6 +173,57 @@ fn tear_column(root: &Path, table: &str, date: &str, file: &str, drop_bytes: u64
     path
 }
 
+/// Persisted `(applied_seq, synced_seq)` from `.repl_state`.
+fn repl_watermarks(root: &Path) -> (u64, u64) {
+    let text = std::fs::read_to_string(root.join(".repl_state")).expect("repl_state");
+    let get = |key: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .expect("watermark line")
+            .trim()
+            .parse()
+            .expect("watermark value")
+    };
+    (get("applied_seq="), get("synced_seq="))
+}
+
+/// The durable #472 fence seq from `.damaged-skip-fence`.
+fn read_skip_fence(root: &Path) -> u64 {
+    std::fs::read_to_string(root.join(".damaged-skip-fence"))
+        .expect("fence marker")
+        .trim()
+        .parse()
+        .expect("fence seq")
+}
+
+/// Rewind persisted applied/synced/seal floors (fresh CRC trailer),
+/// the bootcut_397 pattern.
+fn rewind_repl_floors(root: &Path, applied: u64, synced: u64, seal: u64) {
+    let state_path = root.join(".repl_state");
+    let text = std::fs::read_to_string(&state_path).expect("repl_state");
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.starts_with("crc=") {
+            continue;
+        }
+        if line.starts_with("applied_seq=") {
+            out.push_str(&format!("applied_seq={applied}\n"));
+        } else if line.starts_with("synced_seq=") {
+            out.push_str(&format!("synced_seq={synced}\n"));
+        } else if line.starts_with("seal_synced_seq=") {
+            out.push_str(&format!("seal_synced_seq={seal}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
+    std::fs::write(&state_path, out).expect("rewind floors");
+}
+
 /// #468 core: torn certified column + covering manifest + sidecar.
 /// Every read path over the damaged partition refuses; other
 /// partitions/tables stay usable; files stay byte-for-byte intact
@@ -270,6 +321,275 @@ fn certified_torn_partition_refuses_every_read_path() {
     );
     n += 1;
     eprintln!("certified_torn_partition_refuses_every_read_path cases examined: N={n}");
+}
+
+/// #472: the same torn certified partition, but with the persisted
+/// WAL watermarks rewound (bootcut_397 pattern) so startup replay
+/// MUST re-apply the Append for the damaged partition (on the
+/// pre-fix tree `Engine::open_with_options` fails there with
+/// `CorruptColumnFile` from `replay_physical_count` — the ~1-in-30
+/// flake this test makes deterministic). Intended behaviour: the
+/// database opens, the damaged partition refuses every read and
+/// write, healthy tables/partitions work, and a second open behaves
+/// identically.
+#[test]
+fn damaged_partition_replay_still_opens_472() {
+    let (_dir, root) = certified_tree();
+    let torn_dir = tempfile::tempdir().expect("torn copy");
+    let troot = torn_dir.path().to_path_buf();
+    copy_tree(&root, &troot);
+    tear_column(&troot, "t", "2026.12.12", "ts", 100 * 8);
+
+    // Rewind the persisted floors so replay starts before the
+    // INSERT-120 record (the loader requires a verifying CRC
+    // trailer; recompute it over the rewound body).
+    let state_path = troot.join(".repl_state");
+    let text = std::fs::read_to_string(&state_path).expect("repl_state");
+    let mut out = String::new();
+    for line in text.lines() {
+        if line.starts_with("crc=") {
+            continue;
+        }
+        if line.starts_with("applied_seq=") {
+            out.push_str("applied_seq=1\n");
+        } else if line.starts_with("synced_seq=") {
+            out.push_str("synced_seq=0\n");
+        } else if line.starts_with("seal_synced_seq=") {
+            out.push_str("seal_synced_seq=0\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "crc={:08x}\n",
+        esuyo_tsdb::repl::log::crc32c(out.as_bytes())
+    ));
+    std::fs::write(&state_path, out).expect("rewind floors");
+
+    let mut n = 0usize;
+    // The open itself must succeed despite replay having to cross
+    // the damaged partition.
+    let (engine, state) = open_repl(&troot);
+    n += 1;
+    // Reads of the damaged partition still refuse loudly (#468).
+    let res = engine.execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 120");
+    assert!(
+        res.is_err(),
+        "damaged partition read must refuse, got {res:?}"
+    );
+    n += 1;
+    // Writes into the damaged partition refuse too.
+    let res = engine.execute("INSERT INTO t VALUES ('2026-12-12 01:00:00', 'S0', 5000, 1.0)");
+    assert!(
+        res.is_err(),
+        "damaged partition write must refuse, got {res:?}"
+    );
+    n += 1;
+    // Healthy tables and the healthy partition of the same table work.
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12 00:01:00', 31, 3.6)")
+        .expect("healthy table write must work");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 1001, 9.6)")
+        .expect("healthy partition of t must accept writes");
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("healthy table read must work");
+    assert!(
+        format!("{cnt:?}").contains('2'),
+        "quotes count after insert: {cnt:?}"
+    );
+    n += 3;
+    drop(engine);
+    drop(state);
+
+    // #478: the durable watermarks must NOT have advanced to/past
+    // the skipped record (healthy live writes included) — it stays
+    // replayable after a restore.
+    let fence = read_skip_fence(&troot);
+    let (durable_applied, durable_synced) = repl_watermarks(&troot);
+    assert!(
+        durable_applied < fence && durable_synced < fence,
+        "durable watermarks must stay below the fenced seq {fence}: applied={durable_applied} synced={durable_synced}"
+    );
+    n += 1;
+
+    // Deterministic: a second open (fence still in place, skipped
+    // record re-skipped) opens the same way and serves the healthy
+    // writes.
+    let (engine, _state) = open_repl(&troot);
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("second open: healthy read");
+    assert!(
+        format!("{cnt:?}").contains('2'),
+        "second open quotes count: {cnt:?}"
+    );
+    assert!(
+        engine
+            .execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 120")
+            .is_err(),
+        "second open: damaged partition still refuses"
+    );
+    n += 2;
+    eprintln!("damaged_partition_replay_still_opens_472 cases examined: N={n}");
+}
+
+/// #478 refutation (review attack B): acked rows appended AFTER
+/// certification (seq S) are skipped at a damaged open; restoring
+/// the torn bytes and reopening must land them (COUNT=130,
+/// SUM(rid)=8385), restart-twice while damaged must stay refused
+/// with counts stable, and a healthy live write made while damaged
+/// must survive both restarts and the heal without duplication.
+#[test]
+fn skipped_rows_land_after_restore_472() {
+    let (_dir, root) = certified_tree();
+    let (engine, state) = open_repl(&root);
+    let mut values = String::new();
+    for i in 120..130i64 {
+        if !values.is_empty() {
+            values.push_str(", ");
+        }
+        values.push_str(&format!(
+            "('2026-12-12 01:00:{:02}', 'S{}', {}, {})",
+            i - 120,
+            i % 10,
+            i,
+            1.0 + i as f64
+        ));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {values}"))
+        .expect("post-cert insert 10 rows");
+    let s_t = state.applied_seq();
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12 00:02:00', 32, 3.7)")
+        .expect("post-cert quotes insert");
+    drop(engine);
+    drop(state);
+
+    let torn_dir = tempfile::tempdir().expect("torn copy");
+    let troot = torn_dir.path().to_path_buf();
+    copy_tree(&root, &troot);
+    let part_root = troot.join("2026.12.12").join("t");
+    let storage = storage_dir(&part_root);
+    let pristine_ts = std::fs::read(storage.join("ts")).expect("pristine ts (130 rows)");
+    assert_eq!(pristine_ts.len(), 130 * 8, "post-cert ts holds 130 rows");
+    tear_column(&troot, "t", "2026.12.12", "ts", 100 * 8);
+    rewind_repl_floors(&troot, s_t - 1, s_t - 1, s_t - 1);
+
+    let mut n = 0usize;
+    // Damaged open #1: opens, refuses, healthy reads work, durable
+    // watermarks stay below the skipped seq.
+    let (engine, state) = open_repl(&troot);
+    assert!(
+        engine
+            .execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 130")
+            .is_err(),
+        "damaged read must refuse"
+    );
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("healthy quotes read");
+    assert!(format!("{cnt:?}").contains('2'), "quotes=2: {cnt:?}");
+    n += 2;
+    assert_eq!(read_skip_fence(&troot), s_t, "fence at the skipped seq");
+    let (da, ds) = repl_watermarks(&troot);
+    assert!(
+        da < s_t && ds < s_t,
+        "durable watermarks below fence: applied={da} synced={ds} fence={s_t}"
+    );
+    n += 2;
+    // Healthy live write while damaged.
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12 00:03:00', 33, 3.8)")
+        .expect("healthy live write while damaged");
+    drop(engine);
+    drop(state);
+    let (da, ds) = repl_watermarks(&troot);
+    assert!(
+        da < s_t && ds < s_t,
+        "live write must not persist watermarks past fence: applied={da} synced={ds}"
+    );
+    n += 1;
+
+    // Restart #2, still damaged: same refusals, counts stable.
+    let (engine, state) = open_repl(&troot);
+    assert!(
+        engine
+            .execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 130")
+            .is_err(),
+        "damaged read must still refuse after restart"
+    );
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("quotes after restart");
+    assert!(
+        format!("{cnt:?}").contains('3'),
+        "quotes=3 (no dup/loss): {cnt:?}"
+    );
+    n += 2;
+
+    // Tx-settlement window (#478 round 3): settling transactions
+    // overwrite the tx blocked watermark with 0; the durable fence
+    // must survive that at the persist/purge choke points anyway.
+    // Simulate the overwrite directly, then force a DDL persist and
+    // a retention sweep: the skipped record stays in the WAL and
+    // the durable watermarks stay below it.
+    state.set_blocked_before(0);
+    engine
+        .execute("CREATE TABLE settle_probe (ts TIMESTAMP, px DOUBLE)")
+        .expect("healthy DDL (persists watermarks)");
+    state.apply_retention().expect("retention sweep");
+    assert_eq!(
+        state.damaged_skip_floor(),
+        s_t,
+        "state fence survives blocked-watermark overwrite"
+    );
+    let wal = state.wal().expect("wal attached");
+    assert!(
+        wal.read_at(s_t).expect("wal read").is_some(),
+        "skipped record seq {s_t} retained in WAL after retention sweep"
+    );
+    n += 2;
+    drop(engine);
+    drop(state);
+    let (da, ds) = repl_watermarks(&troot);
+    assert!(
+        da < s_t && ds < s_t,
+        "DDL persist + retention must not cross fence: applied={da} synced={ds}"
+    );
+    n += 1;
+
+    // Restore the torn bytes; the skipped acked rows must land.
+    std::fs::write(storage.join("ts"), &pristine_ts).expect("restore ts bytes");
+    let (engine, _state) = open_repl(&troot);
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM t WHERE rid >= 0 AND rid < 130")
+        .expect("healed count");
+    assert!(
+        format!("{cnt:?}").contains("130"),
+        "healed COUNT=130: {cnt:?}"
+    );
+    let sum = engine
+        .execute("SELECT SUM(rid) FROM t WHERE rid >= 0 AND rid < 130")
+        .expect("healed sum");
+    assert!(
+        format!("{sum:?}").contains("8385"),
+        "healed SUM=8385: {sum:?}"
+    );
+    let cnt = engine
+        .execute("SELECT COUNT(*) FROM quotes")
+        .expect("quotes after heal");
+    assert!(format!("{cnt:?}").contains('3'), "quotes still 3: {cnt:?}");
+    n += 3;
+    drop(engine);
+    drop(_state);
+    let (da, _ds) = repl_watermarks(&troot);
+    assert!(da >= s_t, "healed boot certifies past fence: applied={da}");
+    n += 1;
+    eprintln!("skipped_rows_land_after_restore_472 cases examined: N={n}");
 }
 
 /// Uncertified damage: a missing column file beside nonempty columns
