@@ -1258,27 +1258,38 @@ Arena retention is real: glibc keeps a heap of freed pages per
 concurrently allocating thread, so anonymous RSS can stay well
 above the live working set after a peak — in constant-volume
 tests most of the post-seal anonymous growth was free pages
-stranded in arenas while live data stayed flat. To counter that,
-`esuyo-server` and `esuyo-gateway` run a small housekeeping thread
-on Linux that calls `malloc_trim(0)` every 10 seconds, handing the
-free heap top back to the OS; in those tests the trimmed server sat
-below the untrimmed one in anonymous RSS. This lowers the retained
-level only: anonymous RSS can still grow under a steady load, so keep
-monitoring it. Column-file
-pages are file-backed (mmap), count in RSS but are reclaimable,
-and are not part of this effect.
+stranded in fragmented arenas while live data stayed flat
+(dozens of arenas per process). To counter that, on Linux
+`esuyo-server` and `esuyo-gateway` apply allocator tuning at
+startup and run a small housekeeping thread:
 
-Capping arenas (for example `MALLOC_ARENA_MAX=2`) also lowers
-retained RSS, but it serialises allocation across the many
-concurrently running threads: in speed tests the
-capped build was far slower on the query paths, so no cap is
-applied by default. Operators on allocation-light workloads may
-still set it:
+- `mallopt(M_ARENA_MAX, 16)`: cap the number of per-thread arenas
+  (glibc default is 8 per core), halving the number of fragmented
+  free pools that can never coalesce back to a heap top.
+- `mallopt(M_TRIM_THRESHOLD, 65536)`: return freed heap-top pages
+  to the OS sooner, per arena (glibc default is 128 KiB).
+- A thread calling `malloc_trim(0)` every 10 seconds, handing the
+  main arena's free heap top back to the OS.
+
+In constant-volume tests this tuning roughly halved retained
+anonymous RSS versus the untuned build at the same statement
+count, with the query workload within +2% in ABBA speed tests.
+Keep monitoring RSS anyway: tuning reduces retention, it cannot
+make a growing live working set flat. Column-file pages are
+file-backed (mmap), count in RSS but are reclaimable, and are not
+part of this effect.
+
+Operators may override either knob with the environment
+(`MALLOC_ARENA_MAX`, `MALLOC_TRIM_THRESHOLD_`); a valid positive
+value there wins over the built-in default. Note that aggressive
+caps (`MALLOC_ARENA_MAX=2`..`8`) serialise allocation across the
+many concurrently running threads and were far slower on the
+query paths in speed tests, and lowering the mmap threshold
+while capping arenas regressed queries by more than 25%, so the
+mmap threshold is left at the glibc default:
 
 ```sh template
-MALLOC_ARENA_MAX=2   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # lowest RSS, highest allocation contention
-MALLOC_ARENA_MAX=8   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # intermediate
-MALLOC_ARENA_MAX=0   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # glibc default/unlimited arenas
+MALLOC_ARENA_MAX=32   ./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432   # example override: looser cap, more retained RSS
 ```
 
 **Operator memory ceilings.** `--query-memory-limit-bytes` and
