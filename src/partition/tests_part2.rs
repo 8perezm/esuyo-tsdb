@@ -1,0 +1,2989 @@
+#[test]
+fn recover_delete_journals_rolls_forward_idempotently() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let date = Date::new(2026, 12, 11).expect("date");
+    let part_root = root.join(date.to_string()).join("trades");
+    fs::create_dir_all(&part_root).expect("partition dir");
+    write_partition_rows(&part_root, 10);
+    // Bitmap durable, pointer never flipped (crash after journal).
+    let mut bm = DeletedBitmap::new(10);
+    bm.set(3);
+    bm.set(7);
+    write_deleted_bitmap(&part_root, 41, bm.as_bytes()).expect("bitmap");
+    let ptr = DeletedPointer::from_bitmap(
+        41,
+        live_generation_name(&part_root),
+        current_layout_desc(&part_root).expect("layout"),
+        &bm,
+    );
+    let journal = write_delete_journal(root, 41, "trades", date, &ptr);
+    // Round-trip the framing itself.
+    let parsed = journal_parse_delete(&fs::read(&journal).expect("journal bytes"));
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].txid, 41);
+    assert_eq!(parsed[0].partitions[0].pointer, ptr);
+
+    recover_delete_journals(root).expect("roll forward");
+    assert!(!journal.exists(), "journal deleted after flips");
+    assert_eq!(
+        DeletedPointer::read_from(&part_root).expect("pointer"),
+        Some(ptr.clone())
+    );
+
+    // Idempotent: a duplicate journal (crash before journal
+    // delete) re-flips nothing and still completes.
+    let journal = write_delete_journal(root, 41, "trades", date, &ptr);
+    recover_delete_journals(root).expect("idempotent");
+    assert!(!journal.exists());
+    assert_eq!(
+        DeletedPointer::read_from(&part_root).expect("pointer"),
+        Some(ptr)
+    );
+
+    // Torn journal (truncated frame): discarded, nothing flips.
+    let torn = root.join(".tx").join("delete-42");
+    fs::write(&torn, b"\x10\x00\x00\x00\x00").expect("torn journal");
+    let stale = DeletedPointer::from_bitmap(
+        42,
+        "-".into(),
+        LayoutDesc::default(),
+        &DeletedBitmap::new(10),
+    );
+    recover_delete_journals(root).expect("torn discarded");
+    assert!(!torn.exists());
+    assert_ne!(
+        DeletedPointer::read_from(&part_root)
+            .expect("pointer")
+            .expect("pointer present"),
+        stale
+    );
+}
+
+#[test]
+fn recover_delete_journals_short_bitmap_is_hard_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let date = Date::new(2026, 12, 11).expect("date");
+    let part_root = root.join(date.to_string()).join("trades");
+    fs::create_dir_all(&part_root).expect("partition dir");
+    write_partition_rows(&part_root, 10);
+    // Journal claims a 2-byte bitmap; only 1 byte is on disk.
+    let mut bm = DeletedBitmap::new(10);
+    bm.set(0);
+    bm.set(9);
+    let ptr = DeletedPointer::from_bitmap(51, "-".into(), LayoutDesc::default(), &bm);
+    fs::write(
+        part_root.join(deleted_bitmap_file_name(51)),
+        &bm.as_bytes()[..1],
+    )
+    .expect("short bitmap");
+    let journal = write_delete_journal(root, 51, "trades", date, &ptr);
+    assert!(matches!(
+        recover_delete_journals(root),
+        Err(Error::CorruptColumnFile(_))
+    ));
+    assert!(journal.exists(), "journal survives a failed roll-forward");
+    assert!(!part_root.join(DELETED_POINTER_FILE).exists());
+}
+
+#[test]
+fn load_deleted_state_cached_reuses_then_reloads_on_flip() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_partition_rows(dir.path(), 10);
+    write_tombstone(dir.path(), 61, 10, &[1]);
+    let first = load_deleted_state_cached(dir.path(), 10, None)
+        .expect("load")
+        .expect("state");
+    // Unchanged pointer: the cached Arc is reused pointer-equal.
+    let again = load_deleted_state_cached(dir.path(), 10, Some(&first))
+        .expect("cached")
+        .expect("state");
+    assert!(Arc::ptr_eq(&first, &again));
+    // Simulated second-writer publish: new pointer reloads.
+    write_tombstone(dir.path(), 62, 10, &[1, 9]);
+    let flipped = load_deleted_state_cached(dir.path(), 10, Some(&again))
+        .expect("reload")
+        .expect("state");
+    assert!(!Arc::ptr_eq(&again, &flipped));
+    assert_eq!(flipped.txid, 62);
+    assert!(flipped.is_deleted(9));
+    // Pointer removed: refresh yields absent.
+    fs::remove_file(dir.path().join(DELETED_POINTER_FILE)).expect("remove pointer");
+    assert!(load_deleted_state_cached(dir.path(), 10, Some(&flipped))
+        .expect("absent")
+        .is_none());
+}
+
+// ---- Compression read path (Step 1) ----
+
+fn all_types_schema() -> Vec<ColumnDef> {
+    let mk = |name: &str, ty: ColumnType, id: u32| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id,
+        default: None,
+        typmod: -1,
+    };
+    let mut schema = vec![
+        mk("ts", ColumnType::Timestamp, 1),
+        mk("b", ColumnType::Bool, 2),
+        mk("sh", ColumnType::Short, 3),
+        mk("i", ColumnType::Int, 4),
+        mk("l", ColumnType::Long, 5),
+        mk("r", ColumnType::Real, 6),
+        mk("f", ColumnType::Float, 7),
+        mk("sym", ColumnType::Symbol, 8),
+        mk("n8", ColumnType::Numeric, 9),
+        mk("n16", ColumnType::Numeric, 10),
+        mk("u", ColumnType::Uuid, 11),
+    ];
+    for def in schema.iter_mut() {
+        if def.name == "n8" {
+            def.typmod = crate::types::encode_numeric_typmod(10, 2);
+        }
+        if def.name == "n16" {
+            def.typmod = crate::types::encode_numeric_typmod(30, 2);
+        }
+    }
+    schema
+}
+
+fn all_types_values() -> Vec<(String, Vec<u8>)> {
+    let rows = 3000usize;
+    let mut cols: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut bytes = |name: &str, width: usize, vals: Vec<u128>| {
+        let mut out = Vec::new();
+        for v in &vals {
+            out.extend_from_slice(&v.to_le_bytes()[..width]);
+        }
+        cols.push((name.to_string(), out));
+    };
+    let pat = |f: &dyn Fn(usize) -> u128| -> Vec<u128> { (0..rows).map(f).collect() };
+    bytes(
+        "ts",
+        8,
+        pat(&|i| match i {
+            0 => crate::types::TIMESTAMP_NULL as u64 as u128,
+            1 => i64::MIN as u64 as u128,
+            2 => i64::MAX as u64 as u128,
+            _ => (1_700_000_000_000_000_000u64 + i as u64 * 1000) as u128,
+        }),
+    );
+    bytes("b", 1, pat(&|i| (i % 2) as u128));
+    bytes(
+        "sh",
+        2,
+        pat(&|i| match i {
+            0 => i16::MIN as u16 as u128,
+            1 => i16::MAX as u128,
+            _ => (i % 300) as u128,
+        }),
+    );
+    bytes(
+        "i",
+        4,
+        pat(&|i| match i {
+            0 => i32::MIN as u32 as u128,
+            _ => (i * 7 % 100_000) as u128,
+        }),
+    );
+    bytes(
+        "l",
+        8,
+        pat(&|i| match i {
+            0 => i64::MIN as u64 as u128,
+            1 => i64::MAX as u64 as u128,
+            _ => (i * 12345) as u128,
+        }),
+    );
+    bytes(
+        "r",
+        4,
+        pat(&|i| match i {
+            0 => crate::types::REAL_NULL_BITS as u128,
+            1 => 0x7f80_0001,
+            _ => ((i % 100) as f32 * 0.5).to_bits() as u128,
+        }),
+    );
+    bytes(
+        "f",
+        8,
+        pat(&|i| match i {
+            0 => f64::NAN.to_bits() as u128,
+            1 => 0x7ff0_0000_0000_0001,
+            _ => ((i % 100) as f64 * 0.25).to_bits() as u128,
+        }),
+    );
+    bytes(
+        "sym",
+        4,
+        pat(&|i| match i {
+            0 => crate::types::SYMBOL_NULL as u128,
+            _ => (i % 50) as u128,
+        }),
+    );
+    bytes(
+        "n8",
+        8,
+        pat(&|i| match i {
+            0 => i64::MIN as u64 as u128,
+            _ => (i * 31) as u128,
+        }),
+    );
+    bytes(
+        "n16",
+        16,
+        pat(&|i| match i {
+            0 => i128::MIN as u128,
+            _ => (i * 999) as u128,
+        }),
+    );
+    bytes(
+        "u",
+        16,
+        pat(&|i| {
+            if i == 0 {
+                0
+            } else {
+                (i as u128) * 0x0000_0001_0000_0000_0000_0000_0001
+            }
+        }),
+    );
+    cols
+}
+
+/// Compressed generation must read byte-identically to its raw
+/// twin for every fixed type incl. sentinels and NaN payloads;
+/// a corrupt `.cz` payload is a hard error; decoded-cache limit
+/// 0 still reads (decode without retention).
+#[test]
+fn compressed_generation_reads_identically_to_raw_twin() {
+    let _serial = crate::compression::compress_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("trades");
+    fs::create_dir_all(&root).expect("mkdir");
+    let schema = all_types_schema();
+    let values = all_types_values();
+    for (name, bytes) in &values {
+        fs::write(root.join(name), bytes).expect("write col");
+    }
+    fs::write(root.join(".closed"), b"").expect("closed marker");
+
+    let date = Date::new(2026, 12, 11).expect("date");
+    let mk_part = |schema: &[ColumnDef]| {
+        Partition::new(root.clone(), date, "trades".to_string(), schema.to_vec())
+    };
+    let raw = mk_part(&schema);
+    assert_eq!(raw.row_count().expect("raw rows"), 3000);
+    assert_eq!(raw.int_column("i").expect("raw i")[0], i32::MIN);
+    assert_eq!(
+        raw.symbol_column("sym").expect("raw sym")[0],
+        crate::types::SYMBOL_NULL
+    );
+
+    let suite = crate::compress::SuiteConfig {
+        min_bytes: 1024,
+        ..crate::compress::DEFAULT_SUITE
+    };
+    let outcome = crate::compression::compress_partition_dir(
+        &root,
+        &schema,
+        &crate::compression::CompressOptions {
+            suite,
+            require_closed: true,
+            publish_lock: None,
+            expected_codec_crc: None,
+        },
+    )
+    .expect("compress");
+    assert!(!outcome.already_compressed);
+
+    let part = mk_part(&schema);
+    assert_eq!(part.row_count().expect("compressed rows"), 3000);
+    for (name, bytes) in &values {
+        let got: Vec<u8> = match name.as_str() {
+            "ts" => part
+                .timestamp_column(name)
+                .expect("ts")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "b" => part.bool_column(name).expect("b").to_vec(),
+            "sh" => part
+                .short_column(name)
+                .expect("sh")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "i" => part
+                .int_column(name)
+                .expect("i")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "l" => part
+                .long_column(name)
+                .expect("l")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "r" => part
+                .real_column(name)
+                .expect("r")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "f" => part
+                .float_column(name)
+                .expect("f")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "sym" => part
+                .symbol_column(name)
+                .expect("sym")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "n8" => part
+                .numeric8_column(name)
+                .expect("n8")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "n16" => part
+                .numeric16_column(name)
+                .expect("n16")
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            "u" => part
+                .uuid_column(name)
+                .expect("u")
+                .iter()
+                .flat_map(|v| v.as_bytes().to_vec())
+                .collect(),
+            other => panic!("unexpected column {other}"),
+        };
+        assert_eq!(&got, bytes, "column {name} must be bit-identical");
+    }
+    assert_eq!(part.uuid_column("u").expect("u")[0].as_bytes(), &[0u8; 16]);
+    assert_eq!(part.numeric8_column("n8").expect("n8")[0], i64::MIN);
+    assert_eq!(part.numeric16_column("n16").expect("n16")[0], i128::MIN);
+
+    // Cache limit 0: re-reads still work (decode without retention).
+    set_decoded_cache_limit(0);
+    clear_decoded_cache_for_tests();
+    let cold = mk_part(&schema);
+    assert_eq!(cold.timestamp_column("ts").expect("cold ts").len(), 3000);
+    set_decoded_cache_limit(512 * 1024 * 1024);
+
+    // Corrupt one payload byte: that column errors loudly.
+    let storage = resolve_storage_dir(&root);
+    let cz = storage.join("i.cz");
+    assert!(cz.is_file(), "int column should be encoded: {storage:?}");
+    let mut payload = fs::read(&cz).expect("read cz");
+    let mid = payload.len() / 2;
+    payload[mid] ^= 0xff;
+    fs::write(&cz, &payload).expect("corrupt cz");
+    let corrupt_part = mk_part(&schema);
+    assert!(
+        matches!(
+            corrupt_part.int_column("i"),
+            Err(Error::CorruptColumnFile(_))
+        ),
+        "corrupt payload must error"
+    );
+}
+
+#[test]
+fn compressed_snapshot_clone_pinned_survives_template_close() {
+    let _serial = crate::compression::compress_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("trades");
+    fs::create_dir_all(&root).expect("mkdir");
+    for (name, width) in [("ts", 8usize), ("sym", 4), ("px", 8)] {
+        let mut bytes = Vec::new();
+        for i in 0..3u128 {
+            bytes.extend_from_slice(&i.to_le_bytes()[..width]);
+        }
+        fs::write(root.join(name), bytes).expect("write col");
+    }
+    fs::write(root.join(".closed"), b"").expect("closed marker");
+    let schema = schema();
+    let suite = crate::compress::SuiteConfig {
+        min_bytes: 16,
+        ..crate::compress::DEFAULT_SUITE
+    };
+    crate::compression::compress_partition_dir(
+        &root,
+        &schema,
+        &crate::compression::CompressOptions {
+            suite,
+            require_closed: true,
+            publish_lock: None,
+            expected_codec_crc: None,
+        },
+    )
+    .expect("compress");
+    let date = Date::new(2026, 12, 11).expect("date");
+    let mut template = Partition::new(root.clone(), date, "trades".to_string(), schema.clone());
+    template.pin_snapshot_state();
+    let snap = template.snapshot_clone(3);
+    template.close().expect("close template");
+    assert_eq!(snap.timestamp_column("ts").expect("snap ts").len(), 3);
+    assert_eq!(snap.row_count().expect("snap rows"), 3);
+}
+
+/// Lazy per-statement decode: pinning a snapshot must map the
+/// `.cz` containers WITHOUT decoding any encoded column; a
+/// snapshot decodes only the column it actually touches, and a
+/// corrupt untouched column does not break reads of its siblings
+/// (it errors loudly only when touched).
+#[test]
+fn compressed_pin_is_lazy_and_decode_is_per_column() {
+    let _serial = crate::compression::compress_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("trades");
+    fs::create_dir_all(&root).expect("mkdir");
+    let rows = 2_000usize;
+    for (name, width) in [("ts", 8usize), ("sym", 4), ("px", 8)] {
+        let mut bytes = Vec::with_capacity(rows * width);
+        for i in 0..rows as u128 {
+            let v = if name == "px" {
+                (100.0f64 + (i % 100) as f64).to_le_bytes().to_vec()
+            } else {
+                i.to_le_bytes()[..width].to_vec()
+            };
+            bytes.extend_from_slice(&v);
+        }
+        fs::write(root.join(name), bytes).expect("write col");
+    }
+    fs::write(root.join(".closed"), b"").expect("closed marker");
+    let schema = schema();
+    let suite = crate::compress::SuiteConfig {
+        min_bytes: 16,
+        ..crate::compress::DEFAULT_SUITE
+    };
+    crate::compression::compress_partition_dir(
+        &root,
+        &schema,
+        &crate::compression::CompressOptions {
+            suite,
+            require_closed: true,
+            publish_lock: None,
+            expected_codec_crc: None,
+        },
+    )
+    .expect("compress");
+
+    let date = Date::new(2026, 12, 11).expect("date");
+    let template = Partition::new(root.clone(), date, "trades".to_string(), schema.clone());
+    let plan = template
+        .compression
+        .plan
+        .clone()
+        .expect("compressed generation must carry a plan");
+    let encoded: Vec<usize> = (0..schema.len()).filter(|&i| plan.is_encoded(i)).collect();
+    assert!(
+        encoded.len() >= 2,
+        "fixture must encode >=2 columns: {encoded:?}"
+    );
+
+    // Pinning maps containers but decodes nothing.
+    template.pin_snapshot_state();
+    for &idx in &encoded {
+        assert!(
+            template.decoded[idx].get().is_none(),
+            "pin must not decode column idx {idx}"
+        );
+        assert!(
+            template.cz_mmaps[idx].get().is_some(),
+            "pin must map the container for idx {idx}"
+        );
+    }
+
+    // A snapshot touching only the first encoded column decodes
+    // only that column.
+    let snap = template.snapshot_clone(rows);
+    let target = encoded[0];
+    let decoded = snap
+        .decoded_for_index(target)
+        .expect("decode target column")
+        .expect("target column is encoded");
+    assert!(!decoded.is_empty());
+    for &idx in &encoded[1..] {
+        assert!(
+            snap.decoded[idx].get().is_none(),
+            "untouched encoded column idx {idx} must stay undecoded"
+        );
+    }
+
+    // Corrupt an untouched sibling's payload: reads of the good
+    // column still succeed; touching the corrupt one errors.
+    let victim = encoded[1];
+    let storage = resolve_storage_dir(&root);
+    let cz = storage.join(crate::compress::cz_file_name(&schema[victim].name));
+    let mut payload = fs::read(&cz).expect("read victim cz");
+    let mid = payload.len() / 2;
+    payload[mid] ^= 0xff;
+    fs::write(&cz, &payload).expect("corrupt victim cz");
+    // Fresh handle over the corrupted generation (unique tempdir
+    // path, so the process decoded cache cannot mask the flip).
+    let fresh = Partition::new(root.clone(), date, "trades".to_string(), schema.clone());
+    fresh.pin_snapshot_state();
+    let snap2 = fresh.snapshot_clone(rows);
+    assert!(
+        snap2
+            .decoded_for_index(target)
+            .expect("good column")
+            .is_some(),
+        "corrupt sibling must not break the good column"
+    );
+    assert!(
+        matches!(
+            snap2.decoded_for_index(victim),
+            Err(Error::CorruptColumnFile(_))
+        ),
+        "corrupt column must error loudly when touched"
+    );
+}
+
+/// R1 for listings: a fully-encoded generation (no raw column
+/// files at all) must still report rows present, and a segment
+/// merge must refuse to touch it loudly.
+#[test]
+fn compressed_has_rows_and_segment_merge_fence() {
+    let _serial = crate::compression::compress_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("trades");
+    fs::create_dir_all(&root).expect("mkdir");
+    let rows = 2_000usize;
+    for (name, width) in [("ts", 8usize), ("sym", 4), ("px", 8)] {
+        let mut bytes = Vec::with_capacity(rows * width);
+        for i in 0..rows as u128 {
+            let v = if name == "px" {
+                100.0f64.to_le_bytes().to_vec()
+            } else {
+                i.to_le_bytes()[..width].to_vec()
+            };
+            bytes.extend_from_slice(&v);
+        }
+        fs::write(root.join(name), bytes).expect("write col");
+    }
+    fs::write(root.join(".closed"), b"").expect("closed marker");
+    let schema = schema();
+    let suite = crate::compress::SuiteConfig {
+        min_bytes: 16,
+        ..crate::compress::DEFAULT_SUITE
+    };
+    crate::compression::compress_partition_dir(
+        &root,
+        &schema,
+        &crate::compression::CompressOptions {
+            suite,
+            require_closed: true,
+            publish_lock: None,
+            expected_codec_crc: None,
+        },
+    )
+    .expect("compress");
+
+    let storage = resolve_storage_dir(&root);
+    let plan = CompressionPlan::load(&storage, &schema)
+        .expect("load plan")
+        .expect("compressed plan");
+    for (idx, def) in schema.iter().enumerate() {
+        assert!(
+            plan.is_encoded(idx),
+            "fixture column {} must be encoded (no raw file)",
+            def.name
+        );
+        assert!(
+            !storage.join(&def.name).exists(),
+            "encoded column {} must have no raw file",
+            def.name
+        );
+    }
+    assert!(
+        partition_dir_has_rows(&root),
+        "fully-encoded generation must report rows present"
+    );
+
+    let mut noop = || Ok(());
+    assert!(
+        matches!(
+            merge_segment_into_live(&root, &schema, 9, 0, rows as u64, false, &mut noop),
+            Err(Error::Unsupported(_))
+        ),
+        "segment merge into a compressed generation must refuse"
+    );
+    // The failed merge changed nothing.
+    let part = Partition::new(
+        root.clone(),
+        Date::new(2026, 12, 11).expect("date"),
+        "trades".to_string(),
+        schema,
+    );
+    assert_eq!(part.row_count().expect("rows after refused merge"), rows);
+}
+
+// -----------------------------------------------------------------
+// F3 (durability audit): `.checksums` sidecar.
+// -----------------------------------------------------------------
+
+/// Minimal raw partition dir (ts/sym/px × 2 rows) written by hand.
+fn write_raw_partition(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("mkdir");
+    std::fs::write(
+        dir.join("ts"),
+        [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+    )
+    .expect("ts file");
+    std::fs::write(
+        dir.join("sym"),
+        [0u32.to_le_bytes(), 1u32.to_le_bytes()].concat(),
+    )
+    .expect("sym file");
+    std::fs::write(
+        dir.join("px"),
+        [1.5f64.to_le_bytes(), 2.5f64.to_le_bytes()].concat(),
+    )
+    .expect("px file");
+    dir.to_path_buf()
+}
+
+fn flip_file_byte(path: &Path, offset: u64) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open");
+    f.seek(SeekFrom::Start(offset)).expect("seek");
+    let mut byte = [0u8; 1];
+    f.read_exact(&mut byte).expect("read byte");
+    f.seek(SeekFrom::Start(offset)).expect("seek back");
+    f.write_all(&[byte[0] ^ 0xFF]).expect("flip byte");
+}
+
+fn column_status<'a>(report: &'a PartitionChecksumReport, name: &str) -> &'a ColumnChecksumStatus {
+    &report
+        .columns
+        .iter()
+        .find(|(n, _)| n == name)
+        .expect("column in report")
+        .1
+}
+
+/// F3: a flipped byte in a checkpointed raw column file is
+/// detected by the sidecar — in the report, at the recovery
+/// gate, and through `recover_partition_dir`, which must
+/// refuse BEFORE truncating anything. Pre-F3 dirs (no sidecar)
+/// stay unverified and open exactly as before.
+#[test]
+fn checksums_sidecar_detects_checkpointed_bit_rot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+
+    // No sidecar yet: unverified, gate passes (pre-F3 directory).
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert_eq!(report.sidecar, ChecksumsSidecarState::Absent);
+    assert!(
+        report
+            .columns
+            .iter()
+            .all(|(_, s)| *s == ColumnChecksumStatus::Unverified),
+        "{report:?}"
+    );
+    verify_partition_checksums(&part, &schema).expect("absent sidecar verifies clean");
+
+    // Checkpoint: sidecar written, everything Ok.
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+    assert!(part.join(CHECKSUMS_FILE).exists());
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert_eq!(report.sidecar, ChecksumsSidecarState::Present);
+    assert!(
+        report
+            .columns
+            .iter()
+            .all(|(_, s)| *s == ColumnChecksumStatus::Ok),
+        "{report:?}"
+    );
+
+    // Bit rot in checkpointed px.
+    flip_file_byte(&part.join("px"), 0);
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(!report.is_clean(), "{report:?}");
+    assert!(matches!(
+        column_status(&report, "px"),
+        ColumnChecksumStatus::Mismatch { .. }
+    ));
+    let err = verify_partition_checksums(&part, &schema).expect_err("bit rot must refuse");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+        "{err:?}"
+    );
+
+    // Recovery refuses too, with px left byte-for-byte intact
+    // (verify runs before any truncation).
+    let err = recover_partition_dir(&part, &schema).expect_err("recovery must refuse");
+    assert!(matches!(&err, Error::CorruptColumnFile(_)), "{err:?}");
+    assert_eq!(
+        std::fs::metadata(part.join("px")).expect("px meta").len(),
+        16,
+        "verify must precede truncation"
+    );
+}
+
+/// Review-backup5 F3 regression: concurrent `.checksums`
+/// publishers (detached checkpoint worker vs synchronous
+/// apply-time syncs) must never steal each other's staging
+/// file. With the old single fixed `.checksums.tmp` name, a
+/// sibling's rename made the victim's rename fail with ENOENT
+/// — and when the victim was synchronous apply, it poisoned
+/// the node's apply state until restart. Hammer the writer
+/// from several threads released together; every call must
+/// succeed and the final sidecar must verify.
+#[test]
+fn checksums_concurrent_writers_never_steal_staging_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+
+    const THREADS: usize = 4;
+    const ITERS: usize = 200;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+    let mut handles = Vec::new();
+    for _ in 0..THREADS {
+        let part = part.clone();
+        let schema = schema.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..ITERS {
+                write_partition_checksums(&part, &schema)
+                    .expect("concurrent checksums write must not fail");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("writer thread panicked");
+    }
+    verify_partition_checksums(&part, &schema).expect("final sidecar verifies");
+    // No in-flight staging files may be left behind by
+    // successful writers.
+    let leftovers: Vec<_> = std::fs::read_dir(&part)
+        .expect("read_dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".checksums") && n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+}
+
+/// A generation publish superseding the storage directory
+/// (remove old generation, optionally recreate the name)
+/// while a sidecar write is between staging and rename must
+/// skip this partition, not fail with ENOENT: the synchronous
+/// apply-time checkpoint propagates that error out of apply
+/// and fail-stops the node. The stale sidecar must also never
+/// land in a recreated directory — it certifies the old
+/// generation's CRCs, and the publisher owns the new
+/// generation's sidecar.
+#[test]
+fn checksums_write_skips_storage_removed_mid_write() {
+    // Directory gone at rename time.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let victim = part.clone();
+    set_checksums_pause_hook(
+        part.clone(),
+        Box::new(move || {
+            std::fs::remove_dir_all(&victim).expect("publish removes old generation");
+        }),
+    );
+    write_partition_checksums(&part, &schema)
+        .expect("superseded storage mid-write must skip, not ENOENT");
+    assert!(!part.exists(), "writer must not recreate the directory");
+
+    // Directory removed and recreated (new generation under
+    // the same name) at rename time: skip, and publish
+    // nothing into the new directory.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let victim = part.clone();
+    set_checksums_pause_hook(
+        part.clone(),
+        Box::new(move || {
+            std::fs::remove_dir_all(&victim).expect("publish removes old generation");
+            std::fs::create_dir_all(&victim).expect("publish recreates generation");
+        }),
+    );
+    write_partition_checksums(&part, &schema)
+        .expect("recreated storage mid-write must skip, not ENOENT");
+    assert!(
+        part.is_dir(),
+        "recreated generation directory stays (publisher's)"
+    );
+    assert!(
+        !part.join(CHECKSUMS_FILE).exists(),
+        "stale sidecar must not be published into the new generation"
+    );
+}
+
+/// F3 edges: appends past the recorded length verify by prefix
+/// CRC; a file shortened after the sidecar (truncate) is
+/// skipped; a malformed sidecar is hard corruption.
+#[test]
+fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+
+    // Uncheckpointed tail: third px row appended after the
+    // checkpoint. Recorded prefix still matches.
+    OpenOptions::new()
+        .append(true)
+        .open(part.join("px"))
+        .expect("px open")
+        .write_all(&3.5f64.to_le_bytes())
+        .expect("append px row");
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        matches!(
+            column_status(&report, "px"),
+            ColumnChecksumStatus::OkPrefix {
+                recorded_len: 16,
+                extra_bytes: 8
+            }
+        ),
+        "{report:?}"
+    );
+    verify_partition_checksums(&part, &schema).expect("prefix-verified passes");
+
+    // Truncate below the recorded length (rollback / F4 heal /
+    // reconciliation): stale sidecar, skipped until the next
+    // checkpoint rewrites it.
+    let f = OpenOptions::new()
+        .write(true)
+        .open(part.join("px"))
+        .expect("px open");
+    f.set_len(8).expect("truncate px");
+    drop(f);
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        matches!(
+            column_status(&report, "px"),
+            ColumnChecksumStatus::ShorterThanRecorded {
+                recorded_len: 16,
+                actual_len: 8
+            }
+        ),
+        "{report:?}"
+    );
+    verify_partition_checksums(&part, &schema).expect("shorter-than-recorded skipped");
+
+    // Malformed sidecar: hard corruption, loud refusal.
+    std::fs::write(part.join(CHECKSUMS_FILE), b"garbage\n").expect("corrupt sidecar");
+    let err = verify_partition_checksums(&part, &schema).expect_err("corrupt sidecar must refuse");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
+        "{err:?}"
+    );
+}
+
+/// #382: the in-memory pre-sync watermark covers exactly the
+/// sync it recorded; a shrink invalidates it, a failed pre-sync
+/// never advances it (the previous entry, if any, is untouched),
+/// and an empty registry (fresh process / follower) covers
+/// nothing.
+#[test]
+fn presync_watermark_covers_and_fault_never_advances_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("t");
+    let part = write_raw_partition(&root);
+    let schema = schema();
+    let layout = LayoutDesc::default();
+    // 2 rows in write_raw_partition.
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 2),
+        "no entry yet: not covered"
+    );
+    presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+    assert!(
+        live_partition_covered(&part, &schema, "-", &layout, 2),
+        "recorded sync covers its apply"
+    );
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 3),
+        "different row count is not covered"
+    );
+    // Failed pre-sync (fault armed) for a different row count
+    // must not advance/replace the recorded watermark.
+    set_deferred_sync_fault(true);
+    let err = presync_live_partition(&part, &schema, "-", &layout, 3);
+    set_deferred_sync_fault(false);
+    assert!(err.is_err(), "fault-armed presync must fail: {err:?}");
+    assert!(
+        live_partition_covered(&part, &schema, "-", &layout, 2),
+        "failed presync leaves the previous watermark intact"
+    );
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 3),
+        "failed presync must not advance the watermark to rows=3"
+    );
+    // A shrink below the recorded lengths invalidates coverage.
+    let f = OpenOptions::new()
+        .write(true)
+        .open(part.join("px"))
+        .expect("px open");
+    f.set_len(8).expect("truncate px");
+    drop(f);
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 2),
+        "shrunk column file is not covered"
+    );
+}
+
+/// #434 reviewer case 2 through the product path: an in-place
+/// segment merge (`merge_segment_into_live` with
+/// `sync_live=false`, the standalone deferred-sync shape)
+/// rewrites covered bytes at identical file lengths. The
+/// pre-fix length-only watermark still reported covered; the
+/// merge's writer-epoch bump must invalidate it. (A raw pwrite
+/// bypassing every product function is outside the writer
+/// model — all product writers hold the writer guard.)
+#[test]
+fn presync_watermark_invalidated_by_segment_merge_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("t");
+    let part = write_raw_partition(&root);
+    let schema = schema();
+    let layout = LayoutDesc::default();
+    presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+    assert!(
+        live_partition_covered(&part, &schema, "-", &layout, 2),
+        "recorded sync covers its apply"
+    );
+    // Segment txid 9: one replacement row (values differ from
+    // the live row 1), merged in place at start_row=1 with NO
+    // live sync — exactly the deferred-sync standalone shape.
+    std::fs::write(part.join(".seg-9--ts"), 99i64.to_le_bytes()).expect("seg ts");
+    std::fs::write(part.join(".seg-9--sym"), 7u32.to_le_bytes()).expect("seg sym");
+    std::fs::write(part.join(".seg-9--px"), 9.5f64.to_le_bytes()).expect("seg px");
+    let mut noop = || Ok(());
+    merge_segment_into_live(&part, &schema, 9, 1, 1, false, &mut noop).expect("merge");
+    // Sanity: the rewrite really landed at identical lengths.
+    let px = std::fs::read(part.join("px")).expect("read px in");
+    assert_eq!(px.len(), 16, "in-place merge keeps lengths");
+    assert_eq!(&px[8..16], &9.5f64.to_le_bytes(), "row 1 rewritten");
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 2),
+        "#434 case 2: in-place rewritten bytes must not be covered \
+             by the pre-merge watermark"
+    );
+}
+
+/// #434 reviewer case 3 through the product cut: presync,
+/// then `truncate_partition_tail` (the by-path rollback cut)
+/// below the recorded lengths, then an extend-only regrow —
+/// the INSERT append shape — back to exactly the recorded
+/// lengths, still unsynced. The pre-fix length-only watermark
+/// reported covered again; the cut's writer-epoch bump must
+/// keep it invalidated. The `Table` twin of this cut (the
+/// replicated TxCommit rollback in `sql/tx.rs`) is pinned in
+/// table.rs (`presync_watermark_invalidated_by_rollback_truncate_and_append`).
+#[test]
+fn presync_watermark_invalidated_by_truncate_and_regrow_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("t");
+    let part = write_raw_partition(&root);
+    let schema = schema();
+    let layout = LayoutDesc::default();
+    presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+    assert!(
+        live_partition_covered(&part, &schema, "-", &layout, 2),
+        "recorded sync covers its apply"
+    );
+    let kept = truncate_partition_tail(&part, &schema, 1).expect("rollback cut");
+    assert_eq!(kept, 1, "cut to one row");
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 2),
+        "shrunk below recorded lengths: not covered"
+    );
+    // Extend-only regrow to the original lengths (new values,
+    // no fsync) — the shape a later INSERT append produces.
+    for (name, bytes) in [
+        ("ts", 99i64.to_le_bytes().to_vec()),
+        ("sym", 7u32.to_le_bytes().to_vec()),
+        ("px", 9.5f64.to_le_bytes().to_vec()),
+    ] {
+        OpenOptions::new()
+            .append(true)
+            .open(part.join(name))
+            .expect("regrow open")
+            .write_all(&bytes)
+            .expect("regrow append");
+    }
+    assert!(
+        !live_partition_covered(&part, &schema, "-", &layout, 2),
+        "#434 case 3: truncate-then-regrow to the recorded lengths \
+             must not resurrect coverage"
+    );
+}
+
+/// #382 (sidecar alone, no manifest involved): a certified byte
+/// flipped before or after the pre-sync must make the apply-time
+/// sync refuse even though the watermark covers it (main's #388
+/// verify-before-re-certify). The sidecar stays byte-identical;
+/// restoring the byte lets a retry certify cleanly.
+#[test]
+fn presynced_apply_refuses_flipped_certified_byte_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("t");
+    let part = write_raw_partition(&root);
+    let schema = schema();
+    let layout = LayoutDesc::default();
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read seed sidecar");
+    for flip_before_presync in [true, false] {
+        if flip_before_presync {
+            flip_file_byte(&part.join("px"), 0);
+        }
+        presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+        if !flip_before_presync {
+            flip_file_byte(&part.join("px"), 0);
+        }
+        assert!(
+            live_partition_covered(&part, &schema, "-", &layout, 2),
+            "the refusal must not depend on losing coverage"
+        );
+        let err = sync_live_partition_presynced(&part, &schema, "-", &layout, 2)
+            .expect_err("apply must refuse over a flipped certified byte");
+        assert!(
+            matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+            "refusal must be the #388 prefix-CRC mismatch, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after"),
+            sidecar_before,
+            "refused apply leaves the sidecar untouched"
+        );
+        flip_file_byte(&part.join("px"), 0);
+        sync_live_partition_presynced(&part, &schema, "-", &layout, 2).expect("clean retry");
+    }
+}
+
+/// #388: a checkpoint must NOT re-certify already-certified
+/// bytes that no longer match the recorded CRC. Flipping one
+/// byte in a checkpointed column, then running any checkpoint
+/// path (`write_partition_checksums`, the strict
+/// `write_all_partition_checksums` behind
+/// `checkpoint_applied`, `sync_live_partition` on the
+/// standalone commit path), must refuse and leave the old
+/// sidecar untouched so verify/recovery/backup still fail.
+#[test]
+fn checkpoint_refuses_to_recertify_flipped_prefix_byte() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("t");
+    let part = write_raw_partition(&root);
+    let schema = schema();
+    crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema file");
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read seed sidecar");
+
+    flip_file_byte(&part.join("px"), 0);
+
+    // N=3 checkpoint paths, same refusal reason on each.
+    let err = write_partition_checksums(&part, &schema)
+        .expect_err("checkpoint must refuse corrupted prefix (#388)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch") && m.contains("px")),
+        "{err:?}"
+    );
+    let err =
+        write_all_partition_checksums(dir.path()).expect_err("strict write_all (#388) must refuse");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+        "{err:?}"
+    );
+    let err =
+        sync_live_partition(&part, &schema).expect_err("standalone sync_live (#388) must refuse");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+        "{err:?}"
+    );
+    // Best-effort (detached periodic) writes nothing for the
+    // corrupt partition instead of blessing it.
+    let written = write_all_partition_checksums_best_effort(dir.path());
+    assert_eq!(
+        written, 0,
+        "best-effort checkpoint must skip corrupt partition"
+    );
+
+    assert_eq!(
+        std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after refused checkpoints"),
+        sidecar_before,
+        "refused checkpoints must leave the old sidecar untouched"
+    );
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        matches!(
+            column_status(&report, "px"),
+            ColumnChecksumStatus::Mismatch { .. }
+        ),
+        "verify must still report the corruption: {report:?}"
+    );
+
+    // Appending a fresh row must not launder the flipped
+    // prefix into a new certification either.
+    OpenOptions::new()
+        .append(true)
+        .open(part.join("px"))
+        .expect("px open")
+        .write_all(&3.5f64.to_le_bytes())
+        .expect("append px row");
+    let err = write_partition_checksums(&part, &schema)
+        .expect_err("appended tail must not launder flipped prefix (#388)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch")),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+        sidecar_before,
+        "still untouched after append+checkpoint attempt"
+    );
+    eprintln!(
+        "checkpoint_refuses_to_recertify_flipped_prefix_byte: N=4 checkpoint attempts refused"
+    );
+}
+
+/// #388: the same refusal for a flipped byte in a variable
+/// blob (`<col>~var`, text-var storage), which the sidecar
+/// covers alongside the offsets column file.
+#[test]
+fn checkpoint_refuses_to_recertify_flipped_var_blob_byte() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("t");
+    std::fs::create_dir_all(&part).expect("mkdir");
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    assert!(schema[1].is_text_var_column());
+    let mut blob: Vec<u8> = Vec::new();
+    crate::types::text_var_encode(Some("aa"), &mut blob);
+    crate::types::text_var_encode(Some("bb"), &mut blob);
+    let offsets: Vec<u8> = [0u64, 3, 6].iter().flat_map(|o| o.to_le_bytes()).collect();
+    std::fs::write(
+        part.join("ts"),
+        [1i64.to_le_bytes(), 2i64.to_le_bytes()].concat(),
+    )
+    .expect("ts file");
+    std::fs::write(part.join("txt"), &offsets).expect("offsets file");
+    std::fs::write(part.join("txt~var"), &blob).expect("blob file");
+
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar");
+    assert!(
+        String::from_utf8_lossy(&sidecar_before).contains("txt~var"),
+        "sidecar must cover the var blob"
+    );
+
+    flip_file_byte(&part.join("txt~var"), 1);
+    let err = write_partition_checksums(&part, &schema)
+        .expect_err("checkpoint must refuse flipped var blob (#388)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("checksum mismatch") && m.contains("txt~var")),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar after"),
+        sidecar_before,
+        "var-blob refusal must leave the old sidecar untouched"
+    );
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        matches!(
+            column_status(&report, "txt~var"),
+            ColumnChecksumStatus::Mismatch { .. }
+        ),
+        "{report:?}"
+    );
+    eprintln!("checkpoint_refuses_to_recertify_flipped_var_blob_byte: N=1 case refused");
+}
+
+/// #388: malformed sidecars, shrink below the recorded
+/// length, and a recorded file gone missing must also refuse
+/// re-certification (the old sidecar stays byte-for-byte, so
+/// the damage remains visible to verify/backup). Engine
+/// truncations are not affected: they rewrite the sidecar
+/// themselves (see `engine_truncation_rewrites_sidecar`).
+#[test]
+fn checkpoint_refuses_malformed_sidecar_shrink_and_missing() {
+    // Malformed existing sidecar.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("t"));
+    let schema = schema();
+    std::fs::write(part.join(CHECKSUMS_FILE), b"garbage\n").expect("corrupt sidecar");
+    let err = write_partition_checksums(&part, &schema)
+        .expect_err("malformed sidecar must refuse re-certify (#388)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+        b"garbage\n",
+        "malformed sidecar must not be overwritten by a checkpoint"
+    );
+
+    // Shrink below the recorded length.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("t"));
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar");
+    let f = OpenOptions::new()
+        .write(true)
+        .open(part.join("px"))
+        .expect("px open");
+    f.set_len(8).expect("truncate px");
+    drop(f);
+    let err = write_partition_checksums(&part, &schema)
+        .expect_err("shrunk certified file must refuse re-certify (#388)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("shorter than recorded")),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+        sidecar_before
+    );
+
+    // Recorded file missing.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("t"));
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let sidecar_before = std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar");
+    std::fs::remove_file(part.join("px")).expect("remove px");
+    let err = write_partition_checksums(&part, &schema)
+        .expect_err("missing recorded file must refuse re-certify (#388)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("missing")),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read(part.join(CHECKSUMS_FILE)).expect("read sidecar"),
+        sidecar_before
+    );
+    eprintln!("checkpoint_refuses_malformed_sidecar_shrink_and_missing: N=3 cases refused");
+}
+
+/// #388 happy paths (must keep working): append growth past
+/// the recorded prefix certifies the extension; an engine
+/// rollback cut (`truncate_partition_tail`) rewrites the
+/// sidecar itself so the next checkpoint verifies clean; a
+/// recovery truncation (torn append) likewise leaves a
+/// sidecar the next checkpoint accepts.
+#[test]
+fn checkpoint_certifies_append_growth_and_engine_cuts() {
+    // Append growth.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("t"));
+    let schema = schema();
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    OpenOptions::new()
+        .append(true)
+        .open(part.join("px"))
+        .expect("px open")
+        .write_all(&3.5f64.to_le_bytes())
+        .expect("append px row");
+    write_partition_checksums(&part, &schema)
+        .expect("append growth over a verified prefix must certify (#388)");
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        matches!(column_status(&report, "px"), ColumnChecksumStatus::Ok),
+        "extended sidecar must cover the full file: {report:?}"
+    );
+
+    // Engine rollback cut rewrites the sidecar (trusted).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("t"));
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    let kept = truncate_partition_tail(&part, &schema, 1).expect("engine cut");
+    assert_eq!(kept, 1);
+    write_partition_checksums(&part, &schema)
+        .expect("checkpoint after an engine cut must succeed (#388)");
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        report
+            .columns
+            .iter()
+            .all(|(_, s)| *s == ColumnChecksumStatus::Ok),
+        "post-cut sidecar must verify Ok: {report:?}"
+    );
+
+    // Recovery truncation of a torn append.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("t"));
+    write_partition_checksums(&part, &schema).expect("seed sidecar");
+    OpenOptions::new()
+        .append(true)
+        .open(part.join("px"))
+        .expect("px open")
+        .write_all(&[0xEEu8; 5])
+        .expect("append torn bytes");
+    recover_partition_dir(&part, &schema).expect("recover torn append");
+    write_partition_checksums(&part, &schema)
+        .expect("checkpoint after recovery truncation must succeed (#388)");
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        report.is_clean(),
+        "post-recovery sidecar must verify clean: {report:?}"
+    );
+    eprintln!("checkpoint_certifies_append_growth_and_engine_cuts: N=3 happy paths");
+}
+
+/// Perf-fix guard: CRC-ing a recorded prefix longer than the
+/// file (shrank underfoot — rollback racing the DETACHED
+/// checkpoint's sidecar sweep) must error, never return a CRC
+/// over fewer bytes than the recorded length claims.
+#[test]
+fn crc32c_of_prefix_errors_on_short_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("px");
+    std::fs::write(&path, b"12345678").expect("col");
+    let crc = crc32c_of_prefix(&path, 8).expect("exact length");
+    assert_eq!(crc, crc32c_fast(b"12345678"));
+    let err = crc32c_of_prefix(&path, 16).expect_err("short file must error");
+    assert!(
+        err.to_string().contains("shrank"),
+        "expected shrink error, got {err}"
+    );
+}
+
+/// F3: `verify_data_dir` (admin verify-data) walks a data root,
+/// reports the rotten partition, and modifies nothing.
+#[test]
+fn verify_data_dir_reports_bit_rot_without_modifying() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let part = write_raw_partition(&root.join("2026.12.11").join("t"));
+    crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema file");
+    write_partition_checksums(&part, &schema()).expect("write sidecar");
+    flip_file_byte(&part.join("ts"), 0);
+
+    let reports = verify_data_dir(&root).expect("walk");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, part);
+    assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+    assert!(matches!(
+        column_status(&reports[0].1, "ts"),
+        ColumnChecksumStatus::Mismatch { .. }
+    ));
+    assert_eq!(
+        std::fs::metadata(part.join("ts")).expect("ts meta").len(),
+        16,
+        "verify-data is read-only"
+    );
+}
+
+/// F-R1: missing raw column files must be reported as
+/// `missing-file` even when no sidecar entry exists (an interrupted
+/// DROP left `.schema` alone), and `is_clean` must be false. A
+/// compressed generation legitimately omits encoded raw files.
+#[test]
+fn verify_reports_missing_raw_column_without_sidecar_and_skips_compressed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+    std::fs::remove_file(part.join("px")).expect("remove px");
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert_eq!(report.sidecar, ChecksumsSidecarState::Absent);
+    assert_eq!(
+        column_status(&report, "px"),
+        &ColumnChecksumStatus::MissingFile { recorded_len: 0 }
+    );
+    assert!(!report.is_clean(), "{report:?}");
+    // Recovery gate semantics are unchanged (corruption() only):
+    assert!(report.corruption().is_none(), "{report:?}");
+    verify_partition_checksums(&part, &schema).expect("gate unaffected");
+
+    // With a sidecar that recorded bytes for the deleted file:
+    std::fs::write(
+        part.join("px"),
+        [1.5f64.to_le_bytes(), 2.5f64.to_le_bytes()].concat(),
+    )
+    .expect("restore px");
+    write_partition_checksums(&part, &schema).expect("sidecar");
+    std::fs::remove_file(part.join("px")).expect("remove px again");
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(matches!(
+        column_status(&report, "px"),
+        ColumnChecksumStatus::MissingFile { recorded_len: 16 }
+    ));
+    assert!(!report.is_clean(), "{report:?}");
+
+    // Compressed generation marker: no raw column files is expected,
+    // so absence is NOT reported as missing-file.
+    let comp = dir.path().join("2026.12.12").join("ct");
+    std::fs::create_dir_all(&comp).expect("mkdir comp");
+    std::fs::write(
+        comp.join(crate::compress::MANIFEST_FILE_NAME),
+        b"manifest-placeholder",
+    )
+    .expect("manifest");
+    let report = verify_partition_checksums_report(&comp, &schema).expect("report");
+    assert!(
+        report
+            .columns
+            .iter()
+            .all(|(_, s)| matches!(s, ColumnChecksumStatus::Unverified)),
+        "compressed generation must not flag absent raw files: {report:?}"
+    );
+    assert!(report.is_clean(), "{report:?}");
+}
+
+fn write_repl_state(root: &Path, applied: u64, synced: u64) {
+    std::fs::write(
+            root.join(".repl_state"),
+            format!("mode=manual\nrole=leader\nterm=1\nnode_id=t\napplied_seq={applied}\nsynced_seq={synced}\n"),
+        )
+        .expect("repl state");
+    // Dictionary covering `write_raw_partition`'s symbol ids 0..2
+    // (writer-written so it carries the v3 per-entry CRCs, #390).
+    {
+        let mut dict = crate::symbol::SymbolDictionary::open(root).expect("dict open");
+        dict.intern("A").expect("intern A");
+        dict.intern("B").expect("intern B");
+        dict.flush().expect("flush");
+    }
+}
+
+fn write_wal_frames(root: &Path, records: &[crate::repl::LogRecord]) {
+    let wal_dir = root.join("wal");
+    std::fs::create_dir_all(&wal_dir).expect("wal dir");
+    let mut bytes = Vec::new();
+    for rec in records {
+        bytes.extend_from_slice(&crate::repl::log::encode_frame_bytes(rec).expect("encode frame"));
+    }
+    std::fs::write(wal_dir.join("00000000000000000001.seg"), bytes).expect("wal segment");
+    // #405 step 2: a hand-built segment dir carries its BASE
+    // header (genesis base 0) like every Wal::open-created dir.
+    crate::repl::log::write_live_base_header(&wal_dir, 0, 0, 0).expect("wal base header");
+}
+
+fn create_rec(seq: u64, table: &str) -> crate::repl::LogRecord {
+    crate::repl::LogRecord::new(
+        seq,
+        1,
+        crate::repl::RecordKind::CreateTable {
+            name: table.to_string(),
+            schema: schema(),
+            cluster_by: None,
+            primary_key: Vec::new(),
+        },
+    )
+}
+
+fn append_rec(seq: u64, table: &str, start_row: u64) -> crate::repl::LogRecord {
+    crate::repl::LogRecord::new(
+        seq,
+        1,
+        crate::repl::RecordKind::Append {
+            table: table.to_string(),
+            date: Date::new(1970, 1, 1).expect("date"),
+            start_row,
+            columns: vec![
+                crate::types::ColumnData::Timestamp(vec![1]),
+                crate::types::ColumnData::SymbolStr(vec![Some("A".to_string())]),
+                crate::types::ColumnData::Float(vec![1.0]),
+            ],
+        },
+    )
+}
+
+/// F-R1: `verify_data_dir` flags a raw partition whose physical rows
+/// are BEHIND a WAL Append's `start_row` (the exact startup LogGap
+/// shape), even when its sidecar column files themselves verify Ok.
+/// Rewrites that can legitimately reduce rows (e.g. seal) suppress
+/// the cross-check.
+#[test]
+fn verify_data_dir_flags_partition_behind_wal_append() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let part = root.join("1970.01.01").join("t");
+    std::fs::create_dir_all(&part).expect("mkdir");
+    write_raw_partition(&part); // 2 physical rows
+    crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+    write_partition_checksums(&part, &schema()).expect("sidecar");
+    write_repl_state(&root, 1, 1);
+    // seq1 CreateTable, seq2 Append start_row=5 (> 2 physical rows).
+    write_wal_frames(&root, &[create_rec(1, "t"), append_rec(2, "t", 5)]);
+
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0].1;
+    assert!(
+        report
+            .columns
+            .iter()
+            .all(|(_, s)| *s == ColumnChecksumStatus::Ok),
+        "column sidecars are healthy: {report:?}"
+    );
+    assert_eq!(report.wal_issues.len(), 1, "{report:?}");
+    assert!(
+        report.wal_issues[0].contains("start_row=5")
+            && report.wal_issues[0].contains("ahead of physical rows=2"),
+        "{report:?}"
+    );
+    assert!(!report.is_clean(), "{report:?}");
+
+    // A rewrite record (SealPartition) makes row-count reduction
+    // legitimate: the cross-check is skipped (no false positive).
+    let root2 = dir.path().join("db2");
+    let part2 = root2.join("1970.01.01").join("t");
+    std::fs::create_dir_all(&part2).expect("mkdir");
+    write_raw_partition(&part2);
+    crate::types::write_schema_file(&part2.join(".schema"), &schema()).expect("schema");
+    write_partition_checksums(&part2, &schema()).expect("sidecar");
+    write_repl_state(&root2, 2, 2);
+    let seal = crate::repl::LogRecord::new(
+        2,
+        1,
+        crate::repl::RecordKind::SealPartition {
+            table: "t".to_string(),
+            date: Date::new(1970, 1, 1).expect("date"),
+            target_rows: None,
+            expected_epoch: None,
+        },
+    );
+    write_wal_frames(&root2, &[create_rec(1, "t"), seal, append_rec(3, "t", 5)]);
+    let reports = verify_data_dir(&root2).expect("verify");
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].1.wal_issues.is_empty(),
+        "sealed/rewritten partition must not be flagged: {:?}",
+        reports[0].1
+    );
+    assert!(reports[0].1.is_clean(), "{:?}", reports[0].1);
+}
+
+/// Issue #363: DROP TABLE + CREATE TABLE of the same name. WAL
+/// appends of the dropped incarnation (start_row counted against
+/// the OLD partition) must not be judged against the new
+/// incarnation's physical files. The new incarnation's own
+/// appends still are: truncating a column file of the live
+/// partition must still fail verification (negative control).
+#[test]
+fn verify_data_dir_ignores_dropped_incarnation_appends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let part = root.join("1970.01.01").join("t");
+    std::fs::create_dir_all(&part).expect("mkdir");
+    write_raw_partition(&part); // 2 physical rows (new incarnation)
+    crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+    write_partition_checksums(&part, &schema()).expect("sidecar");
+    write_repl_state(&root, 6, 6);
+    let drop_rec = crate::repl::LogRecord::new(
+        4,
+        1,
+        crate::repl::RecordKind::DropTable {
+            name: "t".to_string(),
+        },
+    );
+    // Old incarnation: create@1, appends start_row 5 and 19.
+    // Drop@4, recreate@5, new append start_row=0 (within 2 rows).
+    write_wal_frames(
+        &root,
+        &[
+            create_rec(1, "t"),
+            append_rec(2, "t", 5),
+            append_rec(3, "t", 19),
+            drop_rec,
+            create_rec(5, "t"),
+            append_rec(6, "t", 0),
+        ],
+    );
+
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0].1;
+    assert!(
+        report.wal_issues.is_empty(),
+        "dropped-incarnation appends must not be judged against the new \
+             partition: {:?}",
+        report.wal_issues
+    );
+    assert!(report.is_clean(), "{report:?}");
+
+    // Negative control: real damage to the CURRENT incarnation is
+    // still caught — truncate one row from the px column file.
+    let px_path = part.join("px");
+    let len = std::fs::metadata(&px_path).expect("px meta").len();
+    let f = OpenOptions::new()
+        .write(true)
+        .open(&px_path)
+        .expect("open px");
+    f.set_len(len - 8).expect("truncate px by one row");
+    drop(f);
+    let reports = verify_data_dir(&root).expect("verify after truncate");
+    let report = &reports[0].1;
+    assert!(
+        !report.is_clean(),
+        "truncated current-incarnation column must still fail: {report:?}"
+    );
+    assert!(
+        !report.length_issues.is_empty()
+            || report
+                .columns
+                .iter()
+                .any(|(_, s)| { matches!(s, ColumnChecksumStatus::ShorterThanRecorded { .. }) }),
+        "expected a length/short-file finding after truncation: {report:?}"
+    );
+}
+
+/// F3 (round 2): the startup heal's provenance marker makes
+/// `verify_data_dir` skip WAL appends ABOVE the heal floor
+/// (their rows were deliberately cut), while the same shape
+/// WITHOUT a marker still fails, and appends at/below the
+/// floor are never masked by a marker.
+#[test]
+#[allow(clippy::type_complexity)]
+fn verify_data_dir_honours_heal_proof_marker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let build = |name: &str, applied: u64, marker: Option<&[(String, String, u64, u64, u64)]>| {
+        let root = dir.path().join(name);
+        let part = root.join("1970.01.01").join("t");
+        std::fs::create_dir_all(&part).expect("mkdir");
+        write_raw_partition(&part); // 2 physical rows
+        crate::types::write_schema_file(&part.join(".schema"), &schema()).expect("schema");
+        write_partition_checksums(&part, &schema()).expect("sidecar");
+        write_repl_state(&root, applied, applied);
+        write_wal_frames(&root, &[create_rec(1, "t"), append_rec(2, "t", 5)]);
+        if let Some(entries) = marker {
+            write_heal_proof(&root, entries).expect("heal marker");
+        }
+        root
+    };
+
+    // A: marker floor=1 (the watermark), append seq 2 above
+    // the floor -> skipped; report clean.
+    let root = build(
+        "dbA",
+        1,
+        Some(&[("t".to_string(), "1970.01.01".to_string(), 1, 2, 2)]),
+    );
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].1.wal_issues.is_empty() && reports[0].1.is_clean(),
+        "healed partition must verify clean: {:?}",
+        reports[0].1
+    );
+
+    // B (negative): identical shape, NO marker -> still flagged.
+    let root = build("dbB", 1, None);
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports[0].1.wal_issues.len(), 1, "{:?}", reports[0].1);
+    assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+    // C: marker floor=5 covers the append's seq (2) -> the
+    // marker does NOT mask at/below-floor corruption.
+    let root = build(
+        "dbC",
+        5,
+        Some(&[("t".to_string(), "1970.01.01".to_string(), 5, 2, 5)]),
+    );
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports[0].1.wal_issues.len(), 1, "{:?}", reports[0].1);
+    assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+    // E (round 3, marker expiry by applied): the SM has since
+    // applied past the append (applied=2 >= seq 2) — its rows
+    // must have landed, so the marker no longer exempts it
+    // even though the partition still sits at proven_end.
+    // This is the post-convergence tamper shape: full check.
+    let root = build(
+        "dbE",
+        2,
+        Some(&[("t".to_string(), "1970.01.01".to_string(), 1, 2, 2)]),
+    );
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports[0].1.wal_issues.len(), 1, "{:?}", reports[0].1);
+    assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+    // F (round 3, tamper right after heal): marker present,
+    // append still unapplied, but zeroing the columns moves
+    // the physical count off proven_end (2 -> 0), so the
+    // bounded exemption no longer applies and the WAL
+    // cross-check flags it (rc=1 shape, with marker present).
+    let root = build(
+        "dbF",
+        1,
+        Some(&[("t".to_string(), "1970.01.01".to_string(), 1, 2, 2)]),
+    );
+    let part = root.join("1970.01.01").join("t");
+    for col in ["ts", "sym", "px"] {
+        std::fs::write(part.join(col), b"").expect("zero column");
+    }
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports[0].1.wal_issues.len(), 2, "{:?}", reports[0].1);
+    assert!(
+        reports[0]
+            .1
+            .wal_issues
+            .iter()
+            .any(|m| m.contains("heal-proven")),
+        "{:?}",
+        reports[0].1
+    );
+    assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+    // H (round 3, heal-proven floor): truncating ONE column
+    // by a row moves physical rows (min across columns) below
+    // proven_end -> flagged even though the append's
+    // start_row is also ahead; the heal-proven message must
+    // be present (the reviewer's truncate-16B tamper shape).
+    let root = build(
+        "dbH",
+        1,
+        Some(&[("t".to_string(), "1970.01.01".to_string(), 1, 2, 2)]),
+    );
+    let part = root.join("1970.01.01").join("t");
+    std::fs::write(part.join("ts"), [1i64.to_le_bytes()].concat()).expect("truncate one col");
+    let reports = verify_data_dir(&root).expect("verify");
+    assert!(
+        reports[0]
+            .1
+            .wal_issues
+            .iter()
+            .any(|m| m.contains("heal-proven")),
+        "rows below heal-proven end must flag: {:?}",
+        reports[0].1
+    );
+    assert!(!reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+    // G (round 3, expiry): clearing the partition's entry
+    // removes it (last entry -> marker file deleted), and the
+    // cross-check then applies in full again.
+    let root = build(
+        "dbG",
+        1,
+        Some(&[("t".to_string(), "1970.01.01".to_string(), 1, 2, 2)]),
+    );
+    clear_heal_proof_partitions(&root, &[("t".to_string(), "1970.01.01".to_string())])
+        .expect("clear marker");
+    assert!(
+        !root.join("wal").join(HEAL_PROOF_FILE).exists(),
+        "last entry cleared -> marker file must be gone"
+    );
+    let reports = verify_data_dir(&root).expect("verify");
+    assert_eq!(reports[0].1.wal_issues.len(), 1, "{:?}", reports[0].1);
+
+    // D: marker merge keeps the highest floor per partition.
+    let root = build("dbD", 1, None);
+    write_heal_proof(
+        &root,
+        &[("t".to_string(), "1970.01.01".to_string(), 3, 2, 3)],
+    )
+    .expect("marker 1");
+    write_heal_proof(
+        &root,
+        &[("t".to_string(), "1970.01.01".to_string(), 7, 4, 7)],
+    )
+    .expect("marker 2");
+    let proof = read_heal_proof(&root);
+    assert_eq!(
+        proof.get(&("t".to_string(), "1970.01.01".to_string())),
+        Some(&(7, 4, 7)),
+        "highest floor must win: {proof:?}"
+    );
+}
+
+/// Offline length audit (issue #50): `verify_data_dir` must flag
+/// columns with unequal row counts and partial rows even with NO
+/// `.checksums` sidecar (an uncheckpointed/open partition), for
+/// every column kind incl. the variable-numeric offsets/blob pair.
+/// A healthy sidecar-less partition still passes and reports as
+/// unprotected (issue #65 wording) — the negative control.
+#[test]
+fn verify_data_dir_flags_unequal_and_partial_column_lengths() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let col = |name: &str, ty: ColumnType, typmod: i32| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod,
+    };
+    let schema = vec![
+        col("ts", ColumnType::Timestamp, -1),
+        col("sym", ColumnType::Symbol, -1),
+        col("px", ColumnType::Float, -1),
+        col("b", ColumnType::Bool, -1),
+        col("sh", ColumnType::Short, -1),
+        col("i", ColumnType::Int, -1),
+        col("u", ColumnType::Uuid, -1),
+        col(
+            "nfix",
+            ColumnType::Numeric,
+            crate::types::encode_numeric_typmod(20, 2),
+        ),
+        col("nvar", ColumnType::Numeric, -1),
+    ];
+    let part = dir.path().join("2026.12.11").join("t");
+    std::fs::create_dir_all(&part).expect("mkdir");
+    let rows = 3u64;
+    let mut orig: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let mut put = |name: &str, bytes: Vec<u8>| {
+        std::fs::write(part.join(name), &bytes).expect("write col");
+        orig.insert(name.to_string(), bytes);
+    };
+    put(
+        "ts",
+        (0..rows)
+            .flat_map(|r| (1000 + r as i64).to_le_bytes())
+            .collect(),
+    );
+    put(
+        "sym",
+        (0..rows).flat_map(|r| (r as u32).to_le_bytes()).collect(),
+    );
+    put(
+        "px",
+        (0..rows).flat_map(|r| (r as f64).to_le_bytes()).collect(),
+    );
+    put("b", vec![1, 0, 1]);
+    put(
+        "sh",
+        (0..rows).flat_map(|r| (r as i16).to_le_bytes()).collect(),
+    );
+    put(
+        "i",
+        (0..rows).flat_map(|r| (r as i32).to_le_bytes()).collect(),
+    );
+    put("u", vec![7u8; 16 * rows as usize]);
+    put("nfix", vec![3u8; 16 * rows as usize]);
+    // Variable pair: offsets [0,3,7,7], blob of 7 bytes (row 3 is
+    // an empty/NULL span, exactly like an all-NULL tail).
+    put(
+        "nvar",
+        [0u64, 3, 7, 7]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+    );
+    put("nvar~var", vec![1, 2, 3, 4, 5, 6, 7]);
+    crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema file");
+    // Root symbol dictionary covering ids 0..3 (metadata audit;
+    // writer-written v3 CRC format, #390).
+    {
+        let mut dict = crate::symbol::SymbolDictionary::open(dir.path()).expect("dict open");
+        for s in ["A", "B", "C"] {
+            dict.intern(s).expect("intern");
+        }
+        dict.flush().expect("flush");
+    }
+    let root = dir.path().to_path_buf();
+
+    let mut n = 0usize;
+    // Negative control: healthy, sidecar-less.
+    let reports = verify_data_dir(&root).expect("verify baseline");
+    n += 1;
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0].1;
+    assert!(
+        report.length_issues.is_empty(),
+        "healthy partition must have no length issues: {:?}",
+        report.length_issues
+    );
+    assert!(report.is_clean(), "healthy partition: {report:?}");
+    assert!(report.is_unprotected(), "no sidecar yet: {report:?}");
+
+    let widths: [(&str, usize); 8] = [
+        ("ts", 8),
+        ("sym", 4),
+        ("px", 8),
+        ("b", 1),
+        ("sh", 2),
+        ("i", 4),
+        ("u", 16),
+        ("nfix", 16),
+    ];
+    let check = |tag: &str, file: &str, bytes: Vec<u8>, needle: &str| {
+        std::fs::write(part.join(file), &bytes).expect("tamper");
+        let reports = verify_data_dir(&root).expect("verify tampered");
+        let report = &reports[0].1;
+        assert!(
+            !report.is_clean(),
+            "{tag}: tampered partition must not be clean: {report:?}"
+        );
+        assert!(
+            report
+                .length_issues
+                .iter()
+                .any(|issue| issue.contains(needle)),
+            "{tag}: expected length issue containing {needle:?}, got {:?}",
+            report.length_issues
+        );
+        std::fs::write(part.join(file), orig[file].clone()).expect("restore");
+    };
+    for (name, width) in widths {
+        let bytes = orig[name].clone();
+        check(
+            &format!("whole-row truncate {name}"),
+            name,
+            bytes[..bytes.len() - width].to_vec(),
+            "unequal row counts",
+        );
+        n += 1;
+        if width > 1 {
+            check(
+                &format!("partial-row truncate {name}"),
+                name,
+                bytes[..bytes.len() - 1].to_vec(),
+                "partial row",
+            );
+            n += 1;
+        }
+    }
+    // Extension is also unequal (a longer column, not just shorter).
+    let mut extended = orig["px"].clone();
+    extended.extend_from_slice(&9f64.to_le_bytes());
+    check("extend px by a row", "px", extended, "unequal row counts");
+    n += 1;
+    // Variable numeric: whole offset entry, partial entry, blob
+    // truncation, and a non-monotonic offsets rewrite.
+    let nvar = orig["nvar"].clone();
+    check(
+        "nvar offsets whole-entry truncate",
+        "nvar",
+        nvar[..nvar.len() - 8].to_vec(),
+        "unequal row counts",
+    );
+    n += 1;
+    check(
+        "nvar offsets partial-entry truncate",
+        "nvar",
+        nvar[..nvar.len() - 4].to_vec(),
+        "partial offset entry",
+    );
+    n += 1;
+    let blob = orig["nvar~var"].clone();
+    check(
+        "nvar blob truncate by 1",
+        "nvar~var",
+        blob[..blob.len() - 1].to_vec(),
+        "disagrees with final offset",
+    );
+    n += 1;
+    check(
+        "nvar offsets non-monotonic",
+        "nvar",
+        [0u64, 7, 3, 7]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+        "offsets decrease",
+    );
+    n += 1;
+
+    // Restored tree verifies clean again (N printed for the gate).
+    let reports = verify_data_dir(&root).expect("verify restored");
+    assert!(reports[0].1.is_clean(), "restored: {:?}", reports[0].1);
+    eprintln!("verify_data_dir length-audit cases examined: N={n}");
+    assert!(n >= 20, "expected at least 20 tamper cases, got {n}");
+}
+
+/// Offline length audit on a compressed generation (issue #50):
+/// the manifest declares the row count; truncating a raw sibling
+/// or an encoded `.cz` container, flipping a payload byte, or
+/// damaging the manifest itself must all be flagged. The healthy
+/// compressed partition passes and is NOT unprotected (container
+/// CRCs are its checksum protection).
+#[test]
+fn verify_data_dir_flags_compressed_length_and_crc_damage() {
+    let _serial = crate::compression::compress_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.11").join("ct");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let schema = all_types_schema();
+    for (name, bytes) in &all_types_values() {
+        std::fs::write(root.join(name), bytes).expect("write col");
+    }
+    std::fs::write(root.join(".closed"), b"").expect("closed marker");
+    crate::types::write_schema_file(&root.join(".schema"), &schema).expect("schema file");
+    let suite = crate::compress::SuiteConfig {
+        min_bytes: 1024,
+        ..crate::compress::DEFAULT_SUITE
+    };
+    crate::compression::compress_partition_dir(
+        &root,
+        &schema,
+        &crate::compression::CompressOptions {
+            suite,
+            require_closed: true,
+            publish_lock: None,
+            expected_codec_crc: None,
+        },
+    )
+    .expect("compress");
+    let data_root = dir.path().to_path_buf();
+    // Root dictionary covering the fixture's ids 0..50 (metadata
+    // audit; writer-written v3 CRC format, #390).
+    {
+        let mut dict = crate::symbol::SymbolDictionary::open(&data_root).expect("dict open");
+        for i in 0..50 {
+            dict.intern(&format!("S{i}")).expect("intern");
+        }
+        dict.flush().expect("flush");
+    }
+    let storage = resolve_storage_dir(&root);
+
+    let mut n = 0usize;
+    let reports = verify_data_dir(&data_root).expect("verify healthy compressed");
+    n += 1;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0].1;
+    assert!(
+        report.length_issues.is_empty(),
+        "healthy compressed generation: {:?}",
+        report.length_issues
+    );
+    assert!(report.is_clean(), "{report:?}");
+    assert!(!report.is_unprotected(), "container CRCs protect it");
+
+    let tamper = |tag: &str, path: &Path, bytes: Vec<u8>, needle: &str| {
+        let orig_bytes = std::fs::read(path).expect("read victim");
+        std::fs::write(path, &bytes).expect("tamper");
+        let reports = verify_data_dir(&data_root).expect("verify tampered");
+        let report = &reports[0].1;
+        assert!(
+            !report.is_clean(),
+            "{tag}: tampered compressed partition must not be clean: {report:?}"
+        );
+        assert!(
+            report
+                .length_issues
+                .iter()
+                .any(|issue| issue.contains(needle)),
+            "{tag}: expected issue containing {needle:?}, got {:?}",
+            report.length_issues
+        );
+        std::fs::write(path, &orig_bytes).expect("restore");
+    };
+
+    // Encoded container: truncate by one byte, then flip a byte.
+    let cz = std::fs::read_dir(&storage)
+        .expect("storage list")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "cz"))
+        .expect("an encoded .cz container");
+    let cz_bytes = std::fs::read(&cz).expect("read cz");
+    tamper(
+        "cz truncate",
+        &cz,
+        cz_bytes[..cz_bytes.len() - 1].to_vec(),
+        "payload_len",
+    );
+    n += 1;
+    let mut flipped = cz_bytes.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 0xFF;
+    tamper("cz flip", &cz, flipped, "CRC mismatch");
+    n += 1;
+
+    // Manifest itself: a flipped digit breaks its header CRC.
+    let manifest = storage.join(crate::compress::MANIFEST_FILE_NAME);
+    let mut mbytes = std::fs::read(&manifest).expect("read manifest");
+    let pos = mbytes
+        .iter()
+        .position(|&b| b.is_ascii_digit())
+        .expect("digit in manifest");
+    mbytes[pos] = if mbytes[pos] == b'9' { b'0' } else { b'9' };
+    tamper(
+        "manifest flip",
+        &manifest,
+        mbytes,
+        "compression manifest invalid",
+    );
+    n += 1;
+
+    // A RAW sibling truncated by one byte (if the suite left one).
+    if let Some(raw) = std::fs::read_dir(&storage)
+        .expect("storage list")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && schema
+                    .iter()
+                    .any(|d| Some(d.name.as_str()) == p.file_name().and_then(|n| n.to_str()))
+                && p.metadata().is_ok_and(|m| m.len() > 1)
+        })
+    {
+        let raw_bytes = std::fs::read(&raw).expect("read raw");
+        tamper(
+            "raw sibling truncate",
+            &raw,
+            raw_bytes[..raw_bytes.len() - 1].to_vec(),
+            "manifest rows",
+        );
+        n += 1;
+    }
+
+    let reports = verify_data_dir(&data_root).expect("verify restored");
+    assert!(reports[0].1.is_clean(), "restored: {:?}", reports[0].1);
+    eprintln!("verify_data_dir compressed-audit cases examined: N={n}");
+    assert!(
+        n >= 4,
+        "expected at least 4 compressed tamper cases, got {n}"
+    );
+}
+
+/// Offline metadata audit: damage to `.attrs`, `.layout`,
+/// `sym.parted`, `<table>.cluster`, `.repl_state`, the `sym`
+/// dictionary, and the `.schema` `#table` header must be flagged
+/// (each is a shape the load paths refuse, silently misread, or
+/// silently repair away from the operator's knowledge), while a
+/// healthy sealed+clustered tree passes clean.
+/// Issue #390: a same-length flip inside a symbol-dictionary entry
+/// (still valid UTF-8) must be flagged by `verify_data_dir`, and a
+/// trailer-less `.attrs` must be flagged rather than accepted. On
+/// the base tree both shapes audit clean (the dictionary had no
+/// checksum at all; the trailer was optional).
+#[test]
+fn verify_data_dir_flags_flipped_sym_entry_and_trailerless_attrs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mk = |name: &str, ty: ColumnType| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod: -1,
+    };
+    let schema = vec![
+        mk("ts", ColumnType::Timestamp),
+        mk("sym", ColumnType::Symbol),
+        mk("px", ColumnType::Float),
+    ];
+    let part = root.join("2026.01.02").join("t");
+    std::fs::create_dir_all(&part).expect("mkdir");
+    let ts = [10i64, 20, 30, 40];
+    std::fs::write(
+        part.join("ts"),
+        ts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .expect("ts");
+    std::fs::write(
+        part.join("sym"),
+        [0u32, 1, 0, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("sym");
+    std::fs::write(
+        part.join("px"),
+        [1f64, 2f64, 3f64, 4f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("px");
+    crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema");
+    {
+        let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict open");
+        dict.intern("AAPL").expect("intern");
+        dict.intern("MSFT").expect("intern");
+        dict.flush().expect("flush");
+    }
+    let issues_of = |root: &Path| -> Vec<String> {
+        verify_data_dir(root)
+            .expect("verify")
+            .iter()
+            .flat_map(|(_, r)| {
+                r.meta_issues
+                    .iter()
+                    .cloned()
+                    .chain(r.wal_issues.iter().cloned())
+            })
+            .collect()
+    };
+    let healthy = issues_of(&root);
+    assert!(
+        healthy
+            .iter()
+            .all(|i| !i.contains("CRC") && !i.contains("checksum coverage")),
+        "healthy dictionary must not be flagged: {healthy:?}"
+    );
+    // Flip one payload byte (`AAPL` -> `@APL`, same length).
+    let mut bytes = std::fs::read(root.join("sym")).expect("read dict");
+    let at = bytes
+        .windows(4)
+        .position(|w| w == b"AAPL")
+        .expect("AAPL payload");
+    bytes[at] = b'@';
+    std::fs::write(root.join("sym"), &bytes).expect("write flipped dict");
+    let issues = issues_of(&root);
+    assert!(
+        issues.iter().any(|i| i.contains("CRC")),
+        "flipped dictionary entry must be CRC-flagged (N=1 flip): {issues:?}"
+    );
+    // Trailer-less `.attrs` (pre-CRC shape) is flagged.
+    {
+        let dict = crate::symbol::SymbolDictionary::open(&root);
+        assert!(dict.is_err(), "writer open refuses the flipped dictionary");
+    }
+    // Restore a CRC-valid dictionary via a fresh writer file.
+    let _ = std::fs::remove_file(root.join("sym"));
+    {
+        let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict reopen");
+        dict.intern("AAPL").expect("intern");
+        dict.intern("MSFT").expect("intern");
+        dict.flush().expect("flush");
+    }
+    std::fs::write(part.join(".attrs"), "sorted ts 1\n").expect("trailerless attrs");
+    let issues = issues_of(&root);
+    assert!(
+        issues.iter().any(|i| i.contains("no `#end` CRC trailer")),
+        "trailer-less .attrs must be flagged (N=1 file): {issues:?}"
+    );
+}
+
+#[test]
+fn verify_data_dir_flags_metadata_damage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mk = |name: &str, ty: ColumnType| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod: -1,
+    };
+    let schema = vec![
+        mk("ts", ColumnType::Timestamp),
+        mk("sym", ColumnType::Symbol),
+        mk("s2", ColumnType::Symbol),
+        mk("px", ColumnType::Float),
+    ];
+    let part = root.join("2026.01.02").join("t");
+    std::fs::create_dir_all(&part).expect("mkdir");
+    // Physical ts is NOT sorted (seal clusters by symbol first);
+    // sym ids are clustered [AAA AAA BBB CCC] = [0 0 1 2].
+    let ts = [10i64, 20, 15, 40];
+    let sym = [0u32, 0, 1, 2];
+    std::fs::write(
+        part.join("ts"),
+        ts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .expect("ts");
+    std::fs::write(
+        part.join("sym"),
+        sym.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .expect("sym");
+    std::fs::write(
+        part.join("s2"),
+        [0u32; 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("s2");
+    std::fs::write(
+        part.join("px"),
+        [1f64, 2f64, 3f64, 4f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("px");
+    crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema");
+    // Dictionary, cluster config, repl state. The dictionary is
+    // written through the writer open so it carries the v3
+    // per-entry CRCs (#390) — a legacy-format fixture would now
+    // audit-flag as unprotected.
+    let dict_orig = {
+        let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict open");
+        for s in ["AAA", "BBB", "CCC"] {
+            dict.intern(s).expect("intern");
+        }
+        dict.flush().expect("flush");
+        drop(dict);
+        std::fs::read(root.join("sym")).expect("read dict")
+    };
+    std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg");
+    // The `name_epoch` line (`74` = hex for "t") records t's
+    // identity in the epoch map: it is the offline redundancy the
+    // `#table` flip case below is caught against (#210 — the id
+    // follows the table identity, so a bare wrong id in an
+    // epoch-less single-partition tree is indistinguishable from
+    // a completed rename and is accepted there).
+    let repl_orig = format!(
+        "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\n\
+applied_seq=9\nsynced_seq=9\nseal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\n\
+leader=\nneeds_snapshot_seq=0\nneeds_snapshot_reason=\nlineage_id=abc123\n\
+name_epoch=74\t9\t{}\n",
+        crate::types::stable_table_id("t")
+    )
+    .into_bytes();
+    std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl state");
+    // .attrs: sorted ts = 0 (truthful), cluster sym.
+    let attrs_with = |sorted_ts: bool, cluster: Option<&str>| {
+        let mut flags = BTreeMap::new();
+        flags.insert("ts".to_string(), sorted_ts);
+        attributes::format_attrs_full(&flags, &BTreeMap::new(), cluster)
+    };
+    let attrs_orig = attrs_with(false, Some("sym"));
+    std::fs::write(part.join(".attrs"), &attrs_orig).expect("attrs");
+    // .parted + .layout describing the sealed body.
+    let offsets = vec![0u64, 2, 3, 4, 4];
+    let pi = PartedIndex::new(offsets.clone(), 4, 3).expect("parted");
+    pi.save(&part, "sym").expect("save parted");
+    let parted_crc_of = |offs: &[u64]| {
+        let mut buf = Vec::new();
+        for o in offs {
+            buf.extend_from_slice(&o.to_le_bytes());
+        }
+        crc32c_fast(&buf)
+    };
+    let body_crc = body_content_crc(&part, &schema, 4).expect("body crc");
+    let layout_orig = LayoutDesc {
+        epoch: 2,
+        body_rows: 4,
+        parted_crc: parted_crc_of(&offsets),
+        body_crc,
+        codec_crc: 0,
+    };
+    layout_orig.write_atomic(&part).expect("layout");
+
+    let mut n = 0usize;
+    let reports = verify_data_dir(&root).expect("verify healthy");
+    n += 1;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].1.meta_issues.is_empty(),
+        "healthy sealed+clustered tree must have no metadata issues: {:?}",
+        reports[0].1.meta_issues
+    );
+    assert!(reports[0].1.is_clean(), "{:?}", reports[0].1);
+
+    let check = |tag: &str, needle: &str| {
+        let reports = verify_data_dir(&root).expect("verify tampered");
+        let all: Vec<String> = reports
+            .iter()
+            .flat_map(|(_, r)| r.meta_issues.iter().cloned())
+            .collect();
+        assert!(
+            all.iter().any(|i| i.contains(needle)),
+            "{tag}: expected metadata issue containing {needle:?}, got {all:?}"
+        );
+        assert!(
+            !reports[0].1.is_clean(),
+            "{tag}: tampered tree must not be clean"
+        );
+    };
+    // --- .attrs ---
+    std::fs::write(part.join(".attrs"), attrs_with(true, Some("sym"))).expect("attrs");
+    check(
+        "attrs sorted=1 on unsorted ts",
+        "not in non-decreasing order",
+    );
+    n += 1;
+    let mut bad_trailer = attrs_orig.clone();
+    let last = bad_trailer.len() - 2;
+    bad_trailer.replace_range(
+        last..last + 1,
+        if &bad_trailer[last..last + 1] == "0" {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    std::fs::write(part.join(".attrs"), &bad_trailer).expect("attrs");
+    check("attrs trailer flip", "trailer CRC mismatch");
+    n += 1;
+    std::fs::write(
+        part.join(".attrs"),
+        "# esuyo-tsdb partition attributes v1\nsorted ts 0\nbogus x\n#end 00000000\n",
+    )
+    .expect("attrs");
+    check("attrs malformed line", "malformed record");
+    n += 1;
+    std::fs::write(part.join(".attrs"), attrs_with(false, Some("nope"))).expect("attrs");
+    check(
+        "attrs cluster unknown column",
+        "`cluster` record names column",
+    );
+    n += 1;
+    std::fs::write(part.join(".attrs"), &attrs_orig).expect("attrs restore");
+    // --- .layout ---
+    let mut d = layout_orig;
+    d.body_crc ^= 1;
+    d.write_atomic(&part).expect("layout");
+    check("layout body_crc flip", "body_crc=");
+    n += 1;
+    let mut d = layout_orig;
+    d.body_rows = 3;
+    d.write_atomic(&part).expect("layout");
+    check(
+        "layout body_rows shrink",
+        "disagrees with the live parted index",
+    );
+    n += 1;
+    std::fs::write(part.join(".layout"), b"v1 2 4").expect("layout");
+    check("layout truncate", ".layout invalid");
+    n += 1;
+    layout_orig.write_atomic(&part).expect("layout restore");
+    // --- .parted semantic boundary shift (layout updated to match,
+    // so only the slice-content check can catch it) ---
+    let shifted = vec![0u64, 1, 3, 4, 4];
+    PartedIndex::new(shifted.clone(), 4, 3)
+        .expect("parted")
+        .save(&part, "sym")
+        .expect("save shifted parted");
+    let mut d = layout_orig;
+    d.parted_crc = parted_crc_of(&shifted);
+    d.write_atomic(&part).expect("layout");
+    check("parted boundary shift", "parted slice");
+    n += 1;
+    // Restore parted + layout.
+    pi.save(&part, "sym").expect("parted restore");
+    layout_orig.write_atomic(&part).expect("layout restore");
+    std::fs::write(part.join("sym.parted"), b"ESUYOPD1\0\0").expect("parted truncate");
+    check("parted truncate", "parted index for");
+    n += 1;
+    pi.save(&part, "sym").expect("parted restore");
+    // --- dictionary coverage / shape ---
+    let mut bad_sym = sym
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<u8>>();
+    bad_sym[12..16].copy_from_slice(&7u32.to_le_bytes());
+    std::fs::write(part.join("sym"), &bad_sym).expect("sym col");
+    check("dictionary coverage", "dictionary id 7");
+    n += 1;
+    std::fs::write(
+        part.join("sym"),
+        sym.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .expect("sym col restore");
+    std::fs::write(root.join("sym"), b"AAA\nBBB\nCCC\nAAA\n").expect("dict dup");
+    check("dictionary duplicate", "duplicate entries");
+    n += 1;
+    std::fs::write(root.join("sym"), b"AAA\nBBB\nCC").expect("dict torn");
+    check("dictionary torn final line", "trailing newline");
+    n += 1;
+    std::fs::remove_file(root.join("sym")).expect("dict delete");
+    check("dictionary missing", "dictionary is missing");
+    n += 1;
+    std::fs::write(root.join("sym"), &dict_orig).expect("dict restore");
+    // --- <table>.cluster ---
+    std::fs::write(root.join("t.cluster"), b"nope\n").expect("cluster cfg");
+    check("cluster cfg unknown column", "not in the schema");
+    n += 1;
+    std::fs::write(root.join("t.cluster"), b"s2\n").expect("cluster cfg");
+    check(
+        "cluster cfg wrong symbol column",
+        "<table>.cluster names \"s2\"",
+    );
+    n += 1;
+    std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg restore");
+    // --- .repl_state (via verify; WAL-range via direct call) ---
+    let repl_seal = String::from_utf8(repl_orig.to_vec())
+        .expect("utf8")
+        .replace("seal_synced_seq=9", "seal_synced_seq=99");
+    std::fs::write(root.join(".repl_state"), &repl_seal).expect("repl");
+    check("repl seal ahead of synced", "ahead of synced_seq");
+    n += 1;
+    let repl_bad_num = String::from_utf8(repl_orig.to_vec())
+        .expect("utf8")
+        .replace("applied_seq=9", "applied_seq=abc");
+    std::fs::write(root.join(".repl_state"), &repl_bad_num).expect("repl");
+    check("repl unparseable applied_seq", "is not a number");
+    n += 1;
+    std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl restore");
+    let ahead = repl_state_issues(&root, Some(9))
+        .into_iter()
+        .any(|i| i.contains("ahead of the retained"));
+    assert!(!ahead, "healthy repl state must pass the WAL-range check");
+    let mut many = String::from_utf8(repl_orig.to_vec()).expect("utf8");
+    many = many.replace("applied_seq=9", "applied_seq=5000");
+    std::fs::write(root.join(".repl_state"), &many).expect("repl");
+    let issues = repl_state_issues(&root, Some(9));
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.contains("ahead of the retained WAL")),
+        "applied ahead of WAL must flag: {issues:?}"
+    );
+    n += 1;
+    std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl restore");
+    // --- .schema #table header ---
+    let schema_orig = std::fs::read(part.join(".schema")).expect("schema bytes");
+    let want_id = crate::types::stable_table_id("t");
+    std::fs::write(
+        part.join(".schema"),
+        crate::types::format_schema_with_header(&schema, want_id + 1, 1),
+    )
+    .expect("schema tamper");
+    check("schema #table flip", "#table id");
+    n += 1;
+    std::fs::write(part.join(".schema"), &schema_orig).expect("schema restore");
+    // --- truncated tails (writers always terminate lines) ---
+    let mut short_schema = schema_orig.clone();
+    short_schema.pop();
+    std::fs::write(part.join(".schema"), &short_schema).expect("schema truncate");
+    check(
+        "schema truncated tail",
+        ".schema does not end with a newline",
+    );
+    n += 1;
+    std::fs::write(part.join(".schema"), &schema_orig).expect("schema restore");
+    std::fs::write(root.join("t.cluster"), b"sym").expect("cluster cfg");
+    check("cluster cfg truncated tail", "does not end with a newline");
+    n += 1;
+    std::fs::write(root.join("t.cluster"), b"sym\n").expect("cluster cfg restore");
+    std::fs::write(part.join(".attrs"), b"# esuyo-tsdb").expect("attrs truncate");
+    check("attrs truncated tail", ".attrs does not end with a newline");
+    n += 1;
+    std::fs::write(part.join(".attrs"), &attrs_orig).expect("attrs restore");
+    let repl_spliced = String::from_utf8(repl_orig.to_vec())
+        .expect("utf8")
+        .replace(
+            "synced_seq=9\nseal_synced_seq=9",
+            "synced_s\u{0}l_synced_seq=9",
+        );
+    std::fs::write(root.join(".repl_state"), &repl_spliced).expect("repl splice");
+    check("repl spliced key", "malformed key");
+    n += 1;
+    std::fs::write(root.join(".repl_state"), &repl_orig).expect("repl restore");
+
+    // Restored tree verifies clean again.
+    let reports = verify_data_dir(&root).expect("verify restored");
+    assert!(
+        reports[0].1.is_clean(),
+        "restored: {:?}",
+        reports[0].1.meta_issues
+    );
+    eprintln!("verify_data_dir metadata-audit cases examined: N={n}");
+    assert!(n >= 18, "expected at least 18 metadata cases, got {n}");
+}
+
+/// Issue #210: the `.schema` `#table` id is the table's identity,
+/// carried across renames — a cleanly renamed table (or chain
+/// a->b->c) keeps the genesis id and must verify clean, a fresh
+/// table reusing the old name shares that genesis id legitimately
+/// and must also verify clean, while a flipped digit caught
+/// against redundancy (epoch line, or disagreeing siblings) is
+/// still flagged.
+#[test]
+fn verify_table_id_audit_accepts_renamed_identity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mk = |name: &str, ty: ColumnType| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod: -1,
+    };
+    // No symbol columns: `metadata_issues` then needs no data
+    // files, so crafted `.schema`-only partitions audit clean
+    // apart from the `#table` header under test.
+    let schema = vec![mk("ts", ColumnType::Timestamp), mk("n", ColumnType::Long)];
+    let write_part = |date: &str, table: &str, id: u64| -> PathBuf {
+        let part = root.join(date).join(table);
+        fs::create_dir_all(&part).expect("mkdir");
+        fs::write(
+            part.join(".schema"),
+            crate::types::format_schema_with_header(&schema, id, 1),
+        )
+        .expect("schema");
+        part
+    };
+    let audit = |part: &Path, table: &str, accepted: &HashMap<String, Vec<u64>>| {
+        let ids = accepted.get(table).map(|v| v.as_slice()).unwrap_or(&[]);
+        let (issues, _warns) = metadata_issues(part, part, &schema, None, None, ids);
+        issues
+    };
+    let stable = crate::types::stable_table_id;
+    let mut n = 0usize;
+
+    // Renamed t -> u: every partition still carries t's genesis
+    // id, consistently. No `.repl_state` (standalone shape).
+    let u1 = write_part("2026.01.01", "u", stable("t"));
+    let u2 = write_part("2026.01.02", "u", stable("t"));
+    let accepted = accepted_table_ids_by_table(&root);
+    assert!(
+        accepted["u"].contains(&stable("t")),
+        "renamed identity must be accepted: {:?}",
+        accepted["u"]
+    );
+    for part in [&u1, &u2] {
+        let issues = audit(part, "u", &accepted);
+        assert!(
+            issues.is_empty(),
+            "renamed partition must audit clean: {issues:?}"
+        );
+        n += 1;
+    }
+    // Name reuse: a fresh table under the old name `t` carries the
+    // same genesis id. Both tables verify clean (replicated
+    // consumers tell the generations apart by log position).
+    let t1 = write_part("2026.01.03", "t", stable("t"));
+    let accepted = accepted_table_ids_by_table(&root);
+    let issues = audit(&t1, "t", &accepted);
+    assert!(
+        issues.is_empty(),
+        "recreated-name table must audit clean: {issues:?}"
+    );
+    n += 1;
+    // Rename chain shape a -> b -> c: c carries a's genesis id.
+    let c1 = write_part("2026.01.04", "c", stable("a"));
+    let accepted = accepted_table_ids_by_table(&root);
+    let issues = audit(&c1, "c", &accepted);
+    assert!(
+        issues.is_empty(),
+        "chain-renamed partition must audit clean: {issues:?}"
+    );
+    n += 1;
+    // Flipped digit in ONE partition of u (epoch-less): the
+    // siblings disagree and the flip matches neither the
+    // name-derived id nor the consistent sibling id.
+    let u3 = write_part("2026.01.05", "u", stable("t") + 1);
+    let accepted = accepted_table_ids_by_table(&root);
+    let issues = audit(&u3, "u", &accepted);
+    assert!(
+        issues.iter().any(|i| i.contains("#table id")),
+        "flipped partition must be flagged: {issues:?}"
+    );
+    n += 1;
+    fs::remove_dir_all(&u3).expect("remove flipped partition");
+    // Epoch-proven identity: with a `name_epoch` line for u
+    // recording t's id, a single partition carrying a flipped id
+    // is flagged even though it is the table's only partition
+    // (`75` = hex for "u`). Exercised on a fresh tree.
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let root2 = dir2.path().to_path_buf();
+    let part2 = root2.join("2026.01.01").join("u");
+    fs::create_dir_all(&part2).expect("mkdir2");
+    fs::write(
+        part2.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("t") + 1, 1),
+    )
+    .expect("schema2");
+    fs::write(
+        root2.join(".repl_state"),
+        format!(
+            "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+needs_snapshot_reason=\nname_epoch=75\t9\t{}\n",
+            stable("t")
+        ),
+    )
+    .expect("repl state2");
+    let accepted2 = accepted_table_ids_by_table(&root2);
+    let ids2 = accepted2.get("u").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part2, &part2, &schema, None, None, ids2);
+    assert!(
+        issues.iter().any(|i| i.contains("#table id")),
+        "epoch-contradicting flip must be flagged: {issues:?}"
+    );
+    n += 1;
+    // The epoch-proven id itself audits clean.
+    fs::write(
+        part2.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("t"), 1),
+    )
+    .expect("schema2 restore");
+    let accepted2 = accepted_table_ids_by_table(&root2);
+    let ids2 = accepted2.get("u").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part2, &part2, &schema, None, None, ids2);
+    assert!(
+        issues.is_empty(),
+        "epoch-proven id must audit clean: {issues:?}"
+    );
+    n += 1;
+    // #227: epoch evidence exists somewhere in the tree (a line
+    // for `b`), but `a`'s own line is missing and `a`'s only
+    // partition carries a foreign id. The consistent-id fallback
+    // must NOT apply per table — a real rename into `a` always
+    // writes a nonzero line for `a` — so the flip is flagged,
+    // while the same shape carrying `a`'s name-derived id (the
+    // no-line-but-clean sanity shape) still audits clean.
+    let dir3 = tempfile::tempdir().expect("tempdir");
+    let root3 = dir3.path().to_path_buf();
+    let part3 = root3.join("2026.01.01").join("a");
+    fs::create_dir_all(&part3).expect("mkdir3");
+    fs::write(
+        part3.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("a") + 99991, 1),
+    )
+    .expect("schema3");
+    // `62` = hex for "b": evidence for other tables only.
+    fs::write(
+        root3.join(".repl_state"),
+        format!(
+            "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+ seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+ needs_snapshot_reason=\nname_epoch=62\t9\t{}\n",
+            stable("b")
+        ),
+    )
+    .expect("repl state3");
+    let accepted3 = accepted_table_ids_by_table(&root3);
+    let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+    assert!(
+        issues.iter().any(|i| i.contains("#table id")),
+        "missing epoch line + foreign id (other evidence present) must be flagged: {issues:?}"
+    );
+    n += 1;
+    fs::write(
+        part3.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("a"), 1),
+    )
+    .expect("schema3 clean");
+    let accepted3 = accepted_table_ids_by_table(&root3);
+    let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+    assert!(
+        issues.is_empty(),
+        "missing epoch line + name-derived id must audit clean: {issues:?}"
+    );
+    n += 1;
+    // #227 case 12: `a`'s epoch line exists but says 0 (absent)
+    // while `a` has a partition with a foreign id — flagged;
+    // with the name-derived id it audits clean.
+    fs::write(
+        root3.join(".repl_state"),
+        format!(
+            "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+ seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+ needs_snapshot_reason=\nname_epoch=61\t9\t0\nname_epoch=62\t9\t{}\n",
+            stable("b")
+        ),
+    )
+    .expect("repl state3 zero");
+    fs::write(
+        part3.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("a") + 99991, 1),
+    )
+    .expect("schema3 zero flip");
+    let accepted3 = accepted_table_ids_by_table(&root3);
+    let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+    assert!(
+        issues.iter().any(|i| i.contains("#table id")),
+        "zero epoch line + foreign id must be flagged: {issues:?}"
+    );
+    n += 1;
+    fs::write(
+        part3.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("a"), 1),
+    )
+    .expect("schema3 zero clean");
+    let accepted3 = accepted_table_ids_by_table(&root3);
+    let ids3 = accepted3.get("a").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part3, &part3, &schema, None, None, ids3);
+    assert!(
+        issues.is_empty(),
+        "zero epoch line + name-derived id must audit clean: {issues:?}"
+    );
+    n += 1;
+    // Legacy/epoch-less substance: `.repl_state` exists but
+    // carries NO `name_epoch` line at all (a tree written before
+    // epoch records existed). The tree-wide fallback applies:
+    // a renamed table's consistent id (`u` carrying `t`'s
+    // genesis id) audits clean.
+    let dir4 = tempfile::tempdir().expect("tempdir");
+    let root4 = dir4.path().to_path_buf();
+    let part4 = root4.join("2026.01.01").join("u");
+    fs::create_dir_all(&part4).expect("mkdir4");
+    fs::write(
+        part4.join(".schema"),
+        crate::types::format_schema_with_header(&schema, stable("t"), 1),
+    )
+    .expect("schema4");
+    fs::write(
+        root4.join(".repl_state"),
+        "mode=manual\nrole=standalone\nterm=1\nnode_id=n1\napplied_seq=9\nsynced_seq=9\n\
+ seal_synced_seq=9\nlast_write_seq=9\nacked_floor=0\nleader=\nneeds_snapshot_seq=0\n\
+ needs_snapshot_reason=\n",
+    )
+    .expect("repl state4");
+    let accepted4 = accepted_table_ids_by_table(&root4);
+    let ids4 = accepted4.get("u").map(|v| v.as_slice()).unwrap_or(&[]);
+    let (issues, _warns) = metadata_issues(&part4, &part4, &schema, None, None, ids4);
+    assert!(
+        issues.is_empty(),
+        "no epoch lines anywhere: renamed consistent id must audit clean: {issues:?}"
+    );
+    n += 1;
+    eprintln!("verify #table renamed-identity cases examined: N={n}");
+    assert!(n >= 12, "expected at least 12 cases, got {n}");
+}
+
+/// Regression (issue #187): `ALTER TABLE ... DROP COLUMN`
+/// publishes the rebuilt generation WITHOUT rewriting either
+/// `.layout` copy, so root and generation-marker descriptors
+/// both still describe the pre-ALTER body while the live schema
+/// no longer has the dropped column. The engine loads that
+/// shape cleanly (`current_layout_desc` never recomputes
+/// `body_crc`), so verify-data must WARN, not report corruption.
+/// Breaking the pair (root-only damage, the seal/compress
+/// damage shape) must stay META.
+#[test]
+fn verify_data_dir_warns_stale_layout_pair_after_drop_column() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mk = |name: &str, ty: ColumnType| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod: -1,
+    };
+    let schema_with_px = vec![
+        mk("ts", ColumnType::Timestamp),
+        mk("sym", ColumnType::Symbol),
+        mk("px", ColumnType::Float),
+    ];
+    let schema_after_drop = vec![
+        mk("ts", ColumnType::Timestamp),
+        mk("sym", ColumnType::Symbol),
+    ];
+    let part = root.join("2026.01.02").join("t");
+    let gen = part.join("gen-000001");
+    std::fs::create_dir_all(&gen).expect("mkdir gen");
+    std::fs::write(part.join("CURRENT"), b"gen-000001\n").expect("current");
+    {
+        let mut dict = crate::symbol::SymbolDictionary::open(&root).expect("dict open");
+        dict.intern("AAA").expect("intern AAA");
+        dict.intern("BBB").expect("intern BBB");
+        dict.flush().expect("flush");
+    }
+    // Live generation files (pre-DROP column set still on disk).
+    std::fs::write(
+        gen.join("ts"),
+        [10i64, 20, 15]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("ts");
+    std::fs::write(
+        gen.join("sym"),
+        [0u32, 0, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("sym");
+    std::fs::write(
+        gen.join("px"),
+        [1f64, 2f64, 3f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .expect("px");
+    let offsets = vec![0u64, 2, 3, 3];
+    PartedIndex::new(offsets.clone(), 3, 2)
+        .expect("parted")
+        .save(&gen, "sym")
+        .expect("save parted");
+    // Descriptor pair written for the pre-DROP schema.
+    let stored_body_crc = body_content_crc(&gen, &schema_with_px, 3).expect("body crc");
+    let mut offset_bytes = Vec::new();
+    for o in &offsets {
+        offset_bytes.extend_from_slice(&o.to_le_bytes());
+    }
+    let desc = LayoutDesc {
+        epoch: 1,
+        body_rows: 3,
+        parted_crc: crc32c_fast(&offset_bytes),
+        body_crc: stored_body_crc,
+        codec_crc: 0,
+    };
+    desc.write_atomic(&part).expect("root layout");
+    desc.write_atomic(&gen).expect("marker layout");
+    // DROP COLUMN lands: px file unlinked, schema version bumped.
+    std::fs::remove_file(gen.join("px")).expect("drop px file");
+    std::fs::write(
+        part.join(".schema"),
+        crate::types::format_schema_with_header(
+            &schema_after_drop,
+            crate::types::stable_table_id("t"),
+            2,
+        ),
+    )
+    .expect("schema after drop");
+
+    let mut n = 0usize;
+    let reports = verify_data_dir(&root).expect("verify");
+    n += 1;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let r = &reports[0].1;
+    assert!(
+        r.meta_issues.is_empty(),
+        "stale descriptor pair must not be corruption: {:?}",
+        r.meta_issues
+    );
+    assert!(
+        r.meta_warns.iter().any(|w| w.contains(".layout body_crc=")),
+        "expected a stale-pair WARN, got {:?}",
+        r.meta_warns
+    );
+    assert!(r.is_clean(), "WARN must not dirty the report: {r:?}");
+
+    // Root-only damage breaks the pair: META again.
+    let mut damaged = desc;
+    damaged.body_crc ^= 1;
+    damaged.write_atomic(&part).expect("damaged root layout");
+    let reports = verify_data_dir(&root).expect("verify damaged");
+    n += 1;
+    let r = &reports[0].1;
+    assert!(
+        r.meta_issues
+            .iter()
+            .any(|i| i.contains(".layout body_crc=")),
+        "root-only body_crc damage must stay META: {:?}",
+        r.meta_issues
+    );
+    assert!(
+        r.meta_warns.is_empty(),
+        "broken pair must not WARN: {:?}",
+        r.meta_warns
+    );
+    assert!(!r.is_clean(), "damaged tree must not be clean");
+    eprintln!("verify_data_dir stale-layout-pair cases examined: N={n}");
+    assert!(n >= 2, "expected at least 2 cases, got {n}");
+}
