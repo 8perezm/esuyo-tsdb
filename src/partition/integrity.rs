@@ -918,6 +918,32 @@ pub(crate) fn write_partition_checksums_trusted(
     write_partition_checksums_inner(storage, schema, true)
 }
 
+/// Shared staging-name counter for the `.checksums` sidecar
+/// writers. BOTH writers of `<storage>/.checksums` allocate their
+/// staging path through [`checksums_staging_path`]: this writer
+/// ([`write_partition_checksums_inner`]) and the manifest
+/// certifier's sidecar refresh (`manifest_writer::ensure_sidecar`).
+/// Each used to keep its own counter starting at 0, so in one
+/// process the two writers handed out the SAME
+/// `.checksums-<pid>-<n>.tmp` name to concurrent publishes —
+/// whichever renamed first (or removed the file on its error
+/// path) pulled the staging file out from under the other,
+/// failing its rename with ENOENT (#487). One counter makes every
+/// staging name private to its writer, in-process and by
+/// construction.
+static CHECKSUMS_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// The next unique `.checksums` staging path inside `storage`
+/// (`.checksums-<pid>-<n>.tmp`; see [`checksums_staging_pid`] for
+/// the sweeper/backup parse of the name).
+pub(crate) fn checksums_staging_path(storage: &Path) -> PathBuf {
+    storage.join(format!(
+        ".checksums-{}-{}.tmp",
+        std::process::id(),
+        CHECKSUMS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn write_partition_checksums_inner(
     storage: &Path,
     schema: &[ColumnDef],
@@ -1079,17 +1105,16 @@ fn write_partition_checksums_inner(
     // unique suffix (still ending `.tmp`, so snapshot capture keeps
     // its vanish-tolerance for in-flight staging) makes every
     // writer's temp private; the rename race is gone at the source.
+    // The counter lives in `checksums_staging_path`, shared with the
+    // manifest certifier's sidecar writer — the only other writer of
+    // this name; two private counters both starting at 0 handed the
+    // same `<pid>-<n>` name to concurrent publishes (#487).
     // A crash mid-write leaves at most one small orphan temp per
     // crashed writer; `sweep_orphan_checksums_temps` removes them at
     // engine open (dead pid or older than an hour — never swept live
     // here: deleting temps here would recreate the race for
     // in-flight writers).
-    static CHECKSUMS_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let tmp = storage.join(format!(
-        ".checksums-{}-{}.tmp",
-        std::process::id(),
-        CHECKSUMS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = checksums_staging_path(storage);
     let write_tmp = || -> Result<()> {
         let mut f = File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
         f.write_all(content.as_bytes())

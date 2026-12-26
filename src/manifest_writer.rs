@@ -81,15 +81,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::manifest::{
     ManifestColumn, ManifestColumnKind, ManifestOverlay, ManifestState, PartitionManifest,
 };
 use crate::partition::{
-    crc32c_fast, crc32c_full_and_prefix, crc32c_of_prefix, current_layout_desc, is_generation_name,
-    live_partition_rows, parse_checksums, resolve_storage_dir, sync_dir, writer_guard_entry,
+    checksums_staging_path, crc32c_fast, crc32c_full_and_prefix, crc32c_of_prefix,
+    current_layout_desc, is_generation_name, live_partition_rows, parse_checksums,
+    resolve_storage_dir, storage_dir_identity, storage_superseded, sync_dir, writer_guard_entry,
     LayoutDesc, CHECKSUMS_FILE, CHECKSUMS_HEADER, DELETED_POINTER_FILE, LEGACY_GEN_NAME,
     UPDATED_POINTER_FILE,
 };
@@ -587,9 +587,44 @@ fn sync_file(path: &Path) -> Result<()> {
     }
 }
 
+/// Test pause inside [`ensure_sidecar`], fired after the staging
+/// file is written and before the rename, scoped to one storage
+/// path (mirrors the integrity writer's `set_checksums_pause_hook`).
+/// Lets a test remove/recreate the storage directory (a generation
+/// publish superseding it, then its deferred GC unlinking the old
+/// generation) in exactly the window where the rename would
+/// otherwise fail with ENOENT (#487).
+#[cfg(any(test, feature = "fault-inject"))]
+type SidecarPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+#[cfg(any(test, feature = "fault-inject"))]
+static SIDECAR_PAUSE_HOOK: std::sync::Mutex<Option<SidecarPauseHook>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)] // test/fault-inject API: armed by tests
+pub(crate) fn set_sidecar_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
+    *crate::lock(&SIDECAR_PAUSE_HOOK) = Some((path, hook));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_sidecar_pause_hook(storage: &Path) {
+    let hook = {
+        let mut slot = crate::lock(&SIDECAR_PAUSE_HOOK);
+        match slot.as_ref() {
+            Some((p, _)) if p.as_path() == storage => slot.take().map(|(_, h)| h),
+            _ => None,
+        }
+    };
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Publish `<storage>/.checksums` from already-computed entries
 /// (temp + fsync + rename + dir fsync, the old sidecar discipline).
-/// Returns the sidecar path. A no-change sidecar is left untouched.
+/// Returns the sidecar path (`None` when the storage generation was
+/// superseded mid-write — the publisher owns the new generation's
+/// sidecar). A no-change sidecar is left untouched.
 fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Option<PathBuf>> {
     let mut content = String::from(CHECKSUMS_HEADER);
     content.push('\n');
@@ -604,12 +639,24 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
             return Ok(Some(target));
         }
     }
-    static SIDECAR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp = storage.join(format!(
-        ".checksums-{}-{}.tmp",
-        std::process::id(),
-        SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    // #487: the same superseded-generation discipline as the
+    // integrity writer (`write_partition_checksums_inner`). The
+    // certify "unchanged" path reaches this refresh off the writer
+    // guard (its capture is unlocked), so a generation publish can
+    // flip CURRENT and its deferred GC can unlink this whole
+    // `gen-*` directory between the staging create and the rename:
+    // both then fail ENOENT on the staging path, and strict
+    // certification propagated that error out of apply/replay.
+    // A superseded storage is not an error — the publisher owns
+    // the new generation's sidecar (written at its flip) — so
+    // every staging failure below first asks whether the directory
+    // is still the one this refresh started on (device+inode) and
+    // skips (`Ok(None)`) when it is not. The staging name comes
+    // from the shared `checksums_staging_path` counter, so the
+    // sibling integrity writer can no longer hand the same temp
+    // name to a concurrent publish either.
+    let dir_identity = storage_dir_identity(storage);
+    let tmp = checksums_staging_path(storage);
     let write_tmp = || -> Result<()> {
         let mut f = fs::File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
         f.write_all(content.as_bytes())
@@ -619,10 +666,25 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
     };
     if let Err(e) = write_tmp() {
         let _ = fs::remove_file(&tmp);
+        if storage_superseded(storage, dir_identity) {
+            return Ok(None);
+        }
         return Err(e);
+    }
+    #[cfg(any(test, feature = "fault-inject"))]
+    run_sidecar_pause_hook(storage);
+    if storage_superseded(storage, dir_identity) {
+        let _ = fs::remove_file(&tmp);
+        return Ok(None);
     }
     if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
+        // The staging file vanished with its directory (the
+        // publish removed the whole generation, possibly
+        // recreating the name since): superseded, not an error.
+        if storage_superseded(storage, dir_identity) || !tmp.exists() {
+            return Ok(None);
+        }
         return Err(crate::error::io_path(e, &target));
     }
     if let Err(e) = sync_dir(storage) {
@@ -630,6 +692,7 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
         // place the publish landed (rule 8 for the cache as well).
         match fs::read(&target) {
             Ok(bytes) if bytes == content.as_bytes() => return Ok(Some(target)),
+            _ if storage_superseded(storage, dir_identity) => return Ok(None),
             _ => return Err(e),
         }
     }
@@ -1019,9 +1082,45 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
         if existing == candidate {
             // Unchanged: still keep the sidecar cache honest (it may
             // have been deleted/drifted since the manifest landed).
+            // Re-capture under the guard before refreshing it (#487):
+            // the capture above is unlocked, and a generation publish
+            // landing in the CRC window flips CURRENT and GCs the old
+            // `gen-*` — refreshing the captured storage then would
+            // either fail ENOENT on the staging path or, worse,
+            // publish this capture's CRCs into a recreated directory.
+            // A changed identity defers to the next round, exactly
+            // like the phase-4 re-verification below.
             let _guard = entry.mutex.lock();
-            let sidecar_path = match ensure_sidecar(&cap.storage, &sidecar_entries) {
-                Ok(p) => p,
+            let now = match capture(req.part_root) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return Ok(CertifyOutcome::Skipped(
+                        "partition vanished during certification (retry next round)".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    return if strict {
+                        Err(e)
+                    } else {
+                        Ok(CertifyOutcome::Skipped(format!(
+                            "re-verify capture failed: {e}"
+                        )))
+                    };
+                }
+            };
+            if now.identity_key() != cap.identity_key() || now.storage != cap.storage {
+                return Ok(CertifyOutcome::Skipped(
+                    "partition changed during certification (retry next round)".to_string(),
+                ));
+            }
+            let sidecar_path = match ensure_sidecar(&now.storage, &sidecar_entries) {
+                Ok(Some(p)) => Some(p),
+                Ok(None) => {
+                    return Ok(CertifyOutcome::Skipped(
+                        "generation superseded during sidecar refresh (retry next round)"
+                            .to_string(),
+                    ));
+                }
                 Err(e) => {
                     return if strict {
                         Err(e)
@@ -1657,4 +1756,104 @@ fn verify_partition_once(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #487: a generation publish superseding the storage directory
+    /// (flip + deferred GC unlinking the old `gen-*`) while the
+    /// manifest certify path is between the `.checksums` staging
+    /// write and its rename must skip the sidecar refresh, not fail
+    /// the (strict) checkpoint with ENOENT on its own staging file
+    /// — the error propagated out of apply/replay and fail-stopped
+    /// the node. A stale sidecar must also never land in a recreated
+    /// directory: it certifies the old generation's CRCs, and the
+    /// publisher owns the new generation's sidecar.
+    #[test]
+    fn ensure_sidecar_skips_storage_superseded_mid_write() {
+        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+
+        // Case 1: storage removed between staging write and rename.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("gen-000001");
+        fs::create_dir_all(&storage).expect("storage dir");
+        let victim = storage.clone();
+        set_sidecar_pause_hook(
+            storage.clone(),
+            Box::new(move || {
+                let _ = fs::remove_dir_all(&victim);
+            }),
+        );
+        let got = ensure_sidecar(&storage, &entries)
+            .expect("superseded storage mid-write must skip, not ENOENT (#487)");
+        assert_eq!(got, None, "superseded generation gets no sidecar refresh");
+        assert!(!storage.exists(), "writer must not recreate the directory");
+
+        // Case 2: storage removed and recreated (new generation
+        // under the same name) at rename time.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("gen-000001");
+        fs::create_dir_all(&storage).expect("storage dir");
+        let victim = storage.clone();
+        set_sidecar_pause_hook(
+            storage.clone(),
+            Box::new(move || {
+                let _ = fs::remove_dir_all(&victim);
+                let _ = fs::create_dir_all(&victim);
+            }),
+        );
+        let got = ensure_sidecar(&storage, &entries)
+            .expect("recreated storage mid-write must skip, not ENOENT (#487)");
+        assert_eq!(got, None, "superseded generation gets no sidecar refresh");
+        assert!(
+            !storage.join(".checksums").exists(),
+            "stale sidecar must not be published into the new generation"
+        );
+
+        // Case 3 (happy path): a live storage gets its sidecar.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("gen-000001");
+        fs::create_dir_all(&storage).expect("storage dir");
+        let got = ensure_sidecar(&storage, &entries).expect("live storage sidecar");
+        let path = got.expect("sidecar path for a live storage");
+        assert!(path.is_file(), "sidecar must be published: {path:?}");
+        let tmp_leftovers: Vec<_> = fs::read_dir(&storage)
+            .expect("storage read_dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".checksums") && n.ends_with(".tmp"))
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "staging leftovers: {tmp_leftovers:?}"
+        );
+        eprintln!("ensure_sidecar_skips_storage_superseded_mid_write: N=3 cases");
+    }
+
+    /// #487: both `.checksums` writers (the integrity writer and
+    /// this sidecar refresh) allocate staging names from the one
+    /// shared counter, so interleaved allocations never collide —
+    /// with the old per-writer counters both handed out the same
+    /// `<pid>-<n>` name to concurrent publishes in one process.
+    #[test]
+    fn checksums_staging_names_are_unique_across_writers() {
+        let storage = Path::new("gen-000001");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let p = checksums_staging_path(storage);
+            let name = p
+                .file_name()
+                .expect("staging file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                crate::partition::is_checksums_staging_name(&name),
+                "staging name must stay sweeper/backup-parseable: {name}"
+            );
+            assert!(seen.insert(p), "duplicate staging path {name}");
+        }
+        eprintln!("checksums_staging_names_are_unique_across_writers: N=200 allocations");
+    }
 }

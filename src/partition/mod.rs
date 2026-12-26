@@ -73,10 +73,10 @@ pub(crate) use self::audit::repl_state_issues;
 pub(crate) use self::audit::segment_rows_present;
 pub(crate) use self::audit::segment_window_matches;
 #[cfg(unix)]
-use self::audit::storage_dir_identity;
+pub(crate) use self::audit::storage_dir_identity;
 #[cfg(not(unix))]
-use self::audit::storage_dir_identity;
-use self::audit::storage_superseded;
+pub(crate) use self::audit::storage_dir_identity;
+pub(crate) use self::audit::storage_superseded;
 use self::audit::strict_manifest_issue;
 pub(crate) use self::audit::sym_dictionary_audit;
 pub(crate) use self::audit::sym_dictionary_len;
@@ -85,6 +85,7 @@ use self::audit::ReplStateWatermark;
 use self::audit::WalPartitionMeta;
 pub(crate) use self::integrity::body_content_crc;
 pub(crate) use self::integrity::body_crc;
+pub(crate) use self::integrity::checksums_staging_path;
 pub(crate) use self::integrity::clear_heal_proof_partitions;
 pub(crate) use self::integrity::clear_partition_checksum_verdicts;
 pub(crate) use self::integrity::crc32c_fast;
