@@ -552,3 +552,157 @@ fn vacuum_seal_compress_barrier_after_update_476() {
          N=3 (vacuum, seal, compress after deferred UPDATE)"
     );
 }
+
+/// #474 regression: a power-loss reconstruction can keep a baked
+/// successor generation (epoch+1, same rows/parted) while the
+/// `.repl_state` floors revert to just before the UPDATE whose
+/// patches that generation already materialized (the publish's
+/// certification rename is exactly the kind of directory entry a
+/// cut drops, and not every publish path runs the #476 barrier
+/// checkpoint). Restart replay then reaches the UpdateCommit
+/// against the successor layout and refused to boot:
+/// `UpdateCommit layout mismatch ... expected epoch 1, found
+/// epoch 2 (same rows, different body_crc)` — on a standalone
+/// server there is no peer to resync from. The fix accepts the
+/// replay only when a later WAL record explains the successor
+/// layout AND every patched value is already present in the live
+/// body at its recorded position; anything else still fences.
+/// This test simulates the cut deterministically: after a logged
+/// VACUUM/SEAL/COMPRESS bakes the UPDATE overlay, the persisted
+/// floors are rewound to the seq just before the UPDATE (and the
+/// pre-publish manifest restored), then the tree must reopen
+/// exact. Pre-fix, the reopen fails with the layout-mismatch
+/// refusal above.
+#[test]
+fn update_replay_after_baking_publish_and_floor_rewind_474() {
+    // A plain SEAL of an unsealed partition permutes physical
+    // rows, so recorded positions cannot be content-proven
+    // against the sealed body and correctly keep fencing when
+    // the barrier checkpoint is lost; the order-preserving
+    // successor publishes (vacuum, compress) are the #474 shape
+    // (epoch+1, same rows/parted, different body_crc).
+    for (label, stmt, preseal) in [
+        ("vacuum", "VACUUM TABLE t FOR DATE '2026-12-11'", false),
+        (
+            "sealed-vacuum",
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            true,
+        ),
+        ("compress", "COMPRESS TABLE t FOR DATE '2026-12-11'", false),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, rid LONG) \
+                 CLUSTER BY (sym)",
+            )
+            .expect("create clustered");
+        for chunk in 0..4 {
+            let mut vals = String::new();
+            for rid in chunk * 100..(chunk + 1) * 100 {
+                let d = if rid < 100 {
+                    "2026-12-10"
+                } else {
+                    "2026-12-11"
+                };
+                if !vals.is_empty() {
+                    vals.push(',');
+                }
+                vals.push_str(&format!(
+                    "('{d} 00:00:00','{}',{rid}.0,{rid},{rid})",
+                    "ABCD".chars().nth(rid % 4).unwrap()
+                ));
+            }
+            engine
+                .execute(&format!("INSERT INTO t VALUES {vals}"))
+                .unwrap_or_else(|e| panic!("insert chunk {chunk}: {e}"));
+        }
+        if label == "compress" {
+            let mut vals = String::new();
+            for rid in 400..440 {
+                if !vals.is_empty() {
+                    vals.push(',');
+                }
+                vals.push_str(&format!(
+                    "('2026-12-12 00:00:00','E',{}.0,{rid},{rid})",
+                    9000 + rid
+                ));
+            }
+            engine
+                .execute(&format!("INSERT INTO t VALUES {vals}"))
+                .expect("insert newer date (compress subcase)");
+        }
+        if preseal {
+            // The exact #474 shape: UPDATE lands on the sealed
+            // epoch-1 body, VACUUM publishes epoch 2 over the
+            // same rows/parted offsets with a baked body_crc.
+            engine
+                .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+                .expect("pre-seal");
+        }
+        // The floor a power-loss cut may revert to: everything
+        // before the UPDATE is certified, the UPDATE itself is not.
+        let pre_update_seq = state.applied_seq();
+        engine
+            .execute("UPDATE t SET px = px + 1000.0 WHERE rid >= 200 AND rid <= 299")
+            .expect("update");
+        assert!(
+            root.join("2026.12.11/t/.updated").exists(),
+            "{label}: live UPDATE overlay expected before the publish"
+        );
+        // Pre-publish manifest bytes (the stale manifest a cut
+        // leaves beside the successor generation), if any exists.
+        let manifest_path = root.join("2026.12.11/t/.manifest");
+        let pre_publish_manifest = std::fs::read(&manifest_path).ok();
+        engine
+            .execute(stmt)
+            .unwrap_or_else(|e| panic!("{label} publish statement: {e}"));
+        let want = rows_of(&engine, "t");
+        assert_eq!(
+            want.len(),
+            if label == "compress" { 440 } else { 400 },
+            "{label}: live rows"
+        );
+        drop(state);
+        drop(engine);
+        // Simulate the cut: rewind the three persisted floors to
+        // just before the UPDATE (recomputing the CRC trailer the
+        // loader verifies) and restore the pre-publish manifest.
+        let state_path = root.join(".repl_state");
+        let text = std::fs::read_to_string(&state_path).expect("repl_state");
+        let crc_at = text.rfind("\ncrc=").expect("crc trailer");
+        let body = &text[..=crc_at];
+        let mut rewound = String::new();
+        for line in body.lines() {
+            if let Some(rest) = line.strip_prefix("applied_seq=") {
+                let _ = rest;
+                rewound.push_str(&format!("applied_seq={pre_update_seq}\n"));
+            } else if line.starts_with("synced_seq=") {
+                rewound.push_str(&format!("synced_seq={pre_update_seq}\n"));
+            } else if line.starts_with("seal_synced_seq=") {
+                rewound.push_str(&format!("seal_synced_seq={pre_update_seq}\n"));
+            } else {
+                rewound.push_str(line);
+                rewound.push('\n');
+            }
+        }
+        let with_crc = format!("{rewound}crc={:08x}\n", crc32c(rewound.as_bytes()));
+        std::fs::write(&state_path, with_crc).expect("rewind repl_state");
+        if let Some(bytes) = &pre_publish_manifest {
+            std::fs::write(&manifest_path, bytes).expect("restore stale manifest");
+        }
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "{label}: reopen after floor rewind past baked UPDATE must be exact"
+        );
+        drop(engine);
+    }
+    eprintln!(
+        "update_replay_after_baking_publish_474 cases examined: \
+         N=3 (vacuum, sealed-vacuum, compress)"
+    );
+}

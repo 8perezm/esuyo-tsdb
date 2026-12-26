@@ -1158,6 +1158,285 @@ fn wal_layout_explains(
     out
 }
 
+/// Whether a later WAL record explains `live` as the successor
+/// publish that already materialized UpdateCommit `txid` (#474):
+/// a VacuumPartition fenced on exactly this txid over exactly the
+/// expected layout (its post-state rows/parted match `live`, or
+/// carry the 0/0 no-parted wildcard), a SealPartition fencing
+/// exactly `live.epoch` at exactly `live.body_rows` target rows,
+/// or a CompressPartition whose recorded source is the expected
+/// layout and whose expected post-state is exactly `live`. All
+/// arms additionally require the successor shape (epoch+1, same
+/// rows, same parted offsets) at the call site. Batch entries are
+/// unwrapped; missing/purged records count as no explanation.
+fn wal_update_superseded(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    txid: u64,
+    expected: &crate::partition::LayoutDesc,
+    live: &crate::partition::LayoutDesc,
+    record_seq: u64,
+) -> bool {
+    fn kind_supersedes(
+        kind: &RecordKind,
+        table: &str,
+        date: Date,
+        txid: u64,
+        expected: &crate::partition::LayoutDesc,
+        live: &crate::partition::LayoutDesc,
+    ) -> bool {
+        match kind {
+            RecordKind::VacuumPartition {
+                table: t,
+                date: d,
+                source_desc,
+                updated_txid,
+                post_body_rows,
+                post_parted_crc,
+                ..
+            } => {
+                t == table
+                    && *d == date
+                    && *updated_txid == Some(txid)
+                    && source_desc == expected
+                    && (*post_body_rows == 0 || live.body_rows == *post_body_rows)
+                    && (*post_parted_crc == 0 || live.parted_crc == *post_parted_crc)
+            }
+            RecordKind::SealPartition {
+                table: t,
+                date: d,
+                target_rows,
+                expected_epoch,
+            } => {
+                t == table
+                    && *d == date
+                    && *expected_epoch == Some(live.epoch)
+                    && *target_rows == Some(live.body_rows)
+            }
+            RecordKind::CompressPartition {
+                table: t,
+                date: d,
+                expected_desc,
+                ..
+            } => {
+                // The compress record's expected post-state pins
+                // `live` exactly; an intervening close/seal bump
+                // between the UPDATE and the COMPRESS means the
+                // recorded source need not be the expected layout.
+                t == table
+                    && *d == date
+                    && expected_desc == live
+                    && expected_desc.body_rows == expected.body_rows
+                    && expected_desc.parted_crc == expected.parted_crc
+            }
+            RecordKind::Batch { entries } => entries
+                .iter()
+                .any(|e| kind_supersedes(e, table, date, txid, expected, live)),
+            _ => false,
+        }
+    }
+    let last = wal.last_seq();
+    if last <= record_seq {
+        return false;
+    }
+    let mut lo = (record_seq + 1).max(wal.first_seq());
+    while lo <= last {
+        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
+        match wal.read_range_raw(lo, hi) {
+            Ok(frames) => {
+                let covered = lo + frames.len() as u64;
+                for frame in &frames {
+                    if let Ok(Some(rec)) = crate::repl::log::decode_frame_bytes(frame) {
+                        if kind_supersedes(&rec.kind, table, date, txid, expected, live) {
+                            return true;
+                        }
+                    }
+                }
+                if covered <= hi {
+                    for seq in covered..=hi {
+                        if let Ok(Some(rec)) = wal.read_at(seq) {
+                            if kind_supersedes(&rec.kind, table, date, txid, expected, live) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for seq in lo..=hi {
+                    if let Ok(Some(rec)) = wal.read_at(seq) {
+                        if kind_supersedes(&rec.kind, table, date, txid, expected, live) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        lo = hi + 1;
+    }
+    false
+}
+
+/// One patched cell's value against the live body slice. Any
+/// shape mismatch fails closed (returns false).
+fn update_cell_in_live_body(
+    col: &ColumnSlice,
+    pos: usize,
+    values: &ColumnData,
+    idx: usize,
+    dict: &[String],
+) -> bool {
+    match (col, values) {
+        (ColumnSlice::Bool(v), ColumnData::Bool(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Short(v), ColumnData::Short(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Int(v), ColumnData::Int(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Long(v), ColumnData::Long(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Real(v), ColumnData::Real(w)) => match (v.get(pos), w.get(idx)) {
+            (Some(a), Some(b)) => a.is_nan() && b.is_nan() || a.to_bits() == b.to_bits(),
+            _ => false,
+        },
+        (ColumnSlice::Float(v), ColumnData::Float(w)) => match (v.get(pos), w.get(idx)) {
+            (Some(a), Some(b)) => a.is_nan() && b.is_nan() || a.to_bits() == b.to_bits(),
+            _ => false,
+        },
+        (ColumnSlice::Timestamp(v), ColumnData::Timestamp(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Numeric8 { coeff, .. }, ColumnData::Numeric8(w)) => {
+            coeff.get(pos) == w.get(idx)
+        }
+        (ColumnSlice::Numeric16 { coeff, .. }, ColumnData::Numeric16(w)) => {
+            coeff.get(pos) == w.get(idx)
+        }
+        (ColumnSlice::Uuid(v), ColumnData::Uuid(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Symbol(v), ColumnData::Symbol(w)) => v.get(pos) == w.get(idx),
+        (ColumnSlice::Symbol(v), ColumnData::SymbolStr(w)) => match (v.get(pos), w.get(idx)) {
+            (Some(&id), Some(Some(s))) => {
+                id != SYMBOL_NULL && dict.get(id as usize).is_some_and(|d| d == s)
+            }
+            (Some(&id), Some(None)) => id == SYMBOL_NULL,
+            _ => false,
+        },
+        (ColumnSlice::TextVar { offsets, blob, .. }, ColumnData::SymbolStr(w)) => {
+            let (Some(&lo), Some(&hi)) = (offsets.get(pos), offsets.get(pos + 1)) else {
+                return false;
+            };
+            let Some(span) = blob.get(lo as usize..hi as usize) else {
+                return false;
+            };
+            matches!(
+                (crate::types::text_var_decode_at(span, blob), w.get(idx)),
+                (Ok(live), Some(want)) if live.as_ref() == want.as_ref()
+            )
+        }
+        (ColumnSlice::NumericVar { offsets, blob }, ColumnData::NumericVar(w)) => {
+            let (Some(&lo), Some(&hi)) = (offsets.get(pos), offsets.get(pos + 1)) else {
+                return false;
+            };
+            let Some(span) = blob.get(lo as usize..hi as usize) else {
+                return false;
+            };
+            match w.get(idx) {
+                Some(None) => span.is_empty(),
+                Some(Some(want)) => {
+                    !span.is_empty()
+                        && crate::decimal::Decimal::from_var_blob(span).is_ok_and(|d| &d == want)
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether every patch value of `part` is already present in the
+/// live body at its recorded position (#474 content pin: the
+/// descriptor pins alone cannot tie a successor generation's
+/// bytes to this update). Fail closed on any unreadable shape.
+fn update_patches_in_live_body(
+    handle: &TableHandle,
+    part: &UpdatePartitionCommit,
+    part_root: &std::path::Path,
+) -> bool {
+    let Ok(snap) = handle.disk_snapshot_physical(part.date) else {
+        return false;
+    };
+    // A live overlay pointer would make column reads serve the
+    // overlay funnel, not the successor body — never proof.
+    if snap.updated.is_some() {
+        return false;
+    }
+    let dict = crate::partition::dictionary_strings(part_root);
+    for patch in &part.patches {
+        let Ok(col) = snap.partition.column(&patch.column) else {
+            return false;
+        };
+        if patch.values.len() != patch.positions.len() {
+            return false;
+        }
+        for (idx, &pos) in patch.positions.iter().enumerate() {
+            if !update_cell_in_live_body(&col, pos as usize, &patch.values, idx, &dict) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether replaying UpdateCommit `part` against successor layout
+/// `live` is a justified no-op (#474): the live layout is exactly
+/// one epoch past the expected one with rows/parted unchanged
+/// (positions still name the same physical rows), no live
+/// `.updated` pointer still names this txid (a surviving pointer
+/// means the overlay was never baked), a later WAL record
+/// explains the successor publish for this txid, and every
+/// patched value is provably already in the live body.
+fn update_commit_superseded_by_publish(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    table: &str,
+    txid: u64,
+    part: &UpdatePartitionCommit,
+    live: &crate::partition::LayoutDesc,
+    part_root: &std::path::Path,
+    record_seq: u64,
+) -> bool {
+    // `body_rows`/`parted_crc` are 0 on both sides for a layout
+    // with no sealed-body descriptor (an unsealed partition), so
+    // the snapshot bound is enforced by the content proof's
+    // position checks, not by comparing it to `body_rows`. The
+    // epoch must be a strict successor (a close+compress chain
+    // bumps it twice); the WAL arm pins the exact publish.
+    if live.epoch <= part.layout.epoch
+        || live.body_rows != part.layout.body_rows
+        || live.parted_crc != part.layout.parted_crc
+    {
+        return false;
+    }
+    match crate::partition::UpdatedPointer::read_from(part_root) {
+        Ok(None) => {}
+        Ok(Some(p)) if p.txid != txid => {}
+        _ => return false,
+    }
+    let Some(state) = engine.replication() else {
+        return false;
+    };
+    let Some(wal) = state.wal() else {
+        return false;
+    };
+    if !wal_update_superseded(
+        wal.as_ref(),
+        table,
+        part.date,
+        txid,
+        &part.layout,
+        live,
+        record_seq,
+    ) {
+        return false;
+    }
+    update_patches_in_live_body(handle, part, part_root)
+}
+
 /// Serialise one appended value to its on-disk fixed-width bytes
 /// (the same bytes the column file holds). `None` for the variable
 /// numeric tier and for a symbol string missing from the dictionary.
@@ -4740,12 +5019,40 @@ impl crate::Engine {
         for entry in entries {
             match entry {
                 RecordKind::UpdateCommit {
+                    txid,
                     table,
                     schema_version,
                     partitions,
                     ..
                 } => {
                     for part in partitions {
+                        // #474: same already-materialized exemption
+                        // as `apply_update_commit` (a successor
+                        // publish baked the patches while the
+                        // persisted floors reverted below them).
+                        let superseded = (|| {
+                            let handle = self.lookup_table(table).ok()?;
+                            if handle.is_in_memory() || handle.schema_version() != *schema_version {
+                                return Some(true);
+                            }
+                            let date_root = match handle.tier_registry() {
+                                Some(tiers) => tiers.date_root(part.date),
+                                None => crate::tiering::date_root_on_disk(root, part.date),
+                            }
+                            .ok()?;
+                            let part_root = date_root.join(table);
+                            let live = current_layout_desc(&part_root).ok()?;
+                            if live == part.layout {
+                                return Some(true);
+                            }
+                            Some(update_commit_superseded_by_publish(
+                                self, &handle, table, *txid, part, &live, &part_root, record_seq,
+                            ))
+                        })()
+                        .unwrap_or(false);
+                        if superseded {
+                            continue;
+                        }
                         check_layout(
                             table,
                             *schema_version,
@@ -5253,6 +5560,24 @@ impl crate::Engine {
                 crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
             })?;
             if live_layout != part.layout {
+                // #474: a power-loss cut can keep a successor
+                // generation that already baked this update while
+                // the persisted floors revert below it. Accept the
+                // replay only when a later WAL publish explains
+                // the successor AND every patched value is proven
+                // present in the live body; anything else fences.
+                if update_commit_superseded_by_publish(
+                    self,
+                    &handle,
+                    table,
+                    txid,
+                    part,
+                    &live_layout,
+                    &part_root,
+                    record_seq,
+                ) {
+                    continue;
+                }
                 let reason = format!(
                     "UpdateCommit layout mismatch on table {table:?} date {}: \
                      expected {:?}, found {:?}; refusing to apply positions from a \
