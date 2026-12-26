@@ -201,6 +201,8 @@ mod engine_tier;
 mod engine_views;
 pub mod value;
 #[cfg(any(test, feature = "fault-inject"))]
+use self::engine::consume_stale_handle_once;
+#[cfg(any(test, feature = "fault-inject"))]
 use self::engine::consume_statement_panic_once;
 pub(crate) use self::engine::raft_read_gate_skip_active;
 #[cfg(any(test, feature = "fault-inject"))]
@@ -210,7 +212,5 @@ pub use self::engine::set_statement_panic_once;
 pub(crate) use self::engine::with_raft_read_gate_skipped;
 pub use self::engine::Engine;
 pub use self::engine::EngineOptions;
-#[cfg(any(test, feature = "fault-inject"))]
-use self::engine::STALE_HANDLE_ONCE;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::engine_execute::matview_auto_refresh_failure_count;

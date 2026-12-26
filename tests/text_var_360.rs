@@ -304,23 +304,24 @@ async fn pitr_restores_text_var_byte_exact_inside_and_after_tx() {
 /// already exact — the ~1-in-10 FULL-suite flake.
 ///
 /// Deterministic form: park the LAST 2026.03.09 seal job at its
-/// pre-publish pause (point 3, scoped to the restore destination)
-/// and assert the restore thread does not report success while
-/// that publish is unsettled. On the pre-fix code the restore
-/// completes during the park (verify sees the consistent
-/// pre-publish generation and returns Ok) — this test fails.
-/// After release, the fixed restore settles the publish and the
-/// restored rows are exact. The bulk rows land in the
+/// pre-publish pause (point 3, scoped to the 2026.03.09 partition
+/// root, first matching job skipped) and assert the restore thread
+/// does not report success while that publish is unsettled. On the
+/// pre-fix code the restore completes during the park (verify sees
+/// the consistent pre-publish generation and returns Ok) — this
+/// test fails. After release, the fixed restore settles the publish
+/// and the restored rows are exact. The bulk rows land in the
 /// transaction, so the leader's first 03-09 seal build (150k
 /// rows) is still running when the tiny follow-up INSERT
 /// appends and its post-append round logs a second
 /// SealPartition for 03-09 (the partition has no parted index
 /// yet): the WAL carries two 03-09 seal records and replay
-/// schedules two publishes. The second build is likewise long
-/// enough to arm the pause after the first publish (`.layout`
-/// body_rows=150000) and before the second publish; the pause
-/// is one-shot and scoped, so the first job (already past
-/// point 3 when armed) is unaffected.
+/// schedules two publishes. The pause is armed BEFORE the restore
+/// starts and the hook itself skips the first matching publish
+/// (#488): parking depends only on job order at the checkpoint,
+/// never on a poller observing the first publish (`.layout`
+/// body_rows=150000) and arming before the second build finishes —
+/// the race that lost the park under FULL-suite load.
 #[tokio::test]
 async fn pitr_restore_waits_for_replay_seal_publish_before_reporting() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -384,6 +385,14 @@ async fn pitr_restore_waits_for_replay_seal_publish_before_reporting() {
 
     let dest = root.join("pitr-all");
     let dest09 = dest.join("2026.03.09").join("t");
+    // #488: arm BEFORE the restore starts, scoped to the 2026.03.09
+    // partition root with the first matching publish skipped, so the
+    // LAST 03-09 job parks at its pre-publish pause regardless of
+    // scheduling. Hold the #453 serialization lock for the whole
+    // park: the hook state is process-global and the park occupies
+    // the single bg-seal worker.
+    let _serial = esuyo_tsdb::bg_seal::serial366_lock();
+    esuyo_tsdb::bg_seal::set_pause_for_root_skipping(3, Some(&dest09), 1);
     let (tx, rx) = std::sync::mpsc::channel();
     let (b2, d2, a2) = (backup.clone(), dest.clone(), archive.clone());
     let restore_thread = std::thread::spawn(move || {
@@ -391,31 +400,20 @@ async fn pitr_restore_waits_for_replay_seal_publish_before_reporting() {
         let _ = tx.send(r);
     });
 
-    // Arm the one-shot pre-publish park for 2026.03.09 only, as
-    // soon as the first 03-09 publish lands (root `.layout`
-    // body_rows=150000), so the LAST 03-09 job parks at publish.
-    let layout09 = dest09.join(".layout");
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let mut armed = false;
-    while std::time::Instant::now() < deadline {
-        if let Ok(text) = std::fs::read_to_string(&layout09) {
-            let body_rows: Option<u64> =
-                text.split_whitespace().nth(2).and_then(|s| s.parse().ok());
-            if body_rows == Some(150_000) {
-                esuyo_tsdb::bg_seal::set_pause_for_root(3, Some(&dest));
-                armed = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(
-        armed,
-        "first 2026.03.09 replay publish never landed (N=1 partition)"
-    );
     assert!(
         esuyo_tsdb::bg_seal::wait_pause(3, Duration::from_secs(60)),
         "last 2026.03.09 replay seal never reached the pre-publish park"
+    );
+    // The parked job must be the LAST one: the first 03-09 publish
+    // (body_rows=150000) has landed, the second has not.
+    let layout09 = dest09.join(".layout");
+    let parked_body_rows: Option<u64> = std::fs::read_to_string(&layout09)
+        .ok()
+        .and_then(|text| text.split_whitespace().nth(2).and_then(|s| s.parse().ok()));
+    assert_eq!(
+        parked_body_rows,
+        Some(150_000),
+        "parked seal must be the last 2026.03.09 job (first publish landed, N=1)"
     );
     // While the publish is parked unsettled, a correct restore
     // must still be waiting (its settle barrier), not done.
