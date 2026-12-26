@@ -93,7 +93,9 @@ def static_checks(src):
     check("backup manifest written at v3",
           re.search(r"version: 3,", ops) is not None)
 
-    raft = read(os.path.join(src, "src/repl/raft.rs"))
+    raft_dir = os.path.join(src, "src/repl/raft")
+    raft = "".join(read(os.path.join(raft_dir, fn))
+                   for fn in sorted(os.listdir(raft_dir)) if fn.endswith(".rs"))
     check("raft write-batch env vars documented exist",
           "ESUYO_RAFT_WRITE_BATCH_MS" in raft and "ESUYO_RAFT_WRITE_BATCH_QUIET_MS" in raft
           and "ESUYO_RAFT_WRITE_BATCH" in raft)

@@ -5390,9 +5390,9 @@ fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> O
             ))
         }
     };
-    // #458/#464: register this transient audit mapping with a
-    // weak pin held across the read below (the `Arc<Mmap>` below
-    // is the live pin); on conflict with an in-flight in-place
+    // #458/#464/#470: register this transient audit mapping with an
+    // owned pin held across the read below (the `Arc<PinnedMmap>`
+    // below unpins on drop); on conflict with an in-flight in-place
     // cut, remap from the now-current length. Identity comes from
     // the opened descriptor's metadata.
     let blob_file_meta = blob_file.metadata().ok();
@@ -5402,7 +5402,7 @@ fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> O
         let mut mapped = None;
         for _attempt in 0..1000 {
             let m = match unsafe { Mmap::map(&blob_file) } {
-                Ok(m) => Arc::new(m),
+                Ok(m) => m,
                 Err(e) => {
                     return Some(format!(
                         "column {:?} text-var blob unreadable: {e}",
@@ -5411,12 +5411,12 @@ fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> O
                 }
             };
             let key = blob_file_meta.as_ref().map_or((0, 0), mapping_key);
-            match try_pin_mapping(key, m.len() as u64, Arc::downgrade(&m)) {
-                PinOutcome::Pinned => {
-                    mapped = Some(m);
+            match pin_mapping(m, key) {
+                Some(pinned) => {
+                    mapped = Some(Arc::new(pinned));
                     break;
                 }
-                PinOutcome::Conflict => continue,
+                None => continue,
             }
         }
         if mapped.is_none() {
@@ -10826,16 +10826,25 @@ fn column_rows_and_partial(column: &ColumnDef, meta_len: u64) -> (usize, usize) 
 
 static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Process-wide registry of live column mappings (#458 speed fix).
+/// Process-wide registry of live column mappings (#458 speed fix,
+/// #470 self-unregistering pins).
 ///
 /// Every `Partition` column mapping (`mmap_for_index`, the
-/// variable-numeric offsets/blob pair) registers a pin keyed by the
-/// file's `(device, inode)` with its mapped length: the registry
-/// holds a [`std::sync::Weak`] to the mapping itself, so the pin
-/// is live exactly while any `Arc<Mmap>` clone of that mapping
-/// lives — a cached cell, a snapshot clone, or a raw mapping a
-/// caller is still holding (#464). A pin tied to the cell alone
-/// would silently expire while a held mapping remained. A
+/// variable-numeric offsets/blob pair) is a [`PinnedMmap`] keyed by
+/// the file's `(device, inode)` with its mapped length. The mapping
+/// owns its pin: the registry holds only a count per
+/// `(key, length)`, incremented by [`pin_mapping`] and decremented
+/// by `PinnedMmap`'s `Drop` via [`unpin_mapping`], so an entry exists
+/// exactly while some `Arc<PinnedMmap>` clone of that mapping lives
+/// — a cached cell, a snapshot clone, or a raw mapping a caller is
+/// still holding (#464) — and disappears the moment the last clone
+/// drops, whichever statement (DROP, TRUNCATE, tier MOVE, VACUUM,
+/// COMPRESS, DROP COLUMN, COW rename, follower apply) removed the
+/// file. No file, path or DDL hook is involved, so no dead entry can
+/// outlive its mapping and no sweep, prune or directory walk exists
+/// to miss a shape. A pin tied to the cell alone would silently
+/// expire while a held mapping remained; the `Arc<PinnedMmap>` is
+/// shared by every holder, so the count covers every holder. A
 /// shrink may cut in place — main's O(1) metadata cost — only when
 /// the file is singly linked and no registered mapping reaches
 /// past the new end; otherwise it pays the COW copy (or fails
@@ -10843,11 +10852,13 @@ static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 ///
 /// Race protocol (no reader/cutter window): both sides serialise
 /// on this one mutex, which is a leaf lock (never held across I/O
-/// or any other lock).
-/// * Mapper: `Mmap::map` first, then [`try_pin_mapping`]. If a cut
-///   to `D < len` is in progress the pin is refused (`Conflict`)
-///   and the mapper drops the mapping and retries from a fresh
-///   metadata read — it never keeps a mapping past a new end.
+/// or any other lock, and never held while a `PinnedMmap` drops —
+/// the registry stores only counts, so no drop can run under it).
+/// * Mapper: `Mmap::map` first, then [`pin_mapping`]. If a cut
+///   to `D < len` is in progress the pin is refused (`None`)
+///   and the mapper drops the unregistered mapping and retries
+///   from a fresh open — it never keeps a mapping past a new end,
+///   and an unregistered mapping is never stored.
 /// * Cutter (callers hold the writer guard):
 ///   [`try_begin_in_place_cut`] checks the pins and marks the
 ///   inode "cutting to `desired`" under the same lock hold, then
@@ -10855,7 +10866,11 @@ static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 ///   the mark is seen by the check (→ COW); a pin attempted after
 ///   the mark conflicts iff it reaches past `desired`. There is
 ///   no interleaving in which a mapping longer than `desired`
-///   survives an in-place cut to `desired`.
+///   survives an in-place cut to `desired`. A cut that races a
+///   just-dropped mapping either still sees its count (→ COW,
+///   safe) or runs after the unpin, when no reader can touch the
+///   pages (`Drop` runs only when no reference or borrowed slice
+///   can exist).
 ///
 /// Scope: in-process mappings only (the engine is a single
 /// server process; previous-incarnation readers are handles in
@@ -10864,49 +10879,52 @@ static TRUNCATE_COW_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// `.attrs` reader) cannot race a cut because the cutter holds
 /// the same guard; the checksum audit's blob map registers
 /// explicitly. Compressed `.cz` containers are immutable and
-/// never cut, so they are not registered.
-#[cfg(unix)]
+/// never cut, so they stay plain `Arc<Mmap>` and are not registered.
 type MappingKey = (u64, u64);
 
-#[cfg(not(unix))]
-type MappingKey = (u64, u64);
+/// A column mapping that owns its registry pin (#470).
+///
+/// The pin is registered by [`pin_mapping`] before this value is
+/// stored or read, and removed by `Drop` when the last
+/// `Arc<PinnedMmap>` clone drops. Fields are private so no caller
+/// can wrap a registered length in a fresh mapping (or vice versa).
+struct PinnedMmap {
+    map: Mmap,
+    key: MappingKey,
+}
+
+impl std::ops::Deref for PinnedMmap {
+    type Target = Mmap;
+
+    fn deref(&self) -> &Mmap {
+        &self.map
+    }
+}
+
+impl std::fmt::Debug for PinnedMmap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedMmap")
+            .field("len", &self.map.len())
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+impl Drop for PinnedMmap {
+    fn drop(&mut self) {
+        unpin_mapping(self.key, self.map.len() as u64);
+    }
+}
 
 #[cfg(unix)]
 #[derive(Default)]
 struct MappingRegistry {
-    /// Live pins per inode: mapped length -> weak refs to the
-    /// mappings. Dead weaks are pruned at check time (and swept
-    /// wholesale when the map grows large in `try_begin_...`), so
-    /// an entry exists only while some `Arc<Mmap>` clone lives.
-    pins: HashMap<MappingKey, BTreeMap<u64, Vec<std::sync::Weak<Mmap>>>>,
+    /// Live pin counts per inode: mapped length -> number of live
+    /// `PinnedMmap` values. An entry is removed by the matching
+    /// `Drop`, so counts are exact at all times (no dead entries).
+    pins: HashMap<MappingKey, BTreeMap<u64, usize>>,
     /// Inodes with an in-place cut in flight: inode -> new length.
     cutting: HashMap<MappingKey, u64>,
-}
-
-#[cfg(unix)]
-impl MappingRegistry {
-    /// Drop dead weak refs (and now-empty lengths/inodes) for `key`.
-    fn prune_key(&mut self, key: &MappingKey) {
-        if let Some(lens) = self.pins.get_mut(key) {
-            lens.retain(|_, weaks| {
-                weaks.retain(|w| w.upgrade().is_some());
-                !weaks.is_empty()
-            });
-            if lens.is_empty() {
-                self.pins.remove(key);
-            }
-        }
-    }
-
-    /// Drop dead weak refs across all inodes (bounded sweep so
-    /// long-lived servers do not accumulate dead entries per
-    /// generation ever mapped).
-    fn prune_all(&mut self) {
-        let keys: Vec<MappingKey> = self.pins.keys().copied().collect();
-        for key in &keys {
-            self.prune_key(key);
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -10932,39 +10950,56 @@ fn mapping_key(meta: &fs::Metadata) -> MappingKey {
     }
 }
 
-enum PinOutcome {
-    Pinned,
-    /// An in-place cut to below `len` is in flight; the caller must
-    /// drop its mapping and retry from a fresh open.
-    Conflict,
+/// Wrap `map` in a [`PinnedMmap`] and register its pin under `key`
+/// at the mapped length, unless an in-place cut to below that
+/// length is in flight for that inode (then `None`: the caller
+/// drops the unregistered mapping — `map` drops inside this call —
+/// and retries from a fresh open). Identity must come from the
+/// opened file descriptor, never from pre-open path metadata (#464).
+/// Off Unix the registry is inert and this always succeeds.
+fn pin_mapping(map: Mmap, key: MappingKey) -> Option<PinnedMmap> {
+    #[cfg(unix)]
+    {
+        let len = map.len() as u64;
+        let mut reg = crate::lock(mapping_registry());
+        if let Some(&cutting_to) = reg.cutting.get(&key) {
+            if cutting_to < len {
+                return None;
+            }
+        }
+        *reg.pins.entry(key).or_default().entry(len).or_insert(0) += 1;
+    }
+    #[cfg(not(unix))]
+    let _ = key;
+    Some(PinnedMmap { map, key })
 }
 
-/// Register `weak` (a downgrade of the just-created mapping) under
-/// `key` at mapped length `len`, unless an in-place cut to below
-/// `len` is in flight for that inode (then `Conflict`: the caller
-/// drops the mapping and retries). Identity must come from the
-/// opened file descriptor, never from pre-open path metadata (#464).
-#[cfg(unix)]
-fn try_pin_mapping(key: MappingKey, len: u64, weak: std::sync::Weak<Mmap>) -> PinOutcome {
-    let mut reg = crate::lock(mapping_registry());
-    if let Some(&cutting_to) = reg.cutting.get(&key) {
-        if cutting_to < len {
-            return PinOutcome::Conflict;
+/// Remove one pin registered by [`pin_mapping`]; called only from
+/// `PinnedMmap::drop`, never while the registry lock is held by the
+/// dropping thread (the registry holds no mapping references, so no
+/// `Drop` can run under its lock). Removes the length at count 0
+/// and the key when its length map empties. Inert off Unix.
+fn unpin_mapping(key: MappingKey, len: u64) {
+    #[cfg(unix)]
+    {
+        let mut reg = crate::lock(mapping_registry());
+        if let Some(lens) = reg.pins.get_mut(&key) {
+            match lens.get_mut(&len) {
+                Some(count) if *count > 1 => *count -= 1,
+                Some(_) => {
+                    lens.remove(&len);
+                    if lens.is_empty() {
+                        reg.pins.remove(&key);
+                    }
+                }
+                None => {}
+            }
         }
     }
-    reg.pins
-        .entry(key)
-        .or_default()
-        .entry(len)
-        .or_default()
-        .push(weak);
-    PinOutcome::Pinned
-}
-
-#[cfg(not(unix))]
-fn try_pin_mapping(key: MappingKey, len: u64, weak: std::sync::Weak<Mmap>) -> PinOutcome {
-    let _ = (key, len, weak);
-    PinOutcome::Pinned
+    #[cfg(not(unix))]
+    {
+        let _ = (key, len);
+    }
 }
 
 /// Whether any live registered mapping of `key` reaches past
@@ -10974,8 +11009,7 @@ fn try_pin_mapping(key: MappingKey, len: u64, weak: std::sync::Weak<Mmap>) -> Pi
 #[cfg(unix)]
 #[allow(dead_code)] // read-only half of the atomic check; tests assert on it
 fn mapping_pinned_beyond(key: MappingKey, desired: u64) -> bool {
-    let mut reg = crate::lock(mapping_registry());
-    reg.prune_key(&key);
+    let reg = crate::lock(mapping_registry());
     reg.pins
         .get(&key)
         .and_then(|lens| lens.keys().next_back())
@@ -10987,6 +11021,22 @@ fn mapping_pinned_beyond(_key: MappingKey, _desired: u64) -> bool {
     false
 }
 
+/// Total live pin count for `key` (0 when the inode has no entry).
+/// Test-only: production paths never need to inspect exact counts.
+#[cfg(test)]
+fn mapping_pin_count(key: MappingKey) -> usize {
+    #[cfg(unix)]
+    {
+        let reg = crate::lock(mapping_registry());
+        reg.pins.get(&key).map_or(0, |lens| lens.values().sum())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = key;
+        0
+    }
+}
+
 /// Atomically: if no live mapping of `key` reaches past `desired`,
 /// mark an in-place cut to `desired` in flight and return `true`
 /// (the caller must [`end_in_place_cut`] after the `set_len` +
@@ -10994,10 +11044,6 @@ fn mapping_pinned_beyond(_key: MappingKey, _desired: u64) -> bool {
 #[cfg(unix)]
 fn try_begin_in_place_cut(key: MappingKey, desired: u64) -> bool {
     let mut reg = crate::lock(mapping_registry());
-    if reg.pins.len() > 4096 {
-        reg.prune_all();
-    }
-    reg.prune_key(&key);
     let pinned_beyond = reg
         .pins
         .get(&key)
@@ -12075,8 +12121,8 @@ fn recover_partition_dir_inner(
 /// captured at validation (`offsets_len`/`blob_len` below).
 #[derive(Debug, Clone)]
 struct VarPairMmap {
-    offsets: Arc<Mmap>,
-    blob: Option<Arc<Mmap>>,
+    offsets: Arc<PinnedMmap>,
+    blob: Option<Arc<PinnedMmap>>,
     dense: Option<Arc<crate::types::TextVarDenseOwned>>,
     /// Generation directory the pair was validated against.
     storage_dir: PathBuf,
@@ -12113,7 +12159,7 @@ pub struct Partition {
     // attribute caches and build counter live in `Arc`s so a per-query
     // snapshot handle can share the expensive state while keeping its
     // own opened-columns list and row-count watermark.
-    mmaps: Arc<Vec<OnceLock<Option<Arc<Mmap>>>>>,
+    mmaps: Arc<Vec<OnceLock<Option<Arc<PinnedMmap>>>>>,
     /// Blob mmaps for variable numeric columns (`None` cell = fixed
     /// column). Each `Some` holds `(offsets mmap, blob mmap)`; the blob
     /// is itself `None` for an empty (all-NULL / zero-row) blob, which
@@ -13125,7 +13171,7 @@ impl Partition {
     /// `None` (an empty column): a zero-length mmap is invalid, so
     /// empty files are never mapped. A missing file beside nonempty
     /// columns is `CorruptColumnFile`.
-    fn mmap_for_index(&self, idx: usize) -> Result<Option<Arc<Mmap>>> {
+    fn mmap_for_index(&self, idx: usize) -> Result<Option<Arc<PinnedMmap>>> {
         let cell = match self.mmaps.get(idx) {
             Some(cell) => cell,
             None => {
@@ -13165,7 +13211,7 @@ impl Partition {
         // converges immediately). Register-vs-cut is atomic under
         // the registry mutex (see `MappingRegistry`).
         let mut attempts = 0u32;
-        let initialized: Option<Arc<Mmap>> = 'attempt: loop {
+        let initialized: Option<Arc<PinnedMmap>> = 'attempt: loop {
             attempts += 1;
             if attempts > 1000 {
                 return Err(Error::Io(std::io::Error::other(
@@ -13222,15 +13268,10 @@ impl Partition {
             // COWs (pin seen), conflicts this pin (dropped +
             // retried), or already renamed (fd still names the
             // mapped inode — pin key is the fd's, correct either way).
-            let mmap =
-                Arc::new(unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?);
-            match try_pin_mapping(
-                mapping_key(&metadata),
-                mmap.len() as u64,
-                Arc::downgrade(&mmap),
-            ) {
-                PinOutcome::Pinned => break 'attempt Some(mmap),
-                PinOutcome::Conflict => continue 'attempt,
+            let mmap = unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+            match pin_mapping(mmap, mapping_key(&metadata)) {
+                Some(pinned) => break 'attempt Some(Arc::new(pinned)),
+                None => continue 'attempt,
             }
         };
         self.record_opened(&column.name.clone());
@@ -13694,7 +13735,7 @@ impl Partition {
                     None => return Err(Error::UnknownColumn(format!("#{idx}"))),
                 };
                 let bytes: &[u8] = &mmap;
-                // SAFETY: the `Arc<Mmap>` is cached inside `self` and is only
+                // SAFETY: the `Arc<PinnedMmap>` is cached inside `self` and is only
                 // dropped by `close(&mut self)`, which cannot run while a
                 // `&'a self` borrow (and thus this slice) is outstanding. The
                 // returned slice therefore stays valid for `'a` even though the
@@ -13777,17 +13818,15 @@ impl Partition {
                         // only an early width/zero check; the slice
                         // cast revalidates the actual mapping.)
                         let file = File::open(&offsets_path)?;
-                        let mmap = Arc::new(
-                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?,
-                        );
-                        match try_pin_mapping(
+                        let raw_mmap =
+                            unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
+                        let mmap = match pin_mapping(
+                            raw_mmap,
                             mapping_key(&file.metadata().map_err(Error::Io)?),
-                            mmap.len() as u64,
-                            Arc::downgrade(&mmap),
                         ) {
-                            PinOutcome::Pinned => {}
-                            PinOutcome::Conflict => continue 'attempt,
-                        }
+                            Some(pinned) => Arc::new(pinned),
+                            None => continue 'attempt,
+                        };
                         let blob_file_early = File::open(&blob_path).ok();
                         let blen = blob_file_early
                             .as_ref()
@@ -13824,18 +13863,12 @@ impl Partition {
                                 Some(f) => f,
                                 None => File::open(&blob_path)?,
                             };
-                            let bmap = Arc::new(
-                                unsafe { Mmap::map(&blob_file) }
-                                    .map_err(|e| Error::Mmap(e.to_string()))?,
-                            );
+                            let raw_bmap = unsafe { Mmap::map(&blob_file) }
+                                .map_err(|e| Error::Mmap(e.to_string()))?;
                             let bmeta_now = blob_file.metadata().map_err(Error::Io)?;
-                            match try_pin_mapping(
-                                mapping_key(&bmeta_now),
-                                bmap.len() as u64,
-                                Arc::downgrade(&bmap),
-                            ) {
-                                PinOutcome::Pinned => Some(bmap),
-                                PinOutcome::Conflict => continue 'attempt,
+                            match pin_mapping(raw_bmap, mapping_key(&bmeta_now)) {
+                                Some(pinned) => Some(Arc::new(pinned)),
+                                None => continue 'attempt,
                             }
                         };
                         // A zero-length span is the only NULL encoding. Any
@@ -14347,18 +14380,18 @@ mod tests {
         expect_dense_none(&snap, "snapshot clone sharing the cell");
     }
 
-    /// #458/#464 registry protocol: the atomic check-and-mark, the
-    /// mapper-side conflict for a pin reaching past an in-flight
-    /// cut, and pin release when the last `Arc<Mmap>` clone drops
-    /// (weak-ref pins). Key is a fake inode no real file maps
-    /// (parallel tests cannot collide on it); the mappings are
-    /// real temp files so `Weak<Mmap>` lifetimes are genuine.
+    /// #458/#464/#470 registry protocol: the atomic check-and-mark,
+    /// the mapper-side conflict for a pin reaching past an in-flight
+    /// cut, and pin release when the last `Arc<PinnedMmap>` clone
+    /// drops (the mapping owns its pin). Keys are fake inodes no
+    /// real file maps (parallel tests cannot collide on them); the
+    /// mappings are real temp files so lengths/lifetimes are genuine.
     #[cfg(unix)]
     #[test]
     fn mapping_registry_pin_conflict_protocol() {
         use std::io::Write as _;
         let dir = tempfile::tempdir().expect("tempdir");
-        let make_map = |name: &str, len: usize| -> Arc<Mmap> {
+        let make_map = |name: &str, len: usize| -> Mmap {
             let path = dir.path().join(name);
             let mut f = fs::OpenOptions::new()
                 .read(true)
@@ -14367,34 +14400,27 @@ mod tests {
                 .truncate(true)
                 .open(&path)
                 .expect("create");
-            f.write_all(&vec![0u8; len]).expect("write");
+            f.write_all(&vec![7u8; len]).expect("write");
             f.sync_all().expect("sync");
-            Arc::new(unsafe { Mmap::map(&f) }.expect("map"))
+            unsafe { Mmap::map(&f) }.expect("map")
         };
-        let within_map = make_map("within", 4096);
-        let beyond_map = make_map("beyond", 4160);
         let key: MappingKey = (u64::MAX - 1, 424_242_423);
         assert!(!mapping_pinned_beyond(key, 4096), "no pins yet");
+        assert_eq!(mapping_pin_count(key), 0, "no pins yet");
         assert!(
             try_begin_in_place_cut(key, 4096),
             "unpinned inode may begin an in-place cut"
         );
         assert!(
-            matches!(
-                try_pin_mapping(key, 4160, Arc::downgrade(&beyond_map)),
-                PinOutcome::Conflict
-            ),
+            pin_mapping(make_map("beyond1", 4160), key).is_none(),
             "pin reaching past the in-flight cut must conflict (mapper retries)"
         );
-        match try_pin_mapping(key, 4096, Arc::downgrade(&within_map)) {
-            PinOutcome::Pinned => {}
-            PinOutcome::Conflict => panic!("pin at exactly the cut length must be allowed"),
-        }
+        let within = pin_mapping(make_map("within", 4096), key)
+            .expect("pin at exactly the cut length must be allowed");
         end_in_place_cut(key);
-        match try_pin_mapping(key, 4160, Arc::downgrade(&beyond_map)) {
-            PinOutcome::Pinned => {}
-            PinOutcome::Conflict => panic!("pin after the cut cleared must be allowed"),
-        }
+        let beyond = pin_mapping(make_map("beyond", 4160), key)
+            .expect("pin after the cut cleared must be allowed");
+        assert_eq!(mapping_pin_count(key), 2, "both pins registered");
         assert!(
             mapping_pinned_beyond(key, 4096),
             "long pin registered -> next cut must COW"
@@ -14403,20 +14429,629 @@ mod tests {
             !mapping_pinned_beyond(key, 4160),
             "pin at exactly len does not reach past len"
         );
-        // A raw clone held beyond any cell keeps the pin live.
-        let held = Arc::clone(&beyond_map);
-        drop(beyond_map);
+        assert_eq!(within[0], 7, "pinned mapping is readable");
+        // A held `Arc` clone beyond any cell keeps the pin live:
+        // the count drops only when the last clone (`held`) drops.
+        let held = Arc::new(beyond);
+        let held_clone = Arc::clone(&held);
+        drop(held);
+        assert_eq!(mapping_pin_count(key), 2, "held clone keeps both pins");
         assert!(
             mapping_pinned_beyond(key, 4096),
-            "held Arc clone keeps the weak pin live"
+            "held Arc clone keeps the pin live"
         );
-        drop(held);
+        drop(held_clone);
+        assert_eq!(
+            mapping_pin_count(key),
+            1,
+            "only the within-length pin remains"
+        );
         assert!(
             !mapping_pinned_beyond(key, 4096),
-            "dropping the last mapping clone releases the inode"
+            "dropping the last long mapping releases its length"
         );
-        drop(within_map);
+        assert!(
+            mapping_pinned_beyond(key, 4095),
+            "the remaining 4096 pin still reaches past 4095"
+        );
+        drop(within);
+        assert_eq!(mapping_pin_count(key), 0, "key absent after the last drop");
+        assert!(
+            try_begin_in_place_cut(key, 4096),
+            "unpinned inode may begin an in-place cut again"
+        );
+        end_in_place_cut(key);
         println!("mapping_registry_pin_conflict_protocol N=1 conflict+release ok");
+    }
+
+    /// #470 advice test 1: two pins of one (key, len) — dropping one
+    /// must leave the other protecting the length (a cut below it
+    /// still COWs); dropping both removes the key. This is the
+    /// mutation-sensitive check: an `unpin` that removed the whole
+    /// key would fail the count/cut assertions after the first drop.
+    #[cfg(unix)]
+    #[test]
+    fn mapping_registry_two_pins_same_len_unpin_one() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_map = |name: &str| -> Mmap {
+            let path = dir.path().join(name);
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("create");
+            f.write_all(&vec![1u8; 4096]).expect("write");
+            f.sync_all().expect("sync");
+            unsafe { Mmap::map(&f) }.expect("map")
+        };
+        let key: MappingKey = (u64::MAX - 2, 424_242_424);
+        let a = pin_mapping(make_map("a"), key).expect("pin a");
+        let b = pin_mapping(make_map("b"), key).expect("pin b");
+        assert_eq!(mapping_pin_count(key), 2, "two pins of one (key, len)");
+        drop(a);
+        assert_eq!(
+            mapping_pin_count(key),
+            1,
+            "one pin survives the other's drop"
+        );
+        assert!(
+            mapping_pinned_beyond(key, 4095),
+            "surviving pin still reaches past a cut to 4095"
+        );
+        assert!(
+            !try_begin_in_place_cut(key, 4095),
+            "in-place cut below the surviving pin must be refused (COW)"
+        );
+        drop(b);
+        assert_eq!(mapping_pin_count(key), 0, "key absent after both drops");
+        assert!(
+            try_begin_in_place_cut(key, 4095),
+            "no live pin -> in-place cut may begin"
+        );
+        end_in_place_cut(key);
+        println!("mapping_registry_two_pins_same_len_unpin_one N=2 ok");
+    }
+
+    /// #470 advice test 2: two lengths on one key — the cut check
+    /// follows the largest live length, and unpinning the largest
+    /// re-exposes the next length down.
+    #[cfg(unix)]
+    #[test]
+    fn mapping_registry_cut_check_follows_largest_len() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_map = |name: &str, len: usize| -> Mmap {
+            let path = dir.path().join(name);
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("create");
+            f.write_all(&vec![2u8; len]).expect("write");
+            f.sync_all().expect("sync");
+            unsafe { Mmap::map(&f) }.expect("map")
+        };
+        let key: MappingKey = (u64::MAX - 3, 424_242_425);
+        let small = pin_mapping(make_map("small", 4096), key).expect("pin small");
+        let large = pin_mapping(make_map("large", 8192), key).expect("pin large");
+        assert_eq!(mapping_pin_count(key), 2);
+        assert!(
+            !try_begin_in_place_cut(key, 4096),
+            "largest live len (8192) governs: cut to 4096 refused"
+        );
+        assert!(
+            !try_begin_in_place_cut(key, 5000),
+            "largest live len (8192) governs: cut to 5000 refused"
+        );
+        assert!(
+            try_begin_in_place_cut(key, 8192),
+            "cut to exactly the largest len allowed"
+        );
+        end_in_place_cut(key);
+        drop(large);
+        assert_eq!(mapping_pin_count(key), 1);
+        assert!(
+            try_begin_in_place_cut(key, 4096),
+            "after unpinning the largest, cut to the next len allowed"
+        );
+        end_in_place_cut(key);
+        assert!(
+            !try_begin_in_place_cut(key, 4095),
+            "remaining pin still refuses a shorter cut"
+        );
+        drop(small);
+        assert_eq!(mapping_pin_count(key), 0, "key absent after both drops");
+        println!("mapping_registry_cut_check_follows_largest_len N=2 ok");
+    }
+
+    /// #470 advice test 3: threads mapping/dropping one real inode
+    /// while another thread runs the begin/end in-place-cut protocol
+    /// on the same key: no panic, no deadlock, every pinned mapping
+    /// readable (no SIGBUS-class torn view), registry empty at the end.
+    #[cfg(unix)]
+    #[test]
+    fn mapping_registry_concurrent_map_drop_and_cut() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("col");
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("create");
+            f.write_all(&vec![9u8; 8192]).expect("write");
+            f.sync_all().expect("sync");
+        }
+        let meta = fs::metadata(&path).expect("meta");
+        let key = mapping_key(&meta);
+        let desired = 4096u64;
+        let mappers = 4usize;
+        let iters = 250usize;
+        let cut_cycles = 250usize;
+        let bad = Arc::new(AtomicUsize::new(0));
+        let ok = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..mappers {
+            let path = path.clone();
+            let bad = Arc::clone(&bad);
+            let ok = Arc::clone(&ok);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..iters {
+                    let mut pinned = None;
+                    for _attempt in 0..1000 {
+                        let file = File::open(&path).expect("open");
+                        let meta = file.metadata().expect("fd meta");
+                        let raw = unsafe { Mmap::map(&file) }.expect("map");
+                        match pin_mapping(raw, mapping_key(&meta)) {
+                            Some(p) => {
+                                pinned = Some(p);
+                                break;
+                            }
+                            None => continue,
+                        }
+                    }
+                    match pinned {
+                        Some(p) => {
+                            let arc = Arc::new(p);
+                            if arc.len() == 8192 && arc[0] == 9 && arc[8191] == 9 {
+                                ok.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                bad.fetch_add(1, Ordering::Relaxed);
+                            }
+                            drop(arc);
+                        }
+                        None => {
+                            bad.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }));
+        }
+        let bad_c = Arc::clone(&bad);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..cut_cycles {
+                if try_begin_in_place_cut(key, desired) {
+                    end_in_place_cut(key);
+                }
+                std::thread::yield_now();
+            }
+            let _ = bad_c;
+        }));
+        for h in handles {
+            h.join().expect("thread join (no deadlock/panic)");
+        }
+        let ok_n = ok.load(Ordering::Relaxed);
+        let bad_n = bad.load(Ordering::Relaxed);
+        assert_eq!(
+            bad_n, 0,
+            "every pinned mapping readable, none lost to a cut"
+        );
+        assert_eq!(ok_n, mappers * iters, "all mapper iterations completed");
+        assert_eq!(
+            mapping_pin_count(key),
+            0,
+            "registry empty for the inode at the end"
+        );
+        println!(
+            "mapping_registry_concurrent_map_drop_and_cut N={} bad={} ok",
+            mappers * iters + cut_cycles,
+            bad_n
+        );
+    }
+
+    /// #470 shape seed: write a table's own files directly through
+    /// `Table` (the review-probe seeding of rounds 1-3), so the
+    /// `Engine` opens disk-native partitions.
+    #[cfg(unix)]
+    fn pinreg_seed_table(
+        root: &std::path::Path,
+        name: &str,
+        dates_n: usize,
+        rows: usize,
+        cols_n: usize,
+    ) {
+        let base_ts: i64 = 1_767_225_600_000_000_000;
+        let schema: Vec<ColumnDef> =
+            std::iter::once(ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"))
+                .chain(
+                    (0..cols_n.saturating_sub(2))
+                        .map(|i| ColumnDef::new(format!("c{i}"), ColumnType::Long).expect("long")),
+                )
+                .chain(std::iter::once(
+                    ColumnDef::new("px", ColumnType::Float).expect("px"),
+                ))
+                .collect();
+        let symbols = Arc::new(Mutex::new(
+            crate::symbol::SymbolDictionary::open(root).expect("dict"),
+        ));
+        let ro = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seal = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut table = crate::table::Table::new(
+            root.to_path_buf(),
+            name.to_string(),
+            schema,
+            symbols,
+            ro,
+            seal,
+        );
+        for d in 0..dates_n {
+            let date = Date::new(2026, 12, 1 + d as u8).expect("date");
+            let mut cols = Vec::with_capacity(cols_n);
+            cols.push(crate::types::ColumnData::Timestamp(
+                (0..rows)
+                    .map(|j| base_ts + (d * rows + j) as i64 * 1_000_000)
+                    .collect(),
+            ));
+            for k in 0..cols_n.saturating_sub(2) {
+                cols.push(crate::types::ColumnData::Long(
+                    (0..rows).map(|j| (d * rows + j + k) as i64).collect(),
+                ));
+            }
+            cols.push(crate::types::ColumnData::Float(
+                (0..rows).map(|j| (d * rows + j) as f64).collect(),
+            ));
+            table.append_columns(date, cols).expect("append date");
+        }
+        table.flush().expect("flush");
+    }
+
+    /// `(dev, ino)` keys of every regular file under
+    /// `<root>/<date>/<table>/…` for `dates_n` December-2026 dates
+    /// (missing dirs contribute nothing; tier-warm roots pass too).
+    #[cfg(unix)]
+    fn pinreg_file_keys(
+        root: &std::path::Path,
+        table: &str,
+        dates_n: usize,
+        only_name: Option<&str>,
+    ) -> Vec<MappingKey> {
+        let mut keys = Vec::new();
+        let mut stack: Vec<PathBuf> = (0..dates_n)
+            .map(|d| root.join(format!("2026.12.{:02}", 1 + d)).join(table))
+            .collect();
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for ent in rd.flatten() {
+                let path = ent.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file()
+                    && only_name.is_none_or(|n| path.file_name().is_some_and(|f| f == n))
+                {
+                    if let Ok(meta) = fs::metadata(&path) {
+                        keys.push(mapping_key(&meta));
+                    }
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    #[cfg(unix)]
+    fn pinreg_entries(keys: &[MappingKey]) -> usize {
+        keys.iter().map(|k| mapping_pin_count(*k)).sum()
+    }
+
+    /// #470 advice test 4 (shapes): warm the cache through real SQL,
+    /// record the pinned file keys of `t`, run one maintenance
+    /// statement, and check by those keys (tests share the process,
+    /// so never by global counts) that entries never exceed the
+    /// live-mapping pins counted before the statement — and that
+    /// they reach zero once the engine (the last possible holder of
+    /// a cached template mapping) is dropped. A non-zero immediate
+    /// count would be a *live* mapping of a removed file held by a
+    /// cache, which the println records per shape. The terminal
+    /// DROP in the non-terminal shapes also exercises the composed
+    /// shape the round-3 review found leaking. Negative control:
+    /// on pristine main the pre-#470 registry has no such invariant
+    /// (dead weaks accumulate; see the harness evidence).
+    #[cfg(unix)]
+    #[test]
+    fn pinreg_shapes_entries_bounded_by_live_mappings() {
+        let shapes = [
+            "drop", "truncate", "replace", "tier", "vacuum", "compress", "dropcol",
+        ];
+        let mut total_tracked = 0usize;
+        for shape in shapes {
+            let root = std::env::temp_dir()
+                .join(format!("pinreg470-shape-{shape}-{}", std::process::id()));
+            let warm_root =
+                std::env::temp_dir().join(format!("pinreg470-warm-{shape}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&warm_root);
+            fs::create_dir_all(&root).expect("root");
+            fs::create_dir_all(&warm_root).expect("warm root");
+            pinreg_seed_table(&root, "t", 3, 40, 6);
+            pinreg_seed_table(&root, "keep", 1, 40, 3);
+            let options = if shape == "tier" {
+                crate::EngineOptions {
+                    tiers: vec![("warm".to_string(), warm_root.clone())],
+                    ..Default::default()
+                }
+            } else {
+                crate::EngineOptions::default()
+            };
+            let engine = crate::Engine::open_with_options(&root, options).expect("engine open");
+            let q = "SELECT count(*), sum(px) FROM t";
+            let r = engine.execute(q).expect("seed query t");
+            assert_eq!(
+                r.as_rows().expect("rows").rows()[0][0],
+                crate::sql::value::Value::Long(120)
+            );
+            let rk = engine
+                .execute("SELECT count(*), sum(px) FROM keep")
+                .expect("seed query keep");
+            assert_eq!(
+                rk.as_rows().expect("rows").rows()[0][0],
+                crate::sql::value::Value::Long(40)
+            );
+            let t_keys = pinreg_file_keys(&root, "t", 3, None);
+            let c0_keys = pinreg_file_keys(&root, "t", 3, Some("c0"));
+            assert!(!c0_keys.is_empty(), "{shape}: c0 files must exist before");
+            let pinned_keys: Vec<MappingKey> = t_keys
+                .iter()
+                .copied()
+                .filter(|k| mapping_pin_count(*k) > 0)
+                .collect();
+            let sum_before = pinreg_entries(&pinned_keys);
+            let c0_sum_before = pinreg_entries(&c0_keys);
+            assert!(
+                pinned_keys.len() >= 6,
+                "{shape}: warm query must pin t files (got {})",
+                pinned_keys.len()
+            );
+            assert!(
+                c0_sum_before >= 3,
+                "{shape}: c0 files pinned before (N={c0_sum_before})"
+            );
+
+            match shape {
+                "drop" => {
+                    engine.execute("DROP TABLE t").expect("drop table");
+                }
+                "truncate" => {
+                    engine.execute("TRUNCATE TABLE t").expect("truncate table");
+                }
+                "replace" => {
+                    engine
+                        .execute("CREATE OR REPLACE TABLE t (ts TIMESTAMP, px FLOAT)")
+                        .expect("create or replace table");
+                }
+                "tier" => {
+                    for d in ["2026-12-01", "2026-12-02"] {
+                        engine
+                            .execute(&format!("MOVE PARTITION '{d}' TO TIER warm"))
+                            .expect("move partition to warm");
+                    }
+                    engine.execute(q).expect("query after tier move");
+                    engine
+                        .execute("DROP TABLE t")
+                        .expect("drop after tier move");
+                }
+                "vacuum" => {
+                    engine
+                        .execute("DELETE FROM t WHERE c0 = 0")
+                        .expect("delete for vacuum");
+                    engine.execute("VACUUM TABLE t").expect("vacuum table");
+                    // Background vacuum may replace files asynchronously.
+                    for _ in 0..12 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        engine.execute(q).expect("query while vacuum settles");
+                    }
+                    engine.execute("DROP TABLE t").expect("drop after vacuum");
+                }
+                "compress" => {
+                    engine
+                        .execute("COMPRESS TABLE t FOR DATE '2026-12-01'")
+                        .expect("compress date");
+                    engine.execute(q).expect("query after compress");
+                    engine.execute("DROP TABLE t").expect("drop after compress");
+                }
+                "dropcol" => {
+                    engine
+                        .execute("ALTER TABLE t DROP COLUMN c0")
+                        .expect("drop column");
+                    engine
+                        .execute("DROP TABLE t")
+                        .expect("drop after drop column");
+                }
+                other => panic!("unknown shape {other}"),
+            }
+
+            let tracked: &[MappingKey] = if shape == "dropcol" {
+                &c0_keys
+            } else {
+                &pinned_keys
+            };
+            let sum_before_tracked = if shape == "dropcol" {
+                c0_sum_before
+            } else {
+                sum_before
+            };
+            let immediate = pinreg_entries(tracked);
+            println!(
+                "PINREG470_SHAPE {shape} tracked_keys={} sum_before={} immediate_after_stmt={immediate}",
+                tracked.len(),
+                sum_before_tracked
+            );
+            total_tracked += tracked.len();
+            assert!(
+                immediate <= sum_before_tracked,
+                "{shape}: entries {immediate} exceed live-mapping pins {sum_before_tracked} \
+                 counted before the statement (leak beyond live mappings)"
+            );
+            drop(engine);
+            let after_engine_drop = pinreg_entries(tracked);
+            println!("PINREG470_SHAPE {shape} after_engine_drop={after_engine_drop}");
+            assert_eq!(
+                after_engine_drop, 0,
+                "{shape}: registry entries for removed/rewritten files survive with no live holder"
+            );
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&warm_root);
+        }
+        assert!(total_tracked > 0, "shape test examined N operand keys");
+        println!("pinreg_shapes_entries_bounded_by_live_mappings N={total_tracked} shapes=7 ok");
+    }
+
+    /// #470 advice test 4 (follower): a replicated DROP applied
+    /// through the real follower apply path; the dropped table's
+    /// keys must reach zero with no live holder, bounded by the
+    /// pre-drop live count immediately after apply.
+    #[cfg(unix)]
+    #[test]
+    fn pinreg_follower_apply_drop_reclaims_keys() {
+        use crate::repl::log::scan_wal_dir_read_only;
+        use crate::repl::{LogRecord, RecordKind, ReplConfig, ReplState, Role};
+        let leader_root =
+            std::env::temp_dir().join(format!("pinreg470-foll-leader-{}", std::process::id()));
+        let follower_root =
+            std::env::temp_dir().join(format!("pinreg470-foll-follower-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&leader_root);
+        let _ = fs::remove_dir_all(&follower_root);
+        fs::create_dir_all(&leader_root).expect("leader root");
+        fs::create_dir_all(&follower_root).expect("follower root");
+        let lstate = ReplState::new(
+            leader_root.clone(),
+            ReplConfig {
+                node_id: "pinreg470-leader".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("leader repl state");
+        let _ = lstate.set_role(Role::Leader);
+        let leader = crate::Engine::open_with_options(
+            &leader_root,
+            crate::EngineOptions {
+                replication: Some(Arc::clone(&lstate)),
+                ..Default::default()
+            },
+        )
+        .expect("leader engine");
+        leader
+            .execute("CREATE TABLE t (ts TIMESTAMP, px FLOAT)")
+            .expect("create t");
+        leader
+            .execute(
+                "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.5), ('2026-12-12 10:00:00', 2.5)",
+            )
+            .expect("insert t");
+        leader
+            .execute("SELECT count(*), sum(px) FROM t")
+            .expect("leader select t");
+        leader
+            .execute("CREATE TABLE keep (ts TIMESTAMP, px FLOAT)")
+            .expect("create keep");
+        leader
+            .execute("INSERT INTO keep VALUES ('2026-12-11 10:00:00', 3.5)")
+            .expect("insert keep");
+        leader.execute("DROP TABLE t").expect("leader drop t");
+        drop(leader);
+        let records = scan_wal_dir_read_only(&lstate.wal_dir()).expect("scan leader wal");
+        let drop_idx = records
+            .iter()
+            .position(|r| matches!(r.kind, RecordKind::DropTable { ref name } if name == "t"))
+            .unwrap_or_else(|| panic!("DropTable record missing ({} records)", records.len()));
+        let fstate = ReplState::new(
+            follower_root.clone(),
+            ReplConfig {
+                node_id: "pinreg470-follower".to_string(),
+                initial_role: Some(Role::Replica),
+                ..Default::default()
+            },
+        )
+        .expect("follower repl state");
+        let follower = crate::Engine::open_with_options(
+            &follower_root,
+            crate::EngineOptions {
+                replication: Some(Arc::clone(&fstate)),
+                ..Default::default()
+            },
+        )
+        .expect("follower engine");
+        for rec in &records[..drop_idx] {
+            follower
+                .apply_log_record(rec)
+                .expect("apply preceding record");
+        }
+        let before_q = follower
+            .execute("SELECT count(*), sum(px) FROM t")
+            .expect("follower select t");
+        assert_eq!(
+            before_q.as_rows().expect("rows").rows()[0][0],
+            crate::sql::value::Value::Long(2),
+            "follower sees t rows before drop"
+        );
+        let t_keys = pinreg_file_keys(&follower_root, "t", 31, None);
+        let pinned_keys: Vec<MappingKey> = t_keys
+            .iter()
+            .copied()
+            .filter(|k| mapping_pin_count(*k) > 0)
+            .collect();
+        let sum_before = pinreg_entries(&pinned_keys);
+        assert!(
+            sum_before > 0,
+            "follower must pin t before drop (N={sum_before})"
+        );
+        let drop_rec = LogRecord::new(
+            records[drop_idx].seq,
+            records[drop_idx].term,
+            RecordKind::DropTable { name: "t".into() },
+        );
+        follower
+            .apply_log_record(&drop_rec)
+            .expect("apply DropTable on follower");
+        let immediate = pinreg_entries(&pinned_keys);
+        println!(
+            "PINREG470_FOLLOWER pinned_keys={} sum_before={} immediate_after_apply={immediate}",
+            pinned_keys.len(),
+            sum_before
+        );
+        assert!(
+            immediate <= sum_before,
+            "follower entries exceed live pins after apply: {immediate} > {sum_before}"
+        );
+        drop(follower);
+        assert_eq!(
+            pinreg_entries(&pinned_keys),
+            0,
+            "follower dropped-table keys survive with no live holder"
+        );
+        println!("pinreg_follower_apply_drop_reclaims_keys N={sum_before} ok");
+        let _ = fs::remove_dir_all(&leader_root);
+        let _ = fs::remove_dir_all(&follower_root);
     }
 
     #[test]
