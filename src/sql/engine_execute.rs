@@ -317,7 +317,7 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
         #[cfg(any(test, feature = "fault-inject"))]
-        if STALE_HANDLE_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if consume_stale_handle_once() {
             return Err(Error::SchemaChanged(
                 "table \"t\" schema changed (stale handle); retry the statement".to_string(),
             ));
