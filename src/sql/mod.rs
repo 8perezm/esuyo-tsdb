@@ -361,6 +361,17 @@ pub struct Engine {
     /// working) instead of risking further divergence.
     write_ban: std::sync::atomic::AtomicBool,
     write_ban_reason: std::sync::Mutex<Option<String>>,
+    /// #472 durable-watermark fence: the first WAL seq startup
+    /// replay skipped because its target partition is damaged
+    /// (0 = none). While set, the durable applied/synced watermarks
+    /// must never advance to/past it (see
+    /// `replay_wal_skipping_damaged`); mirrored into the repl
+    /// state's own fence, consulted only at the watermark/purge
+    /// choke points. Mirrored
+    /// durably in `<root>/.damaged-skip-fence` so a later boot (even
+    /// after the partition is restored) replays the skipped record
+    /// instead of treating it as applied.
+    pub(crate) damaged_skip_floor: std::sync::atomic::AtomicU64,
     /// Leader-side serial sequence allocator (design §10): durable
     /// high-water marks live in `<root>/.seq`; blocks are handed out
     /// before rows are materialised and committed via `SeqAlloc` WAL
@@ -510,6 +521,7 @@ impl Engine {
             delete_registry: std::sync::Mutex::new(tx::DeleteRegistry::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
+            damaged_skip_floor: std::sync::atomic::AtomicU64::new(0),
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
@@ -589,6 +601,7 @@ impl Engine {
             delete_registry: std::sync::Mutex::new(tx::DeleteRegistry::default()),
             write_ban: std::sync::atomic::AtomicBool::new(false),
             write_ban_reason: std::sync::Mutex::new(None),
+            damaged_skip_floor: std::sync::atomic::AtomicU64::new(0),
             sequences,
             explicit_txs: std::sync::Mutex::new(std::collections::HashMap::new()),
             explicit_tx_any_active: std::sync::atomic::AtomicBool::new(false),
@@ -1481,15 +1494,15 @@ impl Engine {
             // visible here only once the writer applies them.
             //
             // Damaged partitions are skipped by `recover_all` (with
-            // `skipped_error` reports; the open already warned). WAL
-            // replay into a skipped partition must NOT silently drop
-            // its records: `apply_append` re-derives the damage on
-            // access (`CorruptColumnFile`/`InvalidSchemaFile` from
-            // `row_count_for_date`) and the error propagates out of
-            // `replay_wal` without advancing `applied_seq` — the
-            // engine refuses to open rather than lose log records.
-            // (In Raft mode the same applies when committed entries
-            // are re-applied after startup.)
+            // `skipped_error` reports; the open already warned).
+            // #472 (superseding the earlier refuse-the-open policy):
+            // startup replay skips records targeting a damaged
+            // partition loudly (`replay_wal_skipping_damaged` below)
+            // instead of failing the whole open — the partition
+            // stays registered damaged and refuses every read/write,
+            // healthy tables work. Live-stream replay is unchanged.
+            // (In Raft mode the WAL is not replayed wholesale here;
+            // SM re-apply after startup keeps its own fencing.)
             if let Backend::Disk { db } = self.backend() {
                 if db.is_read_only() {
                     return Ok(());
@@ -1513,6 +1526,29 @@ impl Engine {
         if state.wal().is_none() {
             let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
             state.attach_wal(wal);
+        }
+        // #472/#478: a previous boot skipped a record for a damaged
+        // partition and left the durable fence marker. Restore it
+        // before replay: if any earlier session managed to persist
+        // the applied/synced watermarks at/past the fenced seq
+        // (e.g. a checkpoint that certified while the tx machinery
+        // had overwritten the in-memory blocked watermark), rewind
+        // the durable floors below it first — the skipped record
+        // must replay on this boot (after a restore it lands for
+        // real; while still damaged the loop below skips it again
+        // and re-fences). Manual mode only: Raft boot recovery owns
+        // its watermark rewinds.
+        let mut marker_floor = 0u64;
+        if is_disk && !state.is_raft_mode() {
+            if let Some(floor) = self.read_damaged_skip_marker() {
+                marker_floor = floor;
+                self.damaged_skip_floor
+                    .store(floor, std::sync::atomic::Ordering::SeqCst);
+                if state.persisted_synced_seq() >= floor || state.persisted_applied_seq() >= floor {
+                    state.rewind_applied_for_recovery(floor - 1)?;
+                }
+                state.set_damaged_skip_floor(floor);
+            }
         }
         self.load_replay_scope()?;
         // #205: a kill mid-ALTER/RENAME publish leaves partitions at
@@ -1538,7 +1574,28 @@ impl Engine {
         // replayed frame), so `Wal::open` above already rests an
         // empty restored WAL at `applied + 1` — the shape this
         // deleted repair used to manufacture at startup.
-        self.replay_wal()?;
+        // #472: when recovery skipped a partition as damaged (or a
+        // fence marker from an earlier boot exists), startup replay
+        // must not fail the whole open on a record targeting that
+        // partition (the #468 damaged verdict makes the physical
+        // count/apply refuse, which used to brick `Engine::open`
+        // whenever the WAL still held an Append for the partition
+        // above the synced floor — a ~1-in-30 flake in
+        // `partial_read_468`). The damaged-tolerant replay below
+        // skips those records for this boot only — loudly, without
+        // ever advancing the durable watermarks, certification or
+        // WAL retention past them (#478) — and applies everything
+        // else in order; the damaged partition itself keeps refusing
+        // every read/write through the registry, and healthy
+        // partitions are unaffected. With neither damage nor a
+        // fence marker the unchanged `replay_wal` runs.
+        let damaged_open = marker_floor > 0
+            || matches!(self.backend(), Backend::Disk { db } if db.damaged_nonempty());
+        if damaged_open {
+            self.replay_wal_skipping_damaged(&state)?;
+        } else {
+            self.replay_wal()?;
+        }
         // Replay of an uncommitted matview build's staging-table
         // `CreateTable`/`Append` records recreates the staging
         // table + directory *after* `discover_disk_tables` swept
@@ -1548,6 +1605,298 @@ impl Engine {
         self.cleanup_orphan_matview_staging_dirs();
         let _ = state.apply_retention();
         Ok(())
+    }
+
+    /// Path of the durable #472 skip fence (`<seq>\n`): the first
+    /// WAL seq startup replay skipped for a damaged partition. The
+    /// durable applied/synced watermarks must never reach it while
+    /// it exists, so the skipped record stays replayable after the
+    /// partition is restored/healed (#478).
+    fn damaged_skip_marker_path(&self) -> Option<std::path::PathBuf> {
+        self.root().map(|r| r.join(".damaged-skip-fence"))
+    }
+
+    fn read_damaged_skip_marker(&self) -> Option<u64> {
+        let path = self.damaged_skip_marker_path()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        text.trim().parse::<u64>().ok().filter(|s| *s > 0)
+    }
+
+    fn write_damaged_skip_marker(&self, seq: u64) -> Result<()> {
+        let Some(path) = self.damaged_skip_marker_path() else {
+            return Ok(());
+        };
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, format!("{seq}\n"))?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    fn clear_damaged_skip_marker(&self) {
+        if let Some(path) = self.damaged_skip_marker_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Drop the #472 fence (partition healed / snapshot installed):
+    /// clear the state fence (the watermark/purge choke points stop
+    /// capping) and remove the durable marker. No per-statement
+    /// re-assert exists anymore: the fence lives in `ReplState`
+    /// itself, consulted only where watermarks are persisted,
+    /// synced or purged — never on the statement/apply hot paths.
+    fn clear_damaged_skip_fence(&self) {
+        self.damaged_skip_floor
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        if let Some(state) = self.replication() {
+            state.set_damaged_skip_floor(0);
+        }
+        self.clear_damaged_skip_marker();
+    }
+
+    /// Startup WAL replay for a tree with a recovery-skipped damaged
+    /// partition (#472; leader decision: the database opens, the
+    /// damaged partition refuses every read/write, healthy tables
+    /// work — and the durable watermarks never advance past a
+    /// skipped record, #478). Mirrors `replay_wal`'s loop (open-tx
+    /// cut, seal floor, snapshot fence, end-of-replay abort) with
+    /// these differences:
+    ///
+    /// * A record whose apply refuses because its target partition
+    ///   is registered damaged is skipped for *this boot only*: it
+    ///   is logged loudly, the first such seq is fenced durably
+    ///   (blocked watermark + `.damaged-skip-fence` marker), and
+    ///   replay continues with later records in memory. The durable
+    ///   applied/synced watermarks, manifest certification and WAL
+    ///   retention all stay below the fenced seq, so after the
+    ///   partition is restored/healed the next boot replays the
+    ///   skipped record for real (healthy records in between are
+    ///   positional/idempotent on re-apply). A `Batch` record
+    ///   failing that way is retried entry by entry so healthy
+    ///   entries in the same batch still land.
+    /// * A record that landed but whose synchronous checkpoint
+    ///   refused on the damaged partition (#388) counts as applied
+    ///   (its publish already happened) — only the checkpoint is
+    ///   deferred, never the record.
+    /// * While any record was skipped, the end-of-replay checkpoint
+    ///   does not run at all (it could certify/sync past the fence).
+    ///
+    /// Every other error propagates exactly as in `replay_wal`.
+    /// Startup-only: live-stream apply keeps its loud refusal (a
+    /// live record for a damaged partition must not be dropped
+    /// silently — the node fences/heals by snapshot instead).
+    fn replay_wal_skipping_damaged(
+        &self,
+        state: &std::sync::Arc<crate::repl::ReplState>,
+    ) -> Result<usize> {
+        use crate::repl::record::{LogRecord, RecordKind};
+
+        // Two distinct damaged-partition refusals, told apart by
+        // message (both gated on the registry being nonempty):
+        // * target refusal — the #468 damaged verdict: apply never
+        //   touched the partition, the record did not land, and it
+        //   must stay replayable after a restore (fence it, #478).
+        // * checkpoint refusal — the #388 re-certify refusal: the
+        //   record itself landed and published, only the trailing
+        //   synchronous checkpoint refused on the damaged partition;
+        //   the record counts as applied, never as skipped.
+        // Live paths keep both refusals.
+        let damaged_nonempty =
+            matches!(self.backend(), Backend::Disk { db } if db.damaged_nonempty());
+        fn damaged_target_refusal(err: &Error, damaged_nonempty: bool) -> bool {
+            damaged_nonempty
+                && matches!(err, Error::CorruptColumnFile(msg)
+                    if msg.contains("is damaged (skipped by recovery)"))
+        }
+        fn checkpoint_refusal(err: &Error, damaged_nonempty: bool) -> bool {
+            damaged_nonempty
+                && matches!(err, Error::CorruptColumnFile(msg)
+                    if msg.contains("refusing to re-certify"))
+        }
+
+        let wal = match state.wal() {
+            Some(w) => w,
+            None => return Ok(0),
+        };
+        let _lock = self.repl_write_lock().lock();
+        // No manifest certification during replay (same rule as
+        // `replay_wal`): the guard clears before the checkpoint.
+        let _replay_guard = state.begin_replay();
+        crate::manifest_recovery::clear_manifest_lsn_cache();
+        self.recover_open_txs_from_wal()?;
+        if state.needs_snapshot() {
+            return Ok(0);
+        }
+        let mut applied = state.applied_seq();
+        let seal_floor = state.seal_replay_floor();
+        if seal_floor < applied {
+            applied = seal_floor;
+        }
+        let first = wal.first_seq();
+        if first > applied + 1 {
+            applied = first - 1;
+            state.set_applied(applied)?;
+        }
+        let mut count = 0usize;
+        let mut skipped = 0usize;
+        // First seq skipped for a damaged partition this boot: the
+        // durable fence. Healthy records after it still apply in
+        // memory (positional/idempotent on the next boot's replay),
+        // but durable applied/synced, certification and retention
+        // stay below it until the partition is restored/healed.
+        let mut first_skip: Option<u64> = None;
+        loop {
+            let next = applied + 1;
+            let last = wal.last_seq();
+            if next > last {
+                break;
+            }
+            let record = match wal.read_at(next)? {
+                Some(r) => r,
+                None => {
+                    return Err(Error::LogGap(format!(
+                        "WAL replay missing seq {next} (first={}, last={last})",
+                        wal.first_seq(),
+                    )));
+                }
+            };
+            match self.apply_log_record_locked_from_wal(&record) {
+                Ok(()) => {}
+                Err(e) if checkpoint_refusal(&e, damaged_nonempty) => {
+                    // Landed + published; only the trailing
+                    // checkpoint refused on the damaged partition.
+                    eprintln!(
+                        "[repl] startup replay: record seq {} applied; its checkpoint refused \
+                         on the damaged partition (#388): {e}",
+                        record.seq
+                    );
+                }
+                Err(e) if damaged_target_refusal(&e, damaged_nonempty) => {
+                    // Fence durably BEFORE any retry/persist below:
+                    // the blocked watermark caps every later persist
+                    // this boot, and the marker makes the next boot
+                    // rewind/replay from below this seq (#478).
+                    if first_skip.is_none() {
+                        first_skip = Some(record.seq);
+                        self.damaged_skip_floor
+                            .store(record.seq, std::sync::atomic::Ordering::SeqCst);
+                        state.set_damaged_skip_floor(record.seq);
+                        self.write_damaged_skip_marker(record.seq)?;
+                    }
+                    // A batch may mix healthy and damaged targets:
+                    // retry entry by entry so the healthy entries
+                    // still land (positional idempotence makes the
+                    // re-apply of the pre-failure prefix safe).
+                    let mut batch_entries: Vec<RecordKind> = Vec::new();
+                    if let RecordKind::Batch { entries } = &record.kind {
+                        if entries.len() > 1 {
+                            batch_entries = entries.clone();
+                        }
+                    }
+                    if !batch_entries.is_empty() {
+                        for entry in batch_entries {
+                            let sub = LogRecord {
+                                seq: record.seq,
+                                term: record.term,
+                                leader: record.leader,
+                                kind: entry,
+                            };
+                            match self.apply_log_record_locked_from_wal(&sub) {
+                                Ok(()) => {}
+                                Err(e2) if checkpoint_refusal(&e2, damaged_nonempty) => {
+                                    eprintln!(
+                                        "[repl] startup replay: Batch entry at seq {} applied; \
+                                         its checkpoint refused on the damaged partition (#388): {e2}",
+                                        record.seq
+                                    );
+                                }
+                                Err(e2) if damaged_target_refusal(&e2, damaged_nonempty) => {
+                                    skipped += 1;
+                                    eprintln!(
+                                        "[repl] startup replay: skipping Batch entry at seq {} \
+                                         targeting a damaged partition (#472): {e2}",
+                                        record.seq
+                                    );
+                                }
+                                Err(e2) => return Err(e2),
+                            }
+                        }
+                    } else {
+                        skipped += 1;
+                        eprintln!(
+                            "[repl] startup replay: skipping record seq {} targeting a damaged \
+                             partition (#472, durable watermarks fenced below it): {e}",
+                            record.seq
+                        );
+                    }
+                    // Deliberately no `set_applied(record.seq)` and
+                    // no persist here: the durable applied/synced
+                    // watermarks stay below the fence so this record
+                    // replays after the partition is restored (#478).
+                }
+                Err(e) => return Err(e),
+            }
+            applied = record.seq;
+            count += 1;
+            if count > 10_000_000 {
+                break;
+            }
+        }
+        // Re-assert before the abort too: any persist from here on
+        // must stay capped below the fence (the state fence is not
+        // driven by tx settlement, so this is belt-and-suspenders).
+        if let Some(fence) = first_skip {
+            state.set_damaged_skip_floor(fence);
+        }
+        if state.is_write_allowed() {
+            self.abort_open_txs()?;
+        }
+        drop(_replay_guard);
+        if let Some(fence) = first_skip {
+            // Skipped records remain: NO end-of-replay checkpoint
+            // (it could certify/sync past the fence) and no durable
+            // watermark advance. Re-assert the fence last (tx
+            // settlement during the loop may have overwritten the
+            // blocked watermark; the marker is the durable record
+            // and the next boot rewinds/re-fences from it).
+            self.damaged_skip_floor
+                .store(fence, std::sync::atomic::Ordering::SeqCst);
+            state.set_damaged_skip_floor(fence);
+            eprintln!(
+                "[repl] startup replay (#472): skipped {skipped} record(s) targeting damaged \
+                 partition(s); durable watermarks fenced below seq {fence} until the partition \
+                 is restored or healed (skipped records stay in the WAL and replay then)"
+            );
+            return Ok(count);
+        }
+        if applied > state.applied_seq() {
+            state.set_applied(applied)?;
+        }
+        // A clean replay (no skip this boot — e.g. the partition was
+        // restored since the fence was written): release the fence
+        // BEFORE the checkpoint so certification may cover the
+        // previously skipped seq, now applied for real.
+        self.clear_damaged_skip_fence();
+        if count > 0 {
+            // The end-of-replay checkpoint certifies every dirty
+            // partition; a still-damaged one can never certify
+            // (#388) and must not fail the open it just survived.
+            // Its old manifest/sidecar stay untouched, so recovery
+            // keeps reporting the damage on every open.
+            match self.checkpoint_applied() {
+                Ok(()) => {}
+                Err(e)
+                    if checkpoint_refusal(&e, damaged_nonempty)
+                        || damaged_target_refusal(&e, damaged_nonempty) =>
+                {
+                    eprintln!(
+                        "[repl] startup replay (#472): end-of-replay checkpoint refused on the \
+                         damaged partition; continuing without certifying it: {e}"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
     }
 
     /// Close handles for a root-directory swap (snapshot install), then
@@ -1591,6 +1940,14 @@ impl Engine {
             // partition healed by this snapshot serves immediately
             // while damage in a restored old tree still refuses.
             db.refresh_damaged_partitions();
+            // #472: a snapshot that heals every damaged partition
+            // also retires the skip fence (the install path owns the
+            // watermark base from here); a still-damaged tree keeps
+            // it. The marker file itself did not travel with the
+            // snapshot, so clearing is just the in-memory fence.
+            if !db.damaged_nonempty() {
+                self.clear_damaged_skip_fence();
+            }
         }
         // The root was replaced wholesale: reload the durable sequence
         // high-water from the incoming tree. Without this a bootstrapped

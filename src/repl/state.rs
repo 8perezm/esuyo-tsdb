@@ -205,6 +205,18 @@ struct Inner {
     /// compaction stay below this seq. In memory only, rebuilt by
     /// WAL replay / the Raft startup scan.
     blocked_before_seq: u64,
+    /// #472/#478 damaged-skip fence: the first WAL seq startup
+    /// replay skipped because its target partition is damaged
+    /// (`0` = none). Unlike `blocked_before_seq` (driven by the tx
+    /// registry, which overwrites it as transactions settle), this
+    /// fence is consulted at the watermark/purge choke points
+    /// themselves — `durable()`, `mark_synced_to()` and
+    /// `retention_floor_cap()` — so no persist, sync certification
+    /// or WAL purge can move past it until the engine clears it
+    /// after a healed replay. In memory only; the durable record
+    /// is the engine's `.damaged-skip-fence` marker, re-applied at
+    /// boot (see `sql::Engine::init_replication_inner`).
+    damaged_skip_floor: u64,
     /// Every record up to here is known to be on disk (see
     /// [`ReplState::mark_synced`]). Unlike the persisted
     /// `applied_seq`, an open transaction does not hold it back.
@@ -609,6 +621,7 @@ impl ReplState {
             applied_seq: 0,
             last_write_seq: 0,
             blocked_before_seq: 0,
+            damaged_skip_floor: 0,
             synced_seq: 0,
             replay_floor: 0,
             seal_synced_seq: 0,
@@ -1322,11 +1335,18 @@ impl ReplState {
     /// the earliest record of any open transaction (design §5.2), so a
     /// restart replays that transaction from the log.
     fn durable(g: &Inner) -> u64 {
-        if g.blocked_before_seq > 0 {
+        let mut d = if g.blocked_before_seq > 0 {
             g.applied_seq.min(g.blocked_before_seq - 1)
         } else {
             g.applied_seq
+        };
+        // #472/#478: the damaged-skip fence caps the persisted
+        // applied seq below the first skipped record regardless of
+        // tx-driven blocked-watermark movement.
+        if g.damaged_skip_floor > 0 {
+            d = d.min(g.damaged_skip_floor - 1);
         }
+        d
     }
 
     /// See [`Self::durable`]. Use this, not [`Self::applied_seq`], to
@@ -1397,6 +1417,13 @@ impl ReplState {
         let blocked = self.blocked_before_seq();
         if blocked > 0 {
             cap = cap.min(blocked);
+        }
+        // #472/#478: retention must never purge at/past the first
+        // record skipped for a damaged partition (it stays in the
+        // WAL until the partition is restored/healed and replays).
+        let fence = self.lock_inner().damaged_skip_floor;
+        if fence > 0 {
+            cap = cap.min(fence);
         }
         if let Some(p) = self.lowest_pending_seal_seq() {
             cap = cap.min(p);
@@ -1675,6 +1702,22 @@ impl ReplState {
         self.changed.notify_all();
     }
 
+    /// Set/clear the #472 damaged-skip fence (`0` clears): the
+    /// first WAL seq skipped for a damaged partition. Consulted by
+    /// `durable()`, `mark_synced_to()` and `retention_floor_cap()`
+    /// — the watermark/purge choke points — and by nothing on the
+    /// per-record apply/read hot paths. In memory only; the engine
+    /// re-applies it from its durable marker at boot and clears it
+    /// after a healed replay.
+    pub(crate) fn set_damaged_skip_floor(&self, seq: u64) {
+        self.lock_inner().damaged_skip_floor = seq;
+    }
+
+    /// Current #472 damaged-skip fence (`0` = none).
+    pub fn damaged_skip_floor(&self) -> u64 {
+        self.lock_inner().damaged_skip_floor
+    }
+
     /// Rewind `applied_seq` in memory only (never upwards, never
     /// persisted). Used by Raft startup (`applied_state`, #400):
     /// the persisted pair can claim `applied_seq` above the
@@ -1945,7 +1988,14 @@ impl ReplState {
     /// floors (gate-r1 `restart_standalone` / `raft_diverge_362`).
     pub(crate) fn mark_synced_to(&self, upto: u64) -> Result<()> {
         let mut g = self.lock_inner();
-        let applied = g.applied_seq.min(upto);
+        // #472/#478: never certify synced past the damaged-skip
+        // fence — the skipped record must stay above the replay
+        // floor (and in the WAL) until it replays after a restore.
+        let applied = if g.damaged_skip_floor > 0 {
+            g.applied_seq.min(upto).min(g.damaged_skip_floor - 1)
+        } else {
+            g.applied_seq.min(upto)
+        };
         g.synced_seq = g.synced_seq.max(applied);
         // #412: the loaded pair may legitimately hold
         // `synced_seq > applied_seq` (persisted applied capped at

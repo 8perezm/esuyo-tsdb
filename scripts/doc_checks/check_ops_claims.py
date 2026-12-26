@@ -82,7 +82,11 @@ def static_checks(src):
         check(f"WAL kind {num} ({name})",
               re.search(rf"pub const {name}: u8 = {num};", record) is not None)
 
-    ops = read(os.path.join(src, "src/ops.rs"))
+    ops_dir = os.path.join(src, "src/ops")
+    ops = "\n".join(
+        read(os.path.join(ops_dir, fn))
+        for fn in sorted(os.listdir(ops_dir))
+        if fn.endswith(".rs"))
     for v in ("1", "2", "3"):
         check(f"backup manifest v{v} accepted by reader",
               f'Some("{v}") => {v}' in ops)
