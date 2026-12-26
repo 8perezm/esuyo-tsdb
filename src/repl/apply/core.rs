@@ -1965,13 +1965,12 @@ pub(crate) fn sync_filesystem(root: &std::path::Path) -> Result<()> {
         // the metadata needed to retrieve it), directories after,
         // deepest first, so a persisted dentry never precedes the
         // synced file it names within this call.
-        for path in &files {
-            match std::fs::OpenOptions::new().read(true).open(path) {
-                Ok(f) => f.sync_all()?,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        // #495: parallel file syncs (see
+        // `crate::partition::sync_files_parallel`); the directory
+        // loop below stays deepest-first sequential so a persisted
+        // dentry never precedes the synced file it names.
+        let synced = crate::partition::sync_files_parallel(&files)?;
+        crate::note_checkpoint_fsync_at(synced, 1);
         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for path in &dirs {
             match std::fs::File::open(path) {
