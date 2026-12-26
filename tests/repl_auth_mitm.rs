@@ -26,12 +26,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use esuyo_tsdb::repl::log::{crc32c, encode_frame_bytes};
+use esuyo_tsdb::repl::log::{crc32c, decode_frame_bytes};
 use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
-use esuyo_tsdb::{
-    AckMode, ColumnData, ColumnDef, ColumnType, Date, Engine, EngineOptions, LogRecord,
-    QueryResult, RecordKind, ReplConfig, ReplState, Role, Value,
-};
+use esuyo_tsdb::{AckMode, Engine, EngineOptions, QueryResult, ReplConfig, ReplState, Role, Value};
 
 const SECRET: &[u8] = b"mitm-test-cluster-secret";
 
@@ -147,9 +144,95 @@ enum Attack {
     BitFlipAdminResponse,
 }
 
+/// Evidence log for the proxy (#486): every leader->follower frame
+/// the proxy reads (upstream order) and the key delivery decisions,
+/// with secure-frame sequence numbers and the WAL record seqs inside
+/// Entries payloads. A failure message dumps this log so it shows
+/// what the follower was actually sent, in what order — not just
+/// "no second connection appeared".
+#[derive(Default)]
+struct MitmState {
+    lines: Vec<String>,
+    subscribed: bool,
+    held_first: bool,
+    reordered: bool,
+    tampered_entries: bool,
+    replayed_entries: bool,
+    tampered_admin: bool,
+}
+
+type SharedMitmState = Arc<std::sync::Mutex<MitmState>>;
+
+fn mitm_log(state: &SharedMitmState, line: String) {
+    {
+        let mut g = state.lock().expect("mitm state");
+        g.lines.push(line.clone());
+    }
+    eprintln!("[mitm486] {line}");
+}
+
+fn secure_seq_of(raw: &[u8]) -> Option<u64> {
+    raw.get(4..12)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0u8; 8])))
+}
+
+/// WAL seqs inside an Entries payload (best effort; logging only).
+/// Payload is `[count u32]([len u32][frame bytes])*`; frame bytes
+/// decode to a `LogRecord` carrying its WAL seq.
+fn entries_wal_seqs(raw: &[u8], is_secure: bool) -> Vec<u64> {
+    let base = if is_secure { 13 } else { 5 };
+    let end = if is_secure {
+        raw.len().saturating_sub(32)
+    } else {
+        raw.len()
+    };
+    let mut seqs = Vec::new();
+    let Some(count_bytes) = raw.get(base..base + 4) else {
+        return seqs;
+    };
+    let count = u32::from_le_bytes(count_bytes.try_into().unwrap_or([0u8; 4])) as usize;
+    let mut off = base + 4;
+    for _ in 0..count {
+        let Some(len_bytes) = raw.get(off..off + 4) else {
+            break;
+        };
+        let len = u32::from_le_bytes(len_bytes.try_into().unwrap_or([0u8; 4])) as usize;
+        off += 4;
+        if len == 0 || off + len > end {
+            break;
+        }
+        match decode_frame_bytes(&raw[off..off + len]) {
+            Ok(Some(rec)) => seqs.push(rec.seq),
+            _ => seqs.push(u64::MAX),
+        }
+        off += len;
+    }
+    seqs
+}
+
+fn frame_desc(raw: &[u8], is_secure: bool, ty: u8) -> String {
+    let seq = if is_secure {
+        secure_seq_of(raw)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "?".into())
+    } else {
+        "-".into()
+    };
+    let wal = if ty == 5 {
+        format!(" wal={:?}", entries_wal_seqs(raw, is_secure))
+    } else {
+        String::new()
+    };
+    format!(
+        "seq={seq} ty={ty} secure={is_secure} len={}{wal}",
+        raw.len()
+    )
+}
+
 struct Mitm {
     addr: String,
     conns: Arc<AtomicUsize>,
+    state: SharedMitmState,
     _task: tokio::task::JoinHandle<()>,
 }
 
@@ -161,6 +244,8 @@ impl Mitm {
         let addr = listener.local_addr().expect("mitm addr").to_string();
         let conns = Arc::new(AtomicUsize::new(0));
         let attacked = Arc::new(AtomicBool::new(false));
+        let state: SharedMitmState = Arc::new(std::sync::Mutex::new(MitmState::default()));
+        let state_c = Arc::clone(&state);
         let conns_c = Arc::clone(&conns);
         let task = tokio::spawn(async move {
             loop {
@@ -168,9 +253,11 @@ impl Mitm {
                     break;
                 };
                 let _ = client.set_nodelay(true);
-                conns_c.fetch_add(1, Ordering::SeqCst);
+                let cid = conns_c.fetch_add(1, Ordering::SeqCst) + 1;
                 let target = target.clone();
                 let attacked = Arc::clone(&attacked);
+                let state = Arc::clone(&state_c);
+                mitm_log(&state, format!("conn={cid} accepted"));
                 tokio::spawn(async move {
                     let Ok(upstream) = tokio::net::TcpStream::connect(&target).await else {
                         return;
@@ -183,14 +270,43 @@ impl Mitm {
                     let secure = Arc::new(AtomicBool::new(false));
                     {
                         let secure = Arc::clone(&secure);
+                        let state_up = Arc::clone(&state);
                         tokio::spawn(async move {
                             while let Some(raw) = read_raw_frame(&mut c_read).await {
-                                if raw.len() >= 9 && raw[4] == 2 {
+                                // Only an (as yet unsecured) Hello is a
+                                // plain frame with type 2 at offset 4.
+                                // Once secure framing is negotiated,
+                                // offset 4 is the first byte of the
+                                // secure sequence number - it equals 2
+                                // for seq 2, 258, ... and must never
+                                // re-trigger Hello detection (which
+                                // would clear `secure` and make the
+                                // leader->follower direction misparse
+                                // frame types, silently disarming the
+                                // attack).
+                                if !secure.load(Ordering::SeqCst) && raw.len() >= 9 && raw[4] == 2 {
                                     let proto =
                                         u32::from_le_bytes(raw[5..9].try_into().unwrap_or([0; 4]));
-                                    secure.store(
-                                        proto == esuyo_tsdb::repl::net::PROTO_VERSION,
-                                        Ordering::SeqCst,
+                                    if proto == esuyo_tsdb::repl::net::PROTO_VERSION {
+                                        secure.store(true, Ordering::SeqCst);
+                                    }
+                                    mitm_log(
+                                        &state_up,
+                                        format!(
+                                            "conn={cid} client Hello proto={proto} len={}",
+                                            raw.len()
+                                        ),
+                                    );
+                                }
+                                if secure.load(Ordering::SeqCst) && raw.get(12).copied() == Some(4)
+                                {
+                                    state_up.lock().expect("mitm state").subscribed = true;
+                                    mitm_log(
+                                        &state_up,
+                                        format!(
+                                            "conn={cid} client SUBSCRIBE seq={:?}",
+                                            secure_seq_of(&raw)
+                                        ),
                                     );
                                 }
                                 if u_write.write_all(&raw).await.is_err() {
@@ -202,36 +318,91 @@ impl Mitm {
                     let mut held: Option<Vec<u8>> = None;
                     let mut buffered: Vec<Vec<u8>> = Vec::new();
                     let mut released = false;
+                    let mut up_idx = 0usize;
                     while let Some(mut raw) = read_raw_frame(&mut u_read).await {
                         let is_secure = secure.load(Ordering::SeqCst);
                         // Frame type offset: plain [len][ty].. vs
                         // secure [len][seq u64][ty]...
                         let ty_off = if is_secure { 12 } else { 4 };
                         let ty = raw.get(ty_off).copied().unwrap_or(0);
+                        up_idx += 1;
+                        let desc = frame_desc(&raw, is_secure, ty);
+                        mitm_log(&state, format!("conn={cid} up#{up_idx} {desc}"));
                         match attack {
                             Attack::BitFlipEntries
                                 if ty == 5 && !attacked.swap(true, Ordering::SeqCst) =>
                             {
-                                // Payload base inside the raw frame.
+                                // Flip the px value itself in the LAST
+                                // record of the Entries payload, then
+                                // recompute that record's WAL CRC over
+                                // the WAL body only - exactly what
+                                // `decode_frame` verifies - so a
+                                // CRC-only receiver applies the forged
+                                // value. The secure-frame MAC trailer
+                                // (final 32 bytes) is left untouched:
+                                // only the MAC check can reject this
+                                // frame (round-2 finding F2: the old
+                                // code flipped `raw[raw.len() - 2]`,
+                                // a MAC byte, and CRC'd into the MAC).
                                 let base = if is_secure { 13 } else { 5 };
-                                // Entries payload: count u32, then
-                                // [reclen u32][WAL len u32][crc u32]
-                                // [term][seq][kind][payload..]
-                                let wal_off = base + 8;
-                                let crc_off = wal_off + 4;
-                                let term_off = wal_off + 8;
-                                // Flip a mantissa bit of the final
-                                // f64 column (second-to-last byte):
-                                // the value changes but stays finite,
-                                // so a CRC-only receiver applies it.
-                                let idx = raw.len() - 2;
-                                raw[idx] ^= 1;
-                                let crc = crc32c(&raw[term_off..]);
-                                raw[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+                                let trailer = if is_secure { 32 } else { 0 };
+                                let payload_end = raw.len().saturating_sub(trailer);
+                                // Entries payload: [count u32]([reclen
+                                // u32][wal len u32][crc u32][body..])*
+                                // Locate the last record's CRC field
+                                // and body range.
+                                let mut last: Option<(usize, usize, usize)> = None;
+                                if let Some(cb) = raw.get(base..base + 4) {
+                                    let count =
+                                        u32::from_le_bytes(cb.try_into().unwrap_or([0u8; 4]))
+                                            as usize;
+                                    let mut off = base + 4;
+                                    for _ in 0..count {
+                                        let Some(rb) = raw.get(off..off + 4) else {
+                                            break;
+                                        };
+                                        let reclen =
+                                            u32::from_le_bytes(rb.try_into().unwrap_or([0u8; 4]))
+                                                as usize;
+                                        let frame_start = off + 4;
+                                        let frame_end = frame_start + reclen;
+                                        if frame_end > payload_end {
+                                            break;
+                                        }
+                                        last = Some((frame_start + 4, frame_start + 8, frame_end));
+                                        off = frame_end;
+                                    }
+                                }
+                                if let Some((crc_off, body_off, frame_end)) = last {
+                                    // Last record's final column is
+                                    // the px f64; flip a mantissa bit
+                                    // in its second-to-last byte. The
+                                    // value changes but stays finite.
+                                    let idx = frame_end - 2;
+                                    raw[idx] ^= 1;
+                                    let crc = crc32c(&raw[body_off..frame_end]);
+                                    raw[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+                                    state.lock().expect("mitm state").tampered_entries = true;
+                                    mitm_log(
+                                        &state,
+                                        format!(
+                                            "conn={cid} BITFLIP-ENTRIES {desc} flipped_idx={idx} wal_crc_recomputed=true mac_untouched=true"
+                                        ),
+                                    );
+                                } else {
+                                    mitm_log(
+                                        &state,
+                                        format!(
+                                            "conn={cid} BITFLIP-ENTRIES no-record-parsed {desc}"
+                                        ),
+                                    );
+                                }
                             }
                             Attack::ReplayEntries
                                 if ty == 5 && !attacked.swap(true, Ordering::SeqCst) =>
                             {
+                                state.lock().expect("mitm state").replayed_entries = true;
+                                mitm_log(&state, format!("conn={cid} REPLAY-ENTRIES {desc}"));
                                 if c_write.write_all(&raw).await.is_err() {
                                     break;
                                 }
@@ -244,11 +415,25 @@ impl Mitm {
                                     && held.is_none()
                                     && !attacked.load(Ordering::SeqCst) =>
                             {
+                                state.lock().expect("mitm state").held_first = true;
+                                mitm_log(&state, format!("conn={cid} HELD {desc}"));
                                 held = Some(raw);
                                 continue;
                             }
                             Attack::ReorderEntries if !released && ty == 5 && held.is_some() => {
                                 attacked.store(true, Ordering::SeqCst);
+                                {
+                                    let mut g = state.lock().expect("mitm state");
+                                    g.held_first = false;
+                                    g.reordered = true;
+                                }
+                                mitm_log(
+                                    &state,
+                                    format!(
+                                        "conn={cid} RELEASE second-before-first {desc} buffered={}",
+                                        buffered.len()
+                                    ),
+                                );
                                 if c_write.write_all(&raw).await.is_err() {
                                     break;
                                 }
@@ -270,6 +455,7 @@ impl Mitm {
                                 continue;
                             }
                             Attack::ReorderEntries if held.is_some() => {
+                                mitm_log(&state, format!("conn={cid} BUFFERED {desc}"));
                                 buffered.push(raw);
                                 continue;
                             }
@@ -283,9 +469,12 @@ impl Mitm {
                                 if idx < raw.len() {
                                     raw[idx] ^= 1;
                                 }
+                                state.lock().expect("mitm state").tampered_admin = true;
+                                mitm_log(&state, format!("conn={cid} BITFLIP-ADMIN {desc}"));
                             }
                             _ => {}
                         }
+                        mitm_log(&state, format!("conn={cid} down {desc}"));
                         if c_write.write_all(&raw).await.is_err() {
                             break;
                         }
@@ -296,12 +485,46 @@ impl Mitm {
         Mitm {
             addr,
             conns,
+            state,
             _task: task,
         }
     }
 
     fn conn_count(&self) -> usize {
         self.conns.load(Ordering::SeqCst)
+    }
+
+    fn subscribed(&self) -> bool {
+        self.state.lock().expect("mitm state").subscribed
+    }
+
+    fn first_entries_held(&self) -> bool {
+        self.state.lock().expect("mitm state").held_first
+    }
+
+    fn reordered(&self) -> bool {
+        self.state.lock().expect("mitm state").reordered
+    }
+
+    fn tampered_entries(&self) -> bool {
+        self.state.lock().expect("mitm state").tampered_entries
+    }
+
+    fn replayed_entries(&self) -> bool {
+        self.state.lock().expect("mitm state").replayed_entries
+    }
+
+    fn tampered_admin(&self) -> bool {
+        self.state.lock().expect("mitm state").tampered_admin
+    }
+
+    fn log_text(&self) -> String {
+        let g = self.state.lock().expect("mitm state");
+        if g.lines.is_empty() {
+            "(proxy saw no frames)".to_string()
+        } else {
+            g.lines.join("\n")
+        }
     }
 }
 
@@ -403,16 +626,30 @@ async fn wait_reconnected(pair: &Pair) {
     assert!(
         ok,
         "tampered/replayed/reordered frame did not close the connection \
-         (proxy connections={}); the forged stream was accepted",
-        mitm.conn_count()
+         within 15s (proxy connections={}, leader applied={}, replica applied={}, \
+         attacked-and-reordered={}); the forged stream was accepted OR the \
+         attack was never actually delivered - see the proxy frame log:\n{}",
+        mitm.conn_count(),
+        pair.leader_state.applied_seq(),
+        pair.replica_state.applied_seq(),
+        mitm.reordered(),
+        mitm.log_text()
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_bitflip_entries_rejected_and_recovers() {
     let pair = pair_via_mitm(Attack::BitFlipEntries, true).await;
+    let mitm = pair._mitm.as_ref().expect("mitm");
     let seq = pair.leader_state.applied_seq();
     wait_reconnected(&pair).await;
+    // Injection proof (round 2, F2): the proxy really flipped the px
+    // payload byte (WAL CRC recomputed, MAC left stale on purpose).
+    assert!(
+        mitm.tampered_entries(),
+        "proxy never tampered an Entries payload; proxy frame log:\n{}",
+        mitm.log_text()
+    );
     assert!(
         pair.replica_state
             .wait_for_seq(seq, Duration::from_secs(20)),
@@ -437,6 +674,11 @@ async fn mitm_replayed_entries_rejected_and_recovers() {
         "replica did not catch up after rejecting the replayed frame"
     );
     wait_reconnected(&pair).await;
+    assert!(
+        pair._mitm.as_ref().expect("mitm").replayed_entries(),
+        "proxy never replayed an Entries frame; proxy frame log:\n{}",
+        pair._mitm.as_ref().expect("mitm").log_text()
+    );
     assert_eq!(count(&pair.replica, "trades"), 1);
     assert_eq!(first_px(&pair.replica), 100.0);
 }
@@ -444,18 +686,49 @@ async fn mitm_replayed_entries_rejected_and_recovers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_reordered_entries_rejected_and_recovers() {
     let pair = pair_via_mitm(Attack::ReorderEntries, false).await;
-    // First Entries frame = CREATE TABLE; hold it in the proxy, then
-    // insert a row so a second Entries frame is streamed and the
-    // proxy delivers it *before* the first.
+    let mitm = pair._mitm.as_ref().expect("mitm");
+    // Deterministic synchronisation (#486): the leader batches every
+    // already-applied record into ONE Entries frame, so the CREATE
+    // and the INSERT must be in *different* frames for a reorder to
+    // exist at all. A fixed sleep between them does not guarantee
+    // that: if the leader's streaming task is scheduled late (loaded
+    // host, FULL-suite contention), both records are applied before
+    // it reads the WAL and it sends a single coalesced frame, which
+    // the proxy then holds forever - no reorder is ever injected,
+    // the follower receives nothing, and the old failure message
+    // ("the forged stream was accepted") misdescribes a stream that
+    // was never delivered. So: wait until the follower has actually
+    // subscribed, write the CREATE, and wait until the proxy has
+    // actually *held* the first Entries frame. Only then is the
+    // INSERT guaranteed to be streamed as a second, later frame.
+    assert!(
+        wait_until(|| mitm.subscribed(), Duration::from_secs(15)).await,
+        "follower never subscribed through the proxy within 15s; \
+         proxy frame log:\n{}",
+        mitm.log_text()
+    );
     pair.leader
         .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
         .expect("create");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        wait_until(|| mitm.first_entries_held(), Duration::from_secs(15)).await,
+        "proxy never held the first Entries frame within 15s \
+         (leader applied={}); the reorder was never injected - \
+         proxy frame log:\n{}",
+        pair.leader_state.applied_seq(),
+        mitm.log_text()
+    );
     pair.leader
         .execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAA', 100.0)")
         .expect("insert");
     let seq = pair.leader_state.applied_seq();
     wait_reconnected(&pair).await;
+    assert!(
+        mitm.reordered(),
+        "connection restarted without the proxy delivering a second \
+         Entries frame before the first; proxy frame log:\n{}",
+        mitm.log_text()
+    );
     assert!(
         pair.replica_state
             .wait_for_seq(seq, Duration::from_secs(20)),
@@ -487,6 +760,11 @@ async fn mitm_bitflip_admin_response_rejected() {
         msg.contains("auth") || msg.contains("MAC") || msg.contains("authentication"),
         "expected an authentication failure, got: {msg}"
     );
+    assert!(
+        mitm.tampered_admin(),
+        "proxy never tampered an AdminResponse; proxy frame log:\n{}",
+        mitm.log_text()
+    );
     // The one-shot attack is spent: a clean call succeeds.
     let ok = admin_command(
         &mitm.addr,
@@ -506,26 +784,40 @@ async fn mitm_bitflip_admin_response_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rogue_leader_without_secret_is_refused() {
-    // Rogue server: speaks the handshake shape but cannot produce a
-    // valid server proof (zero proof). A protocol-v1 client (pre-fix)
-    // accepted its Welcome and applied the forged Entries below.
+    // Rogue server: speaks the CURRENT handshake (valid
+    // PROTO_VERSION Challenge, so the follower reaches Hello) but
+    // cannot produce a valid server proof (zero proof). The
+    // follower must refuse at the mutual server-proof check -
+    // round-2 finding F1: the old version advertised proto=3, so
+    // the follower refused the Challenge itself and the server
+    // proof was never exercised. Injection proof is asserted
+    // below: the follower really sent Hello to the rogue and
+    // really received the zero-proof Welcome.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("rogue listen");
     let rogue_addr = listener.local_addr().expect("rogue addr").to_string();
     let subscribed = Arc::new(AtomicBool::new(false));
-    let sub_c = Arc::clone(&subscribed);
+    let hello_seen = Arc::new(AtomicBool::new(false));
+    let welcome_sent = Arc::new(AtomicBool::new(false));
+    let (sub_c, hello_c, welcome_c) = (
+        Arc::clone(&subscribed),
+        Arc::clone(&hello_seen),
+        Arc::clone(&welcome_sent),
+    );
     let rogue_task = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let sub_c = Arc::clone(&sub_c);
+            let (sub_c, hello_c, welcome_c) = (
+                Arc::clone(&sub_c),
+                Arc::clone(&hello_c),
+                Arc::clone(&welcome_c),
+            );
             tokio::spawn(async move {
-                // Challenge (current protocol shape; a v1 client ignores
-                // the extra leading fields and replies in v1 shape).
                 let mut chal = Vec::new();
-                w_u32(&mut chal, 3);
+                w_u32(&mut chal, esuyo_tsdb::repl::net::PROTO_VERSION);
                 chal.extend_from_slice(&[7u8; 32]);
                 w_u64(&mut chal, 7);
                 w_str(&mut chal, "rogue-leader");
@@ -535,10 +827,10 @@ async fn rogue_leader_without_secret_is_refused() {
                 let Some(hello) = read_raw_frame(&mut sock).await else {
                     return;
                 };
+                hello_c.store(true, Ordering::SeqCst);
                 if hello.len() < 9 {
                     return;
                 }
-                let proto = u32::from_le_bytes(hello[5..9].try_into().unwrap_or([0; 4]));
                 // Welcome: genuine fields, but a zero proof the
                 // follower cannot accept without the secret.
                 let mut welcome = Vec::new();
@@ -547,60 +839,17 @@ async fn rogue_leader_without_secret_is_refused() {
                 w_u64(&mut welcome, 0);
                 w_u64(&mut welcome, 0);
                 w_str(&mut welcome, "rogue-leader");
-                if proto != 1 {
-                    w_bytes(&mut welcome, &[0u8; 32]);
-                }
+                w_bytes(&mut welcome, &[0u8; 32]);
                 if sock.write_all(&plain_frame(3, &welcome)).await.is_err() {
                     return;
                 }
+                welcome_c.store(true, Ordering::SeqCst);
                 // Anything further is the follower acting on the
-                // rogue's word (Subscribe). Pre-fix it then applies
-                // the forged Entries sent here in v1 framing.
-                let Some(_next) = read_raw_frame(&mut sock).await else {
-                    return;
-                };
-                sub_c.store(true, Ordering::SeqCst);
-                if proto == 1 {
-                    let recs = vec![
-                        LogRecord::new(
-                            1,
-                            7,
-                            RecordKind::CreateTable {
-                                name: "trades".to_string(),
-                                schema: vec![
-                                    ColumnDef::new("ts", ColumnType::Timestamp).expect("c1"),
-                                    ColumnDef::new("sym", ColumnType::Symbol).expect("c2"),
-                                    ColumnDef::new("px", ColumnType::Float).expect("c3"),
-                                ],
-                                cluster_by: None,
-                                primary_key: Vec::new(),
-                            },
-                        ),
-                        LogRecord::new(
-                            2,
-                            7,
-                            RecordKind::Append {
-                                table: "trades".to_string(),
-                                date: Date::new(2026, 12, 11).expect("date"),
-                                start_row: 0,
-                                columns: vec![
-                                    ColumnData::Timestamp(vec![1_797_000_000_000_000_000]),
-                                    ColumnData::symbol_strs(&["EVIL"]),
-                                    ColumnData::Float(vec![666.0]),
-                                ],
-                            },
-                        ),
-                    ];
-                    let mut payload = Vec::new();
-                    w_u32(&mut payload, recs.len() as u32);
-                    for r in &recs {
-                        let bytes = encode_frame_bytes(r).expect("encode forged record");
-                        w_bytes(&mut payload, &bytes);
-                    }
-                    let _ = sock.write_all(&plain_frame(5, &payload)).await;
+                // rogue's word (Subscribe) - only possible if it
+                // accepted the zero server proof.
+                if read_raw_frame(&mut sock).await.is_some() {
+                    sub_c.store(true, Ordering::SeqCst);
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut [0u8; 64]))
-                    .await;
             });
         }
     });
@@ -608,9 +857,24 @@ async fn rogue_leader_without_secret_is_refused() {
     let rdir = tempfile::tempdir().expect("rdir");
     let (replica, replica_state, _node) =
         start_replica_following(rdir.path(), Some(SECRET.to_vec()), rogue_addr).await;
-    // Give the (possibly fooled) follower ample time to subscribe
-    // and apply.
-    let _ = wait_until(|| subscribed.load(Ordering::SeqCst), Duration::from_secs(5)).await;
+    // Injection proof: the follower must have reached the rogue
+    // handshake far enough to send Hello and receive the
+    // zero-proof Welcome. Without this, a pass could mean the
+    // follower refused something earlier (e.g. the Challenge
+    // protocol version) and never tested the server proof.
+    let injected = wait_until(
+        || hello_seen.load(Ordering::SeqCst) && welcome_sent.load(Ordering::SeqCst),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        injected,
+        "rogue attack never injected: hello_seen={} welcome_sent={} \
+         (follower refused before the server-proof check)",
+        hello_seen.load(Ordering::SeqCst),
+        welcome_sent.load(Ordering::SeqCst)
+    );
+    // Give a (possibly fooled) follower ample time to subscribe.
     tokio::time::sleep(Duration::from_millis(500)).await;
     rogue_task.abort();
     assert!(
@@ -627,6 +891,73 @@ async fn rogue_leader_without_secret_is_refused() {
         replica.execute("SELECT COUNT(*) FROM trades").is_err(),
         "rogue leader's forged table must not exist on the follower"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_refuses_wrong_protocol_challenge() {
+    // Round-2 finding F3: the client's Challenge protocol-version
+    // guard (`connect_client_on_stream`: `proto != PROTO_VERSION`
+    // refused before Hello) had no test that fails without it. A
+    // fake leader advertising a wrong protocol version must be
+    // refused *without* the follower sending Hello; removing the
+    // guard makes the follower send Hello here and this test fail.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("rogue listen");
+    let rogue_addr = listener.local_addr().expect("rogue addr").to_string();
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let conns = Arc::new(AtomicUsize::new(0));
+    let (hellos_c, conns_c) = (Arc::clone(&hellos), Arc::clone(&conns));
+    let rogue_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            conns_c.fetch_add(1, Ordering::SeqCst);
+            let hellos_c = Arc::clone(&hellos_c);
+            tokio::spawn(async move {
+                let mut chal = Vec::new();
+                w_u32(&mut chal, esuyo_tsdb::repl::net::PROTO_VERSION + 999);
+                chal.extend_from_slice(&[9u8; 32]);
+                w_u64(&mut chal, 7);
+                w_str(&mut chal, "rogue-leader");
+                if sock.write_all(&plain_frame(1, &chal)).await.is_err() {
+                    return;
+                }
+                if let Ok(Some(_)) =
+                    tokio::time::timeout(Duration::from_secs(3), read_raw_frame(&mut sock)).await
+                {
+                    hellos_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (_replica, replica_state, _node) =
+        start_replica_following(rdir.path(), Some(SECRET.to_vec()), rogue_addr).await;
+    // The follower retries refused handshakes (200 ms loop), so
+    // several connections prove the refusal path was exercised
+    // repeatedly, with time for any Hello to be recorded.
+    let reached = wait_until(
+        || conns.load(Ordering::SeqCst) >= 3,
+        Duration::from_secs(10),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rogue_task.abort();
+    assert!(
+        reached,
+        "follower never retried the wrong-protocol leader (conns={})",
+        conns.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        hellos.load(Ordering::SeqCst),
+        0,
+        "follower sent Hello in reply to a wrong-protocol Challenge \
+         (protocol-version guard missing?)"
+    );
+    assert_eq!(replica_state.applied_seq(), 0);
 }
 
 // ---------------------------------------------------------------------
