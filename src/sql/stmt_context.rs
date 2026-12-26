@@ -332,8 +332,9 @@ mod tests {
     }
 
     /// Parallel-site census for `src/sql/exec/` (post-split layout;
-    /// pre-split `src/sql/exec.rs`) and
-    /// `src/pg/copy.rs`: adding a `par_iter`/`into_par_iter` site
+    /// pre-split `src/sql/exec.rs`) and `src/pg/copy/` (post-split
+    /// layout; pre-split `src/pg/copy.rs`): adding a
+    /// `par_iter`/`into_par_iter` site
     /// fails this test until the site is audited — either it
     /// enters a [`StmtContext`] (because it can evaluate
     /// expressions or format values under session state) or it is
@@ -369,7 +370,8 @@ mod tests {
             ("src/pg/mod.rs", EXPECTED_PG_MOD),
             ("src/pg/select_out.rs", EXPECTED_SELECT_OUT),
         ] {
-            // `src/sql/exec.rs` is split into `src/sql/exec/*.rs` and
+            // `src/sql/exec.rs` is split into `src/sql/exec/*.rs`,
+            // `src/pg/copy.rs` into `src/pg/copy/*.rs`, and
             // `src/pg/mod.rs` into sibling modules in `src/pg/`: census
             // every split module except the test blocks and the sibling
             // files that have their own entries or predate the split.
@@ -385,11 +387,12 @@ mod tests {
             const TEST_FILES: [&str; 2] = ["tests.rs", "tests_part2.rs"];
             let (dir, skip): (Option<String>, &[&str]) = match rel {
                 "src/sql/exec.rs" => (Some(format!("{root}/src/sql/exec")), &TEST_FILES),
+                "src/pg/copy.rs" => (Some(format!("{root}/src/pg/copy")), &TEST_FILES),
                 "src/pg/mod.rs" => (Some(format!("{root}/src/pg")), &PRE_EXISTING),
                 _ => (None, &[]),
             };
             let mut texts = Vec::new();
-            if rel != "src/sql/exec.rs" {
+            if rel != "src/sql/exec.rs" && rel != "src/pg/copy.rs" {
                 texts.push(
                     std::fs::read_to_string(format!("{root}/{rel}"))
                         .unwrap_or_else(|e| panic!("read {rel}: {e}")),
