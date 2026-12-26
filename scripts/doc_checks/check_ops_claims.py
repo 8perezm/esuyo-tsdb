@@ -111,7 +111,10 @@ def static_checks(src):
     check("snapshot install timeout default is 120 s (not 200 ms)",
           "unwrap_or(120_000)" in raft and "ESUYO_INSTALL_SNAPSHOT_TIMEOUT_MS" in raft)
 
-    sqlmod = read(os.path.join(src, "src/sql/mod.rs"))
+    # EngineOptions (incl. its Default impl with the auto-vacuum
+    # defaults) moved to src/sql/engine.rs in the #225 sql/mod.rs split.
+    sqlmod = (read(os.path.join(src, "src/sql/mod.rs"))
+              + read(os.path.join(src, "src/sql/engine.rs")))
     check("auto-vacuum waste floor default is 10 MiB",
           "10 * 1024 * 1024" in sqlmod and "ESUYO_VACUUM_MIN_BYTES" in sqlmod)
 
