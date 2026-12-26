@@ -608,6 +608,14 @@ pub fn create_snapshot_opts(
         crate::bg_compress::wait_all_settled(&root);
     }
     let locked_settle_ms = locked_settle_t0.elapsed().as_millis();
+    // #404 F4: settled is not published. A failed record job means the
+    // tree lacks what `applied_seq` claims.
+    if let Some(e) = crate::bg_latch::error(&root, None) {
+        return Err(Error::Repl(format!(
+            "{}: its background job failed: {e}",
+            crate::bg_latch::SNAPSHOT_REFUSED
+        )));
+    }
     // Phase-1 timing (wedge3): the locked settle is the only phase-1
     // step whose duration scales with bg-worker queue depth while
     // `repl_write_lock` is held; log slow snapshots so a recurrence
@@ -2082,6 +2090,8 @@ pub fn install_snapshot(
         }
     }
     state.forget_synced();
+    // The replaced tree has no unpublished records.
+    crate::bg_latch::forget(&root);
     // Force (not advance): a snapshot older than this node's
     // applied seq replaces the tree and resets the WAL to
     // `manifest.seq`, so the watermark must rest at exactly that

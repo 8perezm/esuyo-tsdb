@@ -2023,6 +2023,10 @@ impl crate::Engine {
                 }
             }
         };
+        // #404 F4: never log a record over a latched job failure.
+        if let Some(root) = self.root() {
+            crate::bg_latch::refuse_record(root, &kind, u64::MAX)?;
+        }
         let term = state.term();
         let raft_mode = state.is_raft_mode();
         // Layer 1: preflight (manual mode only; see doc comment).
@@ -2276,6 +2280,7 @@ impl crate::Engine {
             crate::bg_seal::wait_pending_vacuum(root, &targets);
             crate::bg_vacuum::wait_pending_vacuum(root, &targets);
             crate::bg_compress::wait_pending_compress(root, &targets);
+            crate::bg_latch::refuse_targets(root, &targets, u64::MAX)?;
         }
         let mut specs: Vec<(String, Date, u64)> = Vec::with_capacity(partitions.len());
         for (date, columns) in &partitions {
