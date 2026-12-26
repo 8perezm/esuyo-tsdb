@@ -1055,7 +1055,22 @@ pub fn wait_partitions(root: &Path, targets: &[(String, Date)], timeout: Duratio
 /// the log write. `root` is the engine data root; partition keys are
 /// `root/<date>/<table>` (same as [`wait_partitions`]).
 pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    let _ = wait_partitions_settled_cancellable(root, targets, &|| Ok(()));
+}
+
+/// [`wait_partitions_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#382 round 8): a statement
+/// whose token fires while a publish is in flight fails promptly
+/// instead of waiting the publish out. On cancellation the caller
+/// must abandon its statement before logging anything (the settle
+/// is a pre-commit barrier at every statement call site).
+pub(crate) fn wait_partitions_settled_cancellable(
+    root: &Path,
+    targets: &[(String, Date)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     loop {
+        check()?;
         let signals: Vec<DoneSignal> = {
             let state = coord().state.lock().expect("bg-seal state");
             targets
@@ -1071,10 +1086,10 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
                 .collect()
         };
         if signals.is_empty() {
-            return;
+            return Ok(());
         }
         for signal in &signals {
-            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+            let _ = settle_signal(signal, Duration::from_millis(50), check)?;
         }
     }
 }
@@ -1243,6 +1258,16 @@ pub fn wait_all_settled(root: &Path) {
 /// retryable `SchemaChanged` rather than blocking writers behind
 /// an unbounded settle.
 pub fn wait_inflight_settled(root: &Path) {
+    let _ = wait_inflight_settled_cancellable(root, &|| Ok(()));
+}
+
+/// [`wait_inflight_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#382 round 8).
+pub fn wait_inflight_settled_cancellable(
+    root: &Path,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
     let signals: Vec<DoneSignal> = {
         let state = coord().state.lock().expect("bg-seal state");
         state
@@ -1255,8 +1280,9 @@ pub fn wait_inflight_settled(root: &Path) {
     };
     gather_checkpoint(root);
     for signal in &signals {
-        let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+        let _ = settle_signal(signal, Duration::from_millis(50), check)?;
     }
+    Ok(())
 }
 
 /// Wait until no pending seal of any `(table, date)` in `targets`

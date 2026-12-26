@@ -1276,7 +1276,8 @@ impl CopyTxState {
             // concurrent unique INSERT (COPY holds barrier+repl, wants
             // commit; INSERT holds commit, wants barrier/submit/repl).
             let _delete = handle.delete_guard(cancel)?;
-            let _commit = handle.commit_guard();
+            // Cancellable commit-guard wait (#382 round 8).
+            let _commit = handle.commit_guard_cancellable(cancel)?;
             self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
             drop(prepared);
             if timing {
@@ -1539,12 +1540,52 @@ impl CopyTxState {
         // holding delete+commit while waiting for the submit lock /
         // repl write lock this path holds. Locks are reentrant for
         // the same-thread apply below.
-        let _delete = handle.delete_guard(cancel)?;
-        // Barrier first: no INSERT record may sit
-        // appended-but-unapplied ahead of the commit marker (its
-        // Segment starts allocate against the visible counts here).
-        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        // Targeted settle BEFORE every guard (#382 round 8;
+        // txdml3 deadlock fix extended): the old order settled
+        // with delete+barrier+repl held (commit free), so a
+        // minutes-long publish under IO contention paused every
+        // INSERT behind the barrier and queued DELETE/UPDATE
+        // behind this COPY's delete guard for the whole wait
+        // (the retest-397 hog wedge). A bg-seal/vacuum publish
+        // needs the commit guard to settle, so settling first —
+        // holding nothing — lets publishes finish while writers
+        // keep flowing; the wait honours the cancel token. After
+        // the guards are taken, a non-blocking recheck catches a
+        // publish scheduled after the settle snapshot (explicit
+        // SEAL racing us): drop everything and settle again
+        // rather than waiting under the guards. Verify +
+        // `commit_parts` then run under the commit guard, which
+        // drops before log+apply (apply re-takes it itself; the
+        // delete guard still excludes interleaving writers).
+        let targets: Vec<(String, Date)> = self
+            .tracks
+            .keys()
+            .map(|d| (handle.name().to_string(), *d))
+            .collect();
+        let (_delete, _barrier, _lock) = loop {
+            if let Some(root) = engine.root() {
+                crate::bg_seal::wait_partitions_settled_cancellable(root, &targets, &|| {
+                    check_token(cancel)
+                })?;
+                crate::bg_vacuum::wait_partitions_settled_cancellable(root, &targets, &|| {
+                    check_token(cancel)
+                })?;
+            }
+            // Global order: delete guard, then barrier + repl lock.
+            let _delete = handle.delete_guard(cancel)?;
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            let inflight = engine.root().is_some_and(|root| {
+                crate::bg_seal::any_inflight(root, &targets)
+                    || crate::bg_vacuum::any_inflight(root, &targets)
+            });
+            if !inflight {
+                break (_delete, _barrier, _lock);
+            }
+            drop(_lock);
+            drop(_barrier);
+            drop(_delete);
+        };
         if timing {
             eprintln!(
                 "[commit-timing] manual tx {} repl-lock wait {:?} (INSERTs pause from here)",
@@ -1557,26 +1598,7 @@ impl CopyTxState {
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
-        // Targeted settle BEFORE the commit guard (txdml3 deadlock
-        // fix): a bg-seal/vacuum publish for a touched partition
-        // needs the commit guard to settle, and the inline apply
-        // below settles in `apply_log_record_inner_impl` — holding
-        // the guard across that wait (the old order) wedges commit
-        // against publish. Settling the touched partitions here
-        // (delete+barrier+repl held, commit free) lets publishes
-        // finish; verify + `commit_parts` then run under the guard,
-        // which drops before log+apply (apply re-takes it itself;
-        // the delete guard still excludes interleaving writers).
-        if let Some(root) = engine.root() {
-            let targets: Vec<(String, Date)> = self
-                .tracks
-                .keys()
-                .map(|d| (handle.name().to_string(), *d))
-                .collect();
-            crate::bg_seal::wait_partitions_settled(root, &targets);
-            crate::bg_vacuum::wait_partitions_settled(root, &targets);
-        }
-        let _commit = handle.commit_guard();
+        let _commit = handle.commit_guard_cancellable(cancel)?;
         self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
         drop(prepared);
         let partitions = self.commit_parts(handle)?;
@@ -1676,7 +1698,8 @@ impl CopyTxState {
             let t_barrier = std::time::Instant::now();
             let _barrier =
                 rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-            let _commit = handle.commit_guard();
+            // Cancellable commit-guard wait (#382 round 8).
+            let _commit = handle.commit_guard_cancellable(cancel)?;
             if timing {
                 eprintln!(
                     "[commit-timing] raft tx {} gate wait {:?}, barrier {:?} (INSERTs pause from gate)",

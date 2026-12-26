@@ -192,6 +192,43 @@ impl TableHandle {
         TrackedGuard { inner, id }
     }
 
+    /// Cancellable [`Self::commit_guard`] for statement paths
+    /// (DELETE/UPDATE/COPY commits, #382 round 8): spin on
+    /// `try_lock` with the same 1 ms cadence as [`Self::delete_guard`]
+    /// (immediate success for the owning thread, which nested
+    /// keyed/DELETE-USING reacquisitions rely on), checking the
+    /// cancel token between polls. A statement cancelled — by the
+    /// client or by `statement_timeout` — while queued behind a long
+    /// commit-guard holder errors before touching durable state
+    /// instead of waiting out the holder. With no token this is the
+    /// plain blocking lock, byte-for-byte the old wait.
+    #[track_caller]
+    pub(crate) fn commit_guard_cancellable(
+        &self,
+        cancel: Option<&super::super::cancel::CancelToken>,
+    ) -> Result<TrackedGuard<'_>> {
+        if cancel.is_none() {
+            return Ok(self.commit_guard());
+        }
+        loop {
+            if let Some(inner) = self.commit_lock.try_lock() {
+                let checked = super::super::cancel::check_token(cancel);
+                if checked.is_ok() {
+                    let id = crate::rt_watchdog::register_guard(
+                        "commit",
+                        self.name(),
+                        std::panic::Location::caller(),
+                    );
+                    return Ok(TrackedGuard { inner, id });
+                }
+                drop(inner);
+                checked?;
+            }
+            super::super::cancel::check_token(cancel)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Owned handle to the commit lock, for builders that must hold
     /// it only around their publish phase (compression flip).
     pub(crate) fn commit_lock_arc(&self) -> std::sync::Arc<parking_lot::ReentrantMutex<()>> {

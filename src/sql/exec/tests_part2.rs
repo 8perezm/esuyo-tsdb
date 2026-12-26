@@ -2504,3 +2504,232 @@ fn seal_fence_rebuilds_are_bounded_382() {
     );
     assert!(n >= 5, "too few invalidations exercised: N={n}");
 }
+
+/// #382 round 8: a statement queued on the per-table COMMIT guard
+/// must abandon the wait when its cancel token fires (explicit
+/// cancel or `statement_timeout` deadline), instead of waiting
+/// out a long holder — DELETE/UPDATE/COPY commits acquire the
+/// guard through `commit_guard_cancellable`. Choreography is
+/// channel-driven: a holder thread owns the plain commit guard
+/// while waiter threads call the cancellable acquire; results
+/// are collected with timeouts and the holder is released before
+/// any assertion, so a failure cannot wedge the suite. The
+/// holder also proves reentrancy: the owning thread re-acquiring
+/// cancellably succeeds immediately (nested keyed / DELETE-USING
+/// statements rely on it). On the pre-fix tree the waiters block
+/// on the plain `lock()` until the holder is released (verified
+/// on pristine main with the plain-lock variant of this test:
+/// both waits time out at 5 s). N = 3 cases examined.
+#[test]
+fn commit_guard_cancellable_aborts_when_cancelled_382() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    let handle = engine.lookup_table("t").expect("handle");
+
+    // Holder: plain commit guard, channel-choreographed.
+    let (acquired_tx, acquired_rx) = mpsc::channel::<()>();
+    let (owner_check_tx, owner_check_rx) = mpsc::channel::<()>();
+    let (owner_result_tx, owner_result_rx) = mpsc::channel::<String>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder_handle = Arc::clone(&handle);
+    let holder = std::thread::spawn(move || {
+        let _held = holder_handle.commit_guard();
+        let _ = acquired_tx.send(());
+        if owner_check_rx.recv().is_ok() {
+            let token = crate::sql::cancel::CancelToken::new();
+            let res = holder_handle.commit_guard_cancellable(Some(&token));
+            let _ = owner_result_tx.send(match res {
+                Ok(_nested) => "acquired".to_string(),
+                Err(e) => format!("err:{e}"),
+            });
+        }
+        let _ = release_rx.recv();
+    });
+    let acquired = acquired_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+
+    // Case 1: explicit cancel while queued.
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let token1 = Arc::new(crate::sql::cancel::CancelToken::new());
+    let waiter_handle = Arc::clone(&handle);
+    let waiter_token = Arc::clone(&token1);
+    let waiter1 = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        let res = waiter_handle.commit_guard_cancellable(Some(waiter_token.as_ref()));
+        let _ = done_tx.send(match res {
+            Ok(_g) => "acquired".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    let started1 = started_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    std::thread::sleep(Duration::from_millis(200));
+    token1.cancel();
+    let case1 = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    // Case 2: statement_timeout deadline while queued (no cancel call).
+    let (done2_tx, done2_rx) = mpsc::channel::<String>();
+    let waiter_handle2 = Arc::clone(&handle);
+    let waiter2 = std::thread::spawn(move || {
+        let token = crate::sql::cancel::CancelToken::with_timeout(Duration::from_millis(200));
+        let res = waiter_handle2.commit_guard_cancellable(Some(&token));
+        let _ = done2_tx.send(match res {
+            Ok(_g) => "acquired".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    let case2 = done2_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    // Case 3: owning thread re-acquires immediately (reentrancy).
+    let _ = owner_check_tx.send(());
+    let case3 = owner_result_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    // Release everything before asserting.
+    let _ = release_tx.send(());
+    let _ = waiter1.join();
+    let _ = waiter2.join();
+    let _ = holder.join();
+
+    eprintln!(
+        "CONVOY382 guard acquired={acquired} started1={started1} case1={case1:?} case2={case2:?} case3={case3:?} N=3"
+    );
+    assert!(acquired, "holder never acquired the commit guard");
+    assert!(started1, "waiter 1 never started");
+    assert!(
+        case1.as_deref().is_some_and(|s| s.contains("user request")),
+        "explicit cancel mid-wait did not abort the commit-guard wait: {case1:?}"
+    );
+    assert!(
+        case2.as_deref().is_some_and(|s| s.contains("statement timeout")),
+        "statement_timeout mid-wait did not abort the commit-guard wait: {case2:?}"
+    );
+    assert_eq!(
+        case3.as_deref(),
+        Some("acquired"),
+        "owning thread must re-acquire the commit guard immediately"
+    );
+}
+
+/// #382 round 8: settle waits on statement paths honour the
+/// cancel token. A seal job is parked before its build (the
+/// #366 pause hook, scoped to this partition root); a
+/// `wait_partitions_settled_cancellable` waiter and a real
+/// DELETE (whose entry settle now runs cancellably BEFORE the
+/// delete guard) must both abandon promptly on cancel instead
+/// of waiting the parked publish out. Results are collected
+/// with timeouts and the pause released before asserting. After
+/// release the seal settles and the same DELETE runs to an
+/// exact count. On the pre-fix tree both waits block until the
+/// pause is released (the 5 s recv timeouts below fire).
+/// N = 2 prompt-abort cases examined.
+#[test]
+fn settle_cancellable_aborts_while_seal_paused_382() {
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    {
+        let mut vals = String::new();
+        for i in 1..=2000i64 {
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+        }
+        engine.execute(&format!("INSERT INTO t VALUES {vals}")).expect("seed");
+    }
+    let handle = engine.lookup_table("t").expect("handle");
+    let date = crate::types::Date::new(2026, 12, 10).expect("date");
+    let part = root.join("2026.12.10").join("t");
+
+    crate::bg_seal::set_pause_for_root(1, Some(&part));
+    crate::bg_seal::schedule_handle(Arc::clone(&handle), date, true).expect("schedule seal");
+    let parked = crate::bg_seal::wait_pause(1, Duration::from_secs(30));
+
+    // Waiter 1: the targeted settle itself.
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let token1 = Arc::new(crate::sql::cancel::CancelToken::new());
+    let waiter_token = Arc::clone(&token1);
+    let root_w = root.clone();
+    let waiter = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        let targets = [("t".to_string(), date)];
+        let res = crate::bg_seal::wait_partitions_settled_cancellable(
+            &root_w,
+            &targets,
+            &|| waiter_token.check(),
+        );
+        let _ = done_tx.send(match res {
+            Ok(()) => "settled".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    let started1 = started_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+
+    // Waiter 2: a real DELETE under a cancel token (entry settle).
+    let (done2_tx, done2_rx) = mpsc::channel::<String>();
+    let token2 = Arc::new(crate::sql::cancel::CancelToken::new());
+    let eng2 = Arc::clone(&engine);
+    let token2_c = Arc::clone(&token2);
+    let deleter = std::thread::spawn(move || {
+        let res = eng2.execute_with_cancel("DELETE FROM t WHERE id = 1", token2_c);
+        let _ = done2_tx.send(match res {
+            Ok(_) => "deleted".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+
+    std::thread::sleep(Duration::from_millis(300));
+    token1.cancel();
+    token2.cancel();
+    let case1 = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+    let case2 = done2_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    // Release the parked seal before asserting.
+    crate::bg_seal::release_pause();
+    let _ = waiter.join();
+    let _ = deleter.join();
+    let seal = crate::bg_seal::wait_seal_result(&part, date, Duration::from_secs(30));
+
+    // The same DELETE now runs to completion, exact count.
+    let after = engine.execute("DELETE FROM t WHERE id = 1").expect("delete after release");
+    let count = engine.execute("SELECT count(*) FROM t").expect("count");
+    let remaining = match count {
+        crate::QueryResult::Rows(rs) => rs
+            .rows()
+            .first()
+            .and_then(|r| r.first())
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_else(|| "none".to_string()),
+        other => format!("{other:?}"),
+    };
+
+    eprintln!(
+        "CONVOY382 settle parked={parked} started1={started1} case1={case1:?} case2={case2:?} seal={seal:?} after={after:?} remaining={remaining} N=2"
+    );
+    assert!(parked, "seal job never parked");
+    assert!(started1, "settle waiter never started");
+    assert!(
+        case1.as_deref().is_some_and(|s| s.contains("user request")),
+        "targeted settle wait did not honour cancellation promptly: {case1:?}"
+    );
+    assert!(
+        case2.as_deref().is_some_and(|s| s.contains("user request")),
+        "DELETE entry settle did not honour cancellation promptly: {case2:?}"
+    );
+    assert!(seal.is_ok(), "seal did not settle after release: {seal:?}");
+    assert!(
+        remaining.contains("1999"),
+        "exact count after delete mismatch: {remaining}"
+    );
+}
