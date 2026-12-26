@@ -51,6 +51,28 @@ fn seal_entries(
     Ok(seal_entries_from_captures(table_name, &captures))
 }
 
+/// #483/#484 round 3: is any background publish on this engine
+/// HELD (barrier certification retrying in the background, see
+/// `bg_seal::hold_publish`)? Explicit maintenance statements refuse
+/// retryably BEFORE logging while one is held (their log-order
+/// apply would otherwise have to wait behind the held publish —
+/// and a settle-first capture would hang on it); auto-seal
+/// preflights skip instead of logging. The refusal is engine-wide
+/// (a conservative superset of the held partition): inserts and
+/// reads are unaffected.
+fn publish_held(engine: &crate::Engine) -> bool {
+    engine.root().is_some_and(crate::bg_seal::any_held_for_root)
+}
+
+fn refuse_if_publish_held(engine: &crate::Engine, what: &str) -> Result<()> {
+    if publish_held(engine) {
+        return Err(Error::SchemaChanged(format!(
+            "layout publish held: barrier certification pending; retry {what}"
+        )));
+    }
+    Ok(())
+}
+
 /// Replicated `SEAL TABLE` (Phase 7a): one `SealPartition` log entry
 /// per date, applied deterministically on every node (background
 /// build per node). #404 F2: this statement never waits for a
@@ -73,6 +95,9 @@ pub(super) fn repl_seal(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // #483/#484 round 3: refuse BEFORE logging (and before the
+    // settle-first capture below, which would wait on the held job).
+    refuse_if_publish_held(engine, "SEAL TABLE")?;
     let handle = engine.lookup_table(table)?;
     // In-memory tables need table-level CLUSTER BY (no `.attrs`
     // fallback exists) — checked even with zero partitions, where
@@ -243,6 +268,12 @@ pub(super) fn repl_auto_seal_preflight(
     let Some((before, _)) = auto_seal_preflight_targets(handle, dates, 0)? else {
         return Ok(());
     };
+    // #483/#484 round 3: skip auto-seal while a publish is held —
+    // sealing now would log behind the held record and stall the
+    // INSERT pipeline on its settle; the next rollover retries.
+    if publish_held(engine) {
+        return Ok(());
+    }
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
@@ -312,6 +343,11 @@ pub(super) fn manual_post_append_auto_seal_locked(
     if !spans_multiple_dates(touched) {
         return Ok(());
     }
+    // #483/#484 round 3: skip while a publish is held (see
+    // `repl_auto_seal_preflight`); caller already holds the locks.
+    if publish_held(engine) {
+        return Ok(());
+    }
     let newest = *touched.iter().max().expect("non-empty touched");
     let fresh = engine.lookup_table(table_name)?;
     let targets = fresh.auto_seal_targets(newest);
@@ -352,6 +388,11 @@ fn raft_seal_targets_now(
     for d in &targets {
         fresh.validate_sealable(*d)?;
     }
+    // #483/#484 round 3: skip while a publish is held (see
+    // `repl_auto_seal_preflight`).
+    if publish_held(engine) {
+        return Ok(());
+    }
     if !targets.is_empty() {
         check_token(cancel)?;
         rt.propose_blocking(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
@@ -385,6 +426,10 @@ pub(super) fn raft_auto_seal_preflight(
     let Some((before, _)) = auto_seal_preflight_targets(handle, touched, state.term())? else {
         return Ok(());
     };
+    // #483/#484 round 3: skip while a publish is held.
+    if publish_held(engine) {
+        return Ok(());
+    }
     let _gate = rt.lock_write_gate();
     let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
     rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
@@ -846,6 +891,9 @@ pub(super) fn repl_compress(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // #483/#484 round 3: refuse BEFORE logging anything (the
+    // logged-close phase included).
+    refuse_if_publish_held(engine, "COMPRESS TABLE")?;
     let handle = engine.lookup_table(table)?;
     if handle.is_in_memory() {
         return Err(Error::Unsupported(
@@ -1248,6 +1296,9 @@ pub(super) fn repl_vacuum(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // #483/#484 round 3: refuse BEFORE logging (and before the
+    // settle-first capture below, which would wait on the held job).
+    refuse_if_publish_held(engine, "VACUUM TABLE")?;
     let capture_changed = || {
         Error::SchemaChanged("layout changed during VACUUM TABLE; retry VACUUM TABLE".to_string())
     };

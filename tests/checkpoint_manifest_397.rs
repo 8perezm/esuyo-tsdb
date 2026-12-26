@@ -1081,23 +1081,24 @@ fn assert_current_changed_within(root: &Path, date: &str, before: &Option<String
     panic!("{label}: publish never flipped CURRENT on retry after the fault cleared");
 }
 
-/// #483/#484 round 2 (review NO-GO): when the barrier checkpoint's
-/// fsync fails (ENOSPC/EIO simulated here by the thread-local
-/// strict-dir-sync fault on the statement thread, the in-process
-/// twin of the reviewer's external fsync shim), the publish the
-/// same record scheduled must NOT flip `CURRENT`, the statement
-/// must fail without wedging the node, and after the fault clears
-/// writes and a retry must succeed without a restart. Covers
-/// vacuum-DELETE, vacuum-UPDATE, plain seal, compress (close
-/// phase + compress record) and synchronous close. Round-1 code:
-/// the checkpoint error drops `seal_publish_guard`, the bg publish
-/// flips anyway, and the leader rollback poisons apply state
-/// (`write_ok` INSERT fails) — this test fails there on both.
+/// #483/#484 round 3 (round-2 review NO-GO B1/B2): a failed barrier
+/// certification must NOT cancel the publish the record scheduled
+/// and must NOT return an apply error. The publish is HELD: the
+/// statement succeeds promptly, `CURRENT` does not flip while the
+/// fault lasts, inserts on other partitions continue, later
+/// maintenance on the engine is refused retryably BEFORE it is
+/// logged (WAL tail unchanged), and once the fault clears the held
+/// record's own publish lands with NO retry statement — so a
+/// restart replays it exactly (round 2's cancelled record beside a
+/// later publish refused boot, B1). The fault is root-scoped so it
+/// also reaches the detached certification-retry thread.
 #[cfg(feature = "fault-inject")]
 #[test]
-fn barrier_checkpoint_failure_cancels_publish_483_r2() {
-    eprintln!("r2 case 1: vacuum-DELETE start");
-    // Case 1: vacuum-DELETE.
+fn barrier_checkpoint_failure_holds_publish_483_r3() {
+    let wal_seq = |state: &ReplState| state.wal().expect("wal").last_seq();
+
+    eprintln!("r3 case 1: vacuum-DELETE (B1 shape) start");
+    // Case 1: vacuum-DELETE — held publish, refusal, B1 restart.
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -1108,21 +1109,60 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
             .expect("delete");
         let floors_before = persisted_floors(&state);
         let current_before = current_of(&root, "2026.12.11");
-        esuyo_tsdb::set_sync_dir_fault(true);
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
         let res = engine.execute("VACUUM TABLE t FOR DATE '2026-12-11'");
-        esuyo_tsdb::set_sync_dir_fault(false);
         assert!(
-            res.is_err(),
-            "vacuum-DELETE: statement must fail when the barrier checkpoint fsync fails, got {res:?}"
+            res.is_ok(),
+            "vacuum-DELETE: held publish must be accepted, not an error: {res:?}"
         );
-        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "vacuum-DELETE");
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "vacuum-DELETE held");
+        // Inserts on other (existing) partitions continue while
+        // held (the root-scoped fault fails dir syncs, so a
+        // new-partition insert would trip it too; the external
+        // shim targets certification files only).
         engine
-            .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00','A',900.0,900,900)")
-            .expect("vacuum-DELETE: write after fault clears must work (not wedged)");
+            .execute("INSERT INTO t VALUES ('2026-12-10 12:00:00','E',1.0,901,901)")
+            .expect("vacuum-DELETE: insert on another partition continues while held");
+        // Later maintenance is refused BEFORE it is logged.
+        let seq_before = wal_seq(&state);
+        let refused = engine.execute("VACUUM TABLE t FOR DATE '2026-12-11'");
+        assert!(
+            refused.is_err(),
+            "vacuum-DELETE: later VACUUM while held must be refused: {refused:?}"
+        );
+        assert_eq!(
+            wal_seq(&state),
+            seq_before,
+            "vacuum-DELETE: refused VACUUM must not be logged"
+        );
+        let refused_seal = engine.execute("SEAL TABLE t FOR DATE '2026-12-11'");
+        assert!(
+            refused_seal.is_err(),
+            "vacuum-DELETE: later SEAL while held must be refused: {refused_seal:?}"
+        );
+        assert_eq!(
+            wal_seq(&state),
+            seq_before,
+            "vacuum-DELETE: refused SEAL must not be logged"
+        );
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-DELETE still held",
+        );
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        // The ORIGINAL record's publish lands with no retry statement.
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-DELETE held publish after fault clears",
+        );
+        // A later SEAL publish (the B1 trigger shape) then reopens exact.
         engine
-            .execute("VACUUM TABLE t FOR DATE '2026-12-11'")
-            .expect("vacuum-DELETE: retry after fault clears");
-        assert_current_changed_within(&root, "2026.12.11", &current_before, "vacuum-DELETE retry");
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("vacuum-DELETE: seal after held publish completes");
         let floors_after = persisted_floors(&state);
         assert!(
             floors_after.0 >= floors_before.0 && floors_after.1 >= floors_before.1,
@@ -1130,14 +1170,24 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         );
         let want = rows_of(&engine, "t");
         assert_eq!(want.len(), 400, "399 survivors + 1 inserted: {want:?}");
+        assert!(
+            !want
+                .iter()
+                .any(|r| r.contains(",250") || r.ends_with("250")),
+            "deleted rid 250 stays deleted: {want:?}"
+        );
         drop(state);
         drop(engine);
         let (engine, _state) = open_wal(&root);
-        assert_eq!(rows_of(&engine, "t"), want, "vacuum-DELETE: reopen exact");
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "vacuum-DELETE: reopen exact (B1)"
+        );
         drop(engine);
     }
 
-    eprintln!("r2 case 2: vacuum-UPDATE start");
+    eprintln!("r3 case 2: vacuum-UPDATE start");
     // Case 2: vacuum-UPDATE.
     {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1148,26 +1198,25 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
             .execute("UPDATE t SET px = 999.0 WHERE rid = 250")
             .expect("update");
         let current_before = current_of(&root, "2026.12.11");
-        esuyo_tsdb::set_sync_dir_fault(true);
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
         let res = engine.execute("VACUUM TABLE t FOR DATE '2026-12-11'");
-        esuyo_tsdb::set_sync_dir_fault(false);
         assert!(
-            res.is_err(),
-            "vacuum-UPDATE: statement must fail under fsync fault"
+            res.is_ok(),
+            "vacuum-UPDATE: held publish must be accepted: {res:?}"
         );
-        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "vacuum-UPDATE");
-        engine
-            .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00','A',900.0,900,900)")
-            .expect("vacuum-UPDATE: write after fault clears must work");
-        engine
-            .execute("VACUUM TABLE t FOR DATE '2026-12-11'")
-            .expect("vacuum-UPDATE: retry after fault clears");
-        assert_current_changed_within(&root, "2026.12.11", &current_before, "vacuum-UPDATE retry");
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "vacuum-UPDATE held");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-UPDATE held publish after fault clears",
+        );
         let want = rows_of(&engine, "t");
-        assert_eq!(want.len(), 401, "400 + 1 inserted: {want:?}");
+        assert_eq!(want.len(), 400, "{want:?}");
         assert!(
             want.iter().any(|r| r.contains("999")),
-            "update baked on retry: {want:?}"
+            "update baked by held publish: {want:?}"
         );
         drop(state);
         drop(engine);
@@ -1176,7 +1225,7 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         drop(engine);
     }
 
-    eprintln!("r2 case 3: plain-seal start");
+    eprintln!("r3 case 3: plain-seal start");
     // Case 3: plain seal (no overlays; seal permutes).
     {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1184,23 +1233,22 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         let (engine, state) = open_wal(&root);
         seed_clustered_400(&engine);
         let current_before = current_of(&root, "2026.12.11");
-        esuyo_tsdb::set_sync_dir_fault(true);
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
         let res = engine.execute("SEAL TABLE t FOR DATE '2026-12-11'");
-        esuyo_tsdb::set_sync_dir_fault(false);
         assert!(
-            res.is_err(),
-            "plain-seal: statement must fail under fsync fault"
+            res.is_ok(),
+            "plain-seal: held publish must be accepted: {res:?}"
         );
-        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "plain-seal");
-        engine
-            .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00','A',900.0,900,900)")
-            .expect("plain-seal: write after fault clears must work");
-        engine
-            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
-            .expect("plain-seal: retry after fault clears");
-        assert_current_changed_within(&root, "2026.12.11", &current_before, "plain-seal retry");
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "plain-seal held");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "plain-seal held publish after fault clears",
+        );
         let want = rows_of(&engine, "t");
-        assert_eq!(want.len(), 401, "400 + 1 inserted: {want:?}");
+        assert_eq!(want.len(), 400, "{want:?}");
         drop(state);
         drop(engine);
         let (engine, _state) = open_wal(&root);
@@ -1208,39 +1256,38 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         drop(engine);
     }
 
-    eprintln!("r2 case 4: compress start");
-    // Case 4: compress (statement runs a logged close phase, then
-    // the compress record; either barrier must fail closed).
+    eprintln!("r3 case 4: compress start");
+    // Case 4: compress (logged close phase waits out the held
+    // certification on its statement thread; the bg compress
+    // publish then lands without a retry statement).
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let (engine, state) = open_wal(&root);
         seed_clustered_400(&engine);
-        // Newer date present so 2026-12-11 is compressible.
         engine
             .execute("INSERT INTO t VALUES ('2026-12-12 12:00:00','E',1.0,1,901)")
             .expect("newer-date row");
         let current_before = current_of(&root, "2026.12.11");
-        esuyo_tsdb::set_sync_dir_fault(true);
-        let res = engine.execute("COMPRESS TABLE t FOR DATE '2026-12-11'");
-        esuyo_tsdb::set_sync_dir_fault(false);
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let engine2 = Arc::clone(&engine);
+        let stmt =
+            std::thread::spawn(move || engine2.execute("COMPRESS TABLE t FOR DATE '2026-12-11'"));
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "compress held");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        let res = stmt.join().expect("compress statement thread panicked");
         assert!(
-            res.is_err(),
-            "compress: statement must fail under fsync fault, got {res:?}"
+            res.is_ok(),
+            "compress: statement must succeed once certification lands: {res:?}"
         );
-        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "compress");
-        eprintln!("r2 case 4: fault window done, inserting");
-        engine
-            .execute("INSERT INTO t VALUES ('2026-12-12 12:00:00','E',2.0,2,902)")
-            .expect("compress: write after fault clears must work");
-        eprintln!("r2 case 4: insert done, retrying COMPRESS");
-        engine
-            .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
-            .expect("compress: retry after fault clears");
-        eprintln!("r2 case 4: retry done");
-        assert_current_changed_within(&root, "2026.12.11", &current_before, "compress retry");
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "compress held publish after fault clears",
+        );
         let want = rows_of(&engine, "t");
-        assert_eq!(want.len(), 402, "400 + 2 inserted: {want:?}");
+        assert_eq!(want.len(), 401, "400 + 1 inserted: {want:?}");
         drop(state);
         drop(engine);
         let (engine, _state) = open_wal(&root);
@@ -1248,9 +1295,9 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         drop(engine);
     }
 
-    eprintln!("r2 case 5: sync-close start");
-    // Case 5: synchronous close (ClosePartition record; pre-apply
-    // certification must fail closed and retry must work).
+    eprintln!("r3 case 5: sync-close start");
+    // Case 5: synchronous close (pre-apply certification waits out
+    // the held retry before the inline close may land anything).
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -1259,27 +1306,26 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         let date = esuyo_tsdb::Date::new(2026, 12, 11).expect("date");
         let closed_path = root.join("2026.12.11/t/.closed");
         let current_before = current_of(&root, "2026.12.11");
-        esuyo_tsdb::set_sync_dir_fault(true);
-        let res = engine.close_partition("t", date);
-        esuyo_tsdb::set_sync_dir_fault(false);
-        assert!(
-            res.is_err(),
-            "sync-close: statement must fail under fsync fault, got {res:?}"
-        );
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let engine2 = Arc::clone(&engine);
+        let stmt = std::thread::spawn(move || engine2.close_partition("t", date));
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "sync-close held");
         assert!(
             !closed_path.exists(),
-            "sync-close: .closed marker must not land when certification fails"
+            "sync-close: .closed must not land while certification is held"
         );
-        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "sync-close");
-        engine
-            .execute("INSERT INTO t VALUES ('2026-12-11 12:00:00','A',900.0,900,900)")
-            .expect("sync-close: write after fault clears must work (partition still open)");
-        engine
-            .close_partition("t", date)
-            .expect("sync-close: retry after fault clears");
-        assert!(closed_path.exists(), "sync-close: retry must land .closed");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        let res = stmt.join().expect("close statement thread panicked");
+        assert!(
+            res.is_ok(),
+            "sync-close: statement must succeed once certification lands: {res:?}"
+        );
+        assert!(
+            closed_path.exists(),
+            "sync-close: .closed lands after certification"
+        );
         let want = rows_of(&engine, "t");
-        assert_eq!(want.len(), 401, "400 + 1 inserted: {want:?}");
+        assert_eq!(want.len(), 400, "{want:?}");
         drop(state);
         drop(engine);
         let (engine, _state) = open_wal(&root);
@@ -1287,8 +1333,45 @@ fn barrier_checkpoint_failure_cancels_publish_483_r2() {
         drop(engine);
     }
 
+    eprintln!("r3 case 6: kill-while-held (drop engine) start");
+    // Case 6: engine dropped while a publish is held (in-process
+    // twin of kill -9; the external repro kills a real server).
+    // After the fault clears the held publish still lands and the
+    // reopen is exact.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("DELETE FROM t WHERE rid = 250")
+            .expect("delete");
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = engine.execute("VACUUM TABLE t FOR DATE '2026-12-11'");
+        assert!(
+            res.is_ok(),
+            "kill-while-held: held publish must be accepted: {res:?}"
+        );
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "kill-while-held held");
+        drop(state);
+        drop(engine);
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "kill-while-held publish after fault clears",
+        );
+        let (engine, _state) = open_wal(&root);
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 399, "399 survivors: {want:?}");
+        drop(engine);
+    }
+
     eprintln!(
-        "barrier_checkpoint_failure_cancels_publish_483_r2 cases examined: \
-         N=5 (vacuum-DELETE, vacuum-UPDATE, plain-seal, compress, sync-close)"
+        "barrier_checkpoint_failure_holds_publish_483_r3 cases examined: \
+         N=6 (vacuum-DELETE+B1, vacuum-UPDATE, plain-seal, compress, sync-close, \
+         kill-while-held)"
     );
 }

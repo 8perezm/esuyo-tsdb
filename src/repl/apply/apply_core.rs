@@ -17,33 +17,26 @@ impl crate::Engine {
             .any(|name| state.name_epoch(name).is_some_and(|(s, _)| s > seq))
     }
 
-    /// #483/#484 round 2: tag a barrier-checkpoint failure so the
-    /// leader rollback (`rollback_failed_leader_record`) can tell
-    /// "certification fsync failed; the scheduled publish was
-    /// cancelled" apart from a genuine apply failure: the record
-    /// stays applied and replayable (no WAL truncate, no poison),
-    /// the statement returns this error, and the retry is a new
-    /// record. Only `Error::Io` is tagged; every other error kind
-    /// keeps its existing handling exactly (incl. the poison path).
-    fn barrier_checkpoint_tagged(e: Error) -> Error {
-        match e {
-            Error::Io(io) => Error::Io(std::io::Error::new(
-                io.kind(),
-                format!("barrier checkpoint failed (publish cancelled; retry the statement): {io}"),
-            )),
-            other => other,
-        }
-    }
-
-    /// #483/#484 round 2: cancel the background publish this record
-    /// scheduled (seal / vacuum / compress). Called while the apply
-    /// still holds `seal_publish_guard` on the barrier path, so the
-    /// publish cannot have flipped yet; its under-guard recheck
-    /// then settles it with an error instead of flipping `CURRENT`.
-    fn cancel_bg_publish_for_record(&self, record: &LogRecord) {
+    /// #483/#484 round 3: hold the background publish this record
+    /// scheduled (seal / vacuum / compress) until its barrier
+    /// certification lands. The record stays applied exactly as
+    /// logged on every node and on replay — a failed certification
+    /// is never an apply error (never a Raft StorageError) and
+    /// never cancels logged work. Called while the apply still
+    /// holds `seal_publish_guard` on the barrier path, so the
+    /// publish cannot have flipped yet; its loop-top and
+    /// under-guard rechecks then wait instead of flipping
+    /// `CURRENT`, and the detached certifier retries the
+    /// certification with backoff.
+    fn hold_bg_publish_for_record(
+        &self,
+        state: &Arc<crate::repl::state::ReplState>,
+        record: &LogRecord,
+        target: u64,
+    ) {
         if record_has_bg_publish(&record.kind) {
             if let Some(root) = self.root() {
-                crate::bg_seal::cancel_scheduled_publish(root, record.seq);
+                crate::bg_seal::hold_publish(root, record.seq, target, state);
             }
         }
     }
@@ -332,14 +325,39 @@ impl crate::Engine {
         // synchronous close instead certifies BEFORE the apply
         // (the inline seal flips inside the apply and takes the
         // guard itself; holding it across would deadlock).
-        let sync_publish = publish_barrier && record_has_sync_publish(&record.kind);
+        // #483/#484 round 3: EVERY synchronous close pre-certifies,
+        // not only barrier-predicate ones — a sealed-clean partition's
+        // close rewrites nothing, so the predicate skips the barrier,
+        // but its inline marker/dir syncs would still surface a
+        // certification-class fsync failure as an apply error.
+        // Pre-certifying (scoped, maintenance-rate) and holding on
+        // IO failure keeps one rule: certification-class failures
+        // never return an apply error.
+        let sync_publish = record_has_sync_publish(&record.kind);
         if sync_publish {
-            // #483/#484 round 2: a failed pre-apply certification
-            // (synchronous close) fails closed before anything is
-            // scheduled or applied for this record; tag IO failures
-            // so the leader rollback neither truncates nor poisons.
+            // #483/#484 round 3: a failed pre-apply certification
+            // (synchronous close) holds instead of failing: register
+            // the hold and wait — in bounded poll slices, off the
+            // certifier thread, which needs neither the repl write
+            // lock held here nor the seal-publish guard — until the
+            // certification lands, then apply the record normally.
+            // The inline close cannot flip anything before this
+            // point, so waiting here preserves the barrier ordering
+            // exactly; the record is never an apply error. Non-IO
+            // checkpoint errors keep their prior propagation.
             if let Err(e) = self.checkpoint_applied() {
-                return Err(Self::barrier_checkpoint_tagged(e));
+                match e {
+                    Error::Io(_) => {
+                        if let (Some(root), Some(s)) = (self.root(), &state) {
+                            let target = crate::bg_seal::cert_floor(s);
+                            crate::bg_seal::hold_publish(root, record.seq, target, s);
+                            crate::bg_seal::wait_held_cleared(root, record.seq);
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                    other => return Err(other),
+                }
             }
         }
         let _seal_pub = if publish_barrier && !sync_publish && record_has_bg_publish(&record.kind) {
@@ -722,18 +740,28 @@ impl crate::Engine {
                     // behavior, original error propagates as before.
                     return Err(e);
                 }
-                // #483/#484 round 2: certification failed, so the
-                // publish this record scheduled must never flip.
-                // `_seal_pub` is still held here on the barrier path
-                // (the flip needs the same guard), so registering
-                // the cancellation now — a plain set insert, no wait
-                // — guarantees the publish's under-guard recheck
-                // observes it before `CURRENT` can move. Dropping
-                // the guard on the `?` path without cancelling was
-                // the round-1 wedge: the flip landed beside lagging
-                // floors and the leader rollback poisoned the node.
-                self.cancel_bg_publish_for_record(record);
-                return Err(Self::barrier_checkpoint_tagged(e));
+                if matches!(e, Error::Io(_)) && record_has_bg_publish(&record.kind) {
+                    // #483/#484 round 3: certification fsync failed.
+                    // The record stays applied exactly as logged —
+                    // never an apply error — and the publish it
+                    // scheduled is HELD until the certification
+                    // lands. `_seal_pub` is still held here on the
+                    // barrier path (the flip needs the same guard),
+                    // so registering the hold now — a plain registry
+                    // insert plus certifier spawn, no wait —
+                    // guarantees the publish's under-guard recheck
+                    // observes it before `CURRENT` can move.
+                    // Dropping the guard on the `?` path without
+                    // holding was the round-1 wedge: the flip landed
+                    // beside lagging floors and the leader rollback
+                    // poisoned the node. Target: certify everything
+                    // below this record (its pending-seal cap).
+                    if let Some(s) = &state {
+                        self.hold_bg_publish_for_record(s, record, record.seq.saturating_sub(1));
+                    }
+                } else {
+                    return Err(e);
+                }
             }
         }
         // heal-marker lifecycle: rewrite records

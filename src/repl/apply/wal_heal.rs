@@ -1447,29 +1447,11 @@ impl crate::Engine {
             state.poison_apply(reason);
             Err(Error::OutcomeUnknown(msg))
         };
-        // #483/#484 round 2: a tagged barrier-checkpoint fsync
-        // failure. The record's data landed and stays applied (its
-        // scheduled publish was cancelled before it could flip, so
-        // nothing durable depends on the missing certification);
-        // the WAL record is retained and replayable, and the retry
-        // is a new statement/record. Never truncate here (the rows
-        // are on disk) and never poison: the node stays writable
-        // and needs no restart. Only the tagged IO error takes this
-        // arm; other checkpoint failures keep the arms below.
-        if matches!(&orig, Error::Io(io) if io.to_string().contains("barrier checkpoint failed")) {
-            // Advance the in-memory applied watermark past this
-            // retained record if it has not reached it yet: the
-            // post-apply barrier checkpoint fails after
-            // `set_applied` (already advanced, this is a no-op), but
-            // the synchronous-close PRE-apply checkpoint fails
-            // before it — and a retained record below `applied_seq`
-            // blocks every later pipelined statement's apply turn
-            // forever. In-memory only; the WAL record is retained.
-            let _ = state.set_applied_and_last_write(record.seq);
-            wal.wake_streamers();
-            return Err(orig);
-        }
-        // Same treatment for an IO failure inside a synchronous
+        // #483/#484 round 3: barrier-checkpoint IO failures no
+        // longer reach this rollback at all — the apply holds the
+        // publish and retries certification in the background
+        // (`bg_seal::hold_publish`), returning Ok. What remains is
+        // an IO failure inside a synchronous
         // close's inline seal: the pre-apply certification can pass
         // vacuously (nothing dirty to sync), after which the close's
         // own staging/dir syncs are the first strict syncs to meet

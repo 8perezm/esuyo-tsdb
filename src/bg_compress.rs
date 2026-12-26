@@ -454,11 +454,29 @@ pub fn wait_result_settled(root: &Path, date: Date) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    settle_signal(&signal, Duration::from_secs(30));
-    let done = signal.0.lock().expect("bg-compress done");
-    match &done.error {
-        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
-        None => Ok(()),
+    // #483/#484 round 3: a held publish releases the statement
+    // promptly with Ok (accepted work; certification retried in
+    // the background) instead of blocking on the publish.
+    let (lock, cv) = &*signal;
+    let mut done = lock.lock().expect("bg-compress done");
+    loop {
+        if done.done {
+            return match &done.error {
+                Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
+                None => Ok(()),
+            };
+        }
+        drop(done);
+        if crate::bg_seal::any_held_for_part(root) {
+            return Ok(());
+        }
+        done = lock.lock().expect("bg-compress done");
+        if !done.done {
+            let (guard, _) = cv
+                .wait_timeout(done, Duration::from_millis(10))
+                .expect("bg-compress cv");
+            done = guard;
+        }
     }
 }
 
@@ -540,10 +558,10 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, tx: std::sync::mpsc::Sender<Job>) 
         if job.record_seq > 0 && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
-        // #483/#484 round 2: forget this record's cancellation once
-        // settled (a requeued in-flight job must keep it).
+        // #483/#484 round 3: forget this record's hold once settled
+        // (a requeued in-flight job must keep it).
         if job.record_seq > 0 && is_settled(&job.done) {
-            crate::bg_seal::forget_cancelled_publish(&job.root, job.record_seq);
+            crate::bg_seal::forget_held_publish(&job.root, job.record_seq);
         }
         let _ = &job.table;
     }
@@ -574,23 +592,11 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
             mark_done(&job.done, None, None);
             return;
         }
-        // #483/#484 round 2: cancelled by a failed barrier
-        // checkpoint (see `bg_seal::cancel_scheduled_publish`).
-        // Settle with an error before the auto-seal-hold deferral
-        // below can requeue us: clamp kept, record replayable, the
-        // retry is a new record.
-        if crate::bg_seal::publish_cancelled(&job.root, job.record_seq) {
-            fail(
-                job,
-                (
-                    std::io::ErrorKind::Other,
-                    "background compress publish cancelled: barrier checkpoint \
-                     failed; retry the statement"
-                        .into(),
-                ),
-            );
-            return;
-        }
+        // #483/#484 round 3: held by a failed barrier certification
+        // (see `bg_seal::hold_publish`). Wait for the certification
+        // to land before the auto-seal-hold deferral below can
+        // requeue us: held is not a failure — no attempt counted.
+        crate::bg_seal::wait_publish_not_held(&job.root, job.record_seq);
         // In-place COPY deferral (mirrors bg_vacuum): a chunk landing
         // after scheduling holds the partition; building now would
         // encode under the invisible tail and the publish flip would
@@ -627,18 +633,19 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
             expected_codec_crc: Some(job.plan_id),
         };
         let t0 = Instant::now();
-        // #483/#484 round 2: scope the barrier-cancellation check to
-        // this call (same worker thread): the encode runs lock-free,
-        // and `compression` consults the predicate under its publish
-        // guards, just before revalidation/flip. A cancellation
-        // registered mid-encode — while the apply holds
-        // `seal_publish_guard`, which the compress publish phase
-        // also needs — is therefore observed before `CURRENT` moves.
+        // #483/#484 round 3: scope the held check to this call
+        // (same worker thread): the encode runs lock-free, and
+        // `compression` consults the predicate under its publish
+        // guards, just before revalidation/flip. A hold registered
+        // mid-encode — while the apply holds `seal_publish_guard`,
+        // which the compress publish phase also needs — is therefore
+        // observed before `CURRENT` moves; the Err arm below then
+        // loops to the top wait instead of settling a failure.
         {
             let part_root = job.root.clone();
             let seq = job.record_seq;
             crate::compression::set_publish_abort_check(Some(Box::new(move || {
-                crate::bg_seal::publish_cancelled(&part_root, seq)
+                crate::bg_seal::publish_held(&part_root, seq)
             })));
         }
         let built = job.handle.compress_partition_date(job.date, &opts);
@@ -719,6 +726,13 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                 return;
             }
             Err(e) => {
+                // #483/#484 round 3: a hold registered mid-encode
+                // aborted the publish phase (staging discarded):
+                // loop to the top wait and rebuild once certified —
+                // no attempt counted, no failure settled.
+                if crate::bg_seal::publish_held(&job.root, job.record_seq) {
+                    continue;
+                }
                 // Codec fence mismatch (CorruptColumnFile naming the
                 // expected crc) and every other build error: never
                 // retried here — the publish never happened, the

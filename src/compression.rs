@@ -746,20 +746,20 @@ pub(crate) fn compress_partition_dir_gated(
         // lock-free.
         let _writer_entry = crate::partition::writer_guard_entry(root);
         let _writer_guard = _writer_entry.mutex.lock();
-        // #483/#484 round 2: barrier-checkpoint cancellation. The
+        // #483/#484 round 3: barrier certification hold. The
         // predicate is consulted only now — after every publish
         // guard (commit -> seal_publish -> publish_gate -> writers)
-        // is held and before revalidation/flip — so a cancellation
+        // is held and before revalidation/flip — so a hold
         // registered while the apply held `seal_publish_guard` is
         // either already visible here, or this publish acquired the
         // guard first and the checkpoint certifies after the flip.
         // Abort with the staging dir discarded; the source generation
-        // is untouched and the bg job settles with the error.
+        // is untouched and the bg job loops to rebuild once the
+        // certification lands (held is not a failure).
         if publish_abort_requested() {
             let _ = fs::remove_dir_all(&staging);
             return Err(Error::Io(std::io::Error::other(
-                "compress publish cancelled: barrier checkpoint failed; \
-                 retry the statement",
+                "compress publish held: barrier certification pending",
             )));
         }
         // Revalidate under the publish lock: a SEAL/DELETE/ALTER that
