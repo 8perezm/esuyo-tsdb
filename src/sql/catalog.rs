@@ -2504,7 +2504,7 @@ pub struct TableHandle {
 /// are effectively serialized upstream: standalone by
 /// `commit_lock`, replicated by the apply order), but every queued
 /// writer eventually wins ahead of any new reader.
-struct PublishGate {
+pub(crate) struct PublishGate {
     state: Mutex<PublishGateState>,
     available: Condvar,
 }
@@ -2563,7 +2563,7 @@ impl PublishGate {
 
     /// Acquire the exclusive hold, blocking until all current
     /// readers drain and any earlier writer finishes.
-    fn write(&self) -> PublishWriteGuard<'_> {
+    pub(crate) fn write(&self) -> PublishWriteGuard<'_> {
         let mut state = self.lock_state();
         state.writers_waiting += 1;
         while state.writer_active || state.readers > 0 {
@@ -3262,7 +3262,16 @@ impl TableHandle {
                     _ => None,
                 };
                 let (root, schema) = self.prepare_compress_date(date)?;
-                let outcome = crate::compression::compress_partition_dir(&root, &schema, opts)?;
+                // #480: hold the publish gate across the compress
+                // publish phase so the flip cannot interleave with a
+                // reader's snapshot pinning (bg seal/vacuum do the
+                // same); the encode itself stays lock-free.
+                let outcome = crate::compression::compress_partition_dir_gated(
+                    &root,
+                    &schema,
+                    opts,
+                    Some(&self.publish_gate),
+                )?;
                 disk.invalidate_date(date);
                 Ok(outcome)
             }

@@ -720,6 +720,28 @@ pub(crate) fn auto_seal_vacuum_risk(handle: &TableHandle, date: Date) -> bool {
     !matches!(snap.partition.cluster_parted_index(), Ok(Some(_)))
 }
 
+/// Whether a background publish (seal / vacuum / compress / tier-move
+/// finalize) for `(handle, date)` would materialize live DELETE or
+/// UPDATE overlays into a rewritten body, so pre-publish appends must
+/// already be certified (`synced_seq` past them) before the publish
+/// lands (#476). Without that barrier a crash between the publish
+/// flip and the publish's own post-checkpoint lets restart replay
+/// re-land a pre-publish Append into the rewritten body, which
+/// refuses boot at `verify_overlapping_prefix`. Scoped to partitions
+/// carrying live overlays: an overlay-free publish rewrites bytes
+/// idempotently, so plain publishes stay off the synchronous path.
+pub(crate) fn overlay_publish_risk(handle: &TableHandle, date: Date) -> bool {
+    if handle.is_in_memory() {
+        return false;
+    }
+    let snaps = handle.disk_snapshots_grouped(&[date]);
+    let Some(Ok(snap)) = snaps.first() else {
+        return false;
+    };
+    snap.deleted.as_ref().is_some_and(|d| d.deleted_count > 0)
+        || snap.updated.as_ref().is_some_and(|u| !u.patches.is_empty())
+}
+
 /// Every table name a record touches (including Batch entries).
 fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
     match kind {
@@ -1713,6 +1735,40 @@ impl crate::Engine {
         out
     }
 
+    /// Whether this record's background publish would materialize
+    /// live overlays into a rewritten body and therefore needs the
+    /// synchronous certification barrier at apply (#476): the
+    /// checkpoint below certifies every record below this one
+    /// (`synced_seq`/`seal_synced_seq` capped just under the pending
+    /// publish seq), so a crash after the publish flips but before
+    /// its own post-publish checkpoint still cannot replay
+    /// pre-publish appends into the rewritten body. Computed
+    /// pre-apply from the record's own fenced overlay identities
+    /// (vacuum), the live overlay snapshot (seal/close), or the
+    /// layout delta (compress — a genuine publish always rewrites
+    /// the body encoding). Overlay-free publishes stay deferred:
+    /// DELETE/UPDATE latency (#382) is unaffected.
+    fn publish_barrier(&self, kind: &RecordKind) -> bool {
+        match kind {
+            RecordKind::VacuumPartition {
+                deleted_count,
+                updated_txid,
+                ..
+            } => *deleted_count > 0 || updated_txid.is_some(),
+            RecordKind::CompressPartition {
+                source_desc,
+                expected_desc,
+                ..
+            } => source_desc != expected_desc,
+            RecordKind::SealPartition { table, date, .. }
+            | RecordKind::ClosePartition { table, date } => self
+                .lookup_table(table)
+                .is_ok_and(|h| overlay_publish_risk(&h, *date)),
+            RecordKind::Batch { entries } => entries.iter().any(|e| self.publish_barrier(e)),
+            _ => false,
+        }
+    }
+
     /// Apply one WAL record (acquires the engine repl write lock and the
     /// snapshot gate), then advance `applied_seq`.
     pub fn apply_log_record(&self, record: &LogRecord) -> Result<()> {
@@ -1815,6 +1871,9 @@ impl crate::Engine {
         // removes rows, so replay of earlier appends into the sealed
         // tree would false-diverge. Checkpoint after apply if one did.
         let vacuum_watch = self.vacuum_watch(&record.kind);
+        // Pre-apply publish-risk snapshot for the certification
+        // barrier below (#476, see `publish_barrier`).
+        let publish_barrier = self.publish_barrier(&record.kind);
         // Background-seal determinism barrier. A `SealPartition`
         // record at an earlier log position only SCHEDULED a build on
         // this node; the publish (generation flip, and tombstone
@@ -1903,6 +1962,11 @@ impl crate::Engine {
         // reconciles them positionally.
         let mut publishes: Vec<PublishTarget> = Vec::new();
         let floor = state.as_ref().map_or(0, |s| s.replay_floor());
+        // Positional/tx records at/below the persisted-applied
+        // startup floor also enter per-entry filtering (their
+        // `is_on_disk` floor), even when certification lag leaves
+        // them above the data floor.
+        let applied_floor = state.as_ref().map_or(0, |s| s.applied_replay_floor());
         // A re-apply of a record whose table name was reset by a later
         // schema change on this node belongs to a wiped generation. The
         // durable epoch map answers this in O(1), with no WAL scanning:
@@ -1954,7 +2018,7 @@ impl crate::Engine {
             match &record.kind {
                 // Re-applying history that is already on disk: only
                 // what rebuilds a still-open transaction runs.
-                kind if record.seq <= floor => {
+                kind if record.seq <= floor.max(applied_floor) => {
                     let entries = match kind {
                         RecordKind::Batch { entries } => entries.as_slice(),
                         other => std::slice::from_ref(other),
@@ -2137,108 +2201,104 @@ impl crate::Engine {
                 self.commit_schema_epochs(s, &record.kind, record.seq)?;
             }
         }
-        // A committed DELETE is the durable point of no return. Persist
-        // `applied_seq` past it so a later restart never replays the
-        // pre-delete appends into a tree that a vacuum-on-seal has
-        // since compacted (their old physical positions no longer
-        // exist, so positional replay would false-reject). Seals only
-        // remove rows when a tombstone is live, i.e. strictly after a
-        // DeleteCommit — checkpointing here covers every filtering
-        // seal. The WAL still owns durability: this is a lag reducer,
-        // not a per-record state fsync (§18 / `checkpoint_applied`).
+        // #397 Step 2a remainder: positional DELETE/UPDATE commits
+        // no longer checkpoint synchronously here. A delete's
+        // durability never depended on the checkpoint: the overlay
+        // publish is strict (bitmap/patch file fsync + rename +
+        // dirsync, then pointer temp fsync + rename + dirsync —
+        // `partition.rs` `stage_*/publish_*` + `DeletedPointer::
+        // write_atomic`), the WAL record is fsynced under
+        // `wal-sync`, and on restart the §5.2 boot cut restores the
+        // manifest-recorded pointers before the WAL re-lands any
+        // piece above the manifest `lsn` (or Raft re-delivers from
+        // the synced/derived floor and re-applies idempotently
+        // over the strict-published overlay). The checkpoint did
+        // cost O(tree) per delete commit — a whole-tree stat walk
+        // plus a prefix-CRC pass over the dirty partition —
+        // measured at 273/535/1064 ms for 1.1/2.2/4.3 GB trees
+        // (#399 review) and +51%..+73% DELETE latency in the 1b
+        // review (#382). Two of its old jobs are preserved by
+        // narrower triggers:
+        // (1) *Vacuum safety* (the original reason, §18): a seal
+        // must not vacuum tombstoned rows away before the delete
+        // is certified, or a crash would replay pre-delete appends
+        // into the compacted tree. The `vacuumed` trigger below
+        // still checkpoints synchronously — but at the SEAL/close
+        // record whose apply makes the partition vacuumable,
+        // before its background publish can flip the generation —
+        // so filtering seals stay covered exactly as before, and
+        // the checkpoint moves off the DELETE statement itself.
+        // Explicit Vacuum/Compress records and seals carrying live
+        // UPDATE overlays take the same barrier at their own apply
+        // (`publish_barrier`, #476) — scoped to overlay-carrying
+        // publishes only, so plain DELETE/UPDATE stay deferred.
+        // (2) *Chunked-delete staging anchors*: released below
+        // without the checkpoint (their overlays are already
+        // strict-published; `blocked_before` unpins in memory and
+        // the persist journaled there carries applied past the
+        // marker with synced unchanged — a crash before that
+        // persist leaves applied below the marker, so restart
+        // replay re-lands it from reconstructed staging; a crash
+        // after it leaves the persisted-applied replay floor at
+        // the marker, so replay skips its pointer publish instead
+        // of re-landing it over any newer pointer — see
+        // `ReplState::is_on_disk`).
         let vacuumed = vacuum_watch
             .iter()
             .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
-        // A `VacuumPartition` record never checkpoints at apply time:
-        // its bg publish checkpoints after the flip is durable
-        // (`bg_seal::checkpoint_after_vacuum`, DELETE §9.5) — for a
-        // Batch carrying one, no other trigger here fires either
-        // (vacuum_watch only watches top-level seal/close kinds).
+        // A `VacuumPartition` record checkpoints at apply time only
+        // when its publish would materialize live overlays
+        // (`publish_barrier`, #476): its bg publish checkpoints after
+        // the flip is durable (`bg_seal::checkpoint_after_vacuum`,
+        // DELETE §9.5), but a kill in that window used to leave
+        // `synced_seq` below the pre-vacuum appends, so restart
+        // replay re-landed them into the rewritten body and refused
+        // boot. The barrier checkpoint is capped just under the
+        // pending publish seq, certifying exactly those appends.
+        // Overlay-free vacuums keep the deferred path.
         let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
-        // A TxDmlCommit checkpoints synchronously here ONLY when it
-        // carries deletes/updates: those are positional (tombstone /
-        // patch overlays a later seal may bake in), so the DELETE
-        // rationale above applies. A pure-insert TxDmlCommit lands
-        // through the same idempotent `apply_append` as a plain
-        // Append record, which never checkpoints at apply time — the
-        // WAL owns its durability (ack still waits for the WAL
-        // fsync under `wal-sync=always`), the leader caller runs the
-        // throttled detached checkpoint after apply, and startup
-        // replay checkpoints once at the end. Checkpointing every
-        // pure-insert commit instead paid an O(tree bytes) sidecar
-        // CRC sweep + whole-tree sync per COMMIT (#209), which also
-        // invalidated the checksum-verdict memo so the next BEGIN
-        // re-read every column file.
-        let txdml_positional = matches!(&record.kind, RecordKind::TxDmlCommit(c)
-            if c.tables
-                .iter()
-                .any(|t| !t.deletes.is_empty() || !t.updates.is_empty()));
-        let need_checkpoint = !is_vacuum_record
-            && (removes_a_table_name(&record.kind)
-                || matches!(
-                    &record.kind,
-                    RecordKind::DeleteCommit { .. }
-                        | RecordKind::DeleteCommitMarker { .. }
-                        | RecordKind::UpdateCommit { .. }
-                )
-                || txdml_positional
-                || !delete_markers.is_empty()
-                || vacuumed);
-        // #332 round 4: the checkpoint stays SYNCHRONOUS per
-        // positional entry (round-3 time-window coalescing broke
-        // snapshot/replay fidelity deterministically — see report);
-        // its cost is scoped to files dirtied since the last
-        // certified seq (see `checkpoint_applied`), which is where
-        // the per-entry O(tree) sweep/sync park came from.
+        // Table-name removal keeps its synchronous checkpoint: the
+        // name may be reused immediately, and earlier records must
+        // not replay into the new table (see `checkpoint_applied`).
+        // Pure-insert TxDmlCommits never checkpointed here either —
+        // the WAL owns their durability and the throttled detached
+        // checkpoint bounds the replay tail (#209).
+        let need_checkpoint = publish_barrier
+            || (!is_vacuum_record && (removes_a_table_name(&record.kind) || vacuumed));
         if need_checkpoint {
             self.checkpoint_applied()?;
         }
-        // Release each applied chunked-DELETE staging anchor only now
-        // that the checkpoint above has persisted the marker's synced/
-        // seal floors (keeping blocked_before pinned through the
-        // persist stops a concurrent checkpoint from writing an
-        // applied_seq ahead of those floors).
+        // Release each applied chunked-DELETE staging anchor. When
+        // a synchronous checkpoint ran above it ran with
+        // `blocked_before` still pinned (its persist holds applied
+        // below the Begin, the pre-existing behaviour); the finish
+        // + persist below then journals the unblocked pair without
+        // advancing `synced_seq` — certification of the delete is
+        // deferred to the throttled checkpoint, never lost (the
+        // deleted partitions keep their saved stamps/dirty state).
         let mut unblocked_markers = false;
-        if need_checkpoint {
-            for txid in &delete_markers {
-                if self.peek_delete_staging(*txid).is_some() {
-                    self.finish_delete_staging(*txid);
-                    unblocked_markers = true;
-                }
+        for txid in &delete_markers {
+            if self.peek_delete_staging(*txid).is_some() {
+                self.finish_delete_staging(*txid);
+                unblocked_markers = true;
             }
         }
         if unblocked_markers && !epoch_marker_fault_armed() {
-            // Persist the now-unblocked watermark (the checkpoint above
-            // ran with blocked_before still pinned, so its file holds
-            // applied_seq below the Begin). Without this the next boot
-            // re-iterates the settled records and runs an end-of-replay
-            // checkpoint, rewriting `.checksums` sidecars from whatever
-            // the column files contain (which would bless bit-rot).
+            // Without this persist the next boot re-iterates the
+            // settled records and runs an end-of-replay checkpoint,
+            // rewriting `.checksums` sidecars from whatever the
+            // column files contain (which would bless bit-rot).
             if let Some(s) = &state {
                 s.persist_state()?;
             }
-            // #397 Step 1b/r2: the checkpoint above ran with
-            // `blocked_before` still pinned to the delete's Begin, so
-            // the manifest writer deferred certification entirely
-            // (rows on disk may include the delete's overlays beyond
-            // the capped lsn — certifying them at the cap would
-            // poison the Step 1c cut). Round 1 re-checkpointed
-            // synchronously here; the review measured DELETE latency
-            // +51%..+73% for that second full checkpoint under
-            // `repl_write_lock` (#382), and a forced per-delete
-            // detached worker still measured +19% (worker CPU
-            // contention). Instead, take the NORMAL throttled claim
-            // here: `maybe_checkpoint_applied_locked` spawns the
-            // detached worker only when the usual progress/interval
-            // gates fire (at most ~1 run per interval during a
-            // delete loop), and the skipped partitions kept their
-            // saved stamps so certification is deferred to the next
-            // checkpoint, never lost. Paths with no post-apply claim
-            // (direct `apply_log_record` followers) certify at their
-            // next synchronous checkpoint. The synchronous
-            // durability of the delete itself is unchanged: the
-            // checkpoint above synced the files and `persist_state`
-            // just journaled the unblocked pair.
+            // #397 Step 1b/r2 (kept): take the NORMAL throttled
+            // claim here — it spawns the detached worker only when
+            // the usual progress/interval gates fire (at most ~1
+            // run per interval during a delete loop); a forced
+            // per-delete worker measured +19% DELETE latency
+            // (worker CPU contention, #382). Paths with no
+            // post-apply claim (direct `apply_log_record`
+            // followers) certify at their next checkpoint.
             self.maybe_checkpoint_applied_locked();
         }
         // heal-marker lifecycle: rewrite records
@@ -2663,8 +2723,10 @@ impl crate::Engine {
     /// discipline as `bg_seal::checkpoint_after_vacuum`); a failed
     /// step drops the checkpoint and the next claim retries.
     /// Apply-time durability checkpoints ([`Self::checkpoint_applied`]
-    /// for schema epochs / delete+update commits / drops) stay
-    /// synchronous under the caller's locks.
+    /// for schema epochs / table-name removals / vacuum-risky seals)
+    /// stay synchronous under the caller's locks; positional
+    /// delete/update commits defer to this throttled worker (#397
+    /// Step 2a remainder).
     pub(crate) fn maybe_checkpoint_applied_locked(&self) {
         let Some(state) = self.replication() else {
             return;
@@ -2674,7 +2736,7 @@ impl crate::Engine {
         // and would stall this writer. Defer the throttled periodic
         // checkpoint without consuming the claim slot; the next write
         // after the move retries, and apply-time durability checkpoints
-        // (schema epochs, delete commit, vacuum) stay synchronous.
+        // (schema epochs, table removal, vacuum-risky seal) stay synchronous.
         if self.tier_move_in_progress() {
             return;
         }
@@ -2803,6 +2865,109 @@ impl crate::Engine {
         }
     }
 
+    /// #397 Step 2a remainder (§5.2 step 6): compute the derived
+    /// certified floor from the live partitions' manifest `lsn`s
+    /// and store it on the replication state for its consumers
+    /// (Raft `applied_state` clamp, retention cap). The value is
+    /// [`crate::manifest_recovery::certified_global_floor`] — the
+    /// min-lsn lower bound of the scan-defined `certified_global`:
+    /// never above what every manifest proves, so it can only
+    /// raise a consumer bound the synced watermark already allows
+    /// to lag behind, never invent coverage. A partition with rows
+    /// but no (readable) manifest contributes lsn 0 (its bytes are
+    /// uncertified; the WAL owns them); a row-less partition with
+    /// no manifest contributes nothing (the empty-epoch shape
+    /// would otherwise pin every floor at 0 forever).
+    pub(crate) fn refresh_certified_floor(&self) {
+        let Some(state) = self.replication() else {
+            return;
+        };
+        let Some(root) = self.root().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        // Disk-only scan (registered roots incl. tiers a
+        // `load_replay_scope` call has just refreshed): directory
+        // listings + `.manifest` reads ONLY. Catalog lookups and
+        // partition opens are forbidden here — they seed visible
+        // watermarks / register handles against the pre-heal tree,
+        // which breaks the interrupted-RENAME roll-forward that
+        // runs after `load_replay_scope` (gate: schema_alter
+        // `rename_table_partial_dirs_reopen_replicated`).
+        let mut roots = vec![root];
+        roots.extend(state.sync_roots_list());
+        let is_date_dir = |name: &str| {
+            name.len() == 10
+                && name.as_bytes()[4] == b'.'
+                && name.as_bytes()[7] == b'.'
+                && name
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        };
+        let mut lsns: Vec<u64> = Vec::new();
+        for r in &roots {
+            let Ok(date_entries) = std::fs::read_dir(r) else {
+                continue;
+            };
+            for date_entry in date_entries.flatten() {
+                let date_name = date_entry.file_name();
+                let Some(date_str) = date_name.to_str() else {
+                    continue;
+                };
+                if !is_date_dir(date_str) || !date_entry.path().is_dir() {
+                    continue;
+                }
+                let Ok(table_entries) = std::fs::read_dir(date_entry.path()) else {
+                    continue;
+                };
+                for table_entry in table_entries.flatten() {
+                    let part = table_entry.path();
+                    if !part.is_dir() {
+                        continue;
+                    }
+                    let table_name = table_entry.file_name();
+                    let Some(table_str) = table_name.to_str() else {
+                        continue;
+                    };
+                    if table_str.starts_with('.') || crate::database::is_drop_trash_name(table_str)
+                    {
+                        continue;
+                    }
+                    match crate::manifest::PartitionManifest::read_from(&part) {
+                        Ok(Some(manifest)) => lsns.push(manifest.lsn),
+                        _ => {
+                            // No readable manifest: uncertified
+                            // (lsn 0) iff the partition holds data
+                            // files (a non-hidden file, `CURRENT`,
+                            // or a `gen-*` dir); a metadata-only
+                            // dir (the empty-epoch shape) proves
+                            // nothing and contributes nothing.
+                            let holds_data = std::fs::read_dir(&part).is_ok_and(|rd| {
+                                rd.flatten().any(|e| {
+                                    let n = e.file_name();
+                                    let n = n.to_string_lossy();
+                                    !n.starts_with('.') || n == "CURRENT"
+                                })
+                            });
+                            if holds_data {
+                                lsns.push(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let floor = crate::manifest_recovery::certified_global_floor(&lsns, state.applied_seq());
+        state.set_certified_floor(floor);
+        eprintln!(
+            "[repl] derived certified_global_floor={floor} over {} certified partitions \
+             (applied {}, synced {}; §5.2 step 6)",
+            lsns.len(),
+            state.applied_seq(),
+            state.persisted_synced_seq()
+        );
+    }
+
     /// Work out, before anything is replayed or re-applied, which
     /// transaction records below the on-disk floor to skip. One
     /// whose table was dropped or renamed away is discarded: the
@@ -2819,13 +2984,21 @@ impl crate::Engine {
             return Ok(());
         };
         let floor = state.replay_floor().min(wal.last_seq());
+        // Settled-tx scan extends to the persisted-applied floor
+        // (#397 Step 2a remainder): positional/tx records judge
+        // against that floor in `is_on_disk`, and a chunked-delete
+        // marker between `synced_seq` and applied must read as
+        // settled so replay skips its publish. The data floor
+        // itself is unchanged.
+        let applied_floor = state.applied_seq().min(wal.last_seq());
+        let scan_floor = floor.max(applied_floor);
         let mut open: std::collections::HashMap<u64, String> = Default::default();
         let mut settled: std::collections::HashSet<u64> = Default::default();
         // Batched span reads (see `replay_wal`): one WAL lock hold
         // per segment run instead of a file open per record.
         let mut seq = wal.first_seq().max(1);
-        while seq <= floor {
-            let to = seq.saturating_add(511).min(floor);
+        while seq <= scan_floor {
+            let to = seq.saturating_add(511).min(scan_floor);
             let frames = wal.read_range_raw(seq, to)?;
             if frames.is_empty() {
                 return Err(Error::LogGap(format!("replay scan missing seq {seq}")));
@@ -2875,7 +3048,10 @@ impl crate::Engine {
             }
         }
         let seal_floor = state.seal_replay_floor().min(floor);
-        state.set_replay_scope(floor, seal_floor, settled);
+        state.set_replay_scope(floor, seal_floor, applied_floor, settled);
+        // #397 Step 2a remainder: derive the manifest floor for
+        // `applied_state`/retention at the same startup point.
+        self.refresh_certified_floor();
         Ok(())
     }
 
@@ -7655,6 +7831,11 @@ impl crate::Engine {
             // would fight the coming replacement.
             return Ok(());
         }
+        // #397 Step 2a remainder: (re)derive the manifest floor
+        // here too — the Raft startup path reaches `applied_state`
+        // through this heal, and the heal's own manifest subset
+        // below only covers fold-proven partitions.
+        self.refresh_certified_floor();
         let _lock = self.repl_write_lock().lock();
         // Proven floor (#383): persisted `applied_seq` raised to
         // purge/snapshot coverage AND to the persisted data-synced
@@ -7896,9 +8077,10 @@ impl crate::Engine {
             eprintln!(
                 "[repl] startup heal: derived certified_global_floor={} \
                  (min over {} manifest-covered partition lsns, applied floor {applied_floor}; \
-                 §5.2 step 6 scan value is wired with the replay-resume round)",
+                 stored floor {} now feeds applied_state/retention, §5.2 step 6)",
                 crate::manifest_recovery::certified_global_floor(&manifest_lsns, applied_floor),
-                manifest_lsns.len()
+                manifest_lsns.len(),
+                state.certified_floor()
             );
         }
         let mut marker_ok = true;
@@ -9886,7 +10068,7 @@ mod tests {
             // Force the crash-before-any-checkpoint startup floors
             // (a clean phase-1 drop may have persisted a checkpoint;
             // the real F4 crash persisted none).
-            state.set_replay_scope(0, 0, std::collections::HashSet::new());
+            state.set_replay_scope(0, 0, 0, std::collections::HashSet::new());
             engine
                 .replay_wal()
                 .expect("startup replay must heal the torn tail, not refuse boot");
@@ -9931,6 +10113,7 @@ mod tests {
             // Checkpointed at startup: replay floor covers the
             // Append (seq 2 was applied + mark_synced in phase 1).
             state.set_replay_scope(
+                append_rec.seq,
                 append_rec.seq,
                 append_rec.seq,
                 std::collections::HashSet::new(),
@@ -12809,9 +12992,29 @@ mod tests {
             let _lock = eng.repl_write_lock().lock();
             eng.log_and_apply_locked(record)
         });
+        // `#397 Step 2a oracle change:` a positional UPDATE commit no
+        // longer checkpoints synchronously inside apply, so the
+        // updater thread now completes without ever parking in
+        // certification. Before: this thread parked inside the
+        // synchronous checkpoint, still holding the hand-built apply
+        // context, when `parked_rx` fired. After: join the updater,
+        // then explicitly drive the detached checkpoint worker
+        // (64 MiB byte-bound claim, same forcing as
+        // `apply_checkpoint_scoped_to_dirty_partitions`) and park
+        // THAT worker at the same hook. The #446 race under test is
+        // unchanged: certification has captured the hot copy and
+        // pauses before the overlay-payload read, while the tier
+        // move below switches and deletes that captured source.
+        let updated = updater
+            .join()
+            .expect("updater thread")
+            .expect("UPDATE apply must succeed before deferred certification (#446)");
+        let _ = updated;
+        state.record_checkpoint_dirty_bytes(64 * 1024 * 1024);
+        engine.maybe_checkpoint_applied();
         parked_rx
             .recv_timeout(Duration::from_secs(60))
-            .expect("certification parked after capture (#446 hook)");
+            .expect("certification parked after capture (#446 hook, detached worker)");
 
         // Move the partition hot -> warm while certification is
         // parked: the mover switches location and tries to delete
@@ -12830,11 +13033,16 @@ mod tests {
             .expect("tier move while certify parked");
         eprintln!("446 tier-move outcome while parked: {outcome:?} (N=1 race)");
         let _ = release_tx.send(());
-        let updated = updater
-            .join()
-            .expect("updater thread")
-            .expect("UPDATE apply + checkpoint must survive the tier move (#446)");
-        let _ = updated;
+        // Drain the detached certification worker before reading the
+        // live copy, so no late publish can race the asserts below.
+        let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < drain_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !state.checkpoint_in_flight_for_test(),
+            "detached checkpoint worker did not drain within 60s after release"
+        );
 
         // The acknowledged update reads back from the live copy.
         let rows = match engine
@@ -14666,7 +14874,7 @@ mod tests {
     }
 
     /// F-R1 kill -9 regression: a chunked DELETE's staging anchor must
-    /// stay pinned through the marker's checkpoint (so a concurrent
+    /// stay pinned through the marker's apply (so a concurrent
     /// persist cannot record `applied_seq` past the marker while the
     /// synced/seal floors still stop at the last chunk), AND a data
     /// dir already left in that split state (`applied_seq=marker`,
@@ -14676,12 +14884,11 @@ mod tests {
     /// DeleteBegin".
     #[test]
     fn chunked_delete_marker_replay_survives_split_watermark() {
-        // Serialized with the other checkpoint/fault tests: this
-        // test's marker checkpoint must persist synced/seal floors,
-        // but the process-global epoch-marker fault (armed briefly
-        // by `periodic_checkpoint_marks_sampled_prefix_off_writer_thread`)
-        // makes `checkpoint_applied` skip `mark_synced` and the
-        // unblocked persist entirely, leaving `.repl_state` at 0/0.
+        // Serialized with the other checkpoint/fault tests: the
+        // process-global epoch-marker fault (armed briefly by
+        // `periodic_checkpoint_marks_sampled_prefix_off_writer_thread`)
+        // interacts with the checkpoint worker this test's restart
+        // paths can spawn, so keep the same exclusion.
         let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
         use std::path::Path;
 
@@ -14796,19 +15003,36 @@ mod tests {
         let applied = state_field(&text, "applied_seq");
         let synced = state_field(&text, "synced_seq");
         let seal = state_field(&text, "seal_synced_seq");
-        assert_eq!(
-            synced, marker_seq,
-            "marker checkpoint must persist the data floor:\n{text}"
-        );
-        assert_eq!(
-            seal, marker_seq,
-            "marker checkpoint must persist seal floor:\n{text}"
-        );
+        // `#397 Step 2a oracle change:` the marker no longer
+        // checkpoints synchronously (the O(tree) walk per delete
+        // commit measured 273/535/1064 ms at 1.1/2.2/4.3 GB), so
+        // this test's first-state asserts were rewritten: the
+        // unblocked `applied_seq` persist is KEPT (the next boot
+        // must not re-iterate settled records and rewrite
+        // `.checksums`), while the synced/seal floors lag at or
+        // below the last chunk until the throttled checkpoint
+        // certifies them. (An earlier 2a draft advanced the seal
+        // floor past `synced_seq` instead; that broke the
+        // `seal_synced_seq <= synced_seq` state audit pinned by
+        // `raft_diverge_362`'s verify-data, so restart replay now
+        // skips already-applied positional records via the
+        // persisted-applied floor — see `is_on_disk`.)
+        // Before: synced==seal==marker_seq.
+        // After: applied==marker_seq, synced/seal <= last_chunk.
+        // The restart and forged-split halves below are unchanged:
+        // they are the safety property (boot exact from the split
+        // state), and they pass under both policies.
         assert_eq!(
             applied, marker_seq,
             "unblocked watermark must be persisted after the marker \
-             checkpoint so the next boot does not re-iterate settled \
-             records and rewrite `.checksums`:\n{text}"
+             so the next boot does not re-iterate settled records \
+             and rewrite `.checksums`:\n{text}"
+        );
+        assert!(
+            synced <= last_chunk && seal <= last_chunk,
+            "#397 2a: marker floors defer to the throttled checkpoint \
+             (synced={synced}, seal={seal}, last_chunk={last_chunk}, \
+             marker={marker_seq}):\n{text}"
         );
         drop(engine);
         drop(state);
@@ -14865,10 +15089,11 @@ mod tests {
     /// instead of sweeping+syncing the whole tree per positional
     /// commit (round-3 time-window coalescing broke snapshot/
     /// replay fidelity). A delete touching only t1 must rewrite
-    /// t1's `.checksums` sidecar and advance the synced floor,
+    /// t1's `.checksums` sidecar and advance the synced floor
+    /// (both now via the driven detached worker, #397 Step 2a),
     /// while t2's sidecar (unchanged files) is NOT rewritten.
     /// Chunked-delete marker staging finishes synchronously at
-    /// its checkpoint (no deferral). N = 2 partitions examined.
+    /// its apply (no deferral). N = 2 partitions examined.
     #[test]
     fn apply_checkpoint_scoped_to_dirty_partitions() {
         let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
@@ -15009,13 +15234,18 @@ mod tests {
             engine.peek_delete_staging(txid).is_none(),
             "marker staging must finish synchronously at its checkpoint (no deferral)"
         );
-        // The synced floor is still synchronous (the delete's own
-        // checkpoint synced the files); only certification of the
-        // manifest/sidecar pair is deferred to the worker.
-        assert_eq!(
+        // `#397 Step 2a oracle change:` before, the synced floor
+        // was still synchronous here (the delete's own checkpoint
+        // synced the files and `mark_synced` covered the marker at
+        // DELETE return). Positional commits no longer checkpoint
+        // at all, so the floor defers with the certification:
+        // assert it has NOT covered the delete yet, and (after the
+        // driven worker below) that it eventually does.
+        assert!(
+            synced_field(&root) < seq,
+            "synced floor must defer past the delete ({} < seq {})",
             synced_field(&root),
-            seq,
-            "synced floor must cover the delete"
+            seq
         );
         // Round-2: drive the deferred certification to completion.
         drive_checkpoint_until(&|| {
@@ -15032,6 +15262,16 @@ mod tests {
                 Ok(Some(m)) if m.lsn >= seq
             )
         });
+        // The stamp condition above can fire on the apply-time
+        // sidecar rewrite alone, before any worker ran; drive
+        // until the floor itself covers the delete.
+        drive_checkpoint_until(&|| synced_field(&root) >= seq);
+        assert!(
+            synced_field(&root) >= seq,
+            "driven checkpoint must eventually cover the delete (synced {} < seq {})",
+            synced_field(&root),
+            seq
+        );
         let (t1_after, t1_stamp_after) = sidecar("t1");
         let (t2_after, t2_stamp_after) = sidecar("t2");
         // t1 must be RE-certified by a checkpoint covering the
