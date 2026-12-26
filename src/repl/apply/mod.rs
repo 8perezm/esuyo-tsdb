@@ -120,6 +120,7 @@ use self::core::slice_cell_key;
 pub(crate) use self::core::sync_filesystem;
 pub(crate) use self::core::table_lifecycle_known;
 use self::core::ts_lower_bound;
+use self::core::update_commit_superseded_by_publish;
 use self::core::wal_layout_explains;
 use self::core::wal_seal_body_pin;
 use self::core::CellKey;

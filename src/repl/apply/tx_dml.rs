@@ -341,12 +341,40 @@ impl crate::Engine {
         for entry in entries {
             match entry {
                 RecordKind::UpdateCommit {
+                    txid,
                     table,
                     schema_version,
                     partitions,
                     ..
                 } => {
                     for part in partitions {
+                        // #474: same already-materialized exemption
+                        // as `apply_update_commit` (a successor
+                        // publish baked the patches while the
+                        // persisted floors reverted below them).
+                        let superseded = (|| {
+                            let handle = self.lookup_table(table).ok()?;
+                            if handle.is_in_memory() || handle.schema_version() != *schema_version {
+                                return Some(true);
+                            }
+                            let date_root = match handle.tier_registry() {
+                                Some(tiers) => tiers.date_root(part.date),
+                                None => crate::tiering::date_root_on_disk(root, part.date),
+                            }
+                            .ok()?;
+                            let part_root = date_root.join(table);
+                            let live = current_layout_desc(&part_root).ok()?;
+                            if live == part.layout {
+                                return Some(true);
+                            }
+                            Some(update_commit_superseded_by_publish(
+                                self, &handle, table, *txid, part, &live, &part_root, record_seq,
+                            ))
+                        })()
+                        .unwrap_or(false);
+                        if superseded {
+                            continue;
+                        }
                         check_layout(
                             table,
                             *schema_version,
@@ -854,6 +882,24 @@ impl crate::Engine {
                 crate::error::with_ctx(e, format!("current_layout_desc({})", part_root.display()))
             })?;
             if live_layout != part.layout {
+                // #474: a power-loss cut can keep a successor
+                // generation that already baked this update while
+                // the persisted floors revert below it. Accept the
+                // replay only when a later WAL publish explains
+                // the successor AND every patched value is proven
+                // present in the live body; anything else fences.
+                if update_commit_superseded_by_publish(
+                    self,
+                    &handle,
+                    table,
+                    txid,
+                    part,
+                    &live_layout,
+                    &part_root,
+                    record_seq,
+                ) {
+                    continue;
+                }
                 let reason = format!(
                     "UpdateCommit layout mismatch on table {table:?} date {}: \
                      expected {:?}, found {:?}; refusing to apply positions from a \
