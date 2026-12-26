@@ -26,12 +26,9 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use esuyo_tsdb::repl::log::{crc32c, decode_frame_bytes, encode_frame_bytes};
+use esuyo_tsdb::repl::log::{crc32c, decode_frame_bytes};
 use esuyo_tsdb::repl::net::{admin_command, start_node, NodeConfig, NodeHandle};
-use esuyo_tsdb::{
-    AckMode, ColumnData, ColumnDef, ColumnType, Date, Engine, EngineOptions, LogRecord,
-    QueryResult, RecordKind, ReplConfig, ReplState, Role, Value,
-};
+use esuyo_tsdb::{AckMode, Engine, EngineOptions, QueryResult, ReplConfig, ReplState, Role, Value};
 
 const SECRET: &[u8] = b"mitm-test-cluster-secret";
 
@@ -159,6 +156,9 @@ struct MitmState {
     subscribed: bool,
     held_first: bool,
     reordered: bool,
+    tampered_entries: bool,
+    replayed_entries: bool,
+    tampered_admin: bool,
 }
 
 type SharedMitmState = Arc<std::sync::Mutex<MitmState>>;
@@ -332,26 +332,77 @@ impl Mitm {
                             Attack::BitFlipEntries
                                 if ty == 5 && !attacked.swap(true, Ordering::SeqCst) =>
                             {
-                                // Payload base inside the raw frame.
+                                // Flip the px value itself in the LAST
+                                // record of the Entries payload, then
+                                // recompute that record's WAL CRC over
+                                // the WAL body only - exactly what
+                                // `decode_frame` verifies - so a
+                                // CRC-only receiver applies the forged
+                                // value. The secure-frame MAC trailer
+                                // (final 32 bytes) is left untouched:
+                                // only the MAC check can reject this
+                                // frame (round-2 finding F2: the old
+                                // code flipped `raw[raw.len() - 2]`,
+                                // a MAC byte, and CRC'd into the MAC).
                                 let base = if is_secure { 13 } else { 5 };
-                                // Entries payload: count u32, then
-                                // [reclen u32][WAL len u32][crc u32]
-                                // [term][seq][kind][payload..]
-                                let wal_off = base + 8;
-                                let crc_off = wal_off + 4;
-                                let term_off = wal_off + 8;
-                                // Flip a mantissa bit of the final
-                                // f64 column (second-to-last byte):
-                                // the value changes but stays finite,
-                                // so a CRC-only receiver applies it.
-                                let idx = raw.len() - 2;
-                                raw[idx] ^= 1;
-                                let crc = crc32c(&raw[term_off..]);
-                                raw[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+                                let trailer = if is_secure { 32 } else { 0 };
+                                let payload_end = raw.len().saturating_sub(trailer);
+                                // Entries payload: [count u32]([reclen
+                                // u32][wal len u32][crc u32][body..])*
+                                // Locate the last record's CRC field
+                                // and body range.
+                                let mut last: Option<(usize, usize, usize)> = None;
+                                if let Some(cb) = raw.get(base..base + 4) {
+                                    let count =
+                                        u32::from_le_bytes(cb.try_into().unwrap_or([0u8; 4]))
+                                            as usize;
+                                    let mut off = base + 4;
+                                    for _ in 0..count {
+                                        let Some(rb) = raw.get(off..off + 4) else {
+                                            break;
+                                        };
+                                        let reclen =
+                                            u32::from_le_bytes(rb.try_into().unwrap_or([0u8; 4]))
+                                                as usize;
+                                        let frame_start = off + 4;
+                                        let frame_end = frame_start + reclen;
+                                        if frame_end > payload_end {
+                                            break;
+                                        }
+                                        last = Some((frame_start + 4, frame_start + 8, frame_end));
+                                        off = frame_end;
+                                    }
+                                }
+                                if let Some((crc_off, body_off, frame_end)) = last {
+                                    // Last record's final column is
+                                    // the px f64; flip a mantissa bit
+                                    // in its second-to-last byte. The
+                                    // value changes but stays finite.
+                                    let idx = frame_end - 2;
+                                    raw[idx] ^= 1;
+                                    let crc = crc32c(&raw[body_off..frame_end]);
+                                    raw[crc_off..crc_off + 4].copy_from_slice(&crc.to_le_bytes());
+                                    state.lock().expect("mitm state").tampered_entries = true;
+                                    mitm_log(
+                                        &state,
+                                        format!(
+                                            "conn={cid} BITFLIP-ENTRIES {desc} flipped_idx={idx} wal_crc_recomputed=true mac_untouched=true"
+                                        ),
+                                    );
+                                } else {
+                                    mitm_log(
+                                        &state,
+                                        format!(
+                                            "conn={cid} BITFLIP-ENTRIES no-record-parsed {desc}"
+                                        ),
+                                    );
+                                }
                             }
                             Attack::ReplayEntries
                                 if ty == 5 && !attacked.swap(true, Ordering::SeqCst) =>
                             {
+                                state.lock().expect("mitm state").replayed_entries = true;
+                                mitm_log(&state, format!("conn={cid} REPLAY-ENTRIES {desc}"));
                                 if c_write.write_all(&raw).await.is_err() {
                                     break;
                                 }
@@ -418,6 +469,8 @@ impl Mitm {
                                 if idx < raw.len() {
                                     raw[idx] ^= 1;
                                 }
+                                state.lock().expect("mitm state").tampered_admin = true;
+                                mitm_log(&state, format!("conn={cid} BITFLIP-ADMIN {desc}"));
                             }
                             _ => {}
                         }
@@ -451,6 +504,18 @@ impl Mitm {
 
     fn reordered(&self) -> bool {
         self.state.lock().expect("mitm state").reordered
+    }
+
+    fn tampered_entries(&self) -> bool {
+        self.state.lock().expect("mitm state").tampered_entries
+    }
+
+    fn replayed_entries(&self) -> bool {
+        self.state.lock().expect("mitm state").replayed_entries
+    }
+
+    fn tampered_admin(&self) -> bool {
+        self.state.lock().expect("mitm state").tampered_admin
     }
 
     fn log_text(&self) -> String {
@@ -575,8 +640,16 @@ async fn wait_reconnected(pair: &Pair) {
 #[tokio::test(flavor = "multi_thread")]
 async fn mitm_bitflip_entries_rejected_and_recovers() {
     let pair = pair_via_mitm(Attack::BitFlipEntries, true).await;
+    let mitm = pair._mitm.as_ref().expect("mitm");
     let seq = pair.leader_state.applied_seq();
     wait_reconnected(&pair).await;
+    // Injection proof (round 2, F2): the proxy really flipped the px
+    // payload byte (WAL CRC recomputed, MAC left stale on purpose).
+    assert!(
+        mitm.tampered_entries(),
+        "proxy never tampered an Entries payload; proxy frame log:\n{}",
+        mitm.log_text()
+    );
     assert!(
         pair.replica_state
             .wait_for_seq(seq, Duration::from_secs(20)),
@@ -601,6 +674,11 @@ async fn mitm_replayed_entries_rejected_and_recovers() {
         "replica did not catch up after rejecting the replayed frame"
     );
     wait_reconnected(&pair).await;
+    assert!(
+        pair._mitm.as_ref().expect("mitm").replayed_entries(),
+        "proxy never replayed an Entries frame; proxy frame log:\n{}",
+        pair._mitm.as_ref().expect("mitm").log_text()
+    );
     assert_eq!(count(&pair.replica, "trades"), 1);
     assert_eq!(first_px(&pair.replica), 100.0);
 }
@@ -682,6 +760,11 @@ async fn mitm_bitflip_admin_response_rejected() {
         msg.contains("auth") || msg.contains("MAC") || msg.contains("authentication"),
         "expected an authentication failure, got: {msg}"
     );
+    assert!(
+        mitm.tampered_admin(),
+        "proxy never tampered an AdminResponse; proxy frame log:\n{}",
+        mitm.log_text()
+    );
     // The one-shot attack is spent: a clean call succeeds.
     let ok = admin_command(
         &mitm.addr,
@@ -701,26 +784,40 @@ async fn mitm_bitflip_admin_response_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rogue_leader_without_secret_is_refused() {
-    // Rogue server: speaks the handshake shape but cannot produce a
-    // valid server proof (zero proof). A protocol-v1 client (pre-fix)
-    // accepted its Welcome and applied the forged Entries below.
+    // Rogue server: speaks the CURRENT handshake (valid
+    // PROTO_VERSION Challenge, so the follower reaches Hello) but
+    // cannot produce a valid server proof (zero proof). The
+    // follower must refuse at the mutual server-proof check -
+    // round-2 finding F1: the old version advertised proto=3, so
+    // the follower refused the Challenge itself and the server
+    // proof was never exercised. Injection proof is asserted
+    // below: the follower really sent Hello to the rogue and
+    // really received the zero-proof Welcome.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("rogue listen");
     let rogue_addr = listener.local_addr().expect("rogue addr").to_string();
     let subscribed = Arc::new(AtomicBool::new(false));
-    let sub_c = Arc::clone(&subscribed);
+    let hello_seen = Arc::new(AtomicBool::new(false));
+    let welcome_sent = Arc::new(AtomicBool::new(false));
+    let (sub_c, hello_c, welcome_c) = (
+        Arc::clone(&subscribed),
+        Arc::clone(&hello_seen),
+        Arc::clone(&welcome_sent),
+    );
     let rogue_task = tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let sub_c = Arc::clone(&sub_c);
+            let (sub_c, hello_c, welcome_c) = (
+                Arc::clone(&sub_c),
+                Arc::clone(&hello_c),
+                Arc::clone(&welcome_c),
+            );
             tokio::spawn(async move {
-                // Challenge (current protocol shape; a v1 client ignores
-                // the extra leading fields and replies in v1 shape).
                 let mut chal = Vec::new();
-                w_u32(&mut chal, 3);
+                w_u32(&mut chal, esuyo_tsdb::repl::net::PROTO_VERSION);
                 chal.extend_from_slice(&[7u8; 32]);
                 w_u64(&mut chal, 7);
                 w_str(&mut chal, "rogue-leader");
@@ -730,10 +827,10 @@ async fn rogue_leader_without_secret_is_refused() {
                 let Some(hello) = read_raw_frame(&mut sock).await else {
                     return;
                 };
+                hello_c.store(true, Ordering::SeqCst);
                 if hello.len() < 9 {
                     return;
                 }
-                let proto = u32::from_le_bytes(hello[5..9].try_into().unwrap_or([0; 4]));
                 // Welcome: genuine fields, but a zero proof the
                 // follower cannot accept without the secret.
                 let mut welcome = Vec::new();
@@ -742,60 +839,17 @@ async fn rogue_leader_without_secret_is_refused() {
                 w_u64(&mut welcome, 0);
                 w_u64(&mut welcome, 0);
                 w_str(&mut welcome, "rogue-leader");
-                if proto != 1 {
-                    w_bytes(&mut welcome, &[0u8; 32]);
-                }
+                w_bytes(&mut welcome, &[0u8; 32]);
                 if sock.write_all(&plain_frame(3, &welcome)).await.is_err() {
                     return;
                 }
+                welcome_c.store(true, Ordering::SeqCst);
                 // Anything further is the follower acting on the
-                // rogue's word (Subscribe). Pre-fix it then applies
-                // the forged Entries sent here in v1 framing.
-                let Some(_next) = read_raw_frame(&mut sock).await else {
-                    return;
-                };
-                sub_c.store(true, Ordering::SeqCst);
-                if proto == 1 {
-                    let recs = vec![
-                        LogRecord::new(
-                            1,
-                            7,
-                            RecordKind::CreateTable {
-                                name: "trades".to_string(),
-                                schema: vec![
-                                    ColumnDef::new("ts", ColumnType::Timestamp).expect("c1"),
-                                    ColumnDef::new("sym", ColumnType::Symbol).expect("c2"),
-                                    ColumnDef::new("px", ColumnType::Float).expect("c3"),
-                                ],
-                                cluster_by: None,
-                                primary_key: Vec::new(),
-                            },
-                        ),
-                        LogRecord::new(
-                            2,
-                            7,
-                            RecordKind::Append {
-                                table: "trades".to_string(),
-                                date: Date::new(2026, 12, 11).expect("date"),
-                                start_row: 0,
-                                columns: vec![
-                                    ColumnData::Timestamp(vec![1_797_000_000_000_000_000]),
-                                    ColumnData::symbol_strs(&["EVIL"]),
-                                    ColumnData::Float(vec![666.0]),
-                                ],
-                            },
-                        ),
-                    ];
-                    let mut payload = Vec::new();
-                    w_u32(&mut payload, recs.len() as u32);
-                    for r in &recs {
-                        let bytes = encode_frame_bytes(r).expect("encode forged record");
-                        w_bytes(&mut payload, &bytes);
-                    }
-                    let _ = sock.write_all(&plain_frame(5, &payload)).await;
+                // rogue's word (Subscribe) - only possible if it
+                // accepted the zero server proof.
+                if read_raw_frame(&mut sock).await.is_some() {
+                    sub_c.store(true, Ordering::SeqCst);
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut [0u8; 64]))
-                    .await;
             });
         }
     });
@@ -803,9 +857,24 @@ async fn rogue_leader_without_secret_is_refused() {
     let rdir = tempfile::tempdir().expect("rdir");
     let (replica, replica_state, _node) =
         start_replica_following(rdir.path(), Some(SECRET.to_vec()), rogue_addr).await;
-    // Give the (possibly fooled) follower ample time to subscribe
-    // and apply.
-    let _ = wait_until(|| subscribed.load(Ordering::SeqCst), Duration::from_secs(5)).await;
+    // Injection proof: the follower must have reached the rogue
+    // handshake far enough to send Hello and receive the
+    // zero-proof Welcome. Without this, a pass could mean the
+    // follower refused something earlier (e.g. the Challenge
+    // protocol version) and never tested the server proof.
+    let injected = wait_until(
+        || hello_seen.load(Ordering::SeqCst) && welcome_sent.load(Ordering::SeqCst),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        injected,
+        "rogue attack never injected: hello_seen={} welcome_sent={} \
+         (follower refused before the server-proof check)",
+        hello_seen.load(Ordering::SeqCst),
+        welcome_sent.load(Ordering::SeqCst)
+    );
+    // Give a (possibly fooled) follower ample time to subscribe.
     tokio::time::sleep(Duration::from_millis(500)).await;
     rogue_task.abort();
     assert!(
@@ -822,6 +891,73 @@ async fn rogue_leader_without_secret_is_refused() {
         replica.execute("SELECT COUNT(*) FROM trades").is_err(),
         "rogue leader's forged table must not exist on the follower"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_refuses_wrong_protocol_challenge() {
+    // Round-2 finding F3: the client's Challenge protocol-version
+    // guard (`connect_client_on_stream`: `proto != PROTO_VERSION`
+    // refused before Hello) had no test that fails without it. A
+    // fake leader advertising a wrong protocol version must be
+    // refused *without* the follower sending Hello; removing the
+    // guard makes the follower send Hello here and this test fail.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("rogue listen");
+    let rogue_addr = listener.local_addr().expect("rogue addr").to_string();
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let conns = Arc::new(AtomicUsize::new(0));
+    let (hellos_c, conns_c) = (Arc::clone(&hellos), Arc::clone(&conns));
+    let rogue_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            conns_c.fetch_add(1, Ordering::SeqCst);
+            let hellos_c = Arc::clone(&hellos_c);
+            tokio::spawn(async move {
+                let mut chal = Vec::new();
+                w_u32(&mut chal, esuyo_tsdb::repl::net::PROTO_VERSION + 999);
+                chal.extend_from_slice(&[9u8; 32]);
+                w_u64(&mut chal, 7);
+                w_str(&mut chal, "rogue-leader");
+                if sock.write_all(&plain_frame(1, &chal)).await.is_err() {
+                    return;
+                }
+                if let Ok(Some(_)) =
+                    tokio::time::timeout(Duration::from_secs(3), read_raw_frame(&mut sock)).await
+                {
+                    hellos_c.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+
+    let rdir = tempfile::tempdir().expect("rdir");
+    let (_replica, replica_state, _node) =
+        start_replica_following(rdir.path(), Some(SECRET.to_vec()), rogue_addr).await;
+    // The follower retries refused handshakes (200 ms loop), so
+    // several connections prove the refusal path was exercised
+    // repeatedly, with time for any Hello to be recorded.
+    let reached = wait_until(
+        || conns.load(Ordering::SeqCst) >= 3,
+        Duration::from_secs(10),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rogue_task.abort();
+    assert!(
+        reached,
+        "follower never retried the wrong-protocol leader (conns={})",
+        conns.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        hellos.load(Ordering::SeqCst),
+        0,
+        "follower sent Hello in reply to a wrong-protocol Challenge \
+         (protocol-version guard missing?)"
+    );
+    assert_eq!(replica_state.applied_seq(), 0);
 }
 
 // ---------------------------------------------------------------------
