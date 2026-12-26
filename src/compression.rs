@@ -62,9 +62,11 @@ pub struct CompressOptions {
     /// Optional publish lock, acquired only for the rename/flip/
     /// layout/cleanup phase (never during encoding), so concurrent
     /// INSERTs keep flowing while a compression runs (design §6.4).
-    /// The SQL path passes the table commit lock, which is the same
-    /// lock snapshot pinning takes — a reader therefore sees either
-    /// the whole old generation or the whole new one.
+    /// The SQL path passes the table commit lock. NOTE: the commit
+    /// lock does NOT exclude snapshot pinning (acquisition holds the
+    /// catalog publish gate, not the commit lock); the gate hold in
+    /// [`compress_partition_dir_gated`] is what makes the flip atomic
+    /// against pinning (#480).
     pub publish_lock: Option<std::sync::Arc<parking_lot::ReentrantMutex<()>>>,
     /// Replication fence (#447): when set, the encoded generation's
     /// codec_crc must equal it before anything is staged or
@@ -546,6 +548,26 @@ pub fn compress_partition_dir(
     schema: &[ColumnDef],
     opts: &CompressOptions,
 ) -> Result<CompressOutcome> {
+    compress_partition_dir_gated(root, schema, opts, None)
+}
+
+/// [`compress_partition_dir`] with the catalog publish gate held
+/// across the publish phase (rename+flip+layout+superseded cleanup +
+/// overlay GC), exactly like the bg seal/vacuum publishers. Snapshot
+/// acquisition holds the gate read-shared while it resolves the live
+/// generation and pins its column mmaps, so a compress flip can no
+/// longer interleave with pinning: a reader either pins the whole
+/// pre-flip generation (the superseded files stay readable through
+/// its mmaps after unlink) or starts only after the flip and pins
+/// the compressed generation. The commit lock alone never excluded
+/// pinning (#480: readers saw missing column files / torn counts).
+/// Encoding stays lock-free; only the short publish phase waits.
+pub(crate) fn compress_partition_dir_gated(
+    root: &Path,
+    schema: &[ColumnDef],
+    opts: &CompressOptions,
+    publish_gate: Option<&crate::sql::catalog::PublishGate>,
+) -> Result<CompressOutcome> {
     let started = Instant::now();
     if !root.is_dir() {
         return Err(Error::Unsupported(format!(
@@ -670,6 +692,15 @@ pub fn compress_partition_dir(
         // so snapshot pinning cannot interleave with the flip. Encoding
         // above ran lock-free.
         let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
+        // #480: the commit lock does NOT exclude snapshot pinning —
+        // acquisition holds the catalog publish gate read-shared while
+        // it resolves CURRENT and pins mmaps. Take the gate write hold
+        // here (lock order commit -> publish_gate -> writers, matching
+        // bg seal/vacuum publish) so the flip + superseded unlink +
+        // overlay GC below are atomic against acquisition. Without it
+        // a reader pinning the superseded generation lost its column
+        // files mid-pin (missing-file errors / torn row counts).
+        let _publish_gate_guard = publish_gate.map(|gate| gate.write());
         // Writer guard (#264) BEFORE revalidation, held through
         // rename+flip+superseded deletion: a replication append that
         // does not take the publish (commit) lock either landed
@@ -733,6 +764,18 @@ pub fn compress_partition_dir(
             }
         }
 
+        // The flip baked the overlay into the encoded generation: GC
+        // its pointer + patch file while still under the publish
+        // guards, so a snapshot acquiring the updated state sees
+        // either the live pre-flip pointer+patch or none at all
+        // (never a pointer whose patch vanished mid-load). A crash
+        // between the flip/desc write and here leaves an inert
+        // (gen-mismatched) pointer that recovery GCs.
+        if let Some(state) = &updated {
+            let _ = fs::remove_file(root.join(UPDATED_POINTER_FILE));
+            let _ = fs::remove_file(root.join(updated_patch_file_name(state.txid)));
+        }
+
         Ok(CompressOutcome {
             rows,
             generation,
@@ -745,14 +788,6 @@ pub fn compress_partition_dir(
         let _ = fs::remove_dir_all(dir);
     }
     let outcome = result?;
-    // The flip baked the overlay into the encoded generation: GC
-    // its pointer + patch file. A crash between the flip/desc write
-    // and here leaves an inert (gen-mismatched) pointer that
-    // recovery GCs.
-    if let Some(state) = &updated {
-        let _ = fs::remove_file(root.join(UPDATED_POINTER_FILE));
-        let _ = fs::remove_file(root.join(updated_patch_file_name(state.txid)));
-    }
     Ok(outcome)
 }
 
