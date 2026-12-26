@@ -607,22 +607,24 @@ fn sync_file(path: &Path) -> Result<()> {
 type SidecarPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
 
 #[cfg(any(test, feature = "fault-inject"))]
-static SIDECAR_PAUSE_HOOK: std::sync::Mutex<Option<SidecarPauseHook>> = std::sync::Mutex::new(None);
+// One entry per armed storage: tests run in parallel, a single slot let one
+// test's arm overwrite another's (#487).
+static SIDECAR_PAUSE_HOOK: std::sync::Mutex<Vec<SidecarPauseHook>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: armed by tests
 pub(crate) fn set_sidecar_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
-    *crate::lock(&SIDECAR_PAUSE_HOOK) = Some((path, hook));
+    crate::lock(&SIDECAR_PAUSE_HOOK).push((path, hook));
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 fn run_sidecar_pause_hook(storage: &Path) {
     let hook = {
         let mut slot = crate::lock(&SIDECAR_PAUSE_HOOK);
-        match slot.as_ref() {
-            Some((p, _)) if p.as_path() == storage => slot.take().map(|(_, h)| h),
-            _ => None,
-        }
+        slot.iter()
+            .position(|(p, _)| p.as_path() == storage)
+            .map(|i| slot.swap_remove(i).1)
     };
     if let Some(hook) = hook {
         hook();

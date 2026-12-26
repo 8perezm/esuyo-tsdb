@@ -783,22 +783,21 @@ pub(super) fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> 
 type ChecksumsPauseHook = (PathBuf, Box<dyn FnOnce() + Send>);
 
 #[cfg(any(test, feature = "fault-inject"))]
-static CHECKSUMS_PAUSE_HOOK: Mutex<Option<ChecksumsPauseHook>> = Mutex::new(None);
+static CHECKSUMS_PAUSE_HOOK: Mutex<Vec<ChecksumsPauseHook>> = Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)] // test/fault-inject API: armed by tests
 pub fn set_checksums_pause_hook(path: PathBuf, hook: Box<dyn FnOnce() + Send>) {
-    *crate::lock(&CHECKSUMS_PAUSE_HOOK) = Some((path, hook));
+    crate::lock(&CHECKSUMS_PAUSE_HOOK).push((path, hook));
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 fn run_checksums_pause_hook(storage: &Path) {
     let hook = {
         let mut slot = crate::lock(&CHECKSUMS_PAUSE_HOOK);
-        match slot.as_ref() {
-            Some((p, _)) if p.as_path() == storage => slot.take().map(|(_, h)| h),
-            _ => None,
-        }
+        slot.iter()
+            .position(|(p, _)| p.as_path() == storage)
+            .map(|i| slot.swap_remove(i).1)
     };
     if let Some(hook) = hook {
         hook();
