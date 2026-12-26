@@ -75,7 +75,7 @@ pub use self::core::arm_overlap_verify_pause;
 pub(crate) use self::core::auto_seal_vacuum_risk;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::core::checkpoint_sync_delay_hook;
-use self::core::collect_apply_barrier_targets;
+pub(crate) use self::core::collect_apply_barrier_targets;
 use self::core::collect_delete_marker_txids;
 use self::core::collect_insert_targets;
 use self::core::concat_append_columns;
@@ -96,7 +96,7 @@ use self::core::overlay_commit_after_seq;
 use self::core::overlay_commits_txid;
 pub(crate) use self::core::overlay_publish_risk;
 use self::core::record_row_keys;
-use self::core::record_table_names;
+pub(crate) use self::core::record_table_names;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::release_overlap_verify_pause;
 pub(crate) use self::core::removed_table_name;

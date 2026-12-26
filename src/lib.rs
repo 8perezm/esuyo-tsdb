@@ -73,6 +73,7 @@
 mod attributes;
 pub mod auth_throttle;
 pub mod bg_compress;
+mod bg_latch;
 pub mod bg_seal;
 pub mod bg_vacuum;
 pub mod cluster;

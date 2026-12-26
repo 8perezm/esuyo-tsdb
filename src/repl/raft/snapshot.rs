@@ -609,7 +609,11 @@ impl SnapshotBuilderImpl {
                     // from scratch. The snapshot is deferred, never
                     // captured unsettled, and succeeds as soon as the
                     // seal/vacuum worker settles.
-                    let settle_failed = e.to_string().contains("exceeded bound");
+                    // #404 F4: a latched record failure defers the
+                    // same way; only a restart lifts it.
+                    let msg = e.to_string();
+                    let settle_failed = msg.contains("exceeded bound")
+                        || msg.contains(crate::bg_latch::SNAPSHOT_REFUSED);
                     eprintln!("esuyo-server: raft snapshot build failed: {e}");
                     if settle_failed {
                         let cooldown = {

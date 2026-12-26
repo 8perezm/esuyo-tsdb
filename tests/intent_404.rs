@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use esuyo_tsdb::repl::state::Role;
-use esuyo_tsdb::{Engine, EngineOptions, LogRecord, RecordKind, ReplConfig, ReplState};
+use esuyo_tsdb::{Date, Engine, EngineOptions, LogRecord, RecordKind, ReplConfig, ReplState};
 
 // The bg_seal pause hook is process-global; serialize the tests in
 // this binary on one lock (same discipline as gatewait_404).
@@ -532,7 +532,7 @@ fn record_vacuum_requeues_after_repeated_build_failures() {
 /// `settled_error` stays `None` and the bounded settle never
 /// returns — exactly what the surfacing poll observes.
 #[test]
-fn record_seal_surfaces_permanent_failure_then_heals() {
+fn record_seal_permanent_failure_is_terminal() {
     let _g = hook_lock();
     let ldir = tempfile::tempdir().expect("leader dir");
     let rdir = tempfile::tempdir().expect("replica dir");
@@ -578,42 +578,35 @@ fn record_seal_surfaces_permanent_failure_then_heals() {
     println!(
         "INTENT_CASES N=1 case=seal_perm_surfaced surfaced={surfaced} bounded={bounded_ok} settled_error={err:?} retention_floor_cap={cap} seal_seq={seal_seq} seal_synced={seal_synced}"
     );
-    // Clear the fault: the surfaced job must still heal in place.
+    // Leader decision (correctness before self-healing): the failure
+    // is terminal, so clearing the fault must change nothing.
     esuyo_tsdb::bg_seal::fail_next_builds(0);
-    let healed = wait_until(Duration::from_secs(30), || {
-        layout_epoch_opt(&rroot, "2026.12.11", "a") == Some(leader_epoch)
-            && rstate.persisted_seal_synced_seq() >= seal_seq
-    });
-    println!("INTENT_CASES N=1 case=seal_perm_healed healed={healed}");
+    std::thread::sleep(Duration::from_secs(8));
     assert!(
         surfaced,
-        "permanently failing record seal never surfaced an error within \
-         20 s (settled_error=None, bounded settle hangs): it must settle \
-         failed after a bounded ceiling (#490)"
+        "permanently failing record job never surfaced an error within 20 s (#490)"
     );
     assert!(
         bounded_ok,
-        "wait_all_settled_bounded must return once the permanent failure \
-         settled (#490)"
+        "bounded settle must return once the failure settled"
     );
     assert!(
         cap <= seal_seq && seal_synced < seal_seq,
-        "retention clamp must stay held after settle-fail so restart \
-         replay redoes the record (cap={cap} seal_seq={seal_seq} \
-         seal_synced={seal_synced})"
+        "retention clamp released (cap={cap} seq={seal_seq} synced={seal_synced})"
     );
-    assert!(
-        healed,
-        "record seal did not heal in place after the fault cleared"
+    assert!(esuyo_tsdb::bg_seal::settled_error(&rroot).is_some());
+    assert!(rstate.persisted_seal_synced_seq() < seal_seq);
+    assert_ne!(
+        layout_epoch_opt(&rroot, "2026.12.11", "a"),
+        Some(leader_epoch),
+        "a surfaced record job published without a restart"
     );
-    assert_eq!(count_cell(&replica, "SELECT count(*) FROM a"), "10000");
-    assert_bytes_converge(&lroot, &rroot, "a");
 }
 
 /// #404 round 5 (#490), vacuum arm: same permanent-fault ceiling
 /// and surfacing contract as the seal case.
 #[test]
-fn record_vacuum_surfaces_permanent_failure_then_heals() {
+fn record_vacuum_permanent_failure_is_terminal() {
     let _g = hook_lock();
     let ldir = tempfile::tempdir().expect("leader dir");
     let rdir = tempfile::tempdir().expect("replica dir");
@@ -658,32 +651,222 @@ fn record_vacuum_surfaces_permanent_failure_then_heals() {
     println!(
         "INTENT_CASES N=1 case=vacuum_perm_surfaced surfaced={surfaced} bounded={bounded_ok} settled_error={err:?} retention_floor_cap={cap} vac_seq={vac_seq} seal_synced={seal_synced}"
     );
+    // Leader decision (correctness before self-healing): the failure
+    // is terminal, so clearing the fault must change nothing.
     esuyo_tsdb::bg_vacuum::fail_next_builds(0);
-    let healed = wait_until(Duration::from_secs(30), || {
-        layout_epoch_opt(&rroot, "2026.12.11", "a") == Some(leader_epoch)
-            && rstate.persisted_seal_synced_seq() >= vac_seq
-    });
-    println!("INTENT_CASES N=1 case=vacuum_perm_healed healed={healed}");
+    std::thread::sleep(Duration::from_secs(8));
     assert!(
         surfaced,
-        "permanently failing record vacuum never surfaced an error \
-         within 20 s (settled_error=None): it must settle failed after \
-         a bounded ceiling (#490)"
+        "permanently failing record job never surfaced an error within 20 s (#490)"
     );
     assert!(
         bounded_ok,
-        "wait_all_settled_bounded must return once the permanent \
-         failure settled (#490)"
+        "bounded settle must return once the failure settled"
     );
     assert!(
         cap <= vac_seq && seal_synced < vac_seq,
-        "retention clamp must stay held after settle-fail (cap={cap} \
-         vac_seq={vac_seq} seal_synced={seal_synced})"
+        "retention clamp released (cap={cap} seq={vac_seq} synced={seal_synced})"
     );
+    assert!(esuyo_tsdb::bg_vacuum::settled_error(&rroot).is_some());
+    assert!(rstate.persisted_seal_synced_seq() < vac_seq);
+    assert_ne!(
+        layout_epoch_opt(&rroot, "2026.12.11", "a"),
+        Some(leader_epoch),
+        "a surfaced record job published without a restart"
+    );
+}
+
+/// Apply one leader record the way a follower session does: append
+/// it to the follower's own WAL, then apply (so a restart replays
+/// it from that WAL).
+fn follow(engine: &Engine, state: &ReplState, rec: &LogRecord) -> Result<(), String> {
+    state
+        .wal()
+        .expect("replica wal")
+        .append_at(rec)
+        .map_err(|e| format!("append seq {}: {e}", rec.seq))?;
+    engine
+        .apply_log_record(rec)
+        .map_err(|e| format!("seq {}: {e}", rec.seq))
+}
+
+/// #404 F4 (round 2 review, `f4mask2`): a record job that surfaced
+/// a permanent failure is terminal. A later record for the same
+/// partition must be refused (not applied over the unpublished
+/// one), the error and the retention clamp must stay even after the
+/// fault clears, and only a restart replays the record.
+#[test]
+fn surfaced_record_failure_latches_until_restart() {
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let lroot = ldir.path().to_path_buf();
+    let rroot = rdir.path().to_path_buf();
+    let (leader, lstate) = repl_engine(&lroot, Role::Leader, "leader");
+    for t in ["a", "b"] {
+        ok(
+            &leader,
+            &format!("CREATE TABLE {t} (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)"),
+        );
+        seed(&leader, t, 10_000);
+    }
+    ok(&leader, "SEAL TABLE a FOR DATE '2026-12-11'");
+    seed(&leader, "b", 2_000);
+    ok(&leader, "SEAL TABLE a FOR DATE '2026-12-11'");
     assert!(
-        healed,
-        "record vacuum did not heal in place after the fault cleared"
+        esuyo_tsdb::bg_seal::wait_all(&lroot, Duration::from_secs(60)),
+        "leader seals did not settle"
     );
+    let leader_epoch = layout_epoch_opt(&lroot, "2026.12.11", "a").expect("leader epoch");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 100_000).expect("read leader wal");
+    let seal_idx = find_seal(&records, "a");
+    let seal_seq = records[seal_idx].seq;
+
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica");
+    esuyo_tsdb::bg_seal::fail_next_builds(1_000_000);
+    for rec in &records[..=seal_idx] {
+        follow(&replica, &rstate, rec).expect("prefix replay");
+    }
+    let surfaced = wait_until(Duration::from_secs(20), || {
+        esuyo_tsdb::bg_seal::settled_error(&rroot).is_some()
+    });
+    // The fault clears. Nothing may heal in place any more.
+    esuyo_tsdb::bg_seal::fail_next_builds(0);
+    let mut applied_other = 0usize;
+    let mut refused: Option<String> = None;
+    for rec in &records[seal_idx + 1..] {
+        match follow(&replica, &rstate, rec) {
+            Ok(()) => applied_other += 1,
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+    }
+    // Longer than the old silent-retry backoff (5 s).
+    std::thread::sleep(Duration::from_secs(8));
+    let err = esuyo_tsdb::bg_seal::settled_error(&rroot);
+    let cap = rstate.retention_floor_cap();
+    let synced = rstate.persisted_seal_synced_seq();
+    let applied = rstate.applied_seq();
+    let epoch = layout_epoch_opt(&rroot, "2026.12.11", "a");
+    println!(
+        "INTENT_CASES N=1 case=latched surfaced={surfaced} applied_other={applied_other} refused={refused:?} err={err:?} cap={cap} seal_seq={seal_seq} seal_synced={synced} applied={applied} replica_epoch={epoch:?} leader_epoch={leader_epoch}"
+    );
+    assert!(surfaced, "permanent failure never surfaced");
+    assert!(
+        applied_other > 0,
+        "records for another partition must still apply"
+    );
+    let refused = refused.expect("the later same-partition SEAL applied over the failed record");
+    assert!(
+        refused.contains("unpublished"),
+        "refusal must name the unpublished record: {refused}"
+    );
+    assert!(err.is_some(), "surfaced error was cleared");
+    assert!(
+        cap <= seal_seq && synced < seal_seq,
+        "retention clamp released (cap={cap} synced={synced} seq={seal_seq})"
+    );
+    assert_eq!(epoch, None, "the failed record published without a restart");
+    let bdir = tempfile::tempdir().expect("backup dir");
+    let backup = esuyo_tsdb::ops::backup_online(
+        &replica,
+        &bdir.path().join("b"),
+        &esuyo_tsdb::ops::OnlineBackupOptions::default(),
+    );
+    let backup = backup.map(|_| ()).map_err(|e| e.to_string());
+    println!("INTENT_CASES N=1 case=latched_backup result={backup:?}");
+    assert!(
+        backup.is_err_and(|e| e.contains("unpublished record")),
+        "online backup must refuse while a record is unpublished"
+    );
+
+    // Restart: replay redoes the record, then the later ones apply.
+    drop(replica);
+    drop(rstate);
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica");
+    let applied_after = rstate.applied_seq();
+    for rec in records.iter().filter(|r| r.seq > applied_after) {
+        follow(&replica, &rstate, rec).expect("apply after restart");
+    }
+    assert!(
+        esuyo_tsdb::bg_seal::wait_all(&rroot, Duration::from_secs(60)),
+        "replica seals did not settle after restart"
+    );
+    let err = esuyo_tsdb::bg_seal::settled_error(&rroot);
+    let epoch = layout_epoch_opt(&rroot, "2026.12.11", "a");
+    println!("INTENT_CASES N=1 case=latched_restart err={err:?} replica_epoch={epoch:?}");
+    assert_eq!(err, None);
+    assert_eq!(epoch, Some(leader_epoch));
     assert_eq!(count_cell(&replica, "SELECT count(*) FROM a"), "10000");
     assert_bytes_converge(&lroot, &rroot, "a");
+    assert_bytes_converge(&lroot, &rroot, "b");
+}
+
+/// Same contract for a record COMPRESS, through a real IO fault
+/// (the partition directory is read-only): surfaces, stays latched
+/// after the fault clears, refuses a later same-partition record.
+#[cfg(unix)]
+#[test]
+fn record_compress_permanent_failure_is_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let lroot = ldir.path().to_path_buf();
+    let rroot = rdir.path().to_path_buf();
+    let (leader, lstate) = repl_engine(&lroot, Role::Leader, "leader");
+    ok(&leader, "CREATE TABLE a (ts TIMESTAMP, sym SYMBOL, n LONG)");
+    seed(&leader, "a", 20_000);
+    leader
+        .close_partition("a", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    ok(&leader, "COMPRESS TABLE a FOR DATE '2026-12-11'");
+    ok(&leader, "DELETE FROM a WHERE (n % 2) = 0");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 100_000).expect("read leader wal");
+    let idx = records
+        .iter()
+        .position(|r| matches!(r.kind, RecordKind::CompressPartition { .. }))
+        .expect("compress record");
+    let seq = records[idx].seq;
+
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica");
+    for rec in &records[..idx] {
+        follow(&replica, &rstate, rec).expect("prefix replay");
+    }
+    let part = rroot.join("2026.12.11").join("a");
+    let perms = |mode| {
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    perms(0o555);
+    let applied = follow(&replica, &rstate, &records[idx]);
+    let surfaced = wait_until(Duration::from_secs(20), || {
+        esuyo_tsdb::bg_compress::settled_error(&rroot).is_some()
+    });
+    perms(0o755);
+    applied.expect("compress record apply only schedules");
+    let mut refused = None;
+    for rec in &records[idx + 1..] {
+        if let Err(e) = follow(&replica, &rstate, rec) {
+            refused = Some(e);
+            break;
+        }
+    }
+    std::thread::sleep(Duration::from_secs(8));
+    let err = esuyo_tsdb::bg_compress::settled_error(&rroot);
+    let cap = rstate.retention_floor_cap();
+    let synced = rstate.persisted_seal_synced_seq();
+    println!(
+        "INTENT_CASES N=1 case=compress_latched surfaced={surfaced} refused={refused:?} err={err:?} cap={cap} seq={seq} synced={synced}"
+    );
+    assert!(surfaced, "permanent compress failure never surfaced");
+    assert!(err.is_some(), "surfaced error was cleared");
+    assert!(cap <= seq && synced < seq, "retention clamp released");
+    let refused = refused.expect("later same-partition record applied over the failed one");
+    assert!(refused.contains("unpublished"), "{refused}");
 }

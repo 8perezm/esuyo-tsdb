@@ -589,6 +589,10 @@ impl RaftRuntime {
         } else {
             RecordKind::Batch { entries }
         };
+        // #404 F4: never propose a record over a latched job failure.
+        if let Some(root) = &self.root {
+            crate::bg_latch::refuse_record(root, &kind, u64::MAX)?;
+        }
         let body = encode_payload(&kind)?;
         let mut data = Vec::with_capacity(1 + body.len());
         data.push(kind_byte_of(&kind));

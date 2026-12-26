@@ -53,13 +53,6 @@ struct Job {
     /// permanent-fault deadline is measured from here across
     /// requeues. `None` until the first failure.
     first_failure: Option<Instant>,
-    /// True once the job settled FAILED at the ceiling (#490):
-    /// the error is visible (`settled_error`, waiters released,
-    /// PITR refuses) and the clamp stays held, while silent
-    /// background retries continue so a healed fault still
-    /// publishes in place. Codec-fence mismatches never set this:
-    /// they settle loud terminally (permanent divergence).
-    surfaced: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -243,7 +236,6 @@ fn schedule(
         done: Arc::clone(&done),
         record_seq,
         first_failure: None,
-        surfaced: false,
     };
     // Clamp the seal watermark below this record until the worker
     // settles the job successfully (shared registry in bg_seal).
@@ -251,15 +243,19 @@ fn schedule(
     let tx = c.tx.lock().expect("bg-compress tx");
     if let Some(tx) = tx.as_ref() {
         if tx.send(job).is_err() {
-            crate::bg_seal::note_seal_published_for(&part_root, record_seq);
-            mark_done(
-                &done,
-                Some((
-                    std::io::ErrorKind::Other,
-                    "bg-compress worker unavailable".into(),
-                )),
-                None,
+            let err = (
+                std::io::ErrorKind::Other,
+                "bg-compress worker unavailable".to_string(),
             );
+            crate::bg_latch::latch(
+                crate::bg_latch::Worker::Compress,
+                engine_root,
+                &part_root,
+                date,
+                record_seq,
+                &err,
+            );
+            mark_done(&done, Some(err), None);
         }
     }
 }
@@ -479,6 +475,9 @@ pub fn wait_result_settled(root: &Path, date: Date) -> Result<()> {
 /// `root`, if any (PITR restore certification, like
 /// `bg_vacuum::settled_error`).
 pub fn settled_error(root: &Path) -> Option<String> {
+    if let Some(e) = crate::bg_latch::error(root, Some(crate::bg_latch::Worker::Compress)) {
+        return Some(e);
+    }
     let state = coord().state.lock().expect("bg-compress state");
     for ((_, _), s) in state
         .slots
@@ -531,13 +530,12 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, tx: std::sync::mpsc::Sender<Job>) 
                 .is_err();
         if panicked {
             stats_add(|s| s.retries += 1);
-            mark_done(
-                &job.done,
-                Some((
+            fail(
+                &job,
+                (
                     std::io::ErrorKind::Other,
                     "background compress worker panicked; see stderr".into(),
-                )),
-                None,
+                ),
             );
         }
         // Release the clamp only on a successful settle (see
@@ -566,7 +564,17 @@ fn succeed(job: &Job, outcome: crate::compression::CompressOutcome) {
     mark_done(&job.done, None, Some(outcome));
 }
 
+/// Settle `job` FAILED, latching it first when a log record
+/// scheduled it.
 fn fail(job: &Job, msg: (std::io::ErrorKind, String)) {
+    crate::bg_latch::latch(
+        crate::bg_latch::Worker::Compress,
+        engine_root_of(&job.root, job.date),
+        &job.root,
+        job.date,
+        job.record_seq,
+        &msg,
+    );
     mark_done(&job.done, Some(msg), None);
 }
 
@@ -580,57 +588,35 @@ fn record_job_requeues(job: &Job) -> bool {
     job.record_seq > 0
 }
 
-/// Surface a record job's permanent failure at the #490 ceiling
-/// (mirrors `bg_seal::surface_failure`): settle it FAILED loudly
-/// (error visible via `settled_error`, waiters released, PITR
-/// refuses) while the caller keeps the job requeueing silently
-/// in the background. The clamp is NOT released: `settled_ok`
-/// stays false, so a restart redoes the record and a later
-/// background success clears the error and releases it.
-fn surface_failure(job: &mut Job, err: (std::io::ErrorKind, String)) {
-    job.surfaced = true;
-    eprintln!(
-        "[repl] bg compress job for {} at {} settled FAILED after {:?} of repeated failures \
-         (#490 ceiling): {:?}:{}; retention clamp held, retrying silently in the \
-         background every {} ms until the fault clears or the node restarts \
-         (restart redoes the record)",
-        job.root.display(),
-        job.date,
-        crate::bg_seal::RECORD_JOB_CEILING,
-        err.0,
-        err.1,
-        crate::bg_seal::SURFACED_REQUEUE_BACKOFF_MS,
-    );
-    fail(job, err);
+/// The engine root owning this job's slot (tiered partitions do not
+/// live under it).
+fn engine_root_of(root: &Path, date: Date) -> std::path::PathBuf {
+    let state = coord().state.lock().expect("bg-compress state");
+    match state.slots.get(&(root.to_path_buf(), date)) {
+        Some(slot) => slot.engine_root.clone(),
+        None => root.to_path_buf(),
+    }
+}
+
+/// Drop a partition's slot so a replayed record schedules again.
+pub(crate) fn forget_slot(part_root: &Path, date: Date) {
+    let mut state = coord().state.lock().expect("bg-compress state");
+    state.slots.remove(&(part_root.to_path_buf(), date));
 }
 
 /// Re-send a copy of `job` after a capped backoff (#404 F4),
 /// mirroring the auto-seal-hold requeue below: the done signal
 /// stays pending (waiters keep waiting, clamp held) and the
-/// worker thread stays free meanwhile. Exception (#490): a job
-/// that already surfaced FAILED at the ceiling has a done signal
-/// marked failed — waiters are released, the clamp stays held,
-/// and the requeue runs silently on the slow background backoff
-/// until a success settle clears the error.
+/// worker thread stays free meanwhile.
 fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
-    // A surfaced job (#490 ceiling) retries silently on the slow
-    // background backoff: its failure already went loud once via
-    // `surface_failure`, and a permanent fault must not flood the
-    // log one line per retry.
-    let backoff_ms = if job.surfaced {
-        crate::bg_seal::SURFACED_REQUEUE_BACKOFF_MS
-    } else {
-        crate::bg_seal::requeue_backoff_ms(job.attempts)
-    };
+    let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
     stats_add(|s| s.retries += 1);
-    if !job.surfaced {
-        eprintln!(
-            "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
-            job.root.display(),
-            job.date,
-            job.attempts
-        );
-    }
+    eprintln!(
+        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+        job.root.display(),
+        job.date,
+        job.attempts
+    );
     let again = Job {
         handle: Arc::clone(&job.handle),
         table: job.table.clone(),
@@ -646,20 +632,17 @@ fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
         done: Arc::clone(&job.done),
         record_seq: job.record_seq,
         first_failure: job.first_failure,
-        surfaced: job.surfaced,
     };
-    let done = Arc::clone(&job.done);
     let txc = tx.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(backoff_ms));
-        if txc.send(again).is_err() {
-            mark_done(
-                &done,
-                Some((
+        if let Err(unsent) = txc.send(again) {
+            fail(
+                &unsent.0,
+                (
                     std::io::ErrorKind::Other,
                     "bg-compress worker unavailable on requeue".into(),
-                )),
-                None,
+                ),
             );
         }
     });
@@ -692,7 +675,6 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                 done: Arc::clone(&job.done),
                 record_seq: job.record_seq,
                 first_failure: job.first_failure,
-                surfaced: job.surfaced,
             };
             let txc = tx.clone();
             std::thread::spawn(move || {
@@ -778,17 +760,11 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                         job.attempts += 1;
                         crate::bg_seal::note_first_failure(&mut job.first_failure);
                         let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
-                        if job.attempts < 5 && !job.surfaced && !hit {
+                        if job.attempts < 5 && !hit {
                             std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                             continue;
                         }
-                        if record_job_requeues(job) {
-                            // #490 ceiling: surface FAILED loudly
-                            // once, then retry silently in the
-                            // background.
-                            if !job.surfaced && hit {
-                                surface_failure(job, err_tuple(e));
-                            }
+                        if record_job_requeues(job) && !hit {
                             requeue_job(job, tx);
                             return;
                         }
@@ -810,12 +786,9 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                 if record_job_requeues(job) && matches!(e, Error::Io(_)) {
                     job.attempts += 1;
                     crate::bg_seal::note_first_failure(&mut job.first_failure);
-                    let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
-                    // #490 ceiling: surface FAILED loudly once,
-                    // then retry silently in the background.
-                    // (Codec-fence mismatches never reach this arm.)
-                    if !job.surfaced && hit {
-                        surface_failure(job, err_tuple(&e));
+                    if crate::bg_seal::ceiling_hit(job.first_failure, Instant::now()) {
+                        fail(job, err_tuple(&e));
+                        return;
                     }
                     requeue_job(job, tx);
                     return;

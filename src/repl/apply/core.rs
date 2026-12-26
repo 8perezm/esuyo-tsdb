@@ -550,7 +550,7 @@ pub(super) fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, D
 /// every job scheduled at an earlier log position for a named
 /// partition; jobs for other partitions belong to records this one
 /// does not fence against and settle before their own records.
-pub(super) fn collect_apply_barrier_targets(
+pub(crate) fn collect_apply_barrier_targets(
     kind: &RecordKind,
     out: &mut Vec<(String, Date)>,
 ) -> bool {
@@ -760,7 +760,7 @@ pub(crate) fn overlay_publish_risk(handle: &TableHandle, date: Date) -> bool {
 }
 
 /// Every table name a record touches (including Batch entries).
-pub(super) fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
+pub(crate) fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
     match kind {
         RecordKind::CreateTable { name, .. }
         | RecordKind::DropTable { name }

@@ -294,6 +294,13 @@ impl crate::Engine {
                 crate::bg_vacuum::wait_inflight_settled(root);
                 crate::bg_compress::wait_inflight_settled(root);
             }
+            // #404 F4: every job this record had to wait for has
+            // settled; one that failed leaves its publish missing, so
+            // the record must not apply over it. A leader's own write
+            // was checked before it was logged.
+            if !leader_write {
+                crate::bg_latch::refuse_record(root, &record.kind, record.seq)?;
+            }
         }
         // One statement, one log record: entries apply in order
         // under the caller's write lock, collecting publish targets
