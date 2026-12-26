@@ -405,7 +405,11 @@ impl crate::Engine {
                     .iter()
                     .map(|(_, h)| h.delete_guard(cancel))
                     .collect::<Result<Vec<_>>>()?;
-                let _guards: Vec<_> = handles.iter().map(|(_, h)| h.commit_guard()).collect();
+                // Cancellable commit-guard waits (#382 round 8).
+                let _guards: Vec<_> = handles
+                    .iter()
+                    .map(|(_, h)| h.commit_guard_cancellable(cancel))
+                    .collect::<Result<Vec<_>>>()?;
                 let (commit, rows) =
                     self.build_tx_dml_commit(&handles, tables, disk, dict_snapshot)?;
                 if commit.tables.is_empty() {
@@ -476,8 +480,8 @@ impl crate::Engine {
                     .replication()
                     .ok_or_else(|| Error::Repl("replication not configured".into()))?;
                 // Guard order (see the RAFT-COMMIT-GUARDS design notes):
-                // delete guards (sorted) -> pipeline barrier ->
-                // repl write lock -> targeted bg settle -> commit
+                // targeted bg settle -> delete guards (sorted) ->
+                // pipeline barrier -> repl write lock -> commit
                 // guards (sorted) -> precheck/submit -> DROP commit
                 // guards -> log+apply. Manual apply runs inline on
                 // this thread under the repl lock; the delete
@@ -491,30 +495,57 @@ impl crate::Engine {
                 // a bg-seal/vacuum publish needs the commit guard
                 // to signal done, so holding it here wedged the
                 // commit against the publish forever (the merge's
-                // FOLLOW-UP hang in high4). Settling the touched
-                // partitions BEFORE taking the guards frees the
-                // publish, and dropping the guards before
-                // `log_and_apply_locked` lets apply's own targeted
-                // settle (apply.rs) complete; the delete guards +
-                // repl write lock still exclude every writer that
-                // could interleave a layout change.
-                let _delete_guards: Vec<_> = handles
-                    .iter()
-                    .map(|(_, h)| h.delete_guard(cancel))
-                    .collect::<Result<Vec<_>>>()?;
-                let _barrier = state.pipeline_barrier_begin_cancellable(&|| {
-                    crate::sql::cancel::check_token(cancel)
-                })?;
-                let _lock = crate::sql::exec::lock_repl_write_cancellable(self, cancel)?;
+                // FOLLOW-UP hang in high4). Dropping the guards
+                // before `log_and_apply_locked` lets apply's own
+                // targeted settle (apply.rs) complete; the delete
+                // guards + repl write lock still exclude every
+                // writer that could interleave a layout change.
+                //
+                // #382 round 8: the settle itself now runs BEFORE
+                // the delete guards too (cancellable, holding
+                // nothing), with a non-blocking recheck after the
+                // guards are taken — a publish scheduled after the
+                // settle snapshot drops everything and settles
+                // again instead of waiting under the guards.
+                let (_delete_guards, _barrier, _lock) = loop {
+                    if let Some(root) = self.root() {
+                        crate::bg_seal::wait_partitions_settled_cancellable(
+                            root,
+                            &settle_targets,
+                            &|| crate::sql::cancel::check_token(cancel),
+                        )?;
+                        crate::bg_vacuum::wait_partitions_settled_cancellable(
+                            root,
+                            &settle_targets,
+                            &|| crate::sql::cancel::check_token(cancel),
+                        )?;
+                    }
+                    let delete_guards: Vec<_> = handles
+                        .iter()
+                        .map(|(_, h)| h.delete_guard(cancel))
+                        .collect::<Result<Vec<_>>>()?;
+                    let barrier = state.pipeline_barrier_begin_cancellable(&|| {
+                        crate::sql::cancel::check_token(cancel)
+                    })?;
+                    let lock = crate::sql::exec::lock_repl_write_cancellable(self, cancel)?;
+                    let inflight = self.root().is_some_and(|root| {
+                        crate::bg_seal::any_inflight(root, &settle_targets)
+                            || crate::bg_vacuum::any_inflight(root, &settle_targets)
+                    });
+                    if !inflight {
+                        break (delete_guards, barrier, lock);
+                    }
+                    drop(lock);
+                    drop(barrier);
+                    drop(delete_guards);
+                };
                 if !state.is_write_allowed() {
                     return Err(state.read_only_error());
                 }
-                if let Some(root) = self.root() {
-                    crate::bg_seal::wait_partitions_settled(root, &settle_targets);
-                    crate::bg_vacuum::wait_partitions_settled(root, &settle_targets);
-                }
-                let mut _commit_guards: Vec<_> =
-                    handles.iter().map(|(_, h)| h.commit_guard()).collect();
+                let mut _commit_guards: Vec<_> = handles
+                    .iter()
+                    .map(|(_, h)| h.commit_guard_cancellable(cancel))
+                    .collect::<Result<Vec<_>>>()?;
                 let (commit, rows) =
                     self.build_tx_dml_commit(&handles, tables, disk, dict_snapshot)?;
                 if commit.tables.is_empty() {
@@ -555,27 +586,50 @@ impl crate::Engine {
                     // state and append duplicates after this commit
                     // applies; the commit guards drop right after
                     // log submit so the SM apply can take them.
-                    let mut _delete_guards = Vec::with_capacity(handles.len());
-                    for (_, h) in &handles {
-                        _delete_guards.push(h.delete_guard(cancel)?);
-                    }
-                    let _gate = rt.lock_write_gate();
-                    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| {
-                        crate::sql::cancel::check_token(cancel)
-                    })?;
-                    // Targeted settle before commit guards (txdml3
-                    // deadlock fix, same as the Manual arm): no bg
-                    // publish for a touched partition may be in
-                    // flight when the layout fences below are
-                    // captured, and the publish needs the commit
-                    // guard, so settle first while it is free.
-                    if let Some(root) = self.root() {
-                        crate::bg_seal::wait_partitions_settled(root, &settle_targets);
-                        crate::bg_vacuum::wait_partitions_settled(root, &settle_targets);
-                    }
+                    // Targeted settle BEFORE every guard (#382 round
+                    // 8, same as the Manual arm): no bg publish for
+                    // a touched partition may be in flight when the
+                    // layout fences below are captured, and the
+                    // publish needs the commit guard, so settle
+                    // first holding nothing (cancellable); after
+                    // the guards, a non-blocking recheck drops
+                    // everything and settles again if a publish was
+                    // scheduled after the snapshot.
+                    let (_delete_guards, _gate, _barrier) = loop {
+                        if let Some(root) = self.root() {
+                            crate::bg_seal::wait_partitions_settled_cancellable(
+                                root,
+                                &settle_targets,
+                                &|| crate::sql::cancel::check_token(cancel),
+                            )?;
+                            crate::bg_vacuum::wait_partitions_settled_cancellable(
+                                root,
+                                &settle_targets,
+                                &|| crate::sql::cancel::check_token(cancel),
+                            )?;
+                        }
+                        let mut delete_guards = Vec::with_capacity(handles.len());
+                        for (_, h) in &handles {
+                            delete_guards.push(h.delete_guard(cancel)?);
+                        }
+                        let gate = rt.lock_write_gate();
+                        let barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| {
+                            crate::sql::cancel::check_token(cancel)
+                        })?;
+                        let inflight = self.root().is_some_and(|root| {
+                            crate::bg_seal::any_inflight(root, &settle_targets)
+                                || crate::bg_vacuum::any_inflight(root, &settle_targets)
+                        });
+                        if !inflight {
+                            break (delete_guards, gate, barrier);
+                        }
+                        drop(barrier);
+                        drop(gate);
+                        drop(delete_guards);
+                    };
                     let mut _commit_guards = Vec::with_capacity(handles.len());
                     for (_, h) in &handles {
-                        _commit_guards.push(h.commit_guard());
+                        _commit_guards.push(h.commit_guard_cancellable(cancel)?);
                     }
                     let (commit, rows) =
                         self.build_tx_dml_commit(&handles, tables, disk, dict_snapshot)?;

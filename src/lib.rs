@@ -70,9 +70,11 @@
 //! per-partition `.checksums` sidecars (F3): scans refuse with a
 //! corruption error instead of serving wrong bytes, and
 //! `VERIFY TABLE` / `admin verify-data` report it precisely.
+pub mod alloc_tune;
 mod attributes;
 pub mod auth_throttle;
 pub mod bg_compress;
+mod bg_latch;
 pub mod bg_seal;
 pub mod bg_vacuum;
 pub mod cluster;
