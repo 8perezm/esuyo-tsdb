@@ -1,0 +1,202 @@
+use super::*;
+
+impl crate::Engine {
+    // -----------------------------------------------------------------------
+    // Recovery: open txs after restart or promotion (§2.4 step 4)
+    // -----------------------------------------------------------------------
+
+    /// Log `TX_ABORT` for every open transaction, so this node and its
+    /// followers discard them. Only for a node that takes writes and
+    /// whose clients for those transactions are gone (restart,
+    /// promotion). The caller holds the replication write lock.
+    pub(crate) fn abort_open_txs(&self) -> Result<()> {
+        let mut open: Vec<u64> = self.tx_registry_lock().txs.keys().copied().collect();
+        open.sort_unstable();
+        for txid in open {
+            self.log_and_apply_locked(crate::repl::record::RecordKind::TxAbort { txid })?;
+        }
+        // Chunked DELETEs left open by a dead client/leader discard the
+        // same way: a logged DeleteAbort so followers drop staging too.
+        for txid in self.open_delete_ids_snapshot() {
+            self.log_and_apply_locked(crate::repl::record::RecordKind::DeleteAbort { txid })?;
+        }
+        if let Some(root) = self.root() {
+            partition::cleanup_tx_staging(root, &self.open_tx_ids())?;
+        }
+        Ok(())
+    }
+
+    fn open_tx_ids(&self) -> HashSet<u64> {
+        self.tx_registry_lock().txs.keys().copied().collect()
+    }
+
+    /// Startup scan, before replay (design §2.4 step 4): decode
+    /// (but do not apply) TX records above the persisted blocked
+    /// `applied_seq`, truncate still-open txs' in-place tails and
+    /// delete their staging so visible seeding cannot leak them,
+    /// then pin the blocked watermark at `applied_seq + 1` until
+    /// the state machine's re-apply rebuilds the registry.
+    /// Resolved-by-commit/abort txs are left entirely to SM
+    /// re-apply (chunk redo re-lands bytes positionally).
+    pub(crate) fn recover_open_txs_from_wal(&self) -> Result<()> {
+        let Some(state) = self.replication() else {
+            return Ok(());
+        };
+        let Some(wal) = state.wal() else {
+            return Ok(());
+        };
+        let from = state.applied_seq().saturating_add(1);
+        let last = wal.last_seq();
+        if from > last {
+            return Ok(());
+        }
+        // #213: the retained WAL may start above `from` when an
+        // older binary (or a Raft purge / snapshot base) compacted
+        // past the lazily-persisted `applied_seq`. `replay_wal`
+        // already adopts the retained head in exactly this shape
+        // (`first > applied + 1` -> `applied = first - 1`, because
+        // replay is positional/idempotent against the column
+        // files); refusing to open here stranded such a data dir
+        // forever even though every record below `first` had
+        // already landed on disk. Adopt the same head: scan from
+        // the first retained seq. Records still needed for
+        // open-tx cleanup cannot be below `first` under correct
+        // retention — the blocked-before clamp (earliest open tx
+        // seq) keeps the segment carrying every open tx's begin —
+        // and a torn mid-range hole still fails below on the
+        // visited-count check.
+        let scan_from = from.max(wal.first_seq());
+        if scan_from > from {
+            eprintln!(
+                "[repl] startup tx scan: WAL head truncated above persisted applied_seq {} \
+                 (first={}, last={last}); adopting retained head at seq {scan_from}",
+                from.saturating_sub(1),
+                wal.first_seq()
+            );
+        }
+        // txid → scan state (table, touched dates, in-place first-touch starts)
+        let mut open: HashMap<u64, WalScanOpenTx> = HashMap::new();
+        let mut saw_tx = false;
+        let replay_floor = state.replay_floor();
+        let mut visited: u64 = 0;
+        // Batched scan: `for_each_in_range` reads each WAL segment once
+        // instead of reopening it per record (`read_at`). The tail
+        // above the persisted applied watermark can be thousands of
+        // records after a hard stop, and the per-record open+seek+
+        // read dominated restart-to-listening on a loaded host (the
+        // same cost `scan_membership` was batched for). The visitor
+        // only folds scan state, so holding the WAL lock for the
+        // visit is safe; all file surgery below runs after the scan.
+        wal.for_each_in_range(scan_from, last, |record| {
+            visited += 1;
+            let mut kinds: Vec<&crate::repl::record::RecordKind> = Vec::new();
+            match &record.kind {
+                crate::repl::record::RecordKind::Batch { entries } => {
+                    kinds.extend(entries.iter());
+                }
+                other => kinds.push(other),
+            }
+            for kind in kinds {
+                // A table dropped or renamed away before the on-disk
+                // floor took its transactions' rows with it; the name
+                // may now be another table's.
+                if record.seq <= replay_floor {
+                    if let Some(name) = crate::repl::apply::removed_table_name(kind) {
+                        open.retain(|_, tx| tx.table != name);
+                    }
+                }
+                match kind {
+                    crate::repl::record::RecordKind::TxBegin { txid, table, .. } => {
+                        saw_tx = true;
+                        open.entry(*txid).or_insert_with(|| WalScanOpenTx {
+                            table: table.clone(),
+                            dates: Vec::new(),
+                            inplace: Vec::new(),
+                        });
+                    }
+                    crate::repl::record::RecordKind::TxChunk {
+                        txid, partitions, ..
+                    } => {
+                        saw_tx = true;
+                        if let Some(entry) = open.get_mut(txid) {
+                            for part in partitions {
+                                if !entry.dates.contains(&part.date) {
+                                    entry.dates.push(part.date);
+                                }
+                                if part.placement == TxPlacement::InPlace
+                                    && !entry.inplace.iter().any(|(d, _)| *d == part.date)
+                                {
+                                    entry.inplace.push((part.date, part.start_row));
+                                }
+                            }
+                        }
+                    }
+                    crate::repl::record::RecordKind::TxCommit { txid, .. }
+                    | crate::repl::record::RecordKind::TxAbort { txid } => {
+                        saw_tx = true;
+                        open.remove(txid);
+                    }
+                    // Chunked DELETEs need no file surgery (staging is
+                    // in-memory and invisible), but they pin the same
+                    // watermark: saw_tx stops durable-applied from
+                    // advancing until replay rebuilds their staging.
+                    crate::repl::record::RecordKind::DeleteBegin { txid, table, .. } => {
+                        saw_tx = true;
+                        open.entry(*txid).or_insert_with(|| WalScanOpenTx {
+                            table: table.clone(),
+                            dates: Vec::new(),
+                            inplace: Vec::new(),
+                        });
+                    }
+                    crate::repl::record::RecordKind::DeleteChunk { .. } => {
+                        saw_tx = true;
+                    }
+                    crate::repl::record::RecordKind::DeleteCommitMarker { txid, .. }
+                    | crate::repl::record::RecordKind::DeleteAbort { txid } => {
+                        saw_tx = true;
+                        open.remove(txid);
+                    }
+                    _ => {}
+                }
+            }
+        })?;
+        if visited != last - scan_from + 1 {
+            return Err(Error::LogGap(format!(
+                "raft startup tx scan missing seq {} (first={}, last={last})",
+                scan_from + visited,
+                wal.first_seq()
+            )));
+        }
+        for (txid, scan) in &open {
+            if let Ok(handle) = self.lookup_table(&scan.table) {
+                let _commit = handle.commit_guard();
+                for (date, start) in &scan.inplace {
+                    if !handle.is_in_memory() {
+                        // Startup tx scan (#414 boot-shaped): runs
+                        // at engine open before this incarnation
+                        // serves readers; the visible map may have
+                        // seeded from physical lengths including
+                        // the open tx's tail, so cutting to the
+                        // tx start goes through the boot variant.
+                        handle.truncate_partition_date_at_boot(*date, *start)?;
+                    }
+                }
+                for date in &scan.dates {
+                    self.delete_staging_files_for(&handle, *txid, *date);
+                }
+            } else {
+                self.tx_delete_staging_anywhere(*txid);
+            }
+        }
+        if saw_tx {
+            // Pin: nothing may advance applied_seq until SM
+            // re-apply rebuilds the registry and recomputes the
+            // watermark from live open txs.
+            state.set_blocked_before(state.applied_seq().saturating_add(1));
+        }
+        if let Some(root) = self.root() {
+            partition::cleanup_tx_staging(root, &HashSet::new())?;
+        }
+        Ok(())
+    }
+}
