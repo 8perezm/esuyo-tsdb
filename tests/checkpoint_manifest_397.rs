@@ -648,6 +648,13 @@ fn update_replay_after_baking_publish_and_floor_rewind_474() {
         engine
             .execute("UPDATE t SET px = px + 1000.0 WHERE rid >= 200 AND rid <= 299")
             .expect("update");
+        // Second, disjoint UPDATE batch before the publish: the
+        // vacuum fence names only the LAST update txid, so replay
+        // of the FIRST batch must still be recognized (its values
+        // are disjoint and provably in the baked body).
+        engine
+            .execute("UPDATE t SET px = px + 2000.0 WHERE rid >= 300 AND rid <= 399")
+            .expect("update 2 disjoint");
         assert!(
             root.join("2026.12.11/t/.updated").exists(),
             "{label}: live UPDATE overlay expected before the publish"
