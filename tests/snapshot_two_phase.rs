@@ -79,6 +79,14 @@ fn text_rows(engine: &Engine, sql: &str) -> Vec<Vec<Option<String>>> {
     }
 }
 
+/// Wait for all bg seal/vacuum/compress publishes under `root` to
+/// land, so a comparison reads settled durable state (#477).
+fn settle_engine(root: &Path) {
+    esuyo_tsdb::bg_vacuum::wait_all_settled(root);
+    esuyo_tsdb::bg_compress::wait_all_settled(root);
+    esuyo_tsdb::bg_seal::wait_all_settled(root);
+}
+
 fn count(engine: &Engine, table: &str) -> i64 {
     match engine
         .execute(&format!("SELECT COUNT(*) FROM {table}"))
@@ -187,9 +195,72 @@ fn assert_install_prefix_then_tail(
         manifest.seq,
         &base.join(format!("{label}-oracle")),
     );
+    // Durable-state comparison (#477): settle bg seal/vacuum/compress
+    // publishes on both engines before reading. A record's apply only
+    // SCHEDULES its bg publish; reading while that publish flips the
+    // generation can observe a transient mix (wrong rows or a missing
+    // column file) even though the settled durable state converges —
+    // leader statements wait their own publishes, replay applies do
+    // not. The invariant under test is settled-state equality.
+    settle_engine(&base.join(format!("{label}-oracle")));
+    settle_engine(&base.join(format!("{label}-follower")));
     assert_t_same(&follower, &oracle, &format!("{label} at snapshot seq"));
     drop(oracle);
     replay_range(&follower, leader_state, manifest.seq + 1, final_seq);
+    settle_engine(&base.join(format!("{label}-follower")));
+    if t_rows(&follower) != t_rows(leader) {
+        // Divergence dump (#477): the cut point plus the tail record
+        // kinds identify which replayed record garbles the tree.
+        let wal = leader_state.wal().expect("leader wal");
+        let mut kinds = Vec::new();
+        for seq in 1..=final_seq {
+            match wal.read_at(seq) {
+                Ok(Some(rec)) => kinds.push(
+                    format!("{seq}:{:?}", rec.kind)
+                        .chars()
+                        .take(60)
+                        .collect::<String>(),
+                ),
+                Ok(None) => kinds.push(format!("{seq}:<none>")),
+                Err(e) => kinds.push(format!("{seq}:<err {e}>")),
+            }
+        }
+        let mut qty_files = Vec::new();
+        for (who, root) in [
+            ("follower", base.join(format!("{label}-follower"))),
+            (
+                "leader",
+                leader.root().unwrap_or(Path::new("?")).to_path_buf(),
+            ),
+        ] {
+            fn visit(dir: &Path, who: &str, out: &mut Vec<String>) {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            visit(&p, who, out);
+                        } else if p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().starts_with("qty"))
+                            .unwrap_or(false)
+                        {
+                            out.push(format!(
+                                "{who}:{} len={}",
+                                p.display(),
+                                std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0)
+                            ));
+                        }
+                    }
+                }
+            }
+            visit(&root, who, &mut qty_files);
+        }
+        panic!(
+            "DIVERGE477 label={label} manifest_seq={} term={} visible={:?} open_tx={:?} final_seq={} follower_applied={} leader_applied={}\nWAL:\n{}\nQTYFILES:\n{}",
+            manifest.seq, manifest.term, manifest.visible, manifest.open_tx, final_seq,
+            fstate.applied_seq(), leader_state.applied_seq(), kinds.join("\n"), qty_files.join("\n")
+        );
+    }
     assert_t_same(&follower, leader, &format!("{label} after WAL catch-up"));
 }
 
@@ -717,6 +788,41 @@ fn snapshot_raced_with<F: FnOnce() + Send + 'static>(
     let snapper = thread::spawn(move || create_snapshot(&eng, &st, &dir).expect("raced snapshot"));
     ops();
     snapper.join().expect("snapshot thread")
+}
+
+#[test]
+fn plain_wal_replay_converges_after_settle() {
+    // #477 regression: same leader ops, NO snapshot. Fresh follower
+    // replays the whole WAL; settled durable state must equal the
+    // leader exactly. (An immediate pre-settle read can observe a
+    // transient mix while the follower's bg vacuum/compress publish
+    // flips the generation — tracked separately from this test.)
+    let base = tempfile::tempdir().expect("tempdir");
+    let (leader, lstate) = repl_engine(
+        &base.path().join("leader"),
+        ReplMode::Manual,
+        Role::Leader,
+        "lead",
+    );
+    seed_t(&leader, 4000, 500);
+    ok(&leader, "UPDATE t SET px = px + 1000 WHERE qty < 200");
+    ok(&leader, "DELETE FROM t WHERE qty < 400");
+    ok(&leader, "VACUUM TABLE t FOR DATE '2026-12-11'");
+    ok(&leader, "COMPRESS TABLE t FOR DATE '2026-12-11'");
+    let final_seq = lstate.applied_seq();
+    let leader_rows = t_rows(&leader);
+    for iter in 0..10 {
+        let froot = base.path().join(format!("follower-{iter}"));
+        let (follower, _fs) =
+            repl_engine(&froot, ReplMode::Manual, Role::Replica, &format!("f{iter}"));
+        replay_range(&follower, &lstate, 1, final_seq);
+        settle_engine(&froot);
+        let settled = t_rows(&follower);
+        assert_eq!(
+            settled, leader_rows,
+            "replay iter {iter}: settled mismatch final_seq={final_seq}"
+        );
+    }
 }
 
 #[test]

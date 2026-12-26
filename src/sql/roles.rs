@@ -1756,6 +1756,7 @@ pub(crate) fn b64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Constant-time byte equality.
+#[cfg(feature = "server")]
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     crate::rng::constant_time_eq(a, b)
 }

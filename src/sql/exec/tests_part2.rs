@@ -1,0 +1,2506 @@
+#[test]
+fn delete_basic_predicate_counts_and_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let scan: Vec<i64>;
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 10.0, 1), ('2026-12-11 10:00:01', 'A', 20.0, 2), \
+                 ('2026-12-11 10:00:02', 'B', 30.0, 3), ('2026-12-11 10:00:03', 'B', 40.0, 4), \
+                 ('2026-12-11 10:00:04', 'B', 50.0, 5), ('2026-12-11 10:00:05', 'B', 60.0, 6)",
+        );
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px >= 30.0 AND px < 50.0"),
+            2,
+            "tag counts only newly deleted rows"
+        );
+        scan = tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts");
+        assert_eq!(scan, vec![10, 20, 50, 60]);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT count(*) FROM t"),
+            vec![4],
+            "count(*) is live, not physical"
+        );
+        // Re-running deletes nothing new (idempotent retry, §2.2).
+        assert_eq!(
+            del_tag(&engine, "DELETE FROM t WHERE px >= 30.0 AND px < 50.0"),
+            0
+        );
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        scan,
+        "deleted rows stay deleted across restart"
+    );
+}
+
+#[test]
+fn delete_fused_predicate_matches_tri_semantics_including_nulls() {
+    // A single comparison takes the fused `FusedPred` path in both
+    // the DELETE scan (`where_mask_pred`) and the SELECT aggregate
+    // kernel (§19 scan budget). Verify the reused path keeps exactly
+    // the rows `eval_tri == 1` would: NULL/NaN rows never match, a
+    // symbol predicate matches, successor bitmaps subtract already
+    // deleted rows, and a repeat DELETE is a no-op (§2.2).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', NULL), \
+                 ('2026-12-11 10:00:01', 'A', 10.0), \
+                 ('2026-12-11 10:00:02', 'B', 20.0), \
+                 ('2026-12-11 10:00:03', 'B', 30.0), \
+                 ('2026-12-11 10:00:04', 'C', 40.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE sym = 'C'"), 1);
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 2);
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 20.0"), 0);
+        assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t WHERE px < 20.0"),
+            vec![10]
+        );
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![2]);
+}
+
+#[test]
+fn delete_chunk_pred_bytes_matches_row_model_all_variants() {
+    // The DELETE scan packs a fused predicate's keep set into raw
+    // bitmap bytes one row at a time. The typed-kernel integration
+    // added the narrow/numeric `FusedPred` variants; pin every
+    // variant (and NULL sentinels) against `FusedPred::test` at
+    // word and partial-word boundaries. A missing arm used to drop
+    // matching rows silently (and made the crate fail to compile).
+    fn check(mask: &MaskPred<'_>, len: usize, what: &str) {
+        let bytes = delete_chunk_pred_bytes(mask, len);
+        assert_eq!(bytes.len(), len.div_ceil(8), "{what} len {len}");
+        for i in 0..len {
+            let got = (bytes[i / 8] >> (i % 8)) & 1 == 1;
+            assert_eq!(got, mask.test(i), "{what} len {len} row {i}");
+        }
+        if !len.is_multiple_of(8) {
+            assert_eq!(
+                bytes.last().copied().unwrap_or(0) >> (len % 8),
+                0,
+                "{what} len {len} trailing bits must be zero"
+            );
+        }
+    }
+    const CAP: usize = 300;
+    let f64s: Vec<f64> = (0..CAP)
+        .map(|i| {
+            if i % 11 == 0 {
+                f64::NAN
+            } else {
+                (i % 50) as f64
+            }
+        })
+        .collect();
+    let i64s: Vec<i64> = (0..CAP)
+        .map(|i| {
+            if i % 13 == 0 {
+                LONG_NULL
+            } else {
+                (i as i64 % 100) - 20
+            }
+        })
+        .collect();
+    let i16s: Vec<i16> = (0..CAP)
+        .map(|i| {
+            if i % 17 == 0 {
+                SHORT_NULL
+            } else {
+                (i % 60) as i16 - 30
+            }
+        })
+        .collect();
+    let i32s: Vec<i32> = (0..CAP)
+        .map(|i| {
+            if i % 19 == 0 {
+                INT_NULL
+            } else {
+                (i as i32 * 7 % 1000) - 500
+            }
+        })
+        .collect();
+    let num8: Vec<i64> = (0..CAP)
+        .map(|i| {
+            if i % 23 == 0 {
+                NUMERIC8_NULL
+            } else {
+                (i as i64 * 13 % 3000) - 1000
+            }
+        })
+        .collect();
+    let bools: Vec<u8> = (0..CAP).map(|i| (i % 2) as u8).collect();
+    let syms: Vec<u32> = (0..CAP)
+        .map(|i| {
+            if i % 29 == 0 {
+                SYMBOL_NULL
+            } else {
+                (i % 3) as u32
+            }
+        })
+        .collect();
+    let preds: Vec<(&str, MaskPred<'_>)> = vec![
+        (
+            "f64 lt",
+            MaskPred::Pred(FusedPred::CmpF64(&f64s, Some(20.0), BinaryOp::Lt)),
+        ),
+        (
+            "f64 null const",
+            MaskPred::Pred(FusedPred::CmpF64(&f64s, None, BinaryOp::Eq)),
+        ),
+        (
+            "i64 gte",
+            MaskPred::Pred(FusedPred::CmpI64(&i64s, Some(10), BinaryOp::GtEq)),
+        ),
+        (
+            "i16 lt",
+            MaskPred::Pred(FusedPred::CmpI16(&i16s, Some(-5), BinaryOp::Lt)),
+        ),
+        (
+            "i16 null const",
+            MaskPred::Pred(FusedPred::CmpI16(&i16s, None, BinaryOp::GtEq)),
+        ),
+        (
+            "i32 gt",
+            MaskPred::Pred(FusedPred::CmpI32(&i32s, Some(100), BinaryOp::Gt)),
+        ),
+        (
+            "num8 lt",
+            MaskPred::Pred(FusedPred::CmpNum8(&num8, Some(0), BinaryOp::Lt)),
+        ),
+        (
+            "num8 null const",
+            MaskPred::Pred(FusedPred::CmpNum8(&num8, None, BinaryOp::Eq)),
+        ),
+        (
+            "bool eq",
+            MaskPred::Pred(FusedPred::CmpBool(&bools, Some(true), BinaryOp::Eq)),
+        ),
+        (
+            "sym eq",
+            MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), false)),
+        ),
+        (
+            "sym not eq",
+            MaskPred::Pred(FusedPred::SymCmp(&syms, SymConst::Known(1), true)),
+        ),
+    ];
+    for len in [
+        0usize, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 130, 255, 256, 257, 299,
+    ] {
+        for (name, mask) in &preds {
+            check(mask, len, name);
+        }
+    }
+    // Compound predicates (OR / NOT / IS NULL) materialise a Tri
+    // mask; the no-predicate case is `All`. Both must pack exactly
+    // to their per-row model at the same boundaries.
+    let tri: Vec<i8> = (0..CAP)
+        .map(|i| {
+            if i % 5 == 0 {
+                1
+            } else if i % 5 == 1 {
+                -1
+            } else {
+                0
+            }
+        })
+        .collect();
+    for len in [0usize, 1, 8, 64, 65, 129, 257] {
+        check(&MaskPred::Tri(tri[..len].to_vec()), len, "tri");
+        check(&MaskPred::All, len, "all");
+    }
+}
+
+#[test]
+fn delete_scan_narrow_numeric_and_compound_predicates_match_model() {
+    // End-to-end: DELETE predicates over narrow/numeric columns
+    // take the newly-added fused pack arms; OR / NOT / IS NULL
+    // take the Tri path. Compare each statement's newly-deleted
+    // count and the surviving id set against a plain Rust model.
+    // N crosses the 64/128/192/256-row word boundaries and ends
+    // on a partial word (rows 256..260).
+    #[derive(Clone)]
+    struct Row {
+        id: i64,
+        s: Option<i32>,
+        iv: Option<i32>,
+        amt_cents: Option<i64>,
+    }
+    type Case<'a> = (&'a str, fn(&Row) -> bool);
+    const N: usize = 260;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = crate::Engine::open(&root).expect("open");
+    tomb_ok(
+        &engine,
+        "CREATE TABLE m (ts TIMESTAMP, id INTEGER, s SMALLINT, iv INTEGER, \
+             amt NUMERIC(10,2))",
+    );
+    let mut values = String::new();
+    for i in 0..N {
+        let sec = i * 13;
+        let s = if i % 17 == 0 {
+            "NULL".to_string()
+        } else {
+            ((i % 60) as i64 - 30).to_string()
+        };
+        let iv = if i % 19 == 0 {
+            "NULL".to_string()
+        } else {
+            (i as i64 * 7 % 1000 - 500).to_string()
+        };
+        let cents = (i as i64 * 13 % 3000) - 1000;
+        let amt = format!(
+            "{}{}.{:02}",
+            if cents < 0 { "-" } else { "" },
+            cents.abs() / 100,
+            cents.abs() % 100
+        );
+        values.push_str(&format!(
+            "('2026-12-11 {:02}:{:02}:{:02}', {}, {}, {}, {}),",
+            sec / 3600,
+            (sec / 60) % 60,
+            sec % 60,
+            i,
+            s,
+            iv,
+            amt
+        ));
+    }
+    values.pop();
+    tomb_ok(&engine, &format!("INSERT INTO m VALUES {values}"));
+
+    let mut live: Vec<Row> = (0..N)
+        .map(|i| Row {
+            id: i as i64,
+            s: if i % 17 == 0 {
+                None
+            } else {
+                Some((i % 60) as i32 - 30)
+            },
+            iv: if i % 19 == 0 {
+                None
+            } else {
+                Some((i as i32 * 7 % 1000) - 500)
+            },
+            amt_cents: Some((i as i64 * 13 % 3000) - 1000),
+        })
+        .collect();
+
+    let cases: Vec<Case<'_>> = vec![
+        ("DELETE FROM m WHERE s < -5", |r| {
+            r.s.is_some_and(|v| v < -5)
+        }),
+        ("DELETE FROM m WHERE iv >= 100", |r| {
+            r.iv.is_some_and(|v| v >= 100)
+        }),
+        ("DELETE FROM m WHERE amt > 10.00", |r| {
+            r.amt_cents.is_some_and(|v| v > 1000)
+        }),
+        ("DELETE FROM m WHERE s < 0 OR iv >= 200", |r| {
+            r.s.is_some_and(|v| v < 0) || r.iv.is_some_and(|v| v >= 200)
+        }),
+        ("DELETE FROM m WHERE NOT (iv = 0)", |r| {
+            r.iv.is_some_and(|v| v != 0)
+        }),
+        ("DELETE FROM m WHERE iv IS NULL", |r| r.iv.is_none()),
+    ];
+    for (sql, pred) in cases {
+        let expected = live.iter().filter(|r| pred(r)).count() as u64;
+        assert_eq!(del_tag(&engine, sql), expected, "DELETE count for {sql}");
+        live.retain(|r| !pred(r));
+        let ids: Vec<i64> = tomb_scan_nums(&engine, "SELECT id FROM m ORDER BY id");
+        let expected_ids: Vec<i64> = live.iter().map(|r| r.id).collect();
+        assert_eq!(ids, expected_ids, "survivors after {sql}");
+    }
+}
+
+#[test]
+fn delete_scan_uuid_predicate_matches_model() {
+    // UUID has no fused predicate, so a DELETE on a UUID column
+    // takes the materialised Tri path; it must still honour the
+    // NULL sentinel and word boundaries against a simple model.
+    const A: &str = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
+    const B: &str = "00000000-0000-0000-0000-000000000002";
+    const C: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+    const N: usize = 130; // crosses the 64/128-row words + partial tail
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = crate::Engine::open(&root).expect("open");
+    tomb_ok(&engine, "CREATE TABLE u (ts TIMESTAMP, id INTEGER, k UUID)");
+    let mut values = String::new();
+    for i in 0..N {
+        let sec = i * 11;
+        let k = match i % 4 {
+            0 => format!("'{A}'"),
+            1 => format!("'{B}'"),
+            2 => "NULL".to_string(),
+            _ => format!("'{C}'"),
+        };
+        values.push_str(&format!(
+            "('2026-12-11 {:02}:{:02}:{:02}', {}, {k}),",
+            sec / 3600,
+            (sec / 60) % 60,
+            sec % 60,
+            i
+        ));
+    }
+    values.pop();
+    tomb_ok(&engine, &format!("INSERT INTO u VALUES {values}"));
+
+    let expected = (0..N).filter(|&i| i % 4 == 0).count() as u64;
+    assert_eq!(
+        del_tag(&engine, &format!("DELETE FROM u WHERE k = '{A}'")),
+        expected
+    );
+    let mut live: Vec<i64> = (0..N).filter(|&i| i % 4 != 0).map(|i| i as i64).collect();
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+        live
+    );
+
+    let expected_null = live.iter().filter(|&&id| id as usize % 4 == 2).count() as u64;
+    assert_eq!(
+        del_tag(&engine, "DELETE FROM u WHERE k IS NULL"),
+        expected_null
+    );
+    live.retain(|&id| id as usize % 4 != 2);
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT id FROM u ORDER BY id"),
+        live
+    );
+}
+
+#[test]
+fn delete_whole_table_then_append_and_redelete() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-12 10:00:00', 3.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t"), 3);
+        assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+        for date in ["2026.12.11", "2026.12.12"] {
+            let ptr = del_pointer(&root, date, "t").expect("whole-mode pointer");
+            assert_eq!(ptr.bitmap_len, 0, "whole mode writes no bitmap ({date})");
+            assert_eq!(ptr.deleted_count, ptr.snapshot_end);
+        }
+        // Rows appended after the statement sit above the
+        // tombstone ceiling and are live (§5.5).
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 11:00:00', 999.0)",
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![999]
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t"), 1, "re-run catches it");
+        assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert!(tomb_text(&engine, "SELECT px FROM t").is_empty());
+}
+
+#[test]
+fn delete_ts_range_whole_proof_and_disqualifiers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 08:00:00', 1.0), \
+                 ('2026-12-11 09:00:00', 2.0), ('2026-12-11 10:00:00', 3.0), \
+                 ('2026-12-12 08:00:00', 4.0), ('2026-12-12 09:00:00', 5.0)",
+        );
+        // Full-day ts coverage proves day 11 whole; day 12 pruned.
+        assert_eq!(
+            del_tag(
+                &engine,
+                "DELETE FROM t WHERE ts >= '2026-12-11 00:00:00' \
+                     AND ts < '2026-12-12 00:00:00'"
+            ),
+            3
+        );
+        let day11 = del_pointer(&root, "2026.12.11", "t").expect("day11 pointer");
+        assert_eq!(day11.bitmap_len, 0, "day 11 deleted in whole mode");
+        assert!(
+            del_pointer(&root, "2026.12.12", "t").is_none(),
+            "day 12 untouched"
+        );
+        // A non-ts conjunct disqualifies the proof: scan path.
+        assert_eq!(
+            del_tag(
+                &engine,
+                "DELETE FROM t WHERE ts >= '2026-12-12 00:00:00' \
+                     AND ts < '2026-12-13 00:00:00' AND px > 4.0"
+            ),
+            1
+        );
+        let day12 = del_pointer(&root, "2026.12.12", "t").expect("day12 pointer");
+        assert!(day12.bitmap_len > 0, "disqualified proof scans (bitmap)");
+        // A half-day range does not cover the partition: scans too.
+        tomb_ok(&engine, "INSERT INTO t VALUES ('2026-12-12 13:00:00', 6.0)");
+        assert_eq!(
+            del_tag(
+                &engine,
+                "DELETE FROM t WHERE ts >= '2026-12-12 12:00:00' \
+                     AND ts < '2026-12-13 00:00:00'"
+            ),
+            1
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![4]
+        );
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        vec![4]
+    );
+}
+
+#[test]
+fn delete_successive_or_merge_and_counts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        let mut values = String::new();
+        for i in 0..10 {
+            if i > 0 {
+                values.push_str(", ");
+            }
+            values.push_str(&format!("('2026-12-11 10:00:{i:02}', {i}.0)"));
+        }
+        tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px < 5.0"), 5);
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 11:00:00', 1.0), \
+                 ('2026-12-11 11:00:01', 2.0)",
+        );
+        // Only the two post-snapshot rows are newly deleted.
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px < 5.0"), 2);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![5, 6, 7, 8, 9]
+        );
+        let ptr = del_pointer(&root, "2026.12.11", "t").expect("pointer");
+        assert_eq!(ptr.snapshot_end, 12);
+        assert_eq!(ptr.deleted_count, 7, "successor OR-merges both deletes");
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        vec![5, 6, 7, 8, 9]
+    );
+}
+
+#[test]
+fn delete_zero_writes_no_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.0), \
+                 ('2026-12-11 10:00:01', 'A', 2.0), ('2026-12-11 10:00:02', 'A', 3.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px > 1000.0"), 0);
+        // Unknown symbol prunes everything (§5.2) — also DELETE 0.
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE sym = 'ZZZZ'"), 0);
+        let files = del_part_files(&root, "2026.12.11", "t");
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.starts_with(".del-") || f == ".deleted"),
+            "DELETE 0 must write no files, found {files:?}"
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![1, 2, 3]
+        );
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        vec![1, 2, 3]
+    );
+}
+
+#[test]
+fn delete_inserted_during_scan_survives() {
+    let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(
+        &engine,
+        "CREATE TABLE pause_survive_t (ts TIMESTAMP, px DOUBLE)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO pause_survive_t VALUES ('2026-12-11 10:00:00', 10.0), \
+             ('2026-12-11 10:00:01', 20.0), ('2026-12-11 10:00:02', 30.0)",
+    );
+    super::arm_delete_pause_for("pause_survive_t");
+    let worker_engine = engine.clone();
+    let worker = std::thread::spawn(move || {
+        worker_engine.execute_with_cancel(
+            "DELETE FROM pause_survive_t WHERE px >= 20.0",
+            Arc::new(CancelToken::new()),
+        )
+    });
+    del_wait_pause_reached();
+    // INSERTs keep flowing while the scan is paused (§11/D4),
+    // and the new row matches the predicate — it must survive
+    // because it landed after the statement snapshot (§2.2).
+    tomb_ok(
+        &engine,
+        "INSERT INTO pause_survive_t VALUES ('2026-12-11 10:00:03', 25.0)",
+    );
+    super::release_delete_pause();
+    let res = worker.join().expect("delete worker");
+    match res {
+        Ok(crate::QueryResult::Command { tag, rows_affected }) => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(
+                rows_affected, 2,
+                "px 20 and 30 only; px 25 is post-snapshot"
+            );
+        }
+        other => panic!("delete failed: {other:?}"),
+    }
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM pause_survive_t ORDER BY ts"),
+        vec![10, 25]
+    );
+    drop(engine);
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM pause_survive_t ORDER BY ts"),
+        vec![10, 25]
+    );
+}
+
+/// Regression: standalone DELETE rebuilt the PRIMARY KEY index in
+/// the LogicalPlan caller after the delete lock had been released.
+/// A keyed INSERT that slipped into that gap could append and index
+/// its key before the rebuild scan's stale snapshot replaced the
+/// index, losing the key and allowing a later duplicate INSERT.
+/// The rebuild must run while the delete lock is still held.
+#[test]
+fn delete_pk_index_rebuilds_under_delete_lock() {
+    let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engines: [(&str, Arc<crate::Engine>); 2] = [
+        ("mem", Arc::new(crate::Engine::in_memory())),
+        (
+            "disk",
+            Arc::new(crate::Engine::open(dir.path()).expect("open disk engine")),
+        ),
+    ];
+    for (label, engine) in engines {
+        tomb_ok(
+            &engine,
+            "CREATE TABLE pk_rebuild_t (ts TIMESTAMP, sym SYMBOL, k LONG, v LONG, \
+                 PRIMARY KEY (k)) CLUSTER BY (sym)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO pk_rebuild_t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1, 10), \
+                 ('2026-12-11 10:00:01', 'B', 2, 20)",
+        );
+        super::arm_delete_pk_pause_for("pk_rebuild_t");
+        let del_engine = engine.clone();
+        let del =
+            std::thread::spawn(move || del_engine.execute("DELETE FROM pk_rebuild_t WHERE k = 1"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !super::delete_pk_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label}: DELETE never reached the pre-rebuild pause"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ins_engine = engine.clone();
+        let ins = std::thread::spawn(move || {
+            let r = ins_engine
+                .execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:02', 'C', 3, 30)");
+            let _ = tx.send(());
+            r
+        });
+        let blocked = rx.recv_timeout(Duration::from_millis(300)).is_err();
+        super::release_delete_pk_pause();
+        del.join().expect("delete thread").expect("DELETE succeeds");
+        rx.recv_timeout(Duration::from_secs(15))
+            .expect("INSERT hung behind DELETE");
+        ins.join()
+            .expect("insert thread")
+            .expect("INSERT succeeds once DELETE releases");
+        assert!(
+            blocked,
+            "{label}: keyed INSERT must wait while DELETE holds the delete lock \
+                 across its PK-index rebuild"
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+            vec![2, 3]
+        );
+
+        // The concurrent insert's key must be in the rebuilt index:
+        // a duplicate is rejected.
+        let dup =
+            engine.execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:03', 'C', 3, 31)");
+        assert!(
+            dup.is_err(),
+            "{label}: PRIMARY KEY index lost the concurrent insert key: {dup:?}"
+        );
+        // The deleted key must have been removed from the index:
+        // re-inserting it succeeds and a second copy is rejected.
+        tomb_ok(
+            &engine,
+            "INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:04', 'A', 1, 11)",
+        );
+        let dup1 =
+            engine.execute("INSERT INTO pk_rebuild_t VALUES ('2026-12-11 10:00:05', 'A', 1, 12)");
+        assert!(
+            dup1.is_err(),
+            "{label}: reinserted key must be present in the rebuilt index: {dup1:?}"
+        );
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT k FROM pk_rebuild_t ORDER BY k"),
+            vec![1, 2, 3]
+        );
+    }
+}
+
+#[test]
+fn delete_cancel_mid_scan_deletes_zero() {
+    let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(
+        &engine,
+        "CREATE TABLE pause_cancel_t (ts TIMESTAMP, px DOUBLE)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO pause_cancel_t VALUES ('2026-12-11 10:00:00', 10.0), \
+             ('2026-12-11 10:00:01', 20.0), ('2026-12-11 10:00:02', 30.0)",
+    );
+    super::arm_delete_pause_for("pause_cancel_t");
+    let token = Arc::new(CancelToken::new());
+    let worker_engine = engine.clone();
+    let worker_token = token.clone();
+    let worker = std::thread::spawn(move || {
+        worker_engine.execute_with_cancel("DELETE FROM pause_cancel_t", worker_token)
+    });
+    del_wait_pause_reached();
+    token.cancel();
+    let res = worker.join().expect("delete worker");
+    assert!(
+        matches!(res, Err(Error::Cancelled(_))),
+        "cancel mid-scan must error Cancelled, got {res:?}"
+    );
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM pause_cancel_t ORDER BY ts"),
+        vec![10, 20, 30],
+        "cancel before the marker deletes zero rows (§2.5)"
+    );
+    let files = del_part_files(&root, "2026.12.11", "pause_cancel_t");
+    assert!(
+        !files
+            .iter()
+            .any(|f| f.starts_with(".del-") || f == ".deleted"),
+        "cancelled DELETE leaves no files, found {files:?}"
+    );
+    drop(engine);
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM pause_cancel_t ORDER BY ts"),
+        vec![10, 20, 30]
+    );
+}
+
+#[test]
+fn delete_closed_partition_allowed_append_still_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let date = crate::types::Date::new(2026, 12, 11).expect("date");
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-11 10:00:02', 3.0)",
+        );
+        engine.close_partition("t", date).expect("close");
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+            vec![1, 3]
+        );
+        let err = engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 4.0)")
+            .expect_err("append to closed partition must fail");
+        assert!(
+            matches!(err, Error::PartitionClosed(_)),
+            "expected PartitionClosed, got {err:?}"
+        );
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        vec![1, 3]
+    );
+    let err = engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:03', 4.0)")
+        .expect_err("closed stays closed after restart");
+    assert!(matches!(err, Error::PartitionClosed(_)), "got {err:?}");
+}
+
+#[test]
+fn delete_then_seal_vacuums_and_reseal_filters() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'B', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0), ('2026-12-11 10:00:03', 'B', 4.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 3.0"), 2);
+        tomb_ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+            vec![1, 2],
+            "seal filters tombstones (§9.1); no resurrection"
+        );
+        assert!(
+            del_pointer(&root, "2026.12.11", "t").is_none(),
+            "seal GCs the now-inert pointer"
+        );
+        // Delete on the sealed layout, then seal again: the
+        // already-sealed fast path must not skip the filter.
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 1.0"), 1);
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+            vec![2]
+        );
+        tomb_ok(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+            vec![2]
+        );
+        assert!(del_pointer(&root, "2026.12.11", "t").is_none());
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+        vec![2]
+    );
+}
+
+#[test]
+fn delete_auto_seal_defers_during_scan_then_filters() {
+    // #453: the tail waits on the single bg-seal worker
+    // (`wait_all` below); take the hook-serialization lock first
+    // (no test takes DELETE_PAUSE_SERIAL then serial366_lock, so
+    // this order cannot deadlock) so no foreign pause/hold park
+    // can starve that wait past its timeout.
+    let _hook_serial = crate::bg_seal::serial366_lock();
+    let _serial = crate::lock(&DELETE_PAUSE_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(
+        &engine,
+        "CREATE TABLE pause_autoseal_t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO pause_autoseal_t VALUES \
+             ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'A', 2.0), \
+             ('2026-12-11 10:00:02', 'A', 3.0)",
+    );
+    super::arm_delete_pause_for("pause_autoseal_t");
+    let worker_engine = engine.clone();
+    let worker = std::thread::spawn(move || {
+        worker_engine.execute_with_cancel(
+            "DELETE FROM pause_autoseal_t WHERE px >= 2.0",
+            Arc::new(CancelToken::new()),
+        )
+    });
+    del_wait_pause_reached();
+    // A newer-dated INSERT would normally auto-seal day 11;
+    // the open DELETE defers it (§12) and the INSERT flows.
+    tomb_ok(
+        &engine,
+        "INSERT INTO pause_autoseal_t VALUES ('2026-12-12 10:00:00', 'A', 9.0)",
+    );
+    let day_files = del_part_files(&root, "2026.12.11", "pause_autoseal_t");
+    eprintln!("EXP453 delete_auto_seal defer check N=1");
+    assert!(
+        !day_files.iter().any(|f| f.contains("parted")),
+        "auto-seal deferred while DELETE open, found {day_files:?}"
+    );
+    super::release_delete_pause();
+    let res = worker.join().expect("delete worker");
+    match res {
+        Ok(crate::QueryResult::Command { rows_affected, .. }) => {
+            assert_eq!(rows_affected, 2, "deferred DELETE still commits its rows")
+        }
+        other => panic!("delete failed: {other:?}"),
+    }
+    assert!(
+        del_pointer(&root, "2026.12.11", "pause_autoseal_t").is_some(),
+        "committed, unsealed"
+    );
+    // Next date roll auto-seals day 11 — now filtering tombstones.
+    tomb_ok(
+        &engine,
+        "INSERT INTO pause_autoseal_t VALUES ('2026-12-13 10:00:00', 'A', 10.0)",
+    );
+    // Auto-seal builds in the background; join before asserting the
+    // vacuum completed and the tombstone pointer was GC'd.
+    crate::bg_seal::wait_all(&root, std::time::Duration::from_secs(10));
+    assert!(
+        del_pointer(&root, "2026.12.11", "pause_autoseal_t").is_none(),
+        "auto-seal vacuumed day 11 and GC'd the pointer"
+    );
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM pause_autoseal_t ORDER BY ts"),
+        vec![1, 9, 10]
+    );
+    drop(engine);
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM pause_autoseal_t ORDER BY ts"),
+        vec![1, 9, 10]
+    );
+}
+
+#[test]
+fn delete_then_clustered_close_filters() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let date = crate::types::Date::new(2026, 12, 11).expect("date");
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'B', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0), ('2026-12-11 10:00:03', 'B', 4.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px >= 3.0"), 2);
+        // Clustered close seals first (§13.3): vacuum-on-close
+        // is the §9.1 survivor-filtering seal.
+        engine.close_partition("t", date).expect("close");
+        assert_eq!(
+            tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+            vec![1, 2]
+        );
+        assert!(del_pointer(&root, "2026.12.11", "t").is_none());
+        let err = engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:04', 'A', 5.0)")
+            .expect_err("closed partition refuses appends");
+        assert!(matches!(err, Error::PartitionClosed(_)), "got {err:?}");
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY px"),
+        vec![1, 2]
+    );
+}
+
+#[test]
+fn delete_then_alter_carries_tombstones() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    {
+        let engine = crate::Engine::open(&root).expect("open");
+        tomb_ok(
+            &engine,
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        );
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'A', 1.0), ('2026-12-11 10:00:01', 'B', 2.0), \
+                 ('2026-12-11 10:00:02', 'A', 3.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+        // DELETE §22.2: ALTER/REPAIR carry the committed tombstone
+        // into the rewritten generation instead of refusing.
+        for sql in [
+            "ALTER TABLE t ADD COLUMN extra LONG DEFAULT 7",
+            "ALTER TABLE t REPAIR PARTITIONS",
+        ] {
+            tomb_ok(&engine, sql);
+            assert_eq!(
+                tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+                vec![1, 3],
+                "{sql:?} resurrected a deleted row"
+            );
+        }
+        // The new column is present for the surviving rows.
+        match engine.execute("SELECT extra FROM t ORDER BY ts") {
+            Ok(crate::QueryResult::Rows(rs)) => assert_eq!(rs.rows().len(), 2),
+            other => panic!("altered column unreadable: {other:?}"),
+        }
+    }
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        vec![1, 3],
+        "restart resurrected a deleted row"
+    );
+}
+
+#[test]
+fn delete_replicated_and_mem_succeeds() {
+    // Manual WAL (a server with a data directory) is supported:
+    // the DELETE commits as one WAL record and survives replay.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+    tomb_ok(&engine, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");
+    match engine.execute("DELETE FROM t").expect("replicated DELETE") {
+        crate::QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 1);
+        }
+        other => panic!("unexpected DELETE result: {other:?}"),
+    }
+    assert!(tomb_scan_nums(&engine, "SELECT px FROM t").is_empty());
+    drop(engine);
+    let reopened = repl_test_engine(&root);
+    assert!(tomb_scan_nums(&reopened, "SELECT px FROM t").is_empty());
+    drop(reopened);
+
+    // In-memory engine: DELETE now works (design task 11).
+    let mem = crate::Engine::in_memory();
+    tomb_ok(&mem, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+    tomb_ok(&mem, "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0)");
+    match mem.execute("DELETE FROM t").expect("mem DELETE") {
+        crate::QueryResult::Command { tag, rows_affected } => {
+            assert_eq!(tag, "DELETE");
+            assert_eq!(rows_affected, 1);
+        }
+        other => panic!("unexpected DELETE result: {other:?}"),
+    }
+    assert!(tomb_scan_nums(&mem, "SELECT px FROM t").is_empty());
+}
+
+#[test]
+fn delete_concurrent_insert_stress_smoke() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+    let mut values = String::new();
+    for i in 0..200 {
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!(
+            "('2026-12-11 10:{:02}:{:02}', {i}.0)",
+            i / 60,
+            i % 60
+        ));
+    }
+    tomb_ok(&engine, &format!("INSERT INTO t VALUES {values}"));
+    let inserter = {
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            let mut ok = 0u64;
+            for i in 0..200 {
+                let px = 1000 + i;
+                let sql = format!(
+                    "INSERT INTO t VALUES ('2026-12-11 12:{:02}:{:02}', {px}.0)",
+                    i / 60,
+                    i % 60
+                );
+                if engine.execute(&sql).is_ok() {
+                    ok += 1;
+                }
+            }
+            ok
+        })
+    };
+    let deleted = del_tag(&engine, "DELETE FROM t WHERE px >= 0.0 AND px < 200.0");
+    let inserted = inserter.join().expect("inserter");
+    assert_eq!(inserted, 200);
+    assert_eq!(deleted, 200, "all pre-snapshot rows deleted exactly once");
+    let live = tomb_scan_nums(&engine, "SELECT count(*) FROM t")[0] as u64;
+    assert_eq!(
+        deleted + live,
+        400,
+        "every inserted row is either deleted or live — never both/lost"
+    );
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT count(*) FROM t WHERE px < 200.0"),
+        vec![0]
+    );
+    drop(engine);
+    let engine = crate::Engine::open(&root).expect("reopen");
+    assert_eq!(tomb_scan_nums(&engine, "SELECT count(*) FROM t"), vec![200]);
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT count(*) FROM t WHERE px < 200.0"),
+        vec![0],
+        "restart: deleted rows stay deleted under concurrent inserts"
+    );
+}
+
+#[test]
+fn delete_snapshot_carries_tombstones_excludes_staging() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let dest = dir.path().join("snap");
+    {
+        let engine = repl_test_engine(&root);
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-11 10:00:02', 3.0), \
+                 ('2026-12-11 10:00:03', 4.0)",
+        );
+        // Hand-built committed tombstone (replicated DELETE is
+        // task 6-7; the snapshot mechanics are what is tested).
+        tomb_write(&root, "2026.12.11", "t", 4242, 4, &[1]);
+        // Unreferenced staging from some other in-flight DELETE:
+        // must be excluded (§14.2 interim), never snapshotted.
+        let part_root = root.join("2026.12.11").join("t");
+        std::fs::write(part_root.join(".del-7777.bm"), [0xFFu8; 1]).expect("orphan bm");
+        std::fs::write(part_root.join(".del-7777.bm.tmp"), [0xFFu8; 1]).expect("staging");
+        let state = engine.replication().expect("repl state");
+        let manifest = crate::repl::snapshot::create_snapshot(&engine, &state, &dest)
+            .expect("create snapshot");
+        let paths: Vec<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(
+            paths.contains(&"2026.12.11/t/.deleted"),
+            "published pointer snapshotted: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"2026.12.11/t/.del-4242.bm"),
+            "referenced bitmap snapshotted: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"2026.12.11/t/.del-7777.bm"),
+            "unreferenced candidate excluded: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"2026.12.11/t/.del-7777.bm.tmp"),
+            "staging excluded: {paths:?}"
+        );
+    }
+    let engine = crate::Engine::open(&dest).expect("open snapshot tree");
+    let scan = tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts");
+    assert_eq!(scan, vec![1, 3, 4], "snapshot carries the deletion");
+}
+
+#[test]
+fn delete_backup_restore_preserves_tombstones() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    {
+        let engine = crate::Engine::open(&data).expect("open");
+        tomb_ok(&engine, "CREATE TABLE t (ts TIMESTAMP, px DOUBLE)");
+        tomb_ok(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.0), \
+                 ('2026-12-11 10:00:01', 2.0), ('2026-12-11 10:00:02', 3.0), \
+                 ('2026-12-11 10:00:03', 4.0)",
+        );
+        assert_eq!(del_tag(&engine, "DELETE FROM t WHERE px = 2.0"), 1);
+    }
+    // Engine dropped (stopped tree); backup takes the writer
+    // lock for offline access — retry briefly while the lock
+    // release settles.
+    let backup = dir.path().join("backup");
+    let mut backed_up = false;
+    for _ in 0..100 {
+        if crate::ops::backup_data_dir(&data, &backup).is_ok() {
+            backed_up = true;
+            break;
+        }
+        let _ = std::fs::remove_dir_all(&backup);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(backed_up, "backup_data_dir never succeeded on stopped tree");
+    let restored = dir.path().join("restored");
+    crate::ops::restore_backup(&backup, &restored).expect("restore backup");
+    assert!(del_pointer(&restored, "2026.12.11", "t").is_some());
+    let engine = crate::Engine::open(&restored).expect("open restored");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM t ORDER BY ts"),
+        vec![1, 3, 4],
+        "restored backup keeps the deletion (§14.1)"
+    );
+}
+
+/// N6: unconstrained `numeric` columns accept wide finite values
+/// and specials through DDL → INSERT → SELECT, aggregate over the
+/// finite rows, and survive a reopen. A constrained p>38 column
+/// keeps its value but rejects specials (SQLSTATE 22003).
+#[test]
+fn numeric_var_unconstrained_ddl_insert_select_aggregate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = crate::Engine::open(dir.path()).expect("engine");
+        engine
+            .execute("CREATE TABLE nums (ts TIMESTAMP, n NUMERIC)")
+            .expect("create unconstrained numeric");
+        engine
+            .execute(
+                "INSERT INTO nums VALUES \
+                     ('2026-12-11 10:00:00', 1.25), \
+                     ('2026-12-11 10:00:01', NULL), \
+                     ('2026-12-11 10:00:02', 2.75), \
+                     ('2026-12-11 10:00:03', 'NaN'), \
+                     ('2026-12-11 10:00:04', 'Infinity')",
+            )
+            .expect("insert var numeric values");
+        let rows = tomb_text(&engine, "SELECT n FROM nums ORDER BY ts");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0][0].as_deref(), Some("1.25"));
+        assert_eq!(rows[1][0], None, "SQL NULL stays NULL");
+        assert_eq!(rows[2][0].as_deref(), Some("2.75"));
+        assert_eq!(rows[3][0].as_deref(), Some("NaN"));
+        assert_eq!(rows[4][0].as_deref(), Some("Infinity"));
+        let sum = tomb_text(&engine, "SELECT SUM(n) FROM nums WHERE n < 10");
+        assert!(
+            sum[0][0].as_deref().is_some_and(|s| s.starts_with("4")),
+            "finite sum must be 4.00, got {sum:?}"
+        );
+
+        engine
+            .execute("CREATE TABLE wide (ts TIMESTAMP, n NUMERIC(60,3))")
+            .expect("create p>38 numeric");
+        let wide_text = format!("{}.125", "9".repeat(50));
+        engine
+            .execute(&format!(
+                "INSERT INTO wide VALUES ('2026-12-11 10:00:00', '{wide_text}')"
+            ))
+            .expect("insert wide value");
+        let got = tomb_text(&engine, "SELECT n FROM wide");
+        assert_eq!(got[0][0].as_deref(), Some(wide_text.as_str()));
+        assert!(
+            engine
+                .execute("INSERT INTO wide VALUES ('2026-12-11 10:00:01', 'NaN')")
+                .is_err(),
+            "constrained numeric must reject specials"
+        );
+    }
+    // Reopen: variable columns decode from the offset-pair files.
+    let engine = crate::Engine::open(dir.path()).expect("reopen");
+    let rows = tomb_text(&engine, "SELECT n FROM nums ORDER BY ts");
+    assert_eq!(rows[3][0].as_deref(), Some("NaN"));
+    assert_eq!(rows[4][0].as_deref(), Some("Infinity"));
+}
+
+/// Manual read-speed benchmark (review item 1). Seeds a sealed,
+/// CLUSTER BY, 50M-row table over five days and times the original
+/// materialised executor (`Engine::execute`) against the streaming
+/// scanner on each review shape. "Before" is the materialised
+/// column — the engine path is unchanged by the streaming patch —
+/// and "after" is the scanner column.
+///
+/// Run (release, exclusive lock):
+///   flock -x ~/bench/bench.lock cargo test --release --all-features \
+///     --lib select_stream_read_speed_50m -- --ignored --nocapture
+#[test]
+#[ignore = "manual 50M-row read-speed benchmark"]
+fn select_stream_read_speed_50m() {
+    use std::time::Instant;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+    engine
+            .execute("CREATE TABLE big (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, pad TEXT) CLUSTER BY (sym)")
+            .expect("create");
+    // Five days x 10M rows, sealed so CLUSTER BY / parted indexes
+    // are fully materialised on disk.
+    for day in 11..=15u32 {
+        for base in (0usize..10_000_000).step_by(100_000) {
+            let vals = (base..base + 100_000)
+                .map(|i| {
+                    format!(
+                        "('2026-12-{day:02} {:02}:{:02}:{:02}', 'S{}', {}.0, {}, 'pad')",
+                        (i / 3600) % 24,
+                        (i / 60) % 60,
+                        i % 60,
+                        i % 20,
+                        i % 4,
+                        i
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            engine
+                .execute(&format!("INSERT INTO big VALUES {vals}"))
+                .unwrap_or_else(|e| panic!("seed day {day} base {base}: {e}"));
+        }
+        eprintln!("seeded day {day}");
+    }
+    engine.execute("SEAL TABLE big").expect("seal");
+
+    let shapes = [
+            (
+                "WHERE sym = 'S0'",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE sym = 'S0'",
+            ),
+            (
+                "WHERE sym IN (...) + ts range",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE sym IN ('S0','S1','S2') AND ts >= '2026-12-13' AND ts < '2026-12-14'",
+            ),
+            (
+                "filter matches almost nothing",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE qty = 999999999",
+            ),
+            (
+                "filter matches almost everything",
+                "SELECT ts, sym, px, qty, pad FROM big WHERE qty >= 0",
+            ),
+            ("plain SELECT *", "SELECT * FROM big"),
+            ("SELECT * LIMIT 10", "SELECT * FROM big LIMIT 10"),
+        ];
+    eprintln!(
+        "shape | materialized_ms | streamed_ms | stream/materialized | mat_rows | stream_rows"
+    );
+    for (name, sql) in shapes {
+        let t0 = Instant::now();
+        let mat_rows = match engine.execute(sql).expect("materialised query") {
+            crate::QueryResult::Rows(rs) => rs.row_count(),
+            _ => 0,
+        };
+        let mat_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let (plan, dict, now) = stream_select_plan(&engine, sql);
+        let mut scanner =
+            SelectStreamScanner::new(engine.clone(), plan, dict, now, None, 4096).expect("scanner");
+        let t0 = Instant::now();
+        let mut stream_rows = 0usize;
+        while let Some(rs) = scanner.next_chunk().expect("chunk") {
+            stream_rows += rs.row_count();
+        }
+        let stream_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "{name} | {mat_ms:.1} | {stream_ms:.1} | {:.2}x | {mat_rows} | {stream_rows}",
+            stream_ms / mat_ms
+        );
+        assert_eq!(stream_rows, mat_rows, "{name}: streamed row count differs");
+    }
+}
+
+// ── perf4 regression tests ───────────────────
+
+/// Serializes the COPY-commit race tests: the fault-inject
+/// pause state is process-global, so the deterministic test
+/// and the concurrent stress test must not run (and commit)
+/// at the same time in one test binary.
+static COPY_COMMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn copytx_test_engine() -> (crate::Engine, Arc<TableHandle>) {
+    let engine = crate::Engine::in_memory();
+    engine
+        .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+        .expect("create ct");
+    engine
+        .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+        .expect("unique index");
+    let handle = engine.lookup_table("ct").expect("ct handle");
+    (engine, handle)
+}
+
+/// Landed COPY tx for `keys` on its own day partition
+/// (`day_offset` days after 2024-01-01 UTC): two concurrently
+/// OPEN txs cannot both place InPlace on the same partition
+/// (the substrate's in-place token rejects the second land),
+/// while the UNIQUE check under test is cross-partition.
+fn copytx_test_make(
+    engine: &crate::Engine,
+    handle: &TableHandle,
+    keys: &[i64],
+    vbase: i64,
+    day_offset: i64,
+) -> CopyTxState {
+    let mut tx = CopyTxState::new(engine, handle, None).expect("copy tx");
+    let targets = [0usize, 1, 2];
+    let mut builder = PartitionedColumns::new_with_sequences(
+        handle.schema().to_vec(),
+        &targets,
+        handle.designated_ts_index(),
+        None,
+    );
+    // 2024-01-01T00:00:00Z in ns; one row per second of `k`.
+    let day_ns = (1_704_067_200 + day_offset * 86_400) * 1_000_000_000;
+    for &k in keys {
+        builder
+            .push_row(&[
+                RawScalar::Timestamp(day_ns + k * 1_000_000_000),
+                RawScalar::Long(k),
+                RawScalar::Long(vbase + k),
+            ])
+            .expect("push row");
+    }
+    tx.land(engine, handle, builder.take_partitions(), None)
+        .expect("land");
+    tx
+}
+
+fn copytx_test_count(engine: &crate::Engine) -> i64 {
+    match engine.execute("SELECT count(*) FROM ct").expect("count") {
+        QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+            Value::Long(n) => *n,
+            other => panic!("count cell: {other:?}"),
+        },
+        other => panic!("count result: {other:?}"),
+    }
+}
+
+/// HIGH-1 regression: two COPYs landing the same
+/// UNIQUE keys must not both publish. The fault-inject barrier
+/// pauses the first committer after its flush/fsync — exactly
+/// the old check→publish window — while the competing COPY
+/// publishes fully. On release, the paused committer must
+/// re-verify under the commit guard, observe the duplicate,
+/// and fail with a unique violation: exactly one copy's rows
+/// are live. (Pre-fix code checked BEFORE the flush and never
+/// re-checked, so this interleaving landed both copies.)
+#[test]
+fn copy_commit_race_paused_first_committer_loses_under_guard() {
+    let _lock = COPY_COMMIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (engine, handle) = copytx_test_engine();
+    let engine = Arc::new(engine);
+    let keys: Vec<i64> = (0..500).collect();
+    let tx_a = copytx_test_make(&engine, &handle, &keys, 0, 0);
+    let mut tx_b = copytx_test_make(&engine, &handle, &keys, 100_000, 1);
+
+    // Arm the pause for THIS transaction only: the pause state
+    // is process-global, and an unrelated COPY commit running
+    // concurrently in the same test binary could otherwise
+    // consume the one-shot park (and release it) before the
+    // intended committer arrives, turning this deterministic
+    // interleaving into a race under suite load.
+    fault_copy_commit_pause_arm_for_txid(tx_a.txid);
+    let engine_a = Arc::clone(&engine);
+    let handle_a = Arc::clone(&handle);
+    let first = std::thread::spawn(move || {
+        let mut tx_a = tx_a;
+        let result = tx_a.commit(&engine_a, &handle_a, None);
+        if result.is_err() {
+            tx_a.abort(&engine_a, &handle_a);
+        }
+        result
+    });
+    if !fault_copy_commit_pause_wait_reached(Duration::from_secs(30)) {
+        // Release before failing so a late-parking committer
+        // can never linger parked into other tests.
+        fault_copy_commit_pause_release();
+        panic!("first committer never reached the pause checkpoint");
+    }
+    // Competing COPY publishes completely inside the window.
+    // Release BEFORE asserting on its result so a failure here
+    // can never leave the first committer parked at the barrier.
+    let b_result = tx_b.commit(&engine, &handle, None);
+    fault_copy_commit_pause_release();
+    b_result.expect("competing copy publishes first");
+    match first.join().expect("join first committer") {
+        Err(Error::UniqueViolation(_)) => {}
+        other => panic!("paused committer must lose with UniqueViolation, got {other:?}"),
+    }
+    assert_eq!(copytx_test_count(&engine), keys.len() as i64);
+    // The winner's rows are the live ones (vbase 100_000).
+    match engine
+        .execute("SELECT v FROM ct WHERE k = 7")
+        .expect("winner row")
+    {
+        QueryResult::Rows(rs) => assert_eq!(rs.rows()[0][0], Value::Long(100_007)),
+        other => panic!("winner row: {other:?}"),
+    }
+}
+
+/// HIGH-1 stress: many rounds of barrier-started concurrent
+/// COPYs of the same key set into a fresh UNIQUE table. Exactly
+/// one committer wins per round; the rest fail with
+/// UniqueViolation and the table holds exactly one copy.
+#[test]
+fn concurrent_copy_commits_same_unique_keys_one_winner() {
+    let _lock = COPY_COMMIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const WORKERS: usize = 8;
+    for round in 0..200 {
+        let (engine, handle) = copytx_test_engine();
+        let keys: Vec<i64> = (0..64).collect();
+        let barrier = std::sync::Barrier::new(WORKERS);
+        // Transactions are landed on the main thread first: a
+        // panic inside a worker before `barrier.wait()` would
+        // otherwise deadlock the round forever.
+        let txs: Vec<CopyTxState> = (0..WORKERS)
+            .map(|w| copytx_test_make(&engine, &handle, &keys, (w as i64) * 10_000, w as i64))
+            .collect();
+        let results: Vec<Result<()>> = std::thread::scope(|scope| {
+            let mut joins = Vec::with_capacity(WORKERS);
+            for tx in txs {
+                let engine = &engine;
+                let handle = &handle;
+                let barrier = &barrier;
+                joins.push(scope.spawn(move || {
+                    let mut tx = tx;
+                    barrier.wait();
+                    let result = tx.commit(engine, handle, None);
+                    if result.is_err() {
+                        tx.abort(engine, handle);
+                    }
+                    result
+                }));
+            }
+            joins
+                .into_iter()
+                .map(|j| j.join().expect("worker join"))
+                .collect()
+        });
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "round {round}: results {results:?}");
+        for r in &results {
+            if let Err(e) = r {
+                assert!(
+                    matches!(e, Error::UniqueViolation(_)),
+                    "round {round}: loser error {e:?}"
+                );
+            }
+        }
+        assert_eq!(
+            copytx_test_count(&engine),
+            keys.len() as i64,
+            "round {round}"
+        );
+    }
+}
+
+/// lockaudit-2 (candidate k6): concurrent multi-table TRUNCATEs
+/// naming the same tables in opposite orders must not form an
+/// AB-BA cycle in the session lock manager. `TRUNCATE (tb, ta)`
+/// racing `TRUNCATE (ta, tb)` used to lock in statement order, so
+/// the deadlock detector aborted a victim (40P01 — proven live on
+/// a 3-node cluster, 30 runs). DDL lock acquisition must follow
+/// the canonical order from `ddl_lock_tables` for both spellings:
+/// the second session blocks on the first table, then completes.
+#[test]
+fn multi_table_truncate_ddl_locks_use_canonical_order() {
+    use crate::sql::locks::{LockMode, LockWait};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(crate::Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE ta (id LONG PRIMARY KEY, v DOUBLE)")
+        .expect("create ta");
+    engine
+        .execute("CREATE TABLE tb (id LONG PRIMARY KEY, v DOUBLE)")
+        .expect("create tb");
+    let trunc = |tables: &[&str]| LogicalPlan::Truncate {
+        tables: tables.iter().map(|t| t.to_string()).collect(),
+        restart_identity: false,
+        if_exists: false,
+    };
+    // Canonical order regardless of statement spelling. Before the
+    // fix `ddl_lock_tables` returned statement order ([tb, ta]).
+    assert_eq!(
+        ddl_lock_tables(&engine, &trunc(&["ta", "tb"])),
+        vec!["ta".to_string(), "tb".to_string()]
+    );
+    assert_eq!(
+        ddl_lock_tables(&engine, &trunc(&["tb", "ta"])),
+        vec!["ta".to_string(), "tb".to_string()]
+    );
+    // Behavioural: this session holds ta; session B (spawned
+    // thread = distinct lock key) acquires in ddl order for the
+    // reversed spelling. Post-fix B blocks on ta (its first lock)
+    // and this session can still take tb; after release B
+    // completes. Pre-fix B held tb and waited on ta, so this
+    // session's tb request closed an AB-BA cycle and the detector
+    // aborted a victim with DeadlockDetected.
+    engine
+        .acquire_current_lock("ta", LockMode::AccessExclusive, LockWait::Wait, None)
+        .expect("hold ta");
+    let b_engine = Arc::clone(&engine);
+    let session_b = std::thread::spawn(move || {
+        let order = ddl_lock_tables(&b_engine, &trunc(&["tb", "ta"]));
+        let mut got: Vec<String> = Vec::new();
+        for t in &order {
+            match b_engine.acquire_current_lock(t, LockMode::AccessExclusive, LockWait::Wait, None)
+            {
+                Ok(_) => got.push(t.clone()),
+                Err(e) => return Err(e),
+            }
+        }
+        for t in &order {
+            b_engine
+                .lock_manager()
+                .release(crate::sql::locks::current_lock_key(), t);
+        }
+        Ok(got)
+    });
+    // Let B reach its first lock acquisition (blocked on ta
+    // post-fix; holding tb pre-fix).
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !session_b.is_finished(),
+        "session B finished while ta was held (deadlock-aborted?)"
+    );
+    engine
+        .acquire_current_lock("tb", LockMode::AccessExclusive, LockWait::Wait, None)
+        .expect("hold tb while B waits");
+    engine
+        .lock_manager()
+        .release(crate::sql::locks::current_lock_key(), "tb");
+    engine
+        .lock_manager()
+        .release(crate::sql::locks::current_lock_key(), "ta");
+    let got = session_b
+        .join()
+        .expect("session B thread")
+        .expect("session B acquires without deadlock abort");
+    assert_eq!(got, vec!["ta".to_string(), "tb".to_string()]);
+}
+
+/// HIGH-1 deadlock regression: concurrent COPY
+/// commits vs multi-row INSERTs into a UNIQUE-indexed table must
+/// all terminate (the pre-fix ABBA — COPY held pipeline
+/// barrier/repl write lock wanting the table commit guard that
+/// INSERT held while waiting for the submit/repl locks — wedged
+/// with every writer futex-idle). Every worker result is awaited
+/// with a timeout, so a deadlock fails the test instead of
+/// hanging the suite; contents must hold exactly one copy of
+/// the key set. 40 rounds.
+#[test]
+fn concurrent_copy_vs_insert_unique_no_deadlock() {
+    let _lock = COPY_COMMIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const ROUNDS: usize = 40;
+    const N: i64 = 64;
+    for round in 0..ROUNDS {
+        let (engine, handle) = copytx_test_engine();
+        let engine = Arc::new(engine);
+        let keys: Vec<i64> = (0..N).collect();
+        let txs: Vec<CopyTxState> = (0..2)
+            .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut joins = Vec::new();
+        for mut ctx in txs {
+            let (engine, handle, barrier, tx) = (
+                Arc::clone(&engine),
+                Arc::clone(&handle),
+                Arc::clone(&barrier),
+                tx.clone(),
+            );
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                let r = ctx.commit(&engine, &handle, None);
+                if r.is_err() {
+                    ctx.abort(&engine, &handle);
+                }
+                tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                    .expect("send result");
+            }));
+        }
+        for w in 0..2i64 {
+            let keys = keys.clone();
+            let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ok = true;
+                for chunk in keys.chunks(16) {
+                    let vals: Vec<String> = chunk
+                        .iter()
+                        .map(|&k| {
+                            format!(
+                                "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                10 + w,
+                                (k / 60) % 60,
+                                k % 60,
+                                k,
+                                100_000 + w * 10_000 + k
+                            )
+                        })
+                        .collect();
+                    if engine
+                        .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                tx.send(if ok { "insert-ok" } else { "insert-err" })
+                    .expect("send result");
+            }));
+        }
+        drop(tx);
+        for _ in 0..4 {
+            rx.recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|e| {
+                    panic!("round {round}: worker never finished ({e}) — deadlock");
+                });
+        }
+        for j in joins {
+            j.join().expect("worker join");
+        }
+        assert_eq!(
+            copytx_test_count(&engine),
+            N,
+            "round {round}: exactly one copy of the key set must be live"
+        );
+        match engine.execute("SELECT k FROM ct").expect("keys") {
+            QueryResult::Rows(rs) => {
+                let mut seen: Vec<Value> = Vec::new();
+                for row in rs.rows() {
+                    assert!(!seen.contains(&row[0]), "round {round}: duplicate key");
+                    seen.push(row[0].clone());
+                }
+            }
+            other => panic!("round {round}: unexpected result {other:?}"),
+        }
+    }
+}
+
+/// HIGH-1 deadlock regression: a COPY abort must take the table delete -> commit
+/// guards before the pipeline barrier + repl write lock
+/// (`manual_abort_tx`), the same order COPY commits and unique
+/// INSERTs use. Run barrier-started concurrent COPY commits,
+/// a landed COPY abort, and multi-row INSERTs against a local
+/// WAL leader (CopyTxMode::Manual). Every worker result is
+/// awaited with a timeout so an old-order ABBA fails the test
+/// instead of wedging the suite; the aborted COPY's disjoint
+/// keys never become visible and the table holds exactly one
+/// copy of the contested key set.
+#[test]
+fn concurrent_manual_copy_abort_vs_insert_no_deadlock() {
+    let _lock = COPY_COMMIT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    const ROUNDS: usize = 8;
+    const N: i64 = 32;
+    for round in 0..ROUNDS {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rcfg = crate::repl::ReplConfig {
+            node_id: format!("leader-manual-copy-{round}"),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            ack_mode: crate::repl::AckMode::Local,
+            ..Default::default()
+        };
+        let state =
+            crate::repl::state::ReplState::new(dir.path().to_path_buf(), rcfg).expect("repl state");
+        let _ = state.set_role(crate::repl::state::Role::Leader);
+        let engine = Arc::new(
+            crate::Engine::open_with_options(
+                dir.path(),
+                crate::EngineOptions {
+                    replication: Some(state),
+                    ..crate::EngineOptions::default()
+                },
+            )
+            .expect("manual engine"),
+        );
+        engine
+            .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+            .expect("create ct");
+        engine
+            .execute("CREATE UNIQUE INDEX uq_ct_k ON ct (k)")
+            .expect("unique index");
+        let handle = engine.lookup_table("ct").expect("ct handle");
+        assert!(
+            matches!(copy_tx_mode(&engine), Ok(CopyTxMode::Manual)),
+            "round {round}: test engine must use manual COPY mode"
+        );
+        let keys: Vec<i64> = (0..N).collect();
+        let txs: Vec<CopyTxState> = (0..2)
+            .map(|w| copytx_test_make(&engine, &handle, &keys, w * 10_000, w))
+            .collect();
+        let abort_keys: Vec<i64> = (1000..1000 + N).collect();
+        let mut abort_tx = copytx_test_make(&engine, &handle, &abort_keys, 500_000, 3);
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut joins = Vec::new();
+        for mut ctx in txs {
+            let (engine, handle, barrier, tx) = (
+                Arc::clone(&engine),
+                Arc::clone(&handle),
+                Arc::clone(&barrier),
+                tx.clone(),
+            );
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                let r = ctx.commit(&engine, &handle, None);
+                if r.is_err() {
+                    ctx.abort(&engine, &handle);
+                }
+                tx.send(if r.is_ok() { "copy-ok" } else { "copy-err" })
+                    .expect("send result");
+            }));
+        }
+        {
+            let (engine, handle, barrier, tx) = (
+                Arc::clone(&engine),
+                Arc::clone(&handle),
+                Arc::clone(&barrier),
+                tx.clone(),
+            );
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                abort_tx.abort(&engine, &handle);
+                tx.send("abort-ok").expect("send result");
+            }));
+        }
+        for w in 0..2i64 {
+            let keys = keys.clone();
+            let (engine, barrier, tx) = (Arc::clone(&engine), Arc::clone(&barrier), tx.clone());
+            joins.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut ok = true;
+                for chunk in keys.chunks(16) {
+                    let vals: Vec<String> = chunk
+                        .iter()
+                        .map(|&k| {
+                            format!(
+                                "('2024-01-{:02} 00:{:02}:{:02}', {}, {})",
+                                10 + w,
+                                (k / 60) % 60,
+                                k % 60,
+                                k,
+                                100_000 + w * 10_000 + k
+                            )
+                        })
+                        .collect();
+                    if engine
+                        .execute(&format!("INSERT INTO ct VALUES {}", vals.join(", ")))
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                tx.send(if ok { "insert-ok" } else { "insert-err" })
+                    .expect("send result");
+            }));
+        }
+        drop(tx);
+        for _ in 0..5 {
+            rx.recv_timeout(Duration::from_secs(45))
+                .unwrap_or_else(|e| {
+                    panic!("round {round}: worker never finished ({e}) - deadlock");
+                });
+        }
+        for j in joins {
+            j.join().expect("worker join");
+        }
+        assert_eq!(
+            copytx_test_count(&engine),
+            N,
+            "round {round}: exactly one copy of the contested key set must be live"
+        );
+        // The aborted COPY's disjoint keys never became visible.
+        match engine
+            .execute("SELECT count(*) FROM ct WHERE k >= 1000")
+            .expect("aborted keys count")
+        {
+            QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+                Value::Long(0) => {}
+                other => panic!("round {round}: aborted COPY keys visible: {other:?}"),
+            },
+            other => panic!("round {round}: unexpected result {other:?}"),
+        }
+    }
+}
+
+/// MED-1 regression: the COPY's retained UNIQUE
+/// key set is charged against the COPY's captured per-statement
+/// memory limit at `land` time. A land that would retain more
+/// than the limit fails with the 53200 `ResultTooLarge` shape
+/// instead of accumulating unbounded owned keys; a small land
+/// under the limit still succeeds.
+#[test]
+fn copy_land_unique_keys_charged_to_captured_limit() {
+    let engine = crate::Engine::in_memory();
+    engine
+        .execute("CREATE TABLE ctt (k TEXT, v LONG)")
+        .expect("create ctt");
+    engine
+        .execute("CREATE UNIQUE INDEX uq_ctt_k ON ctt (k)")
+        .expect("unique index");
+    let handle = engine.lookup_table("ctt").expect("ctt handle");
+    let targets = [0usize, 1];
+
+    // Under the limit: lands fine.
+    let mut tx = CopyTxState::new(&engine, &handle, Some(1 << 20)).expect("copy tx");
+    let mut builder = PartitionedColumns::new_with_sequences(
+        handle.schema().to_vec(),
+        &targets,
+        handle.designated_ts_index(),
+        None,
+    );
+    for i in 0..10i64 {
+        let row = [
+            RawScalar::OwnedText(format!("key-{i:04}")),
+            RawScalar::Long(i),
+        ];
+        builder.push_row(&row).expect("push small");
+    }
+    tx.land(&engine, &handle, builder.take_partitions(), None)
+        .expect("small land under limit");
+    tx.abort(&engine, &handle);
+
+    // Over the limit: retained keys (~200 B each + overhead)
+    // blow a 1 KiB budget long before all 50 land.
+    let keys: Vec<String> = (0..50)
+        .map(|i| format!("{}-{i}", "x".repeat(200)))
+        .collect();
+    let mut tx = CopyTxState::new(&engine, &handle, Some(1024)).expect("copy tx");
+    let mut builder = PartitionedColumns::new_with_sequences(
+        handle.schema().to_vec(),
+        &targets,
+        handle.designated_ts_index(),
+        None,
+    );
+    for (i, k) in keys.iter().enumerate() {
+        builder
+            .push_row(&[RawScalar::Text(k), RawScalar::Long(i as i64)])
+            .expect("push large");
+    }
+    match tx.land(&engine, &handle, builder.take_partitions(), None) {
+        Err(Error::ResultTooLarge(msg)) => {
+            assert!(msg.contains("per-query limit"), "unexpected message: {msg}");
+        }
+        other => panic!("expected ResultTooLarge from land charge, got {other:?}"),
+    }
+    tx.abort(&engine, &handle);
+}
+
+fn assert_schema_changed(res: Result<()>, what: &str) {
+    match res {
+        Err(Error::SchemaChanged(_)) => {}
+        other => panic!("{what}: expected SchemaChanged, got {other:?}"),
+    }
+}
+
+#[test]
+fn captured_records_validation_accepts_live_and_rejects_stale_or_bad() {
+    use crate::partition::LayoutDesc;
+    use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+    use crate::types::ColumnData;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+        )
+        .expect("insert");
+    crate::bg_seal::wait_all_settled(&root);
+    crate::bg_vacuum::wait_all_settled(&root);
+    let handle = engine.lookup_table("cap").expect("cap handle");
+    let date = crate::types::Date::new(2026, 1, 5).expect("date");
+    let live = handle.current_layout_desc_for_date(date).expect("layout");
+    let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+    let schema_version = handle.schema_version();
+    let patch = UpdateColumnPatch {
+        column: "px".to_string(),
+        positions: vec![1],
+        values: ColumnData::Float(vec![9.0]),
+    };
+    let commit = |layout: LayoutDesc, patches: Vec<UpdateColumnPatch>, snapshot_end: u64| {
+        RecordKind::UpdateCommit {
+            txid: 501,
+            table: "cap".to_string(),
+            schema_version,
+            now_ns: 0,
+            partitions: vec![UpdatePartitionCommit {
+                date,
+                layout,
+                snapshot_end,
+                patches,
+            }],
+        }
+    };
+
+    validate_captured_records(&engine, &[commit(live, vec![patch.clone()], physical)], &[])
+        .expect("live UpdateCommit accepted");
+
+    let mut stale = live;
+    stale.epoch += 1;
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[commit(stale, vec![patch.clone()], physical)],
+            &[],
+        ),
+        "stale layout",
+    );
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[commit(
+                live,
+                vec![UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![physical as u32],
+                    values: ColumnData::Float(vec![9.0]),
+                }],
+                physical,
+            )],
+            &[],
+        ),
+        "position outside snapshot_end",
+    );
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[commit(
+                live,
+                vec![UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![1, 0],
+                    values: ColumnData::Float(vec![9.0, 8.0]),
+                }],
+                physical,
+            )],
+            &[],
+        ),
+        "unsorted positions",
+    );
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[commit(
+                live,
+                vec![UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![0],
+                    values: ColumnData::Long(vec![5]),
+                }],
+                physical,
+            )],
+            &[],
+        ),
+        "wrong patch variant",
+    );
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[commit(
+                live,
+                vec![UpdateColumnPatch {
+                    column: "nope".to_string(),
+                    positions: vec![0],
+                    values: ColumnData::Float(vec![5.0]),
+                }],
+                physical,
+            )],
+            &[],
+        ),
+        "unknown patch column",
+    );
+
+    let ts = crate::sql::value::parse_timestamp_ns("2026-01-05 11:00:00").expect("ts");
+    let append_cols = || {
+        vec![
+            ColumnData::Timestamp(vec![ts]),
+            ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+            ColumnData::Float(vec![3.0]),
+        ]
+    };
+    let append = |start_row: u64, columns: Vec<ColumnData>| RecordKind::Append {
+        table: "cap".to_string(),
+        date,
+        start_row,
+        columns,
+    };
+    validate_captured_records(&engine, &[append(physical, append_cols())], &[])
+        .expect("live Append accepted");
+    assert_schema_changed(
+        validate_captured_records(&engine, &[append(physical + 1, append_cols())], &[]),
+        "Append stale start_row",
+    );
+    let mut bad_type = append_cols();
+    bad_type[2] = ColumnData::Long(vec![3]);
+    assert_schema_changed(
+        validate_captured_records(&engine, &[append(physical, bad_type)], &[]),
+        "Append wrong column type",
+    );
+    let mut raw_sym = append_cols();
+    raw_sym[1] = ColumnData::Symbol(vec![0]);
+    assert_schema_changed(
+        validate_captured_records(&engine, &[append(physical, raw_sym)], &[]),
+        "Append raw symbol indexes",
+    );
+
+    let seal = RecordKind::SealPartition {
+        table: "cap".to_string(),
+        date,
+        target_rows: Some(physical),
+        expected_epoch: Some(live.epoch + 1),
+    };
+    validate_captured_records(&engine, std::slice::from_ref(&seal), &[])
+        .expect("live SealPartition expected epoch accepted");
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[seal.clone(), append(physical, append_cols())],
+            &[],
+        ),
+        "SealPartition + Append same partition",
+    );
+    let bad_order = [seal.clone(), commit(live, vec![patch.clone()], physical)];
+    let res = validate_captured_records(&engine, &bad_order, &[]);
+    assert_schema_changed(res, "SealPartition before UpdateCommit same partition");
+    let ok_order = [commit(live, vec![patch.clone()], physical), seal];
+    validate_captured_records(&engine, &ok_order, &[]).expect("commit-before-seal ok");
+    assert_schema_changed(
+        validate_captured_records(
+            &engine,
+            &[RecordKind::SealPartition {
+                table: "cap".to_string(),
+                date,
+                target_rows: Some(physical),
+                expected_epoch: Some(live.epoch + 2),
+            }],
+            &[],
+        ),
+        "SealPartition stale expected epoch",
+    );
+
+    let part_root = root.join(date.to_string()).join("cap");
+    std::fs::write(part_root.join(".closed"), b"1").expect("write closed marker");
+    assert_schema_changed(
+        validate_captured_records(&engine, &[append(physical, append_cols())], &[]),
+        "Append to closed partition",
+    );
+}
+
+#[test]
+fn flush_capture_restores_undo_and_aborts_on_stale_layout() {
+    use crate::partition::UpdatedState;
+    use crate::repl::record::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
+    use crate::types::ColumnData;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO cap VALUES \
+                 ('2026-01-05 09:00:00', 'AAA', 1.0), \
+                 ('2026-01-05 10:00:00', 'BBB', 2.0)",
+        )
+        .expect("insert");
+    crate::bg_seal::wait_all_settled(&root);
+    crate::bg_vacuum::wait_all_settled(&root);
+    let handle = engine.lookup_table("cap").expect("cap handle");
+    let date = crate::types::Date::new(2026, 1, 5).expect("date");
+    let live = handle.current_layout_desc_for_date(date).expect("layout");
+    let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+    let schema_version = handle.schema_version();
+    let mut stale = live;
+    stale.epoch += 1;
+
+    let state = engine.replication().expect("replication");
+    let wal = state.wal().expect("wal");
+    let seq_before = wal.last_seq();
+    let prev = handle.updated_entry(date);
+    let fake = Arc::new(UpdatedState {
+        txid: 999,
+        gen_name: "gen-000000".to_string(),
+        layout: live,
+        snapshot_end: physical as usize,
+        file_len: 0,
+        file_crc32c: 0,
+        patches: Vec::new(),
+    });
+
+    crate::sql::keyed::capture_begin();
+    crate::sql::keyed::capture_push(RecordKind::UpdateCommit {
+        txid: 502,
+        table: "cap".to_string(),
+        schema_version,
+        now_ns: 0,
+        partitions: vec![UpdatePartitionCommit {
+            date,
+            layout: stale,
+            snapshot_end: physical,
+            patches: vec![UpdateColumnPatch {
+                column: "px".to_string(),
+                positions: vec![0],
+                values: ColumnData::Float(vec![7.0]),
+            }],
+        }],
+    });
+    crate::sql::keyed::capture_note_undo(crate::sql::keyed::CaptureUndo::Updated {
+        handle: Arc::clone(&handle),
+        date,
+        prev: prev.clone(),
+    });
+    handle.publish_updated_batch(&[(date, Arc::clone(&fake))]);
+    assert_eq!(
+        handle.updated_entry(date).flatten().map(|st| st.txid),
+        Some(999),
+        "captured successor overlay published locally"
+    );
+
+    let err = flush_record_capture(&engine, None).expect_err("stale layout must abort");
+    assert!(
+        matches!(err, Error::SchemaChanged(_)),
+        "expected SchemaChanged, got {err:?}"
+    );
+    assert_eq!(
+        handle.updated_entry(date),
+        prev,
+        "undo must restore the overlay map"
+    );
+    assert!(
+        state.apply_poison().is_none(),
+        "leader must not be poisoned"
+    );
+    assert_eq!(wal.last_seq(), seq_before, "aborted flush must log nothing");
+    assert!(
+        !crate::sql::keyed::capture_active(),
+        "capture frame consumed"
+    );
+}
+
+/// #366 mechanism (replicated leader): a DELETE whose commit-time
+/// layout settle snapshot contains seal A must complete (or lose
+/// the layout recheck with a retryable SchemaChanged) while seal
+/// B — scheduled after the snapshot was gathered and held at
+/// publish — is still parked. On the pre-fix code the commit wait
+/// is `wait_all_settled`, which re-gathers B and stays blocked
+/// behind the held B until the stream is released, so the recv
+/// below times out. The test calls the commit wait directly on
+/// a thread and parks it at its snapshot gather, so the window
+/// is deterministic; a real replicated DELETE then runs after
+/// the stream is released and its exact result is asserted.
+/// N: one wait invocation examined, plus exact DELETE counts.
+#[test]
+fn replicated_delete_settle_snapshot_ignores_later_held_seal_366() {
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    // Newer partitions first (descending), so no rollover
+    // auto-seal fires while seeding: day12 (20 rows, seal B's
+    // partition), day11 (20 rows, seal A's partition), then
+    // day10 (100 rows, the DELETE target; id=1 is the victim).
+    for (base, day) in [(300_000i64, "2026-12-12"), (200_000i64, "2026-12-11")] {
+        let mut vals = String::new();
+        for i in 0..20i64 {
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!(
+                "({base_i},'{day}T10:00:00','MSFT',1.0)",
+                base_i = base + i
+            ));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("seed newer day");
+    }
+    {
+        let mut vals = String::new();
+        for i in 1..=100i64 {
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("day10");
+    }
+    let handle = engine.lookup_table("t").expect("handle");
+    // Seal A sits on the DELETE's own partition (day10): its
+    // publish after the commit snapshot deterministically trips
+    // the layout recheck (SchemaChanged), so the statement
+    // completes at the recheck instead of reaching its own
+    // inline marker-apply (whose snapshot would legitimately
+    // include the held B).
+    let d11 = crate::types::Date::new(2026, 12, 11).expect("d11");
+    let d12 = crate::types::Date::new(2026, 12, 12).expect("d12");
+    let part11 = root.join("2026.12.11").join("t");
+    let part12 = root.join("2026.12.12").join("t");
+
+    // Deterministic choreography (no scan-duration timing):
+    // call `wait_layout_settled` itself — the exact replicated
+    // commit wait #366 changes — on a thread. Seal C (day12) is
+    // parked before build; the wait's seal snapshot gathers {C}
+    // and parks in the gather checkpoint; seal D (day11) is then
+    // scheduled and held at publish (queued behind C on the
+    // single bg-seal worker). Releasing the gather and C must
+    // let the wait return while D is still held: the snapshot
+    // form never re-gathers. On the pre-fix code the same wait
+    // is `wait_all_settled`, which re-gathers the held D and
+    // stays blocked behind it until the stream is released.
+    // Collect every flag first and release everything before
+    // asserting, so a failure cannot wedge the next test.
+    crate::bg_seal::set_gather_park_for_root(Some(&root));
+    crate::bg_seal::set_pause_for_root(1, Some(&part12));
+    crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d12).expect("schedule seal C");
+    let a_parked = crate::bg_seal::wait_pause(1, Duration::from_secs(15));
+    let (tx, rx) = mpsc::channel::<String>();
+    let eng = Arc::clone(&engine);
+    let t0 = std::time::Instant::now();
+    let del = std::thread::spawn(move || {
+        super::wait_layout_settled(&eng);
+        let _ = tx.send("returned".to_string());
+    });
+    let gathered1 = crate::bg_seal::wait_gather_count(1, Duration::from_secs(20));
+    // Snapshot = {C}: schedule D held at publish behind C.
+    crate::bg_seal::set_hold_stream_for_root(true, Some(&part11));
+    crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d11).expect("schedule seal D");
+    // Release the gather and C: C publishes and settles, then D
+    // builds and parks held at publish.
+    crate::bg_seal::release_gather_park();
+    crate::bg_seal::release_pause();
+    for _ in 0..6 {
+        crate::bg_seal::release_gather_park();
+    }
+    let b_parked = crate::bg_seal::wait_pause(3, Duration::from_secs(20));
+    eprintln!(
+        "REPL366_LEADER gathered1={gathered1} c_parked={a_parked} t={:.2}s",
+        t0.elapsed().as_secs_f64()
+    );
+    let gathered2 = gathered1;
+
+    // The DELETE must now finish — ok, or SchemaChanged from the
+    // layout recheck after A's publish — while B is still held.
+    let first = rx.recv_timeout(Duration::from_secs(6)).ok();
+    let secs = t0.elapsed().as_secs_f64();
+    // Release the stream before asserting so a failure cannot wedge.
+    crate::bg_seal::set_hold_stream_for_root(false, Some(&part11));
+    crate::bg_seal::release_pause();
+    let joined = del.join();
+    assert!(
+        gathered1,
+        "statement-start snapshot gather never reached (N=1)"
+    );
+    assert!(a_parked, "seal A never parked");
+    assert!(
+        gathered2,
+        "commit settle snapshot gather never reached (N=1 DELETE)"
+    );
+    assert!(b_parked, "seal B never parked at publish");
+    assert!(joined.is_ok(), "DELETE thread panicked");
+    assert!(
+        first.is_some(),
+        "DELETE blocked behind held seal B scheduled after its \
+             commit snapshot (#366 unbounded re-gather; N=1 DELETE, \
+             {secs:.2}s elapsed)"
+    );
+    let first = first.expect("checked above");
+    assert_eq!(first, "returned", "wait_layout_settled outcome");
+    assert!(
+        crate::bg_seal::wait_for_seal(&part12, d12, Duration::from_secs(20)),
+        "seal C never settled after release"
+    );
+    // Retry through the recheck race, as a client would.
+    let mut rows = 0u64;
+    for _ in 0..30 {
+        match engine.execute("DELETE FROM t WHERE id = 1") {
+            Ok(QueryResult::Command { rows_affected, .. }) => {
+                rows = rows_affected;
+                break;
+            }
+            Ok(_) => panic!("unexpected DELETE result shape"),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let id1 = match engine
+        .execute("SELECT COUNT(*) FROM t WHERE id = 1")
+        .expect("count id1")
+    {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(crate::Value::Long(n)) => *n,
+            other => panic!("count id1 shape: {other:?}"),
+        },
+        other => panic!("count id1 result: {other:?}"),
+    };
+    let total = match engine
+        .execute("SELECT COUNT(*) FROM t")
+        .expect("count total")
+    {
+        QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(crate::Value::Long(n)) => *n,
+            other => panic!("count total shape: {other:?}"),
+        },
+        other => panic!("count total result: {other:?}"),
+    };
+    println!(
+        "REPL366_LEADER first={first} retry_rows={rows} id1={id1} total={total} secs={secs:.2} N=1"
+    );
+    assert_eq!(id1, 0, "row id=1 deleted after retry");
+    assert_eq!(
+        total, 139,
+        "exact row count after DELETE (100 + 20 + 20 - 1)"
+    );
+}
+
+/// #382: a background seal whose layout fence keeps changing
+/// (a tombstone landing between every build and its publish)
+/// must SETTLE after a bounded number of rebuilds instead of
+/// looping forever — its done signal is what
+/// `wait_inflight_settled` (DELETE/UPDATE) and explicit `SEAL`
+/// wait on, so an unbounded rebuild loop stalls every waiter
+/// until the client statement timeout. Choreography: a helper
+/// thread continuously lands a fresh tombstone pointer on
+/// disk (the fence's deleted state, changed every few ms)
+/// while the test waits on the job's done signal under a
+/// 60 s watchdog. Every build+publish cycle therefore fails
+/// its fence check almost surely (the refresh-to-publish
+/// window spans a whole build). On the pre-fix code the
+/// worker rebuilds without bound and the watchdog fires; the
+/// fixed worker settles with an error after its attempt
+/// budget. N = tombstone landings applied.
+#[test]
+fn seal_fence_rebuilds_are_bounded_382() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    for base in (1..=20000i64).step_by(2000) {
+        let mut vals = String::new();
+        for i in base..base + 2000 {
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("seed");
+    }
+    let handle = engine.lookup_table("t").expect("handle");
+    let date = crate::types::Date::new(2026, 12, 10).expect("date");
+    let part = root.join("2026.12.10").join("t");
+
+    // Helper: keep changing the on-disk deleted state. Started
+    // BEFORE scheduling so landings are already flowing when
+    // the job's fence is taken.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let landings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (stop_h, land_h, part_h) = (Arc::clone(&stop), Arc::clone(&landings), part.clone());
+    let helper = std::thread::spawn(move || {
+        while !stop_h.load(std::sync::atomic::Ordering::Relaxed) {
+            let k = land_h.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let layout = match crate::partition::current_layout_desc(&part_h) {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            let gen = crate::partition::live_generation_name(&part_h);
+            let mut bm = crate::partition::DeletedBitmap::new(20000);
+            for row in 0..(k as usize % 61 + 1) {
+                bm.set(row);
+            }
+            let txid = 9_000_000 + k;
+            let pointer = crate::partition::DeletedPointer::from_bitmap(txid, gen, layout, &bm);
+            if crate::partition::write_deleted_bitmap(&part_h, txid, bm.as_bytes()).is_ok() {
+                let _ = pointer.write_atomic(&part_h);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    std::thread::sleep(Duration::from_millis(100));
+
+    crate::bg_seal::schedule_handle(Arc::clone(&handle), date, true).expect("schedule seal");
+    // Settled-with-error also counts as settled (the fix's
+    // exhaustion path); only the watchdog timeout does not.
+    let outcome = crate::bg_seal::wait_seal_result(&part, date, Duration::from_secs(60));
+    let settled = match &outcome {
+        Ok(()) => true,
+        Err(e) => !e.to_string().contains("timed out"),
+    };
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    helper.join().expect("helper thread");
+    let n = landings.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("SEAL382 settled={settled} outcome={outcome:?} landings={n} N={n}");
+    assert!(
+        settled,
+        "seal job never settled under continuous fence churn \
+             after {n} tombstone landings (#382 unbounded rebuild \
+             loop stalls its waiters)"
+    );
+    assert!(n >= 5, "too few invalidations exercised: N={n}");
+}
