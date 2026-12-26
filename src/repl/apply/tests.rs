@@ -3049,6 +3049,93 @@ fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
         .expect("checkpoint completes");
 }
 
+/// #483/#484 predicate: the publish barrier must fire for a plain
+/// seal of an unsealed partition (it permutes rows even with no
+/// overlays — pre-fix the overlay-only predicate returned false),
+/// for a vacuum whose fence claims clean while the live snapshot
+/// shows a tombstone overlay (pre-fix trusted the fence alone),
+/// and must NOT fire for a re-seal of an already sealed-clean,
+/// overlay-free partition (no rewrite risk; plain publishes stay
+/// off the synchronous path).
+#[test]
+fn publish_barrier_predicate_483() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = ReplState::new(
+        dir.path().to_path_buf(),
+        crate::repl::state::ReplConfig {
+            mode: crate::repl::state::ReplMode::Manual,
+            node_id: "barrier483".to_string(),
+            initial_role: Some(Role::Leader),
+            ack_mode: crate::AckMode::Local,
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    let date = crate::Date::new(2026, 12, 11).expect("date");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create clustered");
+    // Interleaved cluster keys: a seal permutes these rows.
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00','CCC',3.0), \
+             ('2026-12-11 10:01:00','AAA',1.0), \
+             ('2026-12-11 10:02:00','BBB',2.0)",
+        )
+        .expect("insert interleaved");
+    let seal = RecordKind::SealPartition {
+        table: "t".to_string(),
+        date,
+        target_rows: Some(3),
+        expected_epoch: None,
+    };
+    assert!(
+        engine.publish_barrier(&seal),
+        "plain seal of an unsealed partition must take the barrier (permutation risk)"
+    );
+    // Vacuum with a clean fence over a live tombstone overlay.
+    engine
+        .execute("DELETE FROM t WHERE px = 1.0")
+        .expect("delete creates tombstone overlay");
+    let vacuum_clean_fence = RecordKind::VacuumPartition {
+        table: "t".to_string(),
+        date,
+        source_desc: crate::partition::LayoutDesc::default(),
+        deleted_txid: None,
+        deleted_count: 0,
+        updated_txid: None,
+        deleted_crc32c: 0,
+        updated_crc32c: 0,
+        post_body_rows: 0,
+        post_parted_crc: 0,
+    };
+    assert!(
+        engine.publish_barrier(&vacuum_clean_fence),
+        "vacuum over a live overlay must take the barrier even when its fence is clean"
+    );
+    // Seal it clean; a re-seal then rewrites the same row order.
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal (vacuum-filters the tombstone)");
+    assert!(
+        !engine.publish_barrier(&seal),
+        "re-seal of a sealed-clean overlay-free partition needs no barrier"
+    );
+}
+
 /// #392 S5 engine wiring: `checkpoint_applied` refreshes the
 /// tier roots from the engine's registry and refuses to certify
 /// while a tier tree cannot be synced; with the tree back, the

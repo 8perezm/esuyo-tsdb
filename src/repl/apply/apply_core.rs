@@ -287,6 +287,29 @@ impl crate::Engine {
                 crate::bg_compress::wait_inflight_settled(root);
             }
         }
+        // #483/#484 root ordering: certification must be durable
+        // BEFORE any publish that bakes pre-publish DELETE/UPDATE
+        // records can become durable. Background publishes flip
+        // under `seal_publish_guard`, so when this record carries
+        // one and the barrier predicate fires, hold the guard from
+        // here (after every settle wait above — a settling publish
+        // needs the guard) across the apply and the post-apply
+        // barrier checkpoint below: the flip then cannot land
+        // between the checkpoint's sync and its `mark_synced`
+        // persist, which is exactly the window that left a baked
+        // generation beside rewound floors. A record carrying a
+        // synchronous close instead certifies BEFORE the apply
+        // (the inline seal flips inside the apply and takes the
+        // guard itself; holding it across would deadlock).
+        let sync_publish = publish_barrier && record_has_sync_publish(&record.kind);
+        if sync_publish {
+            self.checkpoint_applied()?;
+        }
+        let _seal_pub = if publish_barrier && !sync_publish && record_has_bg_publish(&record.kind) {
+            Some(crate::cluster::seal_publish_guard())
+        } else {
+            None
+        };
         // One statement, one log record: entries apply in order
         // under the caller's write lock, collecting publish targets
         // WITHOUT publishing (§3.6): physical rows land per entry,
@@ -602,14 +625,20 @@ impl crate::Engine {
         // checkpoint bounds the replay tail (#209).
         let need_checkpoint = publish_barrier
             || (!is_vacuum_record && (removes_a_table_name(&record.kind) || vacuumed));
-        if need_checkpoint {
-            self.checkpoint_applied()?;
-        }
+        // #483/#484 cap fix: release each applied chunked-DELETE
+        // staging anchor BEFORE the barrier checkpoint below.
+        // The checkpoint persists `applied_seq = durable(g)`,
+        // capped below `blocked_before_seq`; with a chunked-delete
+        // marker in this same record (a coalesced batch), running
+        // the checkpoint first persisted the floor below the
+        // DeleteBegin even when the same record's vacuum baked the
+        // delete — replay then re-landed the marker against the
+        // baked body and refused boot. Finishing staging first
+        // (its overlay pointer is already strict-published) lets
+        // the checkpoint certify the marker in the same persist.
         // Release each applied chunked-DELETE staging anchor. When
-        // a synchronous checkpoint ran above it ran with
-        // `blocked_before` still pinned (its persist holds applied
-        // below the Begin, the pre-existing behaviour); the finish
-        // + persist below then journals the unblocked pair without
+        // no synchronous checkpoint runs below, the finish +
+        // persist here journals the unblocked pair without
         // advancing `synced_seq` — certification of the delete is
         // deferred to the throttled checkpoint, never lost (the
         // deleted partitions keep their saved stamps/dirty state).
@@ -637,6 +666,18 @@ impl crate::Engine {
             // post-apply claim (direct `apply_log_record`
             // followers) certify at their next checkpoint.
             self.maybe_checkpoint_applied_locked();
+        }
+        if need_checkpoint {
+            // #483/#484: when the caller holds `seal_publish_guard`
+            // for this record's background publish (above), the
+            // barrier form keeps it held across this checkpoint's
+            // `mark_synced` persist — the flip cannot become
+            // durable before the certification it bakes under.
+            if _seal_pub.is_some() {
+                self.checkpoint_applied_barrier()?;
+            } else {
+                self.checkpoint_applied()?;
+            }
         }
         // heal-marker lifecycle: rewrite records
         // (vacuum/seal/compress/close) expire the partition's

@@ -681,11 +681,66 @@ pub(crate) fn overlay_publish_risk(handle: &TableHandle, date: Date) -> bool {
         return false;
     }
     let snaps = handle.disk_snapshots_grouped(&[date]);
+    // #483/#484: an unreadable snapshot is UNKNOWN risk, not no
+    // risk — the barrier must fire (it certifies pre-publish
+    // records); returning false here let a transient IO error
+    // skip the certification a later flip relied on.
     let Some(Ok(snap)) = snaps.first() else {
-        return false;
+        return true;
     };
     snap.deleted.as_ref().is_some_and(|d| d.deleted_count > 0)
         || snap.updated.as_ref().is_some_and(|u| !u.patches.is_empty())
+}
+
+/// Whether a SEAL/CLOSE publish for `(handle, date)` would rewrite
+/// the body at all (#484): live overlays to materialize, or a body
+/// that is not already sealed-clean (no parted index), in which
+/// case the seal permutes physical rows into cluster order. A
+/// permuted flip that becomes durable while the persisted floors
+/// still sit below the appends bricks restart replay (the appends
+/// re-land positionally into the permuted body). Unknown snapshot
+/// state is risk. A re-seal of an already sealed-clean,
+/// overlay-free partition rewrites the same row order, so replay
+/// appends stay positional and no barrier is owed.
+pub(crate) fn seal_rewrite_risk(handle: &TableHandle, date: Date) -> bool {
+    if handle.is_in_memory() {
+        return false;
+    }
+    let snaps = handle.disk_snapshots_grouped(&[date]);
+    let Some(Ok(snap)) = snaps.first() else {
+        return true;
+    };
+    let overlays = snap.deleted.as_ref().is_some_and(|d| d.deleted_count > 0)
+        || snap.updated.as_ref().is_some_and(|u| !u.patches.is_empty());
+    overlays || !matches!(snap.partition.cluster_parted_index(), Ok(Some(_)))
+}
+
+/// Whether the record contains a `ClosePartition` (#483/#484):
+/// close applies SYNCHRONOUSLY (its seal flips inline inside the
+/// apply, taking `seal_publish_guard` itself), so the caller must
+/// certify BEFORE the apply instead of holding the guard across
+/// it — holding the guard here would deadlock the inline seal.
+pub(super) fn record_has_sync_publish(kind: &RecordKind) -> bool {
+    match kind {
+        RecordKind::ClosePartition { .. } => true,
+        RecordKind::Batch { entries } => entries.iter().any(record_has_sync_publish),
+        _ => false,
+    }
+}
+
+/// Whether the record contains a background-scheduled publish
+/// (seal / vacuum / compress) (#483/#484): those applies only
+/// schedule the bg job, whose flip takes `seal_publish_guard`, so
+/// holding the guard across apply+barrier-checkpoint orders the
+/// certification persist strictly before any flip it covers.
+pub(super) fn record_has_bg_publish(kind: &RecordKind) -> bool {
+    match kind {
+        RecordKind::SealPartition { .. }
+        | RecordKind::VacuumPartition { .. }
+        | RecordKind::CompressPartition { .. } => true,
+        RecordKind::Batch { entries } => entries.iter().any(record_has_bg_publish),
+        _ => false,
+    }
 }
 
 /// Every table name a record touches (including Batch entries).

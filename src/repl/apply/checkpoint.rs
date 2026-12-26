@@ -15,21 +15,45 @@ impl crate::Engine {
     /// the body encoding). Overlay-free publishes stay deferred:
     /// DELETE/UPDATE latency (#382) is unaffected.
     pub(super) fn publish_barrier(&self, kind: &RecordKind) -> bool {
+        // #483/#484 predicate hardening: every arm is conservative
+        // in the same direction — a fence/snapshot that cannot
+        // prove "this publish rewrites nothing that bakes an
+        // overlay or permutes rows" fires the barrier. The vacuum
+        // fence names only the identities captured at statement
+        // time, so a live snapshot showing overlays (or failing to
+        // load, or the table not resolving) also fires it; a seal
+        // fires whenever it would rewrite/permutate the body
+        // (`seal_rewrite_risk`), not only when overlays are live.
         match kind {
             RecordKind::VacuumPartition {
+                table,
+                date,
                 deleted_count,
                 updated_txid,
                 ..
-            } => *deleted_count > 0 || updated_txid.is_some(),
+            } => {
+                *deleted_count > 0
+                    || updated_txid.is_some()
+                    || self
+                        .lookup_table(table)
+                        .map_or(true, |h| overlay_publish_risk(&h, *date))
+            }
             RecordKind::CompressPartition {
+                table,
+                date,
                 source_desc,
                 expected_desc,
                 ..
-            } => source_desc != expected_desc,
+            } => {
+                source_desc != expected_desc
+                    || self
+                        .lookup_table(table)
+                        .map_or(true, |h| overlay_publish_risk(&h, *date))
+            }
             RecordKind::SealPartition { table, date, .. }
             | RecordKind::ClosePartition { table, date } => self
                 .lookup_table(table)
-                .is_ok_and(|h| overlay_publish_risk(&h, *date)),
+                .map_or(true, |h| seal_rewrite_risk(&h, *date)),
             RecordKind::Batch { entries } => entries.iter().any(|e| self.publish_barrier(e)),
             _ => false,
         }
@@ -73,6 +97,22 @@ impl crate::Engine {
     /// again, and earlier records must not be replayed into the new
     /// table.
     pub(crate) fn checkpoint_applied(&self) -> Result<()> {
+        self.checkpoint_applied_inner(false)
+    }
+
+    /// Barrier form of [`Self::checkpoint_applied`] for the publish
+    /// certification barrier (#483/#484 root fix): the caller holds
+    /// `seal_publish_guard` across the whole apply+checkpoint, so
+    /// no background publish flip can become durable between the
+    /// sync below and the `mark_synced` persist that certifies the
+    /// baked records. The scoped sync therefore neither acquires
+    /// nor releases the guard here (it is already held — the mutex
+    /// is not reentrant); every other step is identical.
+    pub(crate) fn checkpoint_applied_barrier(&self) -> Result<()> {
+        self.checkpoint_applied_inner(true)
+    }
+
+    fn checkpoint_applied_inner(&self, guard_held: bool) -> Result<()> {
         let Some(state) = self.replication() else {
             return Ok(());
         };
@@ -112,7 +152,7 @@ impl crate::Engine {
             #[cfg(unix)]
             {
                 let saved = state.take_checkpoint_stamps();
-                match self.scoped_checkpoint_sync(root, &saved, cand_lsn) {
+                match self.scoped_checkpoint_sync(root, &saved, cand_lsn, guard_held) {
                     Ok(stamps) => {
                         state.store_checkpoint_stamps(stamps);
                     }
@@ -124,7 +164,11 @@ impl crate::Engine {
             }
             #[cfg(not(unix))]
             {
-                let _seal_pub = crate::cluster::seal_publish_guard();
+                let _seal_pub = if guard_held {
+                    None
+                } else {
+                    Some(crate::cluster::seal_publish_guard())
+                };
                 let mut roots = vec![root.to_path_buf()];
                 roots.extend(state.sync_roots_list());
                 let sym = crate::manifest_writer::sample_sym_watermark(root)?;
@@ -212,6 +256,7 @@ impl crate::Engine {
         root: &std::path::Path,
         saved: &crate::repl::state::CheckpointStamps,
         cand_lsn: u64,
+        guard_held: bool,
     ) -> Result<crate::repl::state::CheckpointStamps> {
         use std::io::ErrorKind;
         use std::os::unix::fs::MetadataExt;
@@ -228,7 +273,17 @@ impl crate::Engine {
                 m.ctime_nsec() as u32,
             ))
         }
-        let _seal_pub = crate::cluster::seal_publish_guard();
+        // `guard_held` (#483/#484 barrier): the caller already holds
+        // the guard across apply+checkpoint+`mark_synced`, so this
+        // walk neither re-acquires it (non-reentrant mutex) nor
+        // releases it before the fsync loop — a publish flip must
+        // not become durable in that window, before the
+        // certification persist below the caller completes.
+        let _seal_pub = if guard_held {
+            None
+        } else {
+            Some(crate::cluster::seal_publish_guard())
+        };
         let Some(state) = self.replication() else {
             return Ok(saved.clone());
         };

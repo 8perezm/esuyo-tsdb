@@ -713,3 +713,338 @@ fn update_replay_after_baking_publish_and_floor_rewind_474() {
          N=3 (vacuum, sealed-vacuum, compress)"
     );
 }
+
+/// The persisted floors exactly as durable on disk right now — the
+/// frontier a power loss leaves when no later persist survives.
+fn persisted_floors(state: &ReplState) -> (u64, u64, u64) {
+    (
+        state.persisted_applied_seq(),
+        state.persisted_synced_seq(),
+        state.persisted_seal_synced_seq(),
+    )
+}
+
+fn seed_clustered_400(engine: &Engine) {
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, rid LONG) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create clustered");
+    for chunk in 0..4 {
+        let mut vals = String::new();
+        for rid in chunk * 100..(chunk + 1) * 100 {
+            let d = if rid < 100 {
+                "2026-12-10"
+            } else {
+                "2026-12-11"
+            };
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!(
+                "('{d} 00:00:00','{}',{rid}.0,{rid},{rid})",
+                "ABCD".chars().nth(rid % 4).unwrap()
+            ));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .unwrap_or_else(|e| panic!("insert chunk {chunk}: {e}"));
+    }
+}
+
+/// Does the WAL hold a record whose debug rendering names `needle`?
+/// (Used to prove the TxDmlCommit case really logs that shape.)
+fn wal_has_kind(state: &ReplState, needle: &str) -> bool {
+    let Some(wal) = state.wal() else { return false };
+    let (first, last) = (wal.first_seq(), wal.last_seq());
+    (first..=last).any(|seq| {
+        wal.read_at(seq)
+            .ok()
+            .flatten()
+            .is_some_and(|r| format!("{:?}", r.kind).contains(needle))
+    })
+}
+
+/// Run the publish statement on its own thread with the scoped
+/// checkpoint's fsync-loop delay armed (4 s), and assert the
+/// generation flip (`CURRENT` appearance/change) does NOT land
+/// while the barrier checkpoint is inside that window: the flip
+/// must wait until the certification persist completes (#483/#484
+/// root ordering). Pre-fix the checkpoint released
+/// `seal_publish_guard` before its fsync loop (and compress never
+/// took it, and a plain seal never checkpointed at all), so the
+/// flip lands inside the window — a power loss there leaves the
+/// baked generation beside floors below the baked records and
+/// the next boot refuses. Returns after the statement completes
+/// and the flip has landed.
+#[cfg(feature = "fault-inject")]
+fn publish_must_wait_for_barrier(engine: &Arc<Engine>, root: &Path, stmt: &str, label: &str) {
+    let part_root = root.join("2026.12.11/t");
+    let current_path = part_root.join("CURRENT");
+    let before = std::fs::read_to_string(&current_path).ok();
+    let eng = Arc::clone(engine);
+    let stmt = stmt.to_string();
+    let handle = std::thread::spawn(move || {
+        esuyo_tsdb::repl::apply::set_checkpoint_sync_delay_ms(4000);
+        eng.execute(&stmt)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut flipped_early = false;
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(&current_path).ok() != before {
+            flipped_early = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let res = handle.join().expect("publish thread panicked");
+    assert!(
+        !flipped_early,
+        "{label}: publish flip landed BEFORE the barrier certification persisted \
+         (a power loss in that window bricks the next boot)"
+    );
+    res.unwrap_or_else(|e| panic!("{label} publish statement: {e:?}"));
+    // The flip lands once the checkpoint completes and releases.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(&current_path).ok() != before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("{label}: publish never flipped CURRENT after the barrier checkpoint");
+}
+
+/// #483/#484: a publish that bakes DELETE / TxDmlCommit /
+/// overlapping UPDATEs, or a plain seal that permutes rows, must
+/// not become durable before the certification of the records it
+/// bakes. Frontier evidence per case: the persisted floors
+/// captured just before the publish statement still sit below the
+/// baked records (no persist advanced them — the barrier
+/// checkpoint at the publish record is the first one that can),
+/// so a flip landing inside the checkpoint window leaves exactly
+/// the refused-boot mixture. The root fix holds
+/// `seal_publish_guard` across the barrier checkpoint persist
+/// (bg publishes), certifies before synchronous closes, widens
+/// the predicate (plain seal / unknown snapshot / fence-vs-live
+/// disagreement), unblocks chunked-delete staging before the
+/// checkpoint (the durable-cap hole), and makes compress take
+/// the guard. Each case asserts the flip waits out the armed
+/// checkpoint delay, then reopens exact off the real frontier.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn baked_publish_waits_for_barrier_certification_483() {
+    // Case 1: vacuum-baked DELETE (chunked delete marker).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("DELETE FROM t WHERE rid = 250")
+            .expect("delete");
+        let floors = persisted_floors(&state);
+        let applied_now = state.applied_seq();
+        assert!(
+            floors.1 < applied_now,
+            "frontier evidence: persisted synced {} still below applied {} before the vacuum — the barrier checkpoint is the first persist that can certify the appends+delete",
+            floors.1, applied_now
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &root,
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            "vacuum-DELETE",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 399, "one row deleted+baked: {want:?}");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after vacuum-baked DELETE must be exact"
+        );
+        drop(engine);
+    }
+
+    // Case 2: vacuum-baked TxDmlCommit (explicit tx: delete+update).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let pre_tx_seq = state.applied_seq();
+        // A TxDmlCommit is logged by the pgwire explicit-tx path
+        // (`explicit_tx_begin` is pub(crate); plain `BEGIN` is not
+        // an engine.execute statement). Forge the identical record
+        // shape and drive it through the production WAL append +
+        // apply path a follower/restart uses: delete rid=250
+        // (physical pos 150 in the 2026-12-11 partition, inserted
+        // in order) and update px=999 at rid=251 (pos 151), under
+        // the unsealed 0/0 layout.
+        {
+            use esuyo_tsdb::repl::record::{
+                TxDmlCommit, TxDmlDeletePartition, TxDmlTableCommit, UpdateColumnPatch,
+                UpdatePartitionCommit,
+            };
+            use esuyo_tsdb::{ColumnData, Date, RecordKind};
+            let date = Date::new(2026, 12, 11).expect("date");
+            // Unsealed 0/0 layout sentinel (type inferred from the
+            // record fields; LayoutDesc is not re-exported).
+            let layout = Default::default();
+            let mut bitmap = vec![0u8; 38];
+            bitmap[150 / 8] |= 1u8 << (150 % 8);
+            let kind = RecordKind::TxDmlCommit(TxDmlCommit {
+                txid: 483_001,
+                now_ns: 0,
+                tables: vec![TxDmlTableCommit {
+                    table: "t".to_string(),
+                    schema_version: 1,
+                    deletes: vec![TxDmlDeletePartition {
+                        date,
+                        layout,
+                        snapshot_end: 300,
+                        deleted_count: 1,
+                        bitmap,
+                    }],
+                    updates: vec![UpdatePartitionCommit {
+                        date,
+                        layout,
+                        snapshot_end: 300,
+                        patches: vec![UpdateColumnPatch {
+                            column: "px".to_string(),
+                            positions: vec![151],
+                            values: ColumnData::Float(vec![999.0]),
+                        }],
+                    }],
+                    inserts: vec![],
+                }],
+            });
+            let wal = state.wal().expect("wal attached");
+            let rec = wal.append(kind, 1).expect("append TxDmlCommit");
+            engine.apply_log_record(&rec).expect("apply TxDmlCommit");
+        }
+        assert!(
+            wal_has_kind(&state, "TxDmlCommit"),
+            "case 2 must log a TxDmlCommit record (WAL kinds checked)"
+        );
+        let floors = persisted_floors(&state);
+        assert!(
+            floors.0 <= pre_tx_seq,
+            "frontier evidence: persisted applied {} at/below pre-tx seq {} at publish time",
+            floors.0,
+            pre_tx_seq
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &root,
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            "vacuum-TxDmlCommit",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 399, "tx delete baked: {want:?}");
+        assert!(
+            want.iter().any(|r| r.contains("999")),
+            "tx update baked into the vacuumed body: {want:?}"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after vacuum-baked TxDmlCommit must be exact"
+        );
+        drop(engine);
+    }
+
+    // Case 3: plain SEAL of an unsealed partition permutes rows.
+    // No overlays exist, so the pre-fix barrier predicate (overlay
+    // risk only) never checkpoints; the flip lands permuted while
+    // the persisted floors still sit below the appends.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let floors = persisted_floors(&state);
+        let pre_seal_seq = state.applied_seq();
+        assert!(
+            floors.1 < pre_seal_seq,
+            "frontier evidence: persisted synced {} below the appends (applied {}) before the seal — no checkpoint ever advanced it",
+            floors.1, pre_seal_seq
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &root,
+            "SEAL TABLE t FOR DATE '2026-12-11'",
+            "plain-seal",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "sealed rows: {want:?}");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after plain-seal permutation must be exact"
+        );
+        drop(engine);
+    }
+
+    // Case 4: overlapping UPDATEs of the same row baked by one
+    // vacuum. The #474 replay proof can only accept the LAST
+    // update (the first's values are overwritten in the live
+    // body), so a below-floor replay fences on the first — the
+    // ordering fix must certify both before the flip instead.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let pre_update_seq = state.applied_seq();
+        engine
+            .execute("UPDATE t SET px = 111.0 WHERE rid = 250")
+            .expect("update 1");
+        engine
+            .execute("UPDATE t SET px = 222.0, qty = 7 WHERE rid = 250")
+            .expect("update 2 overlapping");
+        let floors = persisted_floors(&state);
+        assert!(
+            floors.0 <= pre_update_seq,
+            "frontier evidence: persisted applied {} at/below pre-update seq {} at publish time",
+            floors.0,
+            pre_update_seq
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &root,
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            "vacuum-overlapping-UPDATEs",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "rows after overlapping updates: {want:?}");
+        assert!(
+            want.iter().any(|r| r.contains("222")),
+            "last overlapping update is the baked value: {want:?}"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after overlapping UPDATEs baked by one vacuum must be exact (last value wins)"
+        );
+        drop(engine);
+    }
+
+    eprintln!(
+        "baked_publish_waits_for_barrier_483 cases examined: \
+         N=4 (vacuum-DELETE, vacuum-TxDmlCommit, plain-seal-permute, overlapping-UPDATEs)"
+    );
+}
