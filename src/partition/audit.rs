@@ -1517,13 +1517,13 @@ pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
 /// old generation directory and a later publish may recreate the
 /// same generation name with different bytes.
 #[cfg(unix)]
-pub(super) fn storage_dir_identity(storage: &Path) -> Option<(u64, u64)> {
+pub(crate) fn storage_dir_identity(storage: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     fs::metadata(storage).ok().map(|m| (m.dev(), m.ino()))
 }
 
 #[cfg(not(unix))]
-pub(super) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
+pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -1535,7 +1535,7 @@ pub(super) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
 /// pending-seal watermark clamp keeps any checkpoint from
 /// certifying the unpublished record, and a dropped partition
 /// has no sidecar to certify at all.
-pub(super) fn storage_superseded(storage: &Path, identity: Option<(u64, u64)>) -> bool {
+pub(crate) fn storage_superseded(storage: &Path, identity: Option<(u64, u64)>) -> bool {
     if !storage.is_dir() {
         return true;
     }
