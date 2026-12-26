@@ -366,6 +366,16 @@ static FAIL_BUILD: AtomicBool = AtomicBool::new(false);
 // `PAUSE_ROOT` park; `None` keeps the original global behaviour.
 #[cfg(any(test, feature = "fault-inject"))]
 static PAUSE_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+// #488: `#skip` matching jobs pass the checkpoint before the next one
+// parks, so a test can deterministically park the LAST of several
+// same-partition publishes by arming up front, instead of polling for
+// an intermediate on-disk state and racing the next job's build to
+// arm in time (the FULL-suite-only miss in
+// `pitr_restore_waits_for_replay_seal_publish_before_reporting`).
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_SKIP: AtomicU32 = AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static PAUSE_SEEN: AtomicU32 = AtomicU32::new(0);
 
 /// Arm a one-shot pause at a build checkpoint (1 = before build,
 /// 2 = after build, 3 = before publish).
@@ -377,9 +387,21 @@ pub fn set_pause(point: u32) {
 /// Arm a pause hook that only affects seal jobs under `root`.
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_pause_for_root(point: u32, root: Option<&std::path::Path>) {
+    set_pause_for_root_skipping(point, root, 0);
+}
+
+/// Arm a pause hook that lets the first `skip` matching jobs pass the
+/// checkpoint and parks the next matching job (#488). Arm this BEFORE
+/// the work is scheduled: the park then depends only on job order for
+/// the scoped root, never on a poller winning a race against the next
+/// job's build.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_pause_for_root_skipping(point: u32, root: Option<&std::path::Path>, skip: u32) {
     *PAUSE_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
     PAUSE_RELEASE.store(false, Ordering::SeqCst);
     PAUSE_REACHED.store(0, Ordering::SeqCst);
+    PAUSE_SKIP.store(skip, Ordering::SeqCst);
+    PAUSE_SEEN.store(0, Ordering::SeqCst);
     PAUSE_POINT.store(point, Ordering::SeqCst);
 }
 
@@ -544,6 +566,12 @@ fn pause(point: u32, root: &std::path::Path) {
         pause_applies(point, PAUSE_POINT.load(Ordering::SeqCst), root, &scoped)
     };
     if !applies {
+        return;
+    }
+    // #488: skipped matching jobs pass through; only the job after
+    // the skip count parks. Counting happens here (at the checkpoint
+    // itself), so scheduling delays cannot lose the park.
+    if PAUSE_SEEN.fetch_add(1, Ordering::SeqCst) < PAUSE_SKIP.load(Ordering::SeqCst) {
         return;
     }
     PAUSE_REACHED.store(point, Ordering::SeqCst);

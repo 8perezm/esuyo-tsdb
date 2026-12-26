@@ -147,16 +147,36 @@ use crate::error::{Error, Result};
 
 use catalog::{Backend, MemSymbols};
 
-/// Test-only: make the next statement fail once with the pre-write
-/// stale-handle `SchemaChanged` that a catalog swap can produce, so the
-/// engine's transparent re-resolution can be exercised deterministically.
+// Test-only: make the next statement fail once with the pre-write
+// stale-handle `SchemaChanged` that a catalog swap can produce, so the
+// engine's transparent re-resolution can be exercised deterministically.
+// Thread-local (#488): a process-global flag let a parallel test on
+// another thread steal the injection between the arming test's
+// `set_stale_handle_once()` and its own next statement, surfacing a
+// bogus `SchemaChanged("table \"t\" ...")` on the victim — the
+// FULL-suite-only failure of
+// `standalone_journal_unlink_resurrection_never_clobbers_later_commits`,
+// whose explicit-transaction staging (excluded from the transparent
+// retry) cannot absorb it. Same pattern as `STATEMENT_PANIC_ONCE`.
 #[cfg(any(test, feature = "fault-inject"))]
-static STALE_HANDLE_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static STALE_HANDLE_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
-/// Arm one stale-handle failure for the next `Engine::execute` (test-only).
+/// Arm one stale-handle failure for the next `Engine::execute` on this
+/// thread (test-only).
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_stale_handle_once() {
-    STALE_HANDLE_ONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+    STALE_HANDLE_ONCE.with(|c| c.set(true));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn consume_stale_handle_once() -> bool {
+    STALE_HANDLE_ONCE.with(|c| {
+        let armed = c.get();
+        c.set(false);
+        armed
+    })
 }
 
 // Test-only: make the next statement on this thread panic at entry,
@@ -2361,7 +2381,7 @@ impl Engine {
     ) -> Result<(QueryResult, ExecStats)> {
         cancel::check_token(token.as_deref())?;
         #[cfg(any(test, feature = "fault-inject"))]
-        if STALE_HANDLE_ONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if consume_stale_handle_once() {
             return Err(Error::SchemaChanged(
                 "table \"t\" schema changed (stale handle); retry the statement".to_string(),
             ));
@@ -4185,6 +4205,59 @@ mod stale_handle_tests {
             other => panic!("expected rows, got {other:?}"),
         };
         assert_eq!(rows[0][0], Value::Long(1));
+    }
+
+    /// #488 deterministic repro: the stale-handle injection is armed
+    /// on one thread and must fire only on that thread. The armer
+    /// rendezvous with the victim through channels, so the victim's
+    /// statement provably runs while the injection is armed. With a
+    /// process-global flag the victim (an INSERT ... SELECT, which
+    /// surfaces `SchemaChanged` instead of transparently retrying —
+    /// exactly the shape of the lib-test victim in #488) steals the
+    /// injection and fails; thread-local arming leaves it untouched
+    /// and the armer's own statement still sees the injected error.
+    #[test]
+    fn stale_handle_injection_stays_on_the_arming_thread() {
+        // Victim engine is built BEFORE the arm, so its first
+        // post-arm statement is the INSERT ... SELECT below.
+        let engine = Engine::in_memory();
+        engine
+            .execute("CREATE TABLE src (id LONG)")
+            .expect("victim create src");
+        engine
+            .execute("CREATE TABLE dst (id LONG)")
+            .expect("victim create dst");
+        engine
+            .execute("INSERT INTO src VALUES (1)")
+            .expect("victim seed");
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let armer = std::thread::spawn(move || {
+            let engine = Engine::in_memory();
+            engine
+                .execute("CREATE TABLE src (id LONG)")
+                .expect("create src");
+            engine
+                .execute("CREATE TABLE dst (id LONG)")
+                .expect("create dst");
+            engine.execute("INSERT INTO src VALUES (1)").expect("seed");
+            set_stale_handle_once();
+            armed_tx.send(()).expect("signal armed");
+            let _ = go_rx.recv();
+            let err = engine
+                .execute("INSERT INTO dst SELECT id FROM src")
+                .expect_err("arming thread's own injected failure must fire (N=1)");
+            matches!(err, Error::SchemaChanged(_))
+        });
+        armed_rx.recv().expect("armer armed");
+        engine
+            .execute("INSERT INTO dst SELECT id FROM src")
+            .expect("victim statement must not consume another thread's injection (N=1)");
+        let _ = go_tx.send(());
+        assert!(
+            armer.join().expect("armer thread"),
+            "arming thread's own injection must still fire (N=1)"
+        );
     }
 
     #[test]
