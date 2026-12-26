@@ -286,6 +286,11 @@ struct Captured {
     schema_table_id: Option<u64>,
     generation: Option<String>,
     storage: PathBuf,
+    /// `(dev, ino)` of `storage` at capture time (round-2 Finding C
+    /// hardening): a generation directory removed and recreated
+    /// under the same name with byte-identical contents must not
+    /// compare equal to the capture that read the old directory.
+    storage_identity: Option<(u64, u64)>,
     layout: LayoutDesc,
     rows: u64,
     columns: Vec<CapturedColumn>,
@@ -300,11 +305,12 @@ struct Captured {
 }
 
 /// Identity fields the re-verification compares (schema, generation,
-/// layout, rows, closed flag, attrs bytes) — everything the candidate
-/// depends on; CRCs are computed off-lock last.
+/// storage `(dev, ino)`, layout, rows, closed flag, attrs bytes) —
+/// everything the candidate depends on; CRCs are computed off-lock last.
 type IdentityKey = (
     Vec<u8>,
     Option<String>,
+    Option<(u64, u64)>,
     LayoutDesc,
     u64,
     bool,
@@ -319,6 +325,7 @@ impl Captured {
         (
             self.schema_bytes.clone(),
             self.generation.clone(),
+            self.storage_identity,
             self.layout,
             self.rows,
             self.closed,
@@ -385,6 +392,7 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
     if !storage.is_dir() {
         return Ok(None);
     }
+    let storage_identity = storage_dir_identity(&storage);
     let generation = if storage != part_root {
         let name = storage
             .file_name()
@@ -494,6 +502,7 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
         schema_table_id: parsed.table_id,
         generation,
         storage,
+        storage_identity,
         layout,
         rows,
         columns,
@@ -678,11 +687,19 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
         return Ok(None);
     }
     if let Err(e) = fs::rename(&tmp, &target) {
+        // Only a superseded generation may skip: the discriminator
+        // is the storage directory's `(dev, ino)` identity, sampled
+        // BEFORE the staging file is removed. Never gate on
+        // `!tmp.exists()` after `remove_file(&tmp)` — that is always
+        // true and would swallow every real rename IO error
+        // (EISDIR/EACCES/ENOSPC/…) on a live generation as
+        // "superseded", silently losing the sidecar (#487 round 2,
+        // review Finding A). A live directory's rename error
+        // propagates so the strict checkpoint fails loud and
+        // retries next round instead of certifying a stale cache.
+        let superseded = storage_superseded(storage, dir_identity);
         let _ = fs::remove_file(&tmp);
-        // The staging file vanished with its directory (the
-        // publish removed the whole generation, possibly
-        // recreating the name since): superseded, not an error.
-        if storage_superseded(storage, dir_identity) || !tmp.exists() {
+        if superseded {
             return Ok(None);
         }
         return Err(crate::error::io_path(e, &target));
@@ -1832,28 +1849,163 @@ mod tests {
         eprintln!("ensure_sidecar_skips_storage_superseded_mid_write: N=3 cases");
     }
 
-    /// #487: both `.checksums` writers (the integrity writer and
-    /// this sidecar refresh) allocate staging names from the one
-    /// shared counter, so interleaved allocations never collide —
-    /// with the old per-writer counters both handed out the same
-    /// `<pid>-<n>` name to concurrent publishes in one process.
+    /// #487 round 2 (review Finding A): a genuine rename IO error
+    /// on a LIVE storage directory must propagate — only a
+    /// superseded generation may be skipped. `.checksums` exists as
+    /// a directory, so `fs::rename(staging, target)` fails EISDIR
+    /// while the storage `(dev, ino)` is unchanged. N=3 storages,
+    /// plus a retry-after-removing-the-blocker case (the writer
+    /// must not wedge: once the cause is gone the same call
+    /// publishes).
     #[test]
-    fn checksums_staging_names_are_unique_across_writers() {
-        let storage = Path::new("gen-000001");
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            let p = checksums_staging_path(storage);
-            let name = p
-                .file_name()
-                .expect("staging file name")
-                .to_string_lossy()
-                .into_owned();
-            assert!(
-                crate::partition::is_checksums_staging_name(&name),
-                "staging name must stay sweeper/backup-parseable: {name}"
+    fn ensure_sidecar_rename_io_error_propagates_on_live_storage() {
+        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        for case in 0..3 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = dir.path().join("gen-000001");
+            fs::create_dir_all(&storage).expect("storage dir");
+            fs::create_dir(storage.join(CHECKSUMS_FILE)).expect("checksums blocker dir");
+            let before = storage_dir_identity(&storage).expect("storage identity");
+            let res = ensure_sidecar(&storage, &entries);
+            assert_eq!(
+                storage_dir_identity(&storage),
+                Some(before),
+                "case {case}: storage directory identity must be unchanged (live)"
             );
-            assert!(seen.insert(p), "duplicate staging path {name}");
+            let err = res.expect_err(&format!(
+                "case {case}: EISDIR rename on live storage must propagate, not skip"
+            ));
+            eprintln!("ensure_sidecar rename case {case}: propagated {err}");
+            // Retry after removing the blocker: publishes normally.
+            fs::remove_dir(storage.join(CHECKSUMS_FILE)).expect("remove blocker");
+            let got = ensure_sidecar(&storage, &entries)
+                .expect("retry after blocker removal must publish");
+            assert!(got.is_some(), "case {case}: retry must publish the sidecar");
+            assert!(storage.join(CHECKSUMS_FILE).is_file());
         }
-        eprintln!("checksums_staging_names_are_unique_across_writers: N=200 allocations");
+        eprintln!("ensure_sidecar_rename_io_error_propagates_on_live_storage: N=3 cases + retries");
+    }
+
+    /// #487 round 2: a genuine staging-create IO error (EACCES on
+    /// a read-only live storage dir) must also propagate, not be
+    /// skipped as superseded.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_sidecar_create_io_error_propagates_on_live_storage() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("gen-000001");
+        fs::create_dir_all(&storage).expect("storage dir");
+        fs::set_permissions(&storage, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        let res = ensure_sidecar(&storage, &entries);
+        fs::set_permissions(&storage, fs::Permissions::from_mode(0o755)).expect("chmod back");
+        assert!(
+            res.is_err(),
+            "EACCES on staging create with live storage must propagate: {res:?}"
+        );
+        eprintln!("ensure_sidecar_create_io_error_propagates_on_live_storage: N=1 case");
+    }
+
+    /// #487 round 2 (review Finding B): both `.checksums` writers
+    /// must allocate distinct staging names in one process,
+    /// observed from the ACTUAL staging files each writer creates
+    /// (via both pause hooks) — not merely by calling the shared
+    /// allocator repeatedly, which cannot observe a writer that
+    /// bypasses it. With the integrity writer on a private counter
+    /// both hooks report the same `…-0.tmp` name and this fails.
+    #[test]
+    fn both_checksums_writers_use_distinct_staging_names() {
+        use crate::partition::write_partition_checksums;
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = dir.path().join("gen-000001");
+        fs::create_dir_all(&storage).expect("storage dir");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let observe = |seen: &Arc<Mutex<Vec<String>>>, p: PathBuf| {
+            let seen = Arc::clone(seen);
+            Box::new(move || {
+                for e in fs::read_dir(&p).expect("read_dir").flatten() {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    if n.starts_with(".checksums") && n.ends_with(".tmp") {
+                        seen.lock().expect("lock").push(n);
+                    }
+                }
+            })
+        };
+        crate::partition::set_checksums_pause_hook(
+            storage.clone(),
+            observe(&seen, storage.clone()),
+        );
+        write_partition_checksums(&storage, &[]).expect("integrity sidecar");
+        set_sidecar_pause_hook(storage.clone(), observe(&seen, storage.clone()));
+        let _ = ensure_sidecar(&storage, &[("px".to_string(), 8, 0x1234_5678)]);
+        let names = seen.lock().expect("lock").clone();
+        eprintln!("both_checksums_writers_use_distinct_staging_names: N=2 names={names:?}");
+        assert_eq!(
+            names.len(),
+            2,
+            "both writers' staging names must be observed"
+        );
+        assert_ne!(
+            names[0], names[1],
+            "the two .checksums writers must never share a staging name: {names:?}"
+        );
+        for n in &names {
+            assert!(
+                crate::partition::is_checksums_staging_name(n),
+                "staging name must stay sweeper/backup-parseable: {n}"
+            );
+        }
+    }
+
+    /// #487 round 2 (review Finding C): the capture identity key
+    /// includes the storage directory's `(dev, ino)`, so a
+    /// generation removed and recreated under the same name (same
+    /// contents, different directory) never compares equal to the
+    /// capture that read the old directory — the re-verification
+    /// defers instead of certifying against the wrong generation.
+    #[test]
+    fn captured_identity_key_includes_storage_dev_ino() {
+        fn captured(storage_identity: Option<(u64, u64)>) -> Captured {
+            Captured {
+                table: "t".to_string(),
+                date: crate::types::Date::new(2026, 12, 11).expect("date"),
+                schema_bytes: vec![1, 2, 3],
+                schema_crc: 7,
+                schema_version: 1,
+                schema_table_id: None,
+                generation: Some("gen-000001".to_string()),
+                storage: PathBuf::from("/x/2026.12.11/t/gen-000001"),
+                storage_identity,
+                layout: LayoutDesc::default(),
+                rows: 2,
+                columns: Vec::new(),
+                deleted: None,
+                updated: None,
+                closed: false,
+                sorted_attrs: BTreeMap::new(),
+                grouped_attrs: BTreeMap::new(),
+                cluster_col: None,
+                attrs_bytes: None,
+                attrs_torn: false,
+            }
+        }
+        let base = captured(Some((10, 100)));
+        assert_eq!(
+            base.identity_key(),
+            captured(Some((10, 100))).identity_key()
+        );
+        assert_ne!(
+            base.identity_key(),
+            captured(Some((10, 101))).identity_key(),
+            "recreated generation dir (new ino) must not compare equal"
+        );
+        assert_ne!(
+            base.identity_key(),
+            captured(Some((11, 100))).identity_key(),
+            "moved generation dir (new dev) must not compare equal"
+        );
+        eprintln!("captured_identity_key_includes_storage_dev_ino: N=3 comparisons");
     }
 }

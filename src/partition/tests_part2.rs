@@ -838,6 +838,58 @@ fn checksums_write_skips_storage_removed_mid_write() {
     );
 }
 
+/// #487 round 2 (review Finding A): a genuine rename IO error on a
+/// LIVE storage directory must propagate from the integrity writer
+/// too — only a superseded generation may be skipped. The trusted
+/// form reaches the rename (the strict form's recorded-sidecar
+/// read would fail first on a `.checksums` directory). N=2 cases,
+/// plus a retry after removing the blocker (no wedge).
+#[test]
+fn checksums_rename_io_error_propagates_on_live_storage() {
+    let schema = schema();
+    for case in 0..2 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+        fs::create_dir(part.join(CHECKSUMS_FILE)).expect("checksums blocker dir");
+        let err = write_partition_checksums_trusted(&part, &schema).expect_err(&format!(
+            "case {case}: EISDIR rename on live storage must propagate, not skip"
+        ));
+        eprintln!("checksums_rename_io_error_propagates case {case}: propagated {err}");
+        fs::remove_dir(part.join(CHECKSUMS_FILE)).expect("remove blocker");
+        let leftovers: Vec<_> = fs::read_dir(&part)
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".checksums") && n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "case {case}: staging leftovers: {leftovers:?}");
+        write_partition_checksums_trusted(&part, &schema)
+            .expect("retry after blocker removal must publish");
+        assert!(part.join(CHECKSUMS_FILE).is_file(), "case {case}: retry published");
+    }
+    eprintln!("checksums_rename_io_error_propagates_on_live_storage: N=2 cases + retries");
+}
+
+/// #487 round 2: a genuine staging-create IO error (EACCES on a
+/// read-only live storage dir) must propagate from the integrity
+/// writer, not be skipped as superseded.
+#[cfg(unix)]
+#[test]
+fn checksums_create_io_error_propagates_on_live_storage() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+    fs::set_permissions(&part, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+    let res = write_partition_checksums(&part, &schema);
+    fs::set_permissions(&part, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert!(
+        res.is_err(),
+        "EACCES on staging create with live storage must propagate: {res:?}"
+    );
+    eprintln!("checksums_create_io_error_propagates_on_live_storage: N=1 case");
+}
+
 /// F3 edges: appends past the recorded length verify by prefix
 /// CRC; a file shortened after the sidecar (truncate) is
 /// skipped; a malformed sidecar is hard corruption.

@@ -1148,11 +1148,19 @@ fn write_partition_checksums_inner(
         return Ok(());
     }
     if let Err(e) = fs::rename(&tmp, storage.join(CHECKSUMS_FILE)) {
+        // Only a superseded generation may skip: the discriminator
+        // is the storage directory's `(dev, ino)` identity, sampled
+        // BEFORE the staging file is removed. Never gate on
+        // `!tmp.exists()` after `remove_file(&tmp)` — that is always
+        // true and would swallow every real rename IO error
+        // (EISDIR/EACCES/ENOSPC/…) on a live generation as
+        // "superseded", silently losing the sidecar (#487 round 2,
+        // review Finding A). A live directory's rename error
+        // propagates (strict callers fail loud and retry; the
+        // best-effort callers keep their swallow-by-design policy).
+        let superseded = storage_superseded(storage, dir_identity);
         let _ = fs::remove_file(&tmp);
-        // The staging file vanished with its directory (the
-        // publish removed the whole generation, possibly
-        // recreating the name since): superseded, not an error.
-        if storage_superseded(storage, dir_identity) || !tmp.exists() {
+        if superseded {
             return Ok(());
         }
         return Err(crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)));
