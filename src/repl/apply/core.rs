@@ -519,20 +519,82 @@ pub(super) fn collect_insert_targets(kind: &RecordKind, out: &mut Vec<(String, D
     }
 }
 
-/// Collect the `(table, date)` partitions a `TxDmlCommit` touches
-/// (inserts, deletes and updates). Returns `true` only for a
-/// `TxDmlCommit` (or a `Batch` made solely of `TxDmlCommit`s plus
-/// layout-neutral `SeqAlloc`/`Noop` entries), so the caller can use
-/// the partition-scoped settle barrier for the touched partitions
-/// instead of the coarse root-wide `wait_all`. The commit's
-/// positions were fenced against the settled layout of exactly
-/// these partitions at build time (the leader settles them before
-/// taking commit guards), so waiting for all of them — not just
-/// vacuuming ones — is the targeted form of the old `wait_all`
-/// guarantee, and it avoids waiting on unrelated partitions whose
-/// publish needs a commit guard the manual-commit thread holds.
-pub(super) fn collect_txdml_targets(kind: &RecordKind, out: &mut Vec<(String, Date)>) -> bool {
+/// Collect the `(table, date)` partitions an apply-barrier record
+/// names, for the partition-scoped settle barrier (#404 F3):
+/// returns `true` (with the named partitions in `out`, possibly
+/// empty) when the record's positions/layouts are fenced against
+/// exactly those partitions, and `false` when the caller must fall
+/// back to the coarse root-wide settle (DDL and anything else).
+///
+/// Per kind:
+/// * `Append`, `SeqAlloc`, `Noop`: as today (in practice the
+///   cheaper insert-target branch runs first; an `Append` reaching
+///   this collector — a mixed `Batch` — names its partition).
+/// * `DeleteBegin`/`DeleteChunk`/`DeleteAbort`: no wait. They only
+///   feed / drop in-memory chunked-delete staging (keyed by txid);
+///   no partition layout is read and no position moves.
+/// * `DeleteCommit`, `DeleteCommitMarker`, `UpdateCommit`,
+///   `TxCommit`, `TxDmlCommit`: the partitions they name. Their
+///   positions were fenced against the settled layout of exactly
+///   those partitions at build time (leaders settle before logging),
+///   so settling only them preserves the log-order guarantee.
+/// * `SealPartition`, `VacuumPartition`, `CompressPartition`,
+///   `ClosePartition`: their own partition — a prior in-flight job
+///   for the same partition must publish first, or the record's
+///   epoch/layout fence could be overtaken by that publish.
+/// * `Batch`: the union of its entries; any entry that falls back
+///   to root-wide makes the whole batch root-wide.
+///
+/// Apply is serial and layout jobs are scheduled only by applying
+/// earlier log records, so the targeted settle still waits out
+/// every job scheduled at an earlier log position for a named
+/// partition; jobs for other partitions belong to records this one
+/// does not fence against and settle before their own records.
+pub(crate) fn collect_apply_barrier_targets(
+    kind: &RecordKind,
+    out: &mut Vec<(String, Date)>,
+) -> bool {
     match kind {
+        RecordKind::Append { table, date, .. } => {
+            out.push((table.clone(), *date));
+            true
+        }
+        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
+        RecordKind::DeleteBegin { .. }
+        | RecordKind::DeleteChunk { .. }
+        | RecordKind::DeleteAbort { .. } => true,
+        RecordKind::DeleteCommit {
+            table, partitions, ..
+        } => {
+            for p in partitions {
+                out.push((table.clone(), p.date));
+            }
+            true
+        }
+        RecordKind::DeleteCommitMarker {
+            table, partitions, ..
+        } => {
+            for p in partitions {
+                out.push((table.clone(), p.date));
+            }
+            true
+        }
+        RecordKind::UpdateCommit {
+            table, partitions, ..
+        } => {
+            for p in partitions {
+                out.push((table.clone(), p.date));
+            }
+            true
+        }
+        RecordKind::TxCommit {
+            table, partitions, ..
+        } => {
+            for p in partitions {
+                out.push((table.clone(), p.date));
+            }
+            true
+        }
         RecordKind::TxDmlCommit(commit) => {
             for t in &commit.tables {
                 for p in &t.inserts {
@@ -547,10 +609,19 @@ pub(super) fn collect_txdml_targets(kind: &RecordKind, out: &mut Vec<(String, Da
             }
             true
         }
-        RecordKind::SeqAlloc { .. } | RecordKind::Noop => true,
+        RecordKind::SealPartition { table, date, .. }
+        | RecordKind::VacuumPartition { table, date, .. }
+        | RecordKind::CompressPartition { table, date, .. }
+        | RecordKind::ClosePartition { table, date } => {
+            out.push((table.clone(), *date));
+            true
+        }
         RecordKind::Batch { entries } => {
             let mut inner: Vec<(String, Date)> = Vec::new();
-            if entries.iter().all(|e| collect_txdml_targets(e, &mut inner)) {
+            if entries
+                .iter()
+                .all(|e| collect_apply_barrier_targets(e, &mut inner))
+            {
                 out.extend(inner);
                 true
             } else {
@@ -689,7 +760,7 @@ pub(crate) fn overlay_publish_risk(handle: &TableHandle, date: Date) -> bool {
 }
 
 /// Every table name a record touches (including Batch entries).
-pub(super) fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
+pub(crate) fn record_table_names<'a>(kind: &'a RecordKind, out: &mut Vec<&'a str>) {
     match kind {
         RecordKind::CreateTable { name, .. }
         | RecordKind::DropTable { name }
@@ -2260,4 +2331,175 @@ pub(super) fn slice_cell_key(slice: &ColumnSlice<'_>, row: usize) -> Result<Cell
             .map(|&u| CellKey::Uuid((!u.is_null()).then_some(u))),
     };
     key.ok_or_else(|| missing_cell(0, row))
+}
+
+#[cfg(test)]
+mod apply_barrier_target_tests {
+    use super::*;
+    use crate::partition::LayoutDesc;
+    use crate::repl::record::{
+        DeletePartitionMeta, TxDmlCommit, TxDmlInsertPartition, TxDmlTableCommit,
+        TxPartitionCommit, TxPlacement,
+    };
+
+    fn day() -> Date {
+        Date::parse("2026.12.11").expect("date")
+    }
+
+    fn collect(kind: &RecordKind) -> (bool, Vec<(String, Date)>) {
+        let mut out = Vec::new();
+        let ok = collect_apply_barrier_targets(kind, &mut out);
+        (ok, out)
+    }
+
+    /// #404 F3: chunked-delete staging records move no positions and
+    /// read no layout, so the barrier waits for nothing.
+    #[test]
+    fn delete_staging_records_wait_for_nothing() {
+        for kind in [
+            RecordKind::DeleteBegin {
+                txid: 7,
+                table: "t".into(),
+                schema_version: 1,
+                now_ns: 0,
+                partitions: vec![],
+            },
+            RecordKind::DeleteChunk {
+                txid: 7,
+                date: day(),
+                offset: 0,
+                bytes: vec![1, 2, 3],
+            },
+            RecordKind::DeleteAbort { txid: 7 },
+        ] {
+            let (ok, out) = collect(&kind);
+            assert!(ok, "{kind:?} must stay targeted");
+            assert!(out.is_empty(), "{kind:?} must name no partition");
+        }
+    }
+
+    /// #404 F3: positional commits and layout records name exactly
+    /// the partitions whose settled layout they fence against.
+    #[test]
+    fn named_records_collect_their_partitions() {
+        let d = day();
+        let meta = DeletePartitionMeta {
+            date: d,
+            layout: LayoutDesc::default(),
+            snapshot_end: 0,
+            deleted_count: 0,
+            bitmap_len: 0,
+        };
+        for (kind, want) in [
+            (
+                RecordKind::DeleteCommitMarker {
+                    txid: 1,
+                    table: "t".into(),
+                    schema_version: 1,
+                    now_ns: 0,
+                    partitions: vec![meta],
+                },
+                vec![("t".to_string(), d)],
+            ),
+            (
+                RecordKind::SealPartition {
+                    table: "t".into(),
+                    date: d,
+                    target_rows: None,
+                    expected_epoch: None,
+                },
+                vec![("t".to_string(), d)],
+            ),
+            (
+                RecordKind::VacuumPartition {
+                    table: "t".into(),
+                    date: d,
+                    source_desc: LayoutDesc::default(),
+                    deleted_txid: None,
+                    deleted_count: 0,
+                    updated_txid: None,
+                    deleted_crc32c: 0,
+                    updated_crc32c: 0,
+                    post_body_rows: 0,
+                    post_parted_crc: 0,
+                },
+                vec![("t".to_string(), d)],
+            ),
+            (
+                RecordKind::TxCommit {
+                    txid: 1,
+                    table: "t".into(),
+                    schema_version: 1,
+                    partitions: vec![TxPartitionCommit {
+                        date: d,
+                        placement: TxPlacement::InPlace,
+                        start_row: 0,
+                        row_count: 0,
+                    }],
+                },
+                vec![("t".to_string(), d)],
+            ),
+            (
+                RecordKind::TxDmlCommit(TxDmlCommit {
+                    txid: 1,
+                    now_ns: 0,
+                    tables: vec![TxDmlTableCommit {
+                        table: "t".into(),
+                        schema_version: 1,
+                        deletes: vec![],
+                        updates: vec![],
+                        inserts: vec![TxDmlInsertPartition {
+                            date: d,
+                            start_row: 0,
+                            columns: vec![],
+                        }],
+                    }],
+                }),
+                vec![("t".to_string(), d)],
+            ),
+        ] {
+            let (ok, out) = collect(&kind);
+            assert!(ok, "{kind:?} must stay targeted");
+            assert_eq!(out, want, "{kind:?}");
+        }
+    }
+
+    /// #404 F3: DDL (and anything not enumerated) falls back to the
+    /// root-wide settle; a Batch unions its entries' targets and one
+    /// root-wide entry makes the whole batch root-wide.
+    #[test]
+    fn unlisted_kinds_and_batches_fall_back_to_all() {
+        let d = day();
+        let ddl = RecordKind::CreateTable {
+            name: "x".into(),
+            schema: vec![],
+            cluster_by: None,
+            primary_key: vec![],
+        };
+        let (ok, out) = collect(&ddl);
+        assert!(!ok && out.is_empty(), "DDL must wait root-wide");
+
+        let seal_b = RecordKind::SealPartition {
+            table: "b".into(),
+            date: d,
+            target_rows: None,
+            expected_epoch: None,
+        };
+        let staging = RecordKind::DeleteChunk {
+            txid: 9,
+            date: d,
+            offset: 0,
+            bytes: vec![0],
+        };
+        let (ok, out) = collect(&RecordKind::Batch {
+            entries: vec![staging, seal_b.clone()],
+        });
+        assert!(ok, "staging + seal batch must stay targeted");
+        assert_eq!(out, vec![("b".to_string(), d)]);
+
+        let (ok, _) = collect(&RecordKind::Batch {
+            entries: vec![seal_b, ddl],
+        });
+        assert!(!ok, "one root-wide entry must make the batch root-wide");
+    }
 }
