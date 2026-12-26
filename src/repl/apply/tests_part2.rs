@@ -3797,15 +3797,20 @@ fn compress_replay_fences_future_alter_with_mismatched_layout() {
     );
 }
 
-/// #366 mechanism (apply): applying a `SealPartition` record whose
-/// pre-apply settle snapshot contains seal A must complete while
-/// seal B — scheduled directly after the snapshot was gathered and
-/// held at publish — is still parked. Apply is serial, so B
-/// belongs to a later log position than the record being applied;
-/// waiting for the snapshot set in full preserves log-order
-/// determinism without letting B's stream freeze the apply thread.
-/// On the pre-fix code the else branch re-gathers B in
-/// `wait_all_settled` and the apply wedges behind the held B.
+/// #366 mechanism (apply): applying a root-wide-barrier record
+/// (`CreateTable` — DDL stays in the else branch after #404 F3)
+/// whose pre-apply settle snapshot contains seal A must complete
+/// while seal B — scheduled directly after the snapshot was
+/// gathered and held at publish — is still parked. Apply is
+/// serial, so B belongs to a later log position than the record
+/// being applied; waiting for the snapshot set in full preserves
+/// log-order determinism without letting B's stream freeze the
+/// apply thread. On the pre-fix code the else branch re-gathers B
+/// in `wait_all_settled` and the apply wedges behind the held B.
+/// (The record was a `SealPartition` before #404 F3 moved seal
+/// records to the partition-targeted barrier, whose wait does not
+/// take this gather snapshot; the targeted class is pinned by
+/// `tests/intent_404.rs`.)
 /// N=1 record examined; exact row/seal state asserted after the
 /// stream is released.
 #[test]
@@ -3860,15 +3865,18 @@ fn apply_else_branch_snapshot_ignores_later_held_seal_366() {
     let wal = state.wal().expect("wal");
     let record = wal
         .append_no_wait(
-            RecordKind::SealPartition {
-                table: "t".to_string(),
-                date: d11,
-                target_rows: None,
-                expected_epoch: None,
+            RecordKind::CreateTable {
+                name: "u366".to_string(),
+                schema: vec![
+                    crate::types::ColumnDef::new("id", crate::types::ColumnType::Long)
+                        .expect("id col"),
+                ],
+                cluster_by: None,
+                primary_key: vec![],
             },
             1,
         )
-        .expect("append seal record");
+        .expect("append create record");
 
     // Park seal A (day10) before build.
     crate::bg_seal::set_pause_for_root(1, Some(&part10));
@@ -3893,10 +3901,8 @@ fn apply_else_branch_snapshot_ignores_later_held_seal_366() {
     let gathered = crate::bg_seal::wait_gather_park(Duration::from_secs(20));
     // Schedule seal B (day11) after the snapshot; B queues behind
     // the parked A on the single bg-seal worker and parks held at
-    // publish once A is released. (The record being applied is
-    // B's own SealPartition: its scheduling dedups against the
-    // held job when apply resumes.) Collect flags first and
-    // release everything before asserting.
+    // publish once A is released. Collect flags first and release
+    // everything before asserting.
     crate::bg_seal::set_hold_stream_for_root(true, Some(&part11));
     crate::bg_seal::schedule_handle_auto(Arc::clone(&handle), d11).expect("schedule seal B");
     // Release gather (snapshot = {A}) and A: A publishes, then B
@@ -3920,6 +3926,9 @@ fn apply_else_branch_snapshot_ignores_later_held_seal_366() {
              snapshot (#366 unbounded re-gather; N=1 record)"
     );
     assert_eq!(first.expect("checked above"), "ok");
+    engine
+        .lookup_table("u366")
+        .expect("the applied CreateTable record must land");
     assert!(
         crate::bg_seal::wait_for_seal(&part11, d11, Duration::from_secs(20)),
         "seal B never settled after release"

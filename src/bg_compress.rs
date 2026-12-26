@@ -557,6 +557,61 @@ fn fail(job: &Job, msg: (std::io::ErrorKind, String)) {
     mark_done(&job.done, Some(msg), None);
 }
 
+/// Whether a compress job that exhausted its inline budget (or
+/// hit a transient build IO error) requeues instead of parking
+/// as failed (#404 F4): record-driven jobs (`record_seq > 0`) are
+/// the log's redo. Codec-fence mismatches are NOT requeued — they
+/// are a permanent divergence signal, settled loud with the clamp
+/// held (see the `fail` sites below).
+fn record_job_requeues(job: &Job) -> bool {
+    job.record_seq > 0
+}
+
+/// Re-send a copy of `job` after a capped backoff (#404 F4),
+/// mirroring the auto-seal-hold requeue below: the done signal
+/// stays pending (waiters keep waiting, clamp held) and the
+/// worker thread stays free meanwhile.
+fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
+    let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
+    stats_add(|s| s.retries += 1);
+    eprintln!(
+        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+        job.root.display(),
+        job.date,
+        job.attempts
+    );
+    let again = Job {
+        handle: Arc::clone(&job.handle),
+        table: job.table.clone(),
+        root: job.root.clone(),
+        date: job.date,
+        schema: job.schema.clone(),
+        source_desc: job.source_desc,
+        expected_desc: job.expected_desc,
+        suite: job.suite,
+        plan_id: job.plan_id,
+        attempts: job.attempts,
+        layout: job.layout.take(),
+        done: Arc::clone(&job.done),
+        record_seq: job.record_seq,
+    };
+    let done = Arc::clone(&job.done);
+    let txc = tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(backoff_ms));
+        if txc.send(again).is_err() {
+            mark_done(
+                &done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "bg-compress worker unavailable on requeue".into(),
+                )),
+                None,
+            );
+        }
+    });
+}
+
 fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
     loop {
         if target_retired(job) {
@@ -670,17 +725,30 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                             std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                             continue;
                         }
+                        if record_job_requeues(job) {
+                            requeue_job(job, tx);
+                            return;
+                        }
                     }
                 }
                 fail(job, err_tuple(e));
                 return;
             }
             Err(e) => {
-                // Codec fence mismatch (CorruptColumnFile naming the
-                // expected crc) and every other build error: never
+                // Transient IO build errors on a record job requeue
+                // with backoff (#404 F4): the record is the redo and
+                // must publish without a restart once the fault
+                // clears (clamp held meanwhile). Codec fence
+                // mismatches (CorruptColumnFile naming the expected
+                // crc) and every other build error are never
                 // retried here — the publish never happened, the
                 // clamp stays, and the settled error is the fence
                 // record for this node.
+                if record_job_requeues(job) && matches!(e, Error::Io(_)) {
+                    job.attempts += 1;
+                    requeue_job(job, tx);
+                    return;
+                }
                 fail(job, err_tuple(&e));
                 return;
             }

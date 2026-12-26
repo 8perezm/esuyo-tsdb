@@ -75,9 +75,9 @@ pub use self::core::arm_overlap_verify_pause;
 pub(crate) use self::core::auto_seal_vacuum_risk;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::core::checkpoint_sync_delay_hook;
+use self::core::collect_apply_barrier_targets;
 use self::core::collect_delete_marker_txids;
 use self::core::collect_insert_targets;
-use self::core::collect_txdml_targets;
 use self::core::concat_append_columns;
 use self::core::epoch_marker_fault_armed;
 #[cfg(test)]

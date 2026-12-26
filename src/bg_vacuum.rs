@@ -162,7 +162,7 @@ static PAUSE_REACHED: AtomicU32 = AtomicU32::new(0);
 #[cfg(any(test, feature = "fault-inject"))]
 static PAUSE_RELEASE: AtomicBool = AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
-static FAIL_BUILD: AtomicBool = AtomicBool::new(false);
+static FAIL_BUILDS: AtomicU32 = AtomicU32::new(0);
 // Scope the hook to a partition root. The pause state is process-global,
 // so without a scope, unrelated vacuums from other tests in the same test
 // binary park at the hook and satisfy `wait_pause`, letting a test proceed
@@ -204,7 +204,35 @@ pub fn release_pause() {
 
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn fail_next_build() {
-    FAIL_BUILD.store(true, Ordering::SeqCst);
+    fail_next_builds(1);
+}
+
+/// Inject failures into the next `n` builds (#404 F4 tests: more
+/// than the inline retry budget, so a record job must requeue
+/// instead of parking as failed). `fail_next_builds(0)` clears.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn fail_next_builds(n: u32) {
+    FAIL_BUILDS.store(n, Ordering::SeqCst);
+}
+
+/// Consume one armed injected build failure, if any.
+#[cfg(any(test, feature = "fault-inject"))]
+fn consume_fail_build() -> bool {
+    let mut n = FAIL_BUILDS.load(Ordering::SeqCst);
+    loop {
+        if n == 0 {
+            return false;
+        }
+        match FAIL_BUILDS.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => n = actual,
+        }
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn consume_fail_build() -> bool {
+    false
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
@@ -739,6 +767,58 @@ fn refresh_fence(job: &mut Job) -> bool {
     }
 }
 
+/// Whether a vacuum job that exhausted its inline budget
+/// requeues instead of parking as failed (#404 F4): record-driven
+/// jobs (`record_seq > 0`, not explicit) are the log's redo.
+/// Explicit statements keep today's propagate-and-settle-failed
+/// contract (their caller waits on the outcome).
+fn record_job_requeues(job: &Job) -> bool {
+    job.record_seq > 0 && !job.explicit
+}
+
+/// Re-send a copy of `job` after a capped backoff (#404 F4),
+/// mirroring the auto-seal-hold requeue below: the done signal
+/// stays pending (waiters keep waiting, clamp held) and the
+/// worker thread stays free meanwhile.
+fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
+    let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
+    stats_add(|s| s.retries += 1);
+    eprintln!(
+        "[repl] bg vacuum job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+        job.root.display(),
+        job.date,
+        job.attempts
+    );
+    let again = Job {
+        handle: Arc::clone(&job.handle),
+        table: job.table.clone(),
+        root: job.root.clone(),
+        date: job.date,
+        schema: job.schema.clone(),
+        fence: job.fence.clone(),
+        attempts: job.attempts,
+        explicit: job.explicit,
+        layout: job.layout.take(),
+        done: Arc::clone(&job.done),
+        record_seq: job.record_seq,
+    };
+    let done = Arc::clone(&job.done);
+    let txc = tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(backoff_ms));
+        if txc.send(again).is_err() {
+            mark_done(
+                &done,
+                Some((
+                    std::io::ErrorKind::Other,
+                    "bg-vacuum worker unavailable on requeue".into(),
+                )),
+                None,
+            );
+        }
+    });
+}
+
 fn process_job(job: &mut Job, tx: &Sender<Job>) {
     {
         let mut state = coord().state.lock().expect("bg-vacuum state");
@@ -786,13 +866,16 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
             return;
         }
         pause(1, &job.root);
-        #[cfg(any(test, feature = "fault-inject"))]
-        if FAIL_BUILD.swap(false, Ordering::SeqCst) {
+        if consume_fail_build() {
             stats_add(|s| s.retries += 1);
             job.attempts += 1;
             if !job.explicit && job.attempts < 5 {
                 std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                 continue;
+            }
+            if record_job_requeues(job) {
+                requeue_job(job, tx);
+                return;
             }
             mark_done(
                 &job.done,
@@ -828,6 +911,10 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 if !job.explicit && job.attempts < 5 {
                     std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                     continue;
+                }
+                if record_job_requeues(job) {
+                    requeue_job(job, tx);
+                    return;
                 }
                 mark_done(&job.done, Some(msg), None);
                 return;
@@ -884,6 +971,10 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 if !job.explicit && job.attempts < 5 && refresh_fence(job) {
                     std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                     continue;
+                }
+                if record_job_requeues(job) {
+                    requeue_job(job, tx);
+                    return;
                 }
                 mark_done(&job.done, Some((kind, msg)), None);
                 return;
