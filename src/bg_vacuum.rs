@@ -42,6 +42,16 @@ struct Job {
     /// watermark while unsettled, released by the worker (or just
     /// before the post-publish checkpoint).
     record_seq: u64,
+    /// First build/publish failure of this job (#490 ceiling):
+    /// the permanent-fault deadline is measured from here across
+    /// requeues. `None` until the first failure.
+    first_failure: Option<Instant>,
+    /// True once the job settled FAILED at the ceiling (#490):
+    /// the error is visible (`settled_error`, waiters released,
+    /// PITR refuses) and the clamp stays held, while silent
+    /// background retries continue so a healed fault still
+    /// publishes in place.
+    surfaced: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -343,6 +353,8 @@ fn schedule(
         layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
         done: Arc::clone(&done),
         record_seq,
+        first_failure: None,
+        surfaced: false,
     };
     // Clamp the seal watermark below this record until the worker
     // settles the job (shared registry in bg_seal).
@@ -776,19 +788,57 @@ fn record_job_requeues(job: &Job) -> bool {
     job.record_seq > 0 && !job.explicit
 }
 
+/// Surface a record job's permanent failure at the #490 ceiling
+/// (mirrors `bg_seal::surface_failure`): settle it FAILED loudly
+/// (error visible via `settled_error`, waiters released, PITR
+/// refuses) while the caller keeps the job requeueing silently
+/// in the background. The clamp is NOT released: `settled_ok`
+/// stays false, so a restart redoes the record and a later
+/// background success clears the error and releases it.
+fn surface_failure(job: &mut Job, err: (std::io::ErrorKind, String)) {
+    job.surfaced = true;
+    eprintln!(
+        "[repl] bg vacuum job for {} at {} settled FAILED after {:?} of repeated failures \
+         (#490 ceiling): {:?}:{}; retention clamp held, retrying silently in the \
+         background every {} ms until the fault clears or the node restarts \
+         (restart redoes the record)",
+        job.root.display(),
+        job.date,
+        crate::bg_seal::RECORD_JOB_CEILING,
+        err.0,
+        err.1,
+        crate::bg_seal::SURFACED_REQUEUE_BACKOFF_MS,
+    );
+    mark_done(&job.done, Some(err), None);
+}
+
 /// Re-send a copy of `job` after a capped backoff (#404 F4),
 /// mirroring the auto-seal-hold requeue below: the done signal
 /// stays pending (waiters keep waiting, clamp held) and the
-/// worker thread stays free meanwhile.
+/// worker thread stays free meanwhile. Exception (#490): a job
+/// that already surfaced FAILED at the ceiling has a done signal
+/// marked failed — waiters are released, the clamp stays held,
+/// and the requeue runs silently on the slow background backoff
+/// until a success settle clears the error.
 fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
-    let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
+    // A surfaced job (#490 ceiling) retries silently on the slow
+    // background backoff: its failure already went loud once via
+    // `surface_failure`, and a permanent fault must not flood the
+    // log one line per retry.
+    let backoff_ms = if job.surfaced {
+        crate::bg_seal::SURFACED_REQUEUE_BACKOFF_MS
+    } else {
+        crate::bg_seal::requeue_backoff_ms(job.attempts)
+    };
     stats_add(|s| s.retries += 1);
-    eprintln!(
-        "[repl] bg vacuum job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
-        job.root.display(),
-        job.date,
-        job.attempts
-    );
+    if !job.surfaced {
+        eprintln!(
+            "[repl] bg vacuum job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+            job.root.display(),
+            job.date,
+            job.attempts
+        );
+    }
     let again = Job {
         handle: Arc::clone(&job.handle),
         table: job.table.clone(),
@@ -801,6 +851,8 @@ fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
         layout: job.layout.take(),
         done: Arc::clone(&job.done),
         record_seq: job.record_seq,
+        first_failure: job.first_failure,
+        surfaced: job.surfaced,
     };
     let done = Arc::clone(&job.done);
     let txc = tx.clone();
@@ -857,6 +909,8 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 layout: job.layout.take(),
                 done: Arc::clone(&job.done),
                 record_seq: job.record_seq,
+                first_failure: job.first_failure,
+                surfaced: job.surfaced,
             };
             let txc = tx.clone();
             std::thread::spawn(move || {
@@ -869,22 +923,26 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         if consume_fail_build() {
             stats_add(|s| s.retries += 1);
             job.attempts += 1;
-            if !job.explicit && job.attempts < 5 {
+            crate::bg_seal::note_first_failure(&mut job.first_failure);
+            let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
+            let err = (
+                std::io::ErrorKind::Other,
+                "injected background vacuum build failure".to_string(),
+            );
+            if !job.explicit && job.attempts < 5 && !job.surfaced && !hit {
                 std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                 continue;
             }
             if record_job_requeues(job) {
+                // #490 ceiling: surface FAILED loudly once, then
+                // retry silently in the background.
+                if !job.surfaced && hit {
+                    surface_failure(job, err.clone());
+                }
                 requeue_job(job, tx);
                 return;
             }
-            mark_done(
-                &job.done,
-                Some((
-                    std::io::ErrorKind::Other,
-                    "injected background vacuum build failure".into(),
-                )),
-                None,
-            );
+            mark_done(&job.done, Some(err), None);
             return;
         }
         // Nothing to reclaim (standalone sweep races / idempotent replay).
@@ -908,11 +966,18 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 stats_add(|s| s.retries += 1);
                 let msg = err_tuple(&e);
                 job.attempts += 1;
-                if !job.explicit && job.attempts < 5 {
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
+                if !job.explicit && job.attempts < 5 && !job.surfaced && !hit {
                     std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                     continue;
                 }
                 if record_job_requeues(job) {
+                    // #490 ceiling: surface FAILED loudly once,
+                    // then retry silently in the background.
+                    if !job.surfaced && hit {
+                        surface_failure(job, msg.clone());
+                    }
                     requeue_job(job, tx);
                     return;
                 }
@@ -947,15 +1012,37 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 }
                 stats_add(|s| s.rebuilds += 1);
                 job.attempts += 1;
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
                 // #404 F1: there is no predicted descriptor to diverge
                 // from; a fence mismatch is a transient state change
                 // (a concurrent overlay publish), so refresh and
                 // rebuild against the current fence. Divergence of
                 // the published bytes themselves is fenced by the
                 // next positional record's full-descriptor check.
+                // #490: this loop was unbounded even for record
+                // jobs — a fence that keeps changing past the
+                // ceiling now surfaces FAILED loudly once and
+                // requeues silently instead of spinning the worker
+                // (explicit jobs keep the immediate rebuild loop).
                 if refresh_fence(job)
                     && (fence_vacuum(&job.fence) > 0 || job.fence.updated.is_some())
                 {
+                    if record_job_requeues(job) && (job.surfaced || hit) {
+                        if !job.surfaced {
+                            surface_failure(
+                                job,
+                                (
+                                    std::io::ErrorKind::Other,
+                                    "background vacuum: layout fence kept changing \
+                                     (rebuild ceiling exceeded)"
+                                        .to_string(),
+                                ),
+                            );
+                        }
+                        requeue_job(job, tx);
+                        return;
+                    }
                     continue;
                 }
                 mark_done(&job.done, None, None);
@@ -968,11 +1055,19 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 }
                 stats_add(|s| s.retries += 1);
                 job.attempts += 1;
-                if !job.explicit && job.attempts < 5 && refresh_fence(job) {
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
+                if !job.explicit && job.attempts < 5 && !job.surfaced && !hit && refresh_fence(job)
+                {
                     std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
                     continue;
                 }
                 if record_job_requeues(job) {
+                    // #490 ceiling: surface FAILED loudly once,
+                    // then retry silently in the background.
+                    if !job.surfaced && hit {
+                        surface_failure(job, (kind, msg.clone()));
+                    }
                     requeue_job(job, tx);
                     return;
                 }

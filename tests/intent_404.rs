@@ -522,3 +522,168 @@ fn record_vacuum_requeues_after_repeated_build_failures() {
     assert_eq!(count_cell(&replica, "SELECT count(*) FROM a"), "10000");
     assert_bytes_converge(&lroot, &rroot, "a");
 }
+
+/// #404 round 5 (#490): a PERMANENTLY failing record seal job must
+/// settle failed after a bounded time so the error surfaces
+/// (`settled_error`, bounded settle returns, PITR can refuse),
+/// with the retention clamp still held (restart redoes the
+/// record). Clearing the fault afterwards still heals the job
+/// in place. On the round-4 tree the job requeues forever:
+/// `settled_error` stays `None` and the bounded settle never
+/// returns — exactly what the surfacing poll observes.
+#[test]
+fn record_seal_surfaces_permanent_failure_then_heals() {
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let lroot = ldir.path().to_path_buf();
+    let rroot = rdir.path().to_path_buf();
+    let (leader, lstate) = repl_engine(&lroot, Role::Leader, "leader");
+    ok(
+        &leader,
+        "CREATE TABLE a (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)",
+    );
+    seed(&leader, "a", 20_000);
+    ok(&leader, "DELETE FROM a WHERE (n % 2) = 0");
+    ok(&leader, "SEAL TABLE a FOR DATE '2026-12-11'");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_all(&lroot, Duration::from_secs(60)),
+        "leader seal did not settle"
+    );
+    assert!(
+        esuyo_tsdb::bg_vacuum::wait_all_settled_bounded(&lroot, Duration::from_secs(60)),
+        "leader vacuum did not settle"
+    );
+    let leader_epoch = layout_epoch_opt(&lroot, "2026.12.11", "a").expect("leader seal epoch");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 100_000).expect("read leader wal");
+    let seal_idx = find_seal(&records, "a");
+    let seal_seq = records[seal_idx].seq;
+
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica");
+    // Effectively permanent fault: far more failures than any
+    // ceiling may consume while this test polls.
+    esuyo_tsdb::bg_seal::fail_next_builds(1_000_000);
+    for rec in &records[..=seal_idx] {
+        replica.apply_log_record(rec).expect("prefix replay");
+    }
+    let surfaced = wait_until(Duration::from_secs(20), || {
+        esuyo_tsdb::bg_seal::settled_error(&rroot).is_some()
+    });
+    let err = esuyo_tsdb::bg_seal::settled_error(&rroot);
+    let bounded_ok = esuyo_tsdb::bg_seal::wait_all_settled_bounded(&rroot, Duration::from_secs(2));
+    let cap = rstate.retention_floor_cap();
+    let seal_synced = rstate.persisted_seal_synced_seq();
+    println!(
+        "INTENT_CASES N=1 case=seal_perm_surfaced surfaced={surfaced} bounded={bounded_ok} settled_error={err:?} retention_floor_cap={cap} seal_seq={seal_seq} seal_synced={seal_synced}"
+    );
+    // Clear the fault: the surfaced job must still heal in place.
+    esuyo_tsdb::bg_seal::fail_next_builds(0);
+    let healed = wait_until(Duration::from_secs(30), || {
+        layout_epoch_opt(&rroot, "2026.12.11", "a") == Some(leader_epoch)
+            && rstate.persisted_seal_synced_seq() >= seal_seq
+    });
+    println!("INTENT_CASES N=1 case=seal_perm_healed healed={healed}");
+    assert!(
+        surfaced,
+        "permanently failing record seal never surfaced an error within \
+         20 s (settled_error=None, bounded settle hangs): it must settle \
+         failed after a bounded ceiling (#490)"
+    );
+    assert!(
+        bounded_ok,
+        "wait_all_settled_bounded must return once the permanent failure \
+         settled (#490)"
+    );
+    assert!(
+        cap <= seal_seq && seal_synced < seal_seq,
+        "retention clamp must stay held after settle-fail so restart \
+         replay redoes the record (cap={cap} seal_seq={seal_seq} \
+         seal_synced={seal_synced})"
+    );
+    assert!(
+        healed,
+        "record seal did not heal in place after the fault cleared"
+    );
+    assert_eq!(count_cell(&replica, "SELECT count(*) FROM a"), "10000");
+    assert_bytes_converge(&lroot, &rroot, "a");
+}
+
+/// #404 round 5 (#490), vacuum arm: same permanent-fault ceiling
+/// and surfacing contract as the seal case.
+#[test]
+fn record_vacuum_surfaces_permanent_failure_then_heals() {
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let lroot = ldir.path().to_path_buf();
+    let rroot = rdir.path().to_path_buf();
+    let (leader, lstate) = repl_engine(&lroot, Role::Leader, "leader");
+    ok(&leader, "CREATE TABLE a (ts TIMESTAMP, sym SYMBOL, n LONG)");
+    seed(&leader, "a", 20_000);
+    ok(&leader, "DELETE FROM a WHERE (n % 2) = 0");
+    ok(&leader, "VACUUM TABLE a FOR DATE '2026-12-11'");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_all(&lroot, Duration::from_secs(60)),
+        "leader seal did not settle"
+    );
+    assert!(
+        esuyo_tsdb::bg_vacuum::wait_all_settled_bounded(&lroot, Duration::from_secs(60)),
+        "leader vacuum did not settle"
+    );
+    let leader_epoch = layout_epoch_opt(&lroot, "2026.12.11", "a").expect("leader vacuum epoch");
+
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 100_000).expect("read leader wal");
+    let vac_idx = records
+        .iter()
+        .position(|r| matches!(r.kind, RecordKind::VacuumPartition { .. }))
+        .expect("vacuum record in leader WAL");
+    let vac_seq = records[vac_idx].seq;
+
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica");
+    esuyo_tsdb::bg_vacuum::fail_next_builds(1_000_000);
+    for rec in &records[..=vac_idx] {
+        replica.apply_log_record(rec).expect("prefix replay");
+    }
+    let surfaced = wait_until(Duration::from_secs(20), || {
+        esuyo_tsdb::bg_vacuum::settled_error(&rroot).is_some()
+    });
+    let err = esuyo_tsdb::bg_vacuum::settled_error(&rroot);
+    let bounded_ok =
+        esuyo_tsdb::bg_vacuum::wait_all_settled_bounded(&rroot, Duration::from_secs(2));
+    let cap = rstate.retention_floor_cap();
+    let seal_synced = rstate.persisted_seal_synced_seq();
+    println!(
+        "INTENT_CASES N=1 case=vacuum_perm_surfaced surfaced={surfaced} bounded={bounded_ok} settled_error={err:?} retention_floor_cap={cap} vac_seq={vac_seq} seal_synced={seal_synced}"
+    );
+    esuyo_tsdb::bg_vacuum::fail_next_builds(0);
+    let healed = wait_until(Duration::from_secs(30), || {
+        layout_epoch_opt(&rroot, "2026.12.11", "a") == Some(leader_epoch)
+            && rstate.persisted_seal_synced_seq() >= vac_seq
+    });
+    println!("INTENT_CASES N=1 case=vacuum_perm_healed healed={healed}");
+    assert!(
+        surfaced,
+        "permanently failing record vacuum never surfaced an error \
+         within 20 s (settled_error=None): it must settle failed after \
+         a bounded ceiling (#490)"
+    );
+    assert!(
+        bounded_ok,
+        "wait_all_settled_bounded must return once the permanent \
+         failure settled (#490)"
+    );
+    assert!(
+        cap <= vac_seq && seal_synced < vac_seq,
+        "retention clamp must stay held after settle-fail (cap={cap} \
+         vac_seq={vac_seq} seal_synced={seal_synced})"
+    );
+    assert!(
+        healed,
+        "record vacuum did not heal in place after the fault cleared"
+    );
+    assert_eq!(count_cell(&replica, "SELECT count(*) FROM a"), "10000");
+    assert_bytes_converge(&lroot, &rroot, "a");
+}
