@@ -1935,6 +1935,84 @@ fn copy_land_unique_keys_charged_to_captured_limit() {
     tx.abort(&engine, &handle);
 }
 
+/// #382 round 10: COPY's streaming fdatasyncs and commit-time
+/// segment fsyncs are per-(partition x column) independent work;
+/// they must run side by side, not pay one slow journal wait per
+/// file serially. Serial cost at 100 ms per hooked sync: 18 chunk
+/// fdatasyncs (1.8 s) for `land`, 18 segment syncs + 6 dir syncs
+/// (2.4 s) for `fsync_segment_files`. The two phases are timed
+/// separately (the merge byte-moves between them stay serial under
+/// the tx registry lock — see the round-10 report).
+#[test]
+fn copy_multi_partition_syncs_side_by_side_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = crate::Engine::open(dir.path()).expect("open disk engine");
+    engine
+        .execute("CREATE TABLE ct (ts TIMESTAMP, k LONG, v LONG)")
+        .expect("create");
+    // Seed one row per day partition first: the timing below isolates
+    // the fsync phases (chunk fdatasyncs, segment fsyncs, deferred
+    // live syncs) from first-touch directory creation.
+    let day_ns = 1_704_067_200_000_000_000i64;
+    let seed: Vec<String> = (0..6i64)
+        .map(|d| {
+            format!(
+                "('2024-01-{:02} 00:00:00', {}, {})",
+                d + 1,
+                100 + d,
+                d
+            )
+        })
+        .collect();
+    engine
+        .execute(&format!("INSERT INTO ct VALUES {}", seed.join(", ")))
+        .expect("seed");
+    let handle = engine.lookup_table("ct").expect("handle");
+    let mut tx = CopyTxState::new(&engine, &handle, None).expect("copy tx");
+    let targets = [0usize, 1, 2];
+    let mut builder = PartitionedColumns::new_with_sequences(
+        handle.schema().to_vec(),
+        &targets,
+        handle.designated_ts_index(),
+        None,
+    );
+    for d in 0..6i64 {
+        builder
+            .push_row(&[
+                RawScalar::Timestamp(day_ns + d * 86_400_000_000_000),
+                RawScalar::Long(200 + d),
+                RawScalar::Long(d),
+            ])
+            .expect("push row");
+    }
+    crate::set_slow_fsync_ms(100);
+    let started = std::time::Instant::now();
+    let landed = tx.land(&engine, &handle, builder.take_partitions(), None);
+    let land_elapsed = started.elapsed();
+    landed.expect("copy land");
+    let started = std::time::Instant::now();
+    let synced = tx.fsync_segment_files(&engine, &handle);
+    let seg_elapsed = started.elapsed();
+    synced.expect("segment fsyncs");
+    let committed = tx.commit(&engine, &handle, None);
+    crate::set_slow_fsync_ms(0);
+    committed.expect("copy commit");
+    assert!(
+        land_elapsed < Duration::from_millis(1200),
+        "COPY land over 6 partitions took {land_elapsed:?} with 100 ms injected \
+         per sync (serial fdatasyncs alone would be 1.8 s)"
+    );
+    assert!(
+        seg_elapsed < Duration::from_millis(1200),
+        "COPY segment fsyncs over 6 partitions took {seg_elapsed:?} with \
+         100 ms injected per sync (serial would be 2.4 s)"
+    );
+    assert_eq!(copytx_test_count(&engine), 12, "seed + copied rows landed");
+    drop(engine);
+    let engine = crate::Engine::open(dir.path()).expect("reopen");
+    assert_eq!(copytx_test_count(&engine), 12, "rows survive restart");
+}
+
 fn assert_schema_changed(res: Result<()>, what: &str) {
     match res {
         Err(Error::SchemaChanged(_)) => {}

@@ -1399,10 +1399,17 @@ fn execute_delete_once(
             cleanup_delete_bitmaps(&staged, txid);
             return Err(e);
         }
-        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
-            cleanup_delete_bitmaps(&staged, txid);
-            return Err(e);
-        }
+    }
+    // #382 round 10: partitions are independent; sync them side by
+    // side (still all before the journal marker). Every partition is
+    // attempted; the first error in staged order is returned.
+    if let Err(e) = crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect::<Vec<_>>(),
+        |s: &StagedDelete| crate::partition::sync_live_partition(&s.part_root, schema),
+    ) {
+        cleanup_delete_bitmaps(&staged, txid);
+        return Err(e);
     }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 
@@ -2492,14 +2499,22 @@ fn commit_delete_replicated(
     // they have no watermark and sync at apply as before.
     for s in staged {
         handle.flush_disk_date(s.date)?;
-        crate::partition::presync_live_partition(
-            &s.part_root,
-            handle.schema(),
-            &s.pointer.gen_name,
-            &s.pointer.layout,
-            s.pointer.snapshot_end,
-        )?;
     }
+    // Partitions side by side: the guard hold must not grow with one
+    // journal-commit wait per column file on a busy disk (#382).
+    crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect(),
+        |s: &StagedDelete| {
+            crate::partition::presync_live_partition(
+                &s.part_root,
+                handle.schema(),
+                &s.pointer.gen_name,
+                &s.pointer.layout,
+                s.pointer.snapshot_end,
+            )
+        },
+    )?;
     #[cfg(any(test, feature = "fault-inject"))]
     crate::partition::run_post_presync_hook();
     commit_delete_chunked(

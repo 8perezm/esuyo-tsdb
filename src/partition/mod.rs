@@ -56,10 +56,13 @@ pub(crate) static SYNC_DIR_FAULT_ROOTS: std::sync::Mutex<Vec<std::path::PathBuf>
 thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SYNC_LIVE_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SLOW_FSYNC_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static POST_PRESYNC_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 mod audit;
+mod fanout;
+pub(crate) use self::fanout::{fan_out, PARTITION_WIDTH};
 mod integrity;
 mod journal;
 mod live;
@@ -151,6 +154,7 @@ use self::journal::validate_update_journal_patch;
 pub(crate) use self::journal::CopyJournalRecord;
 pub(crate) use self::journal::DeleteJournalPartition;
 pub(crate) use self::journal::UpdateJournalPartition;
+pub(crate) use self::live::certify_live_partition;
 pub use self::live::cleanup_orphan_partition_skeletons;
 pub use self::live::cleanup_tx_staging;
 pub(crate) use self::live::copy_tmp_dir_name;
@@ -164,12 +168,15 @@ pub(crate) use self::live::partition_carries_data_evidence;
 pub use self::live::partition_dir_has_rows;
 pub(crate) use self::live::partition_has_staging_entries;
 pub(crate) use self::live::partition_has_staging_entries_excluding;
+pub(crate) use self::live::prepare_live_partition_presynced;
 pub(crate) use self::live::presync_live_partition;
 use self::live::quarantine_suffix;
 pub(crate) use self::live::rollback_new_partition_publish;
 pub(crate) use self::live::rollback_segment_rename;
 pub(crate) use self::live::schema_less_partition_is_provably_empty;
 pub(crate) use self::live::sync_live_partition;
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(unused_imports)]
 pub(crate) use self::live::sync_live_partition_presynced;
 use self::live::transform_text_segment;
 pub(crate) use self::live::tx_staging_txid;
@@ -339,6 +346,8 @@ pub use self::store::set_overlay_load_pause_hook;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_post_presync_hook;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::store::set_slow_fsync_ms;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_staging_sync_fault;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_dir_fault;
@@ -346,6 +355,8 @@ pub use self::store::set_sync_dir_fault;
 pub use self::store::set_sync_dir_fault_for_root;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_live_delay_ms;
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) use self::store::slow_fsync_hook;
 use self::store::staging_sync_all;
 pub(crate) use self::store::sync_dir;
 pub(crate) use self::store::sync_dir_best_effort;

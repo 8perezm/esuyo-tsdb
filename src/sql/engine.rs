@@ -485,13 +485,19 @@ impl Engine {
         engine.load_functions();
         engine.load_indexes();
         if let Some(state) = engine.replication() {
-            // #449: no verified-stamp seeding at open — stamps do
-            // not prove byte identity (mmap writes on tmpfs evade
-            // them), and seeding stamped even partitions with no
-            // recorded sidecar at all. Recovery's sidecar gate
-            // still hard-refuses mismatched recorded prefixes at
-            // open; every later certification verifies by CRC.
+            // #449/#495: no blind stamp seeding at open (stamps do
+            // not prove byte identity, and past attempts stamped
+            // partitions with no recorded evidence at all). What
+            // seeds here is durable per-partition evidence — an
+            // applying manifest (or publish-owned generation
+            // sidecar) whose recorded lengths match the live files
+            // (see `repl::boot_seed`). Partitions without that
+            // evidence stay unseeded and are fully verified by the
+            // first checkpoint, exactly as before; recovery's
+            // sidecar gate still hard-refuses mismatched recorded
+            // prefixes at partition open.
             engine.refresh_sync_roots(&state);
+            engine.seed_checkpoint_stamps_at_open(&state);
             // Register before replay: seal jobs scheduled during
             // replay must be able to checkpoint after a vacuum
             // publish (see `bg_seal::checkpoint_after_vacuum`).

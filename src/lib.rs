@@ -124,8 +124,8 @@ pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use partition::{
-    set_deferred_sync_fault, set_post_presync_hook, set_staging_sync_fault, set_sync_dir_fault,
-    set_sync_dir_fault_for_root, set_sync_live_delay_ms,
+    set_deferred_sync_fault, set_post_presync_hook, set_slow_fsync_ms, set_staging_sync_fault,
+    set_sync_dir_fault, set_sync_dir_fault_for_root, set_sync_live_delay_ms,
 };
 pub use partition::{
     verify_data_dir, verify_partition_checksums_report, ChecksumsSidecarState,

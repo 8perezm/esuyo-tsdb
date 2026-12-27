@@ -484,6 +484,16 @@ pub fn create_snapshot_opts(
     dest_dir: &Path,
     copy_opts: &SnapshotCopyOptions,
 ) -> Result<SnapshotManifest> {
+    // #382 round 11: refuse to certify/copy live files from a node
+    // whose apply state is poisoned (its live tree may not match its
+    // applied seq). Covers online backup and Raft snapshot serving;
+    // a restart replays the retained record to convergence first.
+    if let Some(reason) = state.apply_poison() {
+        return Err(Error::Repl(format!(
+            "snapshot refused: apply state poisoned ({reason}); \
+             restart to replay to convergence before snapshotting"
+        )));
+    }
     let root = engine
         .root()
         .ok_or_else(|| Error::Repl("snapshots require an on-disk engine".into()))?
