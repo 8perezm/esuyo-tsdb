@@ -617,19 +617,37 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     let _writer_guard_lock = writer_guard.mutex.lock();
     #[cfg(any(test, feature = "fault-inject"))]
     sync_live_delay_hook();
+    sync_live_columns_and_dirs(partition_root, schema)?;
+    // F3 (durability audit): record the just-fsynced bytes in the
+    // checksum sidecar so later corruption of this (now durable)
+    // state is detectable at recovery instead of served silently.
+    write_partition_checksums(&resolve_storage_dir(partition_root), schema)?;
+    Ok(())
+}
+
+/// Fsync every live column file (side by side) plus both directories,
+/// WITHOUT the checksum sidecar write. The caller holds the writer
+/// guard. Split out of [`sync_live_partition`] for the two-phase
+/// apply (#382 round 11): phase A prepares (this + the read-only
+/// #388 verify), phase B certifies immediately before the flip.
+fn sync_live_columns_and_dirs(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
     let storage = resolve_storage_dir(partition_root);
     if storage.is_dir() {
-        for def in schema {
-            let path = storage.join(&def.name);
-            if path.exists() {
-                let f = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| crate::error::io_path(e, &path))?;
-                f.sync_all().map_err(|e| crate::error::io_path(e, &path))?;
-            }
-        }
+        let columns = schema
+            .iter()
+            .map(|def| storage.join(&def.name))
+            .filter(|path| path.exists())
+            .collect();
+        super::fanout::fan_out(super::fanout::COLUMN_WIDTH, columns, |path: PathBuf| {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| crate::error::io_path(e, &path))?;
+            #[cfg(any(test, feature = "fault-inject"))]
+            super::store::slow_fsync_hook();
+            f.sync_all().map_err(|e| crate::error::io_path(e, &path))
+        })?;
     }
     // F5 (durability audit): strict — this sync is the deferred
     // commit completion for standalone COPY; the renames it covers
@@ -637,10 +655,6 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     // power-loss durable once the journal is discarded.
     sync_dir(&storage)?;
     sync_dir(partition_root)?;
-    // F3 (durability audit): record the just-fsynced bytes in the
-    // checksum sidecar so later corruption of this (now durable)
-    // state is detectable at recovery instead of served silently.
-    write_partition_checksums(&storage, schema)?;
     Ok(())
 }
 
@@ -735,9 +749,11 @@ pub(crate) fn presync_live_partition(
     };
     #[cfg(any(test, feature = "fault-inject"))]
     sync_live_delay_hook();
-    for (f, path) in &files {
-        f.sync_all().map_err(|e| crate::error::io_path(e, path))?;
-    }
+    super::fanout::fan_out(super::fanout::COLUMN_WIDTH, files, |(f, path)| {
+        #[cfg(any(test, feature = "fault-inject"))]
+        super::store::slow_fsync_hook();
+        f.sync_all().map_err(|e| crate::error::io_path(e, &path))
+    })?;
     for dir in [storage.as_path(), partition_root] {
         if let Err(e) = sync_dir(dir) {
             // Removed by a publish or tier MOVE since the sample:
@@ -768,6 +784,11 @@ pub(crate) fn presync_live_partition(
 /// verify-before-re-certify and the sidecar write always run.
 /// Without coverage (follower, replay, any non-append change since
 /// the pre-sync) this is exactly [`sync_live_partition`].
+/// Retained for the partition unit tests; production apply uses the
+/// two-phase [`prepare_live_partition_presynced`] /
+/// [`certify_live_partition`] pair (#382 round 11).
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
 pub(crate) fn sync_live_partition_presynced(
     partition_root: &Path,
     schema: &[ColumnDef],
@@ -780,6 +801,46 @@ pub(crate) fn sync_live_partition_presynced(
     if !live_partition_covered(partition_root, schema, gen_name, layout, rows) {
         return sync_live_partition(partition_root, schema);
     }
+    write_partition_checksums(&resolve_storage_dir(partition_root), schema)
+}
+
+/// Two-phase apply phase A (#382 round 11): prepare one partition for
+/// publication WITHOUT flipping anything — watermark-covered: only
+/// the read-only #388 verify; otherwise fsync columns+dirs (side by
+/// side) and then verify. The checksum sidecar write stays in phase
+/// B ([`certify_live_partition`]), immediately before the flip, so a
+/// corrupted byte is refused at certify time even if it landed after
+/// this verify; a byte corrupted before this verify fails phase A
+/// and NO partition of the transaction flips. Safe to run in
+/// parallel across partitions (per-partition writer guard only).
+pub(crate) fn prepare_live_partition_presynced(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    gen_name: &str,
+    layout: &LayoutDesc,
+    rows: u64,
+) -> Result<()> {
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
+    if !live_partition_covered(partition_root, schema, gen_name, layout, rows) {
+        #[cfg(any(test, feature = "fault-inject"))]
+        if DEFERRED_SYNC_FAULT.with(|c| c.get()) {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected deferred live sync failure",
+            )));
+        }
+        sync_live_columns_and_dirs(partition_root, schema)?;
+    }
+    super::integrity::verify_partition_checksums(&resolve_storage_dir(partition_root), schema)
+}
+
+/// Two-phase apply phase B (#382 round 11): #388 verify-before-
+/// re-certify + checksum sidecar write for one partition. The caller
+/// MUST hold the partition writer guard and call this immediately
+/// before the rename -> pointer-flip window, so the verification is
+/// as close to the flip as the pre-existing single-phase code had it.
+pub(crate) fn certify_live_partition(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
     write_partition_checksums(&resolve_storage_dir(partition_root), schema)
 }
 

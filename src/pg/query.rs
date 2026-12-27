@@ -799,6 +799,11 @@ where
             // the atomic-COPY substrate (one durable commit
             // marker). Runs on the blocking pool like any engine
             // write; cancellable until the marker lands.
+            // This session's own staged writes, captured before
+            // the commit drains the buffer: attribution for the
+            // barrier report at this publish point (#499 round 2,
+            // review B1).
+            let had_staged_writes = inner.engine.explicit_tx_buffer_nonempty(sid);
             let timeout_ms = resolve_statement_timeout(inner, &session);
             let arming = arm_query_cancel(client, timeout_ms).await;
             let tok = arming.token.clone();
@@ -813,7 +818,15 @@ where
                 end_tx_params(&session, false);
             }
             return match outcome {
-                Ok(Ok(_rows)) => Response::TransactionEnd(Tag::new("COMMIT")),
+                Ok(Ok(rows)) => {
+                    // Publish point for this session's staged
+                    // writes: report the seq the commit reached.
+                    // A write-free COMMIT reports nothing.
+                    if rows > 0 || had_staged_writes {
+                        feed_last_write_seq(inner, client).await;
+                    }
+                    Response::TransactionEnd(Tag::new("COMMIT"))
+                }
                 Ok(Err(e)) => {
                     // The block has ended with nothing published
                     // (or, post-marker, recovery owns roll-forward);
@@ -1243,9 +1256,24 @@ where
     // `do_query` and extended `do_query` both call `handle_sql`).
     // Only the typed variant retries — `OutcomeUnknown` shares
     // SQLSTATE 40001 but may have written, so it never retries.
+    // #499 round 3: attribution comes from the engine, not from
+    // SQL text or tags. The executing thread's publish marker
+    // (keyed by backend pid) records the exact seq THIS statement
+    // published at the replicated-log choke points; it is cleared
+    // before each attempt and taken after, so a statement that
+    // published nothing (plain SELECT — including one whose
+    // literal mentions `nextval` — VACUUM and other no-ops)
+    // reports no barrier (round 2 B4/B5), a read-only session
+    // cannot adopt a concurrent writer's seq (B3), and staged
+    // writes inside an explicit/implicit transaction publish
+    // nothing here — their publish point is the COMMIT arm
+    // (B1/B2), which keeps its own guarded report.
+    let backend_pid = client.pid_and_secret_key().0;
+    crate::sql::sessions::clear_statement_published(backend_pid);
     let mut attempt: u32 = 0;
     let result: Result<QueryResult, ErrorInfo> = loop {
         attempt += 1;
+        crate::sql::sessions::clear_statement_published(backend_pid);
         let sql_owned = sql.to_string();
         let run = match &params {
             Some((values, hints)) => {
@@ -1309,8 +1337,21 @@ where
         }
     };
     arming.abort();
+    // The exact seq this statement published, per the engine
+    // marker; `None` = published nothing. Taken (and thereby
+    // discarded) on the error arm too: a failed statement
+    // reports no barrier even if a record landed before the
+    // failure (recovery/next read-your-writes owns that path).
+    let published_seq = crate::sql::sessions::take_statement_published(backend_pid);
     match result {
         Ok(QueryResult::Rows(rs)) => {
+            // Report only what THIS statement published (DML …
+            // RETURNING, `nextval`/`setval` allocations, …),
+            // exactly as the engine attributed it. Before any
+            // early return below.
+            if let Some(seq) = published_seq {
+                feed_write_seq(client, seq).await;
+            }
             // Per-query result memory guard for shapes that must
             // materialise. Streamable SELECTs never reach this arm.
             let budget = resolve_result_memory_limit(inner, &session);
@@ -1366,15 +1407,16 @@ where
             {
                 lock_session(&session).wrote_in_tx = true;
             }
-            if matches!(tag.as_str(), "INSERT" | "CREATE TABLE" | "DROP TABLE") {
-                if let Some(state) = inner.replication_state() {
-                    let _ = client
-                        .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                            "esuyo_last_write_seq".to_string(),
-                            state.last_write_seq().to_string(),
-                        )))
-                        .await;
-                }
+            // Report the seq iff THIS command actually published
+            // a replication record (matview DDL, ALTER,
+            // UPDATE/DELETE, … included). No-op commands —
+            // VACUUM, CREATE TABLE IF NOT EXISTS on an existing
+            // table, DROP TABLE IF EXISTS on a missing one —
+            // publish nothing and report nothing, as do
+            // transaction/session-control commands (their
+            // publish point is the COMMIT arm).
+            if let Some(seq) = published_seq {
+                feed_write_seq(client, seq).await;
             }
             Response::Execution(command_tag(&tag, rows_affected))
         }

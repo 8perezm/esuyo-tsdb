@@ -184,6 +184,8 @@ use self::hooks::sync_pause_checkpoint;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::hooks::sync_pause_reached;
 #[cfg(any(test, feature = "fault-inject"))]
+pub(crate) use self::hooks::sync_recording;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::hooks::take_synced_files;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::hooks::truncate_fault_check;

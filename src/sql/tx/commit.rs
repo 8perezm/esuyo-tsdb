@@ -819,12 +819,21 @@ impl crate::Engine {
             self.tier_write_guards(partitions.iter().map(|p| p.date))?
         };
         if !handle.is_in_memory() {
+            // #382 round 10: partitions are independent; their live
+            // syncs run side by side (staging deletion below still
+            // waits for every sync, as before).
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
             for part in partitions {
-                let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? else {
-                    continue;
-                };
-                partition::sync_live_partition(&part_root, handle.schema())?;
+                if let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? {
+                    roots.push(part_root);
+                }
             }
+            let schema = handle.schema();
+            crate::partition::fan_out(
+                crate::partition::PARTITION_WIDTH,
+                roots,
+                |part_root: std::path::PathBuf| partition::sync_live_partition(&part_root, schema),
+            )?;
         }
         for part in partitions {
             self.delete_staging_files_for(handle, txid, part.date);

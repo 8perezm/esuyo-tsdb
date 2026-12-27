@@ -11,7 +11,7 @@
 //! This module provides the two halves of the diagnosis:
 //!
 //! * A cheap progress counter (`note_progress`, bumped on every
-//!   applied-seq advance in `ReplState::note_write`) and a watchdog
+//!   applied-seq advance in `ReplState`) and a watchdog
 //!   thread (spawned only by the `esuyo-server` binary) that ticks
 //!   once a second.  If apply progress stops for >= 30 s while table
 //!   guards are being held, it logs `runtime stalled` with the stuck
@@ -72,8 +72,13 @@ fn registry() -> &'static parking_lot::Mutex<Vec<GuardRecord>> {
     REGISTRY.get_or_init(|| parking_lot::Mutex::new(Vec::new()))
 }
 
-/// Record one applied-seq advance (called from
-/// `ReplState::note_write`).  One atomic increment; safe to call at
+/// Applied-seq advances recorded so far.
+#[cfg(test)]
+pub(crate) fn progress() -> u64 {
+    PROGRESS.load(Ordering::Relaxed)
+}
+
+/// Record one applied-seq advance (called from `ReplState`).  One atomic increment; safe to call at
 /// apply frequency.
 pub(crate) fn note_progress() {
     PROGRESS.fetch_add(1, Ordering::Relaxed);
@@ -218,6 +223,34 @@ mod tests {
         assert!(!dump_holders(Duration::ZERO).contains("t_watch"));
         // Double-unregister is a no-op, not a panic.
         unregister_guard(id);
+    }
+
+    /// The server's manual-WAL path (standalone included) must count
+    /// as progress, or every guard held 30 s is reported as "no apply
+    /// progress" for the whole process uptime (#382).
+    #[test]
+    fn manual_wal_apply_counts_as_progress_382() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::ReplConfig {
+            node_id: "leader".to_string(),
+            initial_role: Some(crate::repl::state::Role::Leader),
+            ack_mode: crate::AckMode::Local,
+            ..Default::default()
+        };
+        let state = crate::ReplState::new(dir.path().to_path_buf(), config).expect("state");
+        let options = crate::EngineOptions {
+            replication: Some(state),
+            ..Default::default()
+        };
+        let engine = crate::Engine::open_with_options(dir.path(), options).expect("engine");
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, v LONG)")
+            .expect("create");
+        let before = progress();
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-01 00:00:00', 1)")
+            .expect("insert");
+        assert!(progress() > before, "apply advanced without progress");
     }
 
     #[test]

@@ -1796,6 +1796,16 @@ pub fn backup_online(
              EngineOptions::replication)",
         )
     })?;
+    // #382 round 11: a node whose apply state is poisoned may hold
+    // live files that do not match its applied WAL seq; certifying
+    // or copying them into a backup would silently bless a mixed
+    // tree. Refuse until a restart replays to convergence.
+    if let Some(reason) = state.apply_poison() {
+        return Err(invalid(format!(
+            "online backup refused: apply state poisoned ({reason}); \
+             restart the node to replay to convergence before backing up"
+        )));
+    }
     check_no_overlap(&root, dest, "online backup source", "backup destination")?;
     // Exclusive destination lock (in-process + cross-process): a
     // concurrent backup to this destination — from this server or
