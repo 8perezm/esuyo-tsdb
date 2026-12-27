@@ -3202,7 +3202,10 @@ mod tests {
             "tiered seal job must register its pending clamp (#498)"
         );
         // Certification must clamp seal_synced below the pending
-        // record even as the data watermark advances past it.
+        // record even as the data watermark advances past it
+        // (the data watermark legitimately covers the record;
+        // the Raft re-delivery bound clamps by the seal
+        // watermark instead — #498 round 2, `applied_state`).
         state.set_applied(60).expect("set applied");
         state.mark_synced_to(60).expect("mark synced");
         assert_eq!(state.persisted_synced_seq(), 60);
@@ -3220,6 +3223,7 @@ mod tests {
             60,
             "published seal record certifies on the next checkpoint"
         );
+        assert_eq!(state.persisted_synced_seq(), 60);
 
         // Hot-tier partitions keep resolving by the engine root.
         let hot_part = hot.join("2026.11.10").join("trades");

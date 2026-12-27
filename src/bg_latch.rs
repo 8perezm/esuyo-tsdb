@@ -137,12 +137,17 @@ pub(crate) fn latch(
 }
 
 /// Whether a latched failure pins `seq` for the engine holding
-/// `part_root`: its clamp must not be released.
+/// `part_root`: its clamp must not be released. #498 round 2: a
+/// tiered partition's root lives under its TIER root (a sibling
+/// of the engine data root), so the engine-root prefix alone
+/// misses it and the clamp would release over a publish this
+/// node provably does not have; the latch stores the exact
+/// partition root, which also matches.
 pub(crate) fn holds_seq(part_root: &Path, seq: u64) -> bool {
     COUNT.load(Ordering::SeqCst) != 0
-        && latches()
-            .iter()
-            .any(|l| l.seq == seq && part_root.starts_with(&l.engine_root))
+        && latches().iter().any(|l| {
+            l.seq == seq && (part_root == l.part_root || part_root.starts_with(&l.engine_root))
+        })
 }
 
 /// First latched error under `root`, optionally of one worker only.
@@ -224,5 +229,60 @@ pub(crate) fn forget(root: &Path) {
             Worker::Vacuum => crate::bg_vacuum::forget_slot(&l.part_root, l.date),
             Worker::Compress => crate::bg_compress::forget_slot(&l.part_root, l.date),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #498 round 2: `holds_seq` keyed only on the engine (hot)
+    /// root, so a latched failure for a TIERED partition — whose
+    /// root lives under the warm tier root, a sibling of the data
+    /// root — did not hold its clamp: `note_seal_published_for`
+    /// released it and a checkpoint could certify past a publish
+    /// this node provably does not have. The latch stores the
+    /// exact partition root; matching it must hold the seq.
+    #[test]
+    fn holds_seq_matches_tiered_part_root_498() {
+        let engine_root = PathBuf::from("/tmp/esuyo-latch498/engine");
+        let warm_part = PathBuf::from("/tmp/esuyo-latch498/warm/2026.11.10/trades");
+        let other_part = PathBuf::from("/tmp/esuyo-latch498/warm/2026.11.10/other");
+        let date = Date::new(2026, 11, 10).expect("date");
+        let err = (std::io::ErrorKind::Other, "planted failure".to_string());
+        latch(
+            Worker::Seal,
+            engine_root.clone(),
+            &warm_part,
+            date,
+            77001,
+            &err,
+        );
+        assert!(
+            holds_seq(&warm_part, 77001),
+            "#498: latched tiered partition must hold its seq"
+        );
+        assert!(
+            !holds_seq(&other_part, 77001),
+            "a sibling partition must not inherit the latch"
+        );
+        assert!(
+            !holds_seq(&warm_part, 77002),
+            "a different seq must not be held"
+        );
+        // Hot-root partitions keep holding by engine prefix.
+        let hot_part = engine_root.join("2026.11.10").join("trades");
+        latch(
+            Worker::Vacuum,
+            engine_root.clone(),
+            &hot_part,
+            date,
+            77003,
+            &err,
+        );
+        assert!(holds_seq(&hot_part, 77003), "hot partition holds by prefix");
+        forget(&engine_root);
+        assert!(!holds_seq(&warm_part, 77001), "forget drops the latch");
+        eprintln!("LATCH498_CASES N=5 case=tiered_holds_seq");
     }
 }
