@@ -1243,6 +1243,16 @@ where
     // `do_query` and extended `do_query` both call `handle_sql`).
     // Only the typed variant retries — `OutcomeUnknown` shares
     // SQLSTATE 40001 but may have written, so it never retries.
+    // #499: snapshot the replication write seq before execution so
+    // a statement that advanced it can report the new seq to the
+    // gateway (below). The previous tag whitelist
+    // (INSERT/CREATE TABLE/DROP TABLE) missed every other writing
+    // command — notably CREATE/REFRESH/DROP MATERIALIZED VIEW —
+    // so a read-your-writes read could be served by a replica that
+    // had not applied the publish yet (`table not found`).
+    let write_seq_before = inner
+        .replication_state()
+        .map(|state| state.last_write_seq());
     let mut attempt: u32 = 0;
     let result: Result<QueryResult, ErrorInfo> = loop {
         attempt += 1;
@@ -1309,8 +1319,31 @@ where
         }
     };
     arming.abort();
+    // The seq this statement reached, when it advanced the write
+    // seq (its own writes, or a concurrent writer's landing during
+    // execution — reporting either is safe: the gateway barrier
+    // only grows stricter). Pure reads leave this `None` and gain
+    // no extra wire frame, so the SELECT path is unchanged.
+    let wrote_write_seq = match (write_seq_before, inner.replication_state()) {
+        (Some(before), Some(state)) => {
+            let after = state.last_write_seq();
+            (after > before).then_some(after)
+        }
+        _ => None,
+    };
     match result {
         Ok(QueryResult::Rows(rs)) => {
+            // Writing statements that return rows (DML RETURNING,
+            // `SELECT nextval(...)`, …) report their seq here too,
+            // before any early return below.
+            if let Some(seq) = wrote_write_seq {
+                let _ = client
+                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                        "esuyo_last_write_seq".to_string(),
+                        seq.to_string(),
+                    )))
+                    .await;
+            }
             // Per-query result memory guard for shapes that must
             // materialise. Streamable SELECTs never reach this arm.
             let budget = resolve_result_memory_limit(inner, &session);
@@ -1366,15 +1399,16 @@ where
             {
                 lock_session(&session).wrote_in_tx = true;
             }
-            if matches!(tag.as_str(), "INSERT" | "CREATE TABLE" | "DROP TABLE") {
-                if let Some(state) = inner.replication_state() {
-                    let _ = client
-                        .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                            "esuyo_last_write_seq".to_string(),
-                            state.last_write_seq().to_string(),
-                        )))
-                        .await;
-                }
+            // Report the reached write seq for ANY command that
+            // advanced it (#499) — materialized-view DDL, ALTER,
+            // UPDATE/DELETE, … included — not just a tag whitelist.
+            if let Some(seq) = wrote_write_seq {
+                let _ = client
+                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                        "esuyo_last_write_seq".to_string(),
+                        seq.to_string(),
+                    )))
+                    .await;
             }
             Response::Execution(command_tag(&tag, rows_affected))
         }

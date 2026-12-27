@@ -992,6 +992,144 @@ async fn ryw_paused_replica_eventual_staleness_and_hints() {
     cluster.proxy.shutdown().await;
 }
 
+/// #499: a materialized view created+refreshed through the gateway
+/// must be immediately selectable through the same gateway session
+/// under the default `read_your_writes` consistency, even when the
+/// only gateway-visible replica has not applied the publish yet.
+/// The gateway is configured with the leader + the pausable replica
+/// only, so every read-routed batch is offered to that (lagging)
+/// replica first: pre-fix, the session's read-your-writes barrier
+/// never included the CREATE/REFRESH seqs (the backend reported
+/// `esuyo_last_write_seq` only for INSERT/CREATE TABLE/DROP TABLE),
+/// so the replica passed verification and answered
+/// `table not found: "mv_stat"`. The CREATE TABLE control below
+/// passes pre-fix, pinning that this is the matview-tag gap, not a
+/// general DDL routing failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn matview_create_refresh_ryw_read_on_lagging_replica() {
+    let cluster = Cluster3::start().await;
+    let mut cfg = gw_config(&cluster, AuthMode::Trust, None, 1000);
+    // Leader + paused-proxy replica only: no fresh replica to hide behind.
+    cfg.nodes = vec![cluster.leader.spec(), cluster.r2.spec()];
+    let gw = start(cfg).await.expect("gateway");
+    let addr = gw.local_addr();
+    let client = gw_client(addr, "").await;
+
+    seed_via_gateway(&client, 3).await;
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    // A fresh session establishes its read-your-writes barrier with
+    // a write the lagging replica HAS applied (so verification of
+    // the old barrier passes instantly — the #499 precondition),
+    // then the replica falls behind.
+    let client = gw_client(addr, "").await;
+    client
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:10:00', 'S1', 200.0)",
+            &[],
+        )
+        .await
+        .expect("barrier insert");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    // Replica 2 stops receiving the replication stream but stays
+    // admin-healthy and within the gateway lag bound.
+    cluster.proxy.set_paused(true);
+
+    // The #499 round, on the same gateway session.
+    client
+        .execute(
+            "CREATE MATERIALIZED VIEW mv_stat AS \
+             SELECT sym, COUNT(*) AS n FROM trades GROUP BY sym",
+            &[],
+        )
+        .await
+        .expect("create matview while r2 paused");
+    client
+        .execute("REFRESH MATERIALIZED VIEW mv_stat", &[])
+        .await
+        .expect("refresh matview while r2 paused");
+
+    // Setup proof: r2 genuinely has not applied the publish yet.
+    assert!(
+        cluster
+            .r2
+            .engine
+            .execute("SELECT sym, n FROM mv_stat")
+            .is_err(),
+        "setup: lagging replica must not have mv_stat yet"
+    );
+    assert!(
+        cluster.r2.state.applied_seq() < cluster.leader.state.last_write_seq(),
+        "setup: replica applied seq must lag the leader's last write"
+    );
+
+    // Wait until the gateway's polled snapshot reflects the
+    // post-refresh leader seq and r2's lag (the setup above runs
+    // faster than the 100 ms test poll interval).
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let infos = gw.cluster.snapshot().await;
+            let leader_applied = infos
+                .iter()
+                .find(|i| i.role == Some(Role::Leader))
+                .map(|i| i.applied_seq)
+                .unwrap_or(0);
+            let replica_lag = infos
+                .iter()
+                .find(|i| i.role == Some(Role::Replica))
+                .map(|i| i.lag_records)
+                .unwrap_or(0);
+            if leader_applied >= cluster.leader.state.applied_seq() && replica_lag > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gateway snapshot never reflected the lag: {infos:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // Default consistency is read_your_writes: every read must see
+    // the just-created/refreshed view (verified on r2, or via the
+    // leader fallback) — never `table not found`.
+    for _ in 0..3 {
+        let rows = client
+            .query("SELECT sym, n FROM mv_stat ORDER BY sym", &[])
+            .await
+            .expect("RYW select from just-created matview must succeed");
+        assert_eq!(rows.len(), 3, "seeded syms S1..S3");
+        // S1 twice (seed + barrier insert), S2/S3 once each.
+        let total: i64 = rows.iter().map(|r| r.get::<_, i64>(1)).sum();
+        assert_eq!(total, 4);
+    }
+
+    // Control: CREATE TABLE then read — the pre-existing behaviour
+    // other DDL gets (its seq was always reported, so RYW waits /
+    // falls back to the leader). Runs last so its barrier advance
+    // cannot mask the matview gap above.
+    client
+        .execute("CREATE TABLE ryw_probe (ts TIMESTAMP, sym SYMBOL)", &[])
+        .await
+        .expect("create control table while r2 paused");
+    for _ in 0..3 {
+        assert_eq!(
+            gw_count(&client, "SELECT COUNT(*) FROM ryw_probe").await,
+            0,
+            "CREATE TABLE control: read-your-writes must see the new table"
+        );
+    }
+
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lag_exclusion() {
     let cluster = Cluster3::start().await;
