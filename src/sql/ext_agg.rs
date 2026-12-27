@@ -219,8 +219,8 @@ pub(crate) enum ModeKey {
     Timestamp(i64),
     Numeric(String),
     Uuid(crate::uuid::Uuid),
-    /// Canonical binary interval triple (months, days, ns) (#271).
-    Interval(i64, i64, i64),
+    /// Normalised interval total in nanoseconds (#271, #282).
+    Interval(i128),
 }
 
 impl ModeKey {
@@ -238,7 +238,7 @@ impl ModeKey {
             Value::Timestamp(ns) | Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => {
                 ModeKey::Timestamp(*ns)
             }
-            Value::Interval(iv) => ModeKey::Interval(iv.months, iv.days, iv.ns),
+            Value::Interval(iv) => ModeKey::Interval(iv.total_ns_pg()),
             Value::Numeric(d) => ModeKey::Numeric(d.canonical_key()),
             Value::Uuid(u) => ModeKey::Uuid(*u),
         })

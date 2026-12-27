@@ -938,9 +938,10 @@ pub(super) enum KeyVal {
     Numeric(String),
     /// 16-byte UUID key (GROUP BY / DISTINCT / joins).
     Uuid(crate::uuid::Uuid),
-    /// Canonical binary interval triple (months, days, ns):
-    /// style-independent grouping identity (#271).
-    Interval(i64, i64, i64),
+    /// Normalised interval total in nanoseconds (1 month = 30 days,
+    /// 1 day = 24 hours): style-independent grouping identity that
+    /// agrees with `=` (#271, #282).
+    Interval(i128),
 }
 
 impl KeyVal {
@@ -962,7 +963,7 @@ impl KeyVal {
             // Dates group/distinct by their midnight ns: two timestamps on
             // the same day cast to DATE collapse to one group.
             Value::Date(ns) | Value::Time(ns) | Value::TimestampTz(ns) => KeyVal::Timestamp(*ns),
-            Value::Interval(iv) => KeyVal::Interval(iv.months, iv.days, iv.ns),
+            Value::Interval(iv) => KeyVal::Interval(iv.total_ns_pg()),
             Value::Numeric(d) => KeyVal::Numeric(d.canonical_key()),
             Value::Uuid(u) => KeyVal::Uuid(*u),
         }
@@ -2001,6 +2002,7 @@ pub(super) enum KeyMode {
     SymRaw,
     Str,
     Uuid,
+    IntervalK,
 }
 
 pub(super) fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
@@ -2009,6 +2011,7 @@ pub(super) fn key_mode_for_cols(l: &RelCol, r: &RelCol) -> KeyMode {
         (RelCol::Bool(_), RelCol::Bool(_)) => KeyMode::BoolK,
         (RelCol::Float(_), _) | (_, RelCol::Float(_)) => KeyMode::F64,
         (RelCol::Uuid(_), RelCol::Uuid(_)) => KeyMode::Uuid,
+        (RelCol::Interval(_), RelCol::Interval(_)) => KeyMode::IntervalK,
         (RelCol::Long(_), RelCol::Long(_))
         | (RelCol::Timestamp(_), RelCol::Timestamp(_))
         | (RelCol::Long(_), RelCol::Timestamp(_))
@@ -2025,6 +2028,8 @@ pub(super) fn key_mode_for_tys(l: SqlType, r: SqlType) -> KeyMode {
         KeyMode::BoolK
     } else if l == SqlType::Uuid && r == SqlType::Uuid {
         KeyMode::Uuid
+    } else if l == SqlType::Interval && r == SqlType::Interval {
+        KeyMode::IntervalK
     } else if (l == SqlType::Symbol || l == SqlType::Text || matches!(l, SqlType::TypedText(_, _)))
         && (r == SqlType::Symbol || r == SqlType::Text || matches!(r, SqlType::TypedText(_, _)))
     {

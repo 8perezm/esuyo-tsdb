@@ -202,6 +202,11 @@ pub(super) fn win_set(out: &mut RelCol, row: usize, v: WVal) {
                 *slot = None;
             }
         }
+        RelCol::Interval(o) => {
+            if let Some(slot) = o.get_mut(row) {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -225,6 +230,7 @@ impl WinCol<'_> {
             RelCol::Text(_) => None,
             RelCol::Numeric(_) => None,
             RelCol::Uuid(_) => None,
+            RelCol::Interval(_) => None,
         }
     }
 

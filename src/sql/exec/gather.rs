@@ -201,6 +201,7 @@ pub(super) enum GatheredCol {
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
     Uuid(Vec<Option<crate::uuid::Uuid>>),
+    Interval(Vec<Option<crate::sql::tz::PgInterval>>),
 }
 
 impl GatheredCol {
@@ -212,7 +213,7 @@ impl GatheredCol {
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 GatheredCol::Timestamp(vec![i64::MIN; n])
             }
-            SqlType::Interval => GatheredCol::Text(vec![None; n]),
+            SqlType::Interval => GatheredCol::Interval(vec![None; n]),
             SqlType::Text
             | SqlType::TypedText(_, _)
             | SqlType::Json
@@ -238,6 +239,7 @@ impl GatheredCol {
             GatheredCol::Text(v) => ChunkCol::Text(v),
             GatheredCol::Numeric(v) => ChunkCol::Numeric(v),
             GatheredCol::Uuid(v) => ChunkCol::Uuid(v),
+            GatheredCol::Interval(v) => ChunkCol::Interval(v),
         }
     }
 }
@@ -419,6 +421,11 @@ fn gather_build_col(col: &RelCol, rows: &[u32]) -> GatheredCol {
                 .collect(),
         ),
         RelCol::Uuid(v) => GatheredCol::Uuid(
+            rows.iter()
+                .map(|&i| at(i).and_then(|r| v.get(r).copied().flatten()))
+                .collect(),
+        ),
+        RelCol::Interval(v) => GatheredCol::Interval(
             rows.iter()
                 .map(|&i| at(i).and_then(|r| v.get(r).copied().flatten()))
                 .collect(),
@@ -827,6 +834,7 @@ pub(super) fn append_gathered_all(col: &mut RelCol, g: &GatheredCol, dict: &SymS
         }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.extend(v.iter().cloned()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.extend(v.iter().copied()),
+        (RelCol::Interval(out), GatheredCol::Interval(v)) => out.extend(v.iter().copied()),
         _ => {
             let n = match g {
                 GatheredCol::Bool(v) => v.len(),
@@ -838,6 +846,7 @@ pub(super) fn append_gathered_all(col: &mut RelCol, g: &GatheredCol, dict: &SymS
                 GatheredCol::Text(v) => v.len(),
                 GatheredCol::Numeric(v) => v.len(),
                 GatheredCol::Uuid(v) => v.len(),
+                GatheredCol::Interval(v) => v.len(),
             };
             col.extend_nulls(n);
         }
@@ -869,6 +878,7 @@ pub(super) fn push_gathered_at(col: &mut RelCol, g: &GatheredCol, i: usize, dict
         }
         (RelCol::Numeric(out), GatheredCol::Numeric(v)) => out.push(v.get(i).cloned().flatten()),
         (RelCol::Uuid(out), GatheredCol::Uuid(v)) => out.push(v.get(i).copied().flatten()),
+        (RelCol::Interval(out), GatheredCol::Interval(v)) => out.push(v.get(i).copied().flatten()),
         _ => col.extend_nulls(1),
     }
 }

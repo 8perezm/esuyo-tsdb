@@ -497,3 +497,135 @@ fn interval_key_paths_style_independent() {
     ok(&e, "SET intervalstyle = 'postgres'");
     assert!(examined >= 16, "examined only {examined} cases");
 }
+
+/// #282: interval identity for GROUP BY / DISTINCT / set ops / JOIN /
+/// ORDER BY must agree with `=` (PostgreSQL compares by normalised
+/// total: 1 month = 30 days, 1 day = 24 hours), not by the raw
+/// `(months, days, ns)` triple or rendered text. The pair
+/// ('1 mon', '30 days') is equal, so every path must see one value;
+/// ('1 mon', '31 days') are genuinely different and must stay two.
+#[test]
+fn interval_identity_agrees_with_equality_282() {
+    let e = Engine::in_memory();
+    let rows = |sql: &str| match ok(&e, sql) {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("expected rows for {sql:?}, got {other:?}"),
+    };
+    let mut examined = 0u64;
+    // `=` sanity (already PostgreSQL-correct before the fix).
+    for (sql, want) in [
+        ("SELECT INTERVAL '1 mon' = INTERVAL '30 days'", "t"),
+        ("SELECT INTERVAL '1 day' = INTERVAL '24 hours'", "t"),
+        ("SELECT INTERVAL '1 mon' = INTERVAL '31 days'", "f"),
+        ("SELECT INTERVAL '1 mon -15 days' = INTERVAL '15 days'", "t"),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+        examined += 1;
+    }
+    let src = "SELECT INTERVAL '1 mon' AS iv UNION ALL SELECT INTERVAL '30 days'";
+    // GROUP BY: one group of 2.
+    let grouped = rows(&format!("SELECT COUNT(*) FROM ({src}) s GROUP BY iv"));
+    examined += grouped.len() as u64;
+    assert_eq!(
+        grouped,
+        vec![vec![Some("2".to_string())]],
+        "GROUP BY must put equal intervals in one group"
+    );
+    // COUNT(DISTINCT iv): 1.
+    assert_eq!(
+        one(&e, &format!("SELECT COUNT(DISTINCT iv) FROM ({src}) s")),
+        "1",
+        "COUNT(DISTINCT iv)"
+    );
+    examined += 1;
+    // DISTINCT subquery: 1 row.
+    assert_eq!(
+        one(
+            &e,
+            &format!("SELECT COUNT(*) FROM (SELECT DISTINCT iv FROM ({src}) s) t")
+        ),
+        "1",
+        "DISTINCT"
+    );
+    examined += 1;
+    // Set operations.
+    for (sql, want) in [
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 mon' AS iv UNION SELECT INTERVAL '30 days') s",
+            "1",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 mon' AS iv INTERSECT SELECT INTERVAL '30 days') s",
+            "1",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 mon' AS iv EXCEPT SELECT INTERVAL '30 days') s",
+            "0",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '30 days' AS iv EXCEPT SELECT INTERVAL '1 mon') s",
+            "0",
+        ),
+        // 24 hours = 1 day, and a mixed-sign pair, dedupe the same way.
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 day' AS iv UNION SELECT INTERVAL '24 hours') s",
+            "1",
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 mon -15 days' AS iv UNION SELECT INTERVAL '15 days') s",
+            "1",
+        ),
+        // Genuinely different totals stay distinct.
+        (
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 mon' AS iv UNION SELECT INTERVAL '31 days') s",
+            "2",
+        ),
+    ] {
+        assert_eq!(one(&e, sql), want, "{sql}");
+        examined += 1;
+    }
+    // Equality JOIN across derived relations.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT COUNT(*) FROM (SELECT INTERVAL '1 mon' AS iv) a \
+             JOIN (SELECT INTERVAL '30 days' AS iv) b ON a.iv = b.iv"
+        ),
+        "1",
+        "JOIN on equal intervals"
+    );
+    examined += 1;
+    // ORDER BY over a derived relation must order by normalised
+    // total, not by rendered text: '2 mons -45 days' (=15d) precedes
+    // '1 mon' (=30d); text order would put '1 mon' first.
+    let ordered = rows(
+        "SELECT iv FROM (SELECT INTERVAL '1 mon' AS iv \
+         UNION ALL SELECT INTERVAL '2 mons -45 days') s ORDER BY iv",
+    );
+    examined += ordered.len() as u64;
+    assert_eq!(
+        ordered,
+        vec![
+            vec![Some("2 mons -45 days".to_string())],
+            vec![Some("1 mon".to_string())],
+        ],
+        "ORDER BY on intervals must use the normalised total"
+    );
+    // Same check through the time field: 1 day (24h) < 25 hours < 2 days.
+    let ordered = rows(
+        "SELECT iv FROM (SELECT INTERVAL '2 days' AS iv \
+         UNION ALL SELECT INTERVAL '25 hours' \
+         UNION ALL SELECT INTERVAL '1 day') s ORDER BY iv",
+    );
+    examined += ordered.len() as u64;
+    assert_eq!(
+        ordered,
+        vec![
+            vec![Some("1 day".to_string())],
+            vec![Some("25:00:00".to_string())],
+            vec![Some("2 days".to_string())],
+        ],
+        "ORDER BY on interval time fields must use the normalised total"
+    );
+    assert!(examined >= 20, "examined only {examined} cases");
+}

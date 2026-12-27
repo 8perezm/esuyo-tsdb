@@ -97,17 +97,14 @@ impl PgInterval {
     }
 
     /// Canonical binary key bytes for internal index/grouping keys:
-    /// `(months, days, ns)` as big-endian i64s. Style-independent by
-    /// construction (never styled text) and injective over the
-    /// triple, so equal keys iff equal triples. The wire format
-    /// carries the time field in microseconds; internally `ns` is
-    /// kept exact so sub-microsecond values stay distinct.
-    pub fn canonical_key_bytes(self) -> [u8; 24] {
-        let mut out = [0u8; 24];
-        out[0..8].copy_from_slice(&self.months.to_be_bytes());
-        out[8..16].copy_from_slice(&self.days.to_be_bytes());
-        out[16..24].copy_from_slice(&self.ns.to_be_bytes());
-        out
+    /// the normalised total in nanoseconds (1 month = 30 days,
+    /// 1 day = 24 hours, as in [`Self::total_ns_pg`]) as a big-endian
+    /// i128. Style-independent by construction (never styled text)
+    /// and aligned with PostgreSQL equality: equal keys iff the
+    /// intervals compare equal (`1 mon` and `30 days` share a key,
+    /// #282), even though their `(months, days, ns)` triples differ.
+    pub fn canonical_key_bytes(self) -> [u8; 16] {
+        self.total_ns_pg().to_be_bytes()
     }
 }
 

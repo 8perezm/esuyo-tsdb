@@ -2381,6 +2381,7 @@ pub(super) fn is_null_tri(v: &Vector<'_>, negated: bool, len: usize) -> Vec<i8> 
         Vector::UuidVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::UuidOptSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
         Vector::IntervalVec(s) => s.iter().map(|o| hit(o.is_none())).collect(),
+        Vector::IntervalSlice(s) => s.iter().map(|o| hit(o.is_none())).collect(),
     }
 }
 
