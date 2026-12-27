@@ -507,11 +507,14 @@ impl Engine {
             engine.init_replication()?;
         } else {
             engine.recover_txdml_journals()?;
-            // #211: `Database::open` already ran the `.tx` ALTER
+            // #211/#229: `Database::open` already ran the `.tx` ALTER
             // journal roll-forward; any table still at mixed schema
             // versions has no proof of a completed roll-forward and
-            // must refuse loudly instead of opening half-broken.
-            crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
+            // must refuse loudly instead of opening half-broken. The
+            // refusal reuses the per-table version sets captured by
+            // recovery's last `.schema` pass instead of re-scanning
+            // every partition a second time on every standalone open.
+            crate::schema_alter::refuse_mixed_versions_standalone(&engine)?;
         }
         // Upgrade backfill (#232): a tree written before `name_epoch`
         // records existed (or copied without those lines) has live

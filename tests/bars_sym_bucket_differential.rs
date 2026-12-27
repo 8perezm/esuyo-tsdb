@@ -410,29 +410,41 @@ fn fast_path_float_sums_exact() {
     }
 }
 
-/// D2: compact interval spellings must stay rejected by the generic path
-/// instead of being silently accepted by the rewrite. Verbose forms must
-/// still take the rewrite.
+/// D2 (issue #261): compact interval spellings are accepted by the
+/// generic path exactly as `timestamp_floor` accepts them, and the
+/// sym-bucket rewrite accepts the same compact forms (with identical
+/// results to the verbose spellings) instead of declining them.
 #[test]
-fn rewrite_declines_compact_interval_spellings() {
+fn rewrite_accepts_compact_interval_spellings() {
     let _serial = serial();
     set_bars_fastpath_enabled(true);
     let engine = build(false, 99);
-    for spelling in ["1h", "2h", "1s"] {
+    for (compact, verbose) in [("1h", "1 hour"), ("2h", "2 hours"), ("1s", "1 second")] {
         for func in ["time_bucket", "xbar"] {
-            let sql = format!(
-                "SELECT sym, {func}('{spelling}', ts) AS b, SUM(qty) FROM trades \
-                 GROUP BY sym, {func}('{spelling}', ts) ORDER BY b, sym"
+            let compact_sql = format!(
+                "SELECT sym, {func}('{compact}', ts) AS b, SUM(qty) FROM trades \
+                 GROUP BY sym, {func}('{compact}', ts) ORDER BY b, sym"
             );
-            match engine.execute(&sql) {
-                Err(e) => assert!(
-                    e.to_string().contains("needs a unit"),
-                    "{sql}: wrong error: {e}"
-                ),
-                Ok(_) => panic!("{sql}: compact interval was accepted"),
-            }
+            let verbose_sql = format!(
+                "SELECT sym, {func}('{verbose}', ts) AS b, SUM(qty) FROM trades \
+                 GROUP BY sym, {func}('{verbose}', ts) ORDER BY b, sym"
+            );
+            assert_eq!(
+                rows(&engine, &compact_sql),
+                rows(&engine, &verbose_sql),
+                "{func}('{compact}') sym-group vs verbose"
+            );
         }
     }
+    // A compact day-divisor spelling takes the rewrite itself.
+    reset_bars_fastpath_hits();
+    let ok_sql = "SELECT sym, xbar('1h', ts) AS b, SUM(qty) FROM trades \
+                  GROUP BY sym, xbar('1h', ts) ORDER BY b, sym";
+    let _ = rows(&engine, ok_sql);
+    assert!(
+        bars_fastpath_hits() > 0,
+        "compact interval did not take the rewrite"
+    );
     reset_bars_fastpath_hits();
     let ok_sql = "SELECT sym, date_trunc('day', ts) AS b, SUM(qty) FROM trades \
                   GROUP BY sym, date_trunc('day', ts) ORDER BY b, sym";
