@@ -71,6 +71,64 @@ pub fn current_pid() -> i32 {
     CURRENT_PID.get()
 }
 
+/// Per-session publish marker (#499 round 3): the highest WAL seq
+/// this session's currently executing statement has published, as
+/// reported by the engine at its replicated-log choke points
+/// (`log_and_apply_locked`, the manual insert pipeline finish, and
+/// the Raft pipeline reply). Keyed by backend pid — the same
+/// identity `CURRENT_PID` carries on the executing thread. The
+/// pgwire layer clears the marker before executing a statement and
+/// takes it afterwards, so a statement that published nothing
+/// (plain SELECT, VACUUM/no-op DDL, …) leaves no entry and reports
+/// no barrier, while a publishing statement reports exactly the
+/// seq it reached — never the node-global counter, and never a
+/// classification of the SQL text or command tag (#499 round 2
+/// blockers B4/B5). Embedded engines (pid 0) record nothing.
+static STATEMENT_PUBLISHED: OnceLock<Mutex<BTreeMap<i32, u64>>> = OnceLock::new();
+
+fn statement_published_map() -> &'static Mutex<BTreeMap<i32, u64>> {
+    STATEMENT_PUBLISHED.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Record that the statement executing on this thread (backend
+/// `current_pid()`) published through seq `seq`. No-ops for
+/// embedded sessions (pid 0) and dummy seq 0 (capture buffers and
+/// preloaded Raft replies, whose real publish notes its own seq).
+pub fn note_statement_published(seq: u64) {
+    let pid = current_pid();
+    if pid <= 0 || seq == 0 {
+        return;
+    }
+    if let Ok(mut map) = statement_published_map().lock() {
+        let entry = map.entry(pid).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+    }
+}
+
+/// Drop any publish marker for `pid` (statement start, error path).
+pub fn clear_statement_published(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    if let Ok(mut map) = statement_published_map().lock() {
+        map.remove(&pid);
+    }
+}
+
+/// Take (and drop) the publish marker for `pid`: `Some(seq)` iff
+/// the statement just executed published through `seq`.
+pub fn take_statement_published(pid: i32) -> Option<u64> {
+    if pid <= 0 {
+        return None;
+    }
+    statement_published_map()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&pid))
+}
+
 static REGISTRY: OnceLock<Arc<SessionRegistry>> = OnceLock::new();
 
 /// The shared registry (lazily created).

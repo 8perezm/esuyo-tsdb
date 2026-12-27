@@ -2078,6 +2078,10 @@ impl crate::Engine {
         // last_write_seq together with applied_seq.
         match self.apply_log_record_inner(&record, true) {
             Ok(()) => {
+                // #499 round 3: this statement just published —
+                // attribute the seq to the executing session so
+                // the wire layer can report exactly this publish.
+                crate::sql::sessions::note_statement_published(record.seq);
                 self.sequences.mark_logged(&ops);
                 // Keep the WAL bounded even when every follower is dead:
                 // startup replay is too early to help a long-running
@@ -2418,6 +2422,9 @@ impl crate::Engine {
         // Bound restart replay on long plain-INSERT runs (throttled;
         // see `maybe_checkpoint_applied`).
         self.maybe_checkpoint_applied();
+        // #499 round 3: attribute this publish to the executing
+        // session (see `log_and_apply_locked`).
+        crate::sql::sessions::note_statement_published(seq);
         Ok(seq)
     }
 

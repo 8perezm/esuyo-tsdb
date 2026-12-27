@@ -615,29 +615,34 @@ fn delete_returning_result_types_and_names() {
 }
 
 #[test]
-fn sequence_write_detection_for_barrier_reporting() {
-    // #499 round 2: a Rows-result statement reports the session
-    // write seq only when it itself publishes — nextval/setval do
-    // (WAL-logged allocation); currval and plain reads do not.
-    for sql in [
-        "SELECT nextval('t_id_seq')",
-        "select SETVAL('s', 7)",
-        "SELECT pg_catalog.nextval('s')",
-        "WITH n AS (SELECT nextval('s')) SELECT * FROM n",
-    ] {
-        assert!(sql_calls_sequence_write(sql), "sequence write: {sql:?}");
-    }
-    for sql in [
-        "SELECT currval('t_id_seq')",
-        "SELECT my_nextval FROM t",
-        "SELECT * FROM t WHERE qty = 1",
-        "",
-    ] {
-        assert!(
-            !sql_calls_sequence_write(sql),
-            "not a sequence write: {sql:?}"
-        );
-    }
+fn statement_publish_marker_attribution() {
+    // #499 round 3: barrier attribution comes from the engine's
+    // per-session publish marker, never from SQL text. The marker
+    // merges by max, ignores the dummy seq 0 and pid 0, is
+    // cleared at statement start, and is taken exactly once.
+    const PID: i32 = 424_997;
+    use crate::sql::sessions;
+    sessions::set_current_pid(PID);
+    sessions::clear_statement_published(PID);
+    assert_eq!(sessions::take_statement_published(PID), None);
+
+    sessions::note_statement_published(0);
+    assert_eq!(sessions::take_statement_published(PID), None);
+
+    sessions::note_statement_published(41);
+    sessions::note_statement_published(43);
+    sessions::note_statement_published(42);
+    assert_eq!(sessions::take_statement_published(PID), Some(43));
+    assert_eq!(sessions::take_statement_published(PID), None);
+
+    // Another session's marker is untouched by this pid's cycle.
+    sessions::note_statement_published(7);
+    sessions::clear_statement_published(PID + 1);
+    assert_eq!(sessions::take_statement_published(PID), Some(7));
+
+    sessions::set_current_pid(0);
+    sessions::note_statement_published(9);
+    assert_eq!(sessions::take_statement_published(PID), None);
 }
 
 #[test]

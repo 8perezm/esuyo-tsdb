@@ -666,7 +666,21 @@ impl RaftRuntime {
     /// write-confirmation timeout.
     pub fn await_pipeline_reply(&self, rx: std::sync::mpsc::Receiver<Result<u64>>) -> Result<u64> {
         match rx.recv_timeout(self.write_timeout + Duration::from_secs(30)) {
-            Ok(res) => res,
+            Ok(res) => {
+                // #499 round 3: the reply is the Raft log index;
+                // the WAL seq of the published record is index + 1
+                // (`applied` is a WAL seq; the raft index is one
+                // less). Attribute it to the executing session.
+                // The dummy capture reply (0) notes nothing —
+                // capture-aware callers skip the await, and the
+                // flush notes its own real seq when it publishes.
+                if let Ok(index) = res {
+                    if index > 0 {
+                        crate::sql::sessions::note_statement_published(index + 1);
+                    }
+                }
+                res
+            }
             Err(_) => Err(Error::OutcomeUnknown(
                 "raft write confirmation timed out internally; outcome unknown — re-read the linearizable count before retrying".to_string(),
             )),

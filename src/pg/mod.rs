@@ -201,6 +201,7 @@ use self::core::drop_all_cursors;
 use self::core::drop_cursors_at_commit;
 use self::core::estimate_result_set_bytes;
 use self::core::feed_last_write_seq;
+use self::core::feed_write_seq;
 use self::core::file_error_response;
 use self::core::handle_connection;
 use self::core::implicit_tx_begin;
@@ -259,7 +260,6 @@ use self::encoding::returning_command_tag;
 use self::encoding::row_capacity_hint;
 #[cfg(test)]
 use self::encoding::row_stream;
-use self::encoding::sql_calls_sequence_write;
 use self::encoding::text_query_response;
 use self::encoding::ROW_BATCH_PARALLEL_MIN;
 use self::extended::flush_deferred;

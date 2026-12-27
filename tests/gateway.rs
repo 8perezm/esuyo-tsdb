@@ -1323,6 +1323,167 @@ async fn readonly_session_no_concurrent_barrier_adoption_499() {
     cluster.proxy.shutdown().await;
 }
 
+/// #499 round 3 (review B4): a plain SELECT whose string literal
+/// happens to contain the word `nextval` publishes nothing and
+/// must report no barrier — attribution comes from the engine's
+/// publish result, never from SQL text. Setup mirrors
+/// `rev499r2_readonly_false_report`: another session writes while
+/// r2 is paused, then this session's literal SELECT runs, then its
+/// plain RYW SELECT must still be served by the lagging replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn select_with_nextval_literal_no_false_barrier_499() {
+    let (cluster, gw, client) = paused_replica_gateway().await;
+    let addr = gw.local_addr();
+    let writer = gw_client(addr, "").await;
+    writer
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:30:00', 'W1', 600.0)",
+            &[],
+        )
+        .await
+        .expect("lag-seed insert by writer session");
+    assert_eq!(
+        trades_count(&cluster.leader.engine),
+        5,
+        "setup: leader ahead"
+    );
+    assert_eq!(
+        trades_count(&cluster.r2.engine),
+        4,
+        "setup: replica lagging"
+    );
+
+    // The literal is data, not a sequence call: no publish, no report.
+    let _ = gw_count(
+        &client,
+        "SELECT COUNT(*) FROM trades WHERE sym <> 'nextval'",
+    )
+    .await;
+
+    wait_gateway_snapshot_reflects(&cluster, &gw).await;
+    assert_eq!(
+        gw_count(&client, "SELECT COUNT(*) FROM trades").await,
+        trades_count(&cluster.r2.engine),
+        "literal-'nextval' SELECT must not adopt a barrier (replica serves)"
+    );
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// #499 round 3 (review B5): no-op commands (VACUUM on an empty
+/// table, CREATE TABLE IF NOT EXISTS on an existing table, DROP
+/// TABLE IF EXISTS on a missing one) publish no replication
+/// record and must report no barrier. Same lagging-replica shape
+/// as the B4 test.
+#[tokio::test(flavor = "multi_thread")]
+async fn noop_commands_no_false_barrier_499() {
+    let (cluster, gw, client) = paused_replica_gateway().await;
+    let addr = gw.local_addr();
+    // Empty table for the VACUUM arm, created directly on the
+    // leader engine so this session's barrier is untouched.
+    cluster
+        .leader
+        .engine
+        .execute("CREATE TABLE vacprobe (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create empty vacprobe on leader");
+    let writer = gw_client(addr, "").await;
+    writer
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:30:00', 'W1', 600.0)",
+            &[],
+        )
+        .await
+        .expect("lag-seed insert by writer session");
+    assert_eq!(
+        trades_count(&cluster.leader.engine),
+        5,
+        "setup: leader ahead"
+    );
+    assert_eq!(
+        trades_count(&cluster.r2.engine),
+        4,
+        "setup: replica lagging"
+    );
+
+    client
+        .execute("VACUUM vacprobe", &[])
+        .await
+        .expect("vacuum empty table");
+    client
+        .execute(
+            "CREATE TABLE IF NOT EXISTS trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+            &[],
+        )
+        .await
+        .expect("create table if not exists (noop)");
+    client
+        .execute("DROP TABLE IF EXISTS no_such_table_499", &[])
+        .await
+        .expect("drop table if exists (noop)");
+
+    wait_gateway_snapshot_reflects(&cluster, &gw).await;
+    assert_eq!(
+        gw_count(&client, "SELECT COUNT(*) FROM trades").await,
+        trades_count(&cluster.r2.engine),
+        "no-op commands must not adopt a barrier (replica serves)"
+    );
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// #499 round 3 positive control: a REAL `nextval` call does
+/// publish (WAL-logged allocation via the engine's seq flush),
+/// so the engine marker must report it — the following RYW
+/// SELECT reads the leader's count, unlike the literal case
+/// above. This is the attribution boundary: same word, only
+/// the actual publish reports.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_nextval_reports_barrier_499() {
+    let (cluster, gw, client) = paused_replica_gateway().await;
+    let addr = gw.local_addr();
+    cluster
+        .leader
+        .engine
+        .execute("CREATE TABLE seqprobe499 (ts TIMESTAMP, id SERIAL, sym SYMBOL)")
+        .expect("create serial table on leader engine");
+    let writer = gw_client(addr, "").await;
+    writer
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:30:00', 'W1', 600.0)",
+            &[],
+        )
+        .await
+        .expect("lag-seed insert by writer session");
+    assert_eq!(
+        trades_count(&cluster.leader.engine),
+        5,
+        "setup: leader ahead"
+    );
+    assert_eq!(
+        trades_count(&cluster.r2.engine),
+        4,
+        "setup: replica lagging"
+    );
+
+    let rows = client
+        .query("SELECT nextval('seqprobe499_id_seq')", &[])
+        .await
+        .expect("real nextval publishes");
+    assert_eq!(rows.len(), 1, "nextval returns one row");
+
+    wait_gateway_snapshot_reflects(&cluster, &gw).await;
+    assert_eq!(
+        gw_count(&client, "SELECT COUNT(*) FROM trades").await,
+        trades_count(&cluster.leader.engine),
+        "real nextval must adopt a barrier (leader serves)"
+    );
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lag_exclusion() {
     let cluster = Cluster3::start().await;
