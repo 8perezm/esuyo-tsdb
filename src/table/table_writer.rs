@@ -111,7 +111,7 @@ impl Table {
                         return Ok(writer);
                     }
                     #[cfg(feature = "fault-inject")]
-                    eprintln!(
+                    crate::log_line!(
                         "[eno120-open] generation switched during writer open for {:?} partition {}: resolved {} at open, CURRENT now {}; reopening (attempt {})",
                         self.name,
                         path.display(),
@@ -133,7 +133,7 @@ impl Table {
                         matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
                     if gen_now != gen_before && not_found {
                         #[cfg(feature = "fault-inject")]
-                        eprintln!(
+                        crate::log_line!(
                             "[eno120-open] writer open hit NotFound after generation switch for {:?} partition {}: resolved {} at open, CURRENT now {}; reopening (attempt {}): {}",
                             self.name,
                             path.display(),

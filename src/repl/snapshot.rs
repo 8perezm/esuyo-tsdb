@@ -541,7 +541,7 @@ pub fn create_snapshot_opts(
                     settle_remaining(settle_deadline),
                 )
             {
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: snapshot pre-settle exceeded bound {bound:?}; \
                      proceeding to the authoritative locked settle"
                 );
@@ -631,7 +631,7 @@ pub fn create_snapshot_opts(
     // `repl_write_lock` is held; log slow snapshots so a recurrence
     // is attributable from the node log alone.
     if pre_settle_ms > 1000 || locked_settle_ms > 1000 {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: snapshot settle pre_ms={pre_settle_ms} locked_ms={locked_settle_ms}"
         );
     }
@@ -1203,7 +1203,7 @@ pub fn create_snapshot_opts(
                     Err(e)
                         if e.kind() == std::io::ErrorKind::NotFound && rel_s.ends_with(".tmp") =>
                     {
-                        eprintln!(
+                        crate::log_line!(
                             "esuyo-server: snapshot plan: skipping vanished staging file {rel_s}"
                         );
                         continue;

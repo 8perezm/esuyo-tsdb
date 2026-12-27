@@ -248,7 +248,7 @@ impl RaftRuntime {
     ) -> std::result::Result<(), String> {
         let res = package_cluster_tag_matches(path, self.cluster_tag.as_deref());
         if let Err(e) = &res {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: refusing snapshot package {}: {e} (#304); \
                  not installing",
                 path.display()
@@ -883,7 +883,7 @@ impl RaftRuntime {
             .shutdown_with_settle_bound(raft_shutdown_settle_bound())
             .await
         {
-            eprintln!("esuyo-server: RaftRuntime::shutdown: {msg}");
+            crate::log_line!("esuyo-server: RaftRuntime::shutdown: {msg}");
             panic!("RaftRuntime::shutdown: {msg}");
         }
     }
@@ -1271,7 +1271,7 @@ fn note_raft_failed_stop(
             Ok(mut g) => *g = Some(reason.clone()),
             Err(p) => *p.into_inner() = Some(reason.clone()),
         }
-        eprintln!("esuyo-server: raft node {self_id} failed-stop: {reason}");
+        crate::log_line!("esuyo-server: raft node {self_id} failed-stop: {reason}");
     }
 }
 
@@ -1883,7 +1883,7 @@ pub(super) async fn watcher_loop(
                 };
                 *g = None;
                 drop(g);
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: snapshot receive abandoned after 10 s \
                      without a chunk; elections re-enabled (#266)"
                 );
@@ -1935,7 +1935,7 @@ pub(super) async fn watcher_loop(
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
             {
                 peer_watchdog_log.insert(*pid, wd_now);
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: raft leader {self_id} replication stalled: \
                      peer {pid} made no progress for {stalled_for:?} \
                      (matched_seq={matched} last_log_seq={last_log_index} \
@@ -1967,7 +1967,7 @@ pub(super) async fn watcher_loop(
             && last_watchdog_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
         {
             last_watchdog_log = Some(std::time::Instant::now());
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft leader {self_id} replication stalled: no commit/match \
                  progress for {:?} at term {}; commit_seq={commit_index} last_log_seq={} \
                  peers={peers_status:?} snapshot={:?} purged={:?} committed={:?}; \

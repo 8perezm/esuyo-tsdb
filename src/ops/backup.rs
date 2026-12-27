@@ -1910,7 +1910,7 @@ pub fn backup_online(
         source_check.corrupt.sort();
         source_check.corrupt.dedup();
         refuse_corrupt_source(&source_check, opts.allow_corrupt)?;
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: online backup source check: verified_files={} \
              partially_verified_files={} unverified_partitions={} corrupt_files={} \
              verified_bytes={} total_bytes={}",

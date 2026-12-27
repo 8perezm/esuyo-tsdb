@@ -360,7 +360,7 @@ impl Table {
                 .is_some_and(|w| w.gen_epoch != writer_guard.epoch.load(Ordering::SeqCst));
             if stale {
                 #[cfg(feature = "fault-inject")]
-                eprintln!(
+                crate::log_line!(
                     "[eno120-open] cached writer for {:?} partition {} is on a superseded generation (guard epoch {} != writer epoch {}); reopening",
                     self.name,
                     path.display(),

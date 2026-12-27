@@ -499,7 +499,7 @@ impl CopyInState {
             self.abort_tx();
         }
         if copy_profile_enabled() {
-            eprintln!(
+            crate::log_line!(
                 "[copy-profile] format={:?} rows={} parse_ms={:.1} push_ms={:.1} flush_ms={:.1}",
                 self.spec.format,
                 self.committed_rows,

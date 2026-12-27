@@ -12,6 +12,26 @@ endpoint, and offline backup/restore of a data directory.
 
 To identify a build, read either binary's `--version` output (also in its startup log line and in `admin status`): `X.Y.Z` is the semantic version, a `+<short sha>` suffix means the build is that many commits past the `X.Y.0` release tag, and `-dirty` means the tracked tree had uncommitted changes at build time.
 
+## Log lines
+
+Every server and gateway log line (stderr) starts with a UTC
+timestamp in RFC 3339 form with milliseconds, followed by the log
+message itself, unchanged:
+
+```text
+2026-12-27T22:19:46.123Z esuyo-server 0.1.0 listening on 127.0.0.1:5432 (user esuyo, auth scram, data ./db)
+2026-12-27T22:20:01.456Z [gateway] leader changed: 127.0.0.1:5432@127.0.0.1:5433 -> 127.0.0.1:5442@127.0.0.1:5443 (term 7)
+```
+
+So incidents (stalls, guard snapshots, replication refusals,
+failovers, boot/recovery) can be placed in wall-clock time from the
+log alone, and the gateway logs each leader change (and the first
+leader it observes) as `[gateway] leader ...` lines. Because only
+the timestamp prefix is added, existing log searches for the
+message text keep matching. Stdout is unaffected: `--version`,
+admin replies and `admin verify-data` reports carry no timestamp.
+
+
 ## 1. Health, readiness and metrics endpoint
 
 Both binaries accept:

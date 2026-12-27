@@ -1184,7 +1184,7 @@ pub(super) fn run_row_chunk_direct(
         }
     }
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] row_chunk_direct len={} mask_ms={mask_ms:.3} conv_ms={conv_ms:.3} keys_ms={:.3}",
             chunk.len,
             t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3) - mask_ms - conv_ms
@@ -2409,7 +2409,7 @@ pub(super) fn materialize_table(
     }
 
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] materialize_table sel_ms={sel_ms:.3} gather_ms={:.3} rows={}",
             t_gather.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             out.len
@@ -2945,7 +2945,7 @@ fn execute_select_complex(
         .collect();
     let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] complex_chunks ms={:.3} rows={}",
             t_chunks.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             rel.len

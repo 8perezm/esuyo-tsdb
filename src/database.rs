@@ -468,7 +468,7 @@ fn reconcile_snapshot_root(root: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some(sibling) = sibling {
-        eprintln!(
+        crate::log_line!(
             "warning: database root {} is missing but snapshot sibling {} \
              exists; restoring it as the live root (interrupted snapshot \
              install)",
@@ -753,7 +753,7 @@ pub(crate) fn detach_dropped_table_dirs_at(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: cannot detach dropped table directory {} \
                          (deferred; retried at startup): {e}",
                         dir.display()
@@ -780,7 +780,7 @@ pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!(
+                crate::log_line!(
                     "warning: cannot remove dropped table trash {} (deferred): {e}",
                     path.display()
                 );
@@ -823,7 +823,7 @@ pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
                 Ok(()) => touched = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: cannot remove dropped table trash {} (deferred): {e}",
                         path.display()
                     );
@@ -863,7 +863,7 @@ pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!(
+                crate::log_line!(
                     "warning: cannot remove config of dropped table {table:?} \
                      ({}): {e}",
                     cfg.display()
@@ -882,7 +882,7 @@ pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
-            eprintln!(
+            crate::log_line!(
                 "warning: cannot remove DROP marker {}: {e}",
                 marker.display()
             );
@@ -984,7 +984,7 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
             Err(e) => return Err(Error::Io(e)),
         }
         crate::partition::sync_dir(root)?;
-        eprintln!("[recovery] completed interrupted DROP TABLE {table:?}");
+        crate::log_line!("[recovery] completed interrupted DROP TABLE {table:?}");
     }
     if root_dirty {
         crate::partition::sync_dir(root)?;
@@ -1142,7 +1142,7 @@ impl Database {
             };
             for report in &reports {
                 if let Some(error) = &report.skipped_error {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: recovery skipped damaged partition {}: {error} \
                          — left untouched; the error will surface on access \
                          to that partition",

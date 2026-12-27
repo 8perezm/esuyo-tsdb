@@ -622,7 +622,9 @@ impl Engine {
                     let table = match db.table(&name) {
                         Ok(t) => t,
                         Err(e) => {
-                            eprintln!("warning: skipping table {name:?} during discovery: {e}");
+                            crate::log_line!(
+                                "warning: skipping table {name:?} during discovery: {e}"
+                            );
                             continue;
                         }
                     };
@@ -646,7 +648,7 @@ impl Engine {
                     if std::path::Path::new(&keyed::primary_key_path(root, &name)).exists()
                         && ids.is_none()
                     {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: ignoring malformed PRIMARY KEY file for table {name:?} during discovery"
                         );
                     }
@@ -671,7 +673,9 @@ impl Engine {
                 // never happened, so the statement never committed.
                 // Remove the staging table wholesale and do not
                 // register it — the final name simply never appears.
-                eprintln!("warning: removing orphaned CREATE TABLE AS staging table {name:?}");
+                crate::log_line!(
+                    "warning: removing orphaned CREATE TABLE AS staging table {name:?}"
+                );
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
@@ -693,7 +697,9 @@ impl Engine {
                     continue;
                 }
             } else if matview::is_matview_staging(&name) {
-                eprintln!("warning: removing orphaned materialized-view staging table {name:?}");
+                crate::log_line!(
+                    "warning: removing orphaned materialized-view staging table {name:?}"
+                );
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));

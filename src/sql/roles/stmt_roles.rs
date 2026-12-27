@@ -124,7 +124,7 @@ impl crate::Engine {
             // replicated path the failed snapshot is also already
             // in the WAL ahead of the chained one (ticket order),
             // so this matches apply order on every node.
-            eprintln!(
+            crate::log_line!(
                 "[esuyo] WARNING: role catalog rollback of version {failed_version} skipped: \
                  a later mutation (version {}) chained onto it; the failed change rides along",
                 self.roles_snapshot_arc().version

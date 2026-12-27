@@ -169,7 +169,7 @@ pub(super) fn execute_window_join(
     let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
     stats.materialised_join_rows += left_rel.len as u64;
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_entry left_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -195,7 +195,7 @@ pub(super) fn execute_window_join(
                 stats,
             );
             if let Some(t) = t_prof {
-                eprintln!(
+                crate::log_line!(
                     "[exec-profile] wj_entry total_ms={:.1}",
                     t.elapsed().as_secs_f64() * 1e3
                 );
@@ -539,7 +539,7 @@ fn try_build_window_join_columns<'s>(
     }
 
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_finish kept_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -628,7 +628,7 @@ fn try_build_window_join_columns<'s>(
             Err(e) => return Some(Err(e)),
         };
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_finish chunks_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -663,7 +663,7 @@ fn try_build_window_join_columns<'s>(
         }
     }
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_finish total_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -2316,7 +2316,7 @@ fn try_window_join_direct(
     }
     let _ = &mem_guard;
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_direct setup_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -2375,7 +2375,7 @@ fn try_window_join_direct(
         .collect();
 
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_direct scatter_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -2405,7 +2405,7 @@ fn try_window_join_direct(
             Err(e) => return Some(Err(e)),
         }
         if let Some(t) = t_prof {
-            eprintln!(
+            crate::log_line!(
                 "[exec-profile] wj_direct transpose_ms={:.1}",
                 t.elapsed().as_secs_f64() * 1e3
             );
@@ -2491,7 +2491,7 @@ fn try_window_join_direct(
         Err(e) => return Some(Err(e)),
     };
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_direct sweep_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );

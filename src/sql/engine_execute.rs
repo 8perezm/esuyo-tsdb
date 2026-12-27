@@ -278,7 +278,9 @@ impl Engine {
                 Err(e) => {
                     #[cfg(any(test, feature = "fault-inject"))]
                     MATVIEW_AUTO_REFRESH_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    eprintln!("warning: AUTO_REFRESH of materialized view {name:?} failed: {e}");
+                    crate::log_line!(
+                        "warning: AUTO_REFRESH of materialized view {name:?} failed: {e}"
+                    );
                     let retry_at =
                         matview::now_ms().saturating_add(matview::AUTO_REFRESH_FAILURE_BACKOFF_MS);
                     self.matview_auto_backoff

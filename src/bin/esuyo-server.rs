@@ -903,7 +903,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
             match take(&mut i) {
                 Ok(v) => table = Some(v),
                 Err(e) => {
-                    eprintln!("esuyo-server admin cluster: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server admin cluster: {e}");
                     return ExitCode::from(2);
                 }
             }
@@ -911,7 +911,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
             match take(&mut i) {
                 Ok(v) => column = Some(v),
                 Err(e) => {
-                    eprintln!("esuyo-server admin cluster: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server admin cluster: {e}");
                     return ExitCode::from(2);
                 }
             }
@@ -919,18 +919,18 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
             print!("{}", admin_subcommand_help("cluster"));
             return ExitCode::SUCCESS;
         } else if tok.starts_with('-') {
-            eprintln!("esuyo-server admin cluster: unknown option {tok}\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-server admin cluster: unknown option {tok}\n{USAGE}");
             return ExitCode::from(2);
         } else if data_dir.is_none() {
             data_dir = Some(tok);
         } else {
-            eprintln!("esuyo-server admin cluster: unexpected argument {tok}\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-server admin cluster: unexpected argument {tok}\n{USAGE}");
             return ExitCode::from(2);
         }
         i += 1;
     }
     let (Some(data_dir), Some(table)) = (data_dir, table) else {
-        eprintln!(
+        esuyo_tsdb::log_line!(
             "esuyo-server admin cluster: <data-dir> and --table <name> are required\n{USAGE}"
         );
         return ExitCode::from(2);
@@ -954,7 +954,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
     let _lock = match esuyo_tsdb::Database::lock_data_dir(root) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("esuyo-server admin cluster: {e}");
+            esuyo_tsdb::log_line!("esuyo-server admin cluster: {e}");
             return ExitCode::from(1);
         }
     };
@@ -983,7 +983,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
                 );
             }
             if outcomes.is_empty() {
-                eprintln!(
+                esuyo_tsdb::log_line!(
                     "esuyo-server admin cluster: no partitions of table {table:?} under {}",
                     root.display()
                 );
@@ -1002,7 +1002,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("esuyo-server admin cluster: {e}");
+            esuyo_tsdb::log_line!("esuyo-server admin cluster: {e}");
             ExitCode::from(1)
         }
     }
@@ -1207,7 +1207,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => addr = v,
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
@@ -1215,7 +1215,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => user = v,
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
@@ -1223,7 +1223,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => password_file = Some(v),
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
@@ -1231,7 +1231,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => incremental_from = Some(v),
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
@@ -1240,14 +1240,14 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(n) => rate_limit_mb_s = n,
                     Err(_) => {
-                        eprintln!(
+                        esuyo_tsdb::log_line!(
                             "esuyo-server admin {op}: --rate-limit-mb-s expects a number, got {v}\n{USAGE}"
                         );
                         return ExitCode::from(2);
                     }
                 },
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
@@ -1255,7 +1255,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => until_raw = Some(v),
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
@@ -1263,12 +1263,12 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
             match take_opt_value(argv, &mut i, inline_val, &name) {
                 Ok(v) => wal_dir = Some(v),
                 Err(e) => {
-                    eprintln!("esuyo-server admin {op}: {e}\n{USAGE}");
+                    esuyo_tsdb::log_line!("esuyo-server admin {op}: {e}\n{USAGE}");
                     return ExitCode::from(2);
                 }
             }
         } else if tok.starts_with('-') {
-            eprintln!("esuyo-server admin {op}: unknown option {tok}\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-server admin {op}: unknown option {tok}\n{USAGE}");
             return ExitCode::from(2);
         } else {
             positional.push(tok.clone());
@@ -1276,7 +1276,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
         i += 1;
     }
     let usage_err = |expected: &str| -> ExitCode {
-        eprintln!("esuyo-server admin {op}: expected {expected}\n{USAGE}");
+        esuyo_tsdb::log_line!("esuyo-server admin {op}: expected {expected}\n{USAGE}");
         ExitCode::from(2)
     };
     match op {
@@ -1290,7 +1290,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     );
                 }
                 if prefer_follower {
-                    eprintln!(
+                    esuyo_tsdb::log_line!(
                         "esuyo-server admin backup: --prefer-follower: BACKUP is node-local \
                          and gateway routing is leader-bound, so point --addr at the \
                          follower node's pg listener to back up from it"
@@ -1341,7 +1341,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                                 manifest_sha256,
                                 corrupt_marker
                             );
-                            eprintln!(
+                            esuyo_tsdb::log_line!(
                                 "esuyo-server admin backup: source_corrupt {}",
                                 corrupt_marker
                             );
@@ -1349,13 +1349,13 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                         ExitCode::SUCCESS
                     }
                     Err(e) => {
-                        eprintln!("esuyo-server admin backup: {e}");
+                        esuyo_tsdb::log_line!("esuyo-server admin backup: {e}");
                         ExitCode::from(1)
                     }
                 };
             }
             if incremental_from.is_some() || rate_limit_mb_s > 0 || prefer_follower {
-                eprintln!(
+                esuyo_tsdb::log_line!(
                     "esuyo-server admin backup: --incremental-from/--rate-limit-mb-s/\
                      --prefer-follower require --online\n{USAGE}"
                 );
@@ -1401,13 +1401,13 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                             r.manifest_sha256
                         );
                         for s in &r.source_corrupt_files {
-                            eprintln!("esuyo-server admin backup: source_corrupt {s}");
+                            esuyo_tsdb::log_line!("esuyo-server admin backup: source_corrupt {s}");
                         }
                     }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("esuyo-server admin backup: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server admin backup: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -1433,7 +1433,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                         allow_corrupt,
                     ),
                     Err(_) => {
-                        eprintln!(
+                        esuyo_tsdb::log_line!(
                             "esuyo-server admin restore: --until expects a WAL seq number \
                              (timestamp form is not supported: archived WAL records carry \
                              no commit timestamp), got {u:?}\n{USAGE}"
@@ -1442,7 +1442,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     }
                 },
                 _ => {
-                    eprintln!(
+                    esuyo_tsdb::log_line!(
                         "esuyo-server admin restore: --until and --wal-dir must be given together\n{USAGE}"
                     );
                     return ExitCode::from(2);
@@ -1463,7 +1463,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("esuyo-server admin restore: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server admin restore: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -1528,7 +1528,7 @@ async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    eprintln!("esuyo-server admin verify: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server admin verify: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -1553,14 +1553,16 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
             print!("{}", admin_subcommand_help("verify-data"));
             return ExitCode::SUCCESS;
         } else if tok.starts_with('-') {
-            eprintln!("esuyo-server admin verify-data: unknown option {tok}\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-server admin verify-data: unknown option {tok}\n{USAGE}");
             return ExitCode::from(2);
         } else {
             positional.push(tok.clone());
         }
     }
     if positional.len() != 1 {
-        eprintln!("esuyo-server admin verify-data: expected admin verify-data <data-dir>\n{USAGE}");
+        esuyo_tsdb::log_line!(
+            "esuyo-server admin verify-data: expected admin verify-data <data-dir>\n{USAGE}"
+        );
         return ExitCode::from(2);
     }
     let root = std::path::Path::new(&positional[0]);
@@ -1668,7 +1670,7 @@ fn run_offline_verify_data(argv: &[String]) -> ExitCode {
             }
         }
         Err(e) => {
-            eprintln!("esuyo-server admin verify-data: {e}");
+            esuyo_tsdb::log_line!("esuyo-server admin verify-data: {e}");
             ExitCode::from(1)
         }
     }
@@ -1811,7 +1813,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime.block_on(run()),
         Err(e) => {
-            eprintln!("cannot start the async runtime: {e}");
+            esuyo_tsdb::log_line!("cannot start the async runtime: {e}");
             ExitCode::FAILURE
         }
     }
@@ -1845,7 +1847,7 @@ async fn run() -> ExitCode {
         let admin = match parse_admin(&argv) {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("esuyo-server admin: {e}\n{USAGE}");
+                esuyo_tsdb::log_line!("esuyo-server admin: {e}\n{USAGE}");
                 return ExitCode::from(2);
             }
         };
@@ -1853,7 +1855,7 @@ async fn run() -> ExitCode {
             Some(path) => match read_secret_file(std::path::Path::new(path)) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    eprintln!("esuyo-server admin: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server admin: {e}");
                     return ExitCode::from(2);
                 }
             },
@@ -1873,7 +1875,7 @@ async fn run() -> ExitCode {
                 }
             }
             Err(e) => {
-                eprintln!("esuyo-server admin: {e}");
+                esuyo_tsdb::log_line!("esuyo-server admin: {e}");
                 ExitCode::from(1)
             }
         };
@@ -1881,7 +1883,7 @@ async fn run() -> ExitCode {
     let args = match parse_args(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("esuyo-server: {e}\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-server: {e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -1900,19 +1902,19 @@ async fn run() -> ExitCode {
     let data_dir = match &args.data_dir {
         Some(d) => d.clone(),
         None => {
-            eprintln!("esuyo-server: --data-dir is required\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-server: --data-dir is required\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     let password = match read_password(&args) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("esuyo-server: {e}");
+            esuyo_tsdb::log_line!("esuyo-server: {e}");
             return ExitCode::from(2);
         }
     };
     if args.auth != AuthMode::Trust && password.as_deref().map(|p| p.is_empty()).unwrap_or(true) {
-        eprintln!(
+        esuyo_tsdb::log_line!(
             "esuyo-server: a password is required for --auth {} (use --password-file or ESUYO_PASSWORD)",
             args.auth.as_str()
         );
@@ -1925,37 +1927,37 @@ async fn run() -> ExitCode {
     let raft_mode = args.raft_id.is_some();
     if raft_mode {
         if args.role.is_some() {
-            eprintln!("esuyo-server: --raft-id cannot be combined with --role (raft mode has automatic leader election; no manual role)");
+            esuyo_tsdb::log_line!("esuyo-server: --raft-id cannot be combined with --role (raft mode has automatic leader election; no manual role)");
             return ExitCode::from(2);
         }
         if args.follow.is_some() {
-            eprintln!("esuyo-server: --raft-id cannot be combined with --follow (raft mode discovers peers via --raft-peer)");
+            esuyo_tsdb::log_line!("esuyo-server: --raft-id cannot be combined with --follow (raft mode discovers peers via --raft-peer)");
             return ExitCode::from(2);
         }
         if args.wal_sync == Some(WalSync::None) {
-            eprintln!("esuyo-server: raft mode refuses --wal-sync none (quorum-counted entries must be fsynced)");
+            esuyo_tsdb::log_line!("esuyo-server: raft mode refuses --wal-sync none (quorum-counted entries must be fsynced)");
             return ExitCode::from(2);
         }
         if matches!(args.ack_mode, Some(AckMode::Replicas(_))) {
-            eprintln!("esuyo-server: raft mode refuses --ack-mode replicas=N (raft quorum commit replaces manual ack modes; use --ack-mode local)");
+            esuyo_tsdb::log_line!("esuyo-server: raft mode refuses --ack-mode replicas=N (raft quorum commit replaces manual ack modes; use --ack-mode local)");
             return ExitCode::from(2);
         }
         if let Some(nid) = &args.node_id {
             if nid != &args.raft_id.unwrap().to_string() {
-                eprintln!("esuyo-server: --node-id {nid} conflicts with --raft-id {} (in raft mode node_id is the raft id)", args.raft_id.unwrap());
+                esuyo_tsdb::log_line!("esuyo-server: --node-id {nid} conflicts with --raft-id {} (in raft mode node_id is the raft id)", args.raft_id.unwrap());
                 return ExitCode::from(2);
             }
         }
         // Validate peer spellings early (before opening the data dir).
         for raw in &args.raft_peers {
             if let Err(e) = parse_raft_peer(raw) {
-                eprintln!("esuyo-server: {e}");
+                esuyo_tsdb::log_line!("esuyo-server: {e}");
                 return ExitCode::from(2);
             }
         }
         for raw in &args.raft_proxy_peers {
             if let Err(e) = parse_id_addr(raw, "--raft-proxy-peer") {
-                eprintln!("esuyo-server: {e}");
+                esuyo_tsdb::log_line!("esuyo-server: {e}");
                 return ExitCode::from(2);
             }
         }
@@ -1968,7 +1970,7 @@ async fn run() -> ExitCode {
         if let Err(e) =
             esuyo_tsdb::ops::validate_metrics_addr(addr, args.metrics_allow_non_loopback)
         {
-            eprintln!("esuyo-server: {e}");
+            esuyo_tsdb::log_line!("esuyo-server: {e}");
             return ExitCode::from(2);
         }
     }
@@ -2004,7 +2006,7 @@ async fn run() -> ExitCode {
         Some(path) => match read_secret_file(std::path::Path::new(path)) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("esuyo-server: {e}");
+                esuyo_tsdb::log_line!("esuyo-server: {e}");
                 return ExitCode::from(2);
             }
         },
@@ -2066,7 +2068,7 @@ async fn run() -> ExitCode {
                 Some(s)
             }
             Err(e) => {
-                eprintln!("esuyo-server: cannot init replication state: {e}");
+                esuyo_tsdb::log_line!("esuyo-server: cannot init replication state: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -2098,7 +2100,7 @@ async fn run() -> ExitCode {
         {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("esuyo-server: {e}\n{USAGE}");
+                esuyo_tsdb::log_line!("esuyo-server: {e}\n{USAGE}");
                 return ExitCode::from(2);
             }
         };
@@ -2117,12 +2119,12 @@ async fn run() -> ExitCode {
             Ok(e) => Arc::new(e),
             Err(e) => {
                 if matches!(e, esuyo_tsdb::Error::ReadOnly(_)) {
-                    eprintln!(
+                    esuyo_tsdb::log_line!(
                         "esuyo-server: refusing to start: data directory {data_dir} \
                          is locked by another process ({e}); stop the other server first"
                     );
                 } else {
-                    eprintln!("esuyo-server: cannot open data dir {data_dir}: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server: cannot open data dir {data_dir}: {e}");
                 }
                 return ExitCode::from(1);
             }
@@ -2139,7 +2141,7 @@ async fn run() -> ExitCode {
     // read-only; the server may not.) This also covers the
     // empty-WAL case where opening a read-only engine succeeds.
     if engine.is_read_only() {
-        eprintln!(
+        esuyo_tsdb::log_line!(
             "esuyo-server: refusing to start: data directory {data_dir} is locked \
              by another process; stop the other server first"
         );
@@ -2154,7 +2156,7 @@ async fn run() -> ExitCode {
     // restore time. Detached: process exit ends it.
     if let Some(archive_dir) = &args.archive_wal {
         if is_memory && args.wal_dir.is_none() {
-            eprintln!(
+            esuyo_tsdb::log_line!(
                 "esuyo-server: --archive-wal requires an on-disk WAL \
                  (use --data-dir <path> or --wal-dir <path>)"
             );
@@ -2176,7 +2178,7 @@ async fn run() -> ExitCode {
             ) {
                 Ok(r) => {
                     if r.copied > 0 {
-                        eprintln!(
+                        esuyo_tsdb::log_line!(
                             "[esuyo-archive] copied {} segment(s), {} bytes -> {}",
                             r.copied,
                             r.bytes,
@@ -2184,7 +2186,7 @@ async fn run() -> ExitCode {
                         );
                     }
                 }
-                Err(e) => eprintln!("[esuyo-archive] {e}"),
+                Err(e) => esuyo_tsdb::log_line!("[esuyo-archive] {e}"),
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         });
@@ -2241,7 +2243,7 @@ async fn run() -> ExitCode {
             match start_node(Arc::clone(&engine), Arc::clone(state), ncfg).await {
                 Ok(h) => node_handle = Some(h),
                 Err(e) => {
-                    eprintln!("esuyo-server: cannot start replication node: {e}");
+                    esuyo_tsdb::log_line!("esuyo-server: cannot start replication node: {e}");
                     return ExitCode::from(1);
                 }
             }
@@ -2266,7 +2268,7 @@ async fn run() -> ExitCode {
             ));
         }
         if !peers.iter().any(|(id, _)| *id == self_id) {
-            eprintln!(
+            esuyo_tsdb::log_line!(
                 "esuyo-server: --raft-peer list does not include this node's --raft-id {self_id}"
             );
             return ExitCode::from(2);
@@ -2293,7 +2295,7 @@ async fn run() -> ExitCode {
         match start_raft_node(Arc::clone(&engine), state, rcfg).await {
             Ok(rt) => raft_runtime = Some(rt),
             Err(e) => {
-                eprintln!("esuyo-server: cannot start raft node: {e}");
+                esuyo_tsdb::log_line!("esuyo-server: cannot start raft node: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -2309,11 +2311,11 @@ async fn run() -> ExitCode {
             .await
         {
             Ok(h) => {
-                eprintln!("esuyo-server metrics listening on {}", h.local_addr());
+                esuyo_tsdb::log_line!("esuyo-server metrics listening on {}", h.local_addr());
                 metrics_handle = Some(h);
             }
             Err(e) => {
-                eprintln!("esuyo-server: cannot start metrics server: {e}");
+                esuyo_tsdb::log_line!("esuyo-server: cannot start metrics server: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -2344,7 +2346,7 @@ async fn run() -> ExitCode {
         ..PgConfig::default()
     };
 
-    eprintln!(
+    esuyo_tsdb::log_line!(
         "esuyo-server {} listening on {} (user {}, auth {}, data {})",
         esuyo_tsdb::VERSION,
         config.listen,
@@ -2360,16 +2362,16 @@ async fn run() -> ExitCode {
     let shutdown = async {
         match tokio::signal::ctrl_c().await {
             Ok(()) => {}
-            Err(e) => eprintln!("esuyo-server: failed to install Ctrl-C handler: {e}"),
+            Err(e) => esuyo_tsdb::log_line!("esuyo-server: failed to install Ctrl-C handler: {e}"),
         }
     };
     let outcome = match serve(engine, config, shutdown).await {
         Ok(()) => {
-            eprintln!("esuyo-server: shut down");
+            esuyo_tsdb::log_line!("esuyo-server: shut down");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("esuyo-server: server error: {e}");
+            esuyo_tsdb::log_line!("esuyo-server: server error: {e}");
             ExitCode::from(1)
         }
     };
