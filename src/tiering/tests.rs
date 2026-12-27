@@ -21,6 +21,46 @@ fn any_move_in_progress_tracks_move_guards() {
     assert!(!registry.any_move_in_progress());
 }
 
+/// #497: the move catch-up (`sync_tree_incremental`) fsyncs every
+/// copied file, but must also fsync the staging directories whose
+/// entries it creates/removes. Without the dir syncs a power loss
+/// after the staging rename + COMMIT can lose a catch-up-created
+/// file (acked by the move, source already deleted) even though its
+/// contents were synced. Proven via the sync recorder: the staging
+/// root and every copied subdirectory must appear in the recorded
+/// dir syncs after a catch-up that creates a new subdir + file.
+#[test]
+fn move_catch_up_syncs_staging_dirs_497() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    let gen = src.join("t").join("gen-000001");
+    fs::create_dir_all(&gen).expect("src gen dir");
+    fs::write(gen.join("px"), b"px-bytes").expect("src px");
+    fs::write(src.join("t").join("CURRENT"), b"gen-000001\n").expect("src CURRENT");
+    // Prefix-copy-like staging: the `t` dir exists, the catch-up
+    // must create `gen-000001/` + its file inside it.
+    fs::create_dir_all(dst.join("t")).expect("dst t dir");
+
+    crate::set_sync_recording(true);
+    let _ = crate::take_synced_files();
+    super::copy::sync_tree_incremental(&src, &dst, "warm", Date::new(2026, 3, 8).expect("date"))
+        .expect("catch-up copy");
+    let synced = crate::take_synced_files();
+    crate::set_sync_recording(false);
+
+    assert_eq!(
+        fs::read(dst.join("t").join("gen-000001").join("px")).expect("dst px"),
+        b"px-bytes"
+    );
+    for dir in [dst.clone(), dst.join("t"), dst.join("t").join("gen-000001")] {
+        assert!(
+            synced.contains(&dir),
+            "catch-up must sync staging dir {dir:?}; synced={synced:?}"
+        );
+    }
+}
+
 #[test]
 fn parse_move_partition() {
     let s = parse_tier_statement("MOVE PARTITION '2024-01-05' TO TIER cold").expect("some");

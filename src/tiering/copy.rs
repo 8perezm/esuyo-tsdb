@@ -191,6 +191,30 @@ pub(super) fn sync_tree_incremental(
     }
     sync_dir_incremental(src, dst, Path::new(""), &mut copied)
         .map_err(|e| map_move_permission_error(e, target_tier, date))?;
+    // #497: fsyncing the copied files is not enough. The catch-up may
+    // create files/dirs (or mirror deletions) inside staging dirs
+    // whose entries were last synced by the prefix copy, before those
+    // entries existed. A power loss after the staging rename +
+    // COMMIT could then lose a catch-up-created file that the move
+    // has already acked (and whose source copy is deleted). Sync
+    // every staging directory bottom-up, like the prefix copy does,
+    // before the caller publishes the tree.
+    let mut dirs: Vec<(usize, PathBuf)> = Vec::new();
+    let mut stack = vec![dst.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        dirs.push((dir.components().count(), dir.clone()));
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, dir) in dirs {
+        crate::partition::sync_dir(&dir)?;
+    }
     Ok(copied)
 }
 
