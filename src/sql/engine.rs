@@ -507,11 +507,14 @@ impl Engine {
             engine.init_replication()?;
         } else {
             engine.recover_txdml_journals()?;
-            // #211: `Database::open` already ran the `.tx` ALTER
+            // #211/#229: `Database::open` already ran the `.tx` ALTER
             // journal roll-forward; any table still at mixed schema
             // versions has no proof of a completed roll-forward and
-            // must refuse loudly instead of opening half-broken.
-            crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
+            // must refuse loudly instead of opening half-broken. The
+            // refusal reuses the per-table version sets captured by
+            // recovery's last `.schema` pass instead of re-scanning
+            // every partition a second time on every standalone open.
+            crate::schema_alter::refuse_mixed_versions_standalone(&engine)?;
         }
         // Upgrade backfill (#232): a tree written before `name_epoch`
         // records existed (or copied without those lines) has live
@@ -622,7 +625,9 @@ impl Engine {
                     let table = match db.table(&name) {
                         Ok(t) => t,
                         Err(e) => {
-                            eprintln!("warning: skipping table {name:?} during discovery: {e}");
+                            crate::log_line!(
+                                "warning: skipping table {name:?} during discovery: {e}"
+                            );
                             continue;
                         }
                     };
@@ -646,7 +651,7 @@ impl Engine {
                     if std::path::Path::new(&keyed::primary_key_path(root, &name)).exists()
                         && ids.is_none()
                     {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: ignoring malformed PRIMARY KEY file for table {name:?} during discovery"
                         );
                     }
@@ -671,7 +676,9 @@ impl Engine {
                 // never happened, so the statement never committed.
                 // Remove the staging table wholesale and do not
                 // register it — the final name simply never appears.
-                eprintln!("warning: removing orphaned CREATE TABLE AS staging table {name:?}");
+                crate::log_line!(
+                    "warning: removing orphaned CREATE TABLE AS staging table {name:?}"
+                );
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
@@ -693,7 +700,9 @@ impl Engine {
                     continue;
                 }
             } else if matview::is_matview_staging(&name) {
-                eprintln!("warning: removing orphaned materialized-view staging table {name:?}");
+                crate::log_line!(
+                    "warning: removing orphaned materialized-view staging table {name:?}"
+                );
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));

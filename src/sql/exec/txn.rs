@@ -422,7 +422,7 @@ fn commit_txs_group_standalone_inner(
                 "deferred live fsync for tx {} failed: {e}",
                 tx.txid
             ));
-            eprintln!(
+            crate::log_line!(
                 "[repl] standalone tx group committed; deferred live fsync for tx {} failed ({e}); \
                  journals retained for recovery redo, writes banned until restart",
                 tx.txid

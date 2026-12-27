@@ -574,7 +574,7 @@ impl crate::Engine {
                                                 physical as u64,
                                             ) =>
                                         {
-                                            eprintln!(
+                                            crate::log_line!(
                                                 "warning: deferring tombstone validation for \
                                                  partition {date} of table {name:?} to WAL \
                                                  replay: {e}"
@@ -584,7 +584,7 @@ impl crate::Engine {
                                     }
                                 }
                                 Err(e) => {
-                                    eprintln!(
+                                    crate::log_line!(
                                         "warning: skipping damaged partition {date} of \
                                          table {name:?} when loading visible rows: {e}"
                                     );
@@ -593,7 +593,7 @@ impl crate::Engine {
                         }
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: could not list partitions of table {name:?} when \
                              loading visible rows: {e}"
                         );

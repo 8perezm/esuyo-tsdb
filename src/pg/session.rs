@@ -306,7 +306,7 @@ fn wire_log_enabled() -> bool {
 
 pub(super) fn wire_log(msg: std::fmt::Arguments<'_>) {
     if wire_log_enabled() {
-        eprintln!("[wire] {msg}");
+        crate::log_line!("[wire] {msg}");
     }
 }
 

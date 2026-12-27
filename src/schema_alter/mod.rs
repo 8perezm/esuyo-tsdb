@@ -145,6 +145,7 @@ pub(crate) use self::repair::delete_alter_journal;
 pub(crate) use self::repair::heal_interrupted_alter_from_wal;
 pub(crate) use self::repair::part_root_is_hot;
 pub(crate) use self::repair::recover_alter_and_rename_journals;
+pub(crate) use self::repair::refuse_mixed_versions_standalone;
 use self::repair::rename_cluster_file;
 pub(crate) use self::repair::rename_preflight_fs;
 use self::repair::rename_primary_key_file;

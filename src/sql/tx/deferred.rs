@@ -197,7 +197,7 @@ impl crate::Engine {
                         unpend(record_seq);
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] skipping deferred SealPartition for {table:?} at {date}: {e}"
                         );
                         unpend(record_seq);
@@ -209,7 +209,7 @@ impl crate::Engine {
                         .seal_column_for_date(date)
                         .is_some_and(|col| handle.validate_seal_column(&col).is_err());
                 if invalid_seal {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] skipping deferred ClosePartition for {table:?} at {date}: \
                          invalid cluster column"
                     );

@@ -465,7 +465,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 Ok(o) => o,
                 Err(join_err) => {
                     let log_id = log_ids[0];
-                    eprintln!(
+                    crate::log_line!(
                         "esuyo-server: raft sm apply task panicked at {log_id:?}: {join_err}"
                     );
                     return Err(map_storage_err(
@@ -481,7 +481,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                 let seq = match outcome {
                     Ok(s) => s,
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "esuyo-server: raft sm apply failed at {:?}: {e}",
                             log_ids[i]
                         );
@@ -681,7 +681,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             .ok()
             .flatten();
             if let Some(snap) = loaded {
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: raft snapshot serving persisted package {} \
                      last_log_id={:?} (#281)",
                     snap.snapshot.path().display(),
@@ -744,7 +744,7 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
                         return Ok(Some(snap));
                     }
                     let backoff = snapshot_build_retry_backoff(attempt);
-                    eprintln!(
+                    crate::log_line!(
                         "esuyo-server: raft snapshot build on demand failed \
                          (attempt {attempt}): {e}; retrying in {backoff:?} (#281)"
                     );
@@ -820,7 +820,7 @@ impl RaftRuntime {
         hasher.update(&data);
         if hasher.finish() != chunk_crc {
             self.faults.note_snapshot_chunk_crc_refusal();
-            eprintln!(
+            crate::log_line!(
                 "snap1: snapshot chunk crc mismatch at offset {offset} \
                  (computed {:08x} != header {chunk_crc:08x}); transfer aborted",
                 hasher.finish()
@@ -973,7 +973,7 @@ impl RaftRuntime {
         // again unless fenced (#266, see `snapshot_receive_end`).
         self.snapshot_receive_end();
         if res.is_ok() {
-            eprintln!(
+            crate::log_line!(
                 "snap1: snapshot transfer complete and installed ({received} bytes, \
                  snapshot {snap_id})"
             );

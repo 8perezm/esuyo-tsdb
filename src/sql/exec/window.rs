@@ -70,7 +70,7 @@ fn compute_window_columns(
         // surface it here instead of falling through to generic.
         check_token(cancel)?;
         if let Some(t) = t0 {
-            eprintln!(
+            crate::log_line!(
                 "[exec-profile] window[{wi}] func={:?} fast={} ms={:.3}",
                 def.func,
                 col.is_some(),
@@ -2560,7 +2560,7 @@ pub(super) fn execute_with_windows(
     let t_fin = prof.then(std::time::Instant::now);
     let rs = run_plan_over_relation(&out, &rel, dict, now_ns, stats.cancel_token())?;
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] windows rows={} mat_ms={mat_ms:.3} win_ms={win_ms:.3} fin_ms={:.3}",
             rel.len,
             t_fin.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3)

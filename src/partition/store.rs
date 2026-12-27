@@ -684,7 +684,7 @@ pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()
     sync_dir(partition_root)?;
     entry.epoch.fetch_add(1, Ordering::SeqCst);
     #[cfg(feature = "fault-inject")]
-    eprintln!(
+    crate::log_line!(
         "[eno120-flip] flip_current partition {} -> {}",
         partition_root.display(),
         generation

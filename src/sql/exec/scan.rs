@@ -1184,7 +1184,7 @@ pub(super) fn run_row_chunk_direct(
         }
     }
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] row_chunk_direct len={} mask_ms={mask_ms:.3} conv_ms={conv_ms:.3} keys_ms={:.3}",
             chunk.len,
             t0.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3) - mask_ms - conv_ms
@@ -1972,13 +1972,22 @@ pub(super) fn sym_bucket_interval(expr: &Expr, ts_idx: usize) -> Option<i64> {
             let Expr::Literal(Value::Text(t)) = interval else {
                 return None;
             };
-            // The generic time_bucket/xbar parser rejects compact
-            // spellings such as '1h', '2h' and '1s' ("needs a unit").
-            // Only rewrite text it would also accept: a number and a
-            // unit word separated by whitespace. Declining anything
-            // else keeps the generic path (and its old error) intact.
             if t.split_whitespace().count() < 2 {
-                return None;
+                // Compact spellings ('1h', '30m', '500ms', ...): since
+                // #261 the generic parser accepts exactly what
+                // `BucketSpec::from_text(.., true)` accepts, so only
+                // rewrite those. Week-spelled compact forms ('1w',
+                // 'w') keep the generic ISO-Monday grid instead of
+                // the rewrite's fixed epoch stride; anything the
+                // compact parser refuses declines to the generic path
+                // (and its error) unchanged.
+                let Ok(spec) = crate::sql::scalar_extra::BucketSpec::from_text(t, true) else {
+                    return None;
+                };
+                if spec.week_weeks.is_some() {
+                    return None;
+                }
+                return i64::try_from(spec.stride).ok().filter(|&ns| ns > 0);
             }
             crate::sql::pg_compat::parse_interval_ns(t).filter(|&ns| ns > 0)
         }
@@ -2409,7 +2418,7 @@ pub(super) fn materialize_table(
     }
 
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] materialize_table sel_ms={sel_ms:.3} gather_ms={:.3} rows={}",
             t_gather.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             out.len
@@ -2945,7 +2954,7 @@ fn execute_select_complex(
         .collect();
     let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] complex_chunks ms={:.3} rows={}",
             t_chunks.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             rel.len

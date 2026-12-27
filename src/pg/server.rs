@@ -457,7 +457,7 @@ async fn accept_loop(
                 match semaphore.clone().try_acquire_owned() {
                     Ok(permit) => {
                         if inner.config.log_queries {
-                            eprintln!(
+                            crate::log_line!(
                                 "[esuyo-pg] connection acquired ({} permits left)",
                                 semaphore.available_permits()
                             );
@@ -472,7 +472,7 @@ async fn accept_loop(
                     }
                     Err(_) => {
                         if inner.config.log_queries {
-                            eprintln!("[esuyo-pg] connection limit reached; rejecting");
+                            crate::log_line!("[esuyo-pg] connection limit reached; rejecting");
                         }
                         tokio::spawn(async move {
                             let mut stream = stream;

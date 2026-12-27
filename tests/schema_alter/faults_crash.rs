@@ -550,6 +550,54 @@ fn mixed_versions_empty_wal_refuses_loudly_standalone() {
     }
 }
 
+/// #229: a completed ALTER (every partition at the final version) with
+/// the WAL cleared afterwards must open standalone — the captured
+/// version sets recovery took during `Database::open` are uniform, so
+/// the #211 refusal must not false-trip, and rows/inserts keep working.
+#[test]
+fn uniform_completed_alter_opens_standalone_after_wal_cleared() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let (engine, _state) = replicated_engine(&root);
+        seed_drop_shape(&engine, false);
+        ok(&engine, "ALTER TABLE t DROP COLUMN px");
+    }
+    clear_wal_files(&root);
+    let engine = Engine::open(&root).expect("uniform tree must open standalone (#229)");
+    assert_eq!(count_rows(&engine, "t"), 6, "rows after completed ALTER");
+    ok(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-14 10:00:00', 'POST', 99)",
+    );
+    assert_eq!(count_rows(&engine, "t"), 7, "post-open insert landed");
+    drop(engine);
+    let engine = Engine::open(&root).expect("uniform tree reopens standalone");
+    assert_eq!(count_rows(&engine, "t"), 7, "rows survive the reopen");
+}
+
+/// #229: a live `.alter-complete` marker on the lagging partition
+/// must not suppress the standalone refusal — the gate now decides
+/// from the captured version sets, and mixed is mixed.
+#[test]
+fn mixed_versions_with_marker_refuses_loudly_standalone() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = craft_mixed_tree(dir.path(), "ALTER TABLE t DROP COLUMN px", false);
+    clear_wal_files(&root);
+    let marker = root.join("2026.12.13").join("t").join(".alter-complete");
+    fs::write(&marker, "txid=999\n").expect("write marker");
+    match Engine::open(&root) {
+        Ok(engine) => panic!(
+            "standalone+marker: mixed tree opened half-broken \
+             (count={:?}); startup must refuse with CorruptLog (#211/#229)",
+            engine.execute("SELECT COUNT(*) FROM t")
+        ),
+        Err(e) => assert_mixed_refused(&e, "standalone+marker"),
+    }
+}
+
 /// A replicated engine with one WAL record per segment, so
 /// `compact_before` can drop the ALTER record's segment exactly.
 pub(super) fn replicated_engine_one_record_segments(root: &Path) -> (Engine, Arc<ReplState>) {

@@ -148,7 +148,7 @@ impl crate::Engine {
             None => None,
         };
         let cat = snap.unwrap_or_else(|| {
-            eprintln!(
+            crate::log_line!(
                 "warning: ignoring malformed .roles file; starting with an empty role catalog"
             );
             RoleCatalog::default()

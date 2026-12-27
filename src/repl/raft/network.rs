@@ -766,7 +766,7 @@ impl RaftNetwork<TypeConfig> for RaftNetworkImpl {
                 Ok(resp) => return Ok(resp),
                 Err(e) => {
                     self.faults.note_snapshot_stream_attempt_failure();
-                    eprintln!(
+                    crate::log_line!(
                         "snap1: snapshot stream attempt {} to node {} failed: {e:?}; \
                          restarting transfer from offset 0",
                         attempt + 1,

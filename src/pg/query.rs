@@ -245,7 +245,7 @@ where
 {
     if inner.config.log_queries {
         let preview = sql_preview_for_log(sql);
-        eprintln!(
+        crate::log_line!(
             "[esuyo-pg] user={} db={} sql={preview}",
             client
                 .metadata()

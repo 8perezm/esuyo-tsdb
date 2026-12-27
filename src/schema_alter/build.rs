@@ -1062,7 +1062,7 @@ pub(super) fn publish_partition(
     if !part_root.join(".schema").is_file()
         && crate::partition::partition_has_staging_entries_excluding(part_root, Some(&own_tmp_name))
     {
-        eprintln!(
+        crate::log_line!(
             "[esuyo] skipping ALTER publish for staging-only partition {} (pending COPY recovery; left untouched)",
             part_root.display()
         );
@@ -1086,7 +1086,7 @@ pub(super) fn publish_partition(
     // dir on replay. A schema-less partition holding data falls
     // through to the loud read error.
     if crate::partition::schema_less_partition_is_provably_empty(part_root) {
-        eprintln!(
+        crate::log_line!(
             "[esuyo] skipping ALTER publish for provably empty schema-less partition {} (removed)",
             part_root.display()
         );
@@ -1527,7 +1527,7 @@ pub(super) fn publish_partition(
     carry_forward_alter_updated(part_root, spec.txid)?;
     fault_checkpoint(ALTER_FAULT_MID_SCHEMA)?;
     if alter_timing_enabled() {
-        eprintln!(
+        crate::log_line!(
             "[esuyo-alter-timing] partition {date} build={build_elapsed:?} \
              delta={delta_elapsed:?} fsync={fsync_elapsed:?} flip={flip_elapsed:?} \
              schema={:?}",

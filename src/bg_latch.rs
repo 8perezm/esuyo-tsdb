@@ -105,7 +105,7 @@ pub(crate) fn latch(
     if seq == 0 {
         return;
     }
-    eprintln!(
+    crate::log_line!(
         "[repl] bg {} job for {} at {} (record seq {seq}) settled FAILED: {:?}:{}; latched \
          until restart: retention clamp held, later records for this partition, backup and \
          point-in-time recovery refused",
