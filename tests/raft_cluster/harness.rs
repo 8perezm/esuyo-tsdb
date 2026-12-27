@@ -740,6 +740,192 @@ fn drop_one_sided_attrs(map: &mut BTreeMap<String, Vec<u8>>, other: &BTreeMap<St
     }
 }
 
+/// #494 round 2 sidecar oracle (review NO-GO repair): `.checksums`
+/// bytes legitimately differ across replicas by flip/checkpoint
+/// timing (4-row body prefix vs 6-row body+tail), so byte equality
+/// is not required — but certification *coverage* must converge:
+///
+/// - per node, every partition report must be `is_clean()` (no
+///   corrupt sidecar/manifest, no prefix mismatch, no missing or
+///   shorter-than-recorded column, no length/WAL/meta issues);
+/// - per partition (same relative storage on every node), a sidecar
+///   present on any node must be present on all (a removed sidecar
+///   fails), and a column covered on any node must be covered on
+///   all (a dropped sidecar entry fails);
+/// - per covered column, the recorded length must certify at least
+///   the sealed body (`body_rows` from `.layout`; a planted short
+///   prefix below the body fails while the harmless recorded
+///   body-vs-body+tail divergence passes, both being >= body).
+///
+/// Compressed generations are exempt from the presence/coverage/
+/// floor rules (container CRCs carry protection, sidecars may be
+/// absent legitimately).
+pub(super) fn assert_sidecar_coverage(cluster: &Cluster) {
+    use esuyo_tsdb::{ChecksumsSidecarState, ColumnChecksumStatus};
+
+    // rel storage path -> (node index, report) per node, in node order.
+    let mut by_rel: BTreeMap<String, Vec<(usize, esuyo_tsdb::PartitionChecksumReport)>> =
+        BTreeMap::new();
+    for (idx, node) in cluster.nodes.iter().enumerate() {
+        let reports = esuyo_tsdb::verify_data_dir(&node.root).expect("verify-data on settled tree");
+        for (_part, report) in &reports {
+            assert!(
+                report.is_clean(),
+                "node {} partition {} not clean: corruption={:?} length={:?} wal={:?} meta={:?} columns={:?}",
+                node.id,
+                report.storage.display(),
+                report.corruption(),
+                report.length_issues,
+                report.wal_issues,
+                report.meta_issues,
+                report
+                    .columns
+                    .iter()
+                    .map(|(n, s)| (n.clone(), s.label()))
+                    .collect::<Vec<_>>()
+            );
+            let rel = report
+                .storage
+                .strip_prefix(&node.root)
+                .unwrap_or(&report.storage)
+                .to_string_lossy()
+                .replace('\\', "/");
+            by_rel.entry(rel).or_default().push((idx, report.clone()));
+        }
+    }
+
+    for (rel, entries) in &by_rel {
+        if entries.iter().any(|(_, r)| r.compressed) {
+            continue;
+        }
+        let present = entries
+            .iter()
+            .filter(|(_, r)| matches!(r.sidecar, ChecksumsSidecarState::Present))
+            .count();
+        let absent = entries
+            .iter()
+            .filter(|(_, r)| matches!(r.sidecar, ChecksumsSidecarState::Absent))
+            .count();
+        assert!(
+            present == 0 || absent == 0,
+            "partition {rel}: .checksums present on {present} node(s) but absent on {absent} \
+             (removed sidecar is a certification-coverage divergence)"
+        );
+        if present == 0 {
+            continue;
+        }
+
+        // Partition root + schema + body floor for this storage.
+        let first = &entries[0].1;
+        let storage = &first.storage;
+        let part_root = if storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("gen-"))
+        {
+            storage.parent().expect("gen parent").to_path_buf()
+        } else {
+            storage.clone()
+        };
+        let body_rows = layout_body_rows(storage);
+        let schema = fs::read_to_string(part_root.join(".schema"))
+            .ok()
+            .and_then(|text| esuyo_tsdb::parse_schema_text(&text).ok())
+            .unwrap_or_default();
+
+        let mut cols: Vec<&String> = Vec::new();
+        for (_, r) in entries {
+            for (name, _) in &r.columns {
+                if !cols.contains(&name) {
+                    cols.push(name);
+                }
+            }
+        }
+        for col in cols {
+            let mut any_covered = false;
+            let mut any_unverified = false;
+            for (idx, r) in entries {
+                let status = r
+                    .columns
+                    .iter()
+                    .find(|(n, _)| n == col)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or(ColumnChecksumStatus::Unverified);
+                let recorded_len = match &status {
+                    ColumnChecksumStatus::Ok => {
+                        any_covered = true;
+                        fs::metadata(r.storage.join(col)).map(|m| m.len()).ok()
+                    }
+                    ColumnChecksumStatus::OkPrefix { recorded_len, .. } => {
+                        any_covered = true;
+                        Some(*recorded_len)
+                    }
+                    ColumnChecksumStatus::Unverified => {
+                        any_unverified = true;
+                        None
+                    }
+                    _ => None,
+                };
+                if let (Some(recorded), Some(def)) =
+                    (recorded_len, schema.iter().find(|d| &d.name == col))
+                {
+                    if body_rows > 0 {
+                        let floor = if def.is_var_blob_storage() {
+                            // Offsets file certifies (rows + 1) entries;
+                            // the blob companion has no row floor.
+                            if col == &def.name {
+                                Some((body_rows + 1) * 8)
+                            } else {
+                                None
+                            }
+                        } else if def.width() > 0 {
+                            Some(body_rows * def.width() as u64)
+                        } else {
+                            None
+                        };
+                        if let Some(floor) = floor {
+                            assert!(
+                                recorded >= floor,
+                                "node {} partition {rel} column {col}: sidecar certifies \
+                                 {recorded} bytes, below the sealed body floor {floor} \
+                                 (body_rows={body_rows}) — short sidecar prefix",
+                                cluster.nodes[*idx].id
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                !(any_covered && any_unverified),
+                "partition {rel} column {col}: covered on some node(s) but has no \
+                 sidecar entry on others (dropped entry is a coverage divergence)"
+            );
+        }
+    }
+}
+
+/// `body_rows` from the partition's `.layout` descriptor (v1/v2
+/// canonical line: `v<N> <epoch> <body_rows> ...`), looking in the
+/// storage dir first (generation copy) then its parent (partition
+/// root copy). `0` when no readable descriptor (unsealed/no floor).
+fn layout_body_rows(storage: &Path) -> u64 {
+    let mut candidates = vec![storage.join(".layout")];
+    if let Some(parent) = storage.parent() {
+        candidates.push(parent.join(".layout"));
+    }
+    for path in candidates {
+        if let Ok(text) = fs::read_to_string(&path) {
+            let mut fields = text.split_whitespace();
+            let _version = fields.next();
+            let _epoch = fields.next();
+            if let Some(body) = fields.next().and_then(|f| f.parse::<u64>().ok()) {
+                return body;
+            }
+        }
+    }
+    0
+}
+
 pub(super) async fn assert_byte_identical(cluster: &Cluster) {
     // Let any background seal publish settle before comparing files; a
     // mid-build temp generation is transient and node-local. Settled
@@ -749,24 +935,11 @@ pub(super) async fn assert_byte_identical(cluster: &Cluster) {
     for node in &cluster.nodes {
         esuyo_tsdb::bg_seal::wait_all_settled(&node.root);
     }
-    // #494: `.checksums` is excluded from the byte comparison above
+    // #494 round 2: `.checksums` is excluded from the byte comparison
     // (node-local flip/checkpoint certification cache whose recorded
     // lengths legitimately differ by publish timing), so assert its
-    // per-node validity instead: every partition's recorded prefix
-    // must CRC-match the node's own column bytes. A corrupt or torn
-    // sidecar, or corrupted certified bytes, fails here.
-    for node in &cluster.nodes {
-        let reports = esuyo_tsdb::verify_data_dir(&node.root).expect("verify-data on settled tree");
-        for (part, report) in &reports {
-            assert!(
-                report.corruption().is_none(),
-                "node {} partition {} sidecar must prefix-verify: {:?}",
-                node.id,
-                part.display(),
-                report.corruption()
-            );
-        }
-    }
+    // coverage and validity instead — see `assert_sidecar_coverage`.
+    assert_sidecar_coverage(cluster);
     // Give page-cache writes a moment to settle, then compare.
     tokio::time::sleep(Duration::from_millis(250)).await;
     let digest = state_digest(&cluster.nodes[0].root);

@@ -575,18 +575,12 @@ async fn raft_delete_clustered_late_rows_follower_seal_parked() {
     // sidecar — whenever its publish landed relative to the late
     // appends — prefix-verifies its own identical columns.
     assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
-    for node in &cluster.nodes {
-        let reports = esuyo_tsdb::verify_data_dir(&node.root).expect("verify-data on settled tree");
-        for (part, report) in &reports {
-            assert!(
-                report.corruption().is_none(),
-                "node {} partition {} sidecar must prefix-verify: {:?}",
-                node.id,
-                part.display(),
-                report.corruption()
-            );
-        }
-    }
+    // #494 round 2: the sidecar bytes may differ by publish timing,
+    // but certification coverage must converge (present on all nodes,
+    // every column covered on all, recorded lengths at least the
+    // sealed body) — a short, missing-entry or removed follower
+    // sidecar must fail here, not pass on prefix validity alone.
+    super::harness::assert_sidecar_coverage(&cluster);
     assert_eq!(
         delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'B'").await,
         4
