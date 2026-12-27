@@ -48,6 +48,21 @@
 //! fsync-count reduction (the saturation win) is preserved.
 //! Failure direction is always more verification or refusal.
 //!
+//! Round 4 hardening (#495 review2 NO-GO): the stamps stored for a
+//! candidate are captured BEFORE its `verify_partition_prefixes`
+//! pass, never re-captured after it. Round 3 verified first and
+//! stamped second, so an external writer flipping a certified byte
+//! between the CRC read and `stamp_partition_files` had its
+//! post-flip metadata stamped as "unchanged since certification"
+//! and the first checkpoint advanced `synced_seq` over corrupted
+//! bytes (reviewer's inotify stamp-race probe). With stamps-first
+//! ordering a flip in that window either lands before the CRC read
+//! (verify fails, partition left unseeded) or after it (the stored
+//! pre-flip stamp mismatches the file at the first checkpoint, so
+//! the partition is dirty and Strict certify refuses). The scoped
+//! checkpoint's stat walk already uses this ordering (stamps are
+//! captured before `certify_partition`); boot seeding now matches.
+//!
 //! #449 boundary: seeding does not weaken verify-before-certify.
 //! Whatever the first checkpoint (re)certifies is still CRC-verified
 //! against its recorded prefix before any publish (`certify_partition`
@@ -453,8 +468,9 @@ impl crate::Engine {
         }
     }
 
-    /// #495 round 2, hardened round 3: seed checkpoint stamps at
-    /// open from durable per-partition evidence (see module docs),
+    /// #495 round 2, hardened rounds 3–4: seed checkpoint stamps at
+    /// open from durable per-partition evidence (see module docs;
+    /// round 4 captures stamps before verifying, never after),
     /// but only for partitions whose recorded prefixes were
     /// verified by CRC in THIS process (`verify_partition_prefixes`)
     /// and that recovery did not skip as damaged. Length/identity
@@ -501,6 +517,19 @@ impl crate::Engine {
                     // whose Strict certify refuses over damaged
                     // certified bytes instead of the floor advancing
                     // over them.
+                    //
+                    // Round 4 (#495 review2 NO-GO): capture this
+                    // partition's stamps BEFORE the verify pass and
+                    // store exactly those stamps (never re-stat
+                    // after verifying). A writer flipping a byte
+                    // between the CRC read and stamping can then
+                    // no longer have its post-flip metadata blessed:
+                    // the flip either fails the CRC below (left
+                    // unseeded) or mismatches the stored pre-flip
+                    // stamp at the first checkpoint (dirty ->
+                    // Strict certify refuses).
+                    let mut part_stamps: crate::repl::state::CheckpointStamps = Default::default();
+                    stamp_partition_files(&part, &mut part_stamps);
                     let verified = !self.boot_seed_recovery_damaged(&part)
                         && matches!(
                             crate::manifest_writer::verify_partition_prefixes(
@@ -510,7 +539,7 @@ impl crate::Engine {
                             Ok(true)
                         );
                     if verified {
-                        stamp_partition_files(&part, &mut stamps);
+                        stamps.extend(part_stamps);
                         seeded += 1;
                     } else {
                         unseeded += 1;

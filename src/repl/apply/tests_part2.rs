@@ -4456,3 +4456,228 @@ fn restart_seeded_refuses_while_down_damage_495() {
         f.set_len(len - 8).expect("truncate victim");
     });
 }
+
+/// #495 round 4: the verify->stamp TOCTOU. An external writer flips a
+/// certified byte *while* `verify_partition_prefixes` is reading the
+/// partition at boot seeding. Round 3 captured stamps after the
+/// verify pass, so a flip landing between the CRC read and
+/// `stamp_partition_files` was stamped as "unchanged since
+/// certification" and the first checkpoint advanced `synced_seq`
+/// over corrupted bytes (reviewer's inotify race probe, k=6/k=9).
+/// Round 4 captures each partition's stamps BEFORE verifying and
+/// stores those, so any flip in the window either fails the CRC
+/// (partition left unseeded) or mismatches the stored stamp at the
+/// first checkpoint (dirty -> Strict certify refuses).
+///
+/// The flipper is an inotify thread in this test (no server hook):
+/// it counts `IN_OPEN`s of the victim column and flips byte 0 on
+/// the `FLIP_AT`th open — the open issued by boot seeding's
+/// recorded-prefix verify (calibrated against the recovery opens
+/// that precede it; see the probe print). The victim `tag` column
+/// is made large so the verify pass lasts long enough for the
+/// flip to land inside it deterministically.
+#[cfg(unix)]
+#[test]
+fn restart_seeded_verify_stamp_race_refused_495() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc as StdArc;
+
+    // The victim-column open (1-based, counted from just before the
+    // reopening `Engine::open`) at which the flipper strikes: the
+    // boot-seeding verify open, after the recovery opens.
+    const FLIP_AT: usize = 6; // calibrated: 5 recovery opens, then seeding verify
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let tier = dir.path().join("tier-cold");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&tier).expect("tier");
+    let (engine, state) = boot495_open(&root, &tier);
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, tag TEXT)")
+        .expect("create trades");
+    engine
+        .execute("CREATE TABLE quotes (ts TIMESTAMP, px DOUBLE)")
+        .expect("create quotes");
+    // Large cold `tag` column so the recorded-prefix CRC pass over
+    // it takes milliseconds: one row whose tag is 8M high-entropy
+    // hex chars (xorshift64), plus ordinary rows. Repeated-char
+    // padding would lz4-collapse and defeat the purpose.
+    let mut values = String::with_capacity(16 * 1024 * 1024);
+    for i in 0..3_000 {
+        values.push_str(&format!(
+            "('2026-12-11T10:00:{:02}','S{}',{i}.5,'{i:06}{}'),",
+            i % 60,
+            i % 1000,
+            "x".repeat(50)
+        ));
+    }
+    let mut rng_state = 0x1234_5678_9abc_def0u64;
+    let mut big_tag = String::with_capacity(8 * 1024 * 1024);
+    while big_tag.len() < 8 * 1024 * 1024 {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        big_tag.push_str(&format!("{rng_state:016x}"));
+    }
+    values.push_str(&format!(
+        "('2026-12-11T10:01:00','BIG',9.9,'{big_tag}')"
+    ));
+    engine
+        .execute(&format!("INSERT INTO trades VALUES {values}"))
+        .expect("insert large cold trades");
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-11T10:00:00',10.5), ('2026-12-11T10:01:00',11.5)")
+        .expect("insert quotes cold-to-be");
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER cold")
+        .expect("move 2026-12-11 to cold tier");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-12T10:00:00','DDD',4.5,'a')")
+        .expect("insert trades hot");
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12T10:00:00',12.5)")
+        .expect("insert quotes hot");
+    engine.checkpoint_applied().expect("certifying checkpoint");
+    boot495_drain(&state);
+    let synced0 = state.persisted_synced_seq();
+    drop(engine);
+    drop(state);
+
+    let part = tier.join("2026.12.11/trades");
+    // Victim = the largest column file in the partition (the
+    // 8M-char tag lives in the `tag~var` overflow segment, not the
+    // small `tag` dictionary file).
+    fn find_largest_col(dir: &std::path::Path) -> std::path::PathBuf {
+        let mut best = std::path::PathBuf::from("/nonexistent-495");
+        let mut best_len = 0u64;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).expect("read_dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(m) = std::fs::metadata(&path) {
+                    if m.len() > best_len {
+                        best_len = m.len();
+                        best = path;
+                    }
+                }
+            }
+        }
+        best
+    }
+    let victim = find_largest_col(&part);
+    assert!(victim.exists(), "victim column must exist: {victim:?}");
+    let victim_len = std::fs::metadata(&victim).expect("victim metadata").len();
+    eprintln!("boot495r4: victim tag len={victim_len}");
+
+    // Flipper thread: inotify on the victim's storage dir, flip
+    // byte 0 (pwrite + fsync, like an external writer) on the
+    // FLIP_AT-th IN_OPEN of the victim file.
+    let stop = StdArc::new(AtomicBool::new(false));
+    let flipped = StdArc::new(AtomicBool::new(false));
+    let stop_t = StdArc::clone(&stop);
+    let flipped_t = StdArc::clone(&flipped);
+    let victim_t = victim.clone();
+    let flipper = std::thread::spawn(move || {
+        let mut opens: Vec<(usize, u128)> = Vec::new();
+        unsafe {
+            let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+            assert!(fd >= 0, "inotify_init1 failed");
+            let store = victim_t.parent().expect("victim storage");
+            let cpath = std::ffi::CString::new(store.as_os_str().as_encoded_bytes())
+                .expect("storage cstring");
+            let wd = libc::inotify_add_watch(fd, cpath.as_ptr(), libc::IN_OPEN);
+            assert!(wd >= 0, "inotify_add_watch failed");
+            let mut buf = vec![0u8; 8192];
+            let victim_name = victim_t
+                .file_name()
+                .expect("victim name")
+                .to_string_lossy()
+                .into_owned();
+            'outer: while !stop_t.load(Ordering::SeqCst) {
+                // Blocking poll (20 ms timeout only to notice the
+                // stop flag): wake the instant an event lands.
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let pr = libc::poll(&mut pfd, 1, 20);
+                if pr <= 0 {
+                    continue;
+                }
+                let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+                if n <= 0 {
+                    continue;
+                }
+                let buf = &buf[..n as usize];
+                let mut off = 0;
+                while off + 16 <= buf.len() {
+                    let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+                    let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap())
+                        as usize;
+                    let name = buf[off + 16..off + 16 + len]
+                        .split(|&b| b == 0)
+                        .next()
+                        .unwrap_or_default();
+                    off += 16 + len;
+                    if mask & libc::IN_OPEN == 0 {
+                        continue;
+                    }
+                    if name != victim_name.as_bytes() {
+                        continue;
+                    }
+                    let abs_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    opens.push((opens.len() + 1, abs_ms));
+                    if opens.len() >= FLIP_AT {
+                        let mut f = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&victim_t)
+                            .expect("flipper opens victim");
+                        use std::io::{Read, Seek, SeekFrom, Write};
+                        let mut b = [0u8; 1];
+                        f.read_exact(&mut b).expect("flipper reads victim");
+                        f.seek(SeekFrom::Start(0)).expect("flipper seeks");
+                        f.write_all(&[b[0] ^ 0xFF]).expect("flipper flips victim");
+                        f.sync_all().expect("flipper syncs victim");
+                        flipped_t.store(true, Ordering::SeqCst);
+                        break 'outer;
+                    }
+                }
+            }
+            libc::close(fd);
+        }
+        opens
+    });
+
+    let (engine, state) = boot495_open(&root, &tier);
+    stop.store(true, Ordering::SeqCst);
+    let opens = flipper.join().expect("flipper thread");
+    eprintln!("boot495r4: victim opens during reopen: {opens:?}");
+
+    assert!(
+        flipped.load(Ordering::SeqCst),
+        "flipper must have fired during reopen (opens: {opens:?})"
+    );
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-12T10:02:00','GGG',8.8,'wwww')")
+        .expect("hot tail insert");
+    let cp = engine.checkpoint_applied();
+    assert!(
+        cp.is_err(),
+        "flip during seed verify must refuse at first checkpoint: {cp:?}"
+    );
+    assert_eq!(
+        state.persisted_synced_seq(),
+        synced0,
+        "refused checkpoint must not advance synced_seq"
+    );
+    eprintln!("boot495r4: verify-stamp race refused, synced unchanged");
+}
