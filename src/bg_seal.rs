@@ -303,20 +303,55 @@ pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
 }
 
 /// Resolve the replication state registered for the engine owning
-/// `part_root` (longest matching engine root wins).
+/// `part_root` (longest matching root wins). A tiered partition's
+/// root lives under its TIER root (e.g. the warm tree, a sibling of
+/// the engine data root), never under the hot root itself, so the
+/// engine root alone does not prefix it: the state's registered
+/// sync roots and tier-registry roots count as owning prefixes
+/// too (#498 — resolving by the hot root alone silently dropped
+/// the seal-watermark clamp for tiered partitions, letting a
+/// checkpoint certify `seal_synced_seq` past an unpublished seal
+/// publish and losing that publish across a restart).
 fn repl_state_for_part_root(
     part_root: &Path,
 ) -> Option<(PathBuf, Arc<crate::repl::state::ReplState>)> {
-    let mut state = coord().state.lock().expect("bg-seal state");
-    state.repl_states.retain(|_, w| w.upgrade().is_some());
-    let found = state
-        .repl_states
-        .iter()
-        .filter(|(root, _)| part_root.starts_with(root))
-        .filter_map(|(root, weak)| weak.upgrade().map(|s| (root.clone(), s)))
-        .max_by_key(|(root, _)| root.as_os_str().len());
-    drop(state);
-    found
+    let candidates: Vec<(PathBuf, Arc<crate::repl::state::ReplState>)> = {
+        let mut state = coord().state.lock().expect("bg-seal state");
+        state.repl_states.retain(|_, w| w.upgrade().is_some());
+        state
+            .repl_states
+            .iter()
+            .filter_map(|(root, weak)| weak.upgrade().map(|s| (root.clone(), s)))
+            .collect()
+    };
+    candidates
+        .into_iter()
+        .filter_map(|(root, s)| {
+            let mut best: Option<usize> = if part_root.starts_with(&root) {
+                Some(root.as_os_str().len())
+            } else {
+                None
+            };
+            let mut consider = |prefix: &Path| {
+                if part_root.starts_with(prefix) {
+                    let len = prefix.as_os_str().len();
+                    if best.is_none_or(|b| len > b) {
+                        best = Some(len);
+                    }
+                }
+            };
+            for sync_root in s.sync_roots_list() {
+                consider(&sync_root);
+            }
+            if let Some(reg) = s.tier_registry() {
+                for (_, tier_root) in reg.tiers() {
+                    consider(&tier_root);
+                }
+            }
+            best.map(|len| (len, root, s))
+        })
+        .max_by_key(|(len, _, _)| *len)
+        .map(|(_, root, s)| (root, s))
 }
 
 /// Clamp the owning engine's seal watermark below `seq` until the
@@ -3011,5 +3046,78 @@ mod tests {
             live,
             ".layout must be unchanged when the heal refuses"
         );
+    }
+
+    /// #498: a seal job for a TIERED (warm) partition must register
+    /// its seal-watermark clamp on the owning engine's replication
+    /// state. The partition root lives under the warm tier root, a
+    /// SIBLING of the engine data root — never under it — so
+    /// resolving the state by `part_root.starts_with(engine_root)`
+    /// alone registers nothing: the next checkpoint's
+    /// `mark_synced_to` then advances `seal_synced_seq` past the
+    /// seal record while its publish is still queued, a restart
+    /// replays the record as already-published (`is_on_disk` vs the
+    /// seal floor), the publish is lost for good, and the first
+    /// post-seal Append diverges against the pre-seal layout
+    /// (rehearsal2-316 kill9-follower104: `trades` 2026.11.10
+    /// start_row=1465, follower failed-stop). Resolution must
+    /// follow the registered tier (sync) roots, like the
+    /// checkpoint fsync set does.
+    #[test]
+    fn tiered_partition_registers_seal_clamp_498() {
+        use crate::repl::state::{ReplConfig, ReplMode, ReplState};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hot = dir.path().join("data");
+        let warm = dir.path().join("warm");
+        std::fs::create_dir_all(&hot).expect("hot root");
+        std::fs::create_dir_all(&warm).expect("warm root");
+        let state = Arc::new(
+            ReplState::new(
+                hot.clone(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "div498-tier-clamp".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state"),
+        );
+        register_repl_state(hot.clone(), &state);
+        state.set_sync_roots(vec![warm.clone()]);
+
+        // Tiered partition: warm/<date>/<table>, NOT under `hot`.
+        let warm_part = warm.join("2026.11.10").join("trades");
+        note_seal_pending_for(&warm_part, 50);
+        assert_eq!(
+            state.lowest_pending_seal_seq(),
+            Some(50),
+            "tiered seal job must register its pending clamp (#498)"
+        );
+        // Certification must clamp seal_synced below the pending
+        // record even as the data watermark advances past it.
+        state.set_applied(60).expect("set applied");
+        state.mark_synced_to(60).expect("mark synced");
+        assert_eq!(state.persisted_synced_seq(), 60);
+        assert_eq!(
+            state.persisted_seal_synced_seq(),
+            49,
+            "seal watermark must stay below the unpublished seal record (#498)"
+        );
+        // Settle releases exactly this job's clamp share.
+        note_seal_published_for(&warm_part, 50);
+        assert_eq!(state.lowest_pending_seal_seq(), None);
+        state.mark_synced_to(60).expect("mark synced after settle");
+        assert_eq!(
+            state.persisted_seal_synced_seq(),
+            60,
+            "published seal record certifies on the next checkpoint"
+        );
+
+        // Hot-tier partitions keep resolving by the engine root.
+        let hot_part = hot.join("2026.11.10").join("trades");
+        note_seal_pending_for(&hot_part, 70);
+        assert_eq!(state.lowest_pending_seal_seq(), Some(70));
+        note_seal_published_for(&hot_part, 70);
+        assert_eq!(state.lowest_pending_seal_seq(), None);
     }
 }
