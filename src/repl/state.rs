@@ -1951,7 +1951,12 @@ impl ReplState {
     /// `note_seal_pending`): a checkpoint must never certify a
     /// queued background publish as done, or a crash loses that
     /// publish's log record forever. When nothing is pending the
-    /// seal watermark follows the data watermark.
+    /// seal watermark follows the data watermark. (#498 round 2:
+    /// the data watermark legitimately covers unpublished seal
+    /// records — manual replay judges those against the seal
+    /// floor — so the Raft re-delivery bound in `applied_state`
+    /// clamps by the seal watermark instead; see
+    /// `RaftSM::applied_state`.)
     pub(crate) fn mark_synced(&self) -> Result<()> {
         self.mark_synced_to(u64::MAX)
     }

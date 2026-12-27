@@ -3880,4 +3880,7 @@ fn checkpoint_applied_refuses_corrupt_tier_manifest_only_399() {
 
 // Second half of the extracted #[cfg(test)] block, moved verbatim
 // by include! so every test keeps its repl::apply::tests::* path.
+// Split into three include files (#504) in original order.
 include!("tests_part2.rs");
+include!("tests_part3.rs");
+include!("tests_part4.rs");

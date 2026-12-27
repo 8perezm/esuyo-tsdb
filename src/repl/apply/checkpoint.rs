@@ -226,7 +226,11 @@ impl crate::Engine {
         let lsn_term = state.term();
         let has_pending_seal = state.lowest_pending_seal_seq().is_some();
         // Stat walk (metadata only; no reads, no fsyncs) over the hot
-        // root and every registered tier root.
+        // root and every registered tier root. The stamps captured
+        // here are taken BEFORE `certify_partition` runs below
+        // (#495 round 4 ordering audit, matching boot seeding): an
+        // external flip during certify either fails its CRC pass or
+        // mismatches these pre-certify stamps at the next checkpoint.
         for r in &roots {
             let root_meta = std::fs::symlink_metadata(r)?;
             if !root_meta.is_dir() {
@@ -348,7 +352,11 @@ impl crate::Engine {
             }
             if let Some(sidecar) = outcome.sidecar_path() {
                 // Stamp the sidecar as written below (post-write
-                // stat), and sync it with the changed set.
+                // stat), and sync it with the changed set. Unlike
+                // the column stamps above (pre-certify), these two
+                // files are written by certify itself, so their
+                // stamp necessarily binds the post-publish bytes;
+                // any later flip mismatches it at the next walk.
                 if let Some(s) = stamp_of(sidecar) {
                     now.insert(sidecar.to_path_buf(), s);
                 }
