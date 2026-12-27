@@ -442,10 +442,30 @@ pub(super) fn raft_post_append_auto_seal(
 /// same way on the apply side (the record's layout descriptor is
 /// checked at apply, before any position is written).
 pub(super) fn wait_layout_settled(engine: &crate::Engine) {
+    let _ = wait_layout_settled_cancellable(engine, None);
+}
+
+/// [`wait_layout_settled`] honouring the statement cancel token
+/// (client cancel / `statement_timeout`) between 50 ms settle
+/// slices (#382 round 8). Statement callers invoke this BEFORE
+/// taking the transport gate/barrier/repl lock (and, for
+/// DELETE/UPDATE, before the commit recheck under those locks):
+/// the snapshot form gathers only jobs in flight at call time, so
+/// a publish landing between this settle and the recheck is
+/// caught by the recheck's generation/layout fence exactly as
+/// before, while INSERTs and other writers are no longer paused
+/// behind the barrier for the whole settle.
+pub(super) fn wait_layout_settled_cancellable(
+    engine: &crate::Engine,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     if let Some(root) = engine.root() {
-        crate::bg_seal::wait_inflight_settled(root);
-        crate::bg_vacuum::wait_inflight_settled(root);
+        crate::bg_seal::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
+        crate::bg_vacuum::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
+    } else {
+        check_token(cancel)?;
     }
+    Ok(())
 }
 
 /// Wait for the background builds that `SealPartition` apply scheduled.

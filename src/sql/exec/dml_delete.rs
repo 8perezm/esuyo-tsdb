@@ -913,8 +913,12 @@ fn execute_delete_once(
     // commit recheck below, exactly like an explicit SEAL racing
     // the scan (§12).
     if let Some(root) = engine.root() {
-        crate::bg_seal::wait_inflight_settled(root);
-        crate::bg_vacuum::wait_inflight_settled(root);
+        // Cancellable settle (#382 round 8): a cancelled /
+        // statement-timed-out DELETE abandons the wait here,
+        // before the delete guard, instead of waiting the
+        // in-flight publishes out.
+        crate::bg_seal::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
+        crate::bg_vacuum::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
     }
     // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
     // COPY and SELECT never take this lock.
@@ -1427,7 +1431,10 @@ fn execute_delete_once(
     // publish_gate matches the ALTER/INSERT publish paths.
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        let _commit = handle.commit_guard();
+        // Cancellable commit-guard wait (#382 round 8): a statement
+        // cancelled while queued behind a seal/ALTER publish fails
+        // here, pre-marker, with nothing published.
+        let _commit = handle.commit_guard_cancellable(cancel)?;
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -2249,25 +2256,35 @@ where
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        let marker_rx = {
-            let _gate = rt.lock_write_gate();
-            let _barrier =
-                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-            wait_layout_settled(engine);
-            match recheck() {
-                Ok(()) => match check_token(cancel) {
-                    Ok(()) => {
-                        delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
-                        let rx = rt.pipeline_submit(vec![marker])?;
-                        for (date, post) in post_shrink_seeds() {
-                            rt.pipeline_seed_entry(table, date, post);
+        // Settle BEFORE the write gate/barrier (#382 round 8): the
+        // snapshot settle only gathers jobs in flight now, and the
+        // recheck immediately below (under gate+barrier) fences any
+        // publish that lands in between — waiting here instead of
+        // under the gate keeps INSERTs flowing during the settle
+        // and honours cancellation, while the marker still logs
+        // only against a settled layout. A settle error flows into
+        // `marker_rx` so the shipped staging is aborted below.
+        let marker_rx = match wait_layout_settled_cancellable(engine, cancel) {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let _gate = rt.lock_write_gate();
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                match recheck() {
+                    Ok(()) => match check_token(cancel) {
+                        Ok(()) => {
+                            delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+                            let rx = rt.pipeline_submit(vec![marker])?;
+                            for (date, post) in post_shrink_seeds() {
+                                rt.pipeline_seed_entry(table, date, post);
+                            }
+                            Ok(rx)
                         }
-                        Ok(rx)
-                    }
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
+                }
             }
         };
         let rx = match marker_rx {
@@ -2292,52 +2309,61 @@ where
     let wal = state
         .wal()
         .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
-    // Marker phase: barrier + repl write lock serialise the recheck
-    // with the marker append (no seal/ALTER can move a descriptor
-    // between them). The append itself is `append_no_wait`; the
-    // fsync wait + apply (`pipeline_finish_insert`) run off-lock.
-    let marker_record = {
-        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        wait_layout_settled(engine);
-        let precheck = (|| -> Result<()> {
-            recheck()?;
-            check_token(cancel)?;
-            delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
-            Ok(())
-        })();
-        match precheck {
-            Ok(()) => {
-                state.pipeline_reserve_slot();
-                let prev_last = wal.last_seq();
-                match wal.append_no_wait(marker, state.term()) {
-                    Ok(record) => {
-                        state.pipeline_note_submitted(record.seq);
-                        for (date, post) in post_shrink_seeds() {
-                            state.pipeline_seed_entry(table, date, post);
+    // Marker phase: settle BEFORE barrier + repl write lock
+    // (#382 round 8, Raft twin above): the snapshot settle gathers
+    // only jobs in flight now, and the recheck under barrier+repl
+    // fences any publish landing in between, so the marker still
+    // appends only against a settled layout while INSERTs keep
+    // flowing during the settle. Barrier + repl write lock then
+    // serialise the recheck with the marker append (no
+    // seal/ALTER can move a descriptor between them). The append
+    // itself is `append_no_wait`; the fsync wait + apply
+    // (`pipeline_finish_insert`) run off-lock. A settle error
+    // flows into `marker_record` so the shipped staging aborts.
+    let marker_record = match wait_layout_settled_cancellable(engine, cancel) {
+        Err(e) => Err(e),
+        Ok(()) => {
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            let precheck = (|| -> Result<()> {
+                recheck()?;
+                check_token(cancel)?;
+                delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+                Ok(())
+            })();
+            match precheck {
+                Ok(()) => {
+                    state.pipeline_reserve_slot();
+                    let prev_last = wal.last_seq();
+                    match wal.append_no_wait(marker, state.term()) {
+                        Ok(record) => {
+                            state.pipeline_note_submitted(record.seq);
+                            for (date, post) in post_shrink_seeds() {
+                                state.pipeline_seed_entry(table, date, post);
+                            }
+                            Ok(Some(record))
                         }
-                        Ok(Some(record))
-                    }
-                    Err(e) => {
-                        if wal.last_seq() == prev_last {
-                            state.pipeline_rewind(&[]);
-                            Err(e)
-                        } else {
-                            state.poison_apply(format!(
-                                "DELETE marker wal append failed ({e}) after indexing seq {}",
-                                prev_last + 1
-                            ));
-                            state.pipeline_complete();
-                            Err(Error::OutcomeUnknown(format!(
-                                "wal append failed ({e}); outcome unknown: marker seq {} \
+                        Err(e) => {
+                            if wal.last_seq() == prev_last {
+                                state.pipeline_rewind(&[]);
+                                Err(e)
+                            } else {
+                                state.poison_apply(format!(
+                                    "DELETE marker wal append failed ({e}) after indexing seq {}",
+                                    prev_last + 1
+                                ));
+                                state.pipeline_complete();
+                                Err(Error::OutcomeUnknown(format!(
+                                    "wal append failed ({e}); outcome unknown: marker seq {} \
                                  was indexed but not synced; node poisoned until restart",
-                                prev_last + 1
-                            )))
+                                    prev_last + 1
+                                )))
+                            }
                         }
                     }
                 }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
         }
     };
     let record = match marker_record {
@@ -2522,7 +2548,7 @@ pub(super) fn execute_delete_using(
     // delete guard stays held throughout, fencing same-table
     // writers; a seal landing in the gap surfaces as a retryable
     // SchemaChanged from the inner statement's layout recheck.
-    let mut _commit_guard = Some(handle.commit_guard());
+    let mut _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
     let source_names: Vec<String> = source_handle
         .schema()
@@ -2574,7 +2600,7 @@ pub(super) fn execute_delete_using(
             stats,
             false,
         );
-        _commit_guard = Some(handle.commit_guard());
+        _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
         let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
