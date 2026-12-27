@@ -57,6 +57,7 @@ thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SYNC_LIVE_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SLOW_FSYNC_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WRITER_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_PRESYNC_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -357,6 +358,8 @@ pub use self::store::set_sync_dir_fault_for_root;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_live_delay_ms;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::store::set_writer_sync_fault;
+#[cfg(any(test, feature = "fault-inject"))]
 pub(crate) use self::store::slow_fsync_hook;
 use self::store::staging_sync_all;
 pub(crate) use self::store::sync_dir;
@@ -368,6 +371,8 @@ pub(crate) use self::store::sync_tree_dirs;
 pub(crate) use self::store::write_closed_marker;
 pub(crate) use self::store::writer_guard_entry;
 use self::store::writer_guard_key;
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) use self::store::writer_sync_fault_hook;
 pub(crate) use self::store::CompressionPlan;
 pub(crate) use self::store::CompressionState;
 use self::store::HealProofCache;

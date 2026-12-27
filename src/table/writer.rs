@@ -281,7 +281,10 @@ pub(crate) struct WriterSyncGroup {
 /// counter and the sync-recording hook, in that order.
 pub(crate) fn sync_writer_file(file: &File, path: &Path) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
-    crate::partition::slow_fsync_hook();
+    {
+        crate::partition::slow_fsync_hook();
+        crate::partition::writer_sync_fault_hook()?;
+    }
     file.sync_all()?;
     crate::note_insert_fsync();
     record_synced_file(path);

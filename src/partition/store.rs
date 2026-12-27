@@ -162,6 +162,31 @@ pub(crate) fn slow_fsync_hook() {
     }
 }
 
+/// Arm/disarm a failure of every partition-writer file fsync
+/// (`Table::flush`'s per-writer syncs, via `sync_writer_file`) on
+/// the calling thread — simulates a failing device (ENOSPC/EIO) at
+/// exactly the cached-writer sync step of a flush, so a test can
+/// prove a retrying flush still reaches every dirty-evicted
+/// partition (#382 round 13). Carried onto fan-out threads through
+/// [`SyncFaults`], like the slow-fsync hook.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_writer_sync_fault(on: bool) {
+    WRITER_SYNC_FAULT.with(|c| c.set(on));
+}
+
+/// The writer-sync fault check run before each injected writer
+/// fsync: fails with a distinctive I/O error while armed.
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn writer_sync_fault_hook() -> Result<()> {
+    if WRITER_SYNC_FAULT.with(|c| c.get()) {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected writer sync failure (#382 round 13)",
+        )));
+    }
+    Ok(())
+}
+
 /// The calling thread's sync fault injection, carried onto fan-out
 /// threads so an armed fault still fires there.
 #[cfg(any(test, feature = "fault-inject"))]
@@ -173,6 +198,7 @@ pub(super) struct SyncFaults {
     deferred_fault: bool,
     live_delay_ms: u64,
     slow_fsync_ms: u64,
+    writer_sync_fault: bool,
     recording: bool,
 }
 
@@ -187,6 +213,7 @@ impl SyncFaults {
             deferred_fault: DEFERRED_SYNC_FAULT.with(|c| c.get()),
             live_delay_ms: SYNC_LIVE_DELAY_MS.with(|c| c.get()),
             slow_fsync_ms: SLOW_FSYNC_MS.with(|c| c.get()),
+            writer_sync_fault: WRITER_SYNC_FAULT.with(|c| c.get()),
             recording: crate::table::sync_recording(),
         }
     }
@@ -199,6 +226,7 @@ impl SyncFaults {
         DEFERRED_SYNC_FAULT.with(|c| c.set(self.deferred_fault));
         SYNC_LIVE_DELAY_MS.with(|c| c.set(self.live_delay_ms));
         SLOW_FSYNC_MS.with(|c| c.set(self.slow_fsync_ms));
+        WRITER_SYNC_FAULT.with(|c| c.set(self.writer_sync_fault));
         crate::table::set_sync_recording(self.recording);
     }
 }
