@@ -42,6 +42,16 @@ thread_local! {
     static SYNC_DIR_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// #483/#484 round 3: root-scoped dir-sync fault (see
+/// `set_sync_dir_fault_for_root`): process-global but matched by
+/// path prefix, so a fault armed for one engine's root reaches the
+/// detached certification/background threads of that engine (which
+/// a thread-local fault cannot) while parallel tests on other roots
+/// stay unaffected.
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) static SYNC_DIR_FAULT_ROOTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(any(test, feature = "fault-inject"))]
 thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -332,6 +342,8 @@ pub use self::store::set_post_presync_hook;
 pub use self::store::set_staging_sync_fault;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_dir_fault;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::store::set_sync_dir_fault_for_root;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_live_delay_ms;
 use self::store::staging_sync_all;

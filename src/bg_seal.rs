@@ -357,6 +357,72 @@ pub(crate) fn note_seal_published_for(part_root: &Path, seq: u64) {
     }
 }
 
+/// Certification ceiling for a publish on `state`: the durable
+/// applied seq capped below the lowest pending seal publish — the
+/// same candidate every checkpoint round uses.
+pub(crate) fn cert_floor(state: &crate::repl::state::ReplState) -> u64 {
+    state
+        .durable_applied_seq()
+        .min(state.pending_seal_cap().unwrap_or(u64::MAX))
+}
+
+/// #483/#484 round 4 (advisor design, supersedes round-3 holds):
+/// certify once, in the publish worker, just before the flip.
+/// The apply thread does no barrier checkpoint for background
+/// publishes anymore: the floor this call persists (whole-tree
+/// sync + `mark_synced_to(cert_floor)`, the same verify-then-mark
+/// entry point the detached throttled checkpoint trusts) is
+/// durable BEFORE `CURRENT` can move, on the same thread that
+/// flips — no held registry, no certifier thread, no apply error.
+/// A failure returns an `(kind, msg)` tuple the caller routes
+/// through the ordinary publish-failure accounting (inline retry,
+/// requeue, #404 ceiling, latch until restart): a permanent fault
+/// latches the partition visibly instead of holding it invisibly.
+/// No-op for standalone jobs (`seq == 0`) and engines without
+/// replication state. Restart with a stale manifest is safe by
+/// the existing floor discipline (manifest proof requires
+/// `lsn >= applied_floor`; below it the fold path governs and
+/// seal records replay from the seal floor — see `load_replay_scope`).
+pub(crate) fn certify_before_publish(
+    part_root: &Path,
+    seq: u64,
+) -> std::result::Result<(), (std::io::ErrorKind, String)> {
+    if seq == 0 {
+        return Ok(());
+    }
+    let Some((_, state)) = repl_state_for_part_root(part_root) else {
+        return Ok(());
+    };
+    let cand = cert_floor(&state);
+    // Fast path (round-4 speed follow-up): the persisted floors
+    // ARE the durability proof — if a prior certification (e.g.
+    // the throttled checkpoint) already persisted both floors at
+    // or past `cand`, every record at or below `cand` was applied
+    // and synced before that persist (`mark_synced_to` caps at
+    // the then-applied seq), so re-verifying and re-syncing the
+    // whole tree would only re-prove a durable fact. Cross-day
+    // insert measured +8.6% when every rollover paid the full
+    // verify+sync; the floors-as-proof shortcut keeps the
+    // barrier guarantee (floors durable before the flip) at zero
+    // marginal cost whenever certification already happened.
+    if state.persisted_synced_seq() >= cand && state.persisted_seal_synced_seq() >= cand {
+        return Ok(());
+    }
+    if state.verify_and_mark_synced_to(cand) {
+        Ok(())
+    } else {
+        Err((
+            std::io::ErrorKind::Other,
+            format!(
+                "barrier certification failed before publish for {} (record seq {seq}, \
+                 seal-synced floor {}): verify/sync failed",
+                part_root.display(),
+                state.persisted_seal_synced_seq(),
+            ),
+        ))
+    }
+}
+
 fn coord() -> &'static Coordinator {
     COORD.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
@@ -1395,10 +1461,23 @@ pub fn wait_pending_vacuum_cancellable(
 /// waits for its build however long the partition takes, then reports
 /// the build's own error (if any).
 pub fn wait_seal_result_settled(root: &Path, date: Date) -> Result<()> {
+    wait_seal_result_settled_cancellable(root, date, &|| Ok(()))
+}
+
+/// [`wait_seal_result_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496): a `SEAL TABLE`
+/// statement cancelled (or timed out) while its build is in flight
+/// abandons the wait promptly instead of waiting the build out.
+/// The background job itself is unaffected and still publishes.
+pub fn wait_seal_result_settled_cancellable(
+    root: &Path,
+    date: Date,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+    match settle_signal(&signal, Duration::from_millis(50), check)? {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
         None => Ok(()),
     }
@@ -1918,6 +1997,35 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 expected,
             ) {
                 mark_done(&job.done, None);
+                return;
+            }
+        }
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the flip sequence — only when this publish would
+        // rewrite/permutate the body (`seal_rewrite_risk`, the same
+        // predicate the apply-time barrier used). The epoch/heal
+        // checks above already passed, so nothing of this record
+        // is durably published yet. A certification failure takes
+        // the ordinary publish-failure path below (inline retry,
+        // requeue, #404 ceiling, latch) — never an apply error.
+        if job.record_seq > 0
+            && lookup_handle(&job.root)
+                .is_none_or(|h| crate::repl::apply::seal_rewrite_risk(&h, job.date))
+        {
+            if let Err(err) = certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                note_first_failure(&mut job.first_failure);
+                let hit = ceiling_hit(job.first_failure, Instant::now());
+                if !job.fail_fast && job.attempts < 5 && !hit {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                if record_job_requeues(job) && !hit {
+                    requeue_job(job, tx);
+                    return;
+                }
+                fail_job(job, err);
                 return;
             }
         }

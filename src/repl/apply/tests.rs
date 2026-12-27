@@ -3049,6 +3049,76 @@ fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
         .expect("checkpoint completes");
 }
 
+/// #483/#484 round 5: the worker-side certification predicates
+/// (the live successors of the deleted apply-time `publish_barrier`):
+/// `seal_rewrite_risk` must fire for a plain seal of an unsealed
+/// partition (it permutes rows even with no overlays — pre-fix the
+/// overlay-only predicate returned false), `overlay_publish_risk`
+/// must fire over a live tombstone overlay, and `seal_rewrite_risk`
+/// must NOT fire for a re-seal of an already sealed-clean,
+/// overlay-free partition (no rewrite risk; no certification owed).
+#[test]
+fn publish_risk_predicates_483() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = ReplState::new(
+        dir.path().to_path_buf(),
+        crate::repl::state::ReplConfig {
+            mode: crate::repl::state::ReplMode::Manual,
+            node_id: "barrier483".to_string(),
+            initial_role: Some(Role::Leader),
+            ack_mode: crate::AckMode::Local,
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    let date = crate::Date::new(2026, 12, 11).expect("date");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create clustered");
+    // Interleaved cluster keys: a seal permutes these rows.
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00','CCC',3.0), \
+             ('2026-12-11 10:01:00','AAA',1.0), \
+             ('2026-12-11 10:02:00','BBB',2.0)",
+        )
+        .expect("insert interleaved");
+    let handle = engine.lookup_table("t").expect("table t");
+    assert!(
+        seal_rewrite_risk(&handle, date),
+        "plain seal of an unsealed partition must certify (permutation risk)"
+    );
+    // A live tombstone overlay after DELETE.
+    engine
+        .execute("DELETE FROM t WHERE px = 1.0")
+        .expect("delete creates tombstone overlay");
+    assert!(
+        overlay_publish_risk(&handle, date),
+        "publish over a live overlay must certify"
+    );
+    // Seal it clean; a re-seal then rewrites the same row order.
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal (vacuum-filters the tombstone)");
+    assert!(
+        !seal_rewrite_risk(&handle, date),
+        "re-seal of a sealed-clean overlay-free partition needs no certification"
+    );
+}
+
 /// #392 S5 engine wiring: `checkpoint_applied` refreshes the
 /// tier roots from the engine's registry and refuses to certify
 /// while a tier tree cannot be synced; with the tree back, the

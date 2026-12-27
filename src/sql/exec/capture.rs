@@ -124,12 +124,19 @@ pub(super) fn capture_compress(
     table: &str,
     table_name: &str,
     dates: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<CompressCapture>> {
     if let Some(root) = engine.root() {
         let targets: Vec<(String, crate::types::Date)> =
             dates.iter().map(|d| (table_name.to_string(), *d)).collect();
-        crate::bg_vacuum::wait_partitions_settled(root, &targets);
-        crate::bg_compress::wait_partitions_settled(root, &targets);
+        crate::bg_vacuum::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+        crate::bg_compress::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+    } else {
+        check_token(cancel)?;
     }
     let handle = engine.lookup_table(table)?;
     let mut out = Vec::new();
@@ -691,6 +698,54 @@ pub(super) fn validate_captured_records(
     Ok(())
 }
 
+/// `(table, date)` targets named by captured records, for the
+/// non-blocking in-flight recheck in [`flush_record_capture`]
+/// (#496). Variants without a partition target contribute nothing.
+fn captured_targets(entries: &[crate::repl::record::RecordKind]) -> Vec<(String, Date)> {
+    use crate::repl::record::RecordKind;
+    fn collect(entries: &[RecordKind], out: &mut Vec<(String, Date)>) {
+        for e in entries {
+            match e {
+                RecordKind::Append { table, date, .. }
+                | RecordKind::ClosePartition { table, date }
+                | RecordKind::SealPartition { table, date, .. }
+                | RecordKind::CompressPartition { table, date, .. }
+                | RecordKind::VacuumPartition { table, date, .. } => {
+                    out.push((table.clone(), *date));
+                }
+                RecordKind::DeleteCommit {
+                    table, partitions, ..
+                } => {
+                    for p in partitions {
+                        out.push((table.clone(), p.date));
+                    }
+                }
+                RecordKind::UpdateCommit {
+                    table, partitions, ..
+                } => {
+                    for p in partitions {
+                        out.push((table.clone(), p.date));
+                    }
+                }
+                RecordKind::TxCommit {
+                    table, partitions, ..
+                } => {
+                    for p in partitions {
+                        out.push((table.clone(), p.date));
+                    }
+                }
+                RecordKind::Batch { entries: inner } => collect(inner, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(entries, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Flush the thread-local record capture (see
 /// `keyed::capture_begin`) as ONE atomic `Batch` frame (manual WAL)
 /// or one Raft entry. Caller must have begun capture and pushed the
@@ -699,6 +754,20 @@ pub(super) fn validate_captured_records(
 /// aborts the statement whole: nothing was applied in memory (the
 /// seams deferred apply while capturing) and nothing reaches the
 /// WAL. After the log write the frame is the commit point.
+///
+/// #496: the layout settle runs **before** the write gate/barrier/
+/// repl lock and honours the cancel token (the #382 pattern). The
+/// old order held barrier+repl lock (manual) or gate+barrier
+/// (Raft) across the non-cancellable `wait_layout_settled`, so a
+/// minutes-long publish paused every writer behind the barrier
+/// and the statement could not be cancelled out of the wait.
+/// Correctness fence is unchanged: `validate_captured_records`
+/// runs under the gate (a publish landing between the gate-free
+/// settle and the recheck trips its layout/position fences,
+/// aborting pre-log), and the non-blocking `any_layout_inflight`
+/// recheck drops the locks and re-settles if a job for a captured
+/// target is still building, so no publish can land between the
+/// recheck and the log write.
 pub(super) fn flush_record_capture(
     engine: &crate::Engine,
     cancel: Option<&CancelToken>,
@@ -711,12 +780,16 @@ pub(super) fn flush_record_capture(
     if entries.is_empty() {
         return Ok(());
     }
+    let targets = captured_targets(&entries);
     // Commit point = the log write below (Batch append / Raft
     // proposal). Any error before it must restore the local-only
     // effects published while capturing (successor overlays — see
     // `commit_update_replicated`); after it the frame is durable and
     // replay/apply owns the state, so undo is dropped.
     let mut committed = false;
+    // Taken (moved, never cloned) only at the log write itself; the
+    // release-and-recheck loop above it borrows it for validation.
+    let mut pending = Some(entries);
     let outcome = (|| -> Result<()> {
         batch_fault_checkpoint(BATCH_FAULT_BEFORE_LOG)?;
         #[cfg(feature = "server")]
@@ -724,29 +797,43 @@ pub(super) fn flush_record_capture(
             let state = engine
                 .replication()
                 .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-            let _gate = rt.lock_write_gate();
-            let _barrier =
-                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-            wait_layout_settled(engine);
-            check_token(cancel)?;
-            validate_captured_records(engine, &entries, &undo)?;
-            rt.propose_blocking(entries)?;
-            committed = true;
+            loop {
+                wait_layout_settled_cancellable(engine, cancel)?;
+                let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
+                let _barrier =
+                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                check_token(cancel)?;
+                validate_captured_records(engine, pending.as_ref().expect("pending"), &undo)?;
+                if any_layout_inflight(engine, &targets) {
+                    continue;
+                }
+                let to_log = pending.take().expect("pending");
+                rt.propose_blocking(to_log)?;
+                committed = true;
+                break;
+            }
             batch_fault_after_log()?;
             return Ok(());
         }
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        wait_layout_settled(engine);
-        check_token(cancel)?;
-        validate_captured_records(engine, &entries, &undo)?;
-        let rec = engine.log_and_apply_batch_locked(entries)?;
-        committed = true;
-        engine.wait_ack_mode(rec.seq)?;
+        loop {
+            wait_layout_settled_cancellable(engine, cancel)?;
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            check_token(cancel)?;
+            validate_captured_records(engine, pending.as_ref().expect("pending"), &undo)?;
+            if any_layout_inflight(engine, &targets) {
+                continue;
+            }
+            let to_log = pending.take().expect("pending");
+            let rec = engine.log_and_apply_batch_locked(to_log)?;
+            committed = true;
+            engine.wait_ack_mode(rec.seq)?;
+            break;
+        }
         batch_fault_after_log()?;
         Ok(())
     })();

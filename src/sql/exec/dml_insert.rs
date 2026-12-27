@@ -351,7 +351,10 @@ pub(crate) fn append_partitioned(
     //
     // Streaming COPYs touch only segment files; the commit lock
     // serializes against the short commit merge+publish window.
-    let _commit = handle.commit_guard();
+    // #496: cancellable acquire — this is still pre-append (the
+    // point of no return above), so a fired token abandons the
+    // statement before any partition is touched.
+    let _commit = handle.commit_guard_cancellable(cancel)?;
     // An ALTER/RENAME swap retires this handle while holding the SAME
     // commit lock (design §2.5). If the swap landed between statement
     // planning and lock acquisition, no byte of this statement has been
@@ -535,7 +538,8 @@ fn raft_append_partitioned(
             let touched_dates: Vec<Date> = partitions.iter().map(|(d, _)| *d).collect();
             wait_vacuum_before_reserve(engine, &table_name, &touched_dates, cancel)?;
         }
-        let _submit = rt.lock_pipeline_submit();
+        // #496: cancellable submit-lock wait (pre-reserve point).
+        let _submit = rt.lock_pipeline_submit_cancellable(&|| check_token(cancel))?;
         // Fresh-handle schema recheck BEFORE reserving (design
         // §5.2): a handle superseded by an ALTER since statement
         // start fails SchemaChanged here — reserving/logging would
@@ -569,7 +573,15 @@ fn raft_append_partitioned(
                 // the rare raced case; the publish never takes either
                 // pipeline lock.
                 if let Some(root) = &reserve_root {
-                    crate::bg_seal::wait_pending_vacuum(root, &[(t.to_string(), d)]);
+                    // #496: honour the token here too — the seed
+                    // closure returns Result, and a cancel error
+                    // fails the reservation before any counter is
+                    // seeded (seeds are collected first, above).
+                    crate::bg_seal::wait_pending_vacuum_cancellable(
+                        root,
+                        &[(t.to_string(), d)],
+                        &|| check_token(cancel),
+                    )?;
                 }
                 handle.physical_row_count_for_date(d).map(|n| n as u64)
             },
@@ -956,7 +968,9 @@ fn execute_insert_on_conflict(
     // delete guard stays held throughout, fencing same-table
     // writers; a seal landing in the gap surfaces as a retryable
     // SchemaChanged from the inner statement's layout recheck.
-    let mut _commit_guard = Some(handle.commit_guard());
+    // #496: cancellable initial acquire (pre-mutation: phase 1
+    // below is read-only classification).
+    let mut _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
     check_token(cancel)?;
     let symbols = engine.symbol_snapshot();
     let proposed_rows = super::super::keyed::column_data_rows(schema, proposed_cols, &symbols)?;
@@ -1579,6 +1593,11 @@ fn execute_insert_on_conflict(
             stats,
             Some(batch),
         );
+        // Plain reacquire, deliberately (#496): the inner update
+        // already committed/logged (standalone) — aborting this
+        // wait on cancel would strand a partial upsert (updates
+        // landed, inserts never run). Past the point of no return
+        // the statement completes like the append itself.
         _commit_guard = Some(handle.commit_guard());
         match step {
             Ok(result) => {
@@ -1723,6 +1742,8 @@ fn execute_insert_on_conflict(
                         updated_count += affected;
                         Ok(rows)
                     })();
+                    // Plain reacquire: see the batch-path comment
+                    // above (point of no return, #496).
                     _commit_guard = Some(handle.commit_guard());
                     match step {
                         Ok(rows) => outcomes.push(Outcome::Updated(rows)),
