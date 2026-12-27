@@ -659,8 +659,19 @@ pub(super) fn assert_prefix(vals: &[i64], expected_len: usize) {
 /// `#397 Step 1b oracle change:` the per-partition `.manifest` is
 /// also excluded — its `lsn`/trailer CRC certify at each node's own
 /// checkpoint-sample times, so byte equality across nodes is not a
-/// valid oracle for it (its column CRCs still mirror `.checksums`,
-/// which IS compared).
+/// valid oracle for it.
+/// `#494 oracle change:` the `.checksums` sidecar is excluded for
+/// the same reason. It is a certification cache written at each
+/// node's own flip/checkpoint sample times: a follower whose seal
+/// publishes after late appends certifies body+tail lengths, a node
+/// that published first certifies the body prefix and stays a
+/// prefix record as appends extend the identical column files
+/// (deterministic parked-follower repro in
+/// `raft_delete_clustered_late_rows_follower_seal_parked`). Byte
+/// equality of the cache across replicas is therefore not a valid
+/// oracle; per-node prefix validity is asserted in
+/// `assert_byte_identical` instead (columns themselves are still
+/// byte-compared here).
 pub(super) fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
     fn walk(dir: &Path, base: &Path, map: &mut BTreeMap<String, Vec<u8>>) {
         let entries = match std::fs::read_dir(dir) {
@@ -675,7 +686,11 @@ pub(super) fn state_digest(root: &Path) -> BTreeMap<String, Vec<u8>> {
                     continue;
                 }
                 walk(&path, base, map);
-            } else if name != ".repl_state" && name != "snapshot.manifest" && name != ".manifest" {
+            } else if name != ".repl_state"
+                && name != "snapshot.manifest"
+                && name != ".manifest"
+                && name != ".checksums"
+            {
                 let rel = path
                     .strip_prefix(base)
                     .expect("rel")
@@ -733,6 +748,24 @@ pub(super) async fn assert_byte_identical(cluster: &Cluster) {
     // the byte comparison below remains the divergence check.
     for node in &cluster.nodes {
         esuyo_tsdb::bg_seal::wait_all_settled(&node.root);
+    }
+    // #494: `.checksums` is excluded from the byte comparison above
+    // (node-local flip/checkpoint certification cache whose recorded
+    // lengths legitimately differ by publish timing), so assert its
+    // per-node validity instead: every partition's recorded prefix
+    // must CRC-match the node's own column bytes. A corrupt or torn
+    // sidecar, or corrupted certified bytes, fails here.
+    for node in &cluster.nodes {
+        let reports = esuyo_tsdb::verify_data_dir(&node.root).expect("verify-data on settled tree");
+        for (part, report) in &reports {
+            assert!(
+                report.corruption().is_none(),
+                "node {} partition {} sidecar must prefix-verify: {:?}",
+                node.id,
+                part.display(),
+                report.corruption()
+            );
+        }
     }
     // Give page-cache writes a moment to settle, then compare.
     tokio::time::sleep(Duration::from_millis(250)).await;

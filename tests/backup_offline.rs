@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use esuyo_tsdb::ops::{
     backup_data_dir, backup_data_dir_allow_corrupt, crc32c, restore_backup,
-    restore_backup_allow_corrupt, verify_backup, verify_backup_deep, BACKUP_DATA_DIR,
+    restore_backup_allow_corrupt, verify_backup, verify_backup_deep, BackupReport, BACKUP_DATA_DIR,
     BACKUP_MANIFEST_NAME,
 };
 use esuyo_tsdb::{Database, Engine, QueryResult};
@@ -144,7 +144,11 @@ fn tree_map(root: &Path) -> BTreeMap<String, Vec<u8>> {
 /// Dropping an in-process `Engine` does not always release the OS lock
 /// synchronously; poll until the data dir can really be locked.
 fn wait_data_dir_unlocked(dir: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous under FULL-suite load (#494, same raising as ops.rs
+    // #398): a lingering/transient holder's release can be starved
+    // well past 10 s of wall time on an oversubscribed host; the
+    // poll itself is cheap.
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match Database::lock_data_dir(dir) {
             Ok(guard) => {
@@ -161,6 +165,48 @@ fn wait_data_dir_unlocked(dir: &Path) {
             }
         }
     }
+}
+
+/// Back up a stopped tree, tolerating only the transient
+/// locked-by-another-process refusal (#494; the ops.rs #398
+/// pattern): a backup/restore/open immediately after a stopped
+/// engine's lock release can still find the data-dir lock held by a
+/// transient holder outside the in-process registry (captured on
+/// dev-02 with the registry entry already gone and no local fd to
+/// the `.lock` — e.g. a parallel test's forked child in its
+/// fork-to-exec window; the differential loop without that child
+/// ran 60/60 clean). Re-wait for the lock and retry the locked
+/// refusal only; every substantive refusal (missing/corrupt
+/// column, ...) and success is returned verbatim, so no assertion
+/// is softened. The deliberate live-holder refusal test keeps the
+/// direct call below and never routes through here.
+fn backup_settled(data: &Path, dest: &Path, allow_corrupt: bool) -> Result<BackupReport, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        wait_data_dir_unlocked(data);
+        let res = if allow_corrupt {
+            backup_data_dir_allow_corrupt(data, dest, true)
+        } else {
+            backup_data_dir(data, dest)
+        };
+        match res {
+            Ok(report) => return Ok(report),
+            Err(e) if e.to_string().contains("is locked by another process") && attempt < 20 => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Open a just-restored tree the same way: wait out any transient
+/// lock holder left by the restore's own lock release (#494
+/// captured `Engine::open` degrading read-only on the restored
+/// dir, then the first resumed INSERT refusing read-only).
+fn open_settled(data: &Path, what: &str) -> Engine {
+    wait_data_dir_unlocked(data);
+    Engine::open(data).expect(what)
 }
 
 #[test]
@@ -192,7 +238,7 @@ fn offline_backup_restore_matches_full_committed_history() {
     let before = tree_map(&data);
     assert!(!before.is_empty());
     let backup = tmp.path().join("backup");
-    let report = backup_data_dir(&data, &backup).expect("backup");
+    let report = backup_settled(&data, &backup, false).expect("backup");
     assert_eq!(report.files, before.len());
     assert_eq!(verify_backup(&backup).expect("verify").files, before.len());
     assert!(backup.join(BACKUP_MANIFEST_NAME).is_file());
@@ -205,7 +251,7 @@ fn offline_backup_restore_matches_full_committed_history() {
         "restored tree must be byte-identical to the stopped source"
     );
 
-    let engine = Engine::open(&restored).expect("open restored");
+    let engine = open_settled(&restored, "open restored");
     assert_eq!(
         rows(&engine),
         replay_prefix(&stmts, stmts.len()),
@@ -237,11 +283,11 @@ fn offline_backup_at_prefix_resumes_to_full_history() {
     }
     wait_data_dir_unlocked(&data);
     let backup = tmp.path().join("backup");
-    backup_data_dir(&data, &backup).expect("backup prefix");
+    backup_settled(&data, &backup, false).expect("backup prefix");
     let restored = tmp.path().join("restored");
     restore_backup(&backup, &restored).expect("restore prefix");
 
-    let engine = Engine::open(&restored).expect("open restored");
+    let engine = open_settled(&restored, "open restored");
     assert_eq!(
         rows(&engine),
         replay_prefix(&stmts, cut),
@@ -263,7 +309,7 @@ fn offline_backup_at_prefix_resumes_to_full_history() {
     // Recoverability: a second backup of the resumed tree verifies.
     wait_data_dir_unlocked(&restored);
     let backup2 = tmp.path().join("backup2");
-    backup_data_dir(&restored, &backup2).expect("second backup");
+    backup_settled(&restored, &backup2, false).expect("second backup");
     verify_backup(&backup2).expect("second verify");
 }
 
@@ -284,7 +330,7 @@ fn offline_backup_interrupted_detected_and_recoverable() {
     }
     wait_data_dir_unlocked(&data);
     let backup = tmp.path().join("backup");
-    backup_data_dir(&data, &backup).expect("backup");
+    backup_settled(&data, &backup, false).expect("backup");
     let manifest_path = backup.join(BACKUP_MANIFEST_NAME);
     let manifest = fs::read(&manifest_path).expect("manifest bytes");
 
@@ -321,11 +367,11 @@ fn offline_backup_interrupted_detected_and_recoverable() {
 
     // (3) Recoverable: retake the backup and restore succeeds.
     fs::remove_dir_all(&backup).expect("remove broken backup");
-    backup_data_dir(&data, &backup).expect("retake backup");
+    backup_settled(&data, &backup, false).expect("retake backup");
     verify_backup(&backup).expect("verify retaken backup");
     let restored = tmp.path().join("restored");
     restore_backup(&backup, &restored).expect("restore retaken backup");
-    let engine = Engine::open(&restored).expect("open restored");
+    let engine = open_settled(&restored, "open restored");
     assert_eq!(rows(&engine), replay_prefix(&stmts, stmts.len()));
 }
 
@@ -370,7 +416,7 @@ fn offline_backup_preserves_serial_high_water() {
     wait_data_dir_unlocked(&data);
 
     let backup = tmp.path().join("backup");
-    backup_data_dir(&data, &backup).expect("backup serial tree");
+    backup_settled(&data, &backup, false).expect("backup serial tree");
     let restored = tmp.path().join("restored");
     restore_backup(&backup, &restored).expect("restore serial tree");
 
@@ -387,14 +433,14 @@ fn offline_backup_preserves_serial_high_water() {
             other => panic!("expected rows, got {other:?}"),
         }
     };
-    let before = ids(&Engine::open(&restored).expect("open restored"));
+    let before = ids(&open_settled(&restored, "open restored"));
     assert!(!before.is_empty());
     let max_before = *before.iter().max().expect("max id");
 
     // Continue on the restored tree; ids must advance, not repeat.
     let restored2 = tmp.path().join("restored-continue");
     restore_backup(&backup, &restored2).expect("restore again");
-    let e2 = Engine::open(&restored2).expect("open restored2");
+    let e2 = open_settled(&restored2, "open restored2");
     ok(
         &e2,
         "INSERT INTO s (ts, px) VALUES ('2026-12-11 12:00:00', 999.0)",
@@ -485,7 +531,7 @@ fn offline_backup_refuses_truncated_column_unless_allow_corrupt() {
     }
 
     let dest = tmp.path().join("backup-corrupt");
-    let err = backup_data_dir(&data, &dest).expect_err("corrupt source must refuse backup");
+    let err = backup_settled(&data, &dest, false).expect_err("corrupt source must refuse backup");
     let msg = err.to_string();
     assert!(
         msg.contains("qty") && msg.contains(".checksums"),
@@ -498,7 +544,7 @@ fn offline_backup_refuses_truncated_column_unless_allow_corrupt() {
 
     // Allow-corrupt: backup ships, explicitly marked.
     let marked = tmp.path().join("backup-marked");
-    let report = backup_data_dir_allow_corrupt(&data, &marked, true).expect("allow-corrupt backup");
+    let report = backup_settled(&data, &marked, true).expect("allow-corrupt backup");
     assert!(
         !report.source_corrupt_files.is_empty()
             && report
@@ -553,7 +599,8 @@ fn offline_backup_refuses_bit_flipped_column() {
     }
     assert!(flipped > 0, "must flip at least one non-empty qty file");
     let dest = tmp.path().join("backup-bitflip");
-    let err = backup_data_dir(&data, &dest).expect_err("bit-flipped source must refuse backup");
+    let err =
+        backup_settled(&data, &dest, false).expect_err("bit-flipped source must refuse backup");
     assert!(
         err.to_string().contains("qty"),
         "refusal must name the flipped file: {err}"
@@ -581,7 +628,7 @@ fn offline_backup_refuses_missing_and_zero_length_columns() {
         fs::remove_file(p).expect("delete sealed qty");
     }
     let dest = tmp.path().join("backup-missing-sealed");
-    let err = backup_data_dir(&data, &dest).expect_err("missing sealed column must refuse");
+    let err = backup_settled(&data, &dest, false).expect_err("missing sealed column must refuse");
     assert!(
         err.to_string().contains("qty"),
         "refusal must name file: {err}"
@@ -590,7 +637,7 @@ fn offline_backup_refuses_missing_and_zero_length_columns() {
 
     // allow-corrupt ships marked; verify/restore enforce it.
     let marked = tmp.path().join("backup-missing-marked");
-    let report = backup_data_dir_allow_corrupt(&data, &marked, true).expect("allow-corrupt backup");
+    let report = backup_settled(&data, &marked, true).expect("allow-corrupt backup");
     assert!(
         report
             .source_corrupt_files
@@ -625,7 +672,8 @@ fn offline_backup_refuses_missing_and_zero_length_columns() {
         fs::write(&p, []).expect("zero qty");
     }
     let dest2 = tmp2.path().join("backup-zero-sealed");
-    let err2 = backup_data_dir(&data2, &dest2).expect_err("zero-length sealed column must refuse");
+    let err2 =
+        backup_settled(&data2, &dest2, false).expect_err("zero-length sealed column must refuse");
     assert!(
         err2.to_string().contains("qty"),
         "refusal must name file: {err2}"
@@ -671,7 +719,7 @@ fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
         fs::remove_file(p).expect("delete keyed v");
     }
     let dest = tmp.path().join("backup-keyed-missing");
-    let err = backup_data_dir(&data, &dest).expect_err("missing keyed column must refuse");
+    let err = backup_settled(&data, &dest, false).expect_err("missing keyed column must refuse");
     assert!(
         err.to_string().contains("k/v"),
         "refusal must name k/v: {err}"
@@ -689,7 +737,8 @@ fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
         fs::write(&p, []).expect("zero keyed v");
     }
     let dest2 = tmp2.path().join("backup-keyed-zero");
-    let err2 = backup_data_dir(&data2, &dest2).expect_err("zero-length keyed column must refuse");
+    let err2 =
+        backup_settled(&data2, &dest2, false).expect_err("zero-length keyed column must refuse");
     assert!(
         err2.to_string().contains("k/v"),
         "refusal must name k/v: {err2}"
@@ -709,7 +758,7 @@ fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
         fs::remove_file(p).expect("delete open v");
     }
     let dest3 = tmp3.path().join("backup-open-missing");
-    let err3 = backup_data_dir(&data3, &dest3).expect_err("missing open column must refuse");
+    let err3 = backup_settled(&data3, &dest3, false).expect_err("missing open column must refuse");
     assert!(
         err3.to_string().contains("o/v"),
         "refusal must name o/v: {err3}"
@@ -727,7 +776,8 @@ fn offline_backup_refuses_missing_and_zero_columns_keyed_and_open() {
         fs::write(&p, []).expect("zero open v");
     }
     let dest4 = tmp4.path().join("backup-open-zero");
-    let err4 = backup_data_dir(&data4, &dest4).expect_err("zero-length open column must refuse");
+    let err4 =
+        backup_settled(&data4, &dest4, false).expect_err("zero-length open column must refuse");
     assert!(
         err4.to_string().contains("o/v"),
         "refusal must name o/v: {err4}"
@@ -752,7 +802,7 @@ fn offline_backup_reports_partial_coverage_for_stale_sidecar() {
         fs::write(&p, &bytes).expect("extend qty");
     }
     let dest = tmp.path().join("backup-extended");
-    let report = backup_data_dir(&data, &dest).expect("extended column backup ships");
+    let report = backup_settled(&data, &dest, false).expect("extended column backup ships");
     assert!(
         report.source_corrupt_files.is_empty(),
         "recorded prefix still verifies: {:?}",
@@ -787,7 +837,7 @@ fn offline_backup_reports_partial_coverage_for_stale_sidecar() {
         .expect("rewrite sidecar without qty");
     }
     let dest2 = tmp.path().join("backup-missing-entry");
-    let report2 = backup_data_dir(&data, &dest2).expect("missing-entry backup ships");
+    let report2 = backup_settled(&data, &dest2, false).expect("missing-entry backup ships");
     assert!(
         report2.source_partially_verified_files >= 1,
         "uncovered qty must count partially verified: {report2:?}"
@@ -812,7 +862,7 @@ fn offline_backup_refuses_symlinked_column() {
         std::os::unix::fs::symlink(&orig, &p).expect("symlink qty");
     }
     let dest = tmp.path().join("backup-symlink");
-    let err = backup_data_dir(&data, &dest).expect_err("symlinked column must refuse");
+    let err = backup_settled(&data, &dest, false).expect_err("symlinked column must refuse");
     assert!(
         err.to_string().contains("symlink"),
         "refusal must say symlink: {err}"
@@ -875,7 +925,7 @@ fn orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open() {
 
     // (a) Offline backup ships none of the staging temps.
     let dest = tmp.path().join("backup-orphans");
-    backup_data_dir(&data, &dest).expect("offline backup over orphan temps");
+    backup_settled(&data, &dest, false).expect("offline backup over orphan temps");
     let shipped = tree_map(&dest.join(BACKUP_DATA_DIR));
     assert!(
         shipped.keys().all(|rel| !rel
@@ -949,7 +999,7 @@ fn offline_backup_after_rename_restores_and_verifies() {
     );
 
     let backup = tmp.path().join("backup");
-    backup_data_dir(&data, &backup).expect("offline backup of renamed table");
+    backup_settled(&data, &backup, false).expect("offline backup of renamed table");
     verify_backup(&backup).expect("verify backup");
 
     let restored = tmp.path().join("restored");
@@ -960,7 +1010,7 @@ fn offline_backup_after_rename_restores_and_verifies() {
         "restored renamed tree must verify clean"
     );
 
-    let engine = Engine::open(&restored).expect("reopen restored");
+    let engine = open_settled(&restored, "reopen restored");
     let got = engine
         .execute("SELECT qty, sym FROM t2 ORDER BY qty")
         .expect("select renamed");
