@@ -2811,3 +2811,579 @@ fn settle_cancellable_aborts_while_seal_paused_382() {
         "exact count after delete mismatch: {remaining}"
     );
 }
+
+/// Count helper for the #496 tests below.
+fn count496(engine: &crate::Engine, sql: &str) -> i64 {
+    tomb_scan_nums(engine, sql)[0]
+}
+
+/// #496 bullet 1: `flush_record_capture` (keyed INSERT/upsert commit)
+/// must not wait for a layout settle while holding the pipeline
+/// barrier + repl write lock, and the settle must honour the cancel
+/// token. A seal job is parked pre-build; the flush thread (a real
+/// captured Append) waits in its settle. A writer INSERT (submit
+/// lock) must complete while the flush is parked, and cancelling
+/// the flush token must abort it promptly with nothing logged.
+/// Pre-fix the flush takes barrier+lock first and waits in the
+/// non-cancellable `wait_layout_settled`: the writer blocks behind
+/// the barrier and the cancel is ignored until the seal releases.
+/// N = 2 promptness cases (writer flow + cancel).
+#[test]
+fn capture_flush_settle_cancellable_before_gate_496() {
+    use crate::repl::record::RecordKind;
+    use crate::types::ColumnData;
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE cap (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create cap");
+    engine
+        .execute("CREATE TABLE other (ts TIMESTAMP, px DOUBLE)")
+        .expect("create other");
+    engine
+        .execute(
+            "INSERT INTO cap VALUES ('2026-01-05 09:00:00','AAA',1.0),('2026-01-05 10:00:00','BBB',2.0)",
+        )
+        .expect("seed cap");
+    crate::bg_seal::wait_all_settled(&root);
+    crate::bg_vacuum::wait_all_settled(&root);
+    let handle = engine.lookup_table("cap").expect("handle");
+    let date = crate::types::Date::new(2026, 1, 5).expect("date");
+    let physical = handle.physical_row_count_for_date(date).expect("rows") as u64;
+    let part = root.join("2026.01.05").join("cap");
+    let seq_before = engine
+        .replication()
+        .expect("repl")
+        .wal()
+        .expect("wal")
+        .last_seq();
+
+    crate::bg_seal::set_pause_for_root(1, Some(&part));
+    crate::bg_seal::schedule_handle(Arc::clone(&handle), date, true).expect("schedule seal");
+    let parked = crate::bg_seal::wait_pause(1, Duration::from_secs(30));
+
+    let token = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let eng_f = Arc::clone(&engine);
+    let tok_f = Arc::clone(&token);
+    let flusher = std::thread::spawn(move || {
+        crate::sql::keyed::capture_begin();
+        let ts = crate::sql::value::parse_timestamp_ns("2026-01-05 11:00:00").expect("ts");
+        crate::sql::keyed::capture_push(RecordKind::Append {
+            table: "cap".to_string(),
+            date,
+            start_row: physical,
+            columns: vec![
+                ColumnData::Timestamp(vec![ts]),
+                ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+                ColumnData::Float(vec![3.0]),
+            ],
+        });
+        let res = flush_record_capture(&eng_f, Some(tok_f.as_ref()));
+        let _ = done_tx.send(match res {
+            Ok(()) => "flushed".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    // Writer flow: an ordinary INSERT must not wait behind the flush.
+    let (w_tx, w_rx) = mpsc::channel::<String>();
+    let eng_w = Arc::clone(&engine);
+    let writer = std::thread::spawn(move || {
+        let res = eng_w.execute("INSERT INTO other VALUES ('2026-01-05 11:00:00', 1.0)");
+        let _ = w_tx.send(match res {
+            Ok(_) => "written".to_string(),
+            Err(e) => format!("err:{e}"),
+        });
+    });
+    let writer_done = w_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    token.cancel();
+    let flush_done = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    crate::bg_seal::release_pause();
+    let _ = flusher.join();
+    let _ = writer.join();
+    let seal = crate::bg_seal::wait_seal_result(&part, date, Duration::from_secs(30));
+    let seq_after = engine
+        .replication()
+        .expect("repl")
+        .wal()
+        .expect("wal")
+        .last_seq();
+
+    eprintln!(
+        "STALL496 capture parked={parked} writer={writer_done:?} flush={flush_done:?} seal={seal:?} seq {seq_before}->{seq_after} N=2"
+    );
+    assert!(parked, "seal job never parked");
+    assert_eq!(
+        writer_done.as_deref(),
+        Some("written"),
+        "writer INSERT blocked behind the capture flush's settle/barrier"
+    );
+    assert!(
+        flush_done
+            .as_deref()
+            .is_some_and(|s| s.contains("user request")),
+        "capture flush settle did not honour cancellation promptly: {flush_done:?}"
+    );
+    assert!(seal.is_ok(), "seal did not settle after release: {seal:?}");
+
+    // Retry the same captured Append after release: exact count.
+    crate::sql::keyed::capture_begin();
+    let ts = crate::sql::value::parse_timestamp_ns("2026-01-05 11:00:00").expect("ts");
+    crate::sql::keyed::capture_push(RecordKind::Append {
+        table: "cap".to_string(),
+        date,
+        start_row: physical,
+        columns: vec![
+            ColumnData::Timestamp(vec![ts]),
+            ColumnData::SymbolStr(vec![Some("CCC".to_string())]),
+            ColumnData::Float(vec![3.0]),
+        ],
+    });
+    flush_record_capture(&engine, None).expect("retry flush");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM cap"), 3);
+}
+
+/// #496 bullet 2: replicated `COMPRESS TABLE` must not settle bg
+/// seals under the gate/barrier (Phase A `wait_bg_seals`, Phase B
+/// `settle_compress_targets`), and those settles must honour
+/// cancellation. A seal of the target partition is parked; the
+/// COMPRESS statement waits in Phase A's settle. A writer INSERT
+/// must complete meanwhile, and cancel must abort COMPRESS promptly
+/// before anything is closed/compressed. Pre-fix COMPRESS holds
+/// barrier+repl lock across the non-cancellable settle: the writer
+/// blocks and the cancel is ignored. N = 2 promptness cases.
+#[test]
+fn compress_settle_before_gate_cancellable_496() {
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    {
+        let mut vals = String::new();
+        for i in 1..=400i64 {
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!("('2026-12-11T10:{:02}:{:02}','AAPL',1.0)", (i / 60) % 60, i % 60));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("seed day11");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-12 10:00:00','MSFT',2.0)")
+            .expect("seed day12");
+    }
+    crate::bg_seal::wait_all_settled(&root);
+    crate::bg_vacuum::wait_all_settled(&root);
+    let handle = engine.lookup_table("t").expect("handle");
+    let d11 = crate::types::Date::new(2026, 12, 11).expect("d11");
+    let part = root.join("2026.12.11").join("t");
+
+    crate::bg_seal::set_pause_for_root(1, Some(&part));
+    crate::bg_seal::schedule_handle(Arc::clone(&handle), d11, true).expect("schedule seal");
+    let parked = crate::bg_seal::wait_pause(1, Duration::from_secs(30));
+
+    let token = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let eng_c = Arc::clone(&engine);
+    let tok_c = Arc::clone(&token);
+    let comp = std::thread::spawn(move || {
+        let res = eng_c.execute_with_cancel("COMPRESS TABLE t FOR DATE '2026-12-11'", tok_c);
+        let _ = done_tx.send(match res {
+            Ok(q) => format!("ok:{q:?}"),
+            Err(e) => format!("{e}"),
+        });
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (w_tx, w_rx) = mpsc::channel::<String>();
+    let eng_w = Arc::clone(&engine);
+    let writer = std::thread::spawn(move || {
+        let res = eng_w.execute("INSERT INTO t VALUES ('2026-12-12 11:00:00','MSFT',3.0)");
+        let _ = w_tx.send(match res {
+            Ok(_) => "written".to_string(),
+            Err(e) => format!("err:{e}"),
+        });
+    });
+    let writer_done = w_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    token.cancel();
+    let comp_done = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    crate::bg_seal::release_pause();
+    let _ = comp.join();
+    let _ = writer.join();
+    let seal = crate::bg_seal::wait_seal_result(&part, d11, Duration::from_secs(30));
+    let closed_or_compressed = handle.is_closed(d11) || handle.partition_is_compressed(d11);
+
+    eprintln!(
+        "STALL496 compress parked={parked} writer={writer_done:?} comp={comp_done:?} seal={seal:?} closed={closed_or_compressed} N=2"
+    );
+    assert!(parked, "seal job never parked");
+    assert_eq!(
+        writer_done.as_deref(),
+        Some("written"),
+        "writer INSERT blocked behind COMPRESS's under-gate settle"
+    );
+    assert!(
+        comp_done
+            .as_deref()
+            .is_some_and(|s| s.contains("user request")),
+        "COMPRESS settle did not honour cancellation promptly: {comp_done:?}"
+    );
+    assert!(
+        !closed_or_compressed,
+        "cancelled COMPRESS closed/compressed the target before its settle"
+    );
+    assert!(seal.is_ok(), "seal did not settle after release: {seal:?}");
+
+    let retry = engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        .expect("retry compress");
+    eprintln!("STALL496 compress retry={retry:?}");
+    assert!(handle.partition_is_compressed(d11), "retry must compress");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 402);
+}
+
+/// #496 bullet 3 (auto-seal arm): `seal_entries` waits for bg seals
+/// while the caller holds the pipeline barrier + repl write lock
+/// (manual auto-seal preflight). Park the older partition's seal;
+/// a multi-date INSERT triggers the preflight. A writer INSERT to
+/// another table must complete meanwhile (gate dropped for the
+/// settle), and cancel must abort the INSERT promptly pre-log.
+/// Pre-fix the INSERT holds barrier+lock across the non-cancellable
+/// settle: writer blocked, cancel ignored. N = 2 promptness cases.
+#[test]
+fn autoseal_preflight_settle_releases_gate_496() {
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create t");
+    engine
+        .execute("CREATE TABLE other (ts TIMESTAMP, px DOUBLE)")
+        .expect("create other");
+    {
+        let mut vals = String::new();
+        for i in 1..=100i64 {
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!("({i},'2026-12-10T10:00:00','AAPL',1.0)"));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .expect("seed day10");
+    }
+    crate::bg_seal::wait_all_settled(&root);
+    let handle = engine.lookup_table("t").expect("handle");
+    let d10 = crate::types::Date::new(2026, 12, 10).expect("d10");
+    let part = root.join("2026.12.10").join("t");
+
+    crate::bg_seal::set_pause_for_root(1, Some(&part));
+    crate::bg_seal::schedule_handle(Arc::clone(&handle), d10, true).expect("schedule seal");
+    let parked = crate::bg_seal::wait_pause(1, Duration::from_secs(30));
+
+    let token = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let eng_i = Arc::clone(&engine);
+    let tok_i = Arc::clone(&token);
+    let inserter = std::thread::spawn(move || {
+        let res = eng_i.execute_with_cancel(
+            "INSERT INTO t VALUES (101,'2026-12-11 10:00:00','AAPL',1.0),(102,'2026-12-10 11:00:00','AAPL',1.0)",
+            tok_i,
+        );
+        let _ = done_tx.send(match res {
+            Ok(_) => "inserted".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let (w_tx, w_rx) = mpsc::channel::<String>();
+    let eng_w = Arc::clone(&engine);
+    let writer = std::thread::spawn(move || {
+        let res = eng_w.execute("INSERT INTO other VALUES ('2026-12-10 11:00:00', 1.0)");
+        let _ = w_tx.send(match res {
+            Ok(_) => "written".to_string(),
+            Err(e) => format!("err:{e}"),
+        });
+    });
+    let writer_done = w_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    token.cancel();
+    let ins_done = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    crate::bg_seal::release_pause();
+    let _ = inserter.join();
+    let _ = writer.join();
+    let seal = crate::bg_seal::wait_seal_result(&part, d10, Duration::from_secs(30));
+    let total = count496(&engine, "SELECT count(*) FROM t");
+
+    eprintln!(
+        "STALL496 autoseal parked={parked} writer={writer_done:?} ins={ins_done:?} seal={seal:?} total={total} N=2"
+    );
+    assert!(parked, "seal job never parked");
+    assert_eq!(
+        writer_done.as_deref(),
+        Some("written"),
+        "writer INSERT blocked behind the auto-seal preflight settle under the barrier"
+    );
+    assert!(
+        ins_done
+            .as_deref()
+            .is_some_and(|s| s.contains("user request")),
+        "auto-seal preflight settle did not honour cancellation promptly: {ins_done:?}"
+    );
+    assert!(seal.is_ok(), "seal did not settle after release: {seal:?}");
+    assert_eq!(total, 100, "cancelled INSERT must log nothing");
+
+    engine
+        .execute(
+            "INSERT INTO t VALUES (101,'2026-12-11 10:00:00','AAPL',1.0),(102,'2026-12-10 11:00:00','AAPL',1.0)",
+        )
+        .expect("retry insert");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 102);
+}
+
+/// #496 bullet 4 (INSERT arm): standalone INSERT's whole-statement
+/// commit guard (`append_partitioned` standalone arm) is a plain
+/// `lock()` wait: a statement queued behind a long holder cannot
+/// be cancelled. Holder thread owns the guard; the INSERT must
+/// abort promptly on cancel with no rows appended, then succeed
+/// after release. Pre-fix: blocked until release. N = 1 case.
+#[test]
+fn standalone_insert_commit_guard_cancellable_496() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, px DOUBLE)")
+        .expect("create");
+    let handle = engine.lookup_table("t").expect("handle");
+
+    let (acq_tx, acq_rx) = mpsc::channel::<()>();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let hh = Arc::clone(&handle);
+    let holder = std::thread::spawn(move || {
+        let _held = hh.commit_guard();
+        let _ = acq_tx.send(());
+        let _ = rel_rx.recv();
+    });
+    let acquired = acq_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+
+    let token = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let eng_i = Arc::clone(&engine);
+    let tok_i = Arc::clone(&token);
+    let inserter = std::thread::spawn(move || {
+        let res = eng_i.execute_with_cancel("INSERT INTO t VALUES ('2026-12-10 10:00:00', 1.0)", tok_i);
+        let _ = done_tx.send(match res {
+            Ok(_) => "inserted".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    token.cancel();
+    let ins_done = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    let _ = rel_tx.send(());
+    let _ = inserter.join();
+    let _ = holder.join();
+    let mid = count496(&engine, "SELECT count(*) FROM t");
+
+    eprintln!(
+        "STALL496 insert-guard acquired={acquired} ins={ins_done:?} mid_count={mid} N=1"
+    );
+    assert!(acquired, "holder never acquired the commit guard");
+    assert!(
+        ins_done
+            .as_deref()
+            .is_some_and(|s| s.contains("user request")),
+        "standalone INSERT commit-guard wait did not honour cancellation promptly: {ins_done:?}"
+    );
+    assert_eq!(mid, 0, "cancelled INSERT must append nothing");
+
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-10 10:00:00', 1.0)")
+        .expect("retry insert");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 1);
+}
+
+/// #496 bullet 4+3 (explicit SEAL, standalone): `execute_seal`
+/// waits on the plain commit guard while scheduling and then on
+/// `wait_bg_seals` without a cancel check. Case 1: holder owns the
+/// commit guard; SEAL must abort promptly on cancel. Case 2: the
+/// seal build itself is parked; SEAL must abort promptly on cancel
+/// during its completion wait. Both then succeed after release.
+/// Pre-fix: both waits block until release. N = 2 cases.
+#[test]
+fn standalone_seal_waits_cancellable_496() {
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-10 10:00:00','AAPL',1.0),('2026-12-10 11:00:00','MSFT',2.0)")
+        .expect("seed");
+    crate::bg_seal::wait_all_settled(&root);
+    let handle = engine.lookup_table("t").expect("handle");
+    let d10 = crate::types::Date::new(2026, 12, 10).expect("d10");
+    let part = root.join("2026.12.10").join("t");
+
+    // Case 1: commit-guard wait while scheduling.
+    let (acq_tx, acq_rx) = mpsc::channel::<()>();
+    let (rel_tx, rel_rx) = mpsc::channel::<()>();
+    let hh = Arc::clone(&handle);
+    let holder = std::thread::spawn(move || {
+        let _held = hh.commit_guard();
+        let _ = acq_tx.send(());
+        let _ = rel_rx.recv();
+    });
+    let acquired = acq_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    let token1 = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done1_tx, done1_rx) = mpsc::channel::<String>();
+    let eng1 = Arc::clone(&engine);
+    let tok1 = Arc::clone(&token1);
+    let sealer1 = std::thread::spawn(move || {
+        let res = eng1.execute_with_cancel("SEAL TABLE t FOR DATE '2026-12-10'", tok1);
+        let _ = done1_tx.send(match res {
+            Ok(_) => "sealed".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    token1.cancel();
+    let case1 = done1_rx.recv_timeout(Duration::from_secs(5)).ok();
+    let _ = rel_tx.send(());
+    let _ = sealer1.join();
+    let _ = holder.join();
+
+    // Case 2: completion wait behind a parked build.
+    crate::bg_seal::set_pause_for_root(1, Some(&part));
+    let token2 = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done2_tx, done2_rx) = mpsc::channel::<String>();
+    let eng2 = Arc::clone(&engine);
+    let tok2 = Arc::clone(&token2);
+    let sealer2 = std::thread::spawn(move || {
+        let res = eng2.execute_with_cancel("SEAL TABLE t FOR DATE '2026-12-10'", tok2);
+        let _ = done2_tx.send(match res {
+            Ok(_) => "sealed".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    let parked = crate::bg_seal::wait_pause(1, Duration::from_secs(30));
+    std::thread::sleep(Duration::from_millis(200));
+    token2.cancel();
+    let case2 = done2_rx.recv_timeout(Duration::from_secs(5)).ok();
+    crate::bg_seal::release_pause();
+    let _ = sealer2.join();
+    let seal = crate::bg_seal::wait_seal_result(&part, d10, Duration::from_secs(30));
+
+    eprintln!(
+        "STALL496 seal acquired={acquired} case1={case1:?} parked={parked} case2={case2:?} seal={seal:?} N=2"
+    );
+    assert!(acquired, "holder never acquired the commit guard");
+    assert!(
+        case1
+            .as_deref()
+            .is_some_and(|s| s.contains("user request")),
+        "SEAL scheduling commit-guard wait did not honour cancellation promptly: {case1:?}"
+    );
+    assert!(parked, "seal job never parked");
+    assert!(
+        case2
+            .as_deref()
+            .is_some_and(|s| s.contains("user request")),
+        "SEAL completion wait did not honour cancellation promptly: {case2:?}"
+    );
+    assert!(seal.is_ok(), "seal did not settle after release: {seal:?}");
+
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-10'")
+        .expect("retry seal");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 2);
+}
+
+/// #496 bullet 3 (explicit SEAL, replicated arm): `repl_seal`'s
+/// gate-free capture settle (`settle_layout_partitions`) is
+/// non-cancellable: a prior seal parked pre-build blocks the
+/// statement past its cancel. Writers are not held here (that arm
+/// was fixed by #404 F2); cancellation is the defect. Post-fix the
+/// settle honours the token and aborts pre-log; after release the
+/// same SEAL succeeds. Pre-fix: blocked until release. N = 1 case.
+#[test]
+fn repl_seal_capture_settle_cancellable_496() {
+    use std::sync::mpsc;
+    let _serial = crate::bg_seal::serial366_lock();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-10 10:00:00','AAPL',1.0),('2026-12-10 11:00:00','MSFT',2.0)")
+        .expect("seed");
+    crate::bg_seal::wait_all_settled(&root);
+    let handle = engine.lookup_table("t").expect("handle");
+    let d10 = crate::types::Date::new(2026, 12, 10).expect("d10");
+    let part = root.join("2026.12.10").join("t");
+
+    crate::bg_seal::set_pause_for_root(1, Some(&part));
+    crate::bg_seal::schedule_handle(Arc::clone(&handle), d10, true).expect("schedule seal");
+    let parked = crate::bg_seal::wait_pause(1, Duration::from_secs(30));
+
+    let token = Arc::new(crate::sql::cancel::CancelToken::new());
+    let (done_tx, done_rx) = mpsc::channel::<String>();
+    let eng_s = Arc::clone(&engine);
+    let tok_s = Arc::clone(&token);
+    let sealer = std::thread::spawn(move || {
+        let res = eng_s.execute_with_cancel("SEAL TABLE t FOR DATE '2026-12-10'", tok_s);
+        let _ = done_tx.send(match res {
+            Ok(_) => "sealed".to_string(),
+            Err(e) => format!("{e}"),
+        });
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    token.cancel();
+    let case = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+
+    crate::bg_seal::release_pause();
+    let _ = sealer.join();
+    let seal = crate::bg_seal::wait_seal_result(&part, d10, Duration::from_secs(30));
+
+    eprintln!(
+        "STALL496 repl-seal parked={parked} case={case:?} seal={seal:?} N=1"
+    );
+    assert!(parked, "seal job never parked");
+    assert!(
+        case.as_deref().is_some_and(|s| s.contains("user request")),
+        "repl SEAL capture settle did not honour cancellation promptly: {case:?}"
+    );
+    assert!(seal.is_ok(), "seal did not settle after release: {seal:?}");
+
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-10'")
+        .expect("retry seal");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 2);
+}

@@ -713,3 +713,877 @@ fn update_replay_after_baking_publish_and_floor_rewind_474() {
          N=3 (vacuum, sealed-vacuum, compress)"
     );
 }
+
+/// The persisted floors exactly as durable on disk right now — the
+/// frontier a power loss leaves when no later persist survives.
+fn persisted_floors(state: &ReplState) -> (u64, u64, u64) {
+    (
+        state.persisted_applied_seq(),
+        state.persisted_synced_seq(),
+        state.persisted_seal_synced_seq(),
+    )
+}
+
+fn seed_clustered_400(engine: &Engine) {
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG, rid LONG) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create clustered");
+    for chunk in 0..4 {
+        let mut vals = String::new();
+        for rid in chunk * 100..(chunk + 1) * 100 {
+            let d = if rid < 100 {
+                "2026-12-10"
+            } else {
+                "2026-12-11"
+            };
+            if !vals.is_empty() {
+                vals.push(',');
+            }
+            vals.push_str(&format!(
+                "('{d} 00:00:00','{}',{rid}.0,{rid},{rid})",
+                "ABCD".chars().nth(rid % 4).unwrap()
+            ));
+        }
+        engine
+            .execute(&format!("INSERT INTO t VALUES {vals}"))
+            .unwrap_or_else(|e| panic!("insert chunk {chunk}: {e}"));
+    }
+}
+
+/// Does the WAL hold a record whose debug rendering names `needle`?
+/// (Used to prove the TxDmlCommit case really logs that shape.)
+fn wal_has_kind(state: &ReplState, needle: &str) -> bool {
+    let Some(wal) = state.wal() else { return false };
+    let (first, last) = (wal.first_seq(), wal.last_seq());
+    (first..=last).any(|seq| {
+        wal.read_at(seq)
+            .ok()
+            .flatten()
+            .is_some_and(|r| format!("{:?}", r.kind).contains(needle))
+    })
+}
+
+/// Run the publish statement on its own thread and park the
+/// publish worker at pause(1) — in round 4 that point is AFTER
+/// the worker's own certification persist and BEFORE its build
+/// (`bg_seal`/`bg_vacuum` loop-top certify, then pause(1)).
+/// Assert the root ordering (#483/#484) at that exact frontier:
+/// the persisted synced floor has already advanced to certify
+/// every record applied before this statement (the records the
+/// publish bakes), while `CURRENT` has NOT flipped yet — so a
+/// power loss at the park leaves floors covering the baked
+/// records beside the pre-publish generation, never the reverse
+/// mixture that refused boot. Pre-fix (rounds 1-3) the flip could
+/// land inside the apply-thread checkpoint window (guard released
+/// before the fsync loop; compress never took it; a plain seal
+/// never checkpointed at all). Returns after the statement
+/// completes and the flip has landed.
+#[cfg(feature = "fault-inject")]
+fn publish_must_wait_for_barrier(
+    engine: &Arc<Engine>,
+    state: &ReplState,
+    root: &Path,
+    stmt: &str,
+    label: &str,
+) {
+    let part_root = root.join("2026.12.11/t");
+    let current_path = part_root.join("CURRENT");
+    let before = std::fs::read_to_string(&current_path).ok();
+    // Frontier: every record applied before this statement is one
+    // the publish may bake; certification must cover all of them.
+    let frontier = state.applied_seq();
+    let is_vacuum = stmt.starts_with("VACUUM");
+    if is_vacuum {
+        esuyo_tsdb::bg_vacuum::set_pause_for_root(1, Some(&part_root));
+    } else {
+        esuyo_tsdb::bg_seal::set_pause_for_root(1, Some(&part_root));
+    }
+    let eng = Arc::clone(engine);
+    let stmt_owned = stmt.to_string();
+    let handle = std::thread::spawn(move || eng.execute(&stmt_owned));
+    let parked = if is_vacuum {
+        esuyo_tsdb::bg_vacuum::wait_pause(1, std::time::Duration::from_secs(60))
+    } else {
+        esuyo_tsdb::bg_seal::wait_pause(1, std::time::Duration::from_secs(60))
+    };
+    assert!(
+        parked,
+        "{label}: publish worker never parked after its certification"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&current_path).ok(),
+        before,
+        "{label}: CURRENT flipped before the build even started"
+    );
+    let floors = persisted_floors(state);
+    assert!(
+        floors.1 >= frontier,
+        "{label}: persisted synced {} below frontier {} while the worker sits \
+         between certification persist and flip (a power loss here must leave \
+         floors covering the baked records)",
+        floors.1,
+        frontier
+    );
+    if is_vacuum {
+        esuyo_tsdb::bg_vacuum::release_pause();
+    } else {
+        esuyo_tsdb::bg_seal::release_pause();
+    }
+    let res = handle.join().expect("publish thread panicked");
+    res.unwrap_or_else(|e| panic!("{label} publish statement: {e:?}"));
+    // The flip lands once the worker builds and publishes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline {
+        if std::fs::read_to_string(&current_path).ok() != before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("{label}: publish never flipped CURRENT after release");
+}
+
+/// #483/#484: a publish that bakes DELETE / TxDmlCommit /
+/// overlapping UPDATEs, or a plain seal that permutes rows, must
+/// not become durable before the certification of the records it
+/// bakes. Frontier evidence per case: the persisted floors
+/// captured just before the publish statement still sit below the
+/// baked records (no persist advanced them — the barrier
+/// checkpoint at the publish record is the first one that can),
+/// so a flip landing inside the checkpoint window leaves exactly
+/// the refused-boot mixture. Round 4 root ordering: the publish
+/// worker certifies itself (whole-tree sync + floor persist,
+/// capped below its own pending record) BEFORE its build/flip on
+/// the same thread, and synchronous closes pre-certify in apply.
+/// Each case parks the worker between its certification persist
+/// and its flip, asserts the persisted synced floor already
+/// covers the frontier while `CURRENT` is unchanged, releases,
+/// and reopens exact off the real frontier.
+/// The bg worker pause hooks are process-global (one scoped root
+/// slot per worker module): the two #483 pause-using tests in this
+/// binary must not arm them concurrently.
+#[cfg(feature = "fault-inject")]
+static PAUSE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(feature = "fault-inject")]
+fn pause_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    PAUSE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn baked_publish_waits_for_barrier_certification_483() {
+    let _pause_guard = pause_test_lock();
+    // Case 1: vacuum-baked DELETE (chunked delete marker).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("DELETE FROM t WHERE rid = 250")
+            .expect("delete");
+        let floors = persisted_floors(&state);
+        let applied_now = state.applied_seq();
+        assert!(
+            floors.1 < applied_now,
+            "frontier evidence: persisted synced {} still below applied {} before the vacuum — the barrier checkpoint is the first persist that can certify the appends+delete",
+            floors.1, applied_now
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &state,
+            &root,
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            "vacuum-DELETE",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 399, "one row deleted+baked: {want:?}");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after vacuum-baked DELETE must be exact"
+        );
+        drop(engine);
+    }
+
+    // Case 2: vacuum-baked TxDmlCommit (explicit tx: delete+update).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let pre_tx_seq = state.applied_seq();
+        // A TxDmlCommit is logged by the pgwire explicit-tx path
+        // (`explicit_tx_begin` is pub(crate); plain `BEGIN` is not
+        // an engine.execute statement). Forge the identical record
+        // shape and drive it through the production WAL append +
+        // apply path a follower/restart uses: delete rid=250
+        // (physical pos 150 in the 2026-12-11 partition, inserted
+        // in order) and update px=999 at rid=251 (pos 151), under
+        // the unsealed 0/0 layout.
+        {
+            use esuyo_tsdb::repl::record::{
+                TxDmlCommit, TxDmlDeletePartition, TxDmlTableCommit, UpdateColumnPatch,
+                UpdatePartitionCommit,
+            };
+            use esuyo_tsdb::{ColumnData, Date, RecordKind};
+            let date = Date::new(2026, 12, 11).expect("date");
+            // Unsealed 0/0 layout sentinel (type inferred from the
+            // record fields; LayoutDesc is not re-exported).
+            let layout = Default::default();
+            let mut bitmap = vec![0u8; 38];
+            bitmap[150 / 8] |= 1u8 << (150 % 8);
+            let kind = RecordKind::TxDmlCommit(TxDmlCommit {
+                txid: 483_001,
+                now_ns: 0,
+                tables: vec![TxDmlTableCommit {
+                    table: "t".to_string(),
+                    schema_version: 1,
+                    deletes: vec![TxDmlDeletePartition {
+                        date,
+                        layout,
+                        snapshot_end: 300,
+                        deleted_count: 1,
+                        bitmap,
+                    }],
+                    updates: vec![UpdatePartitionCommit {
+                        date,
+                        layout,
+                        snapshot_end: 300,
+                        patches: vec![UpdateColumnPatch {
+                            column: "px".to_string(),
+                            positions: vec![151],
+                            values: ColumnData::Float(vec![999.0]),
+                        }],
+                    }],
+                    inserts: vec![],
+                }],
+            });
+            let wal = state.wal().expect("wal attached");
+            let rec = wal.append(kind, 1).expect("append TxDmlCommit");
+            engine.apply_log_record(&rec).expect("apply TxDmlCommit");
+        }
+        assert!(
+            wal_has_kind(&state, "TxDmlCommit"),
+            "case 2 must log a TxDmlCommit record (WAL kinds checked)"
+        );
+        let floors = persisted_floors(&state);
+        assert!(
+            floors.0 <= pre_tx_seq,
+            "frontier evidence: persisted applied {} at/below pre-tx seq {} at publish time",
+            floors.0,
+            pre_tx_seq
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &state,
+            &root,
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            "vacuum-TxDmlCommit",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 399, "tx delete baked: {want:?}");
+        assert!(
+            want.iter().any(|r| r.contains("999")),
+            "tx update baked into the vacuumed body: {want:?}"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after vacuum-baked TxDmlCommit must be exact"
+        );
+        drop(engine);
+    }
+
+    // Case 3: plain SEAL of an unsealed partition permutes rows.
+    // No overlays exist, so the pre-fix barrier predicate (overlay
+    // risk only) never checkpoints; the flip lands permuted while
+    // the persisted floors still sit below the appends.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let floors = persisted_floors(&state);
+        let pre_seal_seq = state.applied_seq();
+        assert!(
+            floors.1 < pre_seal_seq,
+            "frontier evidence: persisted synced {} below the appends (applied {}) before the seal — no checkpoint ever advanced it",
+            floors.1, pre_seal_seq
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &state,
+            &root,
+            "SEAL TABLE t FOR DATE '2026-12-11'",
+            "plain-seal",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "sealed rows: {want:?}");
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after plain-seal permutation must be exact"
+        );
+        drop(engine);
+    }
+
+    // Case 4: overlapping UPDATEs of the same row baked by one
+    // vacuum. The #474 replay proof can only accept the LAST
+    // update (the first's values are overwritten in the live
+    // body), so a below-floor replay fences on the first — the
+    // ordering fix must certify both before the flip instead.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let pre_update_seq = state.applied_seq();
+        engine
+            .execute("UPDATE t SET px = 111.0 WHERE rid = 250")
+            .expect("update 1");
+        engine
+            .execute("UPDATE t SET px = 222.0, qty = 7 WHERE rid = 250")
+            .expect("update 2 overlapping");
+        let floors = persisted_floors(&state);
+        assert!(
+            floors.0 <= pre_update_seq,
+            "frontier evidence: persisted applied {} at/below pre-update seq {} at publish time",
+            floors.0,
+            pre_update_seq
+        );
+        publish_must_wait_for_barrier(
+            &engine,
+            &state,
+            &root,
+            "VACUUM TABLE t FOR DATE '2026-12-11'",
+            "vacuum-overlapping-UPDATEs",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "rows after overlapping updates: {want:?}");
+        assert!(
+            want.iter().any(|r| r.contains("222")),
+            "last overlapping update is the baked value: {want:?}"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "reopen after overlapping UPDATEs baked by one vacuum must be exact (last value wins)"
+        );
+        drop(engine);
+    }
+
+    eprintln!(
+        "baked_publish_waits_for_barrier_483 cases examined: \
+         N=4 (vacuum-DELETE, vacuum-TxDmlCommit, plain-seal-permute, overlapping-UPDATEs)"
+    );
+}
+
+/// `CURRENT` contents for one partition (None before the first flip).
+fn current_of(root: &Path, date: &str) -> Option<String> {
+    std::fs::read_to_string(root.join(date).join("t").join("CURRENT")).ok()
+}
+
+/// Assert `CURRENT` does not change for `secs` (the window in which
+/// a wrongly-released background publish would flip: its build of
+/// this small partition finishes well inside it).
+fn assert_current_unchanged_for(root: &Path, date: &str, before: &Option<String>, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        assert_eq!(
+            &current_of(root, date),
+            before,
+            "{label}: CURRENT flipped while the barrier checkpoint was failing \
+             (baked generation beside lagging floors)"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn assert_current_changed_within(root: &Path, date: &str, before: &Option<String>, label: &str) {
+    assert_current_changed_within_secs(root, date, before, label, 15);
+}
+
+fn assert_current_changed_within_secs(
+    root: &Path,
+    date: &str,
+    before: &Option<String>,
+    label: &str,
+    secs: u64,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if &current_of(root, date) != before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("{label}: publish never flipped CURRENT on retry after the fault cleared");
+}
+
+/// #483/#484 round 4 (advisor design; supersedes the round-3 held
+/// publishes): a failed barrier certification must NOT cancel the
+/// publish the record scheduled, must NOT return an apply error,
+/// and must NOT hold anything invisibly. The publish worker
+/// certifies itself just before its flip; a certification failure
+/// takes the ordinary publish-failure path (inline retry, requeue,
+/// #404 ceiling) and LATCHES the partition visibly until restart:
+/// the statement surfaces the error, `CURRENT` does not flip while
+/// the fault lasts NOR after it clears (latched), later records
+/// for the partition are refused, and a restart replays the record
+/// exactly (round-2 B1 shape). Synchronous closes pre-certify in
+/// apply: on failure the entry is latched and skipped (no apply
+/// error, no wait under the repl write lock) and lands on restart
+/// replay. The fault is root-scoped so it also reaches worker
+/// threads.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn barrier_certify_failure_latches_publish_483_r4() {
+    let _pause_guard = pause_test_lock();
+    let wal_seq = |state: &ReplState| state.wal().expect("wal").last_seq();
+
+    // Run a statement on a thread and require a prompt outcome
+    // (the round-3 backup/statement hang must not come back).
+    fn run_prompt<F>(label: &str, f: F) -> std::result::Result<esuyo_tsdb::QueryResult, String>
+    where
+        F: FnOnce() -> esuyo_tsdb::Result<esuyo_tsdb::QueryResult> + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(r) => r.map_err(|e| format!("{e}")),
+            Err(e) => panic!("{label}: statement did not return promptly: {e}"),
+        }
+    }
+
+    eprintln!("r4 case 1: vacuum-DELETE (B1 shape) start");
+    // Case 1: vacuum-DELETE — statement Err, latch, B1 restart.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("DELETE FROM t WHERE rid = 250")
+            .expect("delete");
+        let floors_before = persisted_floors(&state);
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = run_prompt("vacuum-DELETE", {
+            let e = Arc::clone(&engine);
+            move || e.execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+        });
+        assert!(
+            res.is_err(),
+            "vacuum-DELETE: certification failure must surface as a statement error: {res:?}"
+        );
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-DELETE latched",
+        );
+        // Inserts on other (existing) partitions continue while
+        // latched (the root-scoped fault fails dir syncs, so a
+        // new-partition insert would trip it too; the external
+        // shim targets certification files only).
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-10 12:00:00','E',1.0,901,901)")
+            .expect("vacuum-DELETE: insert on another partition continues while latched");
+        // Later records for the latched partition are refused
+        // before they are logged (the #404 latch contract).
+        let seq_before = wal_seq(&state);
+        let refused = engine.execute("VACUUM TABLE t FOR DATE '2026-12-11'");
+        assert!(
+            refused.is_err(),
+            "vacuum-DELETE: later VACUUM on latched partition must be refused: {refused:?}"
+        );
+        assert_eq!(
+            wal_seq(&state),
+            seq_before,
+            "vacuum-DELETE: refused VACUUM must not be logged"
+        );
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        // Latched means latched: clearing the fault does NOT let
+        // the publish land in this process (restart replays it).
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-DELETE still latched after fault clears",
+        );
+        // Restart: latch forgotten, replay redoes the record.
+        drop(state);
+        drop(engine);
+        let (engine, state) = open_wal(&root);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-DELETE replay publish after restart",
+        );
+        // A later SEAL publish (the B1 trigger shape) then reopens exact.
+        engine
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("vacuum-DELETE: seal after replay publish completes");
+        let floors_after = persisted_floors(&state);
+        assert!(
+            floors_after.0 >= floors_before.0 && floors_after.1 >= floors_before.1,
+            "vacuum-DELETE: floors must not regress ({floors_before:?} -> {floors_after:?})"
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "399 survivors + 1 inserted: {want:?}");
+        assert!(
+            !want
+                .iter()
+                .any(|r| r.contains(",250") || r.ends_with("250")),
+            "deleted rid 250 stays deleted: {want:?}"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(
+            rows_of(&engine, "t"),
+            want,
+            "vacuum-DELETE: reopen exact (B1)"
+        );
+        drop(engine);
+    }
+
+    eprintln!("r4 case 2: vacuum-UPDATE start");
+    // Case 2: vacuum-UPDATE.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("UPDATE t SET px = 999.0 WHERE rid = 250")
+            .expect("update");
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = run_prompt("vacuum-UPDATE", {
+            let e = Arc::clone(&engine);
+            move || e.execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+        });
+        assert!(
+            res.is_err(),
+            "vacuum-UPDATE: certification failure must surface: {res:?}"
+        );
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-UPDATE latched",
+        );
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-UPDATE still latched after fault clears",
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "vacuum-UPDATE replay publish after restart",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "{want:?}");
+        assert!(
+            want.iter().any(|r| r.contains("999")),
+            "update baked by replay publish: {want:?}"
+        );
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(rows_of(&engine, "t"), want, "vacuum-UPDATE: reopen exact");
+        drop(engine);
+    }
+
+    eprintln!("r4 case 3: plain-seal start");
+    // Case 3: plain seal (no overlays; seal permutes).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = run_prompt("plain-seal", {
+            let e = Arc::clone(&engine);
+            move || e.execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        });
+        assert!(
+            res.is_err(),
+            "plain-seal: certification failure must surface: {res:?}"
+        );
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "plain-seal latched");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "plain-seal still latched after fault clears",
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "plain-seal replay publish after restart",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "{want:?}");
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(rows_of(&engine, "t"), want, "plain-seal: reopen exact");
+        drop(engine);
+    }
+
+    eprintln!("r4 case 4: compress start");
+    // Case 4: compress. The logged close phase pre-certifies in
+    // apply: on failure the close entry is latched+skipped (apply
+    // Ok, no `.closed`); the bg compress worker's own certification
+    // fails and latches. The statement surfaces the error promptly
+    // (never hangs). Restart replay lands both.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-12 12:00:00','E',1.0,1,901)")
+            .expect("newer-date row");
+        let current_before = current_of(&root, "2026.12.11");
+        let closed_path = root.join("2026.12.11/t/.closed");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = run_prompt("compress", {
+            let e = Arc::clone(&engine);
+            move || e.execute("COMPRESS TABLE t FOR DATE '2026-12-11'")
+        });
+        assert!(
+            res.is_err(),
+            "compress: certification failure must surface promptly: {res:?}"
+        );
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "compress latched");
+        assert!(
+            !closed_path.exists(),
+            "compress: .closed must not land while the close entry is latched+skipped"
+        );
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "compress still latched after fault clears",
+        );
+        assert!(
+            !closed_path.exists(),
+            "compress: .closed stays absent while latched"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        // Generous window: restart replay redoes close+compress
+        // behind the rebuilt workers; under parallel-suite load
+        // the chain needs longer than the plain cases.
+        assert_current_changed_within_secs(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "compress replay publish after restart",
+            90,
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 401, "400 + 1 inserted: {want:?}");
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(rows_of(&engine, "t"), want, "compress: reopen exact");
+        drop(engine);
+    }
+
+    eprintln!("r4 case 5: sync-close start");
+    // Case 5: synchronous close. The pre-apply certification fails:
+    // the entry is latched and skipped — the statement returns
+    // promptly (Ok: the record applied exactly as logged), no
+    // `.closed` lands, and restart replay lands the close.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let date = esuyo_tsdb::Date::new(2026, 12, 11).expect("date");
+        let closed_path = root.join("2026.12.11/t/.closed");
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = run_prompt_close(&engine, "t", date);
+        assert!(
+            res.is_ok(),
+            "sync-close: latched+skipped close must not be an apply error: {res:?}"
+        );
+        assert!(
+            !closed_path.exists(),
+            "sync-close: .closed must not land while the close is latched+skipped"
+        );
+        assert_current_unchanged_for(&root, "2026.12.11", &current_before, "sync-close latched");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        assert!(
+            !closed_path.exists(),
+            "sync-close: .closed stays absent while latched"
+        );
+        drop(state);
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert!(
+            closed_path.exists(),
+            "sync-close: .closed lands on restart replay"
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "{want:?}");
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(rows_of(&engine, "t"), want, "sync-close: reopen exact");
+        drop(engine);
+    }
+
+    eprintln!("r4 case 6: drop-while-latched start");
+    // Case 6: engine dropped while a publish is latched
+    // (in-process twin of kill -9; the external repro kills a real
+    // server). After reopen the replay publish lands exact.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        engine
+            .execute("DELETE FROM t WHERE rid = 250")
+            .expect("delete");
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, true);
+        let res = run_prompt("kill-while-latched", {
+            let e = Arc::clone(&engine);
+            move || e.execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+        });
+        assert!(
+            res.is_err(),
+            "kill-while-latched: certification failure must surface: {res:?}"
+        );
+        assert_current_unchanged_for(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "kill-while-latched latched",
+        );
+        drop(state);
+        drop(engine);
+        esuyo_tsdb::set_sync_dir_fault_for_root(&root, false);
+        let (engine, _state) = open_wal(&root);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "kill-while-latched replay publish after restart",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 399, "399 survivors: {want:?}");
+        drop(engine);
+    }
+
+    eprintln!("r4 case 7: certify-then-drop (stale manifest) start");
+    // Case 7 (advisor check (a), empirical): the seal worker
+    // certifies (persisting synced/seal floors capped below its
+    // own pending record — no manifest advance past the record),
+    // then parks before the build. The engine is dropped there
+    // (kill between certification and flip); the restart must be
+    // safe with the stale manifest: manifest proof requires
+    // lsn >= applied floor, below it the fold/replay path governs
+    // and the seal record replays from the seal floor.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        seed_clustered_400(&engine);
+        let part_root = root.join("2026.12.11/t");
+        let current_before = current_of(&root, "2026.12.11");
+        esuyo_tsdb::bg_seal::set_pause_for_root(1, Some(&part_root));
+        let engine2 = Arc::clone(&engine);
+        let stmt =
+            std::thread::spawn(move || engine2.execute("SEAL TABLE t FOR DATE '2026-12-11'"));
+        assert!(
+            esuyo_tsdb::bg_seal::wait_pause(1, std::time::Duration::from_secs(30)),
+            "seal worker never parked after certification"
+        );
+        assert_eq!(
+            &current_of(&root, "2026.12.11"),
+            &current_before,
+            "stale-manifest: CURRENT must not flip before the build"
+        );
+        drop(state);
+        drop(engine);
+        esuyo_tsdb::bg_seal::release_pause();
+        let _ = stmt.join();
+        let (engine, _state) = open_wal(&root);
+        assert_current_changed_within(
+            &root,
+            "2026.12.11",
+            &current_before,
+            "stale-manifest replay publish after restart",
+        );
+        let want = rows_of(&engine, "t");
+        assert_eq!(want.len(), 400, "{want:?}");
+        drop(engine);
+        let (engine, _state) = open_wal(&root);
+        assert_eq!(rows_of(&engine, "t"), want, "stale-manifest: reopen exact");
+        drop(engine);
+    }
+
+    eprintln!(
+        "barrier_certify_failure_latches_publish_483_r4 cases examined: \
+         N=7 (vacuum-DELETE+B1, vacuum-UPDATE, plain-seal, compress, sync-close, \
+         drop-while-latched, certify-then-drop stale-manifest)"
+    );
+}
+
+/// Prompt-returning synchronous close on a thread (round-4
+/// sync-close must never wait under the repl write lock).
+#[cfg(feature = "fault-inject")]
+fn run_prompt_close(
+    engine: &Arc<Engine>,
+    table: &str,
+    date: esuyo_tsdb::Date,
+) -> std::result::Result<(), String> {
+    let engine = Arc::clone(engine);
+    let table = table.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(engine.close_partition(&table, date));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(r) => r.map_err(|e| format!("{e}")),
+        Err(e) => panic!("sync-close: close did not return promptly: {e}"),
+    }
+}

@@ -208,9 +208,10 @@ impl crate::Engine {
         // removes rows, so replay of earlier appends into the sealed
         // tree would false-diverge. Checkpoint after apply if one did.
         let vacuum_watch = self.vacuum_watch(&record.kind);
-        // Pre-apply publish-risk snapshot for the certification
-        // barrier below (#476, see `publish_barrier`).
-        let publish_barrier = self.publish_barrier(&record.kind);
+        // #483/#484 round 4: no apply-time publish barrier — the
+        // publish worker certifies itself just before its flip
+        // (`bg_seal::certify_before_publish`), so apply never holds
+        // `seal_publish_guard` across a checkpoint for a bg publish.
         // Background-seal determinism barrier. A `SealPartition`
         // record at an earlier log position only SCHEDULED a build on
         // this node; the publish (generation flip, and tombstone
@@ -300,6 +301,82 @@ impl crate::Engine {
             // was checked before it was logged.
             if !leader_write {
                 crate::bg_latch::refuse_record(root, &record.kind, record.seq)?;
+            }
+        }
+        // #483/#484 root ordering: certification must be durable
+        // BEFORE any publish that bakes pre-publish DELETE/UPDATE
+        // records can become durable. Round 4: background publishes
+        // certify in their worker just before the flip (see
+        // `bg_seal::certify_before_publish`) — apply holds no guard
+        // and runs no barrier checkpoint for them. A synchronous
+        // close instead certifies BEFORE the apply (the inline seal
+        // flips inside the apply and takes the guard itself).
+        // EVERY synchronous close pre-certifies, not only
+        // barrier-predicate ones — a sealed-clean partition's close
+        // rewrites nothing, but its inline marker/dir syncs would
+        // still surface a certification-class fsync failure as an
+        // apply error.
+        // #483/#484 round 4 sync-close failure: latch each
+        // ClosePartition entry (Worker::Seal) and SKIP the entry
+        // (see the ClosePartition arm: `bg_latch::holds_seq`) —
+        // no wait under the repl write lock, no apply error. The
+        // record stays applied; the close lands on restart replay
+        // (the latch is forgotten at reopen). The divergence
+        // window until restart is the accepted #404 latch semantics.
+        let sync_publish = record_has_sync_publish(&record.kind);
+        if sync_publish {
+            if let Err(e) = self.checkpoint_applied() {
+                match e {
+                    Error::Io(io) => {
+                        if let Some(root) = self.root() {
+                            fn collect_closes(kind: &RecordKind, out: &mut Vec<(String, Date)>) {
+                                match kind {
+                                    RecordKind::ClosePartition { table, date } => {
+                                        out.push((table.clone(), *date))
+                                    }
+                                    RecordKind::Batch { entries } => {
+                                        for entry in entries {
+                                            collect_closes(entry, out);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let mut closes: Vec<(String, Date)> = Vec::new();
+                            collect_closes(&record.kind, &mut closes);
+                            let err = (
+                                io.kind(),
+                                format!(
+                                    "barrier certification failed before synchronous close \
+                                     (record seq {}): {io}",
+                                    record.seq
+                                ),
+                            );
+                            for (table, date) in &closes {
+                                let part_root = self
+                                    .lookup_table(table)
+                                    .ok()
+                                    .and_then(|h| h.disk_table_clone())
+                                    .and_then(|t| t.partition_path_bg(*date).ok())
+                                    .unwrap_or_else(|| root.to_path_buf());
+                                crate::bg_latch::latch(
+                                    crate::bg_latch::Worker::Seal,
+                                    root.to_path_buf(),
+                                    &part_root,
+                                    *date,
+                                    record.seq,
+                                    &err,
+                                );
+                            }
+                            if closes.is_empty() {
+                                return Err(Error::Io(io));
+                            }
+                        } else {
+                            return Err(Error::Io(io));
+                        }
+                    }
+                    other => return Err(other),
+                }
             }
         }
         // One statement, one log record: entries apply in order
@@ -581,9 +658,8 @@ impl crate::Engine {
         // so filtering seals stay covered exactly as before, and
         // the checkpoint moves off the DELETE statement itself.
         // Explicit Vacuum/Compress records and seals carrying live
-        // UPDATE overlays take the same barrier at their own apply
-        // (`publish_barrier`, #476) — scoped to overlay-carrying
-        // publishes only, so plain DELETE/UPDATE stay deferred.
+        // UPDATE overlays are certified by their publish worker just
+        // before the flip (round 4), not at apply.
         // (2) *Chunked-delete staging anchors*: released below
         // without the checkpoint (their overlays are already
         // strict-published; `blocked_before` unpins in memory and
@@ -598,16 +674,12 @@ impl crate::Engine {
         let vacuumed = vacuum_watch
             .iter()
             .any(|(handle, date)| !auto_seal_vacuum_risk(handle, *date));
-        // A `VacuumPartition` record checkpoints at apply time only
-        // when its publish would materialize live overlays
-        // (`publish_barrier`, #476): its bg publish checkpoints after
-        // the flip is durable (`bg_seal::checkpoint_after_vacuum`,
-        // DELETE §9.5), but a kill in that window used to leave
-        // `synced_seq` below the pre-vacuum appends, so restart
-        // replay re-landed them into the rewritten body and refused
-        // boot. The barrier checkpoint is capped just under the
-        // pending publish seq, certifying exactly those appends.
-        // Overlay-free vacuums keep the deferred path.
+        // #483/#484 round 4: a `VacuumPartition` record no longer
+        // checkpoints at apply time for its publish barrier — the
+        // vacuum worker certifies just before its flip, capped
+        // below its own pending seq, certifying exactly the
+        // pre-vacuum appends (the round-1..3 barrier's job, on the
+        // publishing thread instead of the apply thread).
         let is_vacuum_record = matches!(&record.kind, RecordKind::VacuumPartition { .. });
         // Table-name removal keeps its synchronous checkpoint: the
         // name may be reused immediately, and earlier records must
@@ -615,16 +687,21 @@ impl crate::Engine {
         // Pure-insert TxDmlCommits never checkpointed here either —
         // the WAL owns their durability and the throttled detached
         // checkpoint bounds the replay tail (#209).
-        let need_checkpoint = publish_barrier
-            || (!is_vacuum_record && (removes_a_table_name(&record.kind) || vacuumed));
-        if need_checkpoint {
-            self.checkpoint_applied()?;
-        }
+        let need_checkpoint = !is_vacuum_record && (removes_a_table_name(&record.kind) || vacuumed);
+        // #483/#484 cap fix: release each applied chunked-DELETE
+        // staging anchor BEFORE the barrier checkpoint below.
+        // The checkpoint persists `applied_seq = durable(g)`,
+        // capped below `blocked_before_seq`; with a chunked-delete
+        // marker in this same record (a coalesced batch), running
+        // the checkpoint first persisted the floor below the
+        // DeleteBegin even when the same record's vacuum baked the
+        // delete — replay then re-landed the marker against the
+        // baked body and refused boot. Finishing staging first
+        // (its overlay pointer is already strict-published) lets
+        // the checkpoint certify the marker in the same persist.
         // Release each applied chunked-DELETE staging anchor. When
-        // a synchronous checkpoint ran above it ran with
-        // `blocked_before` still pinned (its persist holds applied
-        // below the Begin, the pre-existing behaviour); the finish
-        // + persist below then journals the unblocked pair without
+        // no synchronous checkpoint runs below, the finish +
+        // persist here journals the unblocked pair without
         // advancing `synced_seq` — certification of the delete is
         // deferred to the throttled checkpoint, never lost (the
         // deleted partitions keep their saved stamps/dirty state).
@@ -652,6 +729,29 @@ impl crate::Engine {
             // post-apply claim (direct `apply_log_record`
             // followers) certify at their next checkpoint.
             self.maybe_checkpoint_applied_locked();
+        }
+        if need_checkpoint {
+            if let Err(e) = self.checkpoint_applied() {
+                // #483/#484 round 4: a certification-class IO failure
+                // on a record carrying a background publish is never
+                // an apply error — the record stays applied exactly
+                // as logged and the publish worker certifies (or
+                // latches via #404) just before its flip. Table-name
+                // removals keep their prior propagation: the name
+                // reuse window needs the synchronous checkpoint.
+                if matches!(e, Error::Io(_))
+                    && record_has_bg_publish(&record.kind)
+                    && !removes_a_table_name(&record.kind)
+                {
+                    eprintln!(
+                        "[repl] certification checkpoint failed at record seq {} before \
+                         bg publish: {e}; the publish worker will certify or latch (#404)",
+                        record.seq
+                    );
+                } else {
+                    return Err(e);
+                }
+            }
         }
         // heal-marker lifecycle: rewrite records
         // (vacuum/seal/compress/close) expire the partition's
@@ -1221,6 +1321,23 @@ impl crate::Engine {
             }
             RecordKind::ClosePartition { table, date } => {
                 if let Ok(handle) = self.lookup_table(table) {
+                    // #483/#484 round 4: the pre-apply certification
+                    // failed and latched this entry (see the
+                    // sync-publish pre-block in `apply_log_record_inner`):
+                    // skip the inline close — no apply error, no wait
+                    // under the repl write lock. Restart replay (latch
+                    // forgotten at reopen) lands it.
+                    let part_root = handle
+                        .disk_table_clone()
+                        .and_then(|t| t.partition_path_bg(*date).ok())
+                        .unwrap_or_else(|| {
+                            self.root()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or_default()
+                        });
+                    if crate::bg_latch::holds_seq(&part_root, record_seq) {
+                        return Ok(Vec::new());
+                    }
                     // A seal-performing close must defer while an
                     // in-place tx tail is open on this partition
                     // (seal permutation would scramble the tail).

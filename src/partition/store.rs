@@ -56,6 +56,35 @@ pub fn set_sync_dir_fault(on: bool) {
     SYNC_DIR_FAULT.with(|c| c.set(on));
 }
 
+/// Arm/disarm a directory-sync fault for every strict [`sync_dir`]
+/// under `root` (the root itself included), on ANY thread (#483/#484
+/// round 3): the held-certification retry runs on a detached thread
+/// that a thread-local fault never reaches, and parallel tests use
+/// distinct roots, so prefix matching keeps them isolated.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_sync_dir_fault_for_root(root: &Path, on: bool) {
+    let mut roots = SYNC_DIR_FAULT_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if on {
+        if !roots.iter().any(|r| r == root) {
+            roots.push(root.to_path_buf());
+        }
+    } else {
+        roots.retain(|r| r != root);
+    }
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn sync_dir_fault_rooted(dir: &Path) -> bool {
+    let roots = SYNC_DIR_FAULT_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    roots
+        .iter()
+        .any(|r| dir == r.as_path() || dir.starts_with(r))
+}
+
 /// Arm a directory-sync fault that fails ONLY the `call`-th (0-based)
 /// strict [`sync_dir`] call on this thread from now, so a test can
 /// inject a failure at one chosen sync step of a multi-sync creation
@@ -203,7 +232,7 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
             }
             None => false,
         };
-        if SYNC_DIR_FAULT.with(|c| c.get()) || on_call {
+        if SYNC_DIR_FAULT.with(|c| c.get()) || on_call || sync_dir_fault_rooted(dir) {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::StorageFull,
                 "injected directory sync failure",

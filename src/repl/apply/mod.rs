@@ -95,6 +95,8 @@ use self::core::overlay_commit_after_seq;
 #[cfg(test)]
 use self::core::overlay_commits_txid;
 pub(crate) use self::core::overlay_publish_risk;
+use self::core::record_has_bg_publish;
+use self::core::record_has_sync_publish;
 use self::core::record_row_keys;
 pub(crate) use self::core::record_table_names;
 #[cfg(any(test, feature = "fault-inject"))]
@@ -110,6 +112,7 @@ use self::core::replay_verify_invalidate;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::core::run_checkpoint_pause_hook;
 use self::core::schema_epoch_updates;
+pub(crate) use self::core::seal_rewrite_risk;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::set_checkpoint_pause_hook;
 #[cfg(any(test, feature = "fault-inject"))]

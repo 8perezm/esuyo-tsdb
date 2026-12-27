@@ -333,6 +333,25 @@ fn settle_signal(signal: &DoneSignal, slice: Duration) {
     }
 }
 
+/// [`settle_signal`] honouring a cancellation `check` between
+/// short (50 ms) wait slices (#496): statement paths settling bg
+/// compress publishes abandon promptly on cancel/timeout. The
+/// background job itself is unaffected.
+fn settle_signal_cancellable(signal: &DoneSignal, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-compress done");
+    loop {
+        if done.done {
+            return Ok(());
+        }
+        let (guard, _) = cv
+            .wait_timeout(done, Duration::from_millis(50))
+            .expect("bg-compress cv");
+        done = guard;
+        check()?;
+    }
+}
+
 fn signals_for(engine_root: &Path, targets: &[(String, Date)]) -> Vec<DoneSignal> {
     let state = coord().state.lock().expect("bg-compress state");
     targets
@@ -363,13 +382,24 @@ pub(crate) fn any_inflight(root: &Path, targets: &[(String, Date)]) -> bool {
 }
 
 pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    let _ = wait_partitions_settled_cancellable(root, targets, &|| Ok(()));
+}
+
+/// [`wait_partitions_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496, statement paths).
+pub(crate) fn wait_partitions_settled_cancellable(
+    root: &Path,
+    targets: &[(String, Date)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     loop {
+        check()?;
         let signals = signals_for(root, targets);
         if signals.is_empty() {
-            return;
+            return Ok(());
         }
         for signal in &signals {
-            settle_signal(signal, Duration::from_secs(30));
+            settle_signal_cancellable(signal, check)?;
         }
     }
 }
@@ -468,10 +498,20 @@ pub fn wait_all_settled(root: &Path) {
 /// Wait for the newest compress job of `(root, date)` and report its
 /// recorded error (leader statement completion, tests).
 pub fn wait_result_settled(root: &Path, date: Date) -> Result<()> {
+    wait_result_settled_cancellable(root, date, &|| Ok(()))
+}
+
+/// [`wait_result_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496, statement paths).
+pub fn wait_result_settled_cancellable(
+    root: &Path,
+    date: Date,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    settle_signal(&signal, Duration::from_secs(30));
+    settle_signal_cancellable(&signal, check)?;
     let done = signal.0.lock().expect("bg-compress done");
     match &done.error {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
@@ -620,14 +660,22 @@ pub(crate) fn forget_slot(part_root: &Path, date: Date) {
 /// mirroring the auto-seal-hold requeue below: the done signal
 /// stays pending (waiters keep waiting, clamp held) and the
 /// worker thread stays free meanwhile.
-fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
+fn requeue_job(
+    job: &mut Job,
+    tx: &std::sync::mpsc::Sender<Job>,
+    err: &(std::io::ErrorKind, String),
+) {
     let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
     stats_add(|s| s.retries += 1);
+    // #483/#484 round 5: carry the failure text — a requeue with no
+    // cause on a healthy node (review B1) was undiagnosable from logs.
     eprintln!(
-        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4): {:?}: {}",
         job.root.display(),
         job.date,
-        job.attempts
+        job.attempts,
+        err.0,
+        err.1
     );
     let again = Job {
         handle: Arc::clone(&job.handle),
@@ -668,6 +716,33 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
         if target_retired(job) {
             mark_done(&job.done, None, None);
             return;
+        }
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the encode/flip sequence — only when this publish
+        // genuinely rewrites the body encoding (source != expected,
+        // the apply-time barrier predicate) or live overlays would
+        // be baked. A failure takes the ordinary transient-IO path
+        // below (requeue with backoff, #404 ceiling, latch) — never
+        // an apply error, never a held publish.
+        if job.record_seq > 0
+            && (job.source_desc != job.expected_desc
+                || crate::repl::apply::overlay_publish_risk(&job.handle, job.date))
+        {
+            if let Err(err) = crate::bg_seal::certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                if crate::bg_seal::ceiling_hit(job.first_failure, Instant::now()) {
+                    fail(job, err);
+                    return;
+                }
+                if record_job_requeues(job) {
+                    requeue_job(job, tx, &err);
+                    return;
+                }
+                fail(job, err);
+                return;
+            }
         }
         // In-place COPY deferral (mirrors bg_vacuum): a chunk landing
         // after scheduling holds the partition; building now would
@@ -781,7 +856,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                             continue;
                         }
                         if record_job_requeues(job) && !hit {
-                            requeue_job(job, tx);
+                            requeue_job(job, tx, &err_tuple(e));
                             return;
                         }
                     }
@@ -806,7 +881,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                         fail(job, err_tuple(&e));
                         return;
                     }
-                    requeue_job(job, tx);
+                    requeue_job(job, tx, &err_tuple(&e));
                     return;
                 }
                 fail(job, err_tuple(&e));
