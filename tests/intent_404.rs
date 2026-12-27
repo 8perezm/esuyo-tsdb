@@ -870,3 +870,242 @@ fn record_compress_permanent_failure_is_terminal() {
     let refused = refused.expect("later same-partition record applied over the failed one");
     assert!(refused.contains("unpublished"), "{refused}");
 }
+
+// ---------------------------------------------------------------------
+// #492: a multi-date SEAL logs ONE `Batch` record; every sibling
+// `SealPartition` job carries the same record seq. The seal-watermark
+// clamp must release only after EVERY sibling published — the first
+// sibling's publish must not free the seq while a sibling is still
+// pending, or a checkpoint in that window certifies past the record
+// and a crash then skips the unpublished sibling's replay (lost
+// publish on that node).
+// ---------------------------------------------------------------------
+
+fn seed_day12(engine: &Engine, rows: i64) {
+    let mut i: i64 = 0;
+    while i < rows {
+        let end = (i + 2_000).min(rows);
+        let mut values = String::new();
+        for n in i..end {
+            if !values.is_empty() {
+                values.push_str(", ");
+            }
+            let s = ts_of(n);
+            values.push_str(&format!("('2026-12-12{}', 'S{}', {})", &s[10..], n % 37, n));
+        }
+        ok(engine, &format!("INSERT INTO a VALUES {values}"));
+        i = end;
+    }
+}
+
+/// Leader with table `a` holding rows on two dates, half deleted
+/// per date (tombstones make each seal publish checkpoint, which is
+/// what makes the clamp release observable), sealed by ONE
+/// unqualified `SEAL TABLE a` — a single `Batch` record. Returns
+/// the WAL records, the batch's index/seq and both leader epochs.
+fn two_date_leader(
+    lroot: &Path,
+) -> (
+    Arc<Engine>,
+    Arc<ReplState>,
+    Vec<LogRecord>,
+    usize,
+    u64,
+    u64,
+    u64,
+) {
+    let (leader, lstate) = repl_engine(lroot, Role::Leader, "leader492");
+    ok(
+        &leader,
+        "CREATE TABLE a (ts TIMESTAMP, sym SYMBOL, n LONG) CLUSTER BY (sym)",
+    );
+    seed(&leader, "a", 20_000);
+    seed_day12(&leader, 20_000);
+    ok(&leader, "DELETE FROM a WHERE (n % 2) = 0");
+    ok(&leader, "SEAL TABLE a");
+    assert!(
+        esuyo_tsdb::bg_seal::wait_all(lroot, Duration::from_secs(60)),
+        "leader multi-date seal did not settle"
+    );
+    let epoch11 = layout_epoch_opt(lroot, "2026.12.11", "a").expect("leader epoch 11");
+    let epoch12 = layout_epoch_opt(lroot, "2026.12.12", "a").expect("leader epoch 12");
+    let wal = lstate.wal().expect("leader wal");
+    let records = wal.read_from(0, 1_000_000).expect("read leader wal");
+    let seal_idx = records
+        .iter()
+        .position(|r| {
+            matches!(&r.kind, RecordKind::Batch { entries }
+                if entries.iter().filter(|e| matches!(e, RecordKind::SealPartition { .. })).count() >= 2)
+        })
+        .expect("multi-date seal Batch record in leader WAL");
+    let seal_seq = records[seal_idx].seq;
+    (
+        leader, lstate, records, seal_idx, seal_seq, epoch11, epoch12,
+    )
+}
+
+/// #492 core case: first sibling publishes (and checkpoints) while
+/// the second is held before its build. The persisted seal
+/// watermark must stay below the shared record seq and retention
+/// must stay clamped at it; only the last sibling's publish
+/// releases both. On the pre-fix tree the first publish removes
+/// the seq from the pending set and its checkpoint certifies past
+/// the record (`seal_synced >= seal_seq` while day 12 is still
+/// unpublished) — exactly the lost-publish window.
+#[test]
+fn multi_date_seal_clamp_held_until_last_sibling_publishes_492() {
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let lroot = ldir.path().to_path_buf();
+    let rroot = rdir.path().to_path_buf();
+    let (leader, _lstate, records, seal_idx, seal_seq, epoch11, epoch12) = two_date_leader(&lroot);
+    drop(leader);
+
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica492");
+    for rec in &records[..seal_idx] {
+        follow(&replica, &rstate, rec).expect("prefix replay");
+    }
+    // Hold ONLY the 2026.12.12 sibling, before its build.
+    let part12 = rroot.join("2026.12.12").join("a");
+    esuyo_tsdb::bg_seal::set_pause_for_root(1, Some(&part12));
+    follow(&replica, &rstate, &records[seal_idx]).expect("seal batch apply");
+    let parked = esuyo_tsdb::bg_seal::wait_pause(1, Duration::from_secs(60));
+    // The single bg-seal worker is sequential: reaching the parked
+    // day-12 job proves the day-11 sibling fully published,
+    // checkpointed and released.
+    let held_epoch11 = layout_epoch_opt(&rroot, "2026.12.11", "a");
+    let held_epoch12 = layout_epoch_opt(&rroot, "2026.12.12", "a");
+    let held_synced = rstate.persisted_seal_synced_seq();
+    let held_cap = rstate.retention_floor_cap();
+    // Disarm before asserting so a failure cannot leak the park.
+    esuyo_tsdb::bg_seal::release_pause();
+    let settled = esuyo_tsdb::bg_seal::wait_all(&rroot, Duration::from_secs(60));
+    let released = wait_until(Duration::from_secs(45), || {
+        rstate.persisted_seal_synced_seq() >= seal_seq
+    });
+    let final_synced = rstate.persisted_seal_synced_seq();
+    println!(
+        "INTENT_CASES N=8 case=clamp492_held parked={parked} held_epoch11={held_epoch11:?} held_epoch12={held_epoch12:?} held_synced={held_synced} held_cap={held_cap} seal_seq={seal_seq} settled={settled} released={released} final_synced={final_synced}"
+    );
+    assert!(parked, "day-12 sibling never reached the pause point");
+    assert_eq!(
+        held_epoch11,
+        Some(epoch11),
+        "day-11 sibling did not publish first"
+    );
+    assert_ne!(
+        held_epoch12,
+        Some(epoch12),
+        "day-12 sibling published while held"
+    );
+    assert!(
+        held_synced < seal_seq,
+        "checkpoint certified past the record while a sibling was unpublished \
+         (synced={held_synced} seq={seal_seq}): a crash here loses the sibling publish"
+    );
+    assert!(
+        held_cap <= seal_seq,
+        "retention clamp released early (cap={held_cap} seq={seal_seq})"
+    );
+    assert!(
+        settled && released,
+        "clamp never released after the last sibling published"
+    );
+    assert_eq!(layout_epoch_opt(&rroot, "2026.12.11", "a"), Some(epoch11));
+    assert_eq!(layout_epoch_opt(&rroot, "2026.12.12", "a"), Some(epoch12));
+    assert_eq!(count_cell(&replica, "SELECT count(*) FROM a"), "20000");
+    for date in ["2026.12.11", "2026.12.12"] {
+        let lgen = live_gen(&lroot, date, "a");
+        let rgen = live_gen(&rroot, date, "a");
+        for col in ["ts", "sym", "n"] {
+            assert_eq!(
+                std::fs::read(lgen.join(col)).expect("leader col"),
+                std::fs::read(rgen.join(col)).expect("replica col"),
+                "{date} column {col} must converge byte-identically"
+            );
+        }
+    }
+}
+
+/// #492 latched arm: one sibling of a multi-date seal fails
+/// permanently (permission fault on its partition) while the other
+/// sibling published fine. The failure latches: error surfaced,
+/// clamp held at the shared seq even though a sibling released its
+/// share, later same-partition records refused, and clearing the
+/// fault does not heal the job in place.
+#[test]
+fn multi_date_seal_latched_sibling_keeps_clamp_492() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = hook_lock();
+    let ldir = tempfile::tempdir().expect("leader dir");
+    let rdir = tempfile::tempdir().expect("replica dir");
+    let lroot = ldir.path().to_path_buf();
+    let rroot = rdir.path().to_path_buf();
+    let (leader, lstate, records, seal_idx, seal_seq, epoch11, epoch12) = two_date_leader(&lroot);
+
+    let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica492b");
+    for rec in &records[..seal_idx] {
+        follow(&replica, &rstate, rec).expect("prefix replay");
+    }
+    let part12 = rroot.join("2026.12.12").join("a");
+    esuyo_tsdb::bg_seal::set_pause_for_root(1, Some(&part12));
+    follow(&replica, &rstate, &records[seal_idx]).expect("seal batch apply");
+    let parked = esuyo_tsdb::bg_seal::wait_pause(1, Duration::from_secs(60));
+    let held_epoch11 = layout_epoch_opt(&rroot, "2026.12.11", "a");
+    let perms = |mode: u32| {
+        std::fs::set_permissions(&part12, std::fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    // Permanent fault for the held sibling only; the day-11 sibling
+    // already published during the prefix apply + batch apply.
+    perms(0o555);
+    esuyo_tsdb::bg_seal::release_pause();
+    let surfaced = wait_until(Duration::from_secs(30), || {
+        esuyo_tsdb::bg_seal::settled_error(&rroot).is_some()
+    });
+    perms(0o755);
+    // A later leader record for the latched partition must refuse.
+    ok(
+        &leader,
+        "INSERT INTO a VALUES ('2026-12-12 12:00:00', 'S1', 999999)",
+    );
+    let wal = lstate.wal().expect("leader wal");
+    let records2 = wal.read_from(0, 1_000_000).expect("read leader wal");
+    let mut refused: Option<String> = None;
+    for rec in &records2[seal_idx + 1..] {
+        if let Err(e) = follow(&replica, &rstate, rec) {
+            refused = Some(e);
+            break;
+        }
+    }
+    // Terminal: with the fault cleared the job must not heal.
+    std::thread::sleep(Duration::from_secs(8));
+    let err = esuyo_tsdb::bg_seal::settled_error(&rroot);
+    let cap = rstate.retention_floor_cap();
+    let synced = rstate.persisted_seal_synced_seq();
+    println!(
+        "INTENT_CASES N=7 case=clamp492_latched parked={parked} held_epoch11={held_epoch11:?} surfaced={surfaced} refused={refused:?} err={err:?} cap={cap} seq={seal_seq} synced={synced}"
+    );
+    assert!(parked, "day-12 sibling never reached the pause point");
+    assert_eq!(
+        held_epoch11,
+        Some(epoch11),
+        "day-11 sibling did not publish first"
+    );
+    assert!(surfaced, "permanent sibling failure never surfaced");
+    assert!(
+        err.is_some(),
+        "latched error cleared after the fault cleared (healed in place)"
+    );
+    assert!(
+        synced < seal_seq && cap <= seal_seq,
+        "clamp released despite the latched sibling (synced={synced} cap={cap} seq={seal_seq})"
+    );
+    assert_ne!(
+        layout_epoch_opt(&rroot, "2026.12.12", "a"),
+        Some(epoch12),
+        "latched sibling published without a restart"
+    );
+    let refused = refused.expect("later day-12 record applied over the latched seal");
+    assert!(refused.contains("unpublished"), "{refused}");
+}

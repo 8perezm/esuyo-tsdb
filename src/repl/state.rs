@@ -266,10 +266,19 @@ struct Inner {
     certified_floor: u64,
     /// Log seqs of seal/vacuum/close records whose background
     /// publish has not landed yet (scheduled by apply, deferred by
-    /// an open tx, or requeued inside a worker). In memory only:
-    /// after a restart the persisted `seal_synced_seq` floor is
-    /// what replays them.
-    pending_seal_seqs: std::collections::BTreeSet<u64>,
+    /// an open tx, or requeued inside a worker), mapped to the
+    /// number of still-unpublished jobs ("siblings") that
+    /// the record scheduled (#492: one multi-date `Batch` record
+    /// carries ONE seq but schedules one job per entry, so the
+    /// clamp may release only when the count reaches zero — the
+    /// first sibling's publish must not free the seq while its
+    /// siblings are still building). Each registration must be
+    /// matched by exactly one successful-settle release; the
+    /// deferred-drain transfer, the latch ensure and the
+    /// single-release flags on the worker jobs keep the pairing
+    /// exact. In memory only: after a restart the persisted
+    /// `seal_synced_seq` floor is what replays them.
+    pending_seal_seqs: std::collections::BTreeMap<u64, u64>,
     /// Transactions that had ended by `replay_floor`.
     settled_txs: HashSet<u64>,
     /// Durable last writer of each table name: `(seq, table_id)` of the
@@ -2016,7 +2025,7 @@ impl ReplState {
             .pending_seal_seqs
             .iter()
             .next()
-            .map_or(applied, |s| s.saturating_sub(1));
+            .map_or(applied, |(s, _)| s.saturating_sub(1));
         let target = ceiling.min(g.synced_seq);
         if target > g.seal_synced_seq {
             g.seal_synced_seq = target;
@@ -2024,21 +2033,49 @@ impl ReplState {
         self.persist_locked(&g)
     }
 
-    /// Register a seal/vacuum/close record whose physical publish
-    /// has not landed yet. Idempotent; `seq == 0` (standalone
-    /// schedules) is ignored.
+    /// Register ONE seal/vacuum/close job whose physical publish
+    /// has not landed yet (#492: counted per job, not per seq — a
+    /// multi-date `Batch` record registers once per sibling job and
+    /// the clamp releases only when every sibling published).
+    /// `seq == 0` (standalone schedules) is ignored.
     pub(crate) fn note_seal_pending(&self, seq: u64) {
         if seq == 0 {
             return;
         }
-        self.lock_inner().pending_seal_seqs.insert(seq);
+        *self.lock_inner().pending_seal_seqs.entry(seq).or_insert(0) += 1;
     }
 
-    /// The publish for a previously registered record landed (or
-    /// settled as a deterministic no-op): the seal watermark may
-    /// advance past it at the next checkpoint.
+    /// Ensure `seq` is clamped without adding a count (#492): for
+    /// a job that ALREADY registered (the latched-failure path in
+    /// `bg_latch`, whose own registration is what must stay held).
+    /// Re-adds the seq only if no sibling registration remains.
+    pub(crate) fn ensure_seal_pending(&self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        self.lock_inner().pending_seal_seqs.entry(seq).or_insert(1);
+    }
+
+    /// One previously registered job's publish landed (or settled
+    /// as a deterministic no-op): decrement the record's sibling
+    /// count; the seal watermark may advance past the seq only
+    /// when the count reaches zero (the last sibling published,
+    /// #492). Unmatched releases (duplicate settles) saturate at
+    /// zero and never affect other seqs.
     pub(crate) fn note_seal_published(&self, seq: u64) {
-        self.lock_inner().pending_seal_seqs.remove(&seq);
+        if seq == 0 {
+            return;
+        }
+        let mut g = self.lock_inner();
+        let remove_entry = if let Some(count) = g.pending_seal_seqs.get_mut(&seq) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove_entry {
+            g.pending_seal_seqs.remove(&seq);
+        }
     }
 
     /// Lowest seal/vacuum/close record whose publish has not
@@ -2057,7 +2094,11 @@ impl ReplState {
     /// binds (`sync_data_for_retention` advances both watermarks
     /// whenever nothing is pending).
     pub(crate) fn lowest_pending_seal_seq(&self) -> Option<u64> {
-        self.lock_inner().pending_seal_seqs.iter().next().copied()
+        self.lock_inner()
+            .pending_seal_seqs
+            .iter()
+            .next()
+            .map(|(seq, _)| *seq)
     }
 
     /// The data directory or the log was replaced: nothing is known
@@ -3331,6 +3372,58 @@ mod tests {
         assert_eq!(state.lowest_pending_seal_seq(), Some(9));
         state.note_seal_published(9);
         assert_eq!(state.lowest_pending_seal_seq(), None);
+    }
+
+    /// #492: one log record can schedule several background jobs (a
+    /// multi-date `SEAL TABLE` logs one `Batch` whose entries all
+    /// share the record seq). The clamp must release only after
+    /// EVERY job of the record published: the first sibling's
+    /// publish must not free the seq while siblings are still
+    /// pending, or a checkpoint in that window certifies past the
+    /// record and a crash loses the still-unpublished siblings'
+    /// publish forever. N=7 checks.
+    #[test]
+    fn multi_job_record_releases_clamp_only_after_last_sibling_492() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = ReplState::new(dir.path().to_path_buf(), ReplConfig::default()).expect("state");
+        state.set_applied(100).expect("applied");
+        // Three sibling jobs of record seq 50 register.
+        state.note_seal_pending(50);
+        state.note_seal_pending(50);
+        state.note_seal_pending(50);
+        // First sibling publishes: the clamp must stay.
+        state.note_seal_published(50);
+        assert_eq!(
+            state.lowest_pending_seal_seq(),
+            Some(50),
+            "first sibling publish released the clamp while siblings are pending"
+        );
+        state.mark_synced_to(100).expect("mark synced");
+        assert_eq!(
+            state.persisted_seal_synced_seq(),
+            49,
+            "checkpoint certified past a record with unpublished siblings"
+        );
+        assert_eq!(
+            state.retention_floor_cap(),
+            50,
+            "retention must stay clamped"
+        );
+        // Second sibling publishes: still one outstanding.
+        state.note_seal_published(50);
+        assert_eq!(state.lowest_pending_seal_seq(), Some(50));
+        // Last sibling publishes: the clamp releases.
+        state.note_seal_published(50);
+        assert_eq!(state.lowest_pending_seal_seq(), None);
+        state.mark_synced_to(100).expect("mark synced");
+        assert_eq!(state.persisted_seal_synced_seq(), 100);
+        // An unmatched publish (duplicate settle) must not drive
+        // the count negative or affect other seqs.
+        state.note_seal_pending(60);
+        state.note_seal_published(50);
+        state.note_seal_published(0);
+        assert_eq!(state.lowest_pending_seal_seq(), Some(60));
+        eprintln!("CLAMP492_CASES N=7 case=state_counting");
     }
 
     /// #397 Step 2a remainder: the startup-derived manifest floor
