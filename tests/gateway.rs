@@ -3140,6 +3140,10 @@ async fn portal_execute_and_describe_pin_to_bound_node() {
 
 /// Read frames until the next `ReadyForQuery`, returning their tags.
 /// Bounded, so a swallowed request fails the test instead of hanging.
+/// Asynchronous ParameterStatus (`S`) and NoticeResponse (`N`) frames
+/// are skipped: they may be interleaved at any point (the backend
+/// reports `esuyo_last_write_seq` after a COPY and the gateway
+/// forwards it), so exact-tag assertions must not count them.
 async fn tags_to_ready(raw: &mut RawClient, what: &str) -> Vec<u8> {
     let mut tags = Vec::new();
     loop {
@@ -3147,6 +3151,9 @@ async fn tags_to_ready(raw: &mut RawClient, what: &str) -> Vec<u8> {
             .await
             .unwrap_or_else(|_| panic!("{what}: timeout after {tags:?}"))
             .expect("raw closed");
+        if matches!(tag, b'S' | b'N') {
+            continue;
+        }
         tags.push(tag);
         if tag == b'Z' {
             return tags;

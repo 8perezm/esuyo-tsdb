@@ -332,11 +332,25 @@ pub(super) fn encode_field_binary_rs(
 /// quote is escaped (`\'`), never doubled, an escape char before an
 /// ordinary char is doubled (`\\`), and when ESCAPE == QUOTE (the
 /// default) this degenerates to the familiar quote doubling.
+/// `FORCE` is FORCE_QUOTE (#246) for this column: the field is
+/// always quoted, even when the value needs no quoting. It is a
+/// `const` generic so the default (no FORCE_QUOTE) instantiation
+/// folds the test away entirely — the common CSV encode path must
+/// do exactly the same work as before FORCE_QUOTE existed (the
+/// round-1 runtime-`bool` version measurably slowed text-heavy
+/// COPY TO on dev-03). NULLs never reach here (they emit the raw
+/// NULL string), matching PostgreSQL.
 #[inline]
-pub(super) fn encode_csv_field(spec: &CopySpec, text: &str, delim: char, out: &mut String) {
+pub(super) fn encode_csv_field<const FORCE: bool>(
+    spec: &CopySpec,
+    text: &str,
+    delim: char,
+    out: &mut String,
+) {
     let quote = spec.quote as char;
     let escape = spec.escape.unwrap_or(spec.quote) as char;
-    let needs_quote = (text.is_empty() && spec.null_str.is_empty())
+    let needs_quote = FORCE
+        || (text.is_empty() && spec.null_str.is_empty())
         || (!spec.null_str.is_empty() && text == spec.null_str)
         || text.contains(delim)
         || text.contains(quote)
