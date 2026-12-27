@@ -194,6 +194,101 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fsync every file in `paths` (opened read-only, mirroring the
+/// sequential checkpoint loops this replaces), in parallel across
+/// a bounded worker pool (#495): the fsyncs are independent, and
+/// under disk saturation sequential fsyncs pay one journal-commit
+/// wait EACH — hundreds of them stretched a recovery boot past
+/// 300 s (issue #495 probe: 833 sequential fsyncs) — while parallel
+/// callers coalesce into shared journal transactions. Every file
+/// is attempted even after an error (strictly stronger than the
+/// sequential loops, which stopped at the first failure); the
+/// first non-`NotFound` error is returned after all attempts, so
+/// callers certify/publish nothing on failure exactly as before.
+/// `NotFound` paths are skipped (concurrent GC/republish removing
+/// a file mid-checkpoint, as before). Returns the number of
+/// successful syncs.
+pub(crate) fn sync_files_parallel(paths: &[PathBuf]) -> Result<u64> {
+    use std::io::ErrorKind;
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    fn sync_chunk(paths: &[PathBuf]) -> (u64, Option<crate::error::Error>) {
+        let mut count = 0u64;
+        let mut first_err: Option<crate::error::Error> = None;
+        for path in paths {
+            match std::fs::OpenOptions::new().read(true).open(path) {
+                Ok(f) => match f.sync_all() {
+                    Ok(()) => count += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(crate::error::Error::Io(e));
+                        }
+                    }
+                },
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(crate::error::Error::Io(e));
+                    }
+                }
+            }
+        }
+        (count, first_err)
+    }
+    const WORKERS: usize = 8;
+    if paths.len() <= WORKERS {
+        let (count, err) = sync_chunk(paths);
+        return match err {
+            Some(e) => Err(e),
+            None => Ok(count),
+        };
+    }
+    let chunk_len = paths.len().div_ceil(WORKERS);
+    let mut total = 0u64;
+    let mut first_err: Option<crate::error::Error> = None;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for part in paths.chunks(chunk_len) {
+            // A spawn failure runs the chunk inline rather than
+            // panicking the checkpoint: correctness first.
+            match std::thread::Builder::new().spawn_scoped(scope, move || sync_chunk(part)) {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    let (c, e) = sync_chunk(part);
+                    total += c;
+                    if first_err.is_none() {
+                        first_err = e;
+                    }
+                }
+            }
+        }
+        for h in handles {
+            match h.join() {
+                Ok((c, e)) => {
+                    total += c;
+                    if first_err.is_none() {
+                        first_err = e;
+                    }
+                }
+                // A panicked sync worker must fail the checkpoint,
+                // never certify past files whose syncs were lost.
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(crate::error::Error::Io(std::io::Error::other(
+                            "parallel file sync worker panicked",
+                        )));
+                    }
+                }
+            }
+        }
+    });
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(total),
+    }
+}
+
 /// Directory/file entries created by this process whose parent
 /// sync has not (yet) succeeded (issue #426): a failed parent sync
 /// must not be forgotten just because the created directory now

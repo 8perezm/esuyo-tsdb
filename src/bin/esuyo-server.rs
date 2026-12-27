@@ -1790,25 +1790,14 @@ fn main() -> ExitCode {
     // Wedge watchdog (wedge3): ticks once a second; if apply progress
     // stops while table guards are held it logs `runtime stalled`
     // with the stuck guard holders named.  No-op cost when healthy.
-    // Periodic heap trim (#335): glibc keeps freed transient peaks
-    // (seals, DELETEs, query materialisations) in anonymous RSS.
-    // A `malloc_trim(0)` every 10 s hands the free heap top back to
-    // the OS. It lowers the retained level, not the growth rate
-    // (#335; see docs/OPERATIONS.md §5). The thread only sleeps and
-    // trims; it never touches engine state. An arena cap
-    // (`MALLOC_ARENA_MAX=2`) was measured and rejected: queries
-    // were much slower.
-    #[cfg(target_os = "linux")]
-    {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            // SAFETY: glibc `malloc_trim(0)` on Linux; takes the
-            // allocator's own locks and frees only unused heap top.
-            unsafe {
-                libc::malloc_trim(0);
-            }
-        });
-    }
+    // Allocator retention tuning + periodic heap trim (#335): glibc
+    // keeps freed transient peaks (seals, DELETEs, query
+    // materialisations) in anonymous RSS, mostly in fragmented
+    // non-main arenas that `malloc_trim` cannot release. The tuning
+    // (arena cap 16, lower trim threshold; env-overridable) plus a
+    // 10 s `malloc_trim(0)` thread live in `alloc_tune`. Applied here,
+    // before the runtime spawns worker threads. No-op off Linux.
+    esuyo_tsdb::alloc_tune::init_allocator_tuning();
     esuyo_tsdb::rt_watchdog::spawn_watchdog();
     // Defence in depth (H-1): statement shapes are depth-bounded
     // before parsing, but planner/evaluator recursion over a

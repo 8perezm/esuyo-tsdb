@@ -255,18 +255,6 @@ fn resolve_password(file: &Option<String>, env: &str) -> Result<Option<String>, 
 }
 
 fn main() -> ExitCode {
-    // Periodic heap trim (#335), as in esuyo-server: hand the free
-    // glibc heap top back to the OS every 10 s (see there).
-    #[cfg(target_os = "linux")]
-    {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            // SAFETY: glibc `malloc_trim(0)` on Linux (see server).
-            unsafe {
-                libc::malloc_trim(0);
-            }
-        });
-    }
     // `--version` is answered before any runtime setup so it works on
     // a bare invocation (no --node, no password).
     if matches!(
@@ -276,6 +264,10 @@ fn main() -> ExitCode {
         println!("esuyo-gateway {}", esuyo_tsdb::VERSION);
         return ExitCode::SUCCESS;
     }
+    // Allocator retention tuning + periodic heap trim (#335), as in
+    // esuyo-server (see `alloc_tune` there). After `--version` so a
+    // bare version query spawns no housekeeping thread.
+    esuyo_tsdb::alloc_tune::init_allocator_tuning();
     // Explicit 64 MiB worker stacks (H-1 defence in depth, as in
     // esuyo-server): `#[tokio::main]` offers no stack-size knob.
     match tokio::runtime::Builder::new_multi_thread()

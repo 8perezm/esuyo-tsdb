@@ -3197,6 +3197,238 @@ fn checkpoint_applied_refuses_certify_when_tier_root_missing_392() {
     assert!(state.persisted_synced_seq() > synced_ok);
 }
 
+/// #495 regression (deterministic form): the first checkpoint after
+/// a restart — whose stamp map is empty, so every partition is
+/// dirty and fully re-verified — must sync each tree file at most
+/// twice (scoped changed-file sync + certification phase-3 sync),
+/// with NO whole-tree `sync_filesystem` sweep of the tier roots.
+/// On the pre-fix tree the tier trees were swept twice more per
+/// checkpoint (`sync_extra_roots` before and after the scoped pass:
+/// ~800 sequential fsyncs stretched the #316 recovery boot past
+/// 300 s under disk saturation). The integration form of this
+/// check (reopen under the watch) is timing-flaky — an
+/// intermittent whole-tree verify sweep fires during open on some
+/// runs — so this form drives `checkpoint_applied` directly after
+/// clearing the stamps, which is exactly the boot-end state.
+#[cfg(unix)]
+#[test]
+fn checkpoint_after_stamp_loss_syncs_each_tree_file_at_most_twice_495() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    fn count_files(roots: &[std::path::PathBuf]) -> usize {
+        let mut n = 0;
+        let mut stack: Vec<std::path::PathBuf> = roots.to_vec();
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let Ok(ty) = entry.file_type() else { continue };
+                if ty.is_dir() {
+                    stack.push(entry.path());
+                } else if ty.is_file() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+    fn drain_checkpoint_worker(state: &ReplState) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !state.checkpoint_in_flight_for_test(),
+            "detached checkpoint worker did not drain within 60s"
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let tier = dir.path().join("tier-cold");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&tier).expect("tier");
+    let state = ReplState::new(
+        root.clone(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "boot495-unit".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                tiers: vec![("cold".to_string(), tier.clone())],
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, tag TEXT)")
+        .expect("create trades");
+    engine
+        .execute("CREATE TABLE quotes (ts TIMESTAMP, px DOUBLE)")
+        .expect("create quotes");
+    engine
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11T10:00:00','AAA',1.5,'x'), \
+             ('2026-12-11T10:01:00','BBB',2.5,'yy'), \
+             ('2026-12-11T10:02:00','CCC',3.5,'zzz')",
+        )
+        .expect("insert trades cold-to-be");
+    engine
+        .execute(
+            "INSERT INTO quotes VALUES \
+             ('2026-12-11T10:00:00',10.5), ('2026-12-11T10:01:00',11.5)",
+        )
+        .expect("insert quotes cold-to-be");
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER cold")
+        .expect("move 2026-12-11 to cold tier");
+    engine
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-12T10:00:00','DDD',4.5,'a'), \
+             ('2026-12-12T10:01:00','EEE',5.5,'bb')",
+        )
+        .expect("insert trades hot");
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12T10:00:00',12.5)")
+        .expect("insert quotes hot");
+    engine
+        .checkpoint_applied()
+        .expect("initial checkpoint stamps the tree");
+    drain_checkpoint_worker(&state);
+    let synced0 = state.persisted_synced_seq();
+    assert!(synced0 > 0, "initial checkpoint must certify");
+    // Uncertified rows land after certification (kill -9 shape),
+    // one per partition so every manifest is behind the candidate.
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-11T10:03:00','FFF',9.9,'wwww')")
+        .expect("uncertified cold trade");
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-12T10:02:00','GGG',8.8,'wwww')")
+        .expect("uncertified hot trade");
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-11T10:02:00',19.9)")
+        .expect("uncertified cold quote");
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12T10:01:00',19.5)")
+        .expect("uncertified hot quote");
+    drain_checkpoint_worker(&state);
+
+    let roots = vec![root.clone(), tier.clone()];
+    let total_files = count_files(&roots) as u64;
+    // Live partitions by construction: 2 tables x 2 dates (the
+    // 2026-12-11 date lives only in the tier root; the source
+    // stub dirs a tier move leaves behind are not live partitions
+    // and certify to Skipped without a phase-3 sync).
+    let partitions: u64 = 4;
+    assert!(
+        total_files >= 20,
+        "tree must hold real files, got {total_files}"
+    );
+
+    // Simulate the restart stamp loss: the stamp map does not
+    // survive a restart, so the first checkpoint re-verifies and
+    // re-syncs everything — but (post-#495) each file at most
+    // twice, and with no whole-tree sweep of any root.
+    let taken = state.take_checkpoint_stamps();
+    eprintln!(
+        "boot495: cleared {n} checkpoint stamps to simulate restart",
+        n = taken.len()
+    );
+    state.store_checkpoint_stamps(crate::repl::state::CheckpointStamps::new());
+
+    crate::set_checkpoint_fsync_watch(true);
+    let result = engine.checkpoint_applied();
+    let counts = crate::checkpoint_fsync_counts();
+    crate::set_checkpoint_fsync_watch(false);
+    result.expect("stamp-loss checkpoint must certify");
+
+    let syncs: u64 = counts.iter().sum();
+    // Scoped sync: every file once (all stamp-dirty) + one sidecar
+    // push per partition (may duplicate the sidecar already in the
+    // changed set). Certification phase 3: each partition's files
+    // once (a subset of the tree) + one dictionary sync per
+    // partition. Total <= 2*F + 2*P; slack covers root-level
+    // re-syncs (dictionary) and partitions certified unchanged.
+    let bound = 2 * total_files + 2 * partitions + 24;
+    eprintln!(
+        "boot495: stamp-loss checkpoint syncs={syncs} \
+         sites[scoped,syncfs,certify]={counts:?} files={total_files} \
+         partitions={partitions} bound={bound} (cases examined: N=1 stamp-loss checkpoint)"
+    );
+    assert_eq!(
+        counts[1],
+        0,
+        "tier/hot roots must not be whole-tree swept in the scoped \
+         checkpoint (sync_filesystem site fired {n} times)",
+        n = counts[1]
+    );
+    assert!(
+        syncs <= bound,
+        "stamp-loss checkpoint performed {syncs} counted fsyncs over \
+         {total_files} files (bound {bound}): each tree file must be \
+         synced at most twice"
+    );
+
+    // Correctness first: every acknowledged row is present and the
+    // synced watermark advanced past the initial checkpoint.
+    let trades = engine
+        .execute("SELECT px FROM trades ORDER BY px")
+        .expect("select trades");
+    let text = format!("{trades:?}");
+    for px in ["1.5", "2.5", "3.5", "4.5", "5.5", "8.8", "9.9"] {
+        assert!(text.contains(px), "trades must contain px={px}: {text}");
+    }
+    let quotes = engine
+        .execute("SELECT px FROM quotes ORDER BY px")
+        .expect("select quotes");
+    let text = format!("{quotes:?}");
+    for px in ["10.5", "11.5", "12.5", "19.5", "19.9"] {
+        assert!(text.contains(px), "quotes must contain px={px}: {text}");
+    }
+    assert!(
+        state.persisted_synced_seq() > synced0,
+        "stamp-loss checkpoint must advance synced past {synced0}, got {}",
+        state.persisted_synced_seq()
+    );
+
+    // Edge: with stamps intact, a one-row checkpoint is scoped —
+    // it must not re-sync the whole tree again.
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-12T10:03:00','HHH',7.7,'z')")
+        .expect("one more hot trade");
+    drain_checkpoint_worker(&state);
+    crate::set_checkpoint_fsync_watch(true);
+    let result2 = engine.checkpoint_applied();
+    let counts2 = crate::checkpoint_fsync_counts();
+    crate::set_checkpoint_fsync_watch(false);
+    result2.expect("scoped checkpoint must certify");
+    let syncs2: u64 = counts2.iter().sum();
+    eprintln!(
+        "boot495: scoped checkpoint syncs={syncs2} sites={counts2:?} \
+         (cases examined: N=1 scoped re-checkpoint)"
+    );
+    assert!(
+        syncs2 <= 4 * partitions + 24,
+        "stamped checkpoint must stay scoped, got {syncs2} syncs \
+         (sites {counts2:?}) over {total_files} files"
+    );
+    assert_eq!(
+        counts2[1], 0,
+        "scoped checkpoint must not whole-tree sweep either"
+    );
+}
+
 /// #446: a tier move that switches location and deletes the
 /// source copy while the synchronous checkpoint's manifest
 /// certification is parked between capture and its overlay

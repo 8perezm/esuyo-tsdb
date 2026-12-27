@@ -70,6 +70,7 @@
 //! per-partition `.checksums` sidecars (F3): scans refuse with a
 //! corruption error instead of serving wrong bytes, and
 //! `VERIFY TABLE` / `admin verify-data` report it precisely.
+pub mod alloc_tune;
 mod attributes;
 pub mod auth_throttle;
 pub mod bg_compress;
@@ -286,4 +287,62 @@ pub fn insert_fsync_count() -> u64 {
     {
         0
     }
+}
+
+// Checkpoint-path fsync counter (#495): counts successful file
+// syncs at the checkpoint chokepoints (the scoped checkpoint sync
+// loops and the manifest-certification syncs) on the *calling
+// thread*, while the watch is enabled via
+// `set_checkpoint_fsync_watch`. Thread-local by design: a boot /
+// replay / checkpoint measurement runs on one thread, and parallel
+// test threads must not pollute each other's counts. The parallel
+// sync helper reports its count to its caller, which records it on
+// the caller's thread.
+thread_local! {
+    static CHECKPOINT_FSYNC_WATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Per-site counts: 0 = scoped checkpoint sync, 1 = whole-tree
+    // sync_filesystem, 2 = manifest-certification sync_file.
+    static CHECKPOINT_FSYNC_COUNT: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Record `n` checkpoint-path fsyncs at `site` on this thread
+/// (no-op unless the watch is enabled). See
+/// [`set_checkpoint_fsync_watch`].
+pub(crate) fn note_checkpoint_fsync_at(n: u64, site: usize) {
+    if CHECKPOINT_FSYNC_WATCH.with(|w| w.get()) {
+        CHECKPOINT_FSYNC_COUNT.with(|c| {
+            let mut v = c.get();
+            v[site.min(2)] += n;
+            c.set(v);
+        });
+    }
+}
+
+/// Record `n` checkpoint-path fsyncs on this thread (site 0).
+pub(crate) fn note_checkpoint_fsync(n: u64) {
+    note_checkpoint_fsync_at(n, 0);
+}
+
+/// Enable (and reset) or disable this thread's checkpoint-path
+/// fsync watch. See [`checkpoint_fsync_count`].
+#[doc(hidden)]
+pub fn set_checkpoint_fsync_watch(on: bool) {
+    CHECKPOINT_FSYNC_WATCH.with(|w| w.set(on));
+    if on {
+        CHECKPOINT_FSYNC_COUNT.with(|c| c.set([0; 3]));
+    }
+}
+
+/// Checkpoint-path fsyncs recorded on this thread since the watch
+/// was enabled. See [`set_checkpoint_fsync_watch`].
+#[doc(hidden)]
+pub fn checkpoint_fsync_count() -> u64 {
+    CHECKPOINT_FSYNC_COUNT.with(|c| c.get().iter().sum())
+}
+
+/// Per-site checkpoint-path fsync counts on this thread:
+/// `[scoped, sync_filesystem, certify_sync_file]`.
+#[doc(hidden)]
+pub fn checkpoint_fsync_counts() -> [u64; 3] {
+    CHECKPOINT_FSYNC_COUNT.with(|c| c.get())
 }

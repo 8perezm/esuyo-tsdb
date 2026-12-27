@@ -1057,8 +1057,11 @@ fn execute_update_once(
     // writers queued behind it. Jobs scheduled after this
     // snapshot are fenced by the gen/layout commit recheck.
     if let Some(root) = engine.root() {
-        crate::bg_seal::wait_inflight_settled(root);
-        crate::bg_vacuum::wait_inflight_settled(root);
+        // Cancellable settle (#382 round 8, DELETE twin): a
+        // cancelled / statement-timed-out UPDATE abandons the
+        // wait here, before the delete guard.
+        crate::bg_seal::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
+        crate::bg_vacuum::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
     }
     // Serialize UPDATE vs UPDATE/DELETE (§5.1); INSERT/COPY/SELECT never take it.
     let _delete_lock = handle.delete_guard(cancel)?;
@@ -1677,7 +1680,8 @@ fn execute_update_once(
     let table_name = handle.name().to_string();
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        let _commit = handle.commit_guard();
+        // Cancellable commit-guard wait (#382 round 8, DELETE twin).
+        let _commit = handle.commit_guard_cancellable(cancel)?;
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -2369,10 +2373,13 @@ fn commit_update_replicated(
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        // Settle BEFORE gate+barrier (#382 round 8, DELETE twin):
+        // the recheck under gate+barrier fences any publish
+        // landing between the snapshot settle and the log write.
+        wait_layout_settled_cancellable(engine, cancel)?;
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
         rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-        wait_layout_settled(engine);
         recheck()?;
         check_token(cancel)?;
         update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -2390,9 +2397,10 @@ fn commit_update_replicated(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    // Settle BEFORE barrier+repl lock (#382 round 8, DELETE twin).
+    wait_layout_settled_cancellable(engine, cancel)?;
     let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
     let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    wait_layout_settled(engine);
     recheck()?;
     check_token(cancel)?;
     update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
@@ -2439,7 +2447,7 @@ pub(super) fn execute_update_from(
     // delete guard stays held throughout, fencing same-table
     // writers; a seal landing in the gap surfaces as a retryable
     // SchemaChanged from the inner statement's layout recheck.
-    let mut _commit_guard = Some(handle.commit_guard());
+    let mut _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
     let source_names: Vec<String> = source_handle
         .schema()
@@ -2512,7 +2520,7 @@ pub(super) fn execute_update_from(
             stats,
             None,
         );
-        _commit_guard = Some(handle.commit_guard());
+        _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
         let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
         total += affected;
