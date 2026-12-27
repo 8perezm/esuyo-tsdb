@@ -440,14 +440,14 @@ pub fn execute_plan<'a>(
             if repl_wal_ready(engine)? {
                 repl_seal(engine, table, *date, stats.cancel_token())
             } else {
-                execute_seal(engine, table, *date)
+                execute_seal(engine, table, *date, stats.cancel_token())
             }
         }
         LogicalPlan::Compress { table, date } => {
             if repl_wal_ready(engine)? {
                 repl_compress(engine, table, *date, stats.cancel_token())
             } else {
-                execute_compress(engine, table, *date)
+                execute_compress(engine, table, *date, stats.cancel_token())
             }
         }
         LogicalPlan::Vacuum { tables, date, .. } => {

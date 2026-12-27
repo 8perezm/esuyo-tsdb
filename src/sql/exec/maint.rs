@@ -41,14 +41,41 @@ fn seal_entries(
     handle: &TableHandle,
     table_name: &str,
     dates: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
 ) -> Result<Vec<crate::repl::RecordKind>> {
     if let Some(root) = engine.root() {
         let targets: Vec<(String, crate::types::Date)> =
             dates.iter().map(|d| (table_name.to_string(), *d)).collect();
-        crate::bg_seal::wait_partitions_settled(root, &targets);
+        crate::bg_seal::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+    } else {
+        check_token(cancel)?;
     }
     let captures = capture_seal_entries(handle, dates)?;
     Ok(seal_entries_from_captures(table_name, &captures))
+}
+
+/// Gate-free seal settle for `dates` (#496): the auto-seal loops
+/// call this WITHOUT the gate/barrier/repl lock held, after an
+/// under-gate `any_layout_inflight` recheck said a publish for
+/// these partitions is still building.
+fn settle_seal_targets(
+    engine: &crate::Engine,
+    table_name: &str,
+    dates: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    if let Some(root) = engine.root() {
+        let targets: Vec<(String, crate::types::Date)> =
+            dates.iter().map(|d| (table_name.to_string(), *d)).collect();
+        crate::bg_seal::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+    } else {
+        check_token(cancel)?;
+    }
+    Ok(())
 }
 
 /// Replicated `SEAL TABLE` (Phase 7a): one `SealPartition` log entry
@@ -98,7 +125,7 @@ pub(super) fn repl_seal(
     // Gate-free capture: settle prior builds first (INSERTs flow
     // meanwhile), then snapshot rows/epoch per date.
     let capture = |engine: &crate::Engine| -> Result<Vec<SealCapture>> {
-        settle_layout_partitions(engine, &tname, &dates);
+        settle_layout_partitions(engine, &tname, &dates, cancel)?;
         let handle = engine.lookup_table(table)?;
         capture_seal_entries(&handle, &dates)
     };
@@ -109,7 +136,7 @@ pub(super) fn repl_seal(
             let captures = capture(engine)?;
             let mut sealed: Option<u64> = None;
             {
-                let _gate = rt.lock_write_gate();
+                let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
                 let _barrier =
                     rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
                 rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
@@ -142,7 +169,7 @@ pub(super) fn repl_seal(
             if let Some(sealed) = sealed {
                 // Gate released: wait unlocked for the bg publishes
                 // this statement's records scheduled.
-                wait_bg_seals(engine, &tname, &dates)?;
+                wait_bg_seals_cancellable(engine, &tname, &dates, cancel)?;
                 return Ok(QueryResult::Command {
                     tag: "SEAL TABLE".to_string(),
                     rows_affected: sealed,
@@ -179,7 +206,7 @@ pub(super) fn repl_seal(
         }
         if let Some(sealed) = sealed {
             // Locks released: wait unlocked for the bg publishes.
-            wait_bg_seals(engine, &tname, &dates)?;
+            wait_bg_seals_cancellable(engine, &tname, &dates, cancel)?;
             return Ok(QueryResult::Command {
                 tag: "SEAL TABLE".to_string(),
                 rows_affected: sealed,
@@ -246,25 +273,65 @@ pub(super) fn repl_auto_seal_preflight(
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    let fresh = engine.lookup_table(handle.name())?;
-    let targets: Vec<Date> = fresh
-        .auto_seal_targets(before)
-        .into_iter()
-        .filter(|d| !exclude.contains(d))
-        .collect();
-    for d in &targets {
-        fresh.validate_sealable(*d)?;
+    // #496: never settle under the barrier+lock. Each attempt
+    // recomputes targets post-barrier; a non-blocking inflight
+    // recheck drops the locks and settles gate-free (cancellable)
+    // before retrying, exactly like `repl_seal` (#404 F2). The
+    // capture is taken only once no publish for the targets is in
+    // flight, fences exactly like the old `seal_entries` form.
+    let tname = handle.name().to_string();
+    // The target set is pinned from the first post-barrier attempt
+    // (#496 review): the pre-#496 code computed targets once under
+    // the barrier, then settled, then captured — recomputing after
+    // the gate-free settle would drop targets sealed by the very
+    // publish we waited for, changing the logged record sequence.
+    let mut fixed_targets: Option<Vec<Date>> = None;
+    for _attempt in 0..3 {
+        let (logged, attempt_targets) = {
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            let fresh = engine.lookup_table(handle.name())?;
+            let targets: Vec<Date> = match &fixed_targets {
+                Some(t) => t.clone(),
+                None => {
+                    let t: Vec<Date> = fresh
+                        .auto_seal_targets(before)
+                        .into_iter()
+                        .filter(|d| !exclude.contains(d))
+                        .collect();
+                    fixed_targets = Some(t.clone());
+                    t
+                }
+            };
+            for d in &targets {
+                fresh.validate_sealable(*d)?;
+            }
+            if targets.is_empty() {
+                return Ok(());
+            }
+            let inflight_targets: Vec<(String, Date)> =
+                targets.iter().map(|d| (tname.clone(), *d)).collect();
+            if any_layout_inflight(engine, &inflight_targets) {
+                (false, targets)
+            } else {
+                check_token(cancel)?;
+                let captures = capture_seal_entries(&fresh, &targets)?;
+                let rec = engine.log_and_apply_batch_locked(seal_entries_from_captures(
+                    fresh.name(),
+                    &captures,
+                ))?;
+                engine.wait_ack_mode(rec.seq)?;
+                (true, Vec::new())
+            }
+        };
+        if logged {
+            return Ok(());
+        }
+        settle_seal_targets(engine, &tname, &attempt_targets, cancel)?;
     }
-    if targets.is_empty() {
-        return Ok(());
-    }
-    check_token(cancel)?;
-    let rec =
-        engine.log_and_apply_batch_locked(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
-    engine.wait_ack_mode(rec.seq)?;
-    Ok(())
+    Err(Error::SchemaChanged(
+        "layout changed during auto-seal; retry the statement".into(),
+    ))
 }
 
 /// Manual-WAL post-append auto-seal: a batch that itself created the
@@ -292,12 +359,60 @@ pub(super) fn manual_post_append_auto_seal(
     if !spans_multiple_dates(touched) {
         return Ok(());
     }
+    let newest = *touched.iter().max().expect("non-empty touched");
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    manual_post_append_auto_seal_locked(engine, table_name, touched, cancel)
+    // #496 release-and-recheck loop (see `repl_auto_seal_preflight`):
+    // settle gate-free between attempts, never under the barrier.
+    // Targets are pinned from the first post-barrier attempt,
+    // exactly as the pre-#496 code computed them once before its
+    // under-barrier settle (see the preflight note).
+    let mut fixed_targets: Option<Vec<Date>> = None;
+    for _attempt in 0..3 {
+        let (logged, attempt_targets) = {
+            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+            let _lock = lock_repl_write_cancellable(engine, cancel)?;
+            let fresh = engine.lookup_table(table_name)?;
+            let targets = match &fixed_targets {
+                Some(t) => t.clone(),
+                None => {
+                    let t = fresh.auto_seal_targets(newest);
+                    fixed_targets = Some(t.clone());
+                    t
+                }
+            };
+            for d in &targets {
+                fresh.validate_sealable(*d)?;
+            }
+            if targets.is_empty() {
+                return Ok(());
+            }
+            let inflight_targets: Vec<(String, Date)> = targets
+                .iter()
+                .map(|d| (table_name.to_string(), *d))
+                .collect();
+            if any_layout_inflight(engine, &inflight_targets) {
+                (false, targets)
+            } else {
+                check_token(cancel)?;
+                let captures = capture_seal_entries(&fresh, &targets)?;
+                let rec = engine.log_and_apply_batch_locked(seal_entries_from_captures(
+                    fresh.name(),
+                    &captures,
+                ))?;
+                engine.wait_ack_mode(rec.seq)?;
+                (true, Vec::new())
+            }
+        };
+        if logged {
+            return Ok(());
+        }
+        settle_seal_targets(engine, table_name, &attempt_targets, cancel)?;
+    }
+    Err(Error::SchemaChanged(
+        "layout changed during auto-seal; retry the statement".into(),
+    ))
 }
 
 /// `manual_post_append_auto_seal` core for callers that already hold
@@ -322,8 +437,19 @@ pub(super) fn manual_post_append_auto_seal_locked(
         return Ok(());
     }
     check_token(cancel)?;
-    let rec =
-        engine.log_and_apply_batch_locked(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
+    // #496 residual, by construction: COPY-commit callers already
+    // hold the barrier + repl lock at their commit point, so this
+    // settle cannot move gate-free without restructuring those
+    // commits. It is cancellable (a fired token abandons the
+    // post-commit seal round as OutcomeUnknown at the caller, the
+    // same mapping as any other failure here).
+    let rec = engine.log_and_apply_batch_locked(seal_entries(
+        engine,
+        &fresh,
+        fresh.name(),
+        &targets,
+        cancel,
+    )?)?;
     engine.wait_ack_mode(rec.seq)?;
     Ok(())
 }
@@ -331,32 +457,52 @@ pub(super) fn manual_post_append_auto_seal_locked(
 /// Raft seal round with the write gate + pipeline barrier already
 /// held by the caller: re-derive targets from the post-barrier
 /// catalog (excluding `exclude`), validate, and propose the
-/// `SealPartition` records blocking until applied.
+/// `SealPartition` records blocking until applied. Returns
+/// `(false, targets)` without logging when a layout publish for
+/// the targets is still in flight (#496): the caller drops the
+/// gate, settles gate-free, and retries — it never waits for a
+/// build while holding the gate.
 #[cfg(feature = "server")]
 fn raft_seal_targets_now(
     engine: &crate::Engine,
     handle: &TableHandle,
     before: Date,
     exclude: &[Date],
+    fixed: Option<&[Date]>,
     cancel: Option<&CancelToken>,
-) -> Result<()> {
+) -> Result<(bool, Vec<Date>)> {
     let rt = engine
         .raft_runtime()
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     let fresh = engine.lookup_table(handle.name())?;
-    let targets: Vec<Date> = fresh
-        .auto_seal_targets(before)
-        .into_iter()
-        .filter(|d| !exclude.contains(d))
-        .collect();
+    // `fixed` pins the first post-barrier target set across the
+    // caller's release-and-recheck retries (#496 review note on
+    // `repl_auto_seal_preflight`).
+    let targets: Vec<Date> = match fixed {
+        Some(t) => t.to_vec(),
+        None => fresh
+            .auto_seal_targets(before)
+            .into_iter()
+            .filter(|d| !exclude.contains(d))
+            .collect(),
+    };
     for d in &targets {
         fresh.validate_sealable(*d)?;
     }
-    if !targets.is_empty() {
-        check_token(cancel)?;
-        rt.propose_blocking(seal_entries(engine, &fresh, fresh.name(), &targets)?)?;
+    if targets.is_empty() {
+        return Ok((true, targets));
     }
-    Ok(())
+    let inflight_targets: Vec<(String, Date)> = targets
+        .iter()
+        .map(|d| (fresh.name().to_string(), *d))
+        .collect();
+    if any_layout_inflight(engine, &inflight_targets) {
+        return Ok((false, targets));
+    }
+    check_token(cancel)?;
+    let captures = capture_seal_entries(&fresh, &targets)?;
+    rt.propose_blocking(seal_entries_from_captures(fresh.name(), &captures))?;
+    Ok((true, targets))
 }
 
 /// Raft leader auto-seal preflight (the `append_partitioned` INSERT
@@ -385,10 +531,36 @@ pub(super) fn raft_auto_seal_preflight(
     let Some((before, _)) = auto_seal_preflight_targets(handle, touched, state.term())? else {
         return Ok(());
     };
-    let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-    raft_seal_targets_now(engine, handle, before, exclude, cancel)
+    // #496 release-and-recheck loop (see `repl_auto_seal_preflight`).
+    let tname = handle.name().to_string();
+    let mut fixed_targets: Option<Vec<Date>> = None;
+    for _attempt in 0..3 {
+        let (logged, attempt_targets) = {
+            let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+            let r = raft_seal_targets_now(
+                engine,
+                handle,
+                before,
+                exclude,
+                fixed_targets.as_deref(),
+                cancel,
+            )?;
+            if fixed_targets.is_none() {
+                fixed_targets = Some(r.1.clone());
+            }
+            r
+        };
+        if logged {
+            return Ok(());
+        }
+        settle_seal_targets(engine, &tname, &attempt_targets, cancel)?;
+    }
+    Err(Error::SchemaChanged(
+        "layout changed during auto-seal; retry the statement".into(),
+    ))
 }
 
 /// Raft post-append auto-seal: the multi-date counterpart of
@@ -413,10 +585,36 @@ pub(super) fn raft_post_append_auto_seal(
         .raft_runtime()
         .ok_or_else(|| Error::Repl("raft runtime missing".into()))?;
     rt.ensure_leader_for_write()?;
-    let _gate = rt.lock_write_gate();
-    let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-    raft_seal_targets_now(engine, handle, newest, &[], cancel)
+    // #496 release-and-recheck loop (see `repl_auto_seal_preflight`).
+    let tname = handle.name().to_string();
+    let mut fixed_targets: Option<Vec<Date>> = None;
+    for _attempt in 0..3 {
+        let (logged, attempt_targets) = {
+            let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+            let r = raft_seal_targets_now(
+                engine,
+                handle,
+                newest,
+                &[],
+                fixed_targets.as_deref(),
+                cancel,
+            )?;
+            if fixed_targets.is_none() {
+                fixed_targets = Some(r.1.clone());
+            }
+            r
+        };
+        if logged {
+            return Ok(());
+        }
+        settle_seal_targets(engine, &tname, &attempt_targets, cancel)?;
+    }
+    Err(Error::SchemaChanged(
+        "layout changed during auto-seal; retry the statement".into(),
+    ))
 }
 
 /// Wait for the background partition-shape publishes (seal and
@@ -441,6 +639,7 @@ pub(super) fn raft_post_append_auto_seal(
 /// the snapshot that have not landed by the recheck are fenced the
 /// same way on the apply side (the record's layout descriptor is
 /// checked at apply, before any position is written).
+#[allow(dead_code)] // retained for the #366 test choreography
 pub(super) fn wait_layout_settled(engine: &crate::Engine) {
     let _ = wait_layout_settled_cancellable(engine, None);
 }
@@ -472,8 +671,14 @@ pub(super) fn wait_layout_settled_cancellable(
 /// Explicit `SEAL TABLE` is a user command (not the INSERT path), so it
 /// waits for completion and keeps its historical "sealed on return"
 /// contract; INSERT/COPY/SELECT never call this.
-fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<()> {
+fn wait_bg_seals_cancellable(
+    engine: &crate::Engine,
+    table: &str,
+    dates: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     let Some(root) = engine.root() else {
+        check_token(cancel)?;
         return Ok(());
     };
     for d in dates {
@@ -483,7 +688,7 @@ fn wait_bg_seals(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<
             None => crate::tiering::date_root_on_disk(root, *d),
         }?;
         let part = date_root.join(table);
-        crate::bg_seal::wait_seal_result_settled(&part, *d)?;
+        crate::bg_seal::wait_seal_result_settled_cancellable(&part, *d, &|| check_token(cancel))?;
     }
     Ok(())
 }
@@ -521,6 +726,7 @@ pub(super) fn execute_seal(
     engine: &crate::Engine,
     table: &str,
     date: Option<crate::types::Date>,
+    cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let handle = engine.lookup_table(table)?;
     // In-memory tables need table-level CLUSTER BY even with zero
@@ -553,14 +759,17 @@ pub(super) fn execute_seal(
     // landing during the build invalidates the job's fence via
     // the retired-handle checks in `bg_seal::publish`.
     let sealed = {
-        let _commit = handle.commit_guard();
+        // #496: cancellable guard wait (pre-scheduling, nothing
+        // durable yet) + cancellable completion wait below.
+        let _commit = handle.commit_guard_cancellable(cancel)?;
         let sealed = partitions_with_rows(engine, table, &dates)?;
         for d in &dates {
+            check_token(cancel)?;
             crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
         }
         sealed
     };
-    wait_bg_seals(engine, handle.name(), &dates)?;
+    wait_bg_seals_cancellable(engine, handle.name(), &dates, cancel)?;
     Ok(QueryResult::Command {
         tag: "SEAL TABLE".to_string(),
         rows_affected: sealed,
@@ -703,6 +912,7 @@ pub(super) fn execute_compress(
     engine: &crate::Engine,
     table: &str,
     date: Option<crate::types::Date>,
+    cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     let handle = engine.lookup_table(table)?;
     if handle.is_in_memory() {
@@ -718,7 +928,7 @@ pub(super) fn execute_compress(
     let _layouts = engine
         .tier_registry()
         .map(|t| t.begin_layout_dates(&settle_dates));
-    wait_bg_seals(engine, handle.name(), &settle_dates)?;
+    wait_bg_seals_cancellable(engine, handle.name(), &settle_dates, cancel)?;
     // Atomic preflight: validate every date before closing any.
     let plan = compress_plan(engine, &handle, date)?;
 
@@ -738,12 +948,13 @@ pub(super) fn execute_compress(
         .collect();
     if !seal_first.is_empty() {
         {
-            let _commit = handle.commit_guard();
+            let _commit = handle.commit_guard_cancellable(cancel)?;
             for d in &seal_first {
+                check_token(cancel)?;
                 crate::bg_seal::schedule_handle(Arc::clone(&handle), *d, true)?;
             }
         }
-        wait_bg_seals(engine, handle.name(), &seal_first)?;
+        wait_bg_seals_cancellable(engine, handle.name(), &seal_first, cancel)?;
     }
     for d in &plan.to_close {
         handle.close_partition_date(*d)?;
@@ -807,19 +1018,29 @@ pub(super) fn compress_fence_state(
     })
 }
 
-/// Settle bg seals/vacuums/compresses for `dates` (called under the
-/// gate in the log phase, after the pipeline applied through).
+/// Settle bg seals/vacuums/compresses for `dates`. #496: callers
+/// run this **gate-free** (before taking the gate/barrier) and
+/// recheck `any_layout_inflight` + the captured fences under the
+/// gate; the old form settled under the gate in the log phase.
+/// Honours the cancel token between 50 ms slices.
 fn settle_compress_targets(
     engine: &crate::Engine,
     table_name: &str,
     dates: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
 ) -> Result<()> {
-    wait_bg_seals(engine, table_name, dates)?;
+    wait_bg_seals_cancellable(engine, table_name, dates, cancel)?;
     if let Some(root) = engine.root() {
         let targets: Vec<(String, crate::types::Date)> =
             dates.iter().map(|d| (table_name.to_string(), *d)).collect();
-        crate::bg_vacuum::wait_partitions_settled(root, &targets);
-        crate::bg_compress::wait_partitions_settled(root, &targets);
+        crate::bg_vacuum::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+        crate::bg_compress::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+    } else {
+        check_token(cancel)?;
     }
     Ok(())
 }
@@ -832,8 +1053,10 @@ fn wait_bg_compresses(
     engine: &crate::Engine,
     table_name: &str,
     dates: &[crate::types::Date],
+    cancel: Option<&CancelToken>,
 ) -> Result<()> {
     let Some(root) = engine.root() else {
+        check_token(cancel)?;
         return Ok(());
     };
     for d in dates {
@@ -842,7 +1065,7 @@ fn wait_bg_compresses(
             None => crate::tiering::date_root_on_disk(root, *d),
         }?;
         let part = date_root.join(table_name);
-        crate::bg_compress::wait_result_settled(&part, *d)?;
+        crate::bg_compress::wait_result_settled_cancellable(&part, *d, &|| check_token(cancel))?;
     }
     Ok(())
 }
@@ -879,44 +1102,70 @@ pub(super) fn repl_compress(
         // before. The prediction encode and the bg-publish wait
         // below run WITHOUT the gate (#447): writes flow during
         // both; the log phase rechecks every captured fence.
+        // #496: settle BEFORE the gate (cancellable); under the
+        // gate, a non-blocking inflight recheck drops the gate and
+        // re-settles gate-free. The plan is computed post-barrier
+        // in the successful attempt, so it names published layouts
+        // exactly as followers will see them.
         let to_compress: Vec<crate::types::Date> = {
-            let _gate = rt.lock_write_gate();
-            let _barrier =
-                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-            // Settle bg seals scheduled by earlier applies so the
-            // preflight and the recorded source descriptors name the
-            // published layout, exactly as followers will see it.
-            let settle_dates = seal_dates(engine, table, date)?;
-            wait_bg_seals(engine, &tname, &settle_dates)?;
-            let fresh = engine.lookup_table(table)?;
-            let plan = compress_plan(engine, &fresh, date)?;
-            if !plan.to_close.is_empty() {
-                check_token(cancel)?;
-                let closes: Vec<crate::repl::RecordKind> = plan
-                    .to_close
-                    .iter()
-                    .map(|d| crate::repl::RecordKind::ClosePartition {
-                        table: tname.clone(),
-                        date: *d,
-                    })
-                    .collect();
-                rt.propose_blocking(closes)?;
-                // The close must actually have landed before we record
-                // descriptors: a deferred/skipped close would otherwise
-                // let the CompressPartition fence on `require_closed`.
-                let fresh = engine.lookup_table(table)?;
-                for d in &plan.to_close {
-                    if !fresh.is_closed(*d) {
-                        return Err(Error::Unsupported(format!(
-                            "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
-                             take effect (the close was deferred or skipped); retry \
-                             COMPRESS TABLE"
-                        )));
+            let mut planned: Option<Vec<crate::types::Date>> = None;
+            for _attempt in 0..3 {
+                let settle_dates = seal_dates(engine, table, date)?;
+                wait_bg_seals_cancellable(engine, &tname, &settle_dates, cancel)?;
+                let inflight_targets: Vec<(String, Date)> =
+                    settle_dates.iter().map(|d| (tname.clone(), *d)).collect();
+                let attempt_plan = {
+                    let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
+                    let _barrier =
+                        rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                    if any_layout_inflight(engine, &inflight_targets) {
+                        None
+                    } else {
+                        let fresh = engine.lookup_table(table)?;
+                        let plan = compress_plan(engine, &fresh, date)?;
+                        if !plan.to_close.is_empty() {
+                            check_token(cancel)?;
+                            let closes: Vec<crate::repl::RecordKind> = plan
+                                .to_close
+                                .iter()
+                                .map(|d| crate::repl::RecordKind::ClosePartition {
+                                    table: tname.clone(),
+                                    date: *d,
+                                })
+                                .collect();
+                            rt.propose_blocking(closes)?;
+                            // The close must actually have landed before we record
+                            // descriptors: a deferred/skipped close would otherwise
+                            // let the CompressPartition fence on `require_closed`.
+                            let fresh = engine.lookup_table(table)?;
+                            for d in &plan.to_close {
+                                if !fresh.is_closed(*d) {
+                                    return Err(Error::Unsupported(format!(
+                                        "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                                         take effect (the close was deferred or skipped); retry \
+                                         COMPRESS TABLE"
+                                    )));
+                                }
+                            }
+                        }
+                        Some(plan.to_compress)
                     }
+                };
+                if let Some(tc) = attempt_plan {
+                    planned = Some(tc);
+                    break;
                 }
             }
-            plan.to_compress
+            match planned {
+                Some(tc) => tc,
+                None => {
+                    return Err(Error::SchemaChanged(
+                        "partition layout changed during COMPRESS TABLE; retry COMPRESS TABLE"
+                            .into(),
+                    ))
+                }
+            }
         };
         if to_compress.is_empty() {
             return Ok(QueryResult::Command {
@@ -926,7 +1175,7 @@ pub(super) fn repl_compress(
         }
         check_token(cancel)?;
         // Prediction encode, gate-free (#447).
-        let captures = capture_compress(engine, table, &tname, &to_compress)?;
+        let captures = capture_compress(engine, table, &tname, &to_compress, cancel)?;
         if captures.is_empty() {
             return Ok(QueryResult::Command {
                 tag: "COMPRESS TABLE".to_string(),
@@ -935,58 +1184,105 @@ pub(super) fn repl_compress(
         }
         let capture_dates: Vec<crate::types::Date> = captures.iter().map(|c| c.date).collect();
         let affected = captures.len() as u64;
-        // Phase B (gate+barrier): settle, recheck every fence, log.
+        // Phase B (gate+barrier): #496 settle gate-free first
+        // (cancellable), then under the gate recheck inflight +
+        // every captured fence before logging; an inflight job at
+        // recheck drops the gate and re-settles.
         {
-            let _gate = rt.lock_write_gate();
-            let _barrier =
-                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-            settle_compress_targets(engine, &tname, &capture_dates)?;
-            recheck_compress_captures(engine, table, &captures)?;
-            check_token(cancel)?;
-            let entries = compress_entries_from_captures(&tname, &captures);
-            rt.propose_blocking(entries)?;
+            let inflight_targets: Vec<(String, Date)> =
+                capture_dates.iter().map(|d| (tname.clone(), *d)).collect();
+            let mut logged = false;
+            for _attempt in 0..3 {
+                settle_compress_targets(engine, &tname, &capture_dates, cancel)?;
+                {
+                    let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
+                    let _barrier =
+                        rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                    if !any_layout_inflight(engine, &inflight_targets) {
+                        recheck_compress_captures(engine, table, &captures)?;
+                        check_token(cancel)?;
+                        let entries = compress_entries_from_captures(&tname, &captures);
+                        rt.propose_blocking(entries)?;
+                        logged = true;
+                    }
+                }
+                if logged {
+                    break;
+                }
+            }
+            if !logged {
+                return Err(Error::SchemaChanged(
+                    "partition layout changed during COMPRESS TABLE; retry COMPRESS TABLE".into(),
+                ));
+            }
         }
         // Gate released: wait unlocked for the bg publishes the
         // records scheduled on this leader.
-        wait_bg_compresses(engine, &tname, &capture_dates)?;
+        wait_bg_compresses(engine, &tname, &capture_dates, cancel)?;
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
             rows_affected: affected,
         });
     }
-    // Phase A (barrier+write lock): plan + logged closes, as before.
+    // Phase A (barrier+write lock): plan + logged closes. #496:
+    // settle BEFORE the barrier (cancellable) with an under-lock
+    // inflight recheck + gate-free re-settle retry, mirroring the
+    // Raft arm above.
     let to_compress: Vec<crate::types::Date> = {
-        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        let settle_dates = seal_dates(engine, table, date)?;
-        wait_bg_seals(engine, &tname, &settle_dates)?;
-        let fresh = engine.lookup_table(table)?;
-        let plan = compress_plan(engine, &fresh, date)?;
-        if !plan.to_close.is_empty() {
-            check_token(cancel)?;
-            let closes: Vec<crate::repl::RecordKind> = plan
-                .to_close
-                .iter()
-                .map(|d| crate::repl::RecordKind::ClosePartition {
-                    table: tname.clone(),
-                    date: *d,
-                })
-                .collect();
-            let rec = engine.log_and_apply_batch_locked(closes)?;
-            engine.wait_ack_mode(rec.seq)?;
-            let fresh = engine.lookup_table(table)?;
-            for d in &plan.to_close {
-                if !fresh.is_closed(*d) {
-                    return Err(Error::Unsupported(format!(
-                        "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
-                         take effect (the close was deferred or skipped); retry \
-                         COMPRESS TABLE"
-                    )));
+        let mut planned: Option<Vec<crate::types::Date>> = None;
+        for _attempt in 0..3 {
+            let settle_dates = seal_dates(engine, table, date)?;
+            wait_bg_seals_cancellable(engine, &tname, &settle_dates, cancel)?;
+            let inflight_targets: Vec<(String, Date)> =
+                settle_dates.iter().map(|d| (tname.clone(), *d)).collect();
+            let attempt_plan = {
+                let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+                let _lock = lock_repl_write_cancellable(engine, cancel)?;
+                if any_layout_inflight(engine, &inflight_targets) {
+                    None
+                } else {
+                    let fresh = engine.lookup_table(table)?;
+                    let plan = compress_plan(engine, &fresh, date)?;
+                    if !plan.to_close.is_empty() {
+                        check_token(cancel)?;
+                        let closes: Vec<crate::repl::RecordKind> = plan
+                            .to_close
+                            .iter()
+                            .map(|d| crate::repl::RecordKind::ClosePartition {
+                                table: tname.clone(),
+                                date: *d,
+                            })
+                            .collect();
+                        let rec = engine.log_and_apply_batch_locked(closes)?;
+                        engine.wait_ack_mode(rec.seq)?;
+                        let fresh = engine.lookup_table(table)?;
+                        for d in &plan.to_close {
+                            if !fresh.is_closed(*d) {
+                                return Err(Error::Unsupported(format!(
+                                    "COMPRESS TABLE: closing partition {d} of table {tname:?} did not \
+                                     take effect (the close was deferred or skipped); retry \
+                                     COMPRESS TABLE"
+                                )));
+                            }
+                        }
+                    }
+                    Some(plan.to_compress)
                 }
+            };
+            if let Some(tc) = attempt_plan {
+                planned = Some(tc);
+                break;
             }
         }
-        plan.to_compress
+        match planned {
+            Some(tc) => tc,
+            None => {
+                return Err(Error::SchemaChanged(
+                    "partition layout changed during COMPRESS TABLE; retry COMPRESS TABLE".into(),
+                ))
+            }
+        }
     };
     if to_compress.is_empty() {
         return Ok(QueryResult::Command {
@@ -996,7 +1292,7 @@ pub(super) fn repl_compress(
     }
     check_token(cancel)?;
     // Prediction encode, gate-free (#447).
-    let captures = capture_compress(engine, table, &tname, &to_compress)?;
+    let captures = capture_compress(engine, table, &tname, &to_compress, cancel)?;
     if captures.is_empty() {
         return Ok(QueryResult::Command {
             tag: "COMPRESS TABLE".to_string(),
@@ -1005,19 +1301,40 @@ pub(super) fn repl_compress(
     }
     let capture_dates: Vec<crate::types::Date> = captures.iter().map(|c| c.date).collect();
     let affected = captures.len() as u64;
-    // Phase B (barrier+write lock): settle, recheck, log+apply. The
-    // inline apply only schedules the bg compress jobs.
+    // Phase B (barrier+write lock): #496 settle gate-free first
+    // (cancellable), then under the lock recheck inflight + every
+    // captured fence before logging. The inline apply only
+    // schedules the bg compress jobs.
     {
-        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-        let _lock = lock_repl_write_cancellable(engine, cancel)?;
-        settle_compress_targets(engine, &tname, &capture_dates)?;
-        recheck_compress_captures(engine, table, &captures)?;
-        let entries = compress_entries_from_captures(&tname, &captures);
-        let rec = engine.log_and_apply_batch_locked(entries)?;
-        engine.wait_ack_mode(rec.seq)?;
+        let inflight_targets: Vec<(String, Date)> =
+            capture_dates.iter().map(|d| (tname.clone(), *d)).collect();
+        let mut logged = false;
+        for _attempt in 0..3 {
+            settle_compress_targets(engine, &tname, &capture_dates, cancel)?;
+            {
+                let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+                let _lock = lock_repl_write_cancellable(engine, cancel)?;
+                if !any_layout_inflight(engine, &inflight_targets) {
+                    recheck_compress_captures(engine, table, &captures)?;
+                    check_token(cancel)?;
+                    let entries = compress_entries_from_captures(&tname, &captures);
+                    let rec = engine.log_and_apply_batch_locked(entries)?;
+                    engine.wait_ack_mode(rec.seq)?;
+                    logged = true;
+                }
+            }
+            if logged {
+                break;
+            }
+        }
+        if !logged {
+            return Err(Error::SchemaChanged(
+                "partition layout changed during COMPRESS TABLE; retry COMPRESS TABLE".into(),
+            ));
+        }
     }
     // Locks released: wait unlocked for the bg publishes.
-    wait_bg_compresses(engine, &tname, &capture_dates)?;
+    wait_bg_compresses(engine, &tname, &capture_dates, cancel)?;
     Ok(QueryResult::Command {
         tag: "COMPRESS TABLE".to_string(),
         rows_affected: affected,
@@ -1053,8 +1370,14 @@ pub(super) fn vacuum_targets(
     Ok(out)
 }
 
-fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Result<()> {
+fn wait_bg_vacuums(
+    engine: &crate::Engine,
+    table: &str,
+    dates: &[Date],
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     let Some(root) = engine.root() else {
+        check_token(cancel)?;
         return Ok(());
     };
     for d in dates {
@@ -1064,7 +1387,9 @@ fn wait_bg_vacuums(engine: &crate::Engine, table: &str, dates: &[Date]) -> Resul
             None => crate::tiering::date_root_on_disk(root, *d),
         }?;
         let part = date_root.join(table);
-        crate::bg_vacuum::wait_vacuum_result_settled(&part, *d)?;
+        crate::bg_vacuum::wait_vacuum_result_settled_cancellable(&part, *d, &|| {
+            check_token(cancel)
+        })?;
     }
     Ok(())
 }
@@ -1094,7 +1419,7 @@ pub(super) fn execute_vacuum(
         }
         let mut mine = Vec::new();
         {
-            let _commit = handle.commit_guard();
+            let _commit = handle.commit_guard_cancellable(cancel)?;
             for d in dates {
                 check_token(cancel)?;
                 match handle.vacuum_waste_for_date(*d) {
@@ -1132,7 +1457,7 @@ pub(super) fn execute_vacuum(
         }
     }
     for (tname, dates) in &scheduled {
-        wait_bg_vacuums(engine, tname, dates)?;
+        wait_bg_vacuums(engine, tname, dates, cancel)?;
     }
     Ok(QueryResult::Command {
         tag: "VACUUM".to_string(),
@@ -1287,7 +1612,7 @@ pub(super) fn repl_vacuum(
                 captures.iter().map(|c| (c.table.clone(), c.date)).collect();
             let mut logged = false;
             {
-                let _gate = rt.lock_write_gate();
+                let _gate = rt.lock_write_gate_cancellable(&|| check_token(cancel))?;
                 let _barrier =
                     rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
                 rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
@@ -1305,7 +1630,7 @@ pub(super) fn repl_vacuum(
             if logged {
                 // Gate released: wait unlocked for the bg publishes.
                 for (t, d) in &waits {
-                    wait_bg_vacuums(engine, t, &[*d])?;
+                    wait_bg_vacuums(engine, t, &[*d], cancel)?;
                 }
                 return Ok(QueryResult::Command {
                     tag: "VACUUM".to_string(),
@@ -1342,7 +1667,7 @@ pub(super) fn repl_vacuum(
         if logged {
             // Locks released: wait unlocked for the bg publishes.
             for (t, d) in &waits {
-                wait_bg_vacuums(engine, t, &[*d])?;
+                wait_bg_vacuums(engine, t, &[*d], cancel)?;
             }
             return Ok(QueryResult::Command {
                 tag: "VACUUM".to_string(),

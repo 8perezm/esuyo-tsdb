@@ -295,6 +295,33 @@ impl RaftRuntime {
         }
     }
 
+    /// Cancellable [`Self::lock_write_gate`] for statement paths
+    /// (#496): spin on `try_lock` with a 1 ms cadence, running
+    /// `check` (the statement cancel token) between polls, so a
+    /// statement queued behind a long gate holder abandons before
+    /// logging anything instead of waiting the holder out. Poison
+    /// is recovered exactly like the plain lock.
+    pub fn lock_write_gate_cancellable(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            match self.write_gate.try_lock() {
+                Ok(g) => {
+                    check()?;
+                    return Ok(g);
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    check()?;
+                    return Ok(p.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            check()?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn lock_pipeline_inner(&self) -> MutexGuard<'_, PipelineInner> {
         match self.pipeline_inner.lock() {
             Ok(g) => g,
@@ -325,6 +352,32 @@ impl RaftRuntime {
         match self.pipeline_submit_lock.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
+        }
+    }
+
+    /// Cancellable [`Self::lock_pipeline_submit`] for statement
+    /// paths (#496): spin on `try_lock` with a 1 ms cadence,
+    /// running `check` between polls. Statement callers take it
+    /// before reserving/submitting anything, so abandoning the
+    /// wait leaves no reservation behind.
+    pub fn lock_pipeline_submit_cancellable(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<MutexGuard<'_, ()>> {
+        loop {
+            match self.pipeline_submit_lock.try_lock() {
+                Ok(g) => {
+                    check()?;
+                    return Ok(g);
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    check()?;
+                    return Ok(p.into_inner());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            check()?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 

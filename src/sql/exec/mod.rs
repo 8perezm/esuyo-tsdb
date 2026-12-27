@@ -629,6 +629,9 @@ pub(crate) use self::maint::run_auto_vacuum_sweep;
 pub(crate) use self::maint::run_auto_vacuum_sweep_table;
 use self::maint::vacuum_targets;
 use self::maint::wait_vacuum_before_reserve;
+// `wait_layout_settled` (non-cancellable) is retained for the
+// #366 test choreography; statement paths use the cancellable form.
+#[allow(unused_imports)]
 use self::maint::{wait_layout_settled, wait_layout_settled_cancellable};
 use self::matview::execute_create_matview;
 use self::matview::execute_drop_matview;
