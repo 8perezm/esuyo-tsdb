@@ -1378,15 +1378,26 @@ fn execute_delete_once(
     // inside the closure (`publish_staged_deleted_bitmap`); see
     // `gc_inert_overlay_artifacts` for why the sweep then cannot
     // unlink a staged-but-not-yet-flipped artifact.
-    for s in &staged {
-        if let Some(bm) = &s.bitmap {
-            if let Err(e) =
-                crate::partition::stage_deleted_bitmap(&s.part_root, txid, bm.as_bytes())
-            {
-                cleanup_delete_bitmaps(&staged, txid);
-                return Err(e);
+    // #507: partitions are independent (one staging file + fsync +
+    // directory fsync each); stage them side by side instead of one
+    // journal-commit wait per partition on a saturated disk. The
+    // standalone variant keeps its directory fsync (the journal does
+    // not carry the bitmap bytes; see `stage_deleted_bitmap`).
+    if let Err(e) = crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged
+            .iter()
+            .filter(|s| s.bitmap.is_some())
+            .collect::<Vec<_>>(),
+        |s: &StagedDelete| {
+            if let Some(bm) = &s.bitmap {
+                crate::partition::stage_deleted_bitmap(&s.part_root, txid, bm.as_bytes())?;
             }
-        }
+            Ok(())
+        },
+    ) {
+        cleanup_delete_bitmaps(&staged, txid);
+        return Err(e);
     }
     // F7 ordering: sync live column files before the journal
     // marker below can become durable — a durable tombstone
