@@ -3948,6 +3948,179 @@ fn apply_else_branch_snapshot_ignores_later_held_seal_366() {
     assert_eq!(total, 4, "all rows intact after snapshot apply");
 }
 
+/// #498 (rehearsal2-316 kill9-follower104): a `SealPartition`
+/// publish for a TIERED (warm) partition is still queued when a
+/// checkpoint certifies the tree. The seal-watermark clamp must
+/// hold `seal_synced_seq` below the seal record until the publish
+/// lands; otherwise a kill-9 + restart replays the seal record as
+/// already-published (`is_on_disk` against the seal floor), the
+/// publish is lost for good, and the first post-seal Append
+/// (`start_row` fenced against the sealed layout on the leader)
+/// diverges against this node's pre-seal layout and failed-stops
+/// the Raft SM. The clamp registration resolved the owning
+/// replication state by engine-root prefix only, which a warm
+/// tier root (a sibling of the data root) never matches; the
+/// publish was parked deterministically at the bg-seal pause
+/// point so the checkpoint races nothing.
+#[test]
+fn tiered_seal_publish_clamps_seal_watermark_498() {
+    use crate::{ColumnData, ColumnDef, ColumnType};
+
+    let _serial = crate::bg_seal::serial366_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let warm = dir.path().join("warm");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&warm).expect("warm");
+    let state = ReplState::new(
+        root.clone(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "div498-tier-seal".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                tiers: vec![("warm".to_string(), warm.clone())],
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    let date = Date::new(2026, 12, 11).expect("date");
+    let schema = vec![
+        ColumnDef::new("ts", ColumnType::Timestamp).expect("ts col"),
+        ColumnDef::new("sym", ColumnType::Symbol).expect("sym col"),
+        ColumnDef::new("px", ColumnType::Float).expect("px col"),
+    ];
+    let wal = state.wal().expect("wal");
+    let create = wal
+        .append_no_wait(
+            RecordKind::CreateTable {
+                name: "trades".to_string(),
+                schema: schema.clone(),
+                cluster_by: Some("sym".to_string()),
+                primary_key: Vec::new(),
+            },
+            1,
+        )
+        .expect("append create");
+    engine.apply_log_record(&create).expect("apply create");
+    let append = |start_row: u64, syms: Vec<&str>, base: i64| {
+        let n = syms.len() as i64;
+        RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row,
+            columns: vec![
+                ColumnData::Timestamp((0..n).map(|i| base + i).collect()),
+                ColumnData::SymbolStr(
+                    syms.into_iter().map(|s| Some(s.to_string())).collect(),
+                ),
+                ColumnData::Float((0..n).map(|i| (base + i) as f64).collect()),
+            ],
+        }
+    };
+    for rec in [
+        wal.append_no_wait(append(0, vec!["AAA", "BBB", "AAA"], 100), 1)
+            .expect("append 1"),
+        wal.append_no_wait(append(3, vec!["BBB"], 200), 1)
+            .expect("append 2"),
+    ] {
+        engine.apply_log_record(&rec).expect("apply append");
+    }
+    let handle = engine.lookup_table("trades").expect("handle");
+    assert_eq!(handle.physical_row_count_for_date(date).expect("rows"), 4);
+
+    // Move the partition to the warm tier (sibling of the data
+    // root) BEFORE the seal record, exactly as in the incident.
+    let tiers = engine.tier_registry().expect("tier registry");
+    tiers
+        .move_date(
+            date,
+            "warm",
+            crate::tiering::MoveOptions {
+                rate_bytes_per_sec: 0,
+                pin_wait: Duration::from_millis(300),
+                finalize_check: None,
+            },
+        )
+        .expect("tier move to warm");
+    let warm_part = warm.join("2026.12.11").join("trades");
+    assert!(
+        warm_part.join(".schema").exists(),
+        "partition must live under the warm root after the move"
+    );
+
+    // Park the seal publish (bg-seal pause point 3 = before
+    // publish), then apply the seal record: the job is queued and
+    // parked with its publish NOT landed.
+    crate::bg_seal::set_pause_for_root_skipping(3, Some(&warm_part), 0);
+    let seal_rec = wal
+        .append_no_wait(
+            RecordKind::SealPartition {
+                table: "trades".to_string(),
+                date,
+                target_rows: Some(4),
+                expected_epoch: Some(1),
+            },
+            1,
+        )
+        .expect("append seal");
+    let seal_seq = seal_rec.seq;
+    engine.apply_log_record(&seal_rec).expect("apply seal");
+    assert!(
+        crate::bg_seal::wait_pause(3, Duration::from_secs(30)),
+        "seal publish must park at the pause point"
+    );
+
+    // A checkpoint now must NOT certify the seal record: the
+    // watermark stays below it while the publish is queued.
+    engine.checkpoint_applied().expect("checkpoint");
+    assert!(
+        state.persisted_seal_synced_seq() < seal_seq,
+        "seal_synced_seq {} must stay below the unpublished seal record {} (#498)",
+        state.persisted_seal_synced_seq(),
+        seal_seq
+    );
+
+    // Release the publish; it lands the sealed generation.
+    crate::bg_seal::release_pause();
+    crate::bg_seal::wait_all_settled(&root);
+    let layout = handle
+        .current_layout_desc_for_date(date)
+        .expect("layout after seal");
+    assert_eq!(layout.epoch, 1, "seal publish must land at epoch 1");
+    assert_eq!(layout.body_rows, 4, "sealed body covers all rows");
+
+    // Now certification may pass the seal record.
+    engine.checkpoint_applied().expect("checkpoint after seal");
+    assert!(
+        state.persisted_seal_synced_seq() >= seal_seq,
+        "published seal record must certify (seal_synced={} seal_seq={seal_seq})",
+        state.persisted_seal_synced_seq()
+    );
+
+    // The first post-seal Append (start_row fenced against the
+    // sealed layout, as the leader logs it) applies cleanly —
+    // no divergent-overlap failure.
+    let post = wal
+        .append_no_wait(append(4, vec!["AAA"], 300), 1)
+        .expect("append post-seal");
+    engine
+        .apply_log_record(&post)
+        .expect("post-seal append must apply cleanly (#498)");
+    assert_eq!(handle.physical_row_count_for_date(date).expect("rows"), 5);
+    eprintln!("tier498: N=1 tiered seal clamp + post-seal append");
+}
+
 // ---- #495 round 2: boot seeding from durable evidence -----------
 
 fn boot495_open(

@@ -283,11 +283,34 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             .state
             .persisted_synced_seq()
             .max(self.state.certified_floor());
+        // #498 round 2: never report past the seal watermark
+        // either. A persisted pair can hold `synced_seq` ABOVE
+        // `seal_synced_seq` while the record between them is a
+        // seal/vacuum/close publish that never landed (written by
+        // a build whose `mark_synced_to` clamped only the seal
+        // watermark, or any legacy pair of that shape): reporting
+        // it applied makes Openraft skip re-delivery, the publish
+        // is never rescheduled after a restart, and the first
+        // post-seal Append diverges into failed-stop. The derived
+        // certified floor may raise this bound exactly as it
+        // raises `synced`: the checkpoint writer caps every
+        // manifest `lsn` below the lowest pending seal publish,
+        // so `certified_floor >= a seal seq` proves that publish
+        // landed and was certified (the same argument
+        // `retention_floor_cap` makes). Purge/snapshot coverage
+        // still overrides below: it is recorded only after a
+        // certifying sync, and retention never purges past the
+        // seal watermark, so coverage at/past a seal seq proves
+        // the publish is reflected in the snapshot/tree.
+        let seal_synced = self
+            .state
+            .persisted_seal_synced_seq()
+            .max(self.state.certified_floor());
         let coverage_seq = purged_log_id_of(&self.state, &meta)?
             .map(|l| l.index.saturating_add(1))
             .unwrap_or(0);
         let applied = self.state.applied_seq();
-        let proven = applied.min(synced).max(coverage_seq);
+        let proven = applied.min(synced).min(seal_synced).max(coverage_seq);
         if proven < applied {
             self.state.rewind_applied_in_memory(proven);
         }
