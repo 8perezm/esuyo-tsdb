@@ -571,6 +571,16 @@ pub fn wait_all_settled(root: &Path) {
 /// cannot extend the wait indefinitely (see
 /// `bg_seal::wait_inflight_settled` for the starvation shape).
 pub fn wait_inflight_settled(root: &Path) {
+    let _ = wait_inflight_settled_cancellable(root, &|| Ok(()));
+}
+
+/// [`wait_inflight_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#382 round 8).
+pub fn wait_inflight_settled_cancellable(
+    root: &Path,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    check()?;
     let signals: Vec<DoneSignal> = {
         let state = coord().state.lock().expect("bg-vacuum state");
         state
@@ -582,8 +592,9 @@ pub fn wait_inflight_settled(root: &Path) {
             .collect()
     };
     for signal in &signals {
-        let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+        let _ = settle_signal(signal, Duration::from_millis(50), check)?;
     }
+    Ok(())
 }
 
 /// Wait until every in-flight vacuum on the specific `(table, date)`
@@ -592,7 +603,18 @@ pub fn wait_inflight_settled(root: &Path) {
 /// `bg_seal::wait_partitions_settled`; `root` is the engine data
 /// root and partition keys are `root/<date>/<table>`.
 pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    let _ = wait_partitions_settled_cancellable(root, targets, &|| Ok(()));
+}
+
+/// [`wait_partitions_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#382 round 8).
+pub(crate) fn wait_partitions_settled_cancellable(
+    root: &Path,
+    targets: &[(String, Date)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     loop {
+        check()?;
         let signals: Vec<DoneSignal> = {
             let state = coord().state.lock().expect("bg-vacuum state");
             targets
@@ -608,10 +630,10 @@ pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
                 .collect()
         };
         if signals.is_empty() {
-            return;
+            return Ok(());
         }
         for signal in &signals {
-            let _ = settle_signal(signal, Duration::from_secs(30), &|| Ok(()));
+            let _ = settle_signal(signal, Duration::from_millis(50), check)?;
         }
     }
 }
