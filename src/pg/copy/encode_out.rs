@@ -103,12 +103,33 @@ fn encode_csv_row_rs_precision(
     digits: usize,
     interval_style: crate::sql::tz::IntervalStyle,
 ) {
+    // Dispatch once per row on FORCE_QUOTE presence (#246 round 2):
+    // the `false` instantiation is the pre-FORCE_QUOTE loop verbatim
+    // (no force locals, no extra parameter to `encode_csv_field`),
+    // so the default CSV COPY TO path does the same work as main.
+    if spec.force_quote.is_none() {
+        encode_csv_row_rs_impl::<false>(spec, defs, rs, row_idx, out, digits, interval_style)
+    } else {
+        encode_csv_row_rs_impl::<true>(spec, defs, rs, row_idx, out, digits, interval_style)
+    }
+}
+
+fn encode_csv_row_rs_impl<const FORCE: bool>(
+    spec: &CopySpec,
+    defs: &[ColumnDef],
+    rs: &crate::ResultSet,
+    row_idx: usize,
+    out: &mut String,
+    digits: usize,
+    interval_style: crate::sql::tz::IntervalStyle,
+) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
-    // FORCE_QUOTE is resolved once per row (absent in the common
-    // case: one predictable branch per cell, no name matching).
-    let force_all = matches!(spec.force_quote, Some(ForceQuote::All));
+    // FORCE_QUOTE resolution exists only in the `true`
+    // instantiation; with `FORCE == false` both locals are const
+    // (`false` / `None`) and every use below folds away.
+    let force_all = FORCE && matches!(spec.force_quote, Some(ForceQuote::All));
     let force_cols: Option<&[String]> = match &spec.force_quote {
-        Some(ForceQuote::Columns(names)) => Some(names),
+        Some(ForceQuote::Columns(names)) if FORCE => Some(names),
         _ => None,
     };
     for (i, col) in rs.columns.iter().enumerate() {
@@ -129,7 +150,11 @@ fn encode_csv_row_rs_precision(
                             .unwrap_or(false),
                         None => false,
                     };
-                encode_csv_field(spec, &text, delim, force, out)
+                if force {
+                    encode_csv_field::<true>(spec, &text, delim, out)
+                } else {
+                    encode_csv_field::<false>(spec, &text, delim, out)
+                }
             }
         }
     }
@@ -461,7 +486,7 @@ pub(super) fn encode_header_line(spec: &CopySpec, defs: &[ColumnDef]) -> String 
                 line.push(delim);
             }
             // Header names are never FORCE_QUOTE-forced (PG 18.7).
-            encode_csv_field(spec, &def.name, delim, false, &mut line);
+            encode_csv_field::<false>(spec, &def.name, delim, &mut line);
         }
         line.push('\n');
     } else {
@@ -503,7 +528,11 @@ pub(super) fn encode_csv_row(spec: &CopySpec, defs: &[ColumnDef], row: &[Value],
                     .get(i)
                     .map(|d| spec.force_quotes_column(&d.name))
                     .unwrap_or(false);
-                encode_csv_field(spec, &text, delim, force, out)
+                if force {
+                    encode_csv_field::<true>(spec, &text, delim, out)
+                } else {
+                    encode_csv_field::<false>(spec, &text, delim, out)
+                }
             }
         }
     }
