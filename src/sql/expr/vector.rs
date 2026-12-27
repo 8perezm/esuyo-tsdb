@@ -79,6 +79,8 @@ pub enum Vector<'a> {
     UuidOptSlice(&'a [Option<crate::uuid::Uuid>]),
     /// Interval values from an expression (expression-only type).
     IntervalVec(Vec<Option<PgInterval>>),
+    /// Interval values borrowed from a materialised relation (#282).
+    IntervalSlice(&'a [Option<PgInterval>]),
 }
 
 impl<'a> Vector<'a> {
@@ -218,6 +220,10 @@ impl<'a> Vector<'a> {
                 Some(Some(iv)) => ScalarRef::Interval(*iv),
                 _ => ScalarRef::Null,
             },
+            Vector::IntervalSlice(v) => match v.get(i) {
+                Some(Some(iv)) => ScalarRef::Interval(*iv),
+                _ => ScalarRef::Null,
+            },
         }
     }
 
@@ -275,6 +281,8 @@ pub enum ChunkCol<'a> {
     Numeric(&'a [Option<Decimal>]),
     /// Optional UUIDs borrowed from a materialised relation.
     Uuid(&'a [Option<crate::uuid::Uuid>]),
+    /// Optional intervals borrowed from a materialised relation (#282).
+    Interval(&'a [Option<PgInterval>]),
 }
 
 /// A view of one chunk (≤64Ki rows) of one partition: the referenced
@@ -371,6 +379,7 @@ impl<'a> ChunkView<'a> {
             ChunkCol::Text(v) => Vector::TextSlice(v),
             ChunkCol::Numeric(v) => Vector::NumericOptSlice(v),
             ChunkCol::Uuid(v) => Vector::UuidOptSlice(v),
+            ChunkCol::Interval(v) => Vector::IntervalSlice(v),
         })
     }
 }

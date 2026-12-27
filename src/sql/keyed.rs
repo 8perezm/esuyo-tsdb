@@ -205,9 +205,10 @@ fn encode_component(out: &mut Vec<u8>, v: &Value) {
         Value::Date(ns) => push_tagged(out, 8, &ns.to_le_bytes()),
         Value::Time(ns) => push_tagged(out, 9, &ns.to_le_bytes()),
         Value::TimestampTz(ns) => push_tagged(out, 10, &ns.to_le_bytes()),
-        // Canonical binary triple (months, days, ns), never styled
-        // text: key bytes must not depend on the building session's
-        // `intervalstyle` (#271).
+        // Normalised total (1 month = 30 days, 1 day = 24 hours),
+        // never styled text: key bytes must not depend on the
+        // building session's `intervalstyle` (#271) and must agree
+        // with `=` (#282).
         Value::Interval(iv) => push_tagged(out, 11, &iv.canonical_key_bytes()),
         Value::Numeric(d) => push_tagged(out, 6, decimal_key_string(d).as_bytes()),
         Value::Uuid(u) => push_tagged(out, 7, u.as_bytes()),
@@ -244,6 +245,7 @@ pub(crate) fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Time(x), Value::Time(y)) => x == y,
         (Value::TimestampTz(x), Value::TimestampTz(y)) => x == y,
         (Value::Numeric(x), Value::Numeric(y)) => x == y,
+        (Value::Interval(x), Value::Interval(y)) => x.total_ns_pg() == y.total_ns_pg(),
         (Value::Uuid(x), Value::Uuid(y)) => x == y,
         _ => false,
     }
@@ -1247,8 +1249,9 @@ mod tests {
     #[test]
     fn interval_keys_are_style_independent() {
         use crate::sql::tz::{enter_interval_style, IntervalStyle, PgInterval};
-        // #271: canonical (months, days, ns) bytes — identical under
-        // every session intervalstyle, distinct for distinct triples.
+        // #271/#282: normalised-total bytes — identical under every
+        // session intervalstyle, and equal totals share a key even
+        // when the (months, days, ns) triples differ.
         let iv = PgInterval {
             months: 14,
             days: 3,
@@ -1280,6 +1283,17 @@ mod tests {
             ns: 0,
         })];
         assert_ne!(encode_key(&other, &[0]), encode_key(&mon, &[0]));
+        // Why (changed after #282): '1 mon + 30 days' (60d total) vs
+        // '1 mon' (30d) still differ above, but '1 mon' and '30 days'
+        // compare equal in PostgreSQL, so their keys must now match
+        // (before #282 distinct triples gave distinct keys).
+        let days30 = vec![Value::Interval(PgInterval {
+            months: 0,
+            days: 30,
+            ns: 0,
+        })];
+        assert_eq!(encode_key(&days30, &[0]), encode_key(&mon, &[0]));
+        assert!(values_equal(&mon[0], &days30[0]));
     }
 
     #[test]

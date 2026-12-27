@@ -1120,6 +1120,22 @@ pub(super) fn compute_window_column_fast(
                 )?;
                 Some(RelCol::Uuid(buf))
             }
+            RelCol::Interval(_) => {
+                let buf = run_parallel(
+                    def,
+                    &perm,
+                    &segments,
+                    &arg_col,
+                    &default_col,
+                    &order,
+                    cancel,
+                    None,
+                    |slot: &mut Option<crate::sql::tz::PgInterval>, _v| {
+                        *slot = None;
+                    },
+                )?;
+                Some(RelCol::Interval(buf))
+            }
         }
     } else {
         for &(gs, ge) in &segments {
