@@ -504,25 +504,28 @@ impl Engine {
     /// `sidecar-corrupt`, and `in-memory` for mem tables.
     /// Read-only; any other shape falls through to the real parser.
     pub(super) fn try_verify_table(&self, sql: &str) -> Result<Option<QueryResult>> {
+        // #238: slice the original text and compare keywords
+        // case-insensitively instead of lowercasing the whole
+        // statement. Only the table-name token is lowercased,
+        // exactly as the old whole-text version passed it on.
         let trimmed = sql.trim().trim_end_matches(';').trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("verify") else {
+        let Some(rest) = super::engine_dispatch::strip_prefix_ci(trimmed, "verify") else {
             return Ok(None);
         };
         if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
-        let Some(rest) = rest.trim_start().strip_prefix("table") else {
+        let Some(rest) = super::engine_dispatch::strip_prefix_ci(rest.trim_start(), "table") else {
             return Ok(None);
         };
         if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
-        let name = rest.trim().trim_matches('"');
+        let name = rest.trim().trim_matches('"').to_ascii_lowercase();
         if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == ';') {
             return Ok(None);
         }
-        let handle = self.lookup_table(name)?;
+        let handle = self.lookup_table(&name)?;
         let mut rows: Vec<Vec<Value>> = Vec::new();
         for date in handle.list_dates()? {
             let partition = date.to_string();

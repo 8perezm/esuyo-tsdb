@@ -60,6 +60,7 @@ pub(crate) use self::spec::parse_copy_spec;
 pub(crate) use self::spec::CopyDirection;
 pub(crate) use self::spec::CopyFormat;
 pub(crate) use self::spec::CopySpec;
+pub(crate) use self::spec::ForceQuote;
 #[cfg(test)]
 pub(crate) use self::spec::SubscribeSpec;
 use self::state::after_eof_err;
