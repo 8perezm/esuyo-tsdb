@@ -342,6 +342,7 @@ pub(super) fn vector_to_result_column(
         Vector::UuidVec(s) => ResultColumn::Uuid(s.clone()),
         Vector::UuidOptSlice(s) => ResultColumn::Uuid(s.to_vec()),
         Vector::IntervalVec(s) => ResultColumn::Interval(s.clone()),
+        Vector::IntervalSlice(s) => ResultColumn::Interval(s.to_vec()),
     };
     let kind_ok = match (&col, ty) {
         (ResultColumn::Bool(_), SqlType::Bool) => true,
@@ -855,6 +856,7 @@ fn relcol_matches_ty(col: &RelCol, ty: SqlType) -> bool {
             )
             | (RelCol::Numeric(_), SqlType::Numeric(_))
             | (RelCol::Uuid(_), SqlType::Uuid)
+            | (RelCol::Interval(_), SqlType::Interval)
     )
 }
 
@@ -1021,6 +1023,9 @@ fn relcol_to_result_column(
             (RelCol::Uuid(v), SqlType::Uuid) => {
                 ResultColumn::Uuid(convert_slice_checked(v, n, cancel, |&v| v)?)
             }
+            (RelCol::Interval(v), SqlType::Interval) => {
+                ResultColumn::Interval(convert_slice_checked(v, n, cancel, |&v| v)?)
+            }
             _ => return Ok(None),
         };
     check_token(cancel)?;
@@ -1109,6 +1114,13 @@ fn relcol_key_cmp(
         RelCol::Uuid(v) => {
             let va = v.get(a).copied().flatten();
             let vb = v.get(b).copied().flatten();
+            (va.is_none(), vb.is_none(), va.cmp(&vb))
+        }
+        RelCol::Interval(v) => {
+            // PostgreSQL interval order is by normalised total
+            // (1 month = 30 days, 1 day = 24 hours), #282.
+            let va = v.get(a).and_then(|o| o.map(|iv| iv.total_ns_pg()));
+            let vb = v.get(b).and_then(|o| o.map(|iv| iv.total_ns_pg()));
             (va.is_none(), vb.is_none(), va.cmp(&vb))
         }
     };
@@ -1527,12 +1539,16 @@ pub(super) fn relcol_from_values(vals: &[Value], ty: SqlType) -> RelCol {
                     .collect(),
             )
         }
-        SqlType::Interval => RelCol::Text(
+        SqlType::Interval => RelCol::Interval(
             vals.iter()
                 .map(|v| match v {
-                    Value::Interval(iv) => Some(crate::sql::tz::format_interval_postgres(*iv)),
+                    Value::Interval(iv) => Some(*iv),
                     Value::Null => None,
-                    other => other.to_text(),
+                    // A text spelling arriving here (bind params and
+                    // other text carriers) parses back to the triple
+                    // so identity stays interval-typed (#282).
+                    Value::Text(s) => crate::sql::tz::parse_interval_full(s),
+                    _ => None,
                 })
                 .collect(),
         ),
@@ -1672,6 +1688,11 @@ pub(super) fn relation_from_rows(rows: &[Vec<Value>], types: &[SqlType]) -> Rela
                 (RelCol::Numeric(v), _) => v.push(None),
                 (RelCol::Uuid(v), Value::Uuid(u)) => v.push(Some(u)),
                 (RelCol::Uuid(v), _) => v.push(None),
+                (RelCol::Interval(v), Value::Interval(iv)) => v.push(Some(iv)),
+                (RelCol::Interval(v), Value::Text(s)) => {
+                    v.push(crate::sql::tz::parse_interval_full(&s))
+                }
+                (RelCol::Interval(v), _) => v.push(None),
             }
         }
     }
@@ -1719,6 +1740,7 @@ pub(super) fn relation_chunk<'a>(
             RelCol::Text(v) => ChunkCol::Text(clamp(v, &range)),
             RelCol::Numeric(v) => ChunkCol::Numeric(clamp(v, &range)),
             RelCol::Uuid(v) => ChunkCol::Uuid(clamp(v, &range)),
+            RelCol::Interval(v) => ChunkCol::Interval(clamp(v, &range)),
         }));
     }
     ChunkView {
@@ -2059,6 +2081,7 @@ fn result_column_to_relcol(col: &ResultColumn, ty: SqlType) -> Option<RelCol> {
                 .collect(),
         ),
         (SqlType::Uuid, RC::Uuid(v)) => RelCol::Uuid(v.clone()),
+        (SqlType::Interval, RC::Interval(v)) => RelCol::Interval(v.clone()),
         _ => return None,
     })
 }
@@ -2184,6 +2207,11 @@ pub(super) fn extract_col_keys(
                         .map(|o| (*o).and_then(|u| (!u.is_null()).then_some(JoinKey::Uuid(u))))
                         .collect(),
                 ),
+                (RelCol::Interval(v), KeyMode::IntervalK) => Some(
+                    v.iter()
+                        .map(|o| o.map(|iv| JoinKey::Interval(iv.total_ns_pg())))
+                        .collect(),
+                ),
                 _ => None,
             };
             if let Some(v) = fast {
@@ -2224,6 +2252,13 @@ pub(super) fn extract_col_keys(
                     (idx != SYMBOL_NULL).then_some(JoinKey::S(idx))
                 }
                 (KeyMode::Uuid, super::super::expr::ScalarRef::Uuid(u)) => Some(JoinKey::Uuid(u)),
+                (KeyMode::IntervalK, super::super::expr::ScalarRef::Interval(iv)) => {
+                    Some(JoinKey::Interval(iv.total_ns_pg()))
+                }
+                (KeyMode::IntervalK, super::super::expr::ScalarRef::Text(s)) => {
+                    crate::sql::tz::parse_interval_full(s)
+                        .map(|iv| JoinKey::Interval(iv.total_ns_pg()))
+                }
                 (KeyMode::Str, super::super::expr::ScalarRef::Numeric8(c, scale)) => {
                     Some(JoinKey::N(Decimal::from_coeff8(c, scale).canonical_key()))
                 }
@@ -2347,6 +2382,10 @@ fn rel_key_word(col: &RelCol, row: usize, mode: KeyMode, dict: &SymSnapshot) -> 
             stream_hash_bytes(dict.get_str(x)?)
         }
         (RelCol::Text(v), KeyMode::Str) => stream_hash_bytes(v.get(row).and_then(|o| o.as_ref())?),
+        (RelCol::Interval(v), KeyMode::IntervalK) => {
+            let iv = v.get(row).and_then(|o| *o)?;
+            stream_hash_raw(&iv.total_ns_pg().to_be_bytes())
+        }
         _ => return None,
     })
 }
@@ -2583,6 +2622,12 @@ pub(super) fn relcol_get_value(col: &RelCol, i: usize, dict: &SymSnapshot) -> Va
             .copied()
             .flatten()
             .map(Value::Uuid)
+            .unwrap_or(Value::Null),
+        RelCol::Interval(v) => v
+            .get(i)
+            .copied()
+            .flatten()
+            .map(Value::Interval)
             .unwrap_or(Value::Null),
     }
 }

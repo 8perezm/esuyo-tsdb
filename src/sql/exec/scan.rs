@@ -2715,6 +2715,11 @@ pub(super) fn splice_fast_key_component(col: &RelCol, i: usize) -> KeyVal {
             .and_then(|o| o.as_ref().copied())
             .map(KeyVal::Uuid)
             .unwrap_or(KeyVal::Null),
+        RelCol::Interval(v) => v
+            .get(i)
+            .and_then(|o| o.as_ref().copied())
+            .map(|iv| KeyVal::Interval(iv.total_ns_pg()))
+            .unwrap_or(KeyVal::Null),
     }
 }
 
