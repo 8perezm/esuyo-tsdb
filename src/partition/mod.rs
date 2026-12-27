@@ -154,6 +154,7 @@ use self::journal::validate_update_journal_patch;
 pub(crate) use self::journal::CopyJournalRecord;
 pub(crate) use self::journal::DeleteJournalPartition;
 pub(crate) use self::journal::UpdateJournalPartition;
+pub(crate) use self::live::certify_live_partition;
 pub use self::live::cleanup_orphan_partition_skeletons;
 pub use self::live::cleanup_tx_staging;
 pub(crate) use self::live::copy_tmp_dir_name;
@@ -167,12 +168,15 @@ pub(crate) use self::live::partition_carries_data_evidence;
 pub use self::live::partition_dir_has_rows;
 pub(crate) use self::live::partition_has_staging_entries;
 pub(crate) use self::live::partition_has_staging_entries_excluding;
+pub(crate) use self::live::prepare_live_partition_presynced;
 pub(crate) use self::live::presync_live_partition;
 use self::live::quarantine_suffix;
 pub(crate) use self::live::rollback_new_partition_publish;
 pub(crate) use self::live::rollback_segment_rename;
 pub(crate) use self::live::schema_less_partition_is_provably_empty;
 pub(crate) use self::live::sync_live_partition;
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(unused_imports)]
 pub(crate) use self::live::sync_live_partition_presynced;
 use self::live::transform_text_segment;
 pub(crate) use self::live::tx_staging_txid;

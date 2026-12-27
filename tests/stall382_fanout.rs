@@ -84,19 +84,18 @@ fn multi_partition_delete_does_not_sync_serially_382() {
     assert_eq!(count(&engine, "px >= 0"), (PARTITIONS * 9) as i64);
 }
 
-/// #382 round 10 (apply-failure behaviour): since round 9 the apply
-/// attempts every partition even when one fails, so the other
-/// partitions' pointers flip on disk while the apply returns Err.
-/// That is safe only because the caller poisons (manual leader) /
-/// failed-stops (Raft) and restart replay re-applies the retained WAL
-/// record idempotently (duplicate-pointer skip for the flipped
-/// partitions, a fresh attempt for the failed one). This test blocks
-/// one partition's directory so its bitmap staging fails, checks the
-/// other five flipped and the blocked one did not, then unblocks,
-/// restarts, and requires exact convergence.
+/// #382 round 10/11 (apply-failure behaviour): round 9's fan-out
+/// flipped the other partitions before poisoning (review NO-GO:
+/// backup then certified the mixed tree). Round 11 makes apply
+/// publication two-phase — prepare all partitions in parallel, flip
+/// only after every prepare succeeded — so a blocked partition now
+/// flips NO pointer, and online backup refuses the poisoned node
+/// (asserted in `stall382_apply_atomicity`). This test blocks one
+/// partition's directory so its bitmap staging fails, checks zero
+/// flips, then unblocks, restarts, and requires exact convergence.
 #[cfg(unix)]
 #[test]
-fn apply_failure_in_one_partition_still_publishes_others_and_replay_converges_382() {
+fn apply_failure_flips_no_pointer_and_replay_converges_382() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -128,21 +127,15 @@ fn apply_failure_in_one_partition_still_publishes_others_and_replay_converges_38
         result.is_err(),
         "DELETE must fail when one partition cannot stage"
     );
-    // The other partitions flipped their .deleted pointers; the
-    // blocked partition did not.
-    assert!(
-        !blocked.join(".deleted").exists(),
-        "blocked partition must not publish a pointer"
-    );
-    for root in &roots[1..] {
+    // Two-phase publication: no partition flipped.
+    for root in &roots {
         assert!(
-            root.join(".deleted").exists(),
-            "partition {root:?} should have published despite the sibling failure"
+            !root.join(".deleted").exists(),
+            "partition {root:?} flipped despite a sibling failure (two-phase violated)"
         );
     }
     drop(engine);
-    // Restart replay re-applies the retained record: flipped
-    // partitions skip by duplicate pointer, the blocked one lands now.
+    // Restart replay re-applies the retained record and lands it whole.
     let engine = leader(dir.path());
     assert_eq!(
         count(&engine, "px = 3"),
