@@ -1447,6 +1447,34 @@ impl crate::Engine {
             state.poison_apply(reason);
             Err(Error::OutcomeUnknown(msg))
         };
+        // #483/#484 round 4: certification failures no longer reach
+        // this rollback at all — background publishes certify in
+        // their worker (or latch via #404), and a synchronous
+        // close's failed pre-certification latches and skips the
+        // entry, returning Ok. What remains is
+        // an IO failure inside a synchronous
+        // close's inline seal: the pre-apply certification can pass
+        // vacuously (nothing dirty to sync), after which the close's
+        // own staging/dir syncs are the first strict syncs to meet
+        // the fault — before any `CURRENT` flip or `.closed` marker
+        // lands. The close is idempotent and the record is retained
+        // for replay/peers; the retry is a new close record that
+        // re-seals deterministically on every node. Poisoning here
+        // wedged the node for a transient fsync failure (the round-2
+        // compress case).
+        if matches!(orig, Error::Io(_)) && record_has_sync_publish(&record.kind) {
+            // Advance the in-memory applied watermark past this
+            // retained record (the successful-apply path sets it
+            // after the entries run; here the entries failed first).
+            // Without this the record sits below `applied_seq`
+            // forever and every later pipelined statement waits
+            // indefinitely for its apply turn behind it. In-memory
+            // only (no fsync), so the fault cannot fail it; the WAL
+            // record itself is retained for replay/peers as above.
+            let _ = state.set_applied_and_last_write(record.seq);
+            wal.wake_streamers();
+            return Err(orig);
+        }
         if all_append {
             // Roll partitions back first (reverse touch order), then
             // drop the WAL record. Either step failing leaves the

@@ -1,40 +1,6 @@
 use super::*;
 
 impl crate::Engine {
-    /// Whether this record's background publish would materialize
-    /// live overlays into a rewritten body and therefore needs the
-    /// synchronous certification barrier at apply (#476): the
-    /// checkpoint below certifies every record below this one
-    /// (`synced_seq`/`seal_synced_seq` capped just under the pending
-    /// publish seq), so a crash after the publish flips but before
-    /// its own post-publish checkpoint still cannot replay
-    /// pre-publish appends into the rewritten body. Computed
-    /// pre-apply from the record's own fenced overlay identities
-    /// (vacuum), the live overlay snapshot (seal/close), or the
-    /// layout delta (compress — a genuine publish always rewrites
-    /// the body encoding). Overlay-free publishes stay deferred:
-    /// DELETE/UPDATE latency (#382) is unaffected.
-    pub(super) fn publish_barrier(&self, kind: &RecordKind) -> bool {
-        match kind {
-            RecordKind::VacuumPartition {
-                deleted_count,
-                updated_txid,
-                ..
-            } => *deleted_count > 0 || updated_txid.is_some(),
-            RecordKind::CompressPartition {
-                source_desc,
-                expected_desc,
-                ..
-            } => source_desc != expected_desc,
-            RecordKind::SealPartition { table, date, .. }
-            | RecordKind::ClosePartition { table, date } => self
-                .lookup_table(table)
-                .is_ok_and(|h| overlay_publish_risk(&h, *date)),
-            RecordKind::Batch { entries } => entries.iter().any(|e| self.publish_barrier(e)),
-            _ => false,
-        }
-    }
-
     /// Refresh the tier roots the replication state must fsync before
     /// certifying `synced_seq` (#392 S5), from this engine's tier
     /// registry. Called at every certification entry point
@@ -73,6 +39,10 @@ impl crate::Engine {
     /// again, and earlier records must not be replayed into the new
     /// table.
     pub(crate) fn checkpoint_applied(&self) -> Result<()> {
+        self.checkpoint_applied_inner()
+    }
+
+    fn checkpoint_applied_inner(&self) -> Result<()> {
         let Some(state) = self.replication() else {
             return Ok(());
         };
@@ -241,6 +211,11 @@ impl crate::Engine {
                 m.ctime_nsec() as u32,
             ))
         }
+        // Hold the seal-publish guard across the stat walk +
+        // sidecar certify below (released before the fsync loops,
+        // which tolerate vanished paths): a background publish /
+        // deferred cleanup must not remove a generation directory
+        // mid-walk.
         let _seal_pub = crate::cluster::seal_publish_guard();
         let Some(state) = self.replication() else {
             return Ok(saved.clone());

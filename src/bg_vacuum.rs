@@ -916,6 +916,36 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
             mark_done(&job.done, None, None);
             return;
         }
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the build/flip sequence — only when this publish
+        // would bake live overlays (the fenced tombstones/updates
+        // or a live overlay snapshot: `overlay_publish_risk`, the
+        // same predicates the apply-time barrier used). A failure
+        // takes the ordinary build-failure path below (inline
+        // retry, requeue, #404 ceiling, latch) — never an apply
+        // error, never a held publish.
+        if job.record_seq > 0
+            && (fence_vacuum(&job.fence) > 0
+                || job.fence.updated.is_some()
+                || crate::repl::apply::overlay_publish_risk(&job.handle, job.date))
+        {
+            if let Err(err) = crate::bg_seal::certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
+                if !job.explicit && job.attempts < 5 && !hit {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                if record_job_requeues(job) && !hit {
+                    requeue_job(job, tx);
+                    return;
+                }
+                fail(job, err);
+                return;
+            }
+        }
         // In-place COPY deferral, race-closing half: the schedule
         // sites check the tx registry, but a chunk can land after
         // scheduling (and after the fence). The chunk-land hold is

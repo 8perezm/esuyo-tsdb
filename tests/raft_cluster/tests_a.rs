@@ -332,6 +332,17 @@ async fn raft_update_converges_and_survives_leader_restart() {
             wait_applied(node, applied_compress, Duration::from_secs(20)).await;
         }
     }
+    // #483/#484 round 5: `applied` is the Raft apply watermark of the
+    // CompressPartition record — a follower's background compress
+    // publish (certify + encode + flip + overlay GC) was never ordered
+    // before it (publishing never was, on main either; main's
+    // apply-time checkpoint merely gave the follower job time by
+    // accident). Settle every node's bg compress jobs before
+    // asserting the baked `.updated` pointer is gone, exactly like
+    // `assert_byte_identical` settles bg seals. No assertion changed.
+    for node in &cluster.nodes {
+        esuyo_tsdb::bg_compress::wait_all_settled(&node.root);
+    }
     let expected_final: Vec<i64> = vec![11, 17, 100, 101, 102, 103, 555, 1004, 1005, 1006];
     for node in &cluster.nodes {
         let eng = node.eng();

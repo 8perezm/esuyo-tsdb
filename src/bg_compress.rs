@@ -660,14 +660,22 @@ pub(crate) fn forget_slot(part_root: &Path, date: Date) {
 /// mirroring the auto-seal-hold requeue below: the done signal
 /// stays pending (waiters keep waiting, clamp held) and the
 /// worker thread stays free meanwhile.
-fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
+fn requeue_job(
+    job: &mut Job,
+    tx: &std::sync::mpsc::Sender<Job>,
+    err: &(std::io::ErrorKind, String),
+) {
     let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
     stats_add(|s| s.retries += 1);
+    // #483/#484 round 5: carry the failure text — a requeue with no
+    // cause on a healthy node (review B1) was undiagnosable from logs.
     eprintln!(
-        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4): {:?}: {}",
         job.root.display(),
         job.date,
-        job.attempts
+        job.attempts,
+        err.0,
+        err.1
     );
     let again = Job {
         handle: Arc::clone(&job.handle),
@@ -708,6 +716,33 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
         if target_retired(job) {
             mark_done(&job.done, None, None);
             return;
+        }
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the encode/flip sequence — only when this publish
+        // genuinely rewrites the body encoding (source != expected,
+        // the apply-time barrier predicate) or live overlays would
+        // be baked. A failure takes the ordinary transient-IO path
+        // below (requeue with backoff, #404 ceiling, latch) — never
+        // an apply error, never a held publish.
+        if job.record_seq > 0
+            && (job.source_desc != job.expected_desc
+                || crate::repl::apply::overlay_publish_risk(&job.handle, job.date))
+        {
+            if let Err(err) = crate::bg_seal::certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                if crate::bg_seal::ceiling_hit(job.first_failure, Instant::now()) {
+                    fail(job, err);
+                    return;
+                }
+                if record_job_requeues(job) {
+                    requeue_job(job, tx, &err);
+                    return;
+                }
+                fail(job, err);
+                return;
+            }
         }
         // In-place COPY deferral (mirrors bg_vacuum): a chunk landing
         // after scheduling holds the partition; building now would
@@ -821,7 +856,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                             continue;
                         }
                         if record_job_requeues(job) && !hit {
-                            requeue_job(job, tx);
+                            requeue_job(job, tx, &err_tuple(e));
                             return;
                         }
                     }
@@ -846,7 +881,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                         fail(job, err_tuple(&e));
                         return;
                     }
-                    requeue_job(job, tx);
+                    requeue_job(job, tx, &err_tuple(&e));
                     return;
                 }
                 fail(job, err_tuple(&e));
