@@ -2067,6 +2067,7 @@ pub(super) fn row_chunk<'a>(chunk: &ChunkView<'a>, i: usize) -> ChunkView<'a> {
                 ChunkCol::Text(v) => ChunkCol::Text(&v[i..i + 1]),
                 ChunkCol::Numeric(v) => ChunkCol::Numeric(&v[i..i + 1]),
                 ChunkCol::Uuid(v) => ChunkCol::Uuid(&v[i..i + 1]),
+                ChunkCol::Interval(v) => ChunkCol::Interval(&v[i..i + 1]),
             })
         })
         .collect();
