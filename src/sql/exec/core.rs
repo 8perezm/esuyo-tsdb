@@ -170,14 +170,24 @@ pub(super) fn settle_layout_partitions(
     engine: &crate::Engine,
     table_name: &str,
     dates: &[crate::types::Date],
-) {
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
     if let Some(root) = engine.root() {
         let targets: Vec<(String, crate::types::Date)> =
             dates.iter().map(|d| (table_name.to_string(), *d)).collect();
-        crate::bg_seal::wait_partitions_settled(root, &targets);
-        crate::bg_vacuum::wait_partitions_settled(root, &targets);
-        crate::bg_compress::wait_partitions_settled(root, &targets);
+        crate::bg_seal::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+        crate::bg_vacuum::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+        crate::bg_compress::wait_partitions_settled_cancellable(root, &targets, &|| {
+            check_token(cancel)
+        })?;
+    } else {
+        check_token(cancel)?;
     }
+    Ok(())
 }
 
 /// Non-blocking snapshot: is any layout job (seal/vacuum/compress)
