@@ -333,6 +333,25 @@ fn settle_signal(signal: &DoneSignal, slice: Duration) {
     }
 }
 
+/// [`settle_signal`] honouring a cancellation `check` between
+/// short (50 ms) wait slices (#496): statement paths settling bg
+/// compress publishes abandon promptly on cancel/timeout. The
+/// background job itself is unaffected.
+fn settle_signal_cancellable(signal: &DoneSignal, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let (lock, cv) = &**signal;
+    let mut done = lock.lock().expect("bg-compress done");
+    loop {
+        if done.done {
+            return Ok(());
+        }
+        let (guard, _) = cv
+            .wait_timeout(done, Duration::from_millis(50))
+            .expect("bg-compress cv");
+        done = guard;
+        check()?;
+    }
+}
+
 fn signals_for(engine_root: &Path, targets: &[(String, Date)]) -> Vec<DoneSignal> {
     let state = coord().state.lock().expect("bg-compress state");
     targets
@@ -363,13 +382,24 @@ pub(crate) fn any_inflight(root: &Path, targets: &[(String, Date)]) -> bool {
 }
 
 pub(crate) fn wait_partitions_settled(root: &Path, targets: &[(String, Date)]) {
+    let _ = wait_partitions_settled_cancellable(root, targets, &|| Ok(()));
+}
+
+/// [`wait_partitions_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496, statement paths).
+pub(crate) fn wait_partitions_settled_cancellable(
+    root: &Path,
+    targets: &[(String, Date)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     loop {
+        check()?;
         let signals = signals_for(root, targets);
         if signals.is_empty() {
-            return;
+            return Ok(());
         }
         for signal in &signals {
-            settle_signal(signal, Duration::from_secs(30));
+            settle_signal_cancellable(signal, check)?;
         }
     }
 }
@@ -468,10 +498,20 @@ pub fn wait_all_settled(root: &Path) {
 /// Wait for the newest compress job of `(root, date)` and report its
 /// recorded error (leader statement completion, tests).
 pub fn wait_result_settled(root: &Path, date: Date) -> Result<()> {
+    wait_result_settled_cancellable(root, date, &|| Ok(()))
+}
+
+/// [`wait_result_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496, statement paths).
+pub fn wait_result_settled_cancellable(
+    root: &Path,
+    date: Date,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    settle_signal(&signal, Duration::from_millis(50));
+    settle_signal_cancellable(&signal, check)?;
     let done = signal.0.lock().expect("bg-compress done");
     match &done.error {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),

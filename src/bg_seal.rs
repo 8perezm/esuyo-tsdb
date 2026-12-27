@@ -1461,10 +1461,23 @@ pub fn wait_pending_vacuum_cancellable(
 /// waits for its build however long the partition takes, then reports
 /// the build's own error (if any).
 pub fn wait_seal_result_settled(root: &Path, date: Date) -> Result<()> {
+    wait_seal_result_settled_cancellable(root, date, &|| Ok(()))
+}
+
+/// [`wait_seal_result_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496): a `SEAL TABLE`
+/// statement cancelled (or timed out) while its build is in flight
+/// abandons the wait promptly instead of waiting the build out.
+/// The background job itself is unaffected and still publishes.
+pub fn wait_seal_result_settled_cancellable(
+    root: &Path,
+    date: Date,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+    match settle_signal(&signal, Duration::from_millis(50), check)? {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
         None => Ok(()),
     }

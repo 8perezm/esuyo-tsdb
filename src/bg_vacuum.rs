@@ -676,10 +676,20 @@ pub fn wait_pending_vacuum_cancellable(
 
 /// Wait for the newest vacuum of `(root, date)` and report its error.
 pub fn wait_vacuum_result_settled(root: &Path, date: Date) -> Result<()> {
+    wait_vacuum_result_settled_cancellable(root, date, &|| Ok(()))
+}
+
+/// [`wait_vacuum_result_settled`] honouring a cancellation `check`
+/// between short (50 ms) wait slices (#496, statement paths).
+pub fn wait_vacuum_result_settled_cancellable(
+    root: &Path,
+    date: Date,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+    match settle_signal(&signal, Duration::from_millis(50), check)? {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
         None => Ok(()),
     }
