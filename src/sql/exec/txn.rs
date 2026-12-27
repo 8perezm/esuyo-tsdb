@@ -264,7 +264,8 @@ fn commit_txs_group_standalone_inner(
         // Global lock order (HIGH-1 deadlock fix): delete -> commit
         // per table, tables in name order, before any other lock.
         _delete_guards.push(handles[idx].delete_guard(cancel)?);
-        _guards.push(handles[idx].commit_guard());
+        // Cancellable commit-guard wait (#382 round 8).
+        _guards.push(handles[idx].commit_guard_cancellable(cancel)?);
     }
     for (tx, handle) in txs.iter() {
         CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
@@ -469,35 +470,57 @@ pub(super) fn commit_txs_group_manual(
     // write lock, matching the INSERT guard order.
     let mut order: Vec<usize> = (0..txs.len()).collect();
     order.sort_by(|&a, &b| txs[a].0.table.cmp(&txs[b].0.table));
-    let mut _delete_guards = Vec::with_capacity(txs.len());
-    let mut _commit_guards = Vec::with_capacity(txs.len());
-    for &idx in &order {
-        _delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+    // Targeted settle BEFORE every guard (#382 round 8, same as
+    // `commit_manual`): the old order settled with
+    // delete+barrier+repl held, pausing INSERTs and queueing
+    // DELETE/UPDATE for the whole publish wait. Settle holding
+    // nothing (cancellable), take the guards, then recheck
+    // non-blockingly — a publish scheduled after the snapshot
+    // means drop everything and settle again. Commit guards are
+    // cancellable and drop before log+apply (txdml3 deadlock
+    // fix): a bg publish needs a commit guard to settle, and the
+    // inline apply settles — holding them across it wedges.
+    let mut targets: Vec<(String, Date)> = Vec::new();
+    for (tx, handle) in txs.iter() {
+        for d in tx.tracks.keys() {
+            targets.push((handle.name().to_string(), *d));
+        }
     }
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
+    targets.sort();
+    targets.dedup();
+    let (_delete_guards, _barrier, _lock) = loop {
+        if let Some(root) = engine.root() {
+            crate::bg_seal::wait_partitions_settled_cancellable(root, &targets, &|| {
+                check_token(cancel)
+            })?;
+            crate::bg_vacuum::wait_partitions_settled_cancellable(root, &targets, &|| {
+                check_token(cancel)
+            })?;
+        }
+        let mut delete_guards = Vec::with_capacity(txs.len());
+        for &idx in &order {
+            delete_guards.push(txs[idx].1.delete_guard(cancel)?);
+        }
+        let barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let lock = lock_repl_write_cancellable(engine, cancel)?;
+        let inflight = engine.root().is_some_and(|root| {
+            crate::bg_seal::any_inflight(root, &targets)
+                || crate::bg_vacuum::any_inflight(root, &targets)
+        });
+        if !inflight {
+            break (delete_guards, barrier, lock);
+        }
+        drop(lock);
+        drop(barrier);
+        drop(delete_guards);
+    };
     check_token(cancel)?;
     if !state.is_write_allowed() {
         return Err(state.read_only_error());
     }
-    // Targeted settle BEFORE the commit guards + drop them before
-    // log+apply (txdml3 deadlock fix, same as `commit_manual`): a
-    // bg publish needs a commit guard to settle, and the inline
-    // apply settles — holding the guards across it wedges.
-    if let Some(root) = engine.root() {
-        let mut targets: Vec<(String, Date)> = Vec::new();
-        for (tx, handle) in txs.iter() {
-            for d in tx.tracks.keys() {
-                targets.push((handle.name().to_string(), *d));
-            }
-        }
-        targets.sort();
-        targets.dedup();
-        crate::bg_seal::wait_partitions_settled(root, &targets);
-        crate::bg_vacuum::wait_partitions_settled(root, &targets);
-    }
+    let mut _commit_guards = Vec::with_capacity(txs.len());
     for &idx in &order {
-        _commit_guards.push(txs[idx].1.commit_guard());
+        _commit_guards.push(txs[idx].1.commit_guard_cancellable(cancel)?);
     }
     for (tx, handle) in txs.iter() {
         CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
@@ -584,7 +607,8 @@ pub(super) fn commit_txs_group_raft(
         let _gate = rt.lock_write_gate();
         let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
         for &idx in &order {
-            _commit_guards.push(txs[idx].1.commit_guard());
+            // Cancellable commit-guard wait (#382 round 8).
+            _commit_guards.push(txs[idx].1.commit_guard_cancellable(cancel)?);
         }
         for (tx, handle) in txs.iter() {
             CopyTxState::precheck_tx_group(tx, handle, engine, cancel)?;
