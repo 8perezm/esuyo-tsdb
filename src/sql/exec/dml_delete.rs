@@ -1399,10 +1399,17 @@ fn execute_delete_once(
             cleanup_delete_bitmaps(&staged, txid);
             return Err(e);
         }
-        if let Err(e) = crate::partition::sync_live_partition(&s.part_root, schema) {
-            cleanup_delete_bitmaps(&staged, txid);
-            return Err(e);
-        }
+    }
+    // #382 round 10: partitions are independent; sync them side by
+    // side (still all before the journal marker). Every partition is
+    // attempted; the first error in staged order is returned.
+    if let Err(e) = crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect::<Vec<_>>(),
+        |s: &StagedDelete| crate::partition::sync_live_partition(&s.part_root, schema),
+    ) {
+        cleanup_delete_bitmaps(&staged, txid);
+        return Err(e);
     }
     delete_fault_checkpoint(DELETE_FAULT_AFTER_STAGING)?;
 

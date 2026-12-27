@@ -339,6 +339,8 @@ pub use self::store::set_staging_sync_fault;
 pub use self::store::set_sync_dir_fault;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_live_delay_ms;
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) use self::store::slow_fsync_hook;
 use self::store::staging_sync_all;
 pub(crate) use self::store::sync_dir;
 pub(crate) use self::store::sync_dir_best_effort;

@@ -126,7 +126,7 @@ pub fn set_slow_fsync_ms(ms: u64) {
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
-pub(super) fn slow_fsync_hook() {
+pub(crate) fn slow_fsync_hook() {
     let ms = SLOW_FSYNC_MS.with(|c| c.get());
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));

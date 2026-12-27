@@ -84,6 +84,78 @@ fn multi_partition_delete_does_not_sync_serially_382() {
     assert_eq!(count(&engine, "px >= 0"), (PARTITIONS * 9) as i64);
 }
 
+/// #382 round 10 (apply-failure behaviour): since round 9 the apply
+/// attempts every partition even when one fails, so the other
+/// partitions' pointers flip on disk while the apply returns Err.
+/// That is safe only because the caller poisons (manual leader) /
+/// failed-stops (Raft) and restart replay re-applies the retained WAL
+/// record idempotently (duplicate-pointer skip for the flipped
+/// partitions, a fresh attempt for the failed one). This test blocks
+/// one partition's directory so its bitmap staging fails, checks the
+/// other five flipped and the blocked one did not, then unblocks,
+/// restarts, and requires exact convergence.
+#[cfg(unix)]
+#[test]
+fn apply_failure_in_one_partition_still_publishes_others_and_replay_converges_382() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = leader(dir.path());
+    seed(&engine);
+    // Discover partition roots: <root>/<date-ish>/trades.
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).expect("root entries") {
+        let entry = entry.expect("entry");
+        // Skip the empty epoch partition (1970.01.01) the engine always
+        // creates; the DELETE touches only the six seeded dates.
+        if entry.file_name() == "1970.01.01" {
+            continue;
+        }
+        let trades = entry.path().join("trades");
+        if trades.is_dir() {
+            roots.push(trades);
+        }
+    }
+    roots.sort();
+    assert_eq!(roots.len(), PARTITIONS, "partition roots: {roots:?}");
+    let blocked = roots[0].clone();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o555))
+        .expect("block one partition dir");
+    let result = engine.execute("DELETE FROM trades WHERE px = 3");
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755))
+        .expect("restore partition dir");
+    assert!(
+        result.is_err(),
+        "DELETE must fail when one partition cannot stage"
+    );
+    // The other partitions flipped their .deleted pointers; the
+    // blocked partition did not.
+    assert!(
+        !blocked.join(".deleted").exists(),
+        "blocked partition must not publish a pointer"
+    );
+    for root in &roots[1..] {
+        assert!(
+            root.join(".deleted").exists(),
+            "partition {root:?} should have published despite the sibling failure"
+        );
+    }
+    drop(engine);
+    // Restart replay re-applies the retained record: flipped
+    // partitions skip by duplicate pointer, the blocked one lands now.
+    let engine = leader(dir.path());
+    assert_eq!(
+        count(&engine, "px = 3"),
+        0,
+        "replay must complete the delete"
+    );
+    assert_eq!(
+        count(&engine, "px >= 0"),
+        (PARTITIONS * 9) as i64,
+        "exact row count after convergence"
+    );
+}
+
 #[test]
 fn multi_partition_update_does_not_sync_serially_382() {
     let dir = tempfile::tempdir().expect("tempdir");

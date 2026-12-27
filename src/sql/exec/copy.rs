@@ -750,6 +750,10 @@ impl CopyTxState {
         // unaffected; throughput pays one fdatasync per chunk.
         if !handle.is_in_memory() {
             if let Some(root) = engine.root() {
+                // #382 round 10: every (partition, column) segment file
+                // is independent, so their fdatasyncs run side by side
+                // instead of paying one journal-commit wait per file.
+                let mut files: Vec<std::path::PathBuf> = Vec::new();
                 for part in &parts {
                     if part.placement != TxPlacement::Segment {
                         continue;
@@ -762,15 +766,26 @@ impl CopyTxState {
                     }?;
                     let part_root = date_root.join(&self.table);
                     for def in handle.schema() {
-                        let path =
-                            part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
+                        files.push(
+                            part_root.join(crate::partition::seg_file_name(self.txid, &def.name)),
+                        );
+                    }
+                }
+                crate::partition::fan_out(
+                    crate::partition::PARTITION_WIDTH,
+                    files,
+                    |path: std::path::PathBuf| {
                         let file = std::fs::OpenOptions::new()
                             .read(true)
                             .write(true)
-                            .open(&path)?;
-                        file.sync_data()?;
-                    }
-                }
+                            .open(&path)
+                            .map_err(|e| crate::error::io_path(e, &path))?;
+                        #[cfg(any(test, feature = "fault-inject"))]
+                        crate::partition::slow_fsync_hook();
+                        file.sync_data()
+                            .map_err(|e| crate::error::io_path(e, &path))
+                    },
+                )?;
             }
         }
         self.apply_landed(&slice_rows);
@@ -968,6 +983,13 @@ impl CopyTxState {
         let Some(root) = engine.root() else {
             return Ok(());
         };
+        // #382 round 10: segment files and partition dirs are
+        // independent; sync them side by side instead of one
+        // journal-commit wait per file (the F5 ordering against the
+        // journal COMMIT below is unchanged: all of this completes
+        // before it is written).
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
         for (date, track) in &self.tracks {
             if track.placement != TxPlacement::Segment {
                 continue;
@@ -978,17 +1000,31 @@ impl CopyTxState {
             }?;
             let part_root = date_root.join(&self.table);
             for def in handle.schema() {
-                let path = part_root.join(crate::partition::seg_file_name(self.txid, &def.name));
+                files.push(part_root.join(crate::partition::seg_file_name(self.txid, &def.name)));
+            }
+            dirs.push(part_root);
+        }
+        crate::partition::fan_out(
+            crate::partition::PARTITION_WIDTH,
+            files,
+            |path: std::path::PathBuf| {
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
-                    .open(&path)?;
-                file.sync_all()?;
-            }
-            // F5: strict — segment entries must be durable before
-            // the journal COMMIT that makes them the redo source.
-            crate::partition::sync_dir(&part_root)?;
-        }
+                    .open(&path)
+                    .map_err(|e| crate::error::io_path(e, &path))?;
+                #[cfg(any(test, feature = "fault-inject"))]
+                crate::partition::slow_fsync_hook();
+                file.sync_all().map_err(|e| crate::error::io_path(e, &path))
+            },
+        )?;
+        // F5: strict — segment entries must be durable before
+        // the journal COMMIT that makes them the redo source.
+        crate::partition::fan_out(
+            crate::partition::PARTITION_WIDTH,
+            dirs,
+            |dir: std::path::PathBuf| crate::partition::sync_dir(&dir),
+        )?;
         Ok(())
     }
 

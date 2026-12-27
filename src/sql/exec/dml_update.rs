@@ -1612,8 +1612,14 @@ fn execute_update_once(
     // before patch/pointer files become durable.
     for s in &staged {
         handle.flush_disk_date(s.date)?;
-        crate::partition::sync_live_partition(&s.part_root, schema)?;
     }
+    // #382 round 10: partitions are independent; sync them side by
+    // side (still all before any patch/pointer byte lands).
+    crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect::<Vec<_>>(),
+        |s: &StagedUpdate| crate::partition::sync_live_partition(&s.part_root, schema),
+    )?;
     for s in &staged {
         // Byte-merged successor patches (the normal standalone
         // path); the typed successor is only a defensive fallback.

@@ -39,10 +39,10 @@ fn open(root: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
     (Arc::new(engine), state)
 }
 
-fn count(engine: &Engine, where_sym: Option<&str>) -> i64 {
+fn count(engine: &Engine, table: &str, where_sym: Option<&str>) -> i64 {
     let q = match where_sym {
-        Some(s) => format!("SELECT COUNT(*) FROM t WHERE sym = '{s}'"),
-        None => "SELECT COUNT(*) FROM t".to_string(),
+        Some(s) => format!("SELECT COUNT(*) FROM {table} WHERE sym = '{s}'"),
+        None => format!("SELECT COUNT(*) FROM {table}"),
     };
     match engine.execute(&q).expect("count") {
         QueryResult::Rows(rs) => match rs.rows().first().and_then(|r| r.first()) {
@@ -53,9 +53,9 @@ fn count(engine: &Engine, where_sym: Option<&str>) -> i64 {
     }
 }
 
-async fn copy(engine: &Arc<Engine>, state: &Arc<ReplState>, data: &'static str) {
+async fn copy(engine: Arc<Engine>, state: Arc<ReplState>, table: &'static str, data: &'static str) {
     let server = pg_start(
-        Arc::clone(engine),
+        Arc::clone(&engine),
         PgConfig {
             listen: "127.0.0.1:0".parse().expect("listen"),
             user: "esuyo".into(),
@@ -66,7 +66,7 @@ async fn copy(engine: &Arc<Engine>, state: &Arc<ReplState>, data: &'static str) 
             statement_timeout_ms: 0,
             max_message_bytes: 16 * 1024 * 1024,
             log_queries: false,
-            replication: Some(Arc::clone(state)),
+            replication: Some(Arc::clone(&state)),
             copy_chunk_rows: 2,
             result_memory_limit_bytes: 0,
             ..Default::default()
@@ -83,7 +83,7 @@ async fn copy(engine: &Arc<Engine>, state: &Arc<ReplState>, data: &'static str) 
     .expect("connect");
     let connection = tokio::spawn(connection);
     let sink = client
-        .copy_in::<_, bytes::Bytes>("COPY t FROM STDIN")
+        .copy_in::<_, bytes::Bytes>(&format!("COPY {table} FROM STDIN"))
         .await
         .expect("copy");
     tokio::pin!(sink);
@@ -98,28 +98,36 @@ async fn copy(engine: &Arc<Engine>, state: &Arc<ReplState>, data: &'static str) 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn inserts_and_copy_flow_during_delete_scan() {
+    // Unique table name per test: the delete-pause arm is process-global
+    // and keyed by table name, so a same-named table in the parallel
+    // pgwire test could consume this test's arm (the FULL failure:
+    // DELETE reported 5 rows, expected 4).
+    const TABLE: &str = "pause_scan_t";
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, state) = open(dir.path());
     engine
-        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .execute(&format!(
+            "CREATE TABLE {TABLE} (ts TIMESTAMP, sym SYMBOL, px DOUBLE)"
+        ))
         .expect("create");
     // Four rows match the predicate at statement start.
     for i in 0..8 {
         engine
             .execute(&format!(
-                "INSERT INTO t VALUES ('2026-12-11 10:{:02}:00', '{}', {})",
+                "INSERT INTO {TABLE} VALUES ('2026-12-11 10:{:02}:00', '{}', {})",
                 i,
                 if i < 4 { "A" } else { "B" },
                 100.0 + i as f64
             ))
             .expect("insert");
     }
-    assert_eq!(count(&engine, None), 8);
-    assert_eq!(count(&engine, Some("A")), 4);
+    assert_eq!(count(&engine, TABLE, None), 8);
+    assert_eq!(count(&engine, TABLE, Some("A")), 4);
 
-    arm_delete_pause_for("t");
+    arm_delete_pause_for(TABLE);
     let eng = Arc::clone(&engine);
-    let delete_thread = std::thread::spawn(move || eng.execute("DELETE FROM t WHERE sym = 'A'"));
+    let delete_thread =
+        std::thread::spawn(move || eng.execute(&format!("DELETE FROM {TABLE} WHERE sym = 'A'")));
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while !delete_pause_reached() {
@@ -134,16 +142,45 @@ async fn inserts_and_copy_flow_during_delete_scan() {
     // carry `sym = 'A'` too, so a scan that mistakenly included them
     // would delete rows it must have left alone.
     engine
-        .execute("INSERT INTO t VALUES ('2026-12-11 11:00:00', 'A', 500.0)")
+        .execute(&format!(
+            "INSERT INTO {TABLE} VALUES ('2026-12-11 11:00:00', 'A', 500.0)"
+        ))
         .expect("insert during scan");
-    copy(
-        &engine,
-        &state,
+    // COPY streams its chunks during the pause, but its COMMIT takes
+    // the delete guard (global lock order), so awaiting the copy here
+    // would stall until the pause's own 60 s timeout — and then prove
+    // nothing about flowing during the scan. Run it as a task, wait
+    // until its segment files appear (chunks landed under the pause),
+    // then release the DELETE; the copy commit serializes after it.
+    let copy_task = tokio::spawn(copy(
+        Arc::clone(&engine),
+        Arc::clone(&state),
+        TABLE,
         "2026-12-11 12:00:00\tA\t1\n2026-12-11 12:00:01\tA\t2\n2026-12-11 12:00:02\tA\t3\n",
-    )
-    .await;
+    ));
+    let seg_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut landed = false;
+        for entry in std::fs::read_dir(dir.path()).expect("data dir entries") {
+            let part = entry.expect("entry").path().join(TABLE);
+            if let Ok(files) = std::fs::read_dir(&part) {
+                landed |= files
+                    .flatten()
+                    .any(|f| f.file_name().to_string_lossy().contains(".seg-"));
+            }
+        }
+        if landed {
+            break;
+        }
+        assert!(
+            Instant::now() < seg_deadline,
+            "COPY chunks never landed while the DELETE scan was paused"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     release_delete_pause();
+    copy_task.await.expect("copy task");
     match delete_thread.join().expect("delete thread") {
         Ok(QueryResult::Command { tag, rows_affected }) => {
             assert_eq!(tag, "DELETE");
@@ -157,9 +194,9 @@ async fn inserts_and_copy_flow_during_delete_scan() {
 
     // The four pre-snapshot 'A' rows are gone; every row written during
     // the scan survives.
-    assert_eq!(count(&engine, None), 8 - 4 + 1 + 3);
+    assert_eq!(count(&engine, TABLE, None), 8 - 4 + 1 + 3);
     assert_eq!(
-        count(&engine, Some("A")),
+        count(&engine, TABLE, Some("A")),
         4,
         "a post-snapshot row was deleted"
     );
@@ -205,15 +242,21 @@ async fn pgwire_delete_on_server_like_engine() {
             .await
             .expect("connect");
             let connection = tokio::spawn(connection);
+            // Distinct table name (see inserts_and_copy_flow_during_delete_scan):
+            // its DELETE must never consume the other test's pause arm.
+            const TABLE: &str = "delconc_pg_t";
             client
-                .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)", &[])
+                .execute(
+                    &format!("CREATE TABLE {TABLE} (ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+                    &[],
+                )
                 .await
                 .expect("create");
             for i in 0..6 {
                 client
                     .execute(
                         &format!(
-                            "INSERT INTO t VALUES ('2026-12-11 10:{:02}:00', 'A', {}.0)",
+                            "INSERT INTO {TABLE} VALUES ('2026-12-11 10:{:02}:00', 'A', {}.0)",
                             i, i
                         ),
                         &[],
@@ -223,7 +266,7 @@ async fn pgwire_delete_on_server_like_engine() {
             }
             let pg_count = || async {
                 let row = client
-                    .query_one("SELECT COUNT(*) FROM t", &[])
+                    .query_one(&format!("SELECT COUNT(*) FROM {TABLE}"), &[])
                     .await
                     .expect("count");
                 let v: i64 = row.get(0);
@@ -231,7 +274,7 @@ async fn pgwire_delete_on_server_like_engine() {
             };
             assert_eq!(pg_count().await, 6);
             let tag = client
-                .execute("DELETE FROM t WHERE sym = 'A'", &[])
+                .execute(&format!("DELETE FROM {TABLE} WHERE sym = 'A'"), &[])
                 .await
                 .expect("DELETE over pgwire must work on a server-like engine");
             assert_eq!(tag, 6);
@@ -246,7 +289,7 @@ async fn pgwire_delete_on_server_like_engine() {
     drop(engine);
     let (reopened, _state) = open(dir.path());
     assert_eq!(
-        count(&reopened, None),
+        count(&reopened, "delconc_pg_t", None),
         0,
         "pgwire DELETE did not survive restart"
     );
