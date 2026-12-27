@@ -320,6 +320,36 @@ pub(crate) fn stage_deleted_bitmap(
     txid: u64,
     bytes: &[u8],
 ) -> Result<PathBuf> {
+    stage_deleted_bitmap_inner(partition_root, txid, bytes, true)
+}
+
+/// Replicated-apply twin of [`stage_deleted_bitmap`] (#507): same
+/// write + file fsync, but NO partition-directory fsync afterwards.
+/// Sound only where the bitmap bytes are reconstructible from a
+/// durable record — replicated apply (the WAL record carries the
+/// bitmap; a crash before the pointer flip replays the record and
+/// re-stages from those bytes, and a lost staging *name* is
+/// recreatable by [`publish_staged_deleted_bitmap`] from the same
+/// bytes). The standalone journal path must keep
+/// [`stage_deleted_bitmap`]: its journal names the bitmap but does
+/// not carry its bytes, so the staged name itself has to survive a
+/// crash for roll-forward. Dropping the directory fsync removes one
+/// sequential journal-commit wait per partition from the replicated
+/// DELETE apply latency on a saturated disk.
+pub(crate) fn stage_deleted_bitmap_replicated(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    stage_deleted_bitmap_inner(partition_root, txid, bytes, false)
+}
+
+fn stage_deleted_bitmap_inner(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+    sync_partition_dir: bool,
+) -> Result<PathBuf> {
     use std::io::Write;
     let staging = partition_root.join(deleted_bitmap_staging_name(txid));
     {
@@ -327,7 +357,9 @@ pub(crate) fn stage_deleted_bitmap(
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    sync_dir(partition_root)?;
+    if sync_partition_dir {
+        sync_dir(partition_root)?;
+    }
     Ok(staging)
 }
 

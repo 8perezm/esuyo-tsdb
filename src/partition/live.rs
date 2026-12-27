@@ -687,13 +687,26 @@ pub(super) struct ColsyncWatermark {
     lens: std::collections::HashMap<String, u64>,
 }
 
-/// #382 step 1: fsync every live column file of a partition plus
-/// its directories, then record the in-memory watermark
+/// #382 step 1: fsync every live column file of a partition, then
+/// record the in-memory watermark
 /// (generation, writer-guard epoch, layout descriptor, covered row
 /// count, per-column lengths; see `ColsyncWatermark`). Runs under
 /// the table delete guard BEFORE `repl_write_lock`, so the apply
 /// ([`sync_live_partition_presynced`]) has no column data left to
 /// flush while it holds that lock.
+///
+/// #507: the two directory fsyncs this used to do after the column
+/// fsyncs are gone. They were redundant for every caller: the only
+/// presync consumers are the replicated DELETE/UPDATE frontends,
+/// whose apply always certifies the partition (the checksum sidecar
+/// write ends with a storage-directory fsync) and then flips the
+/// pointer (`write_atomic` ends with a partition-directory fsync)
+/// before the flip is durable, so both directory entries are synced
+/// after the column bytes and before any pointer can publish. A
+/// crash before that leaves no durable pointer, and replay (no
+/// watermark in a fresh process) syncs columns and directories
+/// itself. On a saturated disk each dropped fsync is one less
+/// sequential journal-commit wait on the DELETE/UPDATE latency path.
 ///
 /// Deliberately NOT done here: the #388 verify and the checksum
 /// sidecar write. They stay at apply, immediately before the
@@ -725,7 +738,7 @@ pub(crate) fn presync_live_partition(
     let writer_guard = writer_guard_entry(partition_root);
     let mut files = Vec::with_capacity(schema.len());
     let mut lens = std::collections::HashMap::new();
-    let (storage, epoch) = {
+    let epoch = {
         let _writer_guard_lock = writer_guard.mutex.lock();
         let storage = resolve_storage_dir(partition_root);
         for def in schema {
@@ -745,7 +758,7 @@ pub(crate) fn presync_live_partition(
             }
             lens.insert(def.name.clone(), len);
         }
-        (storage, writer_guard.epoch.load(Ordering::SeqCst))
+        writer_guard.epoch.load(Ordering::SeqCst)
     };
     #[cfg(any(test, feature = "fault-inject"))]
     sync_live_delay_hook();
@@ -754,16 +767,6 @@ pub(crate) fn presync_live_partition(
         super::store::slow_fsync_hook();
         f.sync_all().map_err(|e| crate::error::io_path(e, &path))
     })?;
-    for dir in [storage.as_path(), partition_root] {
-        if let Err(e) = sync_dir(dir) {
-            // Removed by a publish or tier MOVE since the sample:
-            // record nothing, the apply syncs what is live then.
-            if !dir.exists() {
-                return Ok(());
-            }
-            return Err(e);
-        }
-    }
     let watermark = ColsyncWatermark {
         gen_name: gen_name.to_string(),
         epoch,

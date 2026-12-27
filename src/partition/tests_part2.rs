@@ -1005,6 +1005,58 @@ fn presync_watermark_covers_and_fault_never_advances_382() {
     );
 }
 
+/// #507: on a saturated disk every sequential fsync wave on the
+/// DELETE path costs a journal-commit wait, so presync must not
+/// fsync the directories (the apply's certify + pointer flip sync
+/// both before the flip is durable) and replicated bitmap staging
+/// must not fsync the partition directory (the WAL record carries
+/// the bytes for replay re-staging). Sync recording makes directory
+/// fsyncs observable (`sync_dir` records the directory it synced);
+/// the standalone staging variant is the negative control — it
+/// keeps its directory fsync because the standalone journal does
+/// not carry the bitmap bytes.
+#[test]
+fn presync_and_replicated_staging_skip_directory_fsyncs_507() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.12").join("t");
+    let part = write_raw_partition(&root);
+    let schema = schema();
+    let layout = LayoutDesc::default();
+
+    crate::table::set_sync_recording(true);
+    let _ = crate::table::take_synced_files();
+    presync_live_partition(&part, &schema, "-", &layout, 2).expect("presync");
+    let synced_presync = crate::table::take_synced_files();
+    stage_deleted_bitmap_replicated(&part, 510, &[0xff]).expect("stage replicated");
+    let synced_repl = crate::table::take_synced_files();
+    stage_deleted_bitmap(&part, 509, &[0xff]).expect("stage standalone");
+    let synced_standalone = crate::table::take_synced_files();
+    crate::table::set_sync_recording(false);
+
+    assert!(
+        live_partition_covered(&part, &schema, "-", &layout, 2),
+        "presync still records its watermark without the directory fsyncs"
+    );
+    assert!(
+        synced_presync.iter().all(|p| *p != part),
+        "presync must not fsync directories (#507): {synced_presync:?}"
+    );
+    assert!(
+        synced_repl.iter().all(|p| *p != part),
+        "replicated staging must not fsync the partition directory (#507): {synced_repl:?}"
+    );
+    assert!(
+        synced_standalone.contains(&part),
+        "standalone staging keeps its directory fsync (negative control): {synced_standalone:?}"
+    );
+    eprintln!(
+        "507 dir-fsync recording: presync={} replicated_stage={} standalone_stage={} recorded paths",
+        synced_presync.len(),
+        synced_repl.len(),
+        synced_standalone.len()
+    );
+}
+
 /// #434 reviewer case 2 through the product path: an in-place
 /// segment merge (`merge_segment_into_live` with
 /// `sync_live=false`, the standalone deferred-sync shape)
