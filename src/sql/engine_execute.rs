@@ -28,7 +28,7 @@ pub fn matview_auto_refresh_failure_count() -> u64 {
 fn is_insert_select_statement(sql: &str, kind: crate::ops::StatementKind) -> bool {
     use crate::ops::StatementKind;
     matches!(kind, StatementKind::Insert | StatementKind::With)
-        && sql.to_ascii_uppercase().contains("SELECT")
+        && super::engine_dispatch::contains_ascii_ci(sql, "SELECT")
 }
 
 impl Engine {
@@ -228,8 +228,12 @@ impl Engine {
                 return;
             }
         }
-        let upper = sql.to_ascii_uppercase();
-        if upper.contains("REFRESH") || upper.contains("MATERIALIZED") {
+        // #238: allocation-free case-insensitive substring test;
+        // identical matching (including inside literals) to the old
+        // whole-text uppercase copy.
+        if super::engine_dispatch::contains_ascii_ci(sql, "REFRESH")
+            || super::engine_dispatch::contains_ascii_ci(sql, "MATERIALIZED")
+        {
             return;
         }
         let now = matview::now_ms();
@@ -324,7 +328,7 @@ impl Engine {
         }
         self.maybe_matview_auto_refresh(sql);
         if crate::ops::StatementKind::from_sql(sql).is_write()
-            || sql.trim_start().to_ascii_uppercase().starts_with("REFRESH")
+            || super::engine_dispatch::strip_prefix_ci(sql.trim_start(), "refresh").is_some()
         {
             self.check_writes_allowed()?;
         }
@@ -399,23 +403,35 @@ impl Engine {
     /// table privilege and schema USAGE. The unregistered embedded
     /// path keeps the historical no-op acknowledgement.
     fn try_lock_table(&self, sql: &str) -> Result<Option<QueryResult>> {
+        // #238: slice the original text and compare keywords
+        // case-insensitively instead of lowercasing the whole
+        // statement. Only the mode and table-name pieces (already
+        // materialised as owned strings below) are lowercased,
+        // exactly as the old whole-text version produced them.
         let trimmed = sql.trim().trim_end_matches(';').trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("lock") else {
+        let Some(rest) = super::engine_dispatch::strip_prefix_ci(trimmed, "lock") else {
             return Ok(None);
         };
         if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
         let rest = rest.trim();
-        let rest = rest.strip_prefix("table").unwrap_or(rest).trim_start();
+        let rest = super::engine_dispatch::strip_prefix_ci(rest, "table")
+            .unwrap_or(rest)
+            .trim_start();
         if rest.is_empty() {
             return Ok(None);
         }
-        let (tables_part, mode) = match rest.find(" in ") {
+        let (tables_part, mode) = match super::engine_dispatch::find_ascii_ci(rest, " in ") {
             Some(i) => {
-                let mut m = rest[i + 4..].trim().trim_end_matches("nowait").trim();
-                if let Some(stripped) = m.strip_suffix(" mode") {
+                let mut m = rest[i + 4..].trim();
+                // Mirror `trim_end_matches("nowait")` exactly:
+                // repeated suffix removal with no trim in between.
+                while let Some(stripped) = super::engine_dispatch::strip_suffix_ci(m, "nowait") {
+                    m = stripped;
+                }
+                let mut m = m.trim();
+                if let Some(stripped) = super::engine_dispatch::strip_suffix_ci(m, " mode") {
                     m = stripped.trim();
                 }
                 (
@@ -423,7 +439,10 @@ impl Engine {
                     if m.is_empty() {
                         "ACCESS EXCLUSIVE".to_string()
                     } else {
-                        m.split_whitespace().collect::<Vec<_>>().join(" ")
+                        m.to_ascii_lowercase()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     },
                 )
             }
@@ -437,7 +456,7 @@ impl Engine {
                     .next()
                     .unwrap_or(t)
                     .trim_matches('"')
-                    .to_string()
+                    .to_ascii_lowercase()
             })
             .filter(|t| !t.is_empty())
             .collect();
@@ -463,26 +482,29 @@ impl Engine {
     /// `SHOW esuyo_applied_seq|esuyo_last_write_seq|esuyo_status|...`
     /// at the engine level (the PG server handles SHOW itself too).
     fn try_repl_show(&self, sql: &str) -> Result<Option<QueryResult>> {
+        // #238: slice the original text and compare keywords
+        // case-insensitively instead of lowercasing the whole
+        // statement. The canonical (lowercase) names below are
+        // what the old whole-text version compared and returned.
         let trimmed = sql.trim().trim_end_matches(';').trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix("show") else {
+        let Some(rest) = super::engine_dispatch::strip_prefix_ci(trimmed, "show") else {
             return Ok(None);
         };
         if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
-        let name = rest.trim().trim_matches('"');
-        if !matches!(
-            name,
-            "esuyo_applied_seq"
-                | "esuyo_last_write_seq"
-                | "esuyo_status"
-                | "esuyo_role"
-                | "esuyo_term"
-                | "esuyo_replication"
-        ) {
+        let raw_name = rest.trim().trim_matches('"');
+        const NAMES: [&str; 6] = [
+            "esuyo_applied_seq",
+            "esuyo_last_write_seq",
+            "esuyo_status",
+            "esuyo_role",
+            "esuyo_term",
+            "esuyo_replication",
+        ];
+        let Some(&name) = NAMES.iter().find(|k| raw_name.eq_ignore_ascii_case(k)) else {
             return Ok(None);
-        }
+        };
         let value = match self.replication() {
             Some(s) => match name {
                 "esuyo_applied_seq" => s.applied_seq().to_string(),
