@@ -333,10 +333,20 @@ pub(super) fn encode_field_binary_rs(
 /// ordinary char is doubled (`\\`), and when ESCAPE == QUOTE (the
 /// default) this degenerates to the familiar quote doubling.
 #[inline]
-pub(super) fn encode_csv_field(spec: &CopySpec, text: &str, delim: char, out: &mut String) {
+pub(super) fn encode_csv_field(
+    spec: &CopySpec,
+    text: &str,
+    delim: char,
+    force: bool,
+    out: &mut String,
+) {
     let quote = spec.quote as char;
     let escape = spec.escape.unwrap_or(spec.quote) as char;
-    let needs_quote = (text.is_empty() && spec.null_str.is_empty())
+    // `force` is FORCE_QUOTE (#246): the column is always quoted,
+    // even when the value needs no quoting. NULLs never reach here
+    // (they emit the raw NULL string), matching PostgreSQL.
+    let needs_quote = force
+        || (text.is_empty() && spec.null_str.is_empty())
         || (!spec.null_str.is_empty() && text == spec.null_str)
         || text.contains(delim)
         || text.contains(quote)

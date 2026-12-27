@@ -1,3 +1,5 @@
+use crate::types::ColumnDef;
+
 // ---------------------------------------------------------------------------
 // Spec parsing
 // ---------------------------------------------------------------------------
@@ -37,6 +39,16 @@ pub(crate) struct SubscribeSpec {
     pub from_ordinal: u64,
 }
 
+/// `FORCE_QUOTE` (#246): `*` forces every column, a name list forces
+/// only the named output columns. CSV COPY TO only (validated at
+/// parse completion); unknown names are rejected at encode time
+/// when the output column definitions are known (42703).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ForceQuote {
+    All,
+    Columns(Vec<String>),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CopySpec {
     pub table: String,
@@ -58,6 +70,8 @@ pub(crate) struct CopySpec {
     pub null_str: String,
     pub quote: u8,
     pub escape: Option<u8>,
+    /// `FORCE_QUOTE` option (#246); `None` when absent.
+    pub force_quote: Option<ForceQuote>,
     pub header: bool,
     /// `HEADER match`: the header line must exactly match the target
     /// column names (in number and order), as in PostgreSQL.
@@ -65,6 +79,43 @@ pub(crate) struct CopySpec {
     /// `SUBSCRIBE` turns the COPY-out into a long-lived commit-following
     /// feed (PUBSUB design §4.1). `None` for a normal bounded COPY.
     pub subscribe: Option<SubscribeSpec>,
+}
+
+impl CopySpec {
+    /// Whether output column `name` is forced into quotes by
+    /// `FORCE_QUOTE` (#246). Header names are never forced.
+    pub(crate) fn force_quotes_column(&self, name: &str) -> bool {
+        match &self.force_quote {
+            Some(ForceQuote::All) => true,
+            Some(ForceQuote::Columns(names)) => names.iter().any(|n| n == name),
+            None => false,
+        }
+    }
+
+    /// PostgreSQL's 42703 message for an unknown FORCE_QUOTE name:
+    /// relation-scoped for `COPY table`, bare for `COPY (query)`.
+    pub(crate) fn force_quote_unknown_message(&self, name: &str) -> String {
+        if self.query.is_some() {
+            format!("column \"{name}\" does not exist")
+        } else {
+            format!(
+                "column \"{name}\" of relation \"{}\" does not exist",
+                self.table
+            )
+        }
+    }
+
+    /// First `FORCE_QUOTE` name that is not an output column, if any
+    /// (PostgreSQL rejects it with 42703 at execution).
+    pub(crate) fn unknown_force_quote_column(&self, defs: &[ColumnDef]) -> Option<String> {
+        match &self.force_quote {
+            Some(ForceQuote::Columns(names)) => names
+                .iter()
+                .find(|n| !defs.iter().any(|d| &d.name == *n))
+                .cloned(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -445,6 +496,7 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         null_str: "\\N".to_string(),
         quote: b'"',
         escape: None,
+        force_quote: None,
         header: false,
         header_match: false,
         subscribe: None,
@@ -519,6 +571,39 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
     if cur.pos != cur.b.len() {
         return Err(spec_err("42601", "syntax error in COPY statement"));
     }
+    // DELIMITER validation (part 1), PG 18.7 order (oracle-probed):
+    // binary mode first, then NUL, then LF/CR (22023, #253), then
+    // the text-format banned set ('.', '\\', digits, a-z —
+    // characters ambiguous with COPY text escapes or the `\.`
+    // marker). These run before the CSV defaults and the
+    // quote==delimiter check (PG reports the newline error first);
+    // the NULL-specification rule (part 2, below) needs the final
+    // NULL string. Validation runs on the final spec, so option
+    // order does not matter.
+    if spec.format == CopyFormat::Binary && delimiter_set {
+        return Err(spec_err("42601", "cannot specify DELIMITER in BINARY mode"));
+    }
+    if delimiter_set && spec.delimiter == "\0" {
+        return Err(spec_err(
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\": 0x00",
+        ));
+    }
+    if delimiter_set && (spec.delimiter == "\n" || spec.delimiter == "\r") {
+        return Err(spec_err(
+            "22023",
+            "COPY delimiter cannot be newline or carriage return",
+        ));
+    }
+    if spec.format == CopyFormat::Text && delimiter_set {
+        let c = spec.delimiter.chars().next().unwrap_or('\t');
+        if c == '.' || c == '\\' || c.is_ascii_digit() || c.is_ascii_lowercase() {
+            return Err(spec_err(
+                "22023",
+                format!("COPY delimiter cannot be \"{c}\""),
+            ));
+        }
+    }
     if spec.format == CopyFormat::Csv {
         // Defaults are applied independently for each option: an
         // explicit value (including an explicit empty NULL) is
@@ -539,6 +624,35 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
             return Err(spec_err(
                 "22023",
                 "COPY delimiter and quote must be different",
+            ));
+        }
+    }
+    // DELIMITER validation (part 2): the NULL-specification rule
+    // (all formats: the delimiter must not appear in the NULL
+    // string, which is also why the default text NULL `\N` refuses
+    // DELIMITER 'N'). Runs after the CSV defaults so the final
+    // NULL string and delimiter are both known.
+    if spec
+        .delimiter
+        .chars()
+        .next()
+        .is_some_and(|c| spec.null_str.contains(c))
+    {
+        return Err(spec_err(
+            "22023",
+            "COPY delimiter character must not appear in the NULL specification",
+        ));
+    }
+    // FORCE_QUOTE is CSV-only and COPY-TO-only (#246); the bare-word
+    // and duplicate-name errors fire earlier, in the option parser.
+    if spec.force_quote.is_some() {
+        if spec.format != CopyFormat::Csv {
+            return Err(spec_err("0A000", "COPY FORCE_QUOTE requires CSV mode"));
+        }
+        if spec.direction == CopyDirection::In {
+            return Err(spec_err(
+                "0A000",
+                "COPY FORCE_QUOTE cannot be used with COPY FROM",
             ));
         }
     }
@@ -744,6 +858,63 @@ fn parse_one_option(
                     ));
                 }
                 spec.escape = Some(ch as u8);
+            }
+        }
+        "force_quote" => {
+            // PG grammar: `FORCE_QUOTE (name [, ...])` or
+            // `FORCE_QUOTE *`. A bare word is 22023 at parse time
+            // (before the CSV/FROM checks); an empty list is a
+            // syntax error; a repeated name is 42701. Names may be
+            // bare words, quoted identifiers or string literals.
+            cur.skip_ws();
+            if cur.peek() == Some(b'=') {
+                cur.pos += 1;
+                cur.skip_ws();
+            }
+            if cur.peek() == Some(b'*') {
+                cur.pos += 1;
+                spec.force_quote = Some(ForceQuote::All);
+            } else if cur.peek() == Some(b'(') {
+                cur.pos += 1;
+                let mut names: Vec<String> = Vec::new();
+                loop {
+                    cur.skip_ws();
+                    if cur.peek() == Some(b')') && names.is_empty() {
+                        return Err(spec_err("42601", "syntax error at or near \")\""));
+                    }
+                    let name = match cur.peek() {
+                        Some(b'\'') => cur.string_literal(),
+                        _ => cur.word(),
+                    }
+                    .ok_or_else(|| spec_err("42601", "expected column name in FORCE_QUOTE"))?;
+                    if names.contains(&name) {
+                        return Err(spec_err(
+                            "42701",
+                            format!("column \"{name}\" specified more than once"),
+                        ));
+                    }
+                    names.push(name);
+                    cur.skip_ws();
+                    match cur.peek() {
+                        Some(b',') => cur.pos += 1,
+                        Some(b')') => {
+                            cur.pos += 1;
+                            break;
+                        }
+                        _ => {
+                            return Err(spec_err(
+                                "42601",
+                                "expected ',' or ')' in FORCE_QUOTE list",
+                            ))
+                        }
+                    }
+                }
+                spec.force_quote = Some(ForceQuote::Columns(names));
+            } else {
+                return Err(spec_err(
+                    "22023",
+                    "argument to option \"force_quote\" must be a list of column names",
+                ));
             }
         }
         "encoding" => {

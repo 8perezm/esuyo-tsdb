@@ -52,7 +52,7 @@ pub(crate) struct CsvParser {
 /// Unescape one raw text field; the bool reports whether a `\.`
 /// token was consumed (an embedded end-of-copy marker, which the
 /// caller rejects — PostgreSQL 22P04).
-fn unescape_text_field(field: &str) -> (String, bool) {
+fn unescape_text_field(field: &str) -> Result<(String, bool), ErrorInfo> {
     // Index-based scan over chars: `\x`/octal escapes peek
     // at following characters WITHOUT consuming a non-digit terminator
     // (it must be reprocessed normally — it may itself start an
@@ -63,39 +63,53 @@ fn unescape_text_field(field: &str) -> (String, bool) {
     // to 3 octal digits, and a backslash before any other character
     // yields that character literally — so `\u` is `u` and `\U` is
     // `U`, not a unicode escape.
-    let chars: Vec<char> = field.chars().collect();
-    let mut out = String::with_capacity(field.len());
+    // Escapes decode to BYTES (#246), not code points: `\xC3\xA9`
+    // is the two bytes of 'é', `\777` is byte 0xFF. The assembled
+    // field is then validated as UTF8 as a whole, exactly as
+    // PostgreSQL does — an invalid sequence is 22021, and escapes
+    // that are ordinary ASCII decode exactly as before. Only
+    // backslash-bearing fields take this path.
+    // Byte scan (the field is valid UTF8 already): runs without a
+    // backslash copy straight through as one slice; escape targets
+    // are inspected as bytes (hex/octal digits are ASCII), and a
+    // literal-other escape copies the whole UTF8 char that follows
+    // the backslash.
+    let b = field.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(field.len());
     let mut dot_marker = false;
     let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        i += 1;
-        if c != '\\' {
-            out.push(c);
+    while i < b.len() {
+        if b[i] != b'\\' {
+            let start = i;
+            while i < b.len() && b[i] != b'\\' {
+                i += 1;
+            }
+            out.extend_from_slice(&b[start..i]);
             continue;
         }
-        let Some(e) = chars.get(i).copied() else {
-            out.push('\\');
+        i += 1;
+        let Some(&e) = b.get(i) else {
+            out.push(b'\\');
             break;
         };
         i += 1;
         match e {
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{c}'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'v' => out.push('\u{b}'),
-            '\\' => out.push('\\'),
-            '.' => {
+            b'b' => out.push(8),
+            b'f' => out.push(12),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'v' => out.push(11),
+            b'\\' => out.push(b'\\'),
+            b'.' => {
                 dot_marker = true;
-                out.push('.');
+                out.push(b'.');
             }
-            'x' => {
+            b'x' => {
                 let mut val: u32 = 0;
                 let mut digits = 0usize;
                 for _ in 0..2 {
-                    match chars.get(i).copied().and_then(|c| c.to_digit(16)) {
+                    match b.get(i).copied().and_then(|c| (c as char).to_digit(16)) {
                         Some(d) => {
                             val = val * 16 + d;
                             i += 1;
@@ -106,28 +120,43 @@ fn unescape_text_field(field: &str) -> (String, bool) {
                 }
                 if digits == 0 {
                     // PostgreSQL: `\x` with no hex digit is a literal `x`.
-                    out.push('x');
+                    out.push(b'x');
                 } else {
-                    out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+                    out.push(val as u8);
                 }
             }
-            c @ '0'..='7' => {
-                let mut val: u32 = c as u32 - '0' as u32;
+            c @ b'0'..=b'7' => {
+                let mut val: u32 = (c - b'0') as u32;
                 for _ in 0..2 {
-                    match chars.get(i).copied() {
-                        Some(nc @ '0'..='7') => {
-                            val = val * 8 + (nc as u32 - '0' as u32);
+                    match b.get(i) {
+                        Some(nc @ b'0'..=b'7') => {
+                            val = val * 8 + (nc - b'0') as u32;
                             i += 1;
                         }
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(val).unwrap_or('\u{fffd}'));
+                // Octal escapes wrap into a single byte: \777 -> 0xFF.
+                out.push(val as u8);
             }
-            other => out.push(other),
+            _ => {
+                // Literal-other: copy the escaped char's full UTF8
+                // bytes (the char starts at i-1; its length comes
+                // from the leading byte).
+                let start = i - 1;
+                let len = match b[start] {
+                    0x00..=0x7F => 1,
+                    0xC0..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    _ => 4,
+                };
+                out.extend_from_slice(&b[start..start + len]);
+                i = start + len;
+            }
         }
     }
-    (out, dot_marker)
+    let s = String::from_utf8(out).map_err(|_| utf8_err())?;
+    Ok((s, dot_marker))
 }
 
 /// Number of consecutive backslashes at the end of `s`.
@@ -307,7 +336,7 @@ fn process_text_line<'a>(
                 if field == null_str {
                     fields.push(None);
                 } else if field.contains('\\') {
-                    let (unescaped, _) = unescape_text_field(field);
+                    let (unescaped, _) = unescape_text_field(field)?;
                     if unescaped.contains('\0') {
                         return Err(nul_err());
                     }
@@ -360,7 +389,7 @@ fn process_text_line<'a>(
             if field == null_str {
                 scratch.push(RawScalar::Null);
             } else if field.contains('\\') {
-                let (unescaped, dot_marker) = unescape_text_field(field);
+                let (unescaped, dot_marker) = unescape_text_field(field)?;
                 if dot_marker {
                     return Err(copy_parse_err(
                         "end-of-copy marker is not alone on its line",
@@ -387,7 +416,7 @@ fn process_text_line<'a>(
             if field == null_str {
                 scratch.push(RawScalar::Null);
             } else if field.contains('\\') {
-                let (unescaped, _) = unescape_text_field(field);
+                let (unescaped, _) = unescape_text_field(field)?;
                 if unescaped.contains('\0') {
                     return Err(nul_err());
                 }

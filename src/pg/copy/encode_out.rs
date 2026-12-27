@@ -16,6 +16,9 @@ pub(crate) fn encode_copy_out(
     cancel: Option<&crate::CancelToken>,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
+    if let Some(name) = spec.unknown_force_quote_column(defs) {
+        return Err(crate::Error::UnknownColumn(name));
+    }
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(rows.len() + 1);
     let mut prefix: Vec<u8> = Vec::new();
     match spec.format {
@@ -64,7 +67,7 @@ pub(crate) fn encode_copy_out(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row(spec, row, &mut line);
+                encode_csv_row(spec, defs, row, &mut line);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -82,6 +85,7 @@ pub(crate) fn encode_copy_out(
 fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out: &mut String) {
     encode_csv_row_rs_precision(
         spec,
+        &[],
         rs,
         row_idx,
         out,
@@ -92,6 +96,7 @@ fn encode_csv_row_rs(spec: &CopySpec, rs: &crate::ResultSet, row_idx: usize, out
 
 fn encode_csv_row_rs_precision(
     spec: &CopySpec,
+    defs: &[ColumnDef],
     rs: &crate::ResultSet,
     row_idx: usize,
     out: &mut String,
@@ -99,13 +104,33 @@ fn encode_csv_row_rs_precision(
     interval_style: crate::sql::tz::IntervalStyle,
 ) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
+    // FORCE_QUOTE is resolved once per row (absent in the common
+    // case: one predictable branch per cell, no name matching).
+    let force_all = matches!(spec.force_quote, Some(ForceQuote::All));
+    let force_cols: Option<&[String]> = match &spec.force_quote {
+        Some(ForceQuote::Columns(names)) => Some(names),
+        _ => None,
+    };
     for (i, col) in rs.columns.iter().enumerate() {
         if i > 0 {
             out.push(delim);
         }
         match cell_text_rs_precision(col, row_idx, digits, interval_style) {
             None => out.push_str(&spec.null_str),
-            Some(text) => encode_csv_field(spec, &text, delim, out),
+            Some(text) => {
+                let force = force_all
+                    || match force_cols {
+                        Some(names) => defs
+                            .get(i)
+                            .map(|d| names.iter().any(|n| n == &d.name))
+                            .or_else(|| {
+                                rs.column_names.get(i).map(|n| names.iter().any(|m| m == n))
+                            })
+                            .unwrap_or(false),
+                        None => false,
+                    };
+                encode_csv_field(spec, &text, delim, force, out)
+            }
         }
     }
     out.push('\n');
@@ -197,6 +222,7 @@ fn encode_copy_out_rs_bulk(
                         let mut line = String::with_capacity(96);
                         encode_csv_row_rs_precision(
                             spec,
+                            defs,
                             rs,
                             ri,
                             &mut line,
@@ -240,6 +266,9 @@ pub(crate) fn encode_copy_out_rs_precision(
     interval_style: crate::sql::tz::IntervalStyle,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
+    if let Some(name) = spec.unknown_force_quote_column(defs) {
+        return Err(crate::Error::UnknownColumn(name));
+    }
     let nrows = rs.row_count();
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
     let mut prefix: Vec<u8> = Vec::new();
@@ -296,7 +325,7 @@ pub(crate) fn encode_copy_out_rs_precision(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits, interval_style);
+                encode_csv_row_rs_precision(spec, defs, rs, ri, &mut line, digits, interval_style);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -370,6 +399,9 @@ pub(crate) fn encode_copy_out_stream_chunk_precision(
     interval_style: crate::sql::tz::IntervalStyle,
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
     crate::sql::cancel::check_token(cancel)?;
+    if let Some(name) = spec.unknown_force_quote_column(defs) {
+        return Err(crate::Error::UnknownColumn(name));
+    }
     let nrows = rs.row_count();
     let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(nrows + 1);
     for ri in 0..nrows {
@@ -407,7 +439,7 @@ pub(crate) fn encode_copy_out_stream_chunk_precision(
             }
             CopyFormat::Csv => {
                 let mut line = String::new();
-                encode_csv_row_rs_precision(spec, rs, ri, &mut line, digits, interval_style);
+                encode_csv_row_rs_precision(spec, defs, rs, ri, &mut line, digits, interval_style);
                 chunk.extend_from_slice(line.as_bytes());
             }
         }
@@ -428,7 +460,8 @@ pub(super) fn encode_header_line(spec: &CopySpec, defs: &[ColumnDef]) -> String 
             if i > 0 {
                 line.push(delim);
             }
-            encode_csv_field(spec, &def.name, delim, &mut line);
+            // Header names are never FORCE_QUOTE-forced (PG 18.7).
+            encode_csv_field(spec, &def.name, delim, false, &mut line);
         }
         line.push('\n');
     } else {
@@ -457,7 +490,7 @@ fn encode_text_row(spec: &CopySpec, fields: &[Option<String>], out: &mut String)
 }
 
 #[allow(dead_code)] // only called by `encode_copy_out` (reference/tests)
-pub(super) fn encode_csv_row(spec: &CopySpec, row: &[Value], out: &mut String) {
+pub(super) fn encode_csv_row(spec: &CopySpec, defs: &[ColumnDef], row: &[Value], out: &mut String) {
     let delim = spec.delimiter.chars().next().unwrap_or(',');
     for (i, value) in row.iter().enumerate() {
         if i > 0 {
@@ -465,7 +498,13 @@ pub(super) fn encode_csv_row(spec: &CopySpec, row: &[Value], out: &mut String) {
         }
         match value.to_text() {
             None => out.push_str(&spec.null_str),
-            Some(text) => encode_csv_field(spec, &text, delim, out),
+            Some(text) => {
+                let force = defs
+                    .get(i)
+                    .map(|d| spec.force_quotes_column(&d.name))
+                    .unwrap_or(false);
+                encode_csv_field(spec, &text, delim, force, out)
+            }
         }
     }
     out.push('\n');
