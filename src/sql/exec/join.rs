@@ -16,6 +16,11 @@ pub(super) enum RelCol {
     Text(Vec<Option<String>>),
     Numeric(Vec<Option<Decimal>>),
     Uuid(Vec<Option<crate::uuid::Uuid>>),
+    /// Typed intervals (#282): materialised INTERVAL results keep
+    /// their `(months, days, ns)` triple instead of travelling as
+    /// PostgreSQL text, so grouping/distinct/set-op/join/order
+    /// identity can use the normalised total.
+    Interval(Vec<Option<crate::sql::tz::PgInterval>>),
 }
 
 impl RelCol {
@@ -34,9 +39,7 @@ impl RelCol {
             SqlType::Timestamp | SqlType::Date | SqlType::Time | SqlType::TimestampTz => {
                 RelCol::Timestamp(Vec::new())
             }
-            // Materialised INTERVAL results travel as PG text (the
-            // scalar evaluator parses it back where compared).
-            SqlType::Interval => RelCol::Text(Vec::new()),
+            SqlType::Interval => RelCol::Interval(Vec::new()),
             SqlType::Text
             | SqlType::TypedText(_, _)
             | SqlType::Json
@@ -58,6 +61,7 @@ impl RelCol {
             RelCol::Text(v) => v.resize(v.len() + count, None),
             RelCol::Numeric(v) => v.resize(v.len() + count, None),
             RelCol::Uuid(v) => v.resize(v.len() + count, None),
+            RelCol::Interval(v) => v.resize(v.len() + count, None),
         }
     }
 
@@ -100,6 +104,11 @@ impl RelCol {
                     .collect(),
             ),
             RelCol::Uuid(v) => RelCol::Uuid(
+                idxs.iter()
+                    .map(|o| o.and_then(|i| v.get(i).copied().flatten()))
+                    .collect(),
+            ),
+            RelCol::Interval(v) => RelCol::Interval(
                 idxs.iter()
                     .map(|o| o.and_then(|i| v.get(i).copied().flatten()))
                     .collect(),
@@ -168,6 +177,9 @@ pub(super) enum JoinKey {
     N(String),
     /// UUID/GUID (16 bytes; hashed to a word for join probing).
     Uuid(crate::uuid::Uuid),
+    /// Normalised interval total in nanoseconds (#282): equal
+    /// PostgreSQL intervals share a join key.
+    Interval(i128),
 }
 
 /// Coalesce one merged USING column: rows with no left side take
@@ -258,6 +270,13 @@ fn coalesce_using_column(
             }
         }
         (RelCol::Uuid(l), RelCol::Uuid(r)) => {
+            for (i, slot) in l.iter_mut().enumerate() {
+                if let Some(ri) = from_right(i, pairs) {
+                    *slot = r.get(ri).copied().flatten();
+                }
+            }
+        }
+        (RelCol::Interval(l), RelCol::Interval(r)) => {
             for (i, slot) in l.iter_mut().enumerate() {
                 if let Some(ri) = from_right(i, pairs) {
                     *slot = r.get(ri).copied().flatten();

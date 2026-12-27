@@ -363,14 +363,15 @@ fn encode_ordered_component(out: &mut Vec<u8>, v: &Value) {
             out.extend_from_slice(u.as_bytes());
         }
         Value::Interval(iv) => {
-            // Canonical binary (months, days, ns), sign-flipped BE
-            // per field so the component stays order-preserving in
-            // the field triple. Never styled text: the session
-            // `intervalstyle` must not change key bytes (#271).
+            // Normalised total (1 month = 30 days, 1 day = 24 hours),
+            // sign-flipped BE i128 so the component is
+            // order-preserving in the PostgreSQL interval order and
+            // equal totals share a key (#282). Never styled text:
+            // the session `intervalstyle` must not change key
+            // bytes (#271).
             out.push(7);
-            for field in [iv.months, iv.days, iv.ns] {
-                out.extend_from_slice(&((field as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
-            }
+            let total = iv.total_ns_pg();
+            out.extend_from_slice(&((total as u128) ^ (1u128 << 127)).to_be_bytes());
         }
     }
 }
@@ -397,6 +398,7 @@ fn range_usable(v: &Value) -> bool {
         | Value::Date(_)
         | Value::Time(_)
         | Value::TimestampTz(_)
+        | Value::Interval(_)
         | Value::Uuid(_) => true,
         Value::Float(f) => !f.is_nan(),
         _ => false,
@@ -2567,9 +2569,11 @@ mod tests {
             keys.windows(2).all(|w| w[0] == w[1]),
             "ordered interval keys must not depend on intervalstyle: {keys:?}"
         );
-        // Distinct triples stay distinct (1 mon != 30 days as a
-        // stored triple), and a trailing column keeps keys
-        // unambiguous.
+        // Why (changed after #282): equal PostgreSQL totals must
+        // share a key even when the triples differ ('1 mon' =
+        // '30 days'); before #282 distinct triples were distinct.
+        // Genuinely different totals stay distinct, and a trailing
+        // column keeps keys unambiguous.
         let mon = [Value::Interval(PgInterval {
             months: 1,
             days: 0,
@@ -2580,10 +2584,20 @@ mod tests {
             days: 30,
             ns: 0,
         })];
-        assert_ne!(
+        assert_eq!(
             ordered_key_of(&mon, &[0]),
             ordered_key_of(&days, &[0]),
-            "distinct interval triples must produce distinct keys"
+            "equal interval totals must produce equal keys (#282)"
+        );
+        let days31 = [Value::Interval(PgInterval {
+            months: 0,
+            days: 31,
+            ns: 0,
+        })];
+        assert_ne!(
+            ordered_key_of(&mon, &[0]),
+            ordered_key_of(&days31, &[0]),
+            "different interval totals must produce distinct keys"
         );
         let comp_a = [Value::Interval(iv), Value::Long(1)];
         let comp_b = [Value::Interval(iv), Value::Long(2)];
@@ -2592,8 +2606,9 @@ mod tests {
             ordered_key_of(&comp_b, &[0, 1])
         );
         // Fixed-width component: exactly one leading tag byte plus
-        // 24 binary bytes — never styled text.
-        assert_eq!(keys[0].len(), 25);
+        // 16 binary bytes (sign-flipped i128 total) — never styled
+        // text. (Was 24 bytes for the raw triple before #282.)
+        assert_eq!(keys[0].len(), 17);
         assert_eq!(keys[0][0], 7);
     }
 }

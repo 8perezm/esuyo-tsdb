@@ -92,6 +92,209 @@ pub(super) fn source_contains_asof(source: &SourcePlan) -> bool {
     }
 }
 
+/// Left-side top-k hint (#436): a plain row SELECT over this ASOF
+/// join with `LIMIT` whose ORDER BY keys reference only left-side
+/// columns (or no ORDER BY). ASOF output rows are 1:1 with left
+/// rows (a missing/tolerance-expired match still emits the left
+/// row with NULL right columns), so matching only the first `k`
+/// left rows in ORDER BY order (stable, physical-order tie-break)
+/// yields exactly the rows the downstream sort+limit would keep.
+pub(super) struct LeftTopK {
+    pub(super) order_by: Vec<OrderItem>,
+    pub(super) k: usize,
+}
+
+/// Compare optional typed values under one ORDER BY item: the same
+/// NULL placement as [`compare_key`] (PostgreSQL default: NULLS
+/// LAST for ASC, NULLS FIRST for DESC, explicit clause wins).
+fn cmp_topk_opt<T: Ord>(a: Option<T>, b: Option<T>, item: &OrderItem) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let nulls_first = item.nulls_first.unwrap_or(item.desc);
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(x), Some(y)) => {
+            let ord = x.cmp(&y);
+            if item.desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+    }
+}
+
+/// Row comparison over plain-column ORDER BY keys: typed fast path
+/// for Timestamp/Long columns, canonical `Value` comparison for
+/// every other column kind (reached only when earlier keys tie).
+fn cmp_rows_plain(
+    rel: &Relation,
+    idxs: &[usize],
+    order_by: &[OrderItem],
+    dict: &SymSnapshot,
+    a: usize,
+    b: usize,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (item, &ci) in order_by.iter().zip(idxs.iter()) {
+        let ord = match &rel.cols[ci] {
+            RelCol::Timestamp(v) => cmp_topk_opt(
+                v.get(a).copied().filter(|&x| x != i64::MIN),
+                v.get(b).copied().filter(|&x| x != i64::MIN),
+                item,
+            ),
+            RelCol::Long(v) => cmp_topk_opt(
+                v.get(a).copied().filter(|&x| x != LONG_NULL),
+                v.get(b).copied().filter(|&x| x != LONG_NULL),
+                item,
+            ),
+            other => compare_key(
+                &relcol_get_value(other, a, dict),
+                &relcol_get_value(other, b, dict),
+                item,
+                dict,
+            ),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Bounded-heap selection of the `k` smallest row indexes under
+/// `cmp` (full ordering: key cascade, then physical index, which
+/// is the downstream stable sort's tie-break). The heap root is
+/// the worst kept row; most rows are rejected by one comparison
+/// against it.
+fn topk_indices<F: Fn(usize, usize) -> std::cmp::Ordering>(
+    n: usize,
+    k: usize,
+    cmp: F,
+    cancel: Option<&CancelToken>,
+) -> Result<Vec<u32>> {
+    use std::cmp::Ordering;
+    let full = |a: usize, b: usize| cmp(a, b).then_with(|| a.cmp(&b));
+    let mut heap: Vec<u32> = Vec::with_capacity(k);
+    for i in 0..n {
+        if i & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        let i32v = i as u32;
+        if heap.len() < k {
+            heap.push(i32v);
+            let mut c = heap.len() - 1;
+            while c > 0 {
+                let p = (c - 1) / 2;
+                if full(heap[c] as usize, heap[p] as usize) == Ordering::Greater {
+                    heap.swap(c, p);
+                    c = p;
+                } else {
+                    break;
+                }
+            }
+        } else if k > 0 && full(i, heap[0] as usize) == Ordering::Less {
+            heap[0] = i32v;
+            let mut c = 0usize;
+            loop {
+                let l = 2 * c + 1;
+                let r = l + 1;
+                let mut worst = c;
+                if l < heap.len()
+                    && full(heap[l] as usize, heap[worst] as usize) == Ordering::Greater
+                {
+                    worst = l;
+                }
+                if r < heap.len()
+                    && full(heap[r] as usize, heap[worst] as usize) == Ordering::Greater
+                {
+                    worst = r;
+                }
+                if worst == c {
+                    break;
+                }
+                heap.swap(c, worst);
+                c = worst;
+            }
+        }
+    }
+    heap.sort_by(|&a, &b| full(a as usize, b as usize));
+    Ok(heap)
+}
+
+/// Trim a left relation to its top-`k` rows under the hint (see
+/// [`LeftTopK`]). No-op when the relation already fits.
+fn trim_left_topk(
+    rel: Relation,
+    hint: &LeftTopK,
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Result<Relation> {
+    if hint.k == 0 || rel.len <= hint.k {
+        return Ok(rel);
+    }
+    let chosen: Vec<u32> = if hint.order_by.is_empty() {
+        (0..hint.k as u32).collect()
+    } else {
+        let plain: Option<Vec<usize>> = hint
+            .order_by
+            .iter()
+            .map(|item| match &item.expr {
+                Expr::Column { idx, .. } if *idx < rel.cols.len() => Some(*idx),
+                _ => None,
+            })
+            .collect();
+        match plain {
+            Some(idxs) => topk_indices(
+                rel.len,
+                hint.k,
+                |a, b| cmp_rows_plain(&rel, &idxs, &hint.order_by, dict, a, b),
+                cancel,
+            )?,
+            None => {
+                let mut key_vals: Vec<Vec<Value>> = Vec::with_capacity(hint.order_by.len());
+                for item in &hint.order_by {
+                    key_vals.push(eval_over_relation(&rel, &item.expr, dict, now_ns, cancel)?);
+                }
+                topk_indices(
+                    rel.len,
+                    hint.k,
+                    |a, b| {
+                        for (idx, item) in hint.order_by.iter().enumerate() {
+                            let ord = compare_key(&key_vals[idx][a], &key_vals[idx][b], item, dict);
+                            if ord != std::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        std::cmp::Ordering::Equal
+                    },
+                    cancel,
+                )?
+            }
+        }
+    };
+    let assignments: Vec<Option<usize>> = chosen.iter().map(|&i| Some(i as usize)).collect();
+    let cols: Vec<RelCol> = rel.cols.iter().map(|c| c.gather(&assignments)).collect();
+    Ok(Relation {
+        cols,
+        len: chosen.len(),
+    })
+}
+
 /// Hashable ASOF key value (numeric longs/floats unified when exact).
 pub(super) fn asof_key_val(v: &Value) -> KeyVal {
     match v {
@@ -290,6 +493,7 @@ pub(super) fn execute_asof_join(
     preds: &[Expr],
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
+    left_topk: Option<LeftTopK>,
     stats: &mut ExecStats,
 ) -> Result<Relation> {
     let dict_ref: &SymSnapshot = dict.as_ref();
@@ -339,11 +543,32 @@ pub(super) fn execute_asof_join(
         }
     }
 
+    if let Some(hint) = &left_topk {
+        for item in &hint.order_by {
+            left_needed.extend(
+                expr_column_set(&item.expr)
+                    .into_iter()
+                    .filter(|&c| c < lwidth),
+            );
+        }
+    }
+
     let right_keep: Vec<usize> = (0..rwidth).collect();
     let (left_preds, _right_preds, post_preds) =
         split_join_where(preds, lwidth, JoinType::Asof, &right_keep, lwidth + rwidth);
 
     let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
+    // #436: with no post-join predicates every WHERE conjunct was
+    // already applied in the left scan, and ASOF emits one row per
+    // left row, so only the top-k left rows can survive the
+    // downstream ORDER BY + LIMIT. Post-join predicates can drop
+    // trimmed rows, so the hint never applies when any exist.
+    let left_rel = match (&left_topk, post_preds.is_empty()) {
+        (Some(hint), true) => {
+            trim_left_topk(left_rel, hint, dict_ref, now_ns, stats.cancel_token())?
+        }
+        _ => left_rel,
+    };
 
     // Direct on-disk/in-memory path: binary search the right side's
     // grouped index (or whole sorted partition) without materialising
@@ -1579,6 +1804,7 @@ fn push_asof_right_value(g: &mut GatheredCol, slice: Option<&ColumnSlice<'_>>, p
             _ => out.push(i64::MIN),
         },
         GatheredCol::Text(out) => out.push(None),
+        GatheredCol::Interval(out) => out.push(None),
         GatheredCol::Uuid(out) => match slice {
             Some(ColumnSlice::Uuid(v)) => out.push(v.get(pos).copied().filter(|u| !u.is_null())),
             _ => out.push(None),
