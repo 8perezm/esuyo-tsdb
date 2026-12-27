@@ -475,6 +475,92 @@ fn disk_sealed_compressed_keyless_sample_extremal_nulls() {
     }
 }
 
+/// Issue #377 (design, not a fix): each signed integer type's
+/// minimum is that type's on-disk NULL sentinel (`SHORT_NULL` /
+/// `INT_NULL` / `LONG_NULL` in `src/types.rs`, settled design §5.1),
+/// so writing the genuine minimum through a value-bearing write
+/// path is a `22003` overflow on INSERT/UPDATE (and COPY, which
+/// shares the same checked ingest point — see
+/// `tests/ingest_copy.rs` out-of-range cases), never a silent NULL
+/// or a wrapped value. Maximums round-trip and explicit NULLs still
+/// store as NULL. In-flight casts are unaffected: `SELECT` of the
+/// minimum value returns it, it only cannot be *stored* in a
+/// column. Fixing #377 properly requires a storage-format change
+/// (a separate NULL representation), which is out of scope here.
+#[test]
+fn integer_minimum_is_null_sentinel_on_write_paths_377() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE im (ts TIMESTAMP, s SMALLINT, i INTEGER, l BIGINT)",
+    );
+    // Each type minimum is rejected with its 22003 range message,
+    // and a rejected statement stores nothing.
+    for (sql, msg) in [
+        (
+            "INSERT INTO im VALUES ('2026-01-01', -32768, 1, 1)",
+            "smallint out of range",
+        ),
+        (
+            "INSERT INTO im VALUES ('2026-01-01', 1, -2147483648, 1)",
+            "integer out of range",
+        ),
+        (
+            "INSERT INTO im VALUES ('2026-01-01', 1, 1, -9223372036854775808)",
+            "bigint out of range",
+        ),
+    ] {
+        let e = err(&engine, sql);
+        assert!(e.contains(msg), "{sql} -> {e} (want {msg:?})");
+    }
+    assert_eq!(
+        one(&engine, "SELECT count(*) FROM im").as_deref(),
+        Some("0"),
+        "rejected inserts stored nothing"
+    );
+    // Maximums and explicit NULLs are unaffected.
+    ok(
+        &engine,
+        "INSERT INTO im VALUES \
+         ('2026-01-01', 32767, 2147483647, 9223372036854775807), \
+         ('2026-01-02', NULL, NULL, NULL)",
+    );
+    let rows = oks(&engine, "SELECT s, i, l FROM im ORDER BY ts");
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("32767"),
+        "smallint max: {rows:?}"
+    );
+    assert_eq!(
+        rows[0][1].as_deref(),
+        Some("2147483647"),
+        "integer max: {rows:?}"
+    );
+    assert_eq!(
+        rows[0][2].as_deref(),
+        Some("9223372036854775807"),
+        "bigint max: {rows:?}"
+    );
+    assert_eq!(rows[1], vec![None, None, None], "explicit NULLs: {rows:?}");
+    // UPDATE of an existing row to the bigint minimum is refused
+    // the same way and changes nothing.
+    let e = err(&engine, "UPDATE im SET l = -9223372036854775808");
+    assert!(e.contains("bigint out of range"), "update min -> {e}");
+    assert_eq!(
+        one(&engine, "SELECT l FROM im ORDER BY ts").as_deref(),
+        Some("9223372036854775807"),
+        "rejected UPDATE stored nothing"
+    );
+    // The minimum value itself is computable in-flight; only
+    // storing it is refused (it would read back as NULL). (The
+    // text-cast spelling: the bare `-9223372036854775808::bigint`
+    // form parses the positive literal first and overflows.)
+    assert_eq!(
+        one(&engine, "SELECT '-9223372036854775808'::bigint").as_deref(),
+        Some("-9223372036854775808")
+    );
+}
+
 #[test]
 fn to_date_to_timestamp_unparseable_or_fieldless_is_an_error() {
     let engine = Engine::in_memory();

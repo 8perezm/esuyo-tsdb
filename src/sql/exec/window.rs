@@ -2605,8 +2605,13 @@ pub(super) fn sweep_window_group(
             first_inside
         };
         while cur_r < target_r {
-            for (st, (def, arg)) in states.iter_mut().zip(defs.iter().zip(wargs.iter())) {
-                wstate_add(st, def, arg, g.rows[cur_r], cur_r)?;
+            for (i, (st, (def, arg))) in states
+                .iter_mut()
+                .zip(defs.iter().zip(wargs.iter()))
+                .enumerate()
+            {
+                let extras: &[WArg] = warg_extras.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                wstate_add(st, def, arg, extras, g.rows[cur_r], cur_r)?;
             }
             cur_r += 1;
         }

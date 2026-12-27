@@ -1934,6 +1934,14 @@ fn try_window_join_direct(
         if def.distinct {
             return None;
         }
+        // A trailing operand on an otherwise direct-eligible def is
+        // a FILTER flag (`first`/`last` carry `FILTER (WHERE p)`
+        // there; see `plan_aggregate`). The direct kernels have no
+        // flag input and would silently ignore it (issue #365), so
+        // decline to the materialised path, which honours the flag.
+        if !def.extra_args.is_empty() {
+            return None;
+        }
         let arg_slot =
             |def: &AggregateDef, slots: &mut Vec<(usize, bool)>| -> Option<(usize, bool)> {
                 let local = plain(def.arg.as_ref()?)?.checked_sub(lwidth)?;
