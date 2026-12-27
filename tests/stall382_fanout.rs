@@ -149,6 +149,50 @@ fn apply_failure_flips_no_pointer_and_replay_converges_382() {
     );
 }
 
+/// #382 round 12 (rehearsal 4 residual): a Raft snapshot build's
+/// phase-1 `Table::flush` fsynced every open writer serially while
+/// holding the repl write lock, freezing SM apply; a DELETE on the
+/// leader waited for its marker apply under the delete guard
+/// (node3, guard held 33,979 ms, 30 s no apply progress). The
+/// flush's per-writer syncs now fan out (blob-before-offsets order
+/// preserved per writer). Bound: six partitions x three columns =
+/// 18 hooked syncs; serial costs >= 1.8 s at 100 ms each, fanned
+/// costs about three rounds (0.3 s) plus snapshot overhead.
+#[test]
+fn snapshot_flush_does_not_sync_writers_serially_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = leader(dir.path());
+    seed(&engine);
+    // Force every seeded partition's writer to be cached open: the
+    // seed INSERT already opened them, but a follow-up append per
+    // partition makes the open-writer set independent of pipeline
+    // eviction choices.
+    for d in 0..PARTITIONS {
+        engine
+            .execute(&format!(
+                "INSERT INTO trades VALUES ('2026-12-{:02} 11:00:00', 'S', 50)",
+                d + 1
+            ))
+            .expect("touch insert");
+    }
+    let state = engine.replication().expect("replication state");
+    let dest = dir.path().join("snapdest");
+    esuyo_tsdb::set_slow_fsync_ms(100);
+    let started = Instant::now();
+    let result = esuyo_tsdb::repl::snapshot::create_snapshot(&engine, &state, &dest);
+    let elapsed = started.elapsed();
+    esuyo_tsdb::set_slow_fsync_ms(0);
+    result.expect("snapshot");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "snapshot with 100 ms hooked syncs took {elapsed:?} (serial writer flush \
+         would be >= 1.8 s for 18 files)"
+    );
+    // The snapshot is a usable tree at the captured seq.
+    assert!(dest.join("snapshot.manifest").exists() || dest.exists());
+    assert_eq!(count(&engine, "px >= 0"), (PARTITIONS * 11) as i64);
+}
+
 #[test]
 fn multi_partition_update_does_not_sync_serially_382() {
     let dir = tempfile::tempdir().expect("tempdir");

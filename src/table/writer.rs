@@ -221,17 +221,44 @@ impl PartitionWriter {
             .filter_map(|(b, p)| b.as_mut().zip(p.as_ref()))
         {
             blob.flush()?;
-            blob.get_mut().sync_all()?;
-            crate::note_insert_fsync();
-            record_synced_file(path);
+            sync_writer_file(blob.get_ref(), path)?;
         }
         for (writer, path) in self.columns.iter_mut().zip(self.paths.iter()) {
             writer.flush()?;
-            writer.get_mut().sync_all()?;
-            crate::note_insert_fsync();
-            record_synced_file(path);
+            sync_writer_file(writer.get_ref(), path)?;
         }
         Ok(())
+    }
+
+    /// Flush userspace buffers, then clone every column/blob file
+    /// descriptor for a parallel sync (#382 round 12): `Table::flush`
+    /// fsyncs one writer at a time on the calling thread, so a
+    /// snapshot build's phase-1 flush paid one saturated-device
+    /// fsync per column file of every open writer serially while
+    /// holding the repl write lock — the rehearsal-4 node3 stall
+    /// (delete guard held 33,979 ms behind a snapshot build).
+    /// Clones share the open file description, so syncing a clone
+    /// syncs the same bytes; the caller keeps the writers lock
+    /// across the fan-out, preserving the serial version's
+    /// append exclusion. Blob clones stay in their own list so the
+    /// fan-out closure syncs blobs before offsets (§5.4) within
+    /// this writer, exactly like [`Self::sync_all`].
+    pub(super) fn sync_file_clones(&mut self) -> Result<WriterSyncGroup> {
+        self.flush_buffers()?;
+        let mut blobs = Vec::new();
+        for (blob, path) in self
+            .var_blobs
+            .iter()
+            .zip(self.var_blob_paths.iter())
+            .filter_map(|(b, p)| b.as_ref().zip(p.as_ref()))
+        {
+            blobs.push((path.clone(), blob.get_ref().try_clone()?));
+        }
+        let mut cols = Vec::with_capacity(self.paths.len());
+        for (writer, path) in self.columns.iter().zip(self.paths.iter()) {
+            cols.push((path.clone(), writer.get_ref().try_clone()?));
+        }
+        Ok(WriterSyncGroup { blobs, cols })
     }
 
     /// Number of open file descriptors held by this writer (offsets
@@ -239,6 +266,26 @@ impl PartitionWriter {
     pub(super) fn file_count(&self) -> usize {
         self.columns.len() + self.var_blobs.iter().filter(|b| b.is_some()).count()
     }
+}
+
+/// File-descriptor clones for one writer's parallel sync
+/// ([`PartitionWriter::sync_file_clones`]): `blobs` sync before
+/// `cols` inside the fan-out closure, preserving the §5.4 order.
+pub(crate) struct WriterSyncGroup {
+    pub(crate) blobs: Vec<(PathBuf, File)>,
+    pub(crate) cols: Vec<(PathBuf, File)>,
+}
+
+/// Fsync one writer file (or a clone of it) with the usual
+/// accounting: the test slow-fsync hook, the INSERT-path fsync
+/// counter and the sync-recording hook, in that order.
+pub(crate) fn sync_writer_file(file: &File, path: &Path) -> Result<()> {
+    #[cfg(any(test, feature = "fault-inject"))]
+    crate::partition::slow_fsync_hook();
+    file.sync_all()?;
+    crate::note_insert_fsync();
+    record_synced_file(path);
+    Ok(())
 }
 
 /// Process-wide budget on simultaneously open partition-writer column
