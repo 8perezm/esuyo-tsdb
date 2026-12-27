@@ -14,6 +14,10 @@ impl crate::Engine {
     /// layout delta (compress — a genuine publish always rewrites
     /// the body encoding). Overlay-free publishes stay deferred:
     /// DELETE/UPDATE latency (#382) is unaffected.
+    // Round 4: the apply-time barrier is gone (workers certify
+    // themselves); the predicate remains as the certified-risk
+    // definition the workers mirror, pinned by apply tests.
+    #[allow(dead_code)]
     pub(super) fn publish_barrier(&self, kind: &RecordKind) -> bool {
         // #483/#484 predicate hardening: every arm is conservative
         // in the same direction — a fence/snapshot that cannot
@@ -98,18 +102,6 @@ impl crate::Engine {
     /// table.
     pub(crate) fn checkpoint_applied(&self) -> Result<()> {
         self.checkpoint_applied_inner(false)
-    }
-
-    /// Barrier form of [`Self::checkpoint_applied`] for the publish
-    /// certification barrier (#483/#484 root fix): the caller holds
-    /// `seal_publish_guard` across the whole apply+checkpoint, so
-    /// no background publish flip can become durable between the
-    /// sync below and the `mark_synced` persist that certifies the
-    /// baked records. The scoped sync therefore neither acquires
-    /// nor releases the guard here (it is already held — the mutex
-    /// is not reentrant); every other step is identical.
-    pub(crate) fn checkpoint_applied_barrier(&self) -> Result<()> {
-        self.checkpoint_applied_inner(true)
     }
 
     fn checkpoint_applied_inner(&self, guard_held: bool) -> Result<()> {

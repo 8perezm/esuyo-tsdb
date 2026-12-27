@@ -648,43 +648,12 @@ pub fn wait_pending_vacuum_cancellable(
     }
 }
 
-/// Held-aware settle wait (#483/#484 round 3): like
-/// `settle_signal`, but a held publish releases the waiter promptly
-/// with `Ok` (the statement is accepted; the publish lands when
-/// certification does). Returns `Ok(Some(error))` on a settled
-/// failure, `Ok(None)` on a settle or a held release distinguished
-/// by `held` (callers that need the outcome treat held as no
-/// outcome yet, which is exactly the accepted-work semantics).
-fn settle_signal_held_aware(
-    signal: &DoneSignal,
-    part_root: &Path,
-) -> Result<Option<(std::io::ErrorKind, String)>> {
-    let (lock, cv) = &**signal;
-    let mut done = lock.lock().expect("bg-vacuum done");
-    loop {
-        if done.done {
-            return Ok(done.error.clone());
-        }
-        drop(done);
-        if crate::bg_seal::any_held_for_part(part_root) {
-            return Ok(None);
-        }
-        done = lock.lock().expect("bg-vacuum done");
-        if !done.done {
-            let (guard, _) = cv
-                .wait_timeout(done, Duration::from_millis(10))
-                .expect("bg-vacuum cv");
-            done = guard;
-        }
-    }
-}
-
 /// Wait for the newest vacuum of `(root, date)` and report its error.
 pub fn wait_vacuum_result_settled(root: &Path, date: Date) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    match settle_signal_held_aware(&signal, root)? {
+    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
         None => Ok(()),
     }
@@ -695,7 +664,7 @@ pub fn wait_vacuum_outcome_settled(root: &Path, date: Date) -> Result<Option<Vac
     let Some(signal) = signal_for(root, date) else {
         return Ok(None);
     };
-    match settle_signal_held_aware(&signal, root)? {
+    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
         Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
         None => Ok(signal.0.lock().expect("bg-vacuum done").outcome.clone()),
     }
@@ -724,12 +693,6 @@ fn mark_done(
 fn settled_ok(signal: &DoneSignal) -> bool {
     let done = signal.0.lock().expect("bg-vacuum done");
     done.done && done.error.is_none()
-}
-
-/// Whether the job settled at all (success or error); the
-/// auto-seal-hold requeue returns unsettled and still in flight.
-fn is_settled(signal: &DoneSignal) -> bool {
-    signal.0.lock().expect("bg-vacuum done").done
 }
 
 /// Recorded error of the newest settled-failed vacuum under
@@ -783,11 +746,6 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         // node's layout from the leader's silently.
         if job.record_seq > 0 && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
-        }
-        // #483/#484 round 3: forget this record's hold once settled
-        // (a requeued in-flight job must keep it).
-        if job.record_seq > 0 && is_settled(&job.done) {
-            crate::bg_seal::forget_held_publish(&job.root, job.record_seq);
         }
     }
 }
@@ -915,12 +873,36 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
             mark_done(&job.done, None, None);
             return;
         }
-        // #483/#484 round 3: held by a failed barrier certification
-        // (see `bg_seal::hold_publish`). Wait for the certification
-        // to land before the auto-seal-hold deferral below can
-        // requeue us: held is not a failure — no attempt counted,
-        // no error settled, the clamp stays until the publish lands.
-        crate::bg_seal::wait_publish_not_held(&job.root, job.record_seq);
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the build/flip sequence — only when this publish
+        // would bake live overlays (the fenced tombstones/updates
+        // or a live overlay snapshot: `overlay_publish_risk`, the
+        // same predicates the apply-time barrier used). A failure
+        // takes the ordinary build-failure path below (inline
+        // retry, requeue, #404 ceiling, latch) — never an apply
+        // error, never a held publish.
+        if job.record_seq > 0
+            && (fence_vacuum(&job.fence) > 0
+                || job.fence.updated.is_some()
+                || crate::repl::apply::overlay_publish_risk(&job.handle, job.date))
+        {
+            if let Err(err) = crate::bg_seal::certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                let hit = crate::bg_seal::ceiling_hit(job.first_failure, Instant::now());
+                if !job.explicit && job.attempts < 5 && !hit {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                if record_job_requeues(job) && !hit {
+                    requeue_job(job, tx);
+                    return;
+                }
+                fail(job, err);
+                return;
+            }
+        }
         // In-place COPY deferral, race-closing half: the schedule
         // sites check the tx registry, but a chunk can land after
         // scheduling (and after the fence). The chunk-land hold is
@@ -1030,15 +1012,6 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 mark_done(&job.done, None, Some(outcome));
                 return;
             }
-            Err(PublishError::Held) => {
-                // Held landed mid-build: discard and loop to the
-                // top wait — no attempt counted.
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                if let Some(d) = &decoded_dir {
-                    let _ = std::fs::remove_dir_all(d);
-                }
-                continue;
-            }
             Err(PublishError::Fence) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 if let Some(d) = &decoded_dir {
@@ -1106,9 +1079,6 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
 enum PublishError {
     Fence,
     Io(std::io::ErrorKind, String),
-    /// #483/#484 round 3: barrier certification held this publish
-    /// (see `crate::bg_seal::hold_publish`); discard and loop.
-    Held,
 }
 
 fn publish(
@@ -1118,11 +1088,6 @@ fn publish(
     pause(3, &job.root);
     if target_retired(job) {
         return Err(PublishError::Fence);
-    }
-    // #483/#484 round 3: cheap early-out; the authoritative recheck
-    // is under the publish guards below.
-    if crate::bg_seal::publish_held(&job.root, job.record_seq) {
-        return Err(PublishError::Held);
     }
     let table = &job.table;
     // Bulk late-tail merge outside every guard (raw/open only).
@@ -1156,12 +1121,6 @@ fn publish(
         let outcome = table.with_writers_for_seal(job.date, || {
             if target_retired(job) {
                 return Err(PublishError::Fence);
-            }
-            // #483/#484 round 3: authoritative held recheck under
-            // commit -> seal_publish -> publish_gate -> writers
-            // (see `bg_seal::publish`).
-            if crate::bg_seal::publish_held(&job.root, job.record_seq) {
-                return Err(PublishError::Held);
             }
             // Publish-time COPY hold recheck (see the pre-build
             // defer in process_job): a chunk that landed during

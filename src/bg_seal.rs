@@ -32,7 +32,7 @@
 //!   from the log schedules the same deterministic build on every node.
 //!   Applying the record is short; followers do not stall in apply.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -178,18 +178,6 @@ struct State {
     /// commit guard and the vacuum watermark adjustment (a leaked
     /// stale watermark reads as `visible > physical` corruption).
     handles: HashMap<PathBuf, std::sync::Weak<crate::sql::catalog::TableHandle>>,
-    /// #483/#484 round 3 (supersedes round-2 cancellation):
-    /// `(engine root, record seq) -> certification target floor`
-    /// publishes whose barrier certification failed and are HELD
-    /// (see [`hold_publish`]). The record stays applied exactly as
-    /// logged; its bg publish waits until a detached certifier
-    /// durably certifies the target floor, then proceeds in place.
-    /// Entries are cleared by the certifier on success and forgotten
-    /// by the owning worker once the job settles.
-    held_publishes: HashMap<(PathBuf, u64), u64>,
-    /// Engine roots with a detached certification-retry thread
-    /// currently running (at most one per engine).
-    certifiers: HashSet<PathBuf>,
 }
 
 struct Coordinator {
@@ -350,7 +338,7 @@ pub(crate) fn note_seal_published_for(part_root: &Path, seq: u64) {
     }
 }
 
-/// Certification ceiling for a held publish on `state`: the durable
+/// Certification ceiling for a publish on `state`: the durable
 /// applied seq capped below the lowest pending seal publish — the
 /// same candidate every checkpoint round uses.
 pub(crate) fn cert_floor(state: &crate::repl::state::ReplState) -> u64 {
@@ -359,211 +347,61 @@ pub(crate) fn cert_floor(state: &crate::repl::state::ReplState) -> u64 {
         .min(state.pending_seal_cap().unwrap_or(u64::MAX))
 }
 
-/// #483/#484 round 3: hold the publish scheduled by record `seq`
-/// on `engine_root` until certification reaches `target` (the
-/// persisted seal-synced floor). Called by the apply thread when
-/// the barrier checkpoint fails (fsync ENOSPC/EIO): the record
-/// itself stays applied exactly as logged (never an apply error),
-/// the scheduled seal/vacuum/compress publish waits at its loop
-/// top and again under its publish guards instead of flipping
-/// `CURRENT`, and a detached certifier thread retries the
-/// certification with backoff until it lands. Pure registry insert
-/// plus (lazily, once per engine) a thread spawn: O(1), no wait,
-/// so it cannot stall behind the publish it holds. The certifier
-/// uses ONLY the verify-then-mark entry point (whole-tree sync +
-/// persisted floors): it needs neither the repl write lock (which
-/// a later record's apply may hold while it waits for this publish
-/// to settle, in log order) nor the seal-publish guard.
-pub(crate) fn hold_publish(
-    engine_root: &Path,
+/// #483/#484 round 4 (advisor design, supersedes round-3 holds):
+/// certify once, in the publish worker, just before the flip.
+/// The apply thread does no barrier checkpoint for background
+/// publishes anymore: the floor this call persists (whole-tree
+/// sync + `mark_synced_to(cert_floor)`, the same verify-then-mark
+/// entry point the detached throttled checkpoint trusts) is
+/// durable BEFORE `CURRENT` can move, on the same thread that
+/// flips — no held registry, no certifier thread, no apply error.
+/// A failure returns an `(kind, msg)` tuple the caller routes
+/// through the ordinary publish-failure accounting (inline retry,
+/// requeue, #404 ceiling, latch until restart): a permanent fault
+/// latches the partition visibly instead of holding it invisibly.
+/// No-op for standalone jobs (`seq == 0`) and engines without
+/// replication state. Restart with a stale manifest is safe by
+/// the existing floor discipline (manifest proof requires
+/// `lsn >= applied_floor`; below it the fold path governs and
+/// seal records replay from the seal floor — see `load_replay_scope`).
+pub(crate) fn certify_before_publish(
+    part_root: &Path,
     seq: u64,
-    target: u64,
-    state: &Arc<crate::repl::state::ReplState>,
-) {
+) -> std::result::Result<(), (std::io::ErrorKind, String)> {
     if seq == 0 {
-        return;
+        return Ok(());
     }
-    let root = engine_root.to_path_buf();
-    let spawn = {
-        let mut st = coord().state.lock().expect("bg-seal state");
-        st.held_publishes.insert((root.clone(), seq), target);
-        st.certifiers.insert(root.clone())
+    let Some((_, state)) = repl_state_for_part_root(part_root) else {
+        return Ok(());
     };
-    if spawn {
-        let state = Arc::clone(state);
-        let spawned = std::thread::Builder::new()
-            .name("held-certifier".into())
-            .spawn(move || certification_retry_loop(root, state));
-        if spawned.is_err() {
-            coord()
-                .state
-                .lock()
-                .expect("bg-seal state")
-                .certifiers
-                .remove(&engine_root.to_path_buf());
-            eprintln!(
-                "esuyo: held-publish certification retry thread spawn failed for {}; \
-                 publishes stay held (visible stall, no flip)",
-                engine_root.display()
-            );
-        }
+    let cand = cert_floor(&state);
+    // Fast path (round-4 speed follow-up): the persisted floors
+    // ARE the durability proof — if a prior certification (e.g.
+    // the throttled checkpoint) already persisted both floors at
+    // or past `cand`, every record at or below `cand` was applied
+    // and synced before that persist (`mark_synced_to` caps at
+    // the then-applied seq), so re-verifying and re-syncing the
+    // whole tree would only re-prove a durable fact. Cross-day
+    // insert measured +8.6% when every rollover paid the full
+    // verify+sync; the floors-as-proof shortcut keeps the
+    // barrier guarantee (floors durable before the flip) at zero
+    // marginal cost whenever certification already happened.
+    if state.persisted_synced_seq() >= cand && state.persisted_seal_synced_seq() >= cand {
+        return Ok(());
     }
-}
-
-/// Snapshot of `(seq, target)` held publishes for one engine root.
-fn held_targets_for(engine_root: &Path) -> Vec<(u64, u64)> {
-    let state = coord().state.lock().expect("bg-seal state");
-    state
-        .held_publishes
-        .iter()
-        .filter(|((root, _), _)| root == engine_root)
-        .map(|((_, seq), target)| (*seq, *target))
-        .collect()
-}
-
-/// Detached certification retry for held publishes (see
-/// [`hold_publish`]): verify+sync+mark to the current certification
-/// ceiling each round; a round that succeeds at or above a held
-/// entry's target clears that entry (its worker then publishes).
-/// Backoff 25 ms doubling to a 1 s cap; failures are rate-limited
-/// to one stderr line per 5 s so a permanent fault is visible
-/// without spinning or flooding. Exits when no held publishes
-/// remain for the engine (atomically deregistering first, so a
-/// racing [`hold_publish`] either is seen by this loop or spawns
-/// the next certifier).
-fn certification_retry_loop(engine_root: PathBuf, state: Arc<crate::repl::state::ReplState>) {
-    let mut backoff = Duration::from_millis(25);
-    let mut last_log: Option<Instant> = None;
-    loop {
-        let targets = held_targets_for(&engine_root);
-        if targets.is_empty() {
-            // Deregister atomically with the empty recheck: a
-            // concurrent hold_publish either lands before this
-            // lock (and is seen in `targets`) or after (and spawns
-            // a fresh certifier because the flag is gone).
-            let mut st = coord().state.lock().expect("bg-seal state");
-            let still_empty = !st
-                .held_publishes
-                .keys()
-                .any(|(root, _)| root == &engine_root);
-            if still_empty {
-                st.certifiers.remove(&engine_root);
-                return;
-            }
-            continue;
-        }
-        let cand = cert_floor(&state);
-        if state.verify_and_mark_synced_to(cand) {
-            // A durable certification round at `cand`: clear every
-            // held entry whose target it reaches.
-            let mut st = coord().state.lock().expect("bg-seal state");
-            st.held_publishes
-                .retain(|(root, _), target| root != &engine_root || *target > cand);
-            backoff = Duration::from_millis(25);
-            continue;
-        }
-        let now = Instant::now();
-        if last_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
-            last_log = Some(now);
-            eprintln!(
-                "esuyo: barrier certification retry failing for held publish(es) {} \
-                 on {} (seal-synced floor {}, target {}); publishes held, writes continue",
-                targets
-                    .iter()
-                    .map(|(seq, target)| format!("seq {seq} (target {target})"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                engine_root.display(),
+    if state.verify_and_mark_synced_to(cand) {
+        Ok(())
+    } else {
+        Err((
+            std::io::ErrorKind::Other,
+            format!(
+                "barrier certification failed before publish for {} (record seq {seq}, \
+                 seal-synced floor {}): verify/sync failed",
+                part_root.display(),
                 state.persisted_seal_synced_seq(),
-                targets.iter().map(|(_, t)| *t).min().unwrap_or(0),
-            );
-        }
-        std::thread::sleep(backoff);
-        backoff = (backoff * 2).min(Duration::from_secs(1));
+            ),
+        ))
     }
-}
-
-/// Whether the publish scheduled by record `seq` for the partition
-/// at `part_root` is held (see [`hold_publish`]). Scoped by engine
-/// root: `part_root` must live under the held record's engine
-/// root, so equal seqs of other engines are safe.
-pub(crate) fn publish_held(part_root: &Path, seq: u64) -> bool {
-    if seq == 0 {
-        return false;
-    }
-    let state = coord().state.lock().expect("bg-seal state");
-    state
-        .held_publishes
-        .keys()
-        .any(|(root, s)| *s == seq && part_root.starts_with(root))
-}
-
-/// Whether record `seq` on `engine_root` is currently held
-/// (synchronous-close apply waits on this directly).
-pub(crate) fn held_exists(engine_root: &Path, seq: u64) -> bool {
-    if seq == 0 {
-        return false;
-    }
-    coord()
-        .state
-        .lock()
-        .expect("bg-seal state")
-        .held_publishes
-        .contains_key(&(engine_root.to_path_buf(), seq))
-}
-
-/// Whether ANY publish is held for the engine owning `part_root`
-/// (leader maintenance pre-log refusal + statement settle waits).
-pub(crate) fn any_held_for_part(part_root: &Path) -> bool {
-    let state = coord().state.lock().expect("bg-seal state");
-    state
-        .held_publishes
-        .keys()
-        .any(|(root, _)| part_root.starts_with(root))
-}
-
-/// Whether ANY publish is held on exactly `engine_root`.
-pub(crate) fn any_held_for_root(engine_root: &Path) -> bool {
-    let state = coord().state.lock().expect("bg-seal state");
-    state
-        .held_publishes
-        .keys()
-        .any(|(root, _)| root == engine_root)
-}
-
-/// Wait (polling, no locks held) until record `seq`'s publish is
-/// no longer held. Worker loop tops call this before building:
-/// held is not a failure — no attempt accounting, no settle error
-/// (that keeps #404's failed-publish latch accounting untouched);
-/// a permanent fault parks the worker here with the certifier's
-/// rate-limited stderr line as the visible error.
-pub(crate) fn wait_publish_not_held(part_root: &Path, seq: u64) {
-    while publish_held(part_root, seq) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Wait until a synchronous record's held certification clears
-/// (see [`hold_publish`]): the apply thread polls in bounded
-/// slices while the certifier retries off-thread.
-pub(crate) fn wait_held_cleared(engine_root: &Path, seq: u64) {
-    while held_exists(engine_root, seq) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Forget a held entry once its job has settled (all three bg
-/// workers call this): the settled job will never check again, and
-/// a replay of the same record in this process schedules a fresh
-/// job that must not inherit a stale hold.
-pub(crate) fn forget_held_publish(part_root: &Path, seq: u64) {
-    if seq == 0 {
-        return;
-    }
-    let mut state = coord().state.lock().expect("bg-seal state");
-    state
-        .held_publishes
-        .retain(|(root, s), _| !(*s == seq && part_root.starts_with(root)));
 }
 
 fn coord() -> &'static Coordinator {
@@ -1585,30 +1423,9 @@ pub fn wait_seal_result_settled(root: &Path, date: Date) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    // #483/#484 round 3: a held publish is accepted work, not a
-    // statement failure — release the statement promptly while the
-    // certification retries in the background (apply-side log-order
-    // waits still block on the job settling, in `wait_partitions_*`).
-    let (lock, cv) = &*signal;
-    let mut done = lock.lock().expect("bg-seal done");
-    loop {
-        if done.done {
-            return match &done.error {
-                Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
-                None => Ok(()),
-            };
-        }
-        drop(done);
-        if any_held_for_part(root) {
-            return Ok(());
-        }
-        done = lock.lock().expect("bg-seal done");
-        if !done.done {
-            let (guard, _) = cv
-                .wait_timeout(done, Duration::from_millis(10))
-                .expect("bg-seal cv");
-            done = guard;
-        }
+    match settle_signal(&signal, Duration::from_secs(30), &|| Ok(()))? {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(kind, msg))),
+        None => Ok(()),
     }
 }
 
@@ -1803,12 +1620,6 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         // seq stays pending in memory until then.
         if job.record_seq > 0 && settled_ok(&job.done) {
             note_seal_published_for(&job.root, job.record_seq);
-        }
-        // #483/#484 round 3: the job has settled, so it will never
-        // consult the held registry again; forget its entry so a
-        // same-process replay of the record is not suppressed.
-        if job.record_seq > 0 && signal_done(&job.done) {
-            forget_held_publish(&job.root, job.record_seq);
         }
     }
 }
@@ -2128,15 +1939,35 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 return;
             }
         }
-        // #483/#484 round 3: held by a failed barrier certification
-        // (registered while the apply held `seal_publish_guard`, so
-        // this job could not have flipped yet — and the epoch/heal
-        // checks above already passed, so nothing of this record is
-        // durably published). Wait for the certification to land,
-        // then build and publish this record's own generation: held
-        // is not a failure, so no attempt is counted and no error
-        // settles. Never build a generation we must not flip yet.
-        wait_publish_not_held(&job.root, job.record_seq);
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the flip sequence — only when this publish would
+        // rewrite/permutate the body (`seal_rewrite_risk`, the same
+        // predicate the apply-time barrier used). The epoch/heal
+        // checks above already passed, so nothing of this record
+        // is durably published yet. A certification failure takes
+        // the ordinary publish-failure path below (inline retry,
+        // requeue, #404 ceiling, latch) — never an apply error.
+        if job.record_seq > 0
+            && lookup_handle(&job.root)
+                .is_none_or(|h| crate::repl::apply::seal_rewrite_risk(&h, job.date))
+        {
+            if let Err(err) = certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                note_first_failure(&mut job.first_failure);
+                let hit = ceiling_hit(job.first_failure, Instant::now());
+                if !job.fail_fast && job.attempts < 5 && !hit {
+                    std::thread::sleep(Duration::from_millis(50 * job.attempts as u64));
+                    continue;
+                }
+                if record_job_requeues(job) && !hit {
+                    requeue_job(job, tx);
+                    return;
+                }
+                fail_job(job, err);
+                return;
+            }
+        }
         pause(1, &job.root);
         if consume_fail_build() {
             stats_add(|s| s.retries += 1);
@@ -2247,13 +2078,6 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 mark_done(&job.done, None);
                 return;
             }
-            Err(PublishError::Held) => {
-                // Held landed mid-build (registered under the
-                // still-held publish guard): discard the build and
-                // loop to the top wait — no attempt counted.
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                continue;
-            }
             Err(PublishError::Fence) => {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
                 // Late DELETE / ALTER / another seal / truncation:
@@ -2320,10 +2144,6 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
 enum PublishError {
     Fence,
     Io(std::io::ErrorKind, String),
-    /// #483/#484 round 3: the barrier certification held this
-    /// publish mid-build (see `hold_publish`); discard the build
-    /// and loop to the top wait — held is not a failure.
-    Held,
 }
 
 /// True when the job's handle was retired by an ALTER/RENAME/DROP
@@ -2455,11 +2275,6 @@ fn publish(
     if target_retired(job) {
         return Err(PublishError::Fence);
     }
-    // #483/#484 round 3: cheap early-out before the merge/flip work;
-    // the authoritative recheck is under the publish guards below.
-    if publish_held(&job.root, job.record_seq) {
-        return Err(PublishError::Held);
-    }
     let started = Instant::now();
     let table = match &job.target {
         Target::Table(t) => t,
@@ -2558,15 +2373,6 @@ fn publish(
         // must still cancel the flip.
         if target_retired(job) || guard_handle.as_ref().is_some_and(|h| h.is_retired()) {
             return Err(PublishError::Fence);
-        }
-        // #483/#484 round 3: authoritative held recheck, under
-        // commit -> seal_publish -> publish_gate -> writers. A
-        // barrier-checkpoint failure registers the hold while the
-        // apply holds `seal_publish_guard`, so it is either already
-        // visible here or this publish acquired the guard first
-        // (the checkpoint then certifies after the flip).
-        if publish_held(&job.root, job.record_seq) {
-            return Err(PublishError::Held);
         }
         let current = fence_of(&job.root, table, job.fence.schema_version)
             .map_err(|e| PublishError::Io(err_tuple(&e).0, format!("{e}")))?;

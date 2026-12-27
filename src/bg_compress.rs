@@ -463,29 +463,11 @@ pub fn wait_result_settled(root: &Path, date: Date) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
         return Ok(());
     };
-    // #483/#484 round 3: a held publish releases the statement
-    // promptly with Ok (accepted work; certification retried in
-    // the background) instead of blocking on the publish.
-    let (lock, cv) = &*signal;
-    let mut done = lock.lock().expect("bg-compress done");
-    loop {
-        if done.done {
-            return match &done.error {
-                Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
-                None => Ok(()),
-            };
-        }
-        drop(done);
-        if crate::bg_seal::any_held_for_part(root) {
-            return Ok(());
-        }
-        done = lock.lock().expect("bg-compress done");
-        if !done.done {
-            let (guard, _) = cv
-                .wait_timeout(done, Duration::from_millis(10))
-                .expect("bg-compress cv");
-            done = guard;
-        }
+    settle_signal(&signal, Duration::from_millis(50));
+    let done = signal.0.lock().expect("bg-compress done");
+    match &done.error {
+        Some((kind, msg)) => Err(Error::Io(std::io::Error::new(*kind, msg.clone()))),
+        None => Ok(()),
     }
 }
 
@@ -536,12 +518,6 @@ fn settled_ok(signal: &DoneSignal) -> bool {
     done.done && done.error.is_none()
 }
 
-/// Whether the job settled at all (success or error); the
-/// auto-seal-hold requeue returns unsettled and still in flight.
-fn is_settled(signal: &DoneSignal) -> bool {
-    signal.0.lock().expect("bg-compress done").done
-}
-
 fn stats_add(f: impl FnOnce(&mut BgCompressStats)) {
     let mut state = coord().state.lock().expect("bg-compress state");
     f(&mut state.stats);
@@ -568,11 +544,6 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, tx: std::sync::mpsc::Sender<Job>) 
         // compress.
         if job.record_seq > 0 && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
-        }
-        // #483/#484 round 3: forget this record's hold once settled
-        // (a requeued in-flight job must keep it).
-        if job.record_seq > 0 && is_settled(&job.done) {
-            crate::bg_seal::forget_held_publish(&job.root, job.record_seq);
         }
         let _ = &job.table;
     }
@@ -683,11 +654,33 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
             mark_done(&job.done, None, None);
             return;
         }
-        // #483/#484 round 3: held by a failed barrier certification
-        // (see `bg_seal::hold_publish`). Wait for the certification
-        // to land before the auto-seal-hold deferral below can
-        // requeue us: held is not a failure — no attempt counted.
-        crate::bg_seal::wait_publish_not_held(&job.root, job.record_seq);
+        // #483/#484 round 4: certify in the worker, once, just
+        // before the encode/flip sequence — only when this publish
+        // genuinely rewrites the body encoding (source != expected,
+        // the apply-time barrier predicate) or live overlays would
+        // be baked. A failure takes the ordinary transient-IO path
+        // below (requeue with backoff, #404 ceiling, latch) — never
+        // an apply error, never a held publish.
+        if job.record_seq > 0
+            && (job.source_desc != job.expected_desc
+                || crate::repl::apply::overlay_publish_risk(&job.handle, job.date))
+        {
+            if let Err(err) = crate::bg_seal::certify_before_publish(&job.root, job.record_seq) {
+                stats_add(|s| s.retries += 1);
+                job.attempts += 1;
+                crate::bg_seal::note_first_failure(&mut job.first_failure);
+                if crate::bg_seal::ceiling_hit(job.first_failure, Instant::now()) {
+                    fail(job, err);
+                    return;
+                }
+                if record_job_requeues(job) {
+                    requeue_job(job, tx);
+                    return;
+                }
+                fail(job, err);
+                return;
+            }
+        }
         // In-place COPY deferral (mirrors bg_vacuum): a chunk landing
         // after scheduling holds the partition; building now would
         // encode under the invisible tail and the publish flip would
@@ -725,23 +718,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
             expected_codec_crc: Some(job.plan_id),
         };
         let t0 = Instant::now();
-        // #483/#484 round 3: scope the held check to this call
-        // (same worker thread): the encode runs lock-free, and
-        // `compression` consults the predicate under its publish
-        // guards, just before revalidation/flip. A hold registered
-        // mid-encode — while the apply holds `seal_publish_guard`,
-        // which the compress publish phase also needs — is therefore
-        // observed before `CURRENT` moves; the Err arm below then
-        // loops to the top wait instead of settling a failure.
-        {
-            let part_root = job.root.clone();
-            let seq = job.record_seq;
-            crate::compression::set_publish_abort_check(Some(Box::new(move || {
-                crate::bg_seal::publish_held(&part_root, seq)
-            })));
-        }
         let built = job.handle.compress_partition_date(job.date, &opts);
-        crate::compression::clear_publish_abort_check();
         stats_add(|s| s.last_build_ms = t0.elapsed().as_millis() as u64);
         match built {
             Ok(outcome) => {
@@ -824,13 +801,6 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                 return;
             }
             Err(e) => {
-                // #483/#484 round 3: a hold registered mid-encode
-                // aborted the publish phase (staging discarded):
-                // loop to the top wait and rebuild once certified —
-                // no attempt counted, no failure settled.
-                if crate::bg_seal::publish_held(&job.root, job.record_seq) {
-                    continue;
-                }
                 // Transient IO build errors on a record job requeue
                 // with backoff (#404 F4): the record is the redo and
                 // must publish without a restart once the fault

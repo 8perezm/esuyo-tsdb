@@ -1447,10 +1447,11 @@ impl crate::Engine {
             state.poison_apply(reason);
             Err(Error::OutcomeUnknown(msg))
         };
-        // #483/#484 round 3: barrier-checkpoint IO failures no
-        // longer reach this rollback at all — the apply holds the
-        // publish and retries certification in the background
-        // (`bg_seal::hold_publish`), returning Ok. What remains is
+        // #483/#484 round 4: certification failures no longer reach
+        // this rollback at all — background publishes certify in
+        // their worker (or latch via #404), and a synchronous
+        // close's failed pre-certification latches and skips the
+        // entry, returning Ok. What remains is
         // an IO failure inside a synchronous
         // close's inline seal: the pre-apply certification can pass
         // vacuously (nothing dirty to sync), after which the close's
