@@ -365,6 +365,16 @@ impl TableHandle {
         }
     }
 
+    /// Engine (hot) data root for this handle — the parent of the
+    /// date directories, where the symbol dictionary (`sym`) lives.
+    /// `None` for in-memory handles. Tiered partitions resolve
+    /// their roots under tier roots instead, so callers that need
+    /// the dictionary must use this root, not a partition root
+    /// (#501 round 3).
+    pub(crate) fn engine_root(&self) -> Option<std::path::PathBuf> {
+        self.disk_table_clone().map(|t| t.bg_root())
+    }
+
     /// Partition root + schema for `date` without flushing (sweep /
     /// prediction reads files directly).
     pub(crate) fn vacuum_root_schema(

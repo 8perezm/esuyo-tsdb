@@ -1872,7 +1872,16 @@ pub(super) fn vacuum_chain_content_ok(
                 return false;
             }
             wal_seal_body_pin(
-                wal, table, date, &part_root, &storage, &schema, live, *seq, true,
+                wal,
+                table,
+                date,
+                &part_root,
+                &storage,
+                &schema,
+                live,
+                *seq,
+                true,
+                handle.engine_root().as_deref(),
             ) == Some(true)
         }
     }
@@ -1965,7 +1974,11 @@ fn update_patches_in_live_body(
     if snap.updated.is_some() {
         return false;
     }
-    let dict = crate::partition::dictionary_strings(part_root);
+    // Tier-aware dictionary (#501 round 3): on a warm/cold
+    // partition, `part_root`'s grandparent is the tier root, not
+    // the engine root holding `sym`.
+    let dict =
+        crate::partition::dictionary_strings_tiered(part_root, handle.engine_root().as_deref());
     for patch in &part.patches {
         let Ok(col) = snap.partition.column(&patch.column) else {
             return false;
@@ -2308,6 +2321,7 @@ pub(super) fn wal_seal_body_pin(
     live: &crate::partition::LayoutDesc,
     explaining_seq: u64,
     compressed: bool,
+    engine_root: Option<&std::path::Path>,
 ) -> Option<bool> {
     if live.body_rows == 0 {
         return Some(true);
@@ -2323,7 +2337,11 @@ pub(super) fn wal_seal_body_pin(
         .iter()
         .find(|d| d.id == sym_id)
         .map(|d| d.name.clone())?;
-    let dict = crate::partition::dictionary_strings(part_root);
+    // Tier-aware dictionary (#501 round 3): the dictionary lives
+    // at the engine (hot) root; a warm/cold partition root would
+    // resolve to a nonexistent `<tier>/sym` and every non-null
+    // symbol id would miss.
+    let dict = crate::partition::dictionary_strings_tiered(part_root, engine_root);
     let dict_index: HashMap<String, u32> = dict
         .iter()
         .enumerate()

@@ -1136,6 +1136,18 @@ pub(crate) fn clear_decoded_cache_for_tests() {
     cache.bytes = 0;
 }
 
+/// The on-disk dictionary strings stored directly at
+/// `<data_root>/sym`, in index order. A missing/unreadable file
+/// yields an empty vec (see [`body_crc`] for how missing entries
+/// hash).
+pub(crate) fn dictionary_strings_at(data_root: &Path) -> Vec<String> {
+    fs::read(data_root.join("sym"))
+        .ok()
+        .and_then(|bytes| crate::symbol::parse_sym_bytes(&bytes).ok())
+        .map(|parsed| parsed.symbols)
+        .unwrap_or_default()
+}
+
 /// The on-disk dictionary strings for the database owning the
 /// partition at `partition_root` (`<data>/<date>/<table>` → the
 /// dictionary lives two levels up at `<data>/sym`), in index order.
@@ -1145,10 +1157,29 @@ pub(crate) fn dictionary_strings(partition_root: &Path) -> Vec<String> {
     partition_root
         .parent()
         .and_then(|date_dir| date_dir.parent())
-        .and_then(|data_root| fs::read(data_root.join("sym")).ok())
-        .and_then(|bytes| crate::symbol::parse_sym_bytes(&bytes).ok())
-        .map(|parsed| parsed.symbols)
+        .map(dictionary_strings_at)
         .unwrap_or_default()
+}
+
+/// Tier-aware dictionary resolution (#501 round 3): a tiered
+/// partition's root is `<tier_root>/<date>/<table>`, so
+/// [`dictionary_strings`] would read `<tier_root>/sym` — which does
+/// not exist — instead of the engine (hot) root's `<engine>/sym`
+/// where the dictionary actually lives. When the caller knows the
+/// engine root (from its `TableHandle`/`Engine`), that file is
+/// authoritative; the partition-root derivation remains the
+/// fallback for hot partitions and callers without an engine root.
+pub(crate) fn dictionary_strings_tiered(
+    partition_root: &Path,
+    engine_root: Option<&Path>,
+) -> Vec<String> {
+    if let Some(root) = engine_root {
+        let strings = dictionary_strings_at(root);
+        if !strings.is_empty() {
+            return strings;
+        }
+    }
+    dictionary_strings(partition_root)
 }
 
 /// Current layout descriptor for a partition (design §4.6): the

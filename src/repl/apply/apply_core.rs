@@ -1614,14 +1614,23 @@ impl crate::Engine {
                                                part_root: &std::path::Path,
                                                storage: &std::path::Path,
                                                schema: &[crate::types::ColumnDef],
-                                               compressed: bool|
+                                               compressed: bool,
+                                               engine_root: Option<&std::path::Path>|
                          -> Option<bool> {
                             let expl_seq = expl_seq?;
                             let state = self.replication()?;
                             let wal = state.wal()?;
                             wal_seal_body_pin(
-                                &wal, table, *date, part_root, storage, schema, live, expl_seq,
+                                &wal,
+                                table,
+                                *date,
+                                part_root,
+                                storage,
+                                schema,
+                                live,
+                                expl_seq,
                                 compressed,
+                                engine_root,
                             )
                         };
                         let seal_heal_superseded = |live: &crate::partition::LayoutDesc| {
@@ -1680,7 +1689,13 @@ impl crate::Engine {
                                     if compress_explained {
                                         return parted_pin
                                             && wal_content_pin(
-                                                live, expl_seq, &part_root, &storage, &schema, true,
+                                                live,
+                                                expl_seq,
+                                                &part_root,
+                                                &storage,
+                                                &schema,
+                                                true,
+                                                handle.engine_root().as_deref(),
                                             ) == Some(true);
                                     }
                                     // Legacy seal-heal pin (see the
@@ -1715,8 +1730,13 @@ impl crate::Engine {
                                     if compress_explained {
                                         return parted_pin
                                             && wal_content_pin(
-                                                live, expl_seq, &part_root, &storage, &schema,
+                                                live,
+                                                expl_seq,
+                                                &part_root,
+                                                &storage,
+                                                &schema,
                                                 false,
+                                                handle.engine_root().as_deref(),
                                             ) == Some(true);
                                     }
                                     if seal_explained && live.codec_crc == 0 && derived_body_matches

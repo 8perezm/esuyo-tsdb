@@ -297,6 +297,7 @@ use self::store::decoded_cache_get;
 use self::store::decoded_cache_put;
 pub(crate) use self::store::derive_layout_desc;
 pub(crate) use self::store::dictionary_strings;
+pub(crate) use self::store::dictionary_strings_tiered;
 #[cfg(any(test, feature = "fault-inject"))]
 #[cfg(test)]
 pub use self::store::disarm_sync_dir_faults;
