@@ -590,7 +590,11 @@ fn capture_updated(
 
 fn sync_file(path: &Path) -> Result<()> {
     match fs::OpenOptions::new().read(true).open(path) {
-        Ok(f) => f.sync_all().map_err(Error::Io),
+        Ok(f) => {
+            f.sync_all().map_err(Error::Io)?;
+            crate::note_checkpoint_fsync_at(1, 2);
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::Io(e)),
     }
@@ -1158,33 +1162,39 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
     }
 
     // ---- Phase 3 (off-lock): fsync everything the manifest names.
+    // #495: in parallel — the syncs are independent, every file is
+    // attempted, and any failure still aborts before the Phase 4
+    // publish below, exactly as the sequential loop did.
+    let mut phase3_files: Vec<PathBuf> = Vec::new();
     for col in &cap.columns {
         if col.identity.is_some() {
-            sync_file(&col.file)?;
+            phase3_files.push(col.file.clone());
         }
     }
     for o in [&cap.deleted, &cap.updated].into_iter().flatten() {
-        sync_file(&o.pointer_path)?;
+        phase3_files.push(o.pointer_path.clone());
         if let Some(p) = &o.payload_path {
-            sync_file(p)?;
+            phase3_files.push(p.clone());
         }
     }
-    sync_file(&req.part_root.join(".schema"))?;
+    phase3_files.push(req.part_root.join(".schema"));
     if cap.attrs_bytes.is_some() {
-        sync_file(&req.part_root.join(".attrs"))?;
+        phase3_files.push(req.part_root.join(".attrs"));
     }
     if cap.closed {
-        sync_file(&req.part_root.join(".closed"))?;
+        phase3_files.push(req.part_root.join(".closed"));
     }
     if req.part_root.join(".layout").exists() {
-        sync_file(&req.part_root.join(".layout"))?;
+        phase3_files.push(req.part_root.join(".layout"));
     }
     {
         let gen_layout = cap.storage.join(".layout");
         if gen_layout.exists() {
-            sync_file(&gen_layout)?;
+            phase3_files.push(gen_layout);
         }
     }
+    let synced = crate::partition::sync_files_parallel(&phase3_files)?;
+    crate::note_checkpoint_fsync_at(synced, 2);
     sync_file(&req.hot_root.join("sym"))?;
     // #397 r2 F5: the hot root directory itself must be synced
     // before the manifest rename certifies the dictionary entry

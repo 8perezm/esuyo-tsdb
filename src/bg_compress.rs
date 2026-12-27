@@ -49,6 +49,11 @@ struct Job {
     /// job (0 = standalone-style): clamped in the engine's seal
     /// watermark while unsettled, released by the worker on success.
     record_seq: u64,
+    /// #492: this job already released its share of the record's
+    /// seal-watermark clamp in `succeed`; the worker settle must
+    /// not release again (the clamp is counted per job, one
+    /// release per job).
+    clamp_released: bool,
     /// First build failure of this job (#490 ceiling): the
     /// permanent-fault deadline is measured from here across
     /// requeues. `None` until the first failure.
@@ -207,11 +212,13 @@ fn schedule(
     });
     // Duplicate record delivery/replay: already scheduled for this seq.
     if record_seq > 0 && record_seq <= slot.last_record_seq {
-        let done = Arc::clone(&slot.done);
+        // #492: a duplicate delivery registers NOTHING and releases
+        // NOTHING — the clamp is counted per job, and this delivery
+        // scheduled no job (releasing here would steal a still-
+        // pending sibling's share of the same record seq; compress
+        // has no deferred-drain path to transfer). The original
+        // job's share is released by its own worker on settle.
         drop(state);
-        if settled_ok(&done) {
-            crate::bg_seal::note_seal_published_for(&root, record_seq);
-        }
         return;
     }
     if record_seq > slot.last_record_seq {
@@ -235,6 +242,7 @@ fn schedule(
         layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
         done: Arc::clone(&done),
         record_seq,
+        clamp_released: false,
         first_failure: None,
     };
     // Clamp the seal watermark below this record until the worker
@@ -541,8 +549,9 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, tx: std::sync::mpsc::Sender<Job>) 
         // Release the clamp only on a successful settle (see
         // bg_vacuum::worker): a failed settle keeps the record
         // replayable instead of certifying past an unpublished
-        // compress.
-        if job.record_seq > 0 && settled_ok(&job.done) {
+        // compress. #492: exactly one release per job — `succeed`
+        // already released (and flagged) before its checkpoint.
+        if job.record_seq > 0 && !job.clamp_released && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
         let _ = &job.table;
@@ -553,11 +562,14 @@ fn target_retired(job: &Job) -> bool {
     job.handle.is_retired()
 }
 
-fn succeed(job: &Job, outcome: crate::compression::CompressOutcome) {
+fn succeed(job: &mut Job, outcome: crate::compression::CompressOutcome) {
     if job.record_seq > 0 {
-        // Release the clamp before checkpointing so the watermark
-        // advances past this record (bg_vacuum order).
+        // Release THIS job's clamp share before checkpointing so
+        // the watermark advances past this record once every
+        // sibling released (#492; bg_vacuum order). The flag keeps
+        // the worker settle from releasing a second time.
         crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        job.clamp_released = true;
         crate::bg_seal::checkpoint_after_vacuum(&job.root);
     }
     stats_add(|s| s.publishes += 1);
@@ -631,6 +643,9 @@ fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
         layout: job.layout.take(),
         done: Arc::clone(&job.done),
         record_seq: job.record_seq,
+        // Requeue/hold copies are only built before any release
+        // (a release is followed by success) — #492.
+        clamp_released: false,
         first_failure: job.first_failure,
     };
     let txc = tx.clone();
@@ -674,6 +689,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                 layout: job.layout.take(),
                 done: Arc::clone(&job.done),
                 record_seq: job.record_seq,
+                clamp_released: false,
                 first_failure: job.first_failure,
             };
             let txc = tx.clone();

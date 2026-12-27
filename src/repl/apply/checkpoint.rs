@@ -82,6 +82,16 @@ impl crate::Engine {
             // BEFORE any manifest rename certifies tier-resident
             // bytes; a missing tier root fails the checkpoint here
             // (watermark and manifests unchanged) instead of after.
+            // Unix scoped path (#495): the scoped pass below walks
+            // the tier roots too (a missing root fails its stat
+            // walk), syncs every changed tier file, and certification
+            // syncs the files each manifest names before publishing
+            // it — the two whole-tree `sync_extra_roots` sweeps that
+            // used to bracket it re-synced every tier file twice
+            // more per checkpoint and are dropped there. The
+            // non-Unix fallback (certify_all without the scoped
+            // sync) keeps both sweeps.
+            #[cfg(not(unix))]
             state.sync_extra_roots()?;
             // Candidate manifest lsn, sampled once for this round:
             // never above `durable(g)` (below any open transaction,
@@ -148,12 +158,15 @@ impl crate::Engine {
                 sync_filesystem(root)?;
             }
             // #392 S5 (main): tier-resident trees are outside
-            // `root` and outside the scoped sync above; sync them
-            // before `mark_synced` below certifies their bytes.
-            // The scoped unix path already synced every changed
-            // file + ancestor dir under `root`, so main's
-            // whole-tree `sync_filesystem(root)` is not repeated
-            // here (the non-unix fallback above kept its own).
+            // `root`; sync them before `mark_synced` below certifies
+            // their bytes. On the scoped unix path the pass above
+            // already synced every changed file + ancestor dir
+            // under `root` AND under every registered tier root
+            // (its walk covers both), and certification synced the
+            // files each manifest names before publishing — so the
+            // extra whole-tree sweep is redundant there (#495) and
+            // only the non-unix fallback keeps it.
+            #[cfg(not(unix))]
             state.sync_extra_roots()?;
         }
         if epoch_marker_fault_armed() {
@@ -383,13 +396,14 @@ impl crate::Engine {
         drop(_seal_pub);
         #[cfg(any(test, feature = "fault-inject"))]
         checkpoint_sync_delay_hook();
-        for path in &sync_files {
-            match std::fs::OpenOptions::new().read(true).open(path) {
-                Ok(f) => f.sync_all()?,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        // #495: sync the changed files in parallel. Sequentially,
+        // each fsync pays its own journal-commit wait under disk
+        // saturation; parallel callers coalesce into shared
+        // transactions. All files are attempted before any error
+        // propagates, and the watermark still advances only after
+        // every sync succeeded (the `?` below).
+        let synced = crate::partition::sync_files_parallel(&sync_files)?;
+        crate::note_checkpoint_fsync(synced);
         // Sync ancestor dirs of changed/deleted paths, deepest first.
         let mut dirs: std::collections::BTreeSet<std::path::PathBuf> =
             std::collections::BTreeSet::new();
