@@ -744,8 +744,16 @@ impl crate::Engine {
                 })?;
                 // #435 round 2: stage the bitmap (`.tmp` + fsync)
                 // outside the guard (see `gc_inert_overlay_artifacts`).
+                // #507: replicated variant (no directory fsync): the
+                // bytes ride the WAL record, so replay re-stages them
+                // after a crash; the pointer flip's directory fsync in
+                // phase B still makes the rename durable.
                 if !bitmap_bytes.is_empty() {
-                    crate::partition::stage_deleted_bitmap(part_root, txid, bitmap_bytes)?;
+                    crate::partition::stage_deleted_bitmap_replicated(
+                        part_root,
+                        txid,
+                        bitmap_bytes,
+                    )?;
                 }
                 Ok(())
             },
@@ -1530,7 +1538,9 @@ impl crate::Engine {
                 plan.deletes.iter().collect::<Vec<_>>(),
                 |d: &DelPlan| {
                     if !d.bitmap_bytes.is_empty() {
-                        crate::partition::stage_deleted_bitmap(
+                        // #507: replicated variant (bytes ride the TxCommit
+                        // record; see `stage_deleted_bitmap_replicated`).
+                        crate::partition::stage_deleted_bitmap_replicated(
                             &d.part_root,
                             commit.txid,
                             &d.bitmap_bytes,
