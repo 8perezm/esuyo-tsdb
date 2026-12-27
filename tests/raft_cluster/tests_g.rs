@@ -500,6 +500,104 @@ async fn raft_delete_clustered_late_rows_and_symbol_dictionary() {
     cluster.stop_all().await;
 }
 
+/// #494 regression: park one follower's D11 seal build at bg_seal
+/// pause point 2 (after build, before publish), land the late D11
+/// rows on every node while it is parked, then release. The parked
+/// follower merges the late rows as tail at publish and its
+/// flip-time `.checksums` sidecar certifies body+tail (6 rows); a
+/// node that published before the late rows certifies the 4-row
+/// body prefix at flip and its sidecar stays a prefix record as
+/// the appends extend the identical column files. Column bytes and
+/// rows converge everywhere; each node's sidecar prefix-verifies
+/// its own columns. The layout/byte-identity oracles must therefore
+/// not demand byte-equal `.checksums` certification caches (the
+/// #397 `.manifest` precedent) — on the pre-#494 oracle this test
+/// failed deterministically at the stage-1 layout check with
+/// node 2's `gen-000001/.checksums` differing (4-row vs 6-row
+/// lengths, identical columns).
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_clustered_late_rows_follower_seal_parked() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = create_clustered_trades_on_leader(&cluster).await;
+    let follower = (0..3).find(|&i| i != leader).expect("a follower");
+    let part_root = cluster.nodes[follower]
+        .root
+        .join("2026.12.11")
+        .join("trades");
+    esuyo_tsdb::bg_seal::set_pause_for_root(2, Some(&part_root));
+    sql_on_leader(
+        &cluster,
+        &insert_clustered_syms_sql("2026-12-11", &[("A", 0), ("B", 1), ("A", 2), ("B", 3)]),
+    )
+    .await;
+    sql_on_leader(
+        &cluster,
+        &insert_clustered_syms_sql(
+            "2026-12-12",
+            &[("A", 100), ("B", 101), ("A", 102), ("B", 103)],
+        ),
+    )
+    .await; // seals D11 on every node (bg)
+    let parked =
+        tokio::task::spawn_blocking(|| esuyo_tsdb::bg_seal::wait_pause(2, Duration::from_secs(20)))
+            .await
+            .expect("wait_pause task");
+    assert!(parked, "follower seal build must reach pause point 2");
+    // Late rows into the sealed older day while the follower seal is parked.
+    sql_on_leader(
+        &cluster,
+        &insert_clustered_syms_sql("2026-12-11", &[("C", 50), ("D", 51)]),
+    )
+    .await;
+    // Did the follower apply the late rows while parked?
+    let leader_applied = cluster.nodes[leader].applied();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut follower_applied_while_parked = false;
+    while std::time::Instant::now() < deadline {
+        if cluster.nodes[follower].applied() >= leader_applied {
+            follower_applied_while_parked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        follower_applied_while_parked,
+        "follower must apply the late rows while its seal build is parked \
+         (follower_applied={} leader_applied={leader_applied})",
+        cluster.nodes[follower].applied()
+    );
+    esuyo_tsdb::bg_seal::release_pause();
+    wait_all_applied(&cluster).await;
+    // Stage 1 (right after the late rows, before DELETE B): layouts
+    // and rows converge on every node, and each node's flip-time
+    // sidecar — whenever its publish landed relative to the late
+    // appends — prefix-verifies its own identical columns.
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    // #494 round 2: the sidecar bytes may differ by publish timing,
+    // but certification coverage must converge (present on all nodes,
+    // every column covered on all, recorded lengths at least the
+    // sealed body) — a short, missing-entry or removed follower
+    // sidecar must fail here, not pass on prefix validity alone.
+    super::harness::assert_sidecar_coverage(&cluster);
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'B'").await,
+        4
+    );
+    assert_delete_converged(&cluster, 6).await;
+    sql_on_leader(&cluster, "SEAL TABLE trades").await;
+    wait_all_applied(&cluster).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE sym = 'C'").await,
+        1
+    );
+    assert_delete_converged(&cluster, 5).await;
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
 /// An in-flight DELETE holds its partitions (§12): a concurrent date
 /// roll must not seal that partition under the scan. The layout stays
 /// unchanged, the DELETE commits the snapshot rows on every node, and
