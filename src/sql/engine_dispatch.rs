@@ -1,5 +1,86 @@
 use super::*;
 
+/// Case-insensitive ASCII prefix strip without allocating (#238):
+/// the statement-dispatch gates used to lowercase the WHOLE SQL
+/// text (`sql.to_ascii_lowercase()`) just to test a keyword prefix,
+/// copying e.g. a ~79 KB batch INSERT six times per statement.
+/// Slicing the original text and comparing only the keyword bytes
+/// (`eq_ignore_ascii_case`) decides the same prefixes: for ASCII
+/// keywords this matches exactly what lowercasing-then-`strip_prefix`
+/// matched (including bug-compatible non-word-boundary matches such
+/// as `TABLEX`), and string literals / quoted identifiers later in
+/// the statement are never inspected by these prefix tests.
+pub(super) fn strip_prefix_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    if head.eq_ignore_ascii_case(kw) {
+        Some(&s[kw.len()..])
+    } else {
+        None
+    }
+}
+
+/// Case-insensitive ASCII suffix strip without allocating (#238);
+/// see [`strip_prefix_ci`].
+pub(super) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        Some(&s[..start])
+    } else {
+        None
+    }
+}
+
+/// First byte index of `needle` (ASCII, case-insensitive) in
+/// `haystack`, without allocating (#238). Semantically the
+/// allocation-free equivalent of
+/// `haystack.to_ascii_lowercase().find(needle)`: ASCII needle bytes
+/// cannot match inside a multi-byte UTF-8 sequence, so byte indices
+/// align with the original text. Candidates for the first needle
+/// byte come from `memchr` (the crate is already a direct
+/// dependency for the COPY parser).
+pub(super) fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return Some(0);
+    }
+    if needle_bytes.len() > haystack.len() {
+        return None;
+    }
+    let bytes = haystack.as_bytes();
+    let first = needle_bytes[0];
+    let lo = first.to_ascii_lowercase();
+    let hi = first.to_ascii_uppercase();
+    let matches_at = |pos: usize| -> bool {
+        bytes
+            .get(pos..pos + needle_bytes.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(needle_bytes))
+    };
+    if lo == hi {
+        for pos in memchr::memchr_iter(first, bytes) {
+            if matches_at(pos) {
+                return Some(pos);
+            }
+        }
+    } else {
+        for pos in memchr::memchr2_iter(lo, hi, bytes) {
+            if matches_at(pos) {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `haystack` contains `needle` under ASCII
+/// case-insensitive matching, without allocating (#238); see
+/// [`find_ascii_ci`]. Callers that historically lowercased the
+/// whole text only to run `contains` keep the identical matching
+/// semantics (including matches inside string literals).
+pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    find_ascii_ci(haystack, needle).is_some()
+}
+
 impl Engine {
     /// `SET [SESSION|LOCAL] TIME ZONE …`, `SET timezone …`,
     /// `RESET TIME ZONE|timezone`, `SHOW TIME ZONE|timezone` for the
@@ -213,15 +294,18 @@ impl Engine {
     /// through to the planner stub. A non-serial column returns NULL, as in
     /// PostgreSQL.
     pub(super) fn try_pg_get_serial_sequence(&self, sql: &str) -> Result<Option<QueryResult>> {
-        let lower = sql.to_ascii_lowercase();
-        let text = lower.trim().trim_end_matches(';').trim();
-        let Some(rest) = text.strip_prefix("select") else {
+        // #238: slice the original text and compare keywords
+        // case-insensitively instead of lowercasing the whole
+        // statement. Only the (small) literal arguments below are
+        // lowercased, exactly as the old whole-text version did.
+        let text = sql.trim().trim_end_matches(';').trim();
+        let Some(rest) = strip_prefix_ci(text, "select") else {
             return Ok(None);
         };
         if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
-        let Some(rest) = rest.trim_start().strip_prefix("pg_get_serial_sequence") else {
+        let Some(rest) = strip_prefix_ci(rest.trim_start(), "pg_get_serial_sequence") else {
             return Ok(None);
         };
         let Some(inner_and_after) = rest.trim_start().strip_prefix('(') else {
@@ -236,11 +320,10 @@ impl Engine {
         let alias_ok = if tail.is_empty() {
             true
         } else {
-            let alias = tail
-                .strip_prefix("as")
-                .filter(|a| a.starts_with(char::is_whitespace))
-                .map(str::trim)
-                .unwrap_or(tail);
+            let alias = match strip_prefix_ci(tail, "as") {
+                Some(a) if a.starts_with(char::is_whitespace) => a.trim(),
+                _ => tail,
+            };
             !alias.is_empty()
                 && alias
                     .trim_matches('"')
@@ -315,18 +398,20 @@ impl Engine {
         sql: &str,
         token: Option<&CancelToken>,
     ) -> Result<Option<QueryResult>> {
-        // ASCII-lowercasing preserves byte indices, so slices of
-        // `lower` align with the original text.
-        let lower = sql.to_ascii_lowercase();
-        let text = lower.trim().trim_end_matches(';').trim();
-        let Some(rest) = text.strip_prefix("select") else {
+        // #238: slice the original text and compare keywords
+        // case-insensitively instead of lowercasing the whole
+        // statement (byte indices are unchanged either way). The
+        // returned alias column name is lowercased below, exactly
+        // as the old whole-text version produced it.
+        let text = sql.trim().trim_end_matches(';').trim();
+        let Some(rest) = strip_prefix_ci(text, "select") else {
             return Ok(None);
         };
         // `select` must be a whole word, then the function name.
         if !rest.starts_with(|c: char| c.is_whitespace()) {
             return Ok(None);
         }
-        let Some(rest) = rest.trim_start().strip_prefix("esuyo_wait_for_seq") else {
+        let Some(rest) = strip_prefix_ci(rest.trim_start(), "esuyo_wait_for_seq") else {
             return Ok(None);
         };
         let Some(inner_and_after) = rest.trim_start().strip_prefix('(') else {
@@ -353,7 +438,7 @@ impl Engine {
             _ => {
                 // `AS <ident>` (only when `as` is a whole word, so a
                 // bare alias like `asw` keeps its full name).
-                let alias = match tail.strip_prefix("as") {
+                let alias = match strip_prefix_ci(tail, "as") {
                     Some(a) if a.starts_with(|c: char| c.is_whitespace()) => a.trim(),
                     _ => tail,
                 };
@@ -368,7 +453,7 @@ impl Engine {
                 {
                     return Ok(None);
                 }
-                alias.trim_matches('"').to_string()
+                alias.trim_matches('"').to_ascii_lowercase()
             }
         };
         let mut parts = inner.split(',').map(|p| p.trim());

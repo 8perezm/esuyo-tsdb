@@ -605,6 +605,7 @@ use self::join_asof::decompose_asof;
 use self::join_asof::execute_asof_join;
 use self::join_asof::source_contains_asof;
 use self::join_asof::try_execute_asof_streaming_agg;
+use self::join_asof::LeftTopK;
 use self::join_asof::RangeKey;
 use self::join_window::execute_window_join;
 use self::latest_on::execute_latest_on;

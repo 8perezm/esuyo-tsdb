@@ -822,7 +822,7 @@ fn csv_encoder_escape_rules_match_postgres() {
             None => Value::Null,
         }];
         let mut out = String::new();
-        encode_csv_row(&spec, &row, &mut out);
+        encode_csv_row(&spec, &[], &row, &mut out);
         assert_eq!(out, *expected, "sql={sql} value={value:?}");
     }
     // CSV delimiter equal to the quote char is rejected (22023).
@@ -2313,4 +2313,262 @@ fn copy_out_stream_rejects_full_result_queries_and_honours_cancel() {
         crate::sql::exec::CopyOutScanner::new(engine.clone(), simple, dict, now, Some(expired), 1)
             .expect("scanner");
     assert!(scanner.next_chunk().is_err(), "statement timeout must stop");
+}
+
+// --- #253 / #246: PG 18.7 COPY option + escape parity (oracle-probed) ---
+
+#[test]
+fn delimiter_lf_cr_rejected_22023_in_text_and_csv() {
+    // PG 18.7: DELIMITER LF/CR is 22023 in both text and csv, both
+    // directions; QUOTE/ESCAPE LF/CR stay accepted in csv.
+    for sql in [
+        "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER E'\\n')",
+        "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER E'\\r')",
+        "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER E'\\n')",
+        "COPY t TO STDOUT WITH (FORMAT text, DELIMITER E'\\n')",
+        "COPY t FROM STDIN WITH (FORMAT text, DELIMITER E'\\r')",
+        "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER E'\\n', QUOTE E'\\n')",
+        "COPY t TO STDOUT WITH (DELIMITER E'\\n', FORMAT csv)",
+    ] {
+        let err = parse_copy_spec(sql).unwrap_err();
+        assert_eq!(err.code, "22023", "{sql}: {err:?}");
+        assert!(
+            err.message.contains("cannot be newline or carriage return"),
+            "{sql}: {}",
+            err.message
+        );
+    }
+    assert!(parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, QUOTE E'\\n')").is_ok());
+    assert!(parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, ESCAPE E'\\n')").is_ok());
+    assert!(parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, QUOTE E'\\r')").is_ok());
+}
+
+#[test]
+fn text_delimiter_banned_chars_null_spec_and_binary_42601() {
+    // PG 18.7 text format (both directions): DELIMITER refuses
+    // '.', '\\', '0'-'9', 'a'-'z' with 22023 `COPY delimiter cannot
+    // be "X"`. Uppercase letters (except via the NULL rule), '|',
+    // ',' and TAB stay accepted. CSV accepts digits/letters.
+    let banned: Vec<char> = std::iter::once('.')
+        .chain(std::iter::once('\\'))
+        .chain('0'..='9')
+        .chain('a'..='z')
+        .collect();
+    for c in &banned {
+        for sql in [
+            format!("COPY t TO STDOUT WITH (FORMAT text, DELIMITER '{c}')"),
+            format!("COPY t FROM STDIN WITH (FORMAT text, DELIMITER '{c}')"),
+            format!("COPY t TO STDOUT WITH (DELIMITER '{c}', FORMAT text)"),
+        ] {
+            let err = parse_copy_spec(&sql).unwrap_err();
+            assert_eq!(err.code, "22023", "{sql}: {err:?}");
+            assert_eq!(
+                err.message,
+                format!("COPY delimiter cannot be \"{c}\""),
+                "{sql}"
+            );
+        }
+        // The same character is a legal CSV delimiter.
+        assert!(
+            parse_copy_spec(&format!(
+                "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '{c}')"
+            ))
+            .is_ok(),
+            "{c:?}"
+        );
+    }
+    for ok in ['A', 'F', 'Z', '|', ',', ';', '\t'] {
+        let sql = format!("COPY t TO STDOUT WITH (FORMAT text, DELIMITER '{ok}')");
+        assert!(parse_copy_spec(&sql).is_ok(), "{sql}");
+    }
+    // 'N' is refused only through the NULL-specification rule: the
+    // default text NULL '\N' contains it, a custom NULL frees it.
+    let err = parse_copy_spec("COPY t TO STDOUT WITH (FORMAT text, DELIMITER 'N')").unwrap_err();
+    assert_eq!(err.code, "22023");
+    assert!(
+        err.message.contains("must not appear in the NULL"),
+        "{}",
+        err.message
+    );
+    assert!(
+        parse_copy_spec("COPY t TO STDOUT WITH (FORMAT text, NULL 'x', DELIMITER 'N')").is_ok()
+    );
+    // The NULL-spec rule applies in csv too, and after the
+    // text banned-set check ('a' reports cannot-be, not NULL-spec).
+    for sql in [
+        "COPY t TO STDOUT WITH (FORMAT csv, NULL 'x', DELIMITER 'x')",
+        "COPY t TO STDOUT WITH (FORMAT text, NULL '|', DELIMITER '|')",
+    ] {
+        let err = parse_copy_spec(sql).unwrap_err();
+        assert_eq!(err.code, "22023", "{sql}: {err:?}");
+        assert!(
+            err.message.contains("must not appear in the NULL"),
+            "{sql}: {}",
+            err.message
+        );
+    }
+    let err = parse_copy_spec("COPY t TO STDOUT WITH (FORMAT text, NULL 'a', DELIMITER 'a')")
+        .unwrap_err();
+    assert_eq!(err.message, "COPY delimiter cannot be \"a\"");
+    // Any explicit DELIMITER in binary mode is 42601, pre-empting
+    // the newline check; no DELIMITER is fine.
+    let err = parse_copy_spec("COPY t TO STDOUT WITH (FORMAT binary, DELIMITER '|')").unwrap_err();
+    assert_eq!(err.code, "42601", "{err:?}");
+    assert!(err.message.contains("BINARY"), "{}", err.message);
+    let err =
+        parse_copy_spec("COPY t TO STDOUT WITH (FORMAT binary, DELIMITER E'\\n')").unwrap_err();
+    assert_eq!(err.code, "42601", "{err:?}");
+    assert!(parse_copy_spec("COPY t TO STDOUT WITH (FORMAT binary)").is_ok());
+    // A NUL delimiter is 22021 in PG.
+    let err =
+        parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER E'\\x00')").unwrap_err();
+    assert_eq!(err.code, "22021", "{err:?}");
+}
+
+#[test]
+fn text_escapes_above_7f_are_bytes_validated_as_utf8() {
+    // PG 18.7 text COPY decodes \xHH / \NNN escapes to BYTES and
+    // validates the whole field as UTF8: \xC3\xA9 is 'é', while
+    // \xff, \777 (= byte 0xFF), \x80 and \xc3\x28 are 22021.
+    let engine = fuzz_engine();
+    let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+    state.feed(
+        &engine,
+        b"2026-12-11 10:00:00\t\\xC3\\xA9\\303\\251\\xe2\\x82\\xac\\x7f\t1.5\t1\n\\.\n",
+    );
+    assert_eq!(state.finish(&engine), 1);
+    assert!(state.error.is_none(), "{:?}", state.error);
+    let rows = text_rows(&engine, "SELECT sym FROM fuzz_t");
+    assert_eq!(rows, vec![vec![Some("éé€\u{7f}".to_string())]]);
+
+    for bad in [
+        &b"\\xff"[..],
+        b"\\777",
+        b"\\x80",
+        b"\\xc3\\x28",
+        b"\\x41\\xff",
+        b"\\200",
+    ] {
+        let mut state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+        let mut payload = b"2026-12-11 10:00:01\t".to_vec();
+        payload.extend_from_slice(bad);
+        payload.extend_from_slice(b"\t1.5\t2\n\\.\n");
+        state.feed(&engine, &payload);
+        assert_eq!(state.finish(&engine), 0, "payload {payload:?}");
+        let err = state.error.as_ref().expect("22021 error");
+        assert_eq!(err.code, "22021", "{payload:?}: {err:?}");
+        assert_eq!(row_count(&engine, "fuzz_t"), 1);
+    }
+}
+
+#[test]
+fn force_quote_csv_to_only_and_encoding_matches_postgres() {
+    // Parse/validation parity (PG 18.7): bare word 22023 (before
+    // format/dir checks), text/binary 0A000 requires-CSV, FROM csv
+    // 0A000 cannot-be-used-with-FROM, duplicate 42701, empty 42601.
+    let err = parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE a)").unwrap_err();
+    assert_eq!(err.code, "22023", "{err:?}");
+    assert!(
+        err.message.contains("must be a list of column names"),
+        "{}",
+        err.message
+    );
+    let err = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT text, FORCE_QUOTE a)").unwrap_err();
+    assert_eq!(err.code, "22023", "{err:?}");
+    let err = parse_copy_spec("COPY t TO STDOUT WITH (FORMAT text, FORCE_QUOTE (a))").unwrap_err();
+    assert_eq!(err.code, "0A000", "{err:?}");
+    assert!(err.message.contains("requires CSV"), "{}", err.message);
+    let err =
+        parse_copy_spec("COPY t TO STDOUT WITH (FORMAT binary, FORCE_QUOTE (a))").unwrap_err();
+    assert_eq!(err.code, "0A000", "{err:?}");
+    let err = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, FORCE_QUOTE (a))").unwrap_err();
+    assert_eq!(err.code, "0A000", "{err:?}");
+    assert!(
+        err.message.contains("cannot be used with COPY FROM"),
+        "{}",
+        err.message
+    );
+    let err =
+        parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (a, a))").unwrap_err();
+    assert_eq!(err.code, "42701", "{err:?}");
+    assert!(parse_copy_spec("COPY t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE ())").is_err());
+
+    // Encoding: forced columns always quoted (empty string `""`),
+    // NULL stays the raw empty null string, header never forced.
+    let engine = fuzz_engine();
+    engine
+        .execute("INSERT INTO fuzz_t VALUES ('2026-12-11 10:00:00', 'plain', 1.5, 3)")
+        .expect("seed1");
+    engine
+        .execute("INSERT INTO fuzz_t VALUES ('2026-12-11 10:00:01', NULL, 2.5, 4)")
+        .expect("seed2");
+    engine
+        .execute("INSERT INTO fuzz_t VALUES ('2026-12-11 10:00:02', '', 3.5, 5)")
+        .expect("seed3");
+    let handle = engine.lookup_table("fuzz_t").expect("handle");
+    let defs = handle.schema().to_vec();
+    let rs = match engine
+        .execute("SELECT ts, sym, px, qty FROM fuzz_t ORDER BY ts")
+        .expect("select")
+    {
+        crate::QueryResult::Rows(rs) => rs,
+        other => panic!("{other:?}"),
+    };
+    let encode = |sql: &str| {
+        let spec = parse_copy_spec(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        let chunks = encode_copy_out_rs_precision(
+            &spec,
+            &defs,
+            &rs,
+            None,
+            6,
+            crate::sql::tz::IntervalStyle::Postgres,
+        )
+        .expect("encode");
+        chunks.concat()
+    };
+    let out = encode("COPY fuzz_t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (sym))");
+    assert_eq!(
+        String::from_utf8(out).expect("utf8"),
+        "2026-12-11 10:00:00,\"plain\",1.5,3\n2026-12-11 10:00:01,,2.5,4\n2026-12-11 10:00:02,\"\",3.5,5\n"
+    );
+    let out = encode("COPY fuzz_t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE *)");
+    assert_eq!(
+        String::from_utf8(out).expect("utf8"),
+        "\"2026-12-11 10:00:00\",\"plain\",\"1.5\",\"3\"\n\"2026-12-11 10:00:01\",,\"2.5\",\"4\"\n\"2026-12-11 10:00:02\",\"\",\"3.5\",\"5\"\n"
+    );
+    let out = encode("COPY fuzz_t TO STDOUT WITH (FORMAT csv, HEADER true, FORCE_QUOTE (sym))");
+    assert!(
+        String::from_utf8_lossy(&out).starts_with("ts,sym,px,qty\n2026-12-11 10:00:00,\"plain\""),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    // String-literal and case-folded names work, as in PG.
+    let out = encode("COPY fuzz_t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE ('sym'))");
+    assert!(
+        String::from_utf8_lossy(&out).contains(",\"plain\","),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    let out = encode("COPY fuzz_t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (SYM))");
+    assert!(
+        String::from_utf8_lossy(&out).contains(",\"plain\","),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    // Unknown forced column is rejected at encode time (42703 class).
+    let spec = parse_copy_spec("COPY fuzz_t TO STDOUT WITH (FORMAT csv, FORCE_QUOTE (nosuch))")
+        .expect("spec");
+    assert!(
+        encode_copy_out_rs_precision(
+            &spec,
+            &defs,
+            &rs,
+            None,
+            6,
+            crate::sql::tz::IntervalStyle::Postgres,
+        )
+        .is_err(),
+        "unknown FORCE_QUOTE column must be rejected"
+    );
 }

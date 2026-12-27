@@ -2512,6 +2512,7 @@ pub(super) fn execute_source(
                     preds,
                     dict,
                     now_ns,
+                    None,
                     stats,
                 );
             }
@@ -2732,6 +2733,103 @@ pub(super) fn splice_fast_time(col: &RelCol, i: usize) -> i64 {
     }
 }
 
+/// Whether an ORDER BY key expression is a pure per-row expression
+/// over the left side (no subquery/window/aggregate nodes), so
+/// evaluating it over the trimmed left relation is exact.
+fn asof_topk_key_expr_ok(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. } | Expr::Literal(_) | Expr::Default => true,
+        Expr::Aggregate { .. }
+        | Expr::Window { .. }
+        | Expr::ScalarSubquery { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAllSubquery { .. } => false,
+        Expr::Unary { expr, .. } => asof_topk_key_expr_ok(expr),
+        Expr::Binary { left, right, .. } => {
+            asof_topk_key_expr_ok(left) && asof_topk_key_expr_ok(right)
+        }
+        Expr::IsNull { expr, .. } => asof_topk_key_expr_ok(expr),
+        Expr::InList { expr, list, .. } => {
+            asof_topk_key_expr_ok(expr) && list.iter().all(asof_topk_key_expr_ok)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            asof_topk_key_expr_ok(expr) && asof_topk_key_expr_ok(low) && asof_topk_key_expr_ok(high)
+        }
+        Expr::Like { expr, pattern, .. } => {
+            asof_topk_key_expr_ok(expr) && asof_topk_key_expr_ok(pattern)
+        }
+        Expr::Case { operand, whens, .. } => {
+            operand.as_ref().is_none_or(|o| asof_topk_key_expr_ok(o))
+                && whens
+                    .iter()
+                    .all(|(w, v)| asof_topk_key_expr_ok(w) && asof_topk_key_expr_ok(v))
+        }
+        Expr::Cast { expr, .. } => asof_topk_key_expr_ok(expr),
+        Expr::Function { args, .. } => args.iter().all(asof_topk_key_expr_ok),
+        Expr::Extract { expr, .. } => asof_topk_key_expr_ok(expr),
+        Expr::IsDistinctFrom { left, right, .. } => {
+            asof_topk_key_expr_ok(left) && asof_topk_key_expr_ok(right)
+        }
+        Expr::StrictNull { args, body, .. } => {
+            args.iter().all(asof_topk_key_expr_ok) && asof_topk_key_expr_ok(body)
+        }
+    }
+}
+
+/// Left-side top-k hint for a root ASOF join (#436), or `None` when
+/// the shape is not provably trim-safe. See [`LeftTopK`].
+fn asof_left_topk_hint(
+    engine: &crate::Engine,
+    plan: &SelectPlan,
+    source: &SourcePlan,
+) -> Option<LeftTopK> {
+    if plan.is_aggregate
+        || plan.distinct
+        || !plan.distinct_on.is_empty()
+        || !plan.grouping_sets.is_empty()
+        || !plan.group_by.is_empty()
+        || plan.having.is_some()
+        || !plan.windows.is_empty()
+        || plan.sample_by.is_some()
+        || plan.latest_on.is_some()
+        || !plan.locks.is_empty()
+    {
+        return None;
+    }
+    let limit = plan.limit?;
+    if limit == 0 {
+        return None;
+    }
+    let k = plan.offset.saturating_add(limit);
+    if k == 0 || k > TOPK_K_CAP {
+        return None;
+    }
+    let left = match source {
+        SourcePlan::Join {
+            left,
+            join_type: JoinType::Asof,
+            ..
+        } => left,
+        _ => return None,
+    };
+    let lwidth = source_output_columns(engine, left).ok()?.len();
+    for item in &plan.order_by {
+        if !asof_topk_key_expr_ok(&item.expr) {
+            return None;
+        }
+        if !expr_column_set(&item.expr).iter().all(|&c| c < lwidth) {
+            return None;
+        }
+    }
+    Some(LeftTopK {
+        order_by: plan.order_by.clone(),
+        k,
+    })
+}
+
 /// Execute a `SELECT` whose `FROM` is a join / derived table / CTE:
 /// materialise the source relation (with column pruning, pushed
 /// predicates and partition pruning in the leaves), then run the same
@@ -2769,7 +2867,37 @@ fn execute_select_complex(
     if let Some(result) = try_execute_join_streaming(engine, plan, &preds, dict, now_ns, stats) {
         return result;
     }
-    let rel = execute_source(engine, source, &needed, &preds, dict, now_ns, stats)?;
+    let topk_hint = asof_left_topk_hint(engine, plan, source.as_ref());
+    let rel = match (topk_hint, source.as_ref()) {
+        (
+            Some(hint),
+            SourcePlan::Join {
+                left,
+                right,
+                join_type: JoinType::Asof,
+                on,
+                tolerance_ns,
+                strict,
+                allow_following_asof,
+                ..
+            },
+        ) => execute_asof_join(
+            engine,
+            left,
+            right,
+            on.as_ref(),
+            *tolerance_ns,
+            *strict,
+            *allow_following_asof,
+            &needed,
+            &preds,
+            dict,
+            now_ns,
+            Some(hint),
+            stats,
+        )?,
+        _ => execute_source(engine, source, &needed, &preds, dict, now_ns, stats)?,
+    };
     // A materialised join/CTE result is already live. Charge it before
     // building per-chunk outputs so an oversized join is refused here.
     crate::sql::mem_budget::charge(
