@@ -1825,6 +1825,126 @@ async fn snapshot_build_preserves_synced_watermark_400() {
     );
 }
 
+/// #498 round 2: a persisted pair with `synced_seq` past
+/// `seal_synced_seq` (written by a build that certified the data
+/// watermark past a still-unpublished seal record, or any legacy
+/// pair of that shape) must not make `applied_state` report the
+/// seal record applied — Openraft would never re-deliver it, the
+/// publish stays lost, and the first post-seal Append diverges
+/// into failed-stop. The reported position must rest at the seal
+/// watermark (seq 9, raft index 8) so seq 10 re-delivers. The
+/// trades manifest stops at seq 2 so the startup-derived
+/// certified floor stays below the seal watermark, exactly as in
+/// the incident. N=3 checks.
+#[tokio::test]
+async fn applied_state_never_reports_past_seal_watermark_498() {
+    use crate::{ColumnData, ColumnDef, ColumnType};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).expect("root");
+    let date = crate::types::Date::parse("2026.12.11").expect("date");
+    let kinds: Vec<RecordKind> = vec![
+        RecordKind::CreateTable {
+            name: "trades".to_string(),
+            schema: vec![
+                ColumnDef::new("ts", ColumnType::Timestamp).expect("ts col"),
+                ColumnDef::new("px", ColumnType::Float).expect("px col"),
+            ],
+            cluster_by: None,
+            primary_key: Vec::new(),
+        },
+        RecordKind::Append {
+            table: "trades".to_string(),
+            date,
+            start_row: 0,
+            columns: vec![
+                ColumnData::Timestamp(vec![100, 101]),
+                ColumnData::Float(vec![1.0, 2.0]),
+            ],
+        },
+    ];
+    // Phase 1: two real records + a checkpoint (manifest lsn 2,
+    // watermarks 2/2), then eight Noop records (seqs 3..=10) and a
+    // certification that leaves both watermarks at 10.
+    {
+        let (engine, state) = make_engine_and_state(&root, 1);
+        engine.init_replication().expect("init replication");
+        let meta = RaftMetaFile::open(&state).expect("meta open");
+        let wal = state.wal().expect("wal attached");
+        for kind in kinds {
+            let rec = wal
+                .append_no_wait_with_leader(kind, 1, 1)
+                .expect("wal append");
+            engine.apply_log_record(&rec).expect("apply record");
+        }
+        engine.checkpoint_applied().expect("checkpoint");
+        append_blanks(&wal, &meta, 2, 8);
+        state.set_applied(10).expect("set applied");
+        state.mark_synced_to(10).expect("mark synced to 10");
+        assert_eq!(state.persisted_synced_seq(), 10);
+        assert_eq!(state.persisted_seal_synced_seq(), 10);
+        drop(wal);
+        drop(meta);
+        drop(engine);
+        drop(state);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Rewrite the persisted pair to the #498 legacy shape — data
+    // watermark at 10, seal watermark stopped at 9 — resealing the
+    // CRC-32C trailer so the loader trusts the file.
+    let state_path = root.join(".repl_state");
+    let text = std::fs::read_to_string(&state_path).expect("state file");
+    let text = text.replace("seal_synced_seq=10", "seal_synced_seq=9");
+    assert!(text.contains("seal_synced_seq=9"), "seal line rewritten");
+    let pos = text.rfind("\ncrc=").expect("crc trailer present");
+    let body = &text[..pos + 1];
+    let fixed = format!(
+        "{}crc={:08x}\n",
+        body,
+        crate::repl::log::crc32c(body.as_bytes())
+    );
+    std::fs::write(&state_path, fixed).expect("rewrite state");
+    // Phase 2: cold restart; the startup-derived certified floor
+    // stays at the seq-2 manifest, below the seal watermark.
+    let (engine, state) = make_engine_and_state(&root, 1);
+    engine
+        .init_replication()
+        .expect("init replication on restart");
+    assert_eq!(state.persisted_synced_seq(), 10, "loaded data watermark");
+    assert_eq!(
+        state.persisted_seal_synced_seq(),
+        9,
+        "loaded seal watermark"
+    );
+    assert!(
+        state.certified_floor() < 9,
+        "certified floor {} must stay below the seal watermark",
+        state.certified_floor()
+    );
+    let meta = RaftMetaFile::open(&state).expect("meta reopen");
+    let mut sm = RaftSM::new(
+        Arc::clone(&engine),
+        Arc::clone(&state),
+        Arc::clone(&meta),
+        Arc::new(FaultControl::new()),
+    );
+    let (last_applied, _) = sm.applied_state().await.expect("applied_state");
+    eprintln!(
+        "R498R2 reported_index={:?} applied={} synced={} seal_synced={}",
+        last_applied.map(|l| l.index),
+        state.applied_seq(),
+        state.persisted_synced_seq(),
+        state.persisted_seal_synced_seq()
+    );
+    assert_eq!(
+        last_applied.map(|l| l.index),
+        Some(8),
+        "#498: applied_state must rest at the seal watermark (seq 9) so the \
+         unpublished seq-10 record re-delivers"
+    );
+}
+
 /// #400 (purge coverage): the persisted purge marker is what
 /// `applied_state` clamps UP to, so it must only be recorded
 /// after the data tree sync certifies the purge target. A
