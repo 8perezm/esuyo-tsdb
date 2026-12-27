@@ -820,6 +820,19 @@ fn offline_backup_refuses_symlinked_column() {
     assert!(!dest.exists());
 }
 
+/// A pid no live process can hold: one above the kernel `pid_max`
+/// (`/proc/sys/kernel/pid_max`, fallback the kernel's maximum
+/// 4_194_304). `kill(pid, 0)` on it returns ESRCH, so the sweep's
+/// dead-writer fast path treats staging files naming it as orphans
+/// — with no child process spawned (#494 round 2).
+fn dead_pid_above_pid_max() -> u32 {
+    let pid_max: u32 = fs::read_to_string("/proc/sys/kernel/pid_max")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(4_194_304);
+    pid_max.saturating_add(1).max(4_194_305)
+}
+
 /// STEP 4 (txdml3): orphan `.checksums-<pid>-<n>.tmp` staging files
 /// left by a crash mid-write are (a) never shipped by the offline
 /// backup and (b) swept at the next engine open when the writer pid
@@ -839,20 +852,15 @@ fn orphan_checksums_temps_skipped_by_offline_backup_and_swept_at_open() {
         );
     }
     wait_data_dir_unlocked(&data);
-    // A genuinely dead pid: spawn a short-lived child, reap it, and
-    // plant its orphans (1000 of them, per the STEP 4 repro shape).
-    let dead_pid = {
-        let exe = std::env::current_exe().expect("current exe");
-        let mut child = std::process::Command::new(exe)
-            .args(["--exact", "no_such_test_anywhere", "--nocapture"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn short-lived child");
-        let pid = child.id();
-        let _ = child.wait();
-        pid
-    };
+    // A genuinely dead pid, without spawning a child (#494 round 2):
+    // forking the test binary here put a copy of every parallel
+    // test's `.lock` fd into the child between clone and execve,
+    // which intermittently surfaced as spurious locked refusals in
+    // sibling backup tests. A pid above the kernel `pid_max` can
+    // never be assigned (`kill(pid, 0)` -> ESRCH), so it names a
+    // dead writer with no process at all. Plant its orphans (1000
+    // of them, per the STEP 4 repro shape).
+    let dead_pid = dead_pid_above_pid_max();
     let part_dir = data.join("2026.12.11").join("t");
     assert!(
         part_dir.is_dir(),
