@@ -103,6 +103,11 @@ struct Job {
     /// stays registered as pending in the engine's replication
     /// state, clamping the seal watermark below it.
     record_seq: u64,
+    /// #492: this job already released its share of the record's
+    /// seal-watermark clamp at the pre-checkpoint site in
+    /// `process_job`; the worker settle must not release again
+    /// (the clamp is counted per job, one release per job).
+    clamp_released: bool,
     /// First build/publish failure of this job (#490 ceiling): the
     /// permanent-fault deadline is measured from here across
     /// requeues. `None` until the first failure.
@@ -327,8 +332,22 @@ pub(crate) fn note_seal_pending_for(part_root: &Path, seq: u64) {
     }
 }
 
-/// Release the seal-watermark clamp for `seq` (its publish landed
-/// or settled as a deterministic no-op).
+/// Ensure the seal-watermark clamp for `seq` is held without
+/// adding a count (#492 latch path: the failed job already
+/// registered its share, which must simply never be released).
+pub(crate) fn ensure_seal_pending_for(part_root: &Path, seq: u64) {
+    if seq == 0 {
+        return;
+    }
+    if let Some((_, repl)) = repl_state_for_part_root(part_root) {
+        repl.ensure_seal_pending(seq);
+    }
+}
+
+/// Release ONE job's share of the seal-watermark clamp for `seq`
+/// (#492: the publish landed or settled as a deterministic no-op;
+/// the seq frees only when every sibling job of the record has
+/// released).
 pub(crate) fn note_seal_published_for(part_root: &Path, seq: u64) {
     if seq == 0 || crate::bg_latch::holds_seq(part_root, seq) {
         return;
@@ -807,23 +826,18 @@ fn schedule(
         // second generation past every peer on some later record.
         let expected = fence.expected_epoch;
         drop(state);
-        // If this record's publish is already durably settled (the
-        // heal completed a torn publish, or the live epoch already
-        // reached the record's expected epoch), release any clamp
-        // a deferred-then-drained schedule registered for it: no
-        // worker pass will ever run for this duplicate to release
-        // it, and a leaked pending seq freezes WAL retention at
-        // that seq forever. A still-queued/in-flight original job
-        // keeps its clamp — its worker releases on settle.
-        let mut settled = false;
+        // #492: a duplicate delivery registers NOTHING and releases
+        // NOTHING — the clamp is counted per job, and this delivery
+        // scheduled no job. (Releasing here would steal a still-
+        // pending sibling's share of the same record seq.) A
+        // deferred-then-drained duplicate holds a defer
+        // registration, which the drain transfer in
+        // `sql::tx::deferred` releases; the original job's share
+        // is released by its own worker on settle. All that
+        // remains is completing a torn publish, if that is the
+        // state on disk.
         if let Some(expected) = expected {
-            settled = heal_torn_publish_at(&root, &cluster_col, &schema, &fence, expected)
-                || crate::partition::current_layout_desc(&root)
-                    .map(|d| d.epoch >= expected)
-                    .unwrap_or(false);
-        }
-        if settled {
-            note_seal_published_for(&root, record_seq);
+            let _ = heal_torn_publish_at(&root, &cluster_col, &schema, &fence, expected);
         }
         return;
     }
@@ -877,6 +891,7 @@ fn schedule(
         fail_fast,
         done: Arc::clone(&done),
         record_seq,
+        clamp_released: false,
         first_failure: None,
     };
     // Clamp the seal watermark below this record until the worker
@@ -1596,6 +1611,9 @@ fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
         fail_fast: job.fail_fast,
         done: Arc::clone(&job.done),
         record_seq: job.record_seq,
+        // Requeue copies are only built on paths that never
+        // released the clamp (a release is followed by success).
+        clamp_released: false,
         first_failure: job.first_failure,
     };
     let txc = tx.clone();
@@ -1644,7 +1662,11 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         // from its peers silently. Keeping the clamp replays the
         // record after a restart (the dual-watermark design); the
         // seq stays pending in memory until then.
-        if job.record_seq > 0 && settled_ok(&job.done) {
+        // #492: exactly one release per job — a job that already
+        // released at its pre-checkpoint site must not release
+        // again here (the clamp is counted per job; a second
+        // release would steal a sibling's share).
+        if job.record_seq > 0 && !job.clamp_released && settled_ok(&job.done) {
             note_seal_published_for(&job.root, job.record_seq);
         }
     }
@@ -2089,11 +2111,14 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         match outcome {
             Ok(o) => {
                 if !o.already_sealed && fence_vacuum(&job.fence) > 0 {
-                    // This publish is durable: release its clamp
-                    // before checkpointing so the seal watermark
-                    // can advance past this record (other queued
-                    // publishes still clamp it).
+                    // This publish is durable: release THIS job's
+                    // clamp share before checkpointing so the seal
+                    // watermark can advance past this record once
+                    // every sibling also released (#492: sibling
+                    // shares still clamp it). The flag keeps the
+                    // worker settle from releasing a second time.
                     note_seal_published_for(&job.root, job.record_seq);
+                    job.clamp_released = true;
                     checkpoint_after_vacuum(&job.root);
                 }
                 stats_add(|s| {

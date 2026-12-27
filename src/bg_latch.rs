@@ -128,9 +128,12 @@ pub(crate) fn latch(
         });
         COUNT.store(all.len(), Ordering::SeqCst);
     }
-    // Re-register the clamp: another entry of the same `Batch` record
-    // (same seq) may already have published and released it.
-    crate::bg_seal::note_seal_pending_for(part_root, seq);
+    // Ensure the clamp: this failed job already registered its
+    // own share (#492 counted clamp), which simply never releases.
+    // `ensure` (not a second registration) also covers the case
+    // where no share remains (e.g. an early release raced ahead of
+    // the latch on a panic path): the seq goes back on the clamp.
+    crate::bg_seal::ensure_seal_pending_for(part_root, seq);
 }
 
 /// Whether a latched failure pins `seq` for the engine holding
