@@ -493,6 +493,10 @@ where
 
     if let Some(sel) = streamable_sel {
         let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
+        if let Some(name) = spec.unknown_force_quote_column(&defs) {
+            let msg = spec.force_quote_unknown_message(&name);
+            return Response::Error(Box::new(err_info("42703", msg)));
+        }
         let prefix = copy::copy_out_initial_prefix(&spec, &defs);
         let scanner_sid = lock_session(session).seq_session_id;
         let scanner_zone = resolve_session_zone_name(session);
@@ -983,6 +987,10 @@ where
     };
     if let Some(sel) = streamable_sel {
         let defs = table_defs.unwrap_or_else(|| copy_out_column_defs(&sel));
+        if let Some(name) = spec.unknown_force_quote_column(&defs) {
+            let msg = spec.force_quote_unknown_message(&name);
+            return Response::Error(Box::new(err_info("42703", msg)));
+        }
         let ncols = defs.len();
         let format_code = spec.format.wire_code();
         // Header bytes the encoder emits on their own when the result is
