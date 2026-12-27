@@ -257,6 +257,9 @@ fn clustered_layout_bytes(node_root: &Path, table: &str, date: &str) -> BTreeMap
             let name = k.rsplit('/').next().unwrap_or("");
             // `.manifest` excluded (#397 Step 1b): node-local
             // certification mark (lsn sampled per node), like `.attrs`.
+            // `.checksums` never reaches here: `state_digest` excludes
+            // it (#494, flip-time certification cache; per-node prefix
+            // validity is asserted in `assert_byte_identical`).
             !name.ends_with(".attrs") && !name.starts_with(".del") && name != ".manifest"
         })
         .collect()
