@@ -4321,3 +4321,138 @@ fn restart_seeded_checkpoint_refuses_damage_and_fallback_495() {
         eprintln!("boot495r2: N=1 missing-manifest partition republished by fallback checkpoint");
     }
 }
+
+/// #495 round 3 (review NO-GO): damage planted while the server is
+/// DOWN must never be seeded at reopen. Round 2 seeded from
+/// length/identity evidence alone, capturing post-damage stamps, so
+/// the first checkpoint skipped Strict certify for the damaged
+/// partition and advanced `synced_seq` over corrupted certified
+/// bytes (reviewer matrix: `synced 1611->1661`, main refused #388).
+/// Each case asserts after reopen: the damaged partition holds NO
+/// seeded stamps, `checkpoint_applied` refuses, `synced_seq` is
+/// unchanged, and the partition's manifest/sidecar stay
+/// byte-identical (failure direction: refuse, never bless).
+#[cfg(unix)]
+#[test]
+fn restart_seeded_refuses_while_down_damage_495() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+
+    fn seeded_contains(state: &ReplState, part: &std::path::Path) -> bool {
+        let s = state.take_checkpoint_stamps();
+        let hit = s.keys().any(|k| k.starts_with(part));
+        state.store_checkpoint_stamps(s);
+        hit
+    }
+
+    // One while-down damage case against the cold trades partition.
+    // `plant` receives (partition root, victim column file).
+    fn case<F>(label: &str, plant: F)
+    where
+        F: FnOnce(&std::path::Path, &std::path::Path),
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = boot495_setup(&root, &tier);
+        let synced0 = state.persisted_synced_seq();
+        drop(engine);
+        drop(state);
+
+        let part = tier.join("2026.12.11/trades");
+        let victim = tier399_find_col_file(&part);
+        plant(&part, &victim);
+        // Records as found at reopen (post-damage) must survive the
+        // refused checkpoint byte-for-byte.
+        let manifest_after_plant =
+            std::fs::read(part.join(".manifest")).expect("cold manifest post-plant");
+        let sidecar_path = victim
+            .parent()
+            .expect("victim storage")
+            .join(".checksums");
+        let sidecar_after_plant =
+            std::fs::read(&sidecar_path).expect("cold sidecar post-plant");
+
+        let (engine, state) = boot495_open(&root, &tier);
+        assert!(
+            !seeded_contains(&state, &part),
+            "{label}: damaged-while-down partition must NOT be seeded at reopen"
+        );
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12T10:02:00','GGG',8.8,'wwww')")
+            .expect("hot tail insert");
+        let cp = engine.checkpoint_applied();
+        assert!(
+            cp.is_err(),
+            "{label}: first checkpoint must refuse over damaged certified bytes: {cp:?}"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced0,
+            "{label}: refused checkpoint must not advance synced_seq"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".manifest")).expect("manifest after"),
+            manifest_after_plant,
+            "{label}: damaged partition manifest must stay byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&sidecar_path).expect("sidecar after"),
+            sidecar_after_plant,
+            "{label}: damaged partition sidecar must stay byte-identical"
+        );
+        eprintln!("boot495r3: N=1 while-down case {label} refused, not seeded, synced unchanged");
+    }
+
+    case("pwrite_prefix", |_part, victim| {
+        tier399_flip_first_byte(victim);
+    });
+    case("mmap_prefix", |_part, victim| {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(victim)
+            .expect("victim open for mmap");
+        unsafe {
+            let mut m = memmap2::MmapMut::map_mut(&f).expect("victim mmap");
+            m[0] ^= 0xFF;
+            m.flush().expect("victim mmap flush");
+        }
+    });
+    case("backdate_mtime", |_part, victim| {
+        let before = std::fs::metadata(victim)
+            .expect("victim metadata")
+            .modified()
+            .expect("victim mtime");
+        tier399_flip_first_byte(victim);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(victim)
+            .expect("victim reopen");
+        f.set_times(std::fs::FileTimes::new().set_modified(before))
+            .expect("restore mtime");
+    });
+    case("sidecar_crc_damage", |_part, victim| {
+        let sc = victim.parent().expect("victim storage").join(".checksums");
+        let mut b = std::fs::read(&sc).expect("read sidecar");
+        // Flip one hex digit of the first entry's CRC (same length),
+        // mirroring the reviewer matrix plant.
+        let first_sp = b.iter().position(|&c| c == b' ').expect("sidecar space 1");
+        let second_sp = b[first_sp + 1..]
+            .iter()
+            .position(|&c| c == b' ')
+            .map(|i| first_sp + 1 + i)
+            .expect("sidecar space 2");
+        b[second_sp + 2] ^= 1;
+        std::fs::write(&sc, &b).expect("write damaged sidecar");
+    });
+    case("torn_short_aligned", |_part, victim| {
+        let len = std::fs::metadata(victim).expect("victim metadata").len();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(victim)
+            .expect("victim reopen");
+        f.set_len(len - 8).expect("truncate victim");
+    });
+}

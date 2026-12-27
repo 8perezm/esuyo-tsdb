@@ -35,20 +35,34 @@
 //! Any check failure simply leaves the partition unseeded: the
 //! first checkpoint then treats it exactly as it does today.
 //!
+//! Round 3 hardening (#495 review NO-GO): length/identity evidence
+//! alone is NOT enough to stamp — round 2 stamped partitions
+//! damaged while the server was down (same-length pwrite/mmap/
+//! backdated-mtime flips and sidecar CRC damage all seeded, and
+//! the first checkpoint then advanced `synced_seq` over corrupted
+//! certified bytes without refusing). Seeding now additionally
+//! requires, in this process: recovery did not skip the partition
+//! as damaged (#468 registry), and `verify_partition_prefixes`
+//! reproduces every recorded prefix CRC. The CRC pass the first
+//! checkpoint used to do per partition moves to seed time; the
+//! fsync-count reduction (the saturation win) is preserved.
+//! Failure direction is always more verification or refusal.
+//!
 //! #449 boundary: seeding does not weaken verify-before-certify.
 //! Whatever the first checkpoint (re)certifies is still CRC-verified
 //! against its recorded prefix before any publish (`certify_partition`
 //! is untouched), and a seeded partition whose files change after
 //! seeding (replay appends, heal truncation, tier moves, publishes)
-//! re-dirties by stat diff and is verified then. The one damage
-//! class length/stat evidence cannot see — a same-length in-place
-//! byte change preserving every stamped component (shared-mmap
-//! write on tmpfs, #449's falsification case) — is the same class
-//! the intra-session scoped checkpoint already accepts for
-//! non-dirty partitions; it remains caught before the bytes are
-//! served by the recovery sidecar/strict-manifest CRC gate at
-//! partition open and before any retention/throttled floor advance
-//! by the whole-tree CRC gate (`sync_and_mark_refuses_mmap..._449`).
+//! re-dirties by stat diff and is verified then. Damage done while
+//! down is caught at seed time by the prefix CRC + recovery-skip
+//! exclusion above. Damage done *after* seeding by a shared-mmap
+//! write that preserves every stamped component (tmpfs, #449's
+//! falsification case) remains the intra-session class the scoped
+//! checkpoint already accepts for non-dirty partitions; it is
+//! still caught before the bytes are served by the recovery
+//! sidecar/strict-manifest CRC gate at partition open and before
+//! any retention/throttled floor advance by the whole-tree CRC
+//! gate (`sync_and_mark_refuses_mmap..._449`).
 
 use std::path::{Path, PathBuf};
 
@@ -428,10 +442,27 @@ fn stamp_partition_files(part_root: &Path, stamps: &mut crate::repl::state::Chec
 }
 
 impl crate::Engine {
-    /// #495 round 2: seed checkpoint stamps at open from durable
-    /// per-partition evidence (see module docs). Best-effort by
-    /// construction: every failure mode leaves partitions unseeded,
-    /// which is exactly today's behaviour; this never fails the open.
+    /// Whether recovery already skipped this partition as damaged
+    /// at open (#468 registry): such a partition is never stamped
+    /// (#495 round 3).
+    #[cfg(unix)]
+    fn boot_seed_recovery_damaged(&self, part: &std::path::Path) -> bool {
+        match self.backend() {
+            crate::sql::catalog::Backend::Disk { db } => db.damaged_error_for(part).is_some(),
+            crate::sql::catalog::Backend::Mem { .. } => false,
+        }
+    }
+
+    /// #495 round 2, hardened round 3: seed checkpoint stamps at
+    /// open from durable per-partition evidence (see module docs),
+    /// but only for partitions whose recorded prefixes were
+    /// verified by CRC in THIS process (`verify_partition_prefixes`)
+    /// and that recovery did not skip as damaged. Length/identity
+    /// evidence alone (round 2) stamped partitions damaged while
+    /// down; the failure direction is now always "verify more /
+    /// leave unseeded". Best-effort by construction: every failure
+    /// mode leaves partitions unseeded, which is exactly today's
+    /// behaviour; this never fails the open.
     #[cfg(unix)]
     pub(crate) fn seed_checkpoint_stamps_at_open(&self, state: &crate::repl::ReplState) {
         let Some(root) = self.root().map(std::path::Path::to_path_buf) else {
@@ -439,8 +470,10 @@ impl crate::Engine {
         };
         let mut roots = vec![root];
         roots.extend(state.sync_roots_list());
+        let tier_reg = self.tier_registry();
         let mut stamps: crate::repl::state::CheckpointStamps = Default::default();
         let mut seeded: u64 = 0;
+        let mut unseeded: u64 = 0;
         for r in &roots {
             let Ok(date_dirs) = std::fs::read_dir(r) else {
                 continue;
@@ -457,9 +490,30 @@ impl crate::Engine {
                     if !part.is_dir() || !part.join(".schema").is_file() {
                         continue;
                     }
-                    if partition_evidence_ok(&part, state) {
+                    if !partition_evidence_ok(&part, state) {
+                        continue;
+                    }
+                    // Round 3 (#495 review NO-GO): never stamp a
+                    // partition recovery skipped, and never stamp
+                    // one whose recorded prefixes this process has
+                    // not CRC-verified. Either failure leaves the
+                    // partition dirty for the first checkpoint,
+                    // whose Strict certify refuses over damaged
+                    // certified bytes instead of the floor advancing
+                    // over them.
+                    let verified = !self.boot_seed_recovery_damaged(&part)
+                        && matches!(
+                            crate::manifest_writer::verify_partition_prefixes(
+                                &part,
+                                tier_reg.as_ref()
+                            ),
+                            Ok(true)
+                        );
+                    if verified {
                         stamp_partition_files(&part, &mut stamps);
                         seeded += 1;
+                    } else {
+                        unseeded += 1;
                     }
                 }
             }
@@ -467,7 +521,9 @@ impl crate::Engine {
         if seeded > 0 {
             eprintln!(
                 "[repl] bootbound-495: seeded checkpoint stamps for {seeded} \
-                 certified partitions ({} files) from durable evidence; the \
+                 certified partitions ({} files) from durable evidence verified \
+                 in-process; {unseeded} evidence-passing partition(s) left \
+                 unseeded (recovery-damaged or prefix-CRC unverified); the \
                  first checkpoint will only re-certify partitions changed \
                  since their last certification",
                 stamps.len()

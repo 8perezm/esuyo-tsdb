@@ -1171,6 +1171,12 @@ impl Database {
         self.damaged.is_nonempty()
     }
 
+    /// The refusal recovery recorded for `path` if that partition
+    /// was skipped as damaged (#468 registry), else `None`.
+    pub(crate) fn damaged_error_for(&self, path: &Path) -> Option<String> {
+        self.damaged.error_for(path)
+    }
+
     /// Rebuild the damaged-partition registry read-only after the
     /// root tree was replaced wholesale (snapshot install, including
     /// the rollback-to-old-tree path): verdict caches from the old
