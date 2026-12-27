@@ -42,6 +42,11 @@ struct Job {
     /// watermark while unsettled, released by the worker (or just
     /// before the post-publish checkpoint).
     record_seq: u64,
+    /// #492: this job already released its share of the record's
+    /// seal-watermark clamp at the pre-checkpoint site in
+    /// `process_job`; the worker settle must not release again
+    /// (the clamp is counted per job, one release per job).
+    clamp_released: bool,
     /// First build/publish failure of this job (#490 ceiling):
     /// the permanent-fault deadline is measured from here across
     /// requeues. `None` until the first failure.
@@ -314,16 +319,14 @@ fn schedule(
     });
     // Duplicate record delivery/replay: already scheduled for this seq.
     if record_seq > 0 && record_seq <= slot.last_record_seq {
-        // If that earlier job already settled successfully, any
-        // clamp a deferred-then-drained duplicate registered for
-        // this seq will never see a worker pass to release it —
-        // release it here instead of freezing retention at the
-        // seq forever. A still-in-flight original keeps its clamp.
-        let done = Arc::clone(&slot.done);
+        // #492: a duplicate delivery registers NOTHING and releases
+        // NOTHING — the clamp is counted per job, and this delivery
+        // scheduled no job (releasing here would steal a still-
+        // pending sibling's share of the same record seq). A
+        // deferred-then-drained duplicate's defer registration is
+        // released by the drain transfer in `sql::tx::deferred`;
+        // the original job's share is released by its own worker.
         drop(state);
-        if settled_ok(&done) {
-            crate::bg_seal::note_seal_published_for(&root, record_seq);
-        }
         return;
     }
     if record_seq > slot.last_record_seq {
@@ -347,6 +350,7 @@ fn schedule(
         layout: layout.map(crate::tiering::TierLayoutGuard::into_detached),
         done: Arc::clone(&done),
         record_seq,
+        clamp_released: false,
         first_failure: None,
     };
     // Clamp the seal watermark below this record until the worker
@@ -744,7 +748,11 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         // checkpoint advance the seal watermark past the vacuum
         // record and retention purge its redo, diverging this
         // node's layout from the leader's silently.
-        if job.record_seq > 0 && settled_ok(&job.done) {
+        // #492: exactly one release per job — a job that already
+        // released at its pre-checkpoint site must not release
+        // again here (the clamp is counted per job; a second
+        // release would steal a sibling's share).
+        if job.record_seq > 0 && !job.clamp_released && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
     }
@@ -842,6 +850,9 @@ fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
         layout: job.layout.take(),
         done: Arc::clone(&job.done),
         record_seq: job.record_seq,
+        // Requeue/hold copies are only built before any release
+        // (a release is followed by success) — #492.
+        clamp_released: false,
         first_failure: job.first_failure,
     };
     let txc = tx.clone();
@@ -897,6 +908,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 layout: job.layout.take(),
                 done: Arc::clone(&job.done),
                 record_seq: job.record_seq,
+                clamp_released: false,
                 first_failure: job.first_failure,
             };
             let txc = tx.clone();
@@ -969,10 +981,14 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         match publish(job, built) {
             Ok(outcome) => {
                 if outcome.deleted_removed > 0 || job.fence.updated.is_some() {
-                    // This publish is durable: release its clamp
-                    // before checkpointing so the seal watermark
-                    // advances past this record.
+                    // This publish is durable: release THIS job's
+                    // clamp share before checkpointing so the seal
+                    // watermark advances past this record once
+                    // every sibling also released (#492). The flag
+                    // keeps the worker settle from releasing a
+                    // second time.
                     crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+                    job.clamp_released = true;
                     crate::bg_seal::checkpoint_after_vacuum(&job.root);
                 }
                 stats_add(|s| {

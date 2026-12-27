@@ -74,9 +74,12 @@ impl crate::Engine {
         }
         // Release the seal-watermark clamp for entries that settle
         // here (close ran, or a deterministic no-op). Seal/vacuum
-        // entries stay clamped until their bg publish lands — the
-        // schedule re-registers the same seq and the worker
-        // releases it.
+        // entries stay clamped until their bg publish lands: the
+        // drain TRANSFERS the defer registration to the schedule
+        // registration (#492 counted clamp — the defer counted one
+        // job, the schedule counts it again, so the drain releases
+        // the defer's share once the schedule call succeeded; the
+        // worker then releases the schedule's share on settle).
         let unpend = |seq: u64| {
             if let Some(state) = self.replication() {
                 state.note_seal_published(seq);
@@ -156,12 +159,16 @@ impl crate::Engine {
                 continue; // table dropped meanwhile: seal/close is moot
             };
             if kind == 0 {
-                let _ =
-                    crate::bg_vacuum::schedule_handle_at(Arc::clone(&handle), date, false, vac_seq);
-                if handle.is_in_memory() {
-                    // Mem scheduling is a synchronous no-op (no
-                    // worker pass will ever release the clamp the
-                    // deferral registered).
+                // Transfer (#492): on a successful schedule call the
+                // defer's share is released — an enqueued job counted
+                // its own share at schedule time (its worker releases
+                // it on settle), a mem/no-clone/duplicate schedule
+                // scheduled nothing and the defer share WAS the
+                // registration. On schedule error the clamp stays
+                // (leak-safe, as the seal arm's `?` below).
+                if crate::bg_vacuum::schedule_handle_at(Arc::clone(&handle), date, false, vac_seq)
+                    .is_ok()
+                {
                     unpend(vac_seq);
                 }
                 continue;
@@ -177,12 +184,17 @@ impl crate::Engine {
                             target_rows,
                             expected_epoch,
                         )?;
-                        if handle.is_in_memory() {
-                            // Mem seals run synchronously inside
-                            // the schedule call; no bg worker will
-                            // release the deferral's clamp.
-                            unpend(record_seq);
-                        }
+                        // Transfer (#492): release the defer's
+                        // share now that the schedule call succeeded.
+                        // Mem seals ran synchronously inside it (no
+                        // worker registration exists); a disk job
+                        // counted its own share at schedule time and
+                        // its worker releases that on settle; a
+                        // duplicate/no-column schedule scheduled
+                        // nothing, so the defer share was the only
+                        // registration. Schedule errors propagate
+                        // above with the clamp still held.
+                        unpend(record_seq);
                     }
                     Err(e) => {
                         eprintln!(
