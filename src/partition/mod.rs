@@ -337,6 +337,7 @@ pub use self::store::set_sync_live_delay_ms;
 use self::store::staging_sync_all;
 pub(crate) use self::store::sync_dir;
 pub(crate) use self::store::sync_dir_best_effort;
+pub(crate) use self::store::sync_files_parallel;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::store::sync_live_delay_hook;
 pub(crate) use self::store::sync_tree_dirs;
