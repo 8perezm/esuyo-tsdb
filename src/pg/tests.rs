@@ -615,6 +615,32 @@ fn delete_returning_result_types_and_names() {
 }
 
 #[test]
+fn sequence_write_detection_for_barrier_reporting() {
+    // #499 round 2: a Rows-result statement reports the session
+    // write seq only when it itself publishes — nextval/setval do
+    // (WAL-logged allocation); currval and plain reads do not.
+    for sql in [
+        "SELECT nextval('t_id_seq')",
+        "select SETVAL('s', 7)",
+        "SELECT pg_catalog.nextval('s')",
+        "WITH n AS (SELECT nextval('s')) SELECT * FROM n",
+    ] {
+        assert!(sql_calls_sequence_write(sql), "sequence write: {sql:?}");
+    }
+    for sql in [
+        "SELECT currval('t_id_seq')",
+        "SELECT my_nextval FROM t",
+        "SELECT * FROM t WHERE qty = 1",
+        "",
+    ] {
+        assert!(
+            !sql_calls_sequence_write(sql),
+            "not a sequence write: {sql:?}"
+        );
+    }
+}
+
+#[test]
 fn delete_command_tag_always_prints_count() {
     // PostgreSQL prints `DELETE 0` (design §2.4/§15): DELETE
     // joins INSERT in command_tag's always-count branch.

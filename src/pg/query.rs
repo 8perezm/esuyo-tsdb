@@ -799,6 +799,11 @@ where
             // the atomic-COPY substrate (one durable commit
             // marker). Runs on the blocking pool like any engine
             // write; cancellable until the marker lands.
+            // This session's own staged writes, captured before
+            // the commit drains the buffer: attribution for the
+            // barrier report at this publish point (#499 round 2,
+            // review B1).
+            let had_staged_writes = inner.engine.explicit_tx_buffer_nonempty(sid);
             let timeout_ms = resolve_statement_timeout(inner, &session);
             let arming = arm_query_cancel(client, timeout_ms).await;
             let tok = arming.token.clone();
@@ -813,7 +818,15 @@ where
                 end_tx_params(&session, false);
             }
             return match outcome {
-                Ok(Ok(_rows)) => Response::TransactionEnd(Tag::new("COMMIT")),
+                Ok(Ok(rows)) => {
+                    // Publish point for this session's staged
+                    // writes: report the seq the commit reached.
+                    // A write-free COMMIT reports nothing.
+                    if rows > 0 || had_staged_writes {
+                        feed_last_write_seq(inner, client).await;
+                    }
+                    Response::TransactionEnd(Tag::new("COMMIT"))
+                }
                 Ok(Err(e)) => {
                     // The block has ended with nothing published
                     // (or, post-marker, recovery owns roll-forward);
@@ -1243,16 +1256,13 @@ where
     // `do_query` and extended `do_query` both call `handle_sql`).
     // Only the typed variant retries — `OutcomeUnknown` shares
     // SQLSTATE 40001 but may have written, so it never retries.
-    // #499: snapshot the replication write seq before execution so
-    // a statement that advanced it can report the new seq to the
-    // gateway (below). The previous tag whitelist
-    // (INSERT/CREATE TABLE/DROP TABLE) missed every other writing
-    // command — notably CREATE/REFRESH/DROP MATERIALIZED VIEW —
-    // so a read-your-writes read could be served by a replica that
-    // had not applied the publish yet (`table not found`).
-    let write_seq_before = inner
-        .replication_state()
-        .map(|state| state.last_write_seq());
+    // #499: the write seq is reported to the gateway at this
+    // statement's publish points below (Command results, RETURNING
+    // and sequence-writing Rows results), never inferred from the
+    // global counter moving during execution — that would let a
+    // read-only session adopt a concurrent writer's seq (#499
+    // round 2, review B3), and would miss publishes that land
+    // later at COMMIT / implicit-segment commit (B1/B2).
     let mut attempt: u32 = 0;
     let result: Result<QueryResult, ErrorInfo> = loop {
         attempt += 1;
@@ -1319,30 +1329,17 @@ where
         }
     };
     arming.abort();
-    // The seq this statement reached, when it advanced the write
-    // seq (its own writes, or a concurrent writer's landing during
-    // execution — reporting either is safe: the gateway barrier
-    // only grows stricter). Pure reads leave this `None` and gain
-    // no extra wire frame, so the SELECT path is unchanged.
-    let wrote_write_seq = match (write_seq_before, inner.replication_state()) {
-        (Some(before), Some(state)) => {
-            let after = state.last_write_seq();
-            (after > before).then_some(after)
-        }
-        _ => None,
-    };
     match result {
         Ok(QueryResult::Rows(rs)) => {
-            // Writing statements that return rows (DML RETURNING,
-            // `SELECT nextval(...)`, …) report their seq here too,
-            // before any early return below.
-            if let Some(seq) = wrote_write_seq {
-                let _ = client
-                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                        "esuyo_last_write_seq".to_string(),
-                        seq.to_string(),
-                    )))
-                    .await;
+            // Only Rows statements that THEMSELVES publish a write
+            // report the seq: DML … RETURNING and sequence-writing
+            // calls (`SELECT nextval/setval(…)`, whose allocation
+            // is WAL-logged). A plain SELECT reports nothing, even
+            // if a concurrent writer advanced the global seq while
+            // it ran — this session adopted no barrier (#499
+            // round 2, review B3). Before any early return below.
+            if returning_command_tag(sql).is_some() || sql_calls_sequence_write(sql) {
+                feed_last_write_seq(inner, client).await;
             }
             // Per-query result memory guard for shapes that must
             // materialise. Streamable SELECTs never reach this arm.
@@ -1399,16 +1396,18 @@ where
             {
                 lock_session(&session).wrote_in_tx = true;
             }
-            // Report the reached write seq for ANY command that
-            // advanced it (#499) — materialized-view DDL, ALTER,
-            // UPDATE/DELETE, … included — not just a tag whitelist.
-            if let Some(seq) = wrote_write_seq {
-                let _ = client
-                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                        "esuyo_last_write_seq".to_string(),
-                        seq.to_string(),
-                    )))
-                    .await;
+            // This session's command reached its publish point:
+            // report the seq for every engine command — matview
+            // DDL, ALTER, UPDATE/DELETE, … included, not just the
+            // old INSERT/CREATE TABLE/DROP TABLE whitelist (#499).
+            // Transaction/session-control tags publish nothing here
+            // (their publish points are the COMMIT arms), so they
+            // report nothing and cannot adopt a concurrent seq.
+            if !matches!(
+                tag.as_str(),
+                "BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "SET" | "RESET"
+            ) {
+                feed_last_write_seq(inner, client).await;
             }
             Response::Execution(command_tag(&tag, rows_affected))
         }

@@ -1130,6 +1130,199 @@ async fn matview_create_refresh_ryw_read_on_lagging_replica() {
     cluster.proxy.shutdown().await;
 }
 
+/// #499 round 2 setup: 3-node manual cluster + gateway configured
+/// with leader + pausable replica only. Seeds 3 rows, then a fresh
+/// session barrier-inserts 1 more row and both replicas apply it;
+/// replica 2 is then paused (admin-healthy, within lag bound).
+/// Returns the barrier session.
+async fn paused_replica_gateway() -> (Cluster3, GatewayHandle, Client) {
+    let cluster = Cluster3::start().await;
+    let mut cfg = gw_config(&cluster, AuthMode::Trust, None, 1000);
+    cfg.nodes = vec![cluster.leader.spec(), cluster.r2.spec()];
+    let gw = start(cfg).await.expect("gateway");
+    let addr = gw.local_addr();
+    let seed_client = gw_client(addr, "").await;
+    seed_via_gateway(&seed_client, 3).await;
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    let client = gw_client(addr, "").await;
+    client
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:10:00', 'S1', 200.0)",
+            &[],
+        )
+        .await
+        .expect("barrier insert");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    cluster.proxy.set_paused(true);
+    (cluster, gw, client)
+}
+
+/// Wait until the gateway's polled snapshot reflects the leader's
+/// current applied seq and the paused replica's lag (the setups
+/// above run faster than the 100 ms test poll interval).
+async fn wait_gateway_snapshot_reflects(cluster: &Cluster3, gw: &GatewayHandle) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let infos = gw.cluster.snapshot().await;
+        let leader_applied = infos
+            .iter()
+            .find(|i| i.role == Some(Role::Leader))
+            .map(|i| i.applied_seq)
+            .unwrap_or(0);
+        let replica_lag = infos
+            .iter()
+            .find(|i| i.role == Some(Role::Replica))
+            .map(|i| i.lag_records)
+            .unwrap_or(0);
+        if leader_applied >= cluster.leader.state.applied_seq() && replica_lag > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "gateway snapshot never reflected the lag: {infos:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn trades_count(engine: &Engine) -> i64 {
+    engine_count(engine, "SELECT COUNT(*) FROM trades")
+}
+
+/// #499 round 2 (review B1): an explicit BEGIN/INSERT/COMMIT on this
+/// session must publish the barrier at COMMIT — the staged INSERT
+/// advances no seq until the commit publish, so a barrier reported
+/// only at statement time (or not at all) leaves the following
+/// read-your-writes SELECT stale on the lagging replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_tx_commit_ryw_read_on_lagging_replica_499() {
+    let (cluster, gw, client) = paused_replica_gateway().await;
+    assert_eq!(trades_count(&cluster.r2.engine), 4, "setup: replica base");
+    client.batch_execute("BEGIN").await.expect("begin");
+    client
+        .batch_execute("INSERT INTO trades VALUES ('2026-12-11 10:20:00', 'S9', 300.0)")
+        .await
+        .expect("tx insert");
+    client.batch_execute("COMMIT").await.expect("commit");
+    let leader_count = trades_count(&cluster.leader.engine);
+    assert_eq!(leader_count, 5, "setup: leader has the committed row");
+    assert_eq!(
+        trades_count(&cluster.r2.engine),
+        4,
+        "setup: replica still lagging"
+    );
+    wait_gateway_snapshot_reflects(&cluster, &gw).await;
+    for _ in 0..2 {
+        assert_eq!(
+            gw_count(&client, "SELECT COUNT(*) FROM trades").await,
+            leader_count,
+            "RYW read after own COMMIT must see the committed row"
+        );
+    }
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// #499 round 2 (review B2): a multi-statement simple Query runs in
+/// an implicit transaction segment published at segment end; the
+/// barrier must be reported at that implicit publish point.
+#[tokio::test(flavor = "multi_thread")]
+async fn implicit_multi_stmt_ryw_read_on_lagging_replica_499() {
+    let (cluster, gw, client) = paused_replica_gateway().await;
+    client
+        .batch_execute(
+            "INSERT INTO trades VALUES ('2026-12-11 10:20:00', 'S9', 300.0); \
+             INSERT INTO trades VALUES ('2026-12-11 10:21:00', 'S8', 400.0)",
+        )
+        .await
+        .expect("implicit multi-statement insert");
+    let leader_count = trades_count(&cluster.leader.engine);
+    assert_eq!(leader_count, 6, "setup: leader has both rows");
+    assert_eq!(
+        trades_count(&cluster.r2.engine),
+        4,
+        "setup: replica still lagging"
+    );
+    wait_gateway_snapshot_reflects(&cluster, &gw).await;
+    for _ in 0..2 {
+        assert_eq!(
+            gw_count(&client, "SELECT COUNT(*) FROM trades").await,
+            leader_count,
+            "RYW read after own implicit-commit writes must see both rows"
+        );
+    }
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+/// #499 round 2 (review B3): a session that made no writes of its
+/// own must never adopt a concurrent writer's seq as its
+/// read-your-writes barrier. A concurrent writer inserts through
+/// the gateway while a read-only session runs leader-hinted plain
+/// SELECTs; afterwards its plain (default RYW) SELECT must still be
+/// served by the lagging replica (stale count) — adopting the
+/// writer's barrier would force a leader fallback (fresh count).
+#[tokio::test(flavor = "multi_thread")]
+async fn readonly_session_no_concurrent_barrier_adoption_499() {
+    let (cluster, gw, writer) = paused_replica_gateway().await;
+    let addr = gw.local_addr();
+    let reader = gw_client(addr, "").await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = Arc::new(writer);
+    let writer_task = {
+        let stop = Arc::clone(&stop);
+        let writer = Arc::clone(&writer);
+        tokio::spawn(async move {
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = writer
+                    .execute(
+                        &format!(
+                            "INSERT INTO trades VALUES \
+                             ('2026-12-11 11:{:02}:{:02}', 'W{}', {})",
+                            (i / 60) % 60,
+                            i % 60,
+                            i % 10,
+                            500.0 + i as f64
+                        ),
+                        &[],
+                    )
+                    .await;
+                i += 1;
+            }
+            i
+        })
+    };
+    for _ in 0..30 {
+        let _ = gw_count(&reader, "SELECT /*+ leader */ COUNT(*) FROM trades").await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let written = writer_task.await.expect("writer task");
+    assert!(written > 30, "writer made progress: {written}");
+    let leader_count = trades_count(&cluster.leader.engine);
+    let replica_count = trades_count(&cluster.r2.engine);
+    assert_eq!(replica_count, 4, "setup: replica frozen at the base rows");
+    assert!(
+        leader_count > replica_count,
+        "setup: leader advanced past the replica ({leader_count} > {replica_count})"
+    );
+    wait_gateway_snapshot_reflects(&cluster, &gw).await;
+    assert_eq!(
+        gw_count(&reader, "SELECT COUNT(*) FROM trades").await,
+        replica_count,
+        "read-only session must not adopt the concurrent writer's barrier"
+    );
+    cluster.proxy.set_paused(false);
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lag_exclusion() {
     let cluster = Cluster3::start().await;

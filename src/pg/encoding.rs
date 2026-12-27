@@ -1218,6 +1218,36 @@ pub(super) fn returning_command_tag(sql: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `sql` calls a sequence function that allocates durable
+/// state (`nextval`/`setval` are WAL-logged on the leader;
+/// `currval` only reads session state and publishes nothing).
+/// Used to decide whether a Rows-result statement by THIS session
+/// published a write worth reporting to the gateway (#499 round
+/// 2). Whole-word, case-insensitive; a false positive only costs
+/// one extra ParameterStatus frame on a read.
+pub(super) fn sql_calls_sequence_write(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    ["nextval", "setval"].iter().any(|name| {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(name) {
+            let start = from + pos;
+            let end = start + name.len();
+            let bytes = lower.as_bytes();
+            let before_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let after_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if before_ok && after_ok {
+                return true;
+            }
+            from = end;
+        }
+        false
+    })
+}
+
 pub(super) fn command_tag(tag: &str, rows_affected: u64) -> Tag {
     // PostgreSQL prints the count for INSERT, UPDATE and DELETE even
     // at 0 (`INSERT 0 0`, `UPDATE 0`, `DELETE 0`); every other tag

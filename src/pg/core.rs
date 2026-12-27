@@ -1253,6 +1253,30 @@ pub(super) fn implicit_tx_begin(
     inner.engine.explicit_tx_begin(sid);
 }
 
+/// Report this node's current write seq to the client as
+/// `esuyo_last_write_seq` (#499). Callers invoke this ONLY at a
+/// publish point for writes THIS session made (autocommit
+/// statement completion, explicit COMMIT of a non-empty staged
+/// buffer, implicit-segment commit): a session that wrote nothing
+/// must never adopt a concurrent writer's seq as its
+/// read-your-writes barrier, so no caller may infer attribution
+/// from the global counter merely moving during a statement.
+pub(super) async fn feed_last_write_seq<C>(inner: &Arc<ServerInner>, client: &mut C)
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+    C::Error: Debug,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    if let Some(state) = inner.replication_state() {
+        let _ = client
+            .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                "esuyo_last_write_seq".to_string(),
+                state.last_write_seq().to_string(),
+            )))
+            .await;
+    }
+}
+
 /// Commit an implicit segment through the same atomic publish as
 /// COMMIT, with the COMMIT arm's session cleanup. On failure the
 /// staged rows are already discarded by the failed publish (the
@@ -1271,6 +1295,10 @@ where
 {
     drop_cursors_at_commit(session);
     let sid = lock_session(session).seq_session_id;
+    // This session's own staged writes, captured before the commit
+    // drains the buffer: attribution for the barrier report below
+    // (#499 round 2, review B2).
+    let had_staged_writes = inner.engine.explicit_tx_buffer_nonempty(sid);
     let timeout_ms = resolve_statement_timeout(inner, session);
     let arming = arm_query_cancel(client, timeout_ms).await;
     let tok = arming.token.clone();
@@ -1282,7 +1310,12 @@ where
     arming.abort();
     lock_session(session).wrote_in_tx = false;
     match outcome {
-        Ok(Ok(_)) => {
+        Ok(Ok(rows)) => {
+            // Publish point for this session's staged writes:
+            // report the seq the publish reached.
+            if rows > 0 || had_staged_writes {
+                feed_last_write_seq(inner, client).await;
+            }
             end_tx_params(session, false);
             Ok(())
         }
