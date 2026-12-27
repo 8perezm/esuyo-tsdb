@@ -120,7 +120,10 @@ impl<'a> ExprPlanner<'a> {
                             if let Some(lit) = bare_interval_in_literal(&elems[0], true) {
                                 return lower_bare_interval_in(left, &lit, *negated);
                             }
-                            if matches!(left.ty(), SqlType::Timestamp | SqlType::TimestampTz) {
+                            if matches!(
+                                left.ty(),
+                                SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+                            ) {
                                 if let Some(lit) = bare_interval_in_literal(&elems[0], false) {
                                     return lower_bare_interval_in(left, &lit, *negated);
                                 }

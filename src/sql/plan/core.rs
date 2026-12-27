@@ -3380,24 +3380,40 @@ pub(super) fn bare_interval_in_literal(ast: &AstExpr, require_marker: bool) -> O
 }
 
 /// Lower the marked bare interval-IN form once the left-hand type is
-/// known (issues #257/#275/#276): a TIMESTAMP/TIMESTAMPTZ left side
-/// becomes exactly the hand-written half-open range (so partition
-/// pruning sees the same conjuncts); every other type keeps ordinary
-/// single-string IN equality, as reference engine B does — never a
-/// range compare.
+/// known (issues #257/#275/#276, DATE left sides in #284): a
+/// TIMESTAMP/TIMESTAMPTZ/DATE left side becomes exactly the
+/// hand-written half-open range (so partition pruning sees the same
+/// conjuncts); every other type keeps ordinary single-string IN
+/// equality, as reference engine B does — never a range compare.
 pub(super) fn lower_bare_interval_in(left: Expr, lit: &str, negated: bool) -> Result<Expr> {
     let ty = left.ty();
-    if matches!(ty, SqlType::Timestamp | SqlType::TimestampTz) {
+    if matches!(
+        ty,
+        SqlType::Timestamp | SqlType::TimestampTz | SqlType::Date
+    ) {
         let (lo, hi) = super::super::ts_syntax::parse_interval_literal(lit)?;
+        // A DATE left side holding midnight stamps: a range exactly
+        // one day wide is exactly equality to its first day, so keep
+        // the pre-#284 equality lowering (and its fast path) for that
+        // shape instead of two range compares.
+        if ty == SqlType::Date && hi.checked_sub(lo) == Some(crate::sql::value::NS_PER_DAY) {
+            return Ok(Expr::InList {
+                expr: Box::new(left),
+                list: vec![Expr::Literal(Value::Date(lo))],
+                negated,
+            });
+        }
         // TIMESTAMP bounds stay text literals exactly as a
         // hand-written range plans them (partition pruning and
         // EXPLAIN see the identical conjuncts); TIMESTAMPTZ bounds
-        // are the UTC instants directly.
+        // are the UTC instants directly; DATE bounds are date values
+        // on the same nanosecond range (a DATE left side holds
+        // midnight stamps, so a sub-day range end compares exactly).
         let bound = |ns: i64| {
-            Expr::Literal(if ty == SqlType::Timestamp {
-                Value::Text(format_timestamp_ns_precision(ns, 9))
-            } else {
-                Value::TimestampTz(ns)
+            Expr::Literal(match ty {
+                SqlType::Timestamp => Value::Text(format_timestamp_ns_precision(ns, 9)),
+                SqlType::TimestampTz => Value::TimestampTz(ns),
+                _ => Value::Date(ns),
             })
         };
         let cmp = |op: BinaryOp, ns: i64, lhs: Expr| Expr::Binary {
