@@ -1957,7 +1957,46 @@ impl crate::Engine {
                                 && ((*post_body_rows == 0 && *post_parted_crc == 0)
                                     || (cur.body_rows == *post_body_rows
                                         && cur.parted_crc == *post_parted_crc));
-                            if !post_matches {
+                            // #501: a LATER publish may have superseded
+                            // this vacuum before the restart replay
+                            // reached it (the seal floor lagged the
+                            // vacuum record while the seal's publish
+                            // already landed). Skip only when the
+                            // retained WAL explains every epoch step
+                            // from this vacuum to the live layout AND
+                            // the live generation's bytes re-derive to
+                            // the live descriptor; anything else keeps
+                            // the refusal below (fail closed — never a
+                            // bare `cur.epoch >= source + 1`, #456).
+                            let chain_skip =
+                                !post_matches
+                                    && self.replication().is_some_and(|state| {
+                                        state.wal().is_some_and(|wal| {
+                                            wal_vacuum_chain_explains(
+                                                &wal,
+                                                table,
+                                                *date,
+                                                source_desc,
+                                                *post_body_rows,
+                                                *post_parted_crc,
+                                                &cur,
+                                                record_seq,
+                                            )
+                                            .is_some_and(|chain| {
+                                                vacuum_chain_content_ok(
+                                                    &handle, &wal, table, *date, &cur, &chain,
+                                                )
+                                            })
+                                        })
+                                    });
+                            if chain_skip {
+                                eprintln!(
+                                    "[repl] VacuumPartition replay for {table:?} at {date} \
+                                     superseded by later layout epoch {} (WAL chain + \
+                                     live content verified, #501)",
+                                    cur.epoch
+                                );
+                            } else if !post_matches {
                                 return Err(self.layout_mismatch(
                                     record_seq,
                                     &format!(

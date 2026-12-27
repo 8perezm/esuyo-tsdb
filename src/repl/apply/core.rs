@@ -1280,6 +1280,316 @@ fn wal_update_superseded(
     false
 }
 
+/// Final publish kind of a proven vacuum-supersession chain (#501).
+pub(super) enum VacuumChainFinal {
+    Seal,
+    Vacuum,
+    /// Carries the explaining `CompressPartition` record seq (the
+    /// seal-body content pin's scan bound).
+    Compress(u64),
+}
+
+/// Epoch-chain state for [`wal_vacuum_chain_explains`] (#501).
+struct VacuumChainState {
+    known_epoch: Option<u64>,
+    prev_full: Option<crate::partition::LayoutDesc>,
+    prev_rows: Option<u64>,
+    prev_parted: Option<u32>,
+    steps: usize,
+    final_ok: bool,
+    final_kind: Option<VacuumChainFinal>,
+    bad: bool,
+}
+
+impl VacuumChainState {
+    fn wildcard(&mut self) {
+        // A logged publish whose record carries no absolute epoch
+        // (close, alter, repair): the next epoch pin must re-anchor
+        // the chain absolutely before anything can be accepted.
+        self.known_epoch = None;
+        self.prev_full = None;
+        self.prev_rows = None;
+        self.prev_parted = None;
+        self.steps += 1;
+        self.final_ok = false;
+        self.final_kind = None;
+    }
+
+    fn pin_against_prev(&mut self, source: &crate::partition::LayoutDesc) {
+        if self.prev_full.as_ref().is_some_and(|p| p != source) {
+            self.bad = true;
+            return;
+        }
+        if self.prev_rows.is_some_and(|r| r != source.body_rows) {
+            self.bad = true;
+            return;
+        }
+        if self.prev_parted.is_some_and(|p| p != source.parted_crc) {
+            self.bad = true;
+        }
+    }
+
+    fn step(
+        &mut self,
+        kind: &RecordKind,
+        seq: u64,
+        table: &str,
+        date: Date,
+        live: &crate::partition::LayoutDesc,
+    ) {
+        if self.bad {
+            return;
+        }
+        match kind {
+            RecordKind::SealPartition {
+                table: t,
+                date: d,
+                target_rows,
+                expected_epoch,
+            } if t == table && *d == date => {
+                let Some(e) = expected_epoch else {
+                    self.wildcard();
+                    return;
+                };
+                if let Some(k) = self.known_epoch {
+                    if *e != k.saturating_add(1) {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.known_epoch = Some(*e);
+                self.steps += 1;
+                self.prev_full = None;
+                self.prev_rows = *target_rows;
+                self.prev_parted = None;
+                self.final_ok = *target_rows == Some(live.body_rows);
+                self.final_kind = Some(VacuumChainFinal::Seal);
+            }
+            RecordKind::CompressPartition {
+                table: t,
+                date: d,
+                source_desc,
+                expected_desc,
+                plan_id,
+                ..
+            } if t == table && *d == date => {
+                if expected_desc.epoch != source_desc.epoch.saturating_add(1) {
+                    self.bad = true;
+                    return;
+                }
+                if let Some(k) = self.known_epoch {
+                    if source_desc.epoch != k {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.pin_against_prev(source_desc);
+                if self.bad {
+                    return;
+                }
+                self.known_epoch = Some(expected_desc.epoch);
+                self.steps += 1;
+                self.prev_full = Some(*expected_desc);
+                self.prev_rows = Some(expected_desc.body_rows);
+                self.prev_parted = Some(expected_desc.parted_crc);
+                self.final_ok = expected_desc == live && *plan_id == expected_desc.codec_crc;
+                self.final_kind = Some(VacuumChainFinal::Compress(seq));
+            }
+            RecordKind::VacuumPartition {
+                table: t,
+                date: d,
+                source_desc,
+                post_body_rows,
+                post_parted_crc,
+                ..
+            } if t == table && *d == date => {
+                if let Some(k) = self.known_epoch {
+                    if source_desc.epoch != k {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.pin_against_prev(source_desc);
+                if self.bad {
+                    return;
+                }
+                self.known_epoch = Some(source_desc.epoch.saturating_add(1));
+                self.steps += 1;
+                self.prev_full = None;
+                if *post_body_rows == 0 && *post_parted_crc == 0 {
+                    self.prev_rows = None;
+                    self.prev_parted = None;
+                    self.final_ok = true;
+                } else {
+                    self.prev_rows = Some(*post_body_rows);
+                    self.prev_parted = Some(*post_parted_crc);
+                    self.final_ok =
+                        *post_body_rows == live.body_rows && *post_parted_crc == live.parted_crc;
+                }
+                self.final_kind = Some(VacuumChainFinal::Vacuum);
+            }
+            RecordKind::ClosePartition { table: t, date: d } if t == table && *d == date => {
+                self.wildcard();
+            }
+            RecordKind::AlterTable { table: t, .. } if t == table => {
+                self.wildcard();
+            }
+            RecordKind::RepairPartitions { table: t, .. } if t == table => {
+                self.wildcard();
+            }
+            RecordKind::Batch { entries } => {
+                for entry in entries {
+                    self.step(entry, seq, table, date, live);
+                    if self.bad {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the retained WAL after `record_seq` explains `live` as
+/// the descendant publish chain of the VacuumPartition at
+/// `record_seq` (#501): starting from that vacuum's own publish
+/// (`source_desc.epoch + 1`, post rows/parted where carried), every
+/// later layout publish for (`table`, `date`) must step the epoch
+/// by exactly one and agree with the descriptor pins the previous
+/// step left (full descriptor after a compress, rows/parted after
+/// a seal/vacuum where known). A logged close/alter/repair carries
+/// no absolute epoch, so it resets the chain to unanchored: a
+/// later record's absolute epoch pin must re-anchor it. Acceptance
+/// (`Some`) additionally requires the final step to pin `live`
+/// itself (seal target rows, compress expected descriptor, or
+/// vacuum post-state). Any gap, unexplained step, or missing final
+/// pin is `None` — the caller keeps the refusal (fail closed).
+/// Purged/missing records explain nothing. Scan semantics mirror
+/// [`wal_layout_explains`].
+pub(super) fn wal_vacuum_chain_explains(
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    source_desc: &crate::partition::LayoutDesc,
+    post_body_rows: u64,
+    post_parted_crc: u32,
+    live: &crate::partition::LayoutDesc,
+    record_seq: u64,
+) -> Option<VacuumChainFinal> {
+    let (init_rows, init_parted) = if post_body_rows == 0 && post_parted_crc == 0 {
+        (None, None)
+    } else {
+        (Some(post_body_rows), Some(post_parted_crc))
+    };
+    let mut st = VacuumChainState {
+        known_epoch: Some(source_desc.epoch.saturating_add(1)),
+        prev_full: None,
+        prev_rows: init_rows,
+        prev_parted: init_parted,
+        steps: 0,
+        final_ok: false,
+        final_kind: None,
+        bad: false,
+    };
+    let last = wal.last_seq();
+    if last <= record_seq {
+        return None;
+    }
+    let mut lo = (record_seq + 1).max(wal.first_seq());
+    while lo <= last {
+        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
+        match wal.read_range_raw(lo, hi) {
+            Ok(frames) => {
+                let covered = lo + frames.len() as u64;
+                for (idx, frame) in frames.iter().enumerate() {
+                    if let Ok(Some(rec)) = crate::repl::log::decode_frame_bytes(frame) {
+                        st.step(&rec.kind, lo + idx as u64, table, date, live);
+                        if st.bad {
+                            return None;
+                        }
+                    }
+                }
+                if covered <= hi {
+                    for seq in covered..=hi {
+                        if let Ok(Some(rec)) = wal.read_at(seq) {
+                            st.step(&rec.kind, seq, table, date, live);
+                            if st.bad {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for seq in lo..=hi {
+                    if let Ok(Some(rec)) = wal.read_at(seq) {
+                        st.step(&rec.kind, seq, table, date, live);
+                        if st.bad {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        lo = hi + 1;
+    }
+    if st.steps >= 1 && st.known_epoch == Some(live.epoch) && st.final_ok {
+        st.final_kind
+    } else {
+        None
+    }
+}
+
+/// Content check for a vacuum-supersession skip (#501): the live
+/// generation itself must prove `live` — partition checksums
+/// verify, the derived descriptor matches `live` on rows/parted in
+/// every shape, and (raw final publish) on body/codec CRCs, or
+/// (compress final) the computed codec CRC matches and the
+/// recorded seal body CRC recomputes from live bytes + WAL
+/// ([`wal_seal_body_pin`], the same pin the compress supersession
+/// arm uses). Fail closed on any unreadable shape.
+pub(super) fn vacuum_chain_content_ok(
+    handle: &TableHandle,
+    wal: &crate::repl::log::Wal,
+    table: &str,
+    date: Date,
+    live: &crate::partition::LayoutDesc,
+    chain: &VacuumChainFinal,
+) -> bool {
+    let Some((part_root, schema)) = handle.vacuum_root_schema(date) else {
+        return false;
+    };
+    let storage = crate::partition::resolve_storage_dir(&part_root);
+    if crate::partition::verify_partition_checksums(&storage, &schema).is_err() {
+        return false;
+    }
+    let Ok(derived) = crate::partition::derive_layout_desc(&part_root) else {
+        return false;
+    };
+    if derived.body_rows != live.body_rows || derived.parted_crc != live.parted_crc {
+        return false;
+    }
+    match chain {
+        VacuumChainFinal::Seal | VacuumChainFinal::Vacuum => {
+            derived.body_crc == live.body_crc && derived.codec_crc == live.codec_crc
+        }
+        VacuumChainFinal::Compress(seq) => {
+            let Ok(Some(plan)) = crate::partition::CompressionPlan::load(&storage, &schema) else {
+                return false;
+            };
+            if !matches!(
+                plan.computed_codec_crc(&storage, &schema),
+                Ok(c) if c == live.codec_crc
+            ) {
+                return false;
+            }
+            wal_seal_body_pin(
+                wal, table, date, &part_root, &storage, &schema, live, *seq, true,
+            ) == Some(true)
+        }
+    }
+}
+
 /// One patched cell's value against the live body slice. Any
 /// shape mismatch fails closed (returns false).
 fn update_cell_in_live_body(
