@@ -3947,3 +3947,377 @@ fn apply_else_branch_snapshot_ignores_later_held_seal_366() {
     println!("REPL366_APPLY total={total} N=1");
     assert_eq!(total, 4, "all rows intact after snapshot apply");
 }
+
+// ---- #495 round 2: boot seeding from durable evidence -----------
+
+fn boot495_open(
+    root: &std::path::Path,
+    tier: &std::path::Path,
+) -> (Arc<Engine>, Arc<ReplState>) {
+    use crate::repl::state::{ReplConfig, ReplMode};
+    let state = ReplState::new(
+        root.to_path_buf(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "boot495-unit".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let engine = Arc::new(
+        Engine::open_with_options(
+            root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                tiers: vec![("cold".to_string(), tier.to_path_buf())],
+                ..Default::default()
+        },
+        )
+        .expect("engine"),
+    );
+    (engine, state)
+}
+
+fn boot495_drain(state: &ReplState) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !state.checkpoint_in_flight_for_test(),
+        "detached checkpoint worker did not drain within 60s"
+    );
+}
+
+/// Two tables x two dates, 2026-12-11 tier-moved to cold, then a
+/// synchronous checkpoint certifying all four live partitions.
+fn boot495_setup(root: &std::path::Path, tier: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
+    let (engine, state) = boot495_open(root, tier);
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE, tag TEXT)")
+        .expect("create trades");
+    engine
+        .execute("CREATE TABLE quotes (ts TIMESTAMP, px DOUBLE)")
+        .expect("create quotes");
+    engine
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-11T10:00:00','AAA',1.5,'x'), \
+             ('2026-12-11T10:01:00','BBB',2.5,'yy'), \
+             ('2026-12-11T10:02:00','CCC',3.5,'zzz')",
+        )
+        .expect("insert trades cold-to-be");
+    engine
+        .execute(
+            "INSERT INTO quotes VALUES \
+             ('2026-12-11T10:00:00',10.5), ('2026-12-11T10:01:00',11.5)",
+        )
+        .expect("insert quotes cold-to-be");
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER cold")
+        .expect("move 2026-12-11 to cold tier");
+    engine
+        .execute(
+            "INSERT INTO trades VALUES \
+             ('2026-12-12T10:00:00','DDD',4.5,'a'), \
+             ('2026-12-12T10:01:00','EEE',5.5,'bb')",
+        )
+        .expect("insert trades hot");
+    engine
+        .execute("INSERT INTO quotes VALUES ('2026-12-12T10:00:00',12.5)")
+        .expect("insert quotes hot");
+    engine
+        .checkpoint_applied()
+        .expect("certifying checkpoint");
+    boot495_drain(&state);
+    (engine, state)
+}
+
+fn boot495_manifests(
+    root: &std::path::Path,
+    tier: &std::path::Path,
+) -> Vec<(String, std::path::PathBuf, Vec<u8>)> {
+    [
+        ("cold-trades", tier.join("2026.12.11/trades/.manifest")),
+        ("cold-quotes", tier.join("2026.12.11/quotes/.manifest")),
+        ("hot-trades", root.join("2026.12.12/trades/.manifest")),
+        ("hot-quotes", root.join("2026.12.12/quotes/.manifest")),
+    ]
+    .into_iter()
+    .map(|(name, p)| {
+        let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("{name} manifest {p:?}: {e}"));
+        (name.to_string(), p, bytes)
+    })
+    .collect()
+}
+
+/// #495 round 2: after a restart (engine reopened on the same
+/// tree), the first checkpoint must only re-certify the partition
+/// changed by the uncertified tail — the other partitions keep
+/// their manifest byte-for-byte and their files are not re-synced.
+/// Pre-fix (empty stamps at open) this checkpoint re-synced the
+/// whole tree (~85 syncs on this shape, round-1 test) and rewrote
+/// every manifest at the new lsn.
+#[cfg(unix)]
+#[test]
+fn restart_seeded_checkpoint_only_recertifies_changed_partition_495() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let tier = dir.path().join("tier-cold");
+    std::fs::create_dir_all(&root).expect("root");
+    std::fs::create_dir_all(&tier).expect("tier");
+
+    let (engine, state) = boot495_setup(&root, &tier);
+    let synced0 = state.persisted_synced_seq();
+    assert!(synced0 > 0, "setup checkpoint must certify");
+    let manifests_before = boot495_manifests(&root, &tier);
+    drop(engine);
+    drop(state);
+
+    // Restart: reopen on the same tree. Boot seeding must stamp
+    // the certified partitions from durable evidence.
+    let (engine, state) = boot495_open(&root, &tier);
+    let seeded = state.take_checkpoint_stamps();
+    let seeded_n = seeded.len();
+    state.store_checkpoint_stamps(seeded);
+    eprintln!(
+        "boot495r2: seeded {seeded_n} checkpoint stamps at reopen (cases examined: N=1 restart)"
+    );
+    assert!(
+        seeded_n >= 20,
+        "reopen must seed stamps for the certified partitions, got {seeded_n}"
+    );
+
+    // Uncertified tail: one row in ONE partition (hot trades).
+    engine
+        .execute("INSERT INTO trades VALUES ('2026-12-12T10:02:00','GGG',8.8,'wwww')")
+        .expect("tail insert");
+    boot495_drain(&state);
+
+    crate::set_checkpoint_fsync_watch(true);
+    let result = engine.checkpoint_applied();
+    let counts = crate::checkpoint_fsync_counts();
+    crate::set_checkpoint_fsync_watch(false);
+    result.expect("seeded first checkpoint must certify the tail partition");
+    let syncs: u64 = counts.iter().sum();
+    eprintln!(
+        "boot495r2: seeded restart checkpoint syncs={syncs} sites={counts:?} \
+         (cases examined: N=1 seeded restart checkpoint)"
+    );
+    assert_eq!(
+        counts[1], 0,
+        "seeded checkpoint must not whole-tree sweep (syncfs site fired)"
+    );
+    assert!(
+        syncs <= 48,
+        "seeded first checkpoint must stay proportional to the one changed \
+         partition, got {syncs} syncs (sites {counts:?}); whole-tree stamp \
+         loss re-syncs ~85 on this shape"
+    );
+    assert!(
+        state.persisted_synced_seq() > synced0,
+        "checkpoint must advance synced past {synced0}"
+    );
+
+    // Only the tail partition's manifest may change.
+    for (name, path, before) in &manifests_before {
+        let after = std::fs::read(path).expect("manifest after");
+        if name == "hot-trades" {
+            assert_ne!(&after, before, "tail partition manifest must advance");
+        } else {
+            assert_eq!(
+                &after, before,
+                "{name} manifest must stay byte-identical (not re-certified)"
+            );
+        }
+    }
+    let text = format!(
+        "{:?}",
+        engine
+            .execute("SELECT px FROM trades ORDER BY px")
+            .expect("select trades")
+    );
+    for px in ["1.5", "2.5", "3.5", "4.5", "5.5", "8.8"] {
+        assert!(text.contains(px), "trades must contain px={px}: {text}");
+    }
+    eprintln!("boot495r2: N=1 seeded restart checkpoint proportional, other manifests untouched");
+}
+
+/// #495 round 2 edges, all after a seeded reopen:
+/// (a) a pwrite-flipped certified byte (stamp-changing) re-dirties
+///     its partition and the Strict certify refuses (verify-before-
+///     certify intact; synced + records unchanged);
+/// (b) an mmap-flipped byte (stamp-unchanged on tmpfs) is NOT
+///     re-certified by checkpoint_applied (records byte-identical —
+///     the accepted #449 intra-session class) but the whole-tree
+///     CRC gate still refuses it;
+/// (c) a partition with no manifest evidence is not seeded and the
+///     first checkpoint republishes its manifest (fallback path).
+#[cfg(unix)]
+#[test]
+fn restart_seeded_checkpoint_refuses_damage_and_fallback_495() {
+    use std::os::unix::fs::MetadataExt as _;
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+
+    // (a) pwrite flip after seeding.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = boot495_setup(&root, &tier);
+        drop(engine);
+        drop(state);
+        let (engine, state) = boot495_open(&root, &tier);
+        let synced_before = state.persisted_synced_seq();
+        let part = tier.join("2026.12.11/trades");
+        let manifest_before = std::fs::read(part.join(".manifest")).expect("cold manifest");
+        let sidecar_before = std::fs::read(part.join(".checksums")).expect("cold sidecar");
+        let victim = tier399_find_col_file(&part);
+        tier399_flip_first_byte(&victim);
+        let cp = engine.checkpoint_applied();
+        assert!(
+            cp.is_err(),
+            "pwrite-flipped seeded partition must refuse Strict certify: {cp:?}"
+        );
+        assert_eq!(
+            state.persisted_synced_seq(),
+            synced_before,
+            "refused checkpoint must not advance synced_seq"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".manifest")).expect("manifest after"),
+            manifest_before,
+            "refused partition manifest must stay byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".checksums")).expect("sidecar after"),
+            sidecar_before,
+            "refused partition sidecar must stay byte-identical"
+        );
+        eprintln!("boot495r2: N=1 pwrite flip after seeding refused by certify");
+    }
+
+    // (b) mmap flip after seeding (the #449 class).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = boot495_setup(&root, &tier);
+        drop(engine);
+        drop(state);
+        let (engine, state) = boot495_open(&root, &tier);
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12T10:02:00','GGG',8.8,'wwww')")
+            .expect("hot tail insert");
+        let part = tier.join("2026.12.11/trades");
+        let victim = tier399_find_col_file(&part);
+        let stamp = |p: &std::path::Path| {
+            let m = std::fs::metadata(p).expect("victim metadata");
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        let before = stamp(&victim);
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&victim)
+                .expect("victim open for mmap");
+            unsafe {
+                let mut m = memmap2::MmapMut::map_mut(&f).expect("victim mmap");
+                m[0] ^= 0xFF;
+                m.flush().expect("victim mmap flush");
+            }
+        }
+        let stamp_equal = before == stamp(&victim);
+        let manifest_before = std::fs::read(part.join(".manifest")).expect("cold manifest");
+        let sidecar_before = std::fs::read(part.join(".checksums")).expect("cold sidecar");
+        let synced_before = state.persisted_synced_seq();
+        let cp = engine.checkpoint_applied();
+        assert_eq!(
+            std::fs::read(part.join(".manifest")).expect("manifest after"),
+            manifest_before,
+            "mmap-flipped partition must never be re-certified"
+        );
+        assert_eq!(
+            std::fs::read(part.join(".checksums")).expect("sidecar after"),
+            sidecar_before,
+            "mmap-flipped partition sidecar must stay byte-identical"
+        );
+        if stamp_equal {
+            assert!(
+                cp.is_ok(),
+                "stamp-unchanged tier is outside the dirty set (accepted #449 class): {cp:?}"
+            );
+        } else {
+            assert!(
+                cp.is_err(),
+                "stamp-changed mmap flip must be dirty-certified and refuse"
+            );
+            assert_eq!(state.persisted_synced_seq(), synced_before);
+        }
+        let applied = state.applied_seq_now();
+        assert!(
+            !state.sync_and_mark_synced_to(applied),
+            "whole-tree CRC gate must still refuse the mmap-flipped bytes"
+        );
+        eprintln!(
+            "boot495r2: N=1 mmap flip after seeding not recertified, whole-tree gate refuses (stamp_equal={stamp_equal})"
+        );
+    }
+
+    // (c) manifest deleted while down: not seeded, first
+    // checkpoint republishes it and rows stay intact.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let tier = dir.path().join("tier-cold");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::create_dir_all(&tier).expect("tier");
+        let (engine, state) = boot495_setup(&root, &tier);
+        let synced0 = state.persisted_synced_seq();
+        drop(engine);
+        drop(state);
+        let cold_manifest = tier.join("2026.12.11/trades/.manifest");
+        std::fs::remove_file(&cold_manifest).expect("delete cold manifest while down");
+        let (engine, state) = boot495_open(&root, &tier);
+        engine
+            .execute("INSERT INTO trades VALUES ('2026-12-12T10:02:00','GGG',8.8,'wwww')")
+            .expect("hot tail insert");
+        boot495_drain(&state);
+        engine
+            .checkpoint_applied()
+            .expect("fallback checkpoint must republish the missing manifest");
+        assert!(
+            cold_manifest.is_file(),
+            "first checkpoint must republish the deleted manifest"
+        );
+        assert!(
+            state.persisted_synced_seq() > synced0,
+            "fallback checkpoint must advance synced"
+        );
+        let text = format!(
+            "{:?}",
+            engine
+                .execute("SELECT px FROM trades ORDER BY px")
+                .expect("select trades")
+        );
+        for px in ["1.5", "2.5", "3.5", "4.5", "5.5", "8.8"] {
+            assert!(text.contains(px), "trades must contain px={px}: {text}");
+        }
+        eprintln!("boot495r2: N=1 missing-manifest partition republished by fallback checkpoint");
+    }
+}

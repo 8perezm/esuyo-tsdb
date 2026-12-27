@@ -2,6 +2,7 @@
 //! the follower/leader transport. See `docs/REPLICATION.md`.
 
 pub mod apply;
+pub mod boot_seed;
 pub mod log;
 mod log_index;
 pub mod record;

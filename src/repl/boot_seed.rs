@@ -1,0 +1,483 @@
+//! #495 round 2: seed the checkpoint stamp map at open from durable
+//! per-partition evidence, so the first checkpoint after a restart
+//! only re-certifies partitions whose bytes changed since their last
+//! certification instead of the whole tree.
+//!
+//! Round 1 (#495) removed redundant whole-tree sync sweeps and
+//! parallelised the rest, but after any restart the in-memory stamp
+//! map is empty, so the first checkpoint still stat-dirties every
+//! file and CRC-verifies + re-syncs every partition — O(tree) fsyncs,
+//! which under disk saturation is what stretches boot past 300 s
+//! (review of round 1, `jobs/storage/review-boot-495.md`).
+//!
+//! Seeding here never publishes or advances anything. It only
+//! widens the "unchanged since last certification" evidence from
+//! in-memory stamps to durable evidence that a certification with
+//! the usual publish ordering (CRC pass -> fsyncs -> manifest/sidecar
+//! rename -> dir sync) already happened for exactly the bytes now on
+//! disk:
+//!
+//! - an applying partition manifest (same generation / schema pin /
+//!   layout / table identity the certify and verify walks require)
+//!   whose recorded column lengths match every live column file, or
+//! - when no manifest applies (a publish owns the live generation,
+//!   leaving the manifest superseded), a `.checksums` sidecar in the
+//!   live generation storage whose entries match every live column
+//!   file by length (a manifest must exist, so a never-certified
+//!   partition is not seeded), and
+//! - overlay pointers matching their evidence (manifest-recorded
+//!   pointer bytes + payload length/CRC, or self-consistent pointer
+//!   records for the sidecar case), a well-formed `.attrs`, and a
+//!   `.closed` flag matching the manifest.
+//!
+//! Compressed generations are not seeded (their recorded lengths
+//! describe the encoded container); they keep today's behaviour.
+//! Any check failure simply leaves the partition unseeded: the
+//! first checkpoint then treats it exactly as it does today.
+//!
+//! #449 boundary: seeding does not weaken verify-before-certify.
+//! Whatever the first checkpoint (re)certifies is still CRC-verified
+//! against its recorded prefix before any publish (`certify_partition`
+//! is untouched), and a seeded partition whose files change after
+//! seeding (replay appends, heal truncation, tier moves, publishes)
+//! re-dirties by stat diff and is verified then. The one damage
+//! class length/stat evidence cannot see — a same-length in-place
+//! byte change preserving every stamped component (shared-mmap
+//! write on tmpfs, #449's falsification case) — is the same class
+//! the intra-session scoped checkpoint already accepts for
+//! non-dirty partitions; it remains caught before the bytes are
+//! served by the recovery sidecar/strict-manifest CRC gate at
+//! partition open and before any retention/throttled floor advance
+//! by the whole-tree CRC gate (`sync_and_mark_refuses_mmap..._449`).
+
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+type Stamp = (u64, u64, u64, i64, u32, i64, u32);
+
+#[cfg(unix)]
+fn stamp_of(p: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec() as u32,
+        m.ctime(),
+        m.ctime_nsec() as u32,
+    ))
+}
+
+/// Upper bound on an overlay payload read back for seeding; larger
+/// payloads leave the partition unseeded (dirty at first checkpoint).
+#[cfg(unix)]
+const MAX_SEED_PAYLOAD: u64 = 64 * 1024 * 1024;
+
+#[cfg(unix)]
+fn payload_matches(path: &Path, len: u64, crc: u32) -> bool {
+    if len > MAX_SEED_PAYLOAD {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    bytes.len() as u64 == len && crate::partition::crc32c_fast(&bytes) == crc
+}
+
+/// The `.attrs` file must re-render byte-identically from its parsed
+/// flags (the same torn test `capture` applies in certify); absent
+/// is the canonical empty rendering and is fine.
+#[cfg(unix)]
+fn attrs_ok(part_root: &Path) -> bool {
+    match std::fs::read(part_root.join(".attrs")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(bytes) => {
+            let Some(sorted) = crate::attributes::read_attrs(part_root) else {
+                return false;
+            };
+            let grouped = crate::attributes::read_grouped(part_root).unwrap_or_default();
+            let cluster = crate::attributes::read_cluster(part_root);
+            crate::attributes::format_attrs_full(&sorted, &grouped, cluster.as_deref()).as_bytes()
+                == bytes.as_slice()
+        }
+    }
+}
+
+/// Live column files of a raw generation, in schema order (mirrors
+/// `capture`): variable-blob columns contribute offset+blob pairs.
+#[cfg(unix)]
+fn live_column_files(storage: &Path, schema: &[crate::types::ColumnDef]) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for def in schema {
+        if def.is_var_blob_storage() {
+            out.push((def.name.clone(), storage.join(&def.name)));
+            let blob = crate::types::var_blob_file_name(&def.name);
+            out.push((blob.clone(), storage.join(&blob)));
+        } else {
+            out.push((def.name.clone(), storage.join(&def.name)));
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn manifest_columns_match(
+    manifest: &crate::manifest::PartitionManifest,
+    live: &[(String, PathBuf)],
+) -> bool {
+    if manifest.columns.len() != live.len() {
+        return false;
+    }
+    live.iter().all(|(name, path)| {
+        manifest
+            .columns
+            .iter()
+            .find(|c| &c.name == name)
+            .is_some_and(|c| std::fs::metadata(path).is_ok_and(|m| m.len() == c.len))
+    })
+}
+
+#[cfg(unix)]
+fn sidecar_columns_match(storage: &Path, live: &[(String, PathBuf)]) -> bool {
+    let Ok(bytes) = std::fs::read(storage.join(crate::partition::CHECKSUMS_FILE)) else {
+        return false;
+    };
+    let Ok(entries) = crate::partition::parse_checksums(&bytes) else {
+        return false;
+    };
+    if entries.len() != live.len() {
+        return false;
+    }
+    live.iter().all(|(name, path)| {
+        entries
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .is_some_and(|(_, len, _)| std::fs::metadata(path).is_ok_and(|m| m.len() == *len))
+    })
+}
+
+/// Overlay evidence against an applying manifest: recorded pointer
+/// bytes must be exact, payloads must match their recorded pins, and
+/// a pointer the manifest does not record must be inert (superseded
+/// generation/layout — `capture_deleted`/`capture_updated` rule).
+#[cfg(unix)]
+fn overlays_match_manifest(
+    part_root: &Path,
+    manifest: &crate::manifest::PartitionManifest,
+    expected_gen: &str,
+    layout: &crate::partition::LayoutDesc,
+) -> bool {
+    // Deleted overlay.
+    match std::fs::read(part_root.join(crate::partition::DELETED_POINTER_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if manifest.deleted.is_some() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+        Ok(bytes) => match &manifest.deleted {
+            Some(rec) => {
+                if bytes != rec.pointer_bytes {
+                    return false;
+                }
+                if rec.payload_len > 0 {
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return false;
+                    };
+                    let Ok(ptr) = crate::partition::DeletedPointer::parse_line(text) else {
+                        return false;
+                    };
+                    if !payload_matches(
+                        &ptr.bitmap_path(part_root),
+                        rec.payload_len,
+                        rec.payload_crc,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            None => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return false;
+                };
+                let Ok(ptr) = crate::partition::DeletedPointer::parse_line(text) else {
+                    return false;
+                };
+                if ptr.gen_name == expected_gen && ptr.layout == *layout {
+                    return false;
+                }
+            }
+        },
+    }
+    // Updated overlay.
+    match std::fs::read(part_root.join(crate::partition::UPDATED_POINTER_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if manifest.updated.is_some() {
+                return false;
+            }
+        }
+        Err(_) => return false,
+        Ok(bytes) => match &manifest.updated {
+            Some(rec) => {
+                if bytes != rec.pointer_bytes {
+                    return false;
+                }
+                if rec.payload_len > 0 {
+                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return false;
+                    };
+                    let Ok(ptr) = crate::partition::UpdatedPointer::parse_line(text) else {
+                        return false;
+                    };
+                    if !payload_matches(
+                        &ptr.patch_path(part_root),
+                        rec.payload_len,
+                        rec.payload_crc,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            None => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    return false;
+                };
+                let Ok(ptr) = crate::partition::UpdatedPointer::parse_line(text) else {
+                    return false;
+                };
+                if ptr.gen_name == expected_gen && ptr.layout == *layout {
+                    return false;
+                }
+            }
+        },
+    }
+    true
+}
+
+/// Overlay evidence without an applying manifest (sidecar case):
+/// pointers are inert or self-consistent (payload matches the
+/// length/CRC the pointer itself records).
+#[cfg(unix)]
+fn overlays_self_consistent(
+    part_root: &Path,
+    expected_gen: &str,
+    layout: &crate::partition::LayoutDesc,
+) -> bool {
+    match std::fs::read(part_root.join(crate::partition::DELETED_POINTER_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+        Ok(bytes) => {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Ok(ptr) = crate::partition::DeletedPointer::parse_line(text) else {
+                return false;
+            };
+            if ptr.gen_name == expected_gen
+                && ptr.layout == *layout
+                && ptr.bitmap_len > 0
+                && !payload_matches(&ptr.bitmap_path(part_root), ptr.bitmap_len, ptr.crc32c)
+            {
+                return false;
+            }
+        }
+    }
+    match std::fs::read(part_root.join(crate::partition::UPDATED_POINTER_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+        Ok(bytes) => {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Ok(ptr) = crate::partition::UpdatedPointer::parse_line(text) else {
+                return false;
+            };
+            if ptr.gen_name == expected_gen
+                && ptr.layout == *layout
+                && !payload_matches(&ptr.patch_path(part_root), ptr.file_len, ptr.crc32c)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `part_root`'s on-disk evidence proves its current files
+/// are exactly the last certified bytes (see module docs). Any
+/// doubt -> unseeded.
+#[cfg(unix)]
+fn partition_evidence_ok(part_root: &Path, state: &crate::repl::ReplState) -> bool {
+    let Some(table) = part_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    let Some(date) = part_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|t| crate::types::Date::parse(t).ok())
+    else {
+        return false;
+    };
+    let Ok(schema_bytes) = std::fs::read(part_root.join(".schema")) else {
+        return false;
+    };
+    if schema_bytes.is_empty() {
+        return false;
+    }
+    let Ok(schema_text) = std::str::from_utf8(&schema_bytes) else {
+        return false;
+    };
+    let Ok(parsed) = crate::types::parse_schema_file_text(schema_text) else {
+        return false;
+    };
+    let schema_crc = crate::repl::log::crc32c(&schema_bytes);
+    let storage = crate::partition::resolve_storage_dir(part_root);
+    if !storage.is_dir() {
+        return false;
+    }
+    let generation: Option<String> = if storage != part_root {
+        let Some(name) = storage
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            return false;
+        };
+        if !crate::partition::is_generation_name(&name) {
+            return false;
+        }
+        Some(name)
+    } else {
+        None
+    };
+    // Compressed generations: recorded lengths describe the encoded
+    // container, not the raw files — never seed them.
+    if crate::compression::generation_is_compressed(&storage) {
+        return false;
+    }
+    let Ok(layout) = crate::partition::current_layout_desc(part_root) else {
+        return false;
+    };
+    if !attrs_ok(part_root) {
+        return false;
+    }
+    let expected_gen = generation
+        .clone()
+        .unwrap_or_else(|| crate::partition::LEGACY_GEN_NAME.to_string());
+    let live = live_column_files(&storage, &parsed.columns);
+    let manifest = crate::manifest::PartitionManifest::read_from(part_root)
+        .ok()
+        .flatten();
+    if let Some(m) = &manifest {
+        let identity_ok = match state.name_epoch(&table) {
+            Some((seq, id)) => m.table_id == id && m.name_epoch_seq == seq,
+            None => true,
+        };
+        let applies = m.table == table
+            && m.date == date
+            && m.generation == generation
+            && m.schema_version == parsed.version
+            && m.schema_crc == schema_crc
+            && m.layout == layout
+            && m.lineage.is_empty()
+            && identity_ok
+            && m.closed == part_root.join(".closed").exists();
+        if applies
+            && manifest_columns_match(m, &live)
+            && overlays_match_manifest(part_root, m, &expected_gen, &layout)
+        {
+            return true;
+        }
+    } else {
+        // No manifest at all: the first checkpoint publishes one.
+        return false;
+    }
+    // Sidecar evidence (publish-owned live generation; the manifest
+    // above exists but does not apply, e.g. superseded generation).
+    sidecar_columns_match(&storage, &live)
+        && overlays_self_consistent(part_root, &expected_gen, &layout)
+}
+
+#[cfg(unix)]
+fn stamp_partition_files(part_root: &Path, stamps: &mut crate::repl::state::CheckpointStamps) {
+    let mut stack = vec![part_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ty) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ty.is_dir() {
+                stack.push(path);
+            } else if ty.is_file() {
+                if let Some(s) = stamp_of(&path) {
+                    stamps.insert(path, s);
+                }
+            }
+        }
+    }
+}
+
+impl crate::Engine {
+    /// #495 round 2: seed checkpoint stamps at open from durable
+    /// per-partition evidence (see module docs). Best-effort by
+    /// construction: every failure mode leaves partitions unseeded,
+    /// which is exactly today's behaviour; this never fails the open.
+    #[cfg(unix)]
+    pub(crate) fn seed_checkpoint_stamps_at_open(&self, state: &crate::repl::ReplState) {
+        let Some(root) = self.root().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let mut roots = vec![root];
+        roots.extend(state.sync_roots_list());
+        let mut stamps: crate::repl::state::CheckpointStamps = Default::default();
+        let mut seeded: u64 = 0;
+        for r in &roots {
+            let Ok(date_dirs) = std::fs::read_dir(r) else {
+                continue;
+            };
+            for date_entry in date_dirs.flatten() {
+                if !date_entry.path().is_dir() {
+                    continue;
+                }
+                let Ok(table_dirs) = std::fs::read_dir(date_entry.path()) else {
+                    continue;
+                };
+                for table_entry in table_dirs.flatten() {
+                    let part = table_entry.path();
+                    if !part.is_dir() || !part.join(".schema").is_file() {
+                        continue;
+                    }
+                    if partition_evidence_ok(&part, state) {
+                        stamp_partition_files(&part, &mut stamps);
+                        seeded += 1;
+                    }
+                }
+            }
+        }
+        if seeded > 0 {
+            eprintln!(
+                "[repl] bootbound-495: seeded checkpoint stamps for {seeded} \
+                 certified partitions ({} files) from durable evidence; the \
+                 first checkpoint will only re-certify partitions changed \
+                 since their last certification",
+                stamps.len()
+            );
+            state.store_checkpoint_stamps(stamps);
+        }
+    }
+
+    /// Non-unix fallback: no seeding (the certify-all path already
+    /// re-verifies the whole tree there).
+    #[cfg(not(unix))]
+    pub(crate) fn seed_checkpoint_stamps_at_open(&self, _state: &crate::repl::ReplState) {}
+}
