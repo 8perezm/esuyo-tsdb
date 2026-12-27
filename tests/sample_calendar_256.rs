@@ -940,12 +940,14 @@ fn bucket_interval_const_column_param_agree_283() {
         examined += 4 * 3;
     }
 
-    // The verbose-only bucket functions: const == column == param.
-    // A separate table, so no chunk mixes a compact-spelling row
-    // (which xbar/bar/time_bucket refuse) into a verbose query.
+    // The other bucket functions: const == column == param, for the
+    // verbose spellings and (since #261) the compact spellings
+    // timestamp_floor accepts.
     e.execute("CREATE TABLE iv283v (ts TIMESTAMP, iv TEXT)")
         .expect("create iv283v");
-    for sp in ["1 hour", "1 day", "1 week", "2 weeks", "7 days"] {
+    for sp in [
+        "1 hour", "1 day", "1 week", "2 weeks", "7 days", "1h", "1w", "7d",
+    ] {
         for t in timestamps {
             e.execute(&format!("INSERT INTO iv283v VALUES ('{t}','{sp}')"))
                 .expect("insert iv283v verbose");
@@ -1016,11 +1018,21 @@ fn bucket_interval_const_column_param_agree_283() {
             .is_err(),
         "bad interval with live rows must error"
     );
-    assert!(
-        e.execute("SELECT xbar('1h', ts) FROM iv283 WHERE iv = '1h'")
-            .is_err(),
-        "xbar keeps refusing compact spellings"
+    // Issue #261: xbar now accepts the compact spellings exactly as
+    // timestamp_floor does (previously pinned as refused here).
+    let xbar_rs = rows(
+        &e,
+        "SELECT xbar('1h', ts) FROM iv283 WHERE iv = '1h' ORDER BY ts",
     );
+    let floor_rs = rows(
+        &e,
+        "SELECT timestamp_floor('1h', ts) FROM iv283 WHERE iv = '1h' ORDER BY ts",
+    );
+    assert_eq!(
+        xbar_rs, floor_rs,
+        "xbar('1h') must match timestamp_floor('1h')"
+    );
+    assert_eq!(xbar_rs.len(), 3, "{xbar_rs:?}");
     examined += 3;
     assert!(examined >= 100, "N={examined}");
 }
