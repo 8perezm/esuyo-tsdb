@@ -2492,14 +2492,22 @@ fn commit_delete_replicated(
     // they have no watermark and sync at apply as before.
     for s in staged {
         handle.flush_disk_date(s.date)?;
-        crate::partition::presync_live_partition(
-            &s.part_root,
-            handle.schema(),
-            &s.pointer.gen_name,
-            &s.pointer.layout,
-            s.pointer.snapshot_end,
-        )?;
     }
+    // Partitions side by side: the guard hold must not grow with one
+    // journal-commit wait per column file on a busy disk (#382).
+    crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect(),
+        |s: &StagedDelete| {
+            crate::partition::presync_live_partition(
+                &s.part_root,
+                handle.schema(),
+                &s.pointer.gen_name,
+                &s.pointer.layout,
+                s.pointer.snapshot_end,
+            )
+        },
+    )?;
     #[cfg(any(test, feature = "fault-inject"))]
     crate::partition::run_post_presync_hook();
     commit_delete_chunked(

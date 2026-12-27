@@ -83,6 +83,12 @@ pub fn set_sync_recording(on: bool) {
     SYNC_RECORDING.with(|c| c.set(on));
 }
 
+/// Whether the calling thread records synced files.
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn sync_recording() -> bool {
+    SYNC_RECORDING.with(|c| c.get())
+}
+
 /// Drain the calling thread's synced-file log (in sync order).
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn take_synced_files() -> Vec<PathBuf> {

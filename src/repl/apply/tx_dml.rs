@@ -706,59 +706,79 @@ impl crate::Engine {
         }
 
         // All checks passed: write bitmaps/pointers, then publish once.
-        let mut targets: Vec<(crate::types::Date, std::sync::Arc<DeletedState>)> =
-            Vec::with_capacity(plans.len());
-        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
-        for (date, part_root, pointer, bitmap_bytes, previous) in plans {
-            // F7 ordering: the pointer being published indexes
-            // snapshot_end column rows, so sync the live column
-            // files before any bitmap/pointer byte can become
-            // durable — a durable pointer must always imply
-            // durable columns (recovery hard-refuses a live
-            // pointer whose snapshot_end is past the recovered
-            // physical rows, rather than resurrecting deletions,
-            // so publishing out of order bricks the next boot).
-            // Flush first: buffered appends still in userspace are
-            // invisible to a path fsync.
-            handle.flush_disk_date(date)?;
-            // #382: the leader fsynced these columns under the
-            // delete guard before taking `repl_write_lock`; when its
-            // in-memory watermark still covers this apply only the
-            // fsyncs are skipped. The #388 verify-before-re-certify
-            // and the sidecar write run here, immediately before the
-            // pointer publishes, so bytes corrupted at any time
-            // before this point are refused. Followers and replay
-            // have no watermark and do the full sync.
-            crate::partition::sync_live_partition_presynced(
-                &part_root,
-                handle.schema(),
-                &pointer.gen_name,
-                &pointer.layout,
-                pointer.snapshot_end,
-            )?;
-            // #435 round 2: stage the bitmap (`.tmp` + fsync)
-            // outside the guard, then hold the writer guard only
-            // across rename -> pointer flip (see
-            // `gc_inert_overlay_artifacts`). Tier write guards are
-            // already held (tier -> ... -> writer_guard order).
-            if !bitmap_bytes.is_empty() {
-                crate::partition::stage_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
-            }
-            let _writer_entry = crate::partition::writer_guard_entry(&part_root);
-            let _writer_guard = _writer_entry.mutex.lock();
-            if !bitmap_bytes.is_empty() {
-                crate::partition::publish_staged_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
-            }
-            pointer.write_atomic(&part_root)?;
-            targets.push((
-                date,
-                std::sync::Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
-            ));
-            if let Some(prev) = previous {
-                if prev.txid != txid && prev.bitmap_len > 0 {
-                    superseded.push((part_root, prev.txid));
+        // Flush first (all dates): buffered appends still in userspace
+        // are invisible to the path fsyncs below.
+        for plan in &plans {
+            handle.flush_disk_date(plan.0)?;
+        }
+        // #382: partitions are independent and this runs under
+        // `repl_write_lock`, so their fsyncs run side by side.
+        type Published = (
+            (crate::types::Date, std::sync::Arc<DeletedState>),
+            Option<(std::path::PathBuf, u64)>,
+        );
+        let published: Vec<Published> = crate::partition::fan_out(
+            crate::partition::PARTITION_WIDTH,
+            plans,
+            |(date, part_root, pointer, bitmap_bytes, previous)| {
+                // F7 ordering: the pointer being published indexes
+                // snapshot_end column rows, so sync the live column
+                // files before any bitmap/pointer byte can become
+                // durable — a durable pointer must always imply
+                // durable columns (recovery hard-refuses a live
+                // pointer whose snapshot_end is past the recovered
+                // physical rows, rather than resurrecting deletions,
+                // so publishing out of order bricks the next boot).
+                // #382: the leader fsynced these columns under the
+                // delete guard before taking `repl_write_lock`; when
+                // its in-memory watermark still covers this apply only
+                // the fsyncs are skipped. The #388
+                // verify-before-re-certify and the sidecar write run
+                // here, immediately before the pointer publishes, so
+                // bytes corrupted at any time before this point are
+                // refused. Followers and replay have no watermark and
+                // do the full sync.
+                crate::partition::sync_live_partition_presynced(
+                    &part_root,
+                    handle.schema(),
+                    &pointer.gen_name,
+                    &pointer.layout,
+                    pointer.snapshot_end,
+                )?;
+                // #435 round 2: stage the bitmap (`.tmp` + fsync)
+                // outside the guard, then hold the writer guard only
+                // across rename -> pointer flip (see
+                // `gc_inert_overlay_artifacts`). Tier write guards are
+                // already held (tier -> ... -> writer_guard order).
+                if !bitmap_bytes.is_empty() {
+                    crate::partition::stage_deleted_bitmap(&part_root, txid, &bitmap_bytes)?;
                 }
-            }
+                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                let _writer_guard = _writer_entry.mutex.lock();
+                if !bitmap_bytes.is_empty() {
+                    crate::partition::publish_staged_deleted_bitmap(
+                        &part_root,
+                        txid,
+                        &bitmap_bytes,
+                    )?;
+                }
+                pointer.write_atomic(&part_root)?;
+                let target = (
+                    date,
+                    std::sync::Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
+                );
+                let superseded = previous
+                    .filter(|prev| prev.txid != txid && prev.bitmap_len > 0)
+                    .map(|prev| (part_root.clone(), prev.txid));
+                Ok((target, superseded))
+            },
+        )?;
+        let mut targets: Vec<(crate::types::Date, std::sync::Arc<DeletedState>)> =
+            Vec::with_capacity(published.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for (target, old) in published {
+            targets.push(target);
+            superseded.extend(old);
         }
         crate::sql::exec::delete_fault_checkpoint(
             crate::sql::exec::DELETE_FAULT_BEFORE_APPLY_PUBLISH,
@@ -997,68 +1017,86 @@ impl crate::Engine {
             plans.push((part.date, part_root, pointer, patches, previous));
         }
 
-        let mut targets: Vec<(crate::types::Date, Arc<UpdatedState>)> =
-            Vec::with_capacity(plans.len());
-        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
-        for (date, part_root, pointer, patches, previous) in plans {
-            // F7 ordering (see apply_delete_commit): flush writers
-            // (buffered appends live in userspace until flushed),
-            // then sync live columns before patch/pointer bytes
-            // become durable.
+        // F7 ordering (see apply_delete_commit): flush writers
+        // (buffered appends live in userspace until flushed) before
+        // the live columns are synced.
+        for plan in &plans {
+            let date = plan.0;
             handle.flush_disk_date(date).map_err(|e| {
                 crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
             })?;
-            // #382 (see apply_delete_commit): when the leader's
-            // pre-lock watermark covers this apply only the column
-            // fsyncs are skipped; the #388 verify and the sidecar
-            // write stay here, as on every node.
-            crate::partition::sync_live_partition_presynced(
-                &part_root,
-                handle.schema(),
-                &pointer.gen_name,
-                &pointer.layout,
-                pointer.snapshot_end,
-            )
-            .map_err(|e| {
-                crate::error::with_ctx(e, format!("sync_live_partition({})", part_root.display()))
-            })?;
-            // #435 round 2: stage outside the guard; guard covers
-            // only rename -> flip (see apply_delete_commit).
-            let bytes = encode_updated_patches(&patches);
-            crate::partition::stage_updated_patch_file(&part_root, txid, &bytes).map_err(|e| {
-                crate::error::with_ctx(
-                    e,
-                    format!(
-                        "write_updated_patch_file({})",
-                        part_root.join(updated_patch_file_name(txid)).display()
-                    ),
+        }
+        // #382: partitions side by side (see apply_delete_commit).
+        type Published = (
+            (crate::types::Date, Arc<UpdatedState>),
+            Option<(std::path::PathBuf, u64)>,
+        );
+        let published: Vec<Published> = crate::partition::fan_out(
+            crate::partition::PARTITION_WIDTH,
+            plans,
+            |(date, part_root, pointer, patches, previous)| {
+                // #382 (see apply_delete_commit): when the leader's
+                // pre-lock watermark covers this apply only the column
+                // fsyncs are skipped; the #388 verify and the sidecar
+                // write stay here, as on every node.
+                crate::partition::sync_live_partition_presynced(
+                    &part_root,
+                    handle.schema(),
+                    &pointer.gen_name,
+                    &pointer.layout,
+                    pointer.snapshot_end,
                 )
-            })?;
-            let _writer_entry = crate::partition::writer_guard_entry(&part_root);
-            let _writer_guard = _writer_entry.mutex.lock();
-            crate::partition::publish_staged_updated_patch_file(&part_root, txid, &bytes).map_err(
-                |e| {
+                .map_err(|e| {
                     crate::error::with_ctx(
                         e,
-                        format!(
-                            "write_updated_patch_file({})",
-                            part_root.join(updated_patch_file_name(txid)).display()
-                        ),
+                        format!("sync_live_partition({})", part_root.display()),
                     )
-                },
-            )?;
-            pointer.write_atomic(&part_root).map_err(|e| {
-                crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
-            })?;
-            targets.push((
-                date,
-                Arc::new(UpdatedState::from_validated(&pointer, patches)),
-            ));
-            if let Some(prev) = previous {
-                if prev.txid != txid {
-                    superseded.push((part_root, prev.txid));
-                }
-            }
+                })?;
+                // #435 round 2: stage outside the guard; guard covers
+                // only rename -> flip (see apply_delete_commit).
+                let bytes = encode_updated_patches(&patches);
+                crate::partition::stage_updated_patch_file(&part_root, txid, &bytes).map_err(
+                    |e| {
+                        crate::error::with_ctx(
+                            e,
+                            format!(
+                                "write_updated_patch_file({})",
+                                part_root.join(updated_patch_file_name(txid)).display()
+                            ),
+                        )
+                    },
+                )?;
+                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                let _writer_guard = _writer_entry.mutex.lock();
+                crate::partition::publish_staged_updated_patch_file(&part_root, txid, &bytes)
+                    .map_err(|e| {
+                        crate::error::with_ctx(
+                            e,
+                            format!(
+                                "write_updated_patch_file({})",
+                                part_root.join(updated_patch_file_name(txid)).display()
+                            ),
+                        )
+                    })?;
+                pointer.write_atomic(&part_root).map_err(|e| {
+                    crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
+                })?;
+                let target = (
+                    date,
+                    Arc::new(UpdatedState::from_validated(&pointer, patches)),
+                );
+                let superseded = previous
+                    .filter(|prev| prev.txid != txid)
+                    .map(|prev| (part_root.clone(), prev.txid));
+                Ok((target, superseded))
+            },
+        )?;
+        let mut targets: Vec<(crate::types::Date, Arc<UpdatedState>)> =
+            Vec::with_capacity(published.len());
+        let mut superseded: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        for (target, old) in published {
+            targets.push(target);
+            superseded.extend(old);
         }
         crate::sql::exec::update_fault_checkpoint(
             crate::sql::exec::UPDATE_FAULT_BEFORE_APPLY_PUBLISH,
@@ -1458,40 +1496,52 @@ impl crate::Engine {
                 }
             }
 
+            // #382: this table's partitions side by side.
+            let published = crate::partition::fan_out(
+                crate::partition::PARTITION_WIDTH,
+                plan.deletes,
+                |d: DelPlan| {
+                    let DelPlan {
+                        date,
+                        part_root,
+                        pointer,
+                        bitmap_bytes,
+                        previous,
+                    } = d;
+                    // #435 round 2: stage outside the guard; guard
+                    // covers only rename -> flip (see apply_delete_commit).
+                    if !bitmap_bytes.is_empty() {
+                        crate::partition::stage_deleted_bitmap(
+                            &part_root,
+                            commit.txid,
+                            &bitmap_bytes,
+                        )?;
+                    }
+                    let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                    let _writer_guard = _writer_entry.mutex.lock();
+                    if !bitmap_bytes.is_empty() {
+                        crate::partition::publish_staged_deleted_bitmap(
+                            &part_root,
+                            commit.txid,
+                            &bitmap_bytes,
+                        )?;
+                    }
+                    pointer.write_atomic(&part_root)?;
+                    let target = (
+                        date,
+                        Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
+                    );
+                    let superseded = previous
+                        .filter(|prev| prev.txid != commit.txid && prev.bitmap_len > 0)
+                        .map(|prev| (part_root.clone(), prev.txid));
+                    Ok((target, superseded))
+                },
+            )?;
             let mut deleted_targets: Vec<(Date, Arc<DeletedState>)> = Vec::new();
             let mut superseded_del: Vec<(std::path::PathBuf, u64)> = Vec::new();
-            for d in plan.deletes {
-                let DelPlan {
-                    date,
-                    part_root,
-                    pointer,
-                    bitmap_bytes,
-                    previous,
-                } = d;
-                // #435 round 2: stage outside the guard; guard
-                // covers only rename -> flip (see apply_delete_commit).
-                if !bitmap_bytes.is_empty() {
-                    crate::partition::stage_deleted_bitmap(&part_root, commit.txid, &bitmap_bytes)?;
-                }
-                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
-                let _writer_guard = _writer_entry.mutex.lock();
-                if !bitmap_bytes.is_empty() {
-                    crate::partition::publish_staged_deleted_bitmap(
-                        &part_root,
-                        commit.txid,
-                        &bitmap_bytes,
-                    )?;
-                }
-                pointer.write_atomic(&part_root)?;
-                deleted_targets.push((
-                    date,
-                    Arc::new(DeletedState::from_validated(&pointer, bitmap_bytes)),
-                ));
-                if let Some(prev) = previous {
-                    if prev.txid != commit.txid && prev.bitmap_len > 0 {
-                        superseded_del.push((part_root, prev.txid));
-                    }
-                }
+            for (target, old) in published {
+                deleted_targets.push(target);
+                superseded_del.extend(old);
             }
 
             // F7 ordering (slowcpu1): symbols interned while planning
@@ -1507,37 +1557,44 @@ impl crate::Engine {
             if !plan.updates.is_empty() {
                 self.flush_replayed_symbols()?;
             }
+            let published = crate::partition::fan_out(
+                crate::partition::PARTITION_WIDTH,
+                plan.updates,
+                |u: UpdPlan| {
+                    let UpdPlan {
+                        date,
+                        part_root,
+                        pointer,
+                        patches,
+                        previous,
+                    } = u;
+                    // #435 round 2: stage outside the guard; guard
+                    // covers only rename -> flip (see apply_delete_commit).
+                    let bytes = encode_updated_patches(&patches);
+                    crate::partition::stage_updated_patch_file(&part_root, commit.txid, &bytes)?;
+                    let _writer_entry = crate::partition::writer_guard_entry(&part_root);
+                    let _writer_guard = _writer_entry.mutex.lock();
+                    crate::partition::publish_staged_updated_patch_file(
+                        &part_root,
+                        commit.txid,
+                        &bytes,
+                    )?;
+                    pointer.write_atomic(&part_root)?;
+                    let target = (
+                        date,
+                        Arc::new(UpdatedState::from_validated(&pointer, patches)),
+                    );
+                    let superseded = previous
+                        .filter(|prev| prev.txid != commit.txid)
+                        .map(|prev| (part_root.clone(), prev.txid));
+                    Ok((target, superseded))
+                },
+            )?;
             let mut updated_targets: Vec<(Date, Arc<UpdatedState>)> = Vec::new();
             let mut superseded_upd: Vec<(std::path::PathBuf, u64)> = Vec::new();
-            for u in plan.updates {
-                let UpdPlan {
-                    date,
-                    part_root,
-                    pointer,
-                    patches,
-                    previous,
-                } = u;
-                // #435 round 2: stage outside the guard; guard
-                // covers only rename -> flip (see apply_delete_commit).
-                let bytes = encode_updated_patches(&patches);
-                crate::partition::stage_updated_patch_file(&part_root, commit.txid, &bytes)?;
-                let _writer_entry = crate::partition::writer_guard_entry(&part_root);
-                let _writer_guard = _writer_entry.mutex.lock();
-                crate::partition::publish_staged_updated_patch_file(
-                    &part_root,
-                    commit.txid,
-                    &bytes,
-                )?;
-                pointer.write_atomic(&part_root)?;
-                updated_targets.push((
-                    date,
-                    Arc::new(UpdatedState::from_validated(&pointer, patches)),
-                ));
-                if let Some(prev) = previous {
-                    if prev.txid != commit.txid {
-                        superseded_upd.push((part_root, prev.txid));
-                    }
-                }
+            for (target, old) in published {
+                updated_targets.push(target);
+                superseded_upd.extend(old);
             }
 
             plan.handle.publish_tx_dml_batch_at(

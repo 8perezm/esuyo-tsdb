@@ -3526,3 +3526,52 @@ fn composite_and_secondary_upsert_rollback_disk() {
     );
     eprintln!("composite_and_secondary_upsert_rollback_disk N=2");
 }
+
+/// #382: COMMIT publishes through its own apply arm, under
+/// `repl_write_lock`, with two directory syncs per partition. Serially
+/// that is 24 slow syncs here; side by side it is about 2.
+#[cfg(feature = "server")]
+#[test]
+fn multi_partition_commit_does_not_sync_serially_382() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = crate::ReplConfig {
+        node_id: "leader".to_string(),
+        initial_role: Some(crate::repl::state::Role::Leader),
+        ack_mode: crate::AckMode::Local,
+        ..Default::default()
+    };
+    let state = crate::ReplState::new(dir.path().to_path_buf(), config).expect("state");
+    let options = crate::EngineOptions {
+        replication: Some(state),
+        ..Default::default()
+    };
+    let engine = crate::Engine::open_with_options(dir.path(), options).expect("engine");
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, px LONG)")
+        .expect("create");
+    let rows: Vec<String> = (1..=6)
+        .flat_map(|d| (0..10).map(move |i| format!("('2026-12-0{d} 10:00:0{i}', {i})")))
+        .collect();
+    engine
+        .execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+        .expect("seed");
+    let sid = 382;
+    engine.explicit_tx_begin(sid);
+    engine
+        .execute_in_session("DELETE FROM t WHERE px = 3", sid)
+        .expect("delete");
+    engine
+        .execute_in_session("UPDATE t SET px = 100 WHERE px = 4", sid)
+        .expect("update");
+    crate::set_slow_fsync_ms(200);
+    let started = std::time::Instant::now();
+    let committed = engine.explicit_tx_commit(sid, None);
+    let elapsed = started.elapsed();
+    crate::set_slow_fsync_ms(0);
+    committed.expect("commit");
+    assert!(
+        elapsed < std::time::Duration::from_millis(2500),
+        "COMMIT {elapsed:?}"
+    );
+    assert_eq!(count(&engine, "t"), 54);
+}

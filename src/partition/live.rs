@@ -619,17 +619,21 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     sync_live_delay_hook();
     let storage = resolve_storage_dir(partition_root);
     if storage.is_dir() {
-        for def in schema {
-            let path = storage.join(&def.name);
-            if path.exists() {
-                let f = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)
-                    .map_err(|e| crate::error::io_path(e, &path))?;
-                f.sync_all().map_err(|e| crate::error::io_path(e, &path))?;
-            }
-        }
+        let columns = schema
+            .iter()
+            .map(|def| storage.join(&def.name))
+            .filter(|path| path.exists())
+            .collect();
+        super::fanout::fan_out(super::fanout::COLUMN_WIDTH, columns, |path: PathBuf| {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|e| crate::error::io_path(e, &path))?;
+            #[cfg(any(test, feature = "fault-inject"))]
+            super::store::slow_fsync_hook();
+            f.sync_all().map_err(|e| crate::error::io_path(e, &path))
+        })?;
     }
     // F5 (durability audit): strict — this sync is the deferred
     // commit completion for standalone COPY; the renames it covers
@@ -735,9 +739,11 @@ pub(crate) fn presync_live_partition(
     };
     #[cfg(any(test, feature = "fault-inject"))]
     sync_live_delay_hook();
-    for (f, path) in &files {
-        f.sync_all().map_err(|e| crate::error::io_path(e, path))?;
-    }
+    super::fanout::fan_out(super::fanout::COLUMN_WIDTH, files, |(f, path)| {
+        #[cfg(any(test, feature = "fault-inject"))]
+        super::store::slow_fsync_hook();
+        f.sync_all().map_err(|e| crate::error::io_path(e, &path))
+    })?;
     for dir in [storage.as_path(), partition_root] {
         if let Err(e) = sync_dir(dir) {
             // Removed by a publish or tier MOVE since the sample:

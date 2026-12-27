@@ -1766,6 +1766,11 @@ impl ReplState {
             let mut g = self.lock_inner();
             if seq > g.applied_seq {
                 g.applied_seq = seq;
+                // The manual-WAL server (standalone included) applies
+                // through here, never through `note_write`: without
+                // this the watchdog reports the process uptime as
+                // "no apply progress" (#382).
+                crate::rt_watchdog::note_progress();
             }
         }
         self.applied_mirror
@@ -1781,6 +1786,7 @@ impl ReplState {
             let mut g = self.lock_inner();
             if seq > g.applied_seq {
                 g.applied_seq = seq;
+                crate::rt_watchdog::note_progress();
             }
             if seq > g.last_write_seq {
                 g.last_write_seq = seq;

@@ -2358,14 +2358,21 @@ fn commit_update_replicated(
     // its column sync when the watermark covers it.
     for s in staged {
         handle.flush_disk_date(s.date)?;
-        crate::partition::presync_live_partition(
-            &s.part_root,
-            schema,
-            &s.gen_name,
-            &s.layout,
-            s.snapshot_end as u64,
-        )?;
     }
+    // Partitions side by side (see commit_delete_replicated, #382).
+    crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect(),
+        |s: &StagedUpdate| {
+            crate::partition::presync_live_partition(
+                &s.part_root,
+                schema,
+                &s.gen_name,
+                &s.layout,
+                s.snapshot_end as u64,
+            )
+        },
+    )?;
     #[cfg(any(test, feature = "fault-inject"))]
     crate::partition::run_post_presync_hook();
     #[cfg(feature = "server")]

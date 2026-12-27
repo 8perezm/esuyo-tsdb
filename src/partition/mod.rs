@@ -46,10 +46,13 @@ thread_local! {
 thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SYNC_LIVE_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SLOW_FSYNC_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static POST_PRESYNC_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 mod audit;
+mod fanout;
+pub(crate) use self::fanout::{fan_out, PARTITION_WIDTH};
 mod integrity;
 mod journal;
 mod live;
@@ -328,6 +331,8 @@ pub use self::store::set_overlay_gc_pause_hook;
 pub use self::store::set_overlay_load_pause_hook;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_post_presync_hook;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::store::set_slow_fsync_ms;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_staging_sync_fault;
 #[cfg(any(test, feature = "fault-inject"))]

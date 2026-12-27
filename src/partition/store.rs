@@ -116,6 +116,64 @@ pub(super) fn sync_live_delay_hook() {
     }
 }
 
+/// Make every live-column fsync and strict directory sync on the
+/// calling thread (and on the fan-out threads it starts) take at
+/// least `ms` longer: a saturated device, where each journal commit
+/// is slow but concurrent ones share it (#382).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_slow_fsync_ms(ms: u64) {
+    SLOW_FSYNC_MS.with(|c| c.set(ms));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(super) fn slow_fsync_hook() {
+    let ms = SLOW_FSYNC_MS.with(|c| c.get());
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// The calling thread's sync fault injection, carried onto fan-out
+/// threads so an armed fault still fires there.
+#[cfg(any(test, feature = "fault-inject"))]
+pub(super) struct SyncFaults {
+    dir_fault: bool,
+    staging_fault: bool,
+    dir_fail_at: Option<u64>,
+    dir_calls: u64,
+    deferred_fault: bool,
+    live_delay_ms: u64,
+    slow_fsync_ms: u64,
+    recording: bool,
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+impl SyncFaults {
+    pub(super) fn capture() -> Self {
+        SyncFaults {
+            dir_fault: SYNC_DIR_FAULT.with(|c| c.get()),
+            staging_fault: STAGING_SYNC_FAULT.with(|c| c.get()),
+            dir_fail_at: SYNC_DIR_FAIL_AT.with(|c| c.get()),
+            dir_calls: SYNC_DIR_CALLS.with(|c| c.get()),
+            deferred_fault: DEFERRED_SYNC_FAULT.with(|c| c.get()),
+            live_delay_ms: SYNC_LIVE_DELAY_MS.with(|c| c.get()),
+            slow_fsync_ms: SLOW_FSYNC_MS.with(|c| c.get()),
+            recording: crate::table::sync_recording(),
+        }
+    }
+
+    pub(super) fn install(&self) {
+        SYNC_DIR_FAULT.with(|c| c.set(self.dir_fault));
+        STAGING_SYNC_FAULT.with(|c| c.set(self.staging_fault));
+        SYNC_DIR_FAIL_AT.with(|c| c.set(self.dir_fail_at));
+        SYNC_DIR_CALLS.with(|c| c.set(self.dir_calls));
+        DEFERRED_SYNC_FAULT.with(|c| c.set(self.deferred_fault));
+        SYNC_LIVE_DELAY_MS.with(|c| c.set(self.live_delay_ms));
+        SLOW_FSYNC_MS.with(|c| c.set(self.slow_fsync_ms));
+        crate::table::set_sync_recording(self.recording);
+    }
+}
+
 /// Arm/disarm a failure of ONLY the deferred live-partition sync
 /// (`sync_live_partition`, the standalone COPY commit completion)
 /// on the calling thread — simulates EIO at exactly that commit
@@ -151,6 +209,7 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
                 "injected directory sync failure",
             )));
         }
+        slow_fsync_hook();
     }
     #[cfg(unix)]
     {
