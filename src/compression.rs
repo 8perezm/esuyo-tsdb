@@ -692,14 +692,16 @@ pub(crate) fn compress_partition_dir_gated(
         // so snapshot pinning cannot interleave with the flip. Encoding
         // above ran lock-free.
         let _publish_guard = opts.publish_lock.as_ref().map(|lock| lock.lock());
-        // #483/#484: the compress flip must respect the same
-        // `seal_publish_guard` the seal/vacuum flips take (lock
-        // order commit -> seal_publish -> publish_gate -> writers,
-        // matching `bg_seal::publish`). Without it a compress flip
-        // could become durable while the publish barrier's
-        // certification persist was still in flight, leaving a
-        // baked generation beside floors below the baked records.
-        let _seal_pub = crate::cluster::seal_publish_guard();
+        // #483/#484 round 5: no `seal_publish_guard` here. Round 4
+        // took it to order the flip against the apply-time barrier
+        // checkpoint's certification persist; that barrier no longer
+        // exists (the publish worker certifies floors durable before
+        // its build, long before this flip). The remaining guards
+        // (commit/publish lock, publish gate, writer guard) already
+        // serialize this flip against same-table publishes and
+        // snapshot pinning, and dropping the extra lock edge removes
+        // one edge from the lock graph implicated in the B3 apply
+        // stall (see report).
         // #480: the commit lock does NOT exclude snapshot pinning —
         // acquisition holds the catalog publish gate read-shared while
         // it resolves CURRENT and pins mmaps. Take the gate write hold

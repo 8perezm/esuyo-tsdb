@@ -3049,16 +3049,16 @@ fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
         .expect("checkpoint completes");
 }
 
-/// #483/#484 predicate: the publish barrier must fire for a plain
-/// seal of an unsealed partition (it permutes rows even with no
-/// overlays — pre-fix the overlay-only predicate returned false),
-/// for a vacuum whose fence claims clean while the live snapshot
-/// shows a tombstone overlay (pre-fix trusted the fence alone),
-/// and must NOT fire for a re-seal of an already sealed-clean,
-/// overlay-free partition (no rewrite risk; plain publishes stay
-/// off the synchronous path).
+/// #483/#484 round 5: the worker-side certification predicates
+/// (the live successors of the deleted apply-time `publish_barrier`):
+/// `seal_rewrite_risk` must fire for a plain seal of an unsealed
+/// partition (it permutes rows even with no overlays — pre-fix the
+/// overlay-only predicate returned false), `overlay_publish_risk`
+/// must fire over a live tombstone overlay, and `seal_rewrite_risk`
+/// must NOT fire for a re-seal of an already sealed-clean,
+/// overlay-free partition (no rewrite risk; no certification owed).
 #[test]
-fn publish_barrier_predicate_483() {
+fn publish_risk_predicates_483() {
     let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
     let dir = tempfile::tempdir().expect("tempdir");
     let state = ReplState::new(
@@ -3096,43 +3096,26 @@ fn publish_barrier_predicate_483() {
              ('2026-12-11 10:02:00','BBB',2.0)",
         )
         .expect("insert interleaved");
-    let seal = RecordKind::SealPartition {
-        table: "t".to_string(),
-        date,
-        target_rows: Some(3),
-        expected_epoch: None,
-    };
+    let handle = engine.lookup_table("t").expect("table t");
     assert!(
-        engine.publish_barrier(&seal),
-        "plain seal of an unsealed partition must take the barrier (permutation risk)"
+        seal_rewrite_risk(&handle, date),
+        "plain seal of an unsealed partition must certify (permutation risk)"
     );
-    // Vacuum with a clean fence over a live tombstone overlay.
+    // A live tombstone overlay after DELETE.
     engine
         .execute("DELETE FROM t WHERE px = 1.0")
         .expect("delete creates tombstone overlay");
-    let vacuum_clean_fence = RecordKind::VacuumPartition {
-        table: "t".to_string(),
-        date,
-        source_desc: crate::partition::LayoutDesc::default(),
-        deleted_txid: None,
-        deleted_count: 0,
-        updated_txid: None,
-        deleted_crc32c: 0,
-        updated_crc32c: 0,
-        post_body_rows: 0,
-        post_parted_crc: 0,
-    };
     assert!(
-        engine.publish_barrier(&vacuum_clean_fence),
-        "vacuum over a live overlay must take the barrier even when its fence is clean"
+        overlay_publish_risk(&handle, date),
+        "publish over a live overlay must certify"
     );
     // Seal it clean; a re-seal then rewrites the same row order.
     engine
         .execute("SEAL TABLE t FOR DATE '2026-12-11'")
         .expect("seal (vacuum-filters the tombstone)");
     assert!(
-        !engine.publish_barrier(&seal),
-        "re-seal of a sealed-clean overlay-free partition needs no barrier"
+        !seal_rewrite_risk(&handle, date),
+        "re-seal of a sealed-clean overlay-free partition needs no certification"
     );
 }
 

@@ -620,14 +620,22 @@ pub(crate) fn forget_slot(part_root: &Path, date: Date) {
 /// mirroring the auto-seal-hold requeue below: the done signal
 /// stays pending (waiters keep waiting, clamp held) and the
 /// worker thread stays free meanwhile.
-fn requeue_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
+fn requeue_job(
+    job: &mut Job,
+    tx: &std::sync::mpsc::Sender<Job>,
+    err: &(std::io::ErrorKind, String),
+) {
     let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
     stats_add(|s| s.retries += 1);
+    // #483/#484 round 5: carry the failure text — a requeue with no
+    // cause on a healthy node (review B1) was undiagnosable from logs.
     eprintln!(
-        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
+        "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4): {:?}: {}",
         job.root.display(),
         job.date,
-        job.attempts
+        job.attempts,
+        err.0,
+        err.1
     );
     let again = Job {
         handle: Arc::clone(&job.handle),
@@ -689,7 +697,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                     return;
                 }
                 if record_job_requeues(job) {
-                    requeue_job(job, tx);
+                    requeue_job(job, tx, &err);
                     return;
                 }
                 fail(job, err);
@@ -808,7 +816,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                             continue;
                         }
                         if record_job_requeues(job) && !hit {
-                            requeue_job(job, tx);
+                            requeue_job(job, tx, &err_tuple(e));
                             return;
                         }
                     }
@@ -833,7 +841,7 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                         fail(job, err_tuple(&e));
                         return;
                     }
-                    requeue_job(job, tx);
+                    requeue_job(job, tx, &err_tuple(&e));
                     return;
                 }
                 fail(job, err_tuple(&e));
