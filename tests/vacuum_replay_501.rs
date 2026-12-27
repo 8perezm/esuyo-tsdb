@@ -368,3 +368,213 @@ fn replica_vacuum_superseded_by_seal_replay_is_verified_skip_501() {
     assert_eq!(snapshot(&replica), expected);
     eprintln!("replica_vacuum_superseded_by_seal_replay_is_verified_skip_501 cases examined: N=1");
 }
+
+/// Round 2 (review probe E): post-vacuum INSERT/DELETE/UPDATE
+/// successors, then SEAL whose fence (`target_rows`) still contains
+/// pending tombstones. The seal build publishes
+/// `body_rows = target_rows - deleted_below(target_rows)`
+/// (152 - 11 = 141 here), so pinning the seal step on raw
+/// `target_rows == body_rows` refuses boot. Expected: skip.
+fn sealed_then_vacuumed_200(root: &std::path::Path, node: &str) -> (Arc<Engine>, Arc<ReplState>) {
+    let (engine, state) = repl_engine(root, Role::Leader, node);
+    engine
+        .execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)")
+        .expect("create");
+    let mut values = String::new();
+    for i in 0..200 {
+        if i > 0 {
+            values.push_str(", ");
+        }
+        values.push_str(&format!(
+            "('2026-12-11 10:{:02}:{:02}', 'S{}', {})",
+            (i / 60) % 60,
+            i % 60,
+            i % 4,
+            i
+        ));
+    }
+    engine
+        .execute(&format!("INSERT INTO trades VALUES {values}"))
+        .expect("insert 200");
+    engine
+        .execute(&format!("SEAL TABLE trades FOR DATE '{DATE}'"))
+        .expect("seal epoch 1");
+    wait_epoch(root, 1, "first seal");
+    engine
+        .execute("DELETE FROM trades WHERE px < 50")
+        .expect("delete 50 before vacuum");
+    engine
+        .execute(&format!("VACUUM TABLE trades FOR DATE '{DATE}'"))
+        .expect("vacuum epoch 2");
+    wait_epoch(root, 2, "vacuum publish");
+    wait_no_overlay(root, "vacuum publish");
+    (engine, state)
+}
+
+fn count_where(engine: &Engine, pred: &str) -> u64 {
+    match engine
+        .execute(&format!("SELECT COUNT(*) FROM trades WHERE {pred}"))
+        .expect("count query")
+    {
+        QueryResult::Rows(rs) => rs
+            .to_text_rows()
+            .first()
+            .and_then(|r| r.first())
+            .and_then(|c| c.as_deref())
+            .expect("count cell")
+            .parse()
+            .expect("count parse"),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+#[test]
+fn post_vacuum_pending_delete_seal_replay_is_verified_skip_501() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path();
+    let (engine, state) = sealed_then_vacuumed_200(root, "probe-e-501");
+    let vac = vacuum_record(&state);
+
+    // Post-vacuum successors on the same partition, then SEAL with
+    // 11 pending tombstones below the fence: target 152, body 141.
+    engine
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'S1', 9999), \
+             ('2026-12-11 11:00:01', 'S2', 9998)",
+        )
+        .expect("post-vacuum insert 2");
+    engine
+        .execute("DELETE FROM trades WHERE px = 9999")
+        .expect("post-vacuum delete of appended row");
+    engine
+        .execute("UPDATE trades SET px = px + 500 WHERE px = 9998")
+        .expect("post-vacuum update");
+    engine
+        .execute("DELETE FROM trades WHERE px >= 100 AND px < 110")
+        .expect("post-vacuum delete 10 survivors");
+    engine
+        .execute(&format!("SEAL TABLE trades FOR DATE '{DATE}'"))
+        .expect("seal with pending deletes");
+    wait_epoch(root, 3, "seal publish");
+    assert_eq!(
+        count_where(&engine, "px >= 100 AND px < 110"),
+        0,
+        "deletes baked by seal"
+    );
+    assert_eq!(
+        count_where(&engine, "px = 10498"),
+        1,
+        "post-vacuum update baked by seal"
+    );
+    assert_eq!(
+        count_where(&engine, "px = 9999"),
+        0,
+        "appended-then-deleted row gone"
+    );
+    let expected = snapshot(&engine);
+    assert_eq!(
+        expected.len(),
+        141,
+        "150 survivors + 2 appended - 11 tombstoned below fence"
+    );
+    eprintln!("layout-after-pending-delete-seal={:?}", layout_text(root));
+
+    engine
+        .apply_log_record(&vac)
+        .expect("vacuum replay superseded by pending-delete seal must skip");
+    assert_eq!(
+        snapshot(&engine),
+        expected,
+        "skip must not resurrect deleted rows"
+    );
+    eprintln!("post_vacuum_pending_delete_seal_replay_is_verified_skip_501 cases examined: N=1");
+}
+
+/// Round 2: chain VACUUM -> SEAL (pending deletes) -> DELETE ->
+/// second VACUUM. Replaying the first vacuum must skip; the
+/// second vacuum's source pin must match the seal's derived
+/// published body_rows (141), not the seal fence (152).
+#[test]
+fn vacuum_seal_pending_delete_second_vacuum_replay_skips_501() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path();
+    let (engine, state) = sealed_then_vacuumed_200(root, "probe-e2-501");
+    let vac = vacuum_record(&state);
+
+    engine
+        .execute(
+            "INSERT INTO trades VALUES ('2026-12-11 11:00:00', 'S1', 9999), \
+             ('2026-12-11 11:00:01', 'S2', 9998)",
+        )
+        .expect("post-vacuum insert 2");
+    engine
+        .execute("DELETE FROM trades WHERE px >= 100 AND px < 110")
+        .expect("post-vacuum delete 10 survivors");
+    engine
+        .execute(&format!("SEAL TABLE trades FOR DATE '{DATE}'"))
+        .expect("seal with pending deletes");
+    wait_epoch(root, 3, "seal publish");
+    // body now 142 (152 physical - 10 tombstoned; 9999 row survives).
+    engine
+        .execute("DELETE FROM trades WHERE px >= 120 AND px < 125")
+        .expect("delete 5 after seal");
+    engine
+        .execute(&format!("VACUUM TABLE trades FOR DATE '{DATE}'"))
+        .expect("second vacuum");
+    wait_epoch(root, 4, "second vacuum publish");
+    wait_no_overlay(root, "second vacuum publish");
+    let expected = snapshot(&engine);
+    assert_eq!(
+        expected.len(),
+        137,
+        "142 sealed survivors - 5 deleted by second vacuum"
+    );
+    assert_eq!(count_where(&engine, "px >= 120 AND px < 125"), 0);
+
+    engine
+        .apply_log_record(&vac)
+        .expect("first vacuum replay superseded by seal+vacuum chain must skip");
+    assert_eq!(snapshot(&engine), expected);
+    eprintln!("vacuum_seal_pending_delete_second_vacuum_replay_skips_501 cases examined: N=1");
+}
+
+/// Round 2: chain VACUUM -> SEAL (pending deletes) -> CLOSE ->
+/// COMPRESS. Replaying the vacuum must skip (compress re-anchors
+/// after the close; its source pin matches the seal's derived body).
+#[test]
+fn vacuum_seal_pending_delete_compress_replay_skips_501() {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path();
+    let (engine, state) = sealed_then_vacuumed_200(root, "probe-e3-501");
+    let vac = vacuum_record(&state);
+
+    engine
+        .execute("DELETE FROM trades WHERE px >= 100 AND px < 110")
+        .expect("post-vacuum delete 10");
+    engine
+        .execute(&format!("SEAL TABLE trades FOR DATE '{DATE}'"))
+        .expect("seal with pending deletes");
+    wait_epoch(root, 3, "seal publish");
+    engine
+        .close_partition("trades", Date::new(2026, 12, 11).expect("date"))
+        .expect("close");
+    engine
+        .execute(&format!("COMPRESS TABLE trades FOR DATE '{DATE}'"))
+        .expect("compress");
+    // Close on the already-sealed partition does not bump the epoch;
+    // compress publishes epoch 4 (expectation corrected after the
+    // first run showed `v2 4 140 …` — harness reason, not product).
+    wait_epoch(root, 4, "compress publish");
+    let expected = snapshot(&engine);
+    assert_eq!(
+        expected.len(),
+        140,
+        "150 survivors - 10 deleted below seal fence"
+    );
+
+    engine
+        .apply_log_record(&vac)
+        .expect("vacuum replay superseded by seal+close+compress chain must skip");
+    assert_eq!(snapshot(&engine), expected);
+    eprintln!("vacuum_seal_pending_delete_compress_replay_skips_501 cases examined: N=1");
+}

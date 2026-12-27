@@ -1289,6 +1289,60 @@ pub(super) enum VacuumChainFinal {
     Compress(u64),
 }
 
+/// Tombstoned rows below `end` in a successor bitmap (round 2,
+/// #501 probe E): whole mode (empty bitmap) counts
+/// `min(end, snapshot_end)`; bitmap mode popcounts the prefix
+/// bits. `None` when the bitmap is shorter than the prefix —
+/// fail closed, never a guessed count.
+fn bitmap_deleted_below(bitmap: &[u8], snapshot_end: u64, end: u64) -> Option<u64> {
+    let upto = end.min(snapshot_end);
+    if bitmap.is_empty() {
+        return Some(upto);
+    }
+    let full_bytes = (upto / 8) as usize;
+    let need = upto.div_ceil(8) as usize;
+    if bitmap.len() < need {
+        return None;
+    }
+    let mut count: u64 = bitmap[..full_bytes]
+        .iter()
+        .map(|b| b.count_ones() as u64)
+        .sum();
+    let rem = (upto % 8) as u32;
+    if rem != 0 {
+        count += (bitmap[full_bytes] & ((1u8 << rem) - 1)).count_ones() as u64;
+    }
+    Some(count)
+}
+
+/// Whether a successor bitmap's popcount agrees with its recorded
+/// `deleted_count` (whole mode: every row below `snapshot_end`).
+fn delete_successor_ok(bitmap: &[u8], snapshot_end: u64, deleted_count: u64) -> bool {
+    if bitmap.is_empty() {
+        deleted_count == snapshot_end
+    } else {
+        bitmap_deleted_below(bitmap, snapshot_end, snapshot_end) == Some(deleted_count)
+    }
+}
+
+/// Live tombstone state inside one chain window (between two
+/// publishes): the latest successor bitmap for the partition.
+/// A seal fence's published `body_rows` is
+/// `target_rows - deleted_below(target_rows)` over exactly this
+/// state (round 2, #501 probe E) — `target_rows` alone is the
+/// fence, not the published row count.
+struct PendingDelete {
+    snapshot_end: u64,
+    bitmap: Vec<u8>,
+}
+
+/// Staged chunked-delete bitmap assembly inside one window
+/// (pre-sized to the Begin meta's `bitmap_len`; the marker's
+/// meta carries the authoritative counts and is re-verified).
+struct ChunkedDelete {
+    bytes: Vec<u8>,
+}
+
 /// Epoch-chain state for [`wal_vacuum_chain_explains`] (#501).
 struct VacuumChainState {
     known_epoch: Option<u64>,
@@ -1299,6 +1353,8 @@ struct VacuumChainState {
     final_ok: bool,
     final_kind: Option<VacuumChainFinal>,
     bad: bool,
+    pending_delete: Option<PendingDelete>,
+    chunked: HashMap<u64, ChunkedDelete>,
 }
 
 impl VacuumChainState {
@@ -1313,6 +1369,50 @@ impl VacuumChainState {
         self.steps += 1;
         self.final_ok = false;
         self.final_kind = None;
+        self.pending_delete = None;
+        self.chunked.clear();
+    }
+
+    /// A publish landed: tombstones it baked are gone from the
+    /// live generation, so the pending-delete window restarts.
+    fn note_published(&mut self) {
+        self.pending_delete = None;
+        self.chunked.clear();
+    }
+
+    /// Pin a delete/update overlay record's layout against the
+    /// chain state (round 2): when the epoch is anchored, the
+    /// overlay must fence exactly the anchored generation, and
+    /// its descriptor must agree with the previous publish's pins.
+    fn pin_overlay_layout(&mut self, layout: &crate::partition::LayoutDesc) {
+        if let Some(k) = self.known_epoch {
+            if layout.epoch != k {
+                self.bad = true;
+                return;
+            }
+        }
+        self.pin_against_prev(layout);
+    }
+
+    fn note_delete_successor(
+        &mut self,
+        layout: &crate::partition::LayoutDesc,
+        snapshot_end: u64,
+        deleted_count: u64,
+        bitmap: Vec<u8>,
+    ) {
+        self.pin_overlay_layout(layout);
+        if self.bad {
+            return;
+        }
+        if !delete_successor_ok(&bitmap, snapshot_end, deleted_count) {
+            self.bad = true;
+            return;
+        }
+        self.pending_delete = Some(PendingDelete {
+            snapshot_end,
+            bitmap,
+        });
     }
 
     fn pin_against_prev(&mut self, source: &crate::partition::LayoutDesc) {
@@ -1357,13 +1457,39 @@ impl VacuumChainState {
                         return;
                     }
                 }
+                // Round 2 (probe E): `target_rows` is the seal
+                // build's fence, not the published row count. The
+                // build vacuums tombstones at/below the fence, so
+                // the published body is
+                // `target - deleted_below(target)` over the live
+                // successor bitmap in this window. Derive it from
+                // the WAL delete records (their layout pins were
+                // verified when they landed in `pending_delete`);
+                // never a bare `target >= body` guess.
+                let derived_body = match target_rows {
+                    Some(target) => {
+                        let below = match &self.pending_delete {
+                            None => Some(0),
+                            Some(pd) => bitmap_deleted_below(&pd.bitmap, pd.snapshot_end, *target),
+                        };
+                        match below {
+                            Some(b) => target.checked_sub(b),
+                            None => {
+                                self.bad = true;
+                                return;
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 self.known_epoch = Some(*e);
                 self.steps += 1;
                 self.prev_full = None;
-                self.prev_rows = *target_rows;
+                self.prev_rows = derived_body;
                 self.prev_parted = None;
-                self.final_ok = *target_rows == Some(live.body_rows);
+                self.final_ok = derived_body == Some(live.body_rows);
                 self.final_kind = Some(VacuumChainFinal::Seal);
+                self.note_published();
             }
             RecordKind::CompressPartition {
                 table: t,
@@ -1394,6 +1520,7 @@ impl VacuumChainState {
                 self.prev_parted = Some(expected_desc.parted_crc);
                 self.final_ok = expected_desc == live && *plan_id == expected_desc.codec_crc;
                 self.final_kind = Some(VacuumChainFinal::Compress(seq));
+                self.note_published();
             }
             RecordKind::VacuumPartition {
                 table: t,
@@ -1427,6 +1554,7 @@ impl VacuumChainState {
                         *post_body_rows == live.body_rows && *post_parted_crc == live.parted_crc;
                 }
                 self.final_kind = Some(VacuumChainFinal::Vacuum);
+                self.note_published();
             }
             RecordKind::ClosePartition { table: t, date: d } if t == table && *d == date => {
                 self.wildcard();
@@ -1436,6 +1564,152 @@ impl VacuumChainState {
             }
             RecordKind::RepairPartitions { table: t, .. } if t == table => {
                 self.wildcard();
+            }
+            // Round 2: overlay records inside a window. Deletes
+            // update the pending successor bitmap the next seal's
+            // derived body_rows is computed from; every delete /
+            // update layout is pinned against the anchored epoch
+            // and the previous publish (fail closed on mismatch).
+            RecordKind::DeleteCommit {
+                table: t,
+                partitions,
+                ..
+            } if t == table => {
+                for part in partitions {
+                    if part.date == date {
+                        let (layout, snapshot_end, deleted_count, bitmap) = (
+                            part.layout,
+                            part.snapshot_end,
+                            part.deleted_count,
+                            part.bitmap.clone(),
+                        );
+                        self.note_delete_successor(&layout, snapshot_end, deleted_count, bitmap);
+                        if self.bad {
+                            return;
+                        }
+                    }
+                }
+            }
+            RecordKind::TxDmlCommit(commit) => {
+                for tc in &commit.tables {
+                    if tc.table != table {
+                        continue;
+                    }
+                    for del in &tc.deletes {
+                        if del.date == date {
+                            self.note_delete_successor(
+                                &del.layout,
+                                del.snapshot_end,
+                                del.deleted_count,
+                                del.bitmap.clone(),
+                            );
+                            if self.bad {
+                                return;
+                            }
+                        }
+                    }
+                    for upd in &tc.updates {
+                        if upd.date == date {
+                            self.pin_overlay_layout(&upd.layout);
+                            if self.bad {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            RecordKind::UpdateCommit {
+                table: t,
+                partitions,
+                ..
+            } if t == table => {
+                for part in partitions {
+                    if part.date == date {
+                        self.pin_overlay_layout(&part.layout);
+                        if self.bad {
+                            return;
+                        }
+                    }
+                }
+            }
+            RecordKind::DeleteBegin {
+                txid,
+                table: t,
+                partitions,
+                ..
+            } if t == table => {
+                for meta in partitions {
+                    if meta.date == date {
+                        self.pin_overlay_layout(&meta.layout);
+                        if self.bad {
+                            return;
+                        }
+                        self.chunked.insert(
+                            *txid,
+                            ChunkedDelete {
+                                bytes: vec![0u8; meta.bitmap_len as usize],
+                            },
+                        );
+                    }
+                }
+            }
+            RecordKind::DeleteChunk {
+                txid,
+                date: d,
+                offset,
+                bytes,
+            } if *d == date => {
+                if let Some(staged) = self.chunked.get_mut(txid) {
+                    let start = *offset as usize;
+                    let end = start.saturating_add(bytes.len());
+                    if end > staged.bytes.len() {
+                        self.bad = true;
+                        return;
+                    }
+                    staged.bytes[start..end].copy_from_slice(bytes);
+                }
+            }
+            RecordKind::DeleteCommitMarker {
+                txid,
+                table: t,
+                partitions,
+                ..
+            } if t == table => {
+                for meta in partitions {
+                    if meta.date == date {
+                        if meta.bitmap_len == 0 {
+                            self.note_delete_successor(
+                                &meta.layout,
+                                meta.snapshot_end,
+                                meta.deleted_count,
+                                Vec::new(),
+                            );
+                        } else {
+                            let layout = meta.layout;
+                            let staged = self.chunked.remove(txid);
+                            match staged {
+                                Some(staged) if staged.bytes.len() as u64 == meta.bitmap_len => {
+                                    self.note_delete_successor(
+                                        &layout,
+                                        meta.snapshot_end,
+                                        meta.deleted_count,
+                                        staged.bytes,
+                                    );
+                                }
+                                _ => {
+                                    self.bad = true;
+                                    return;
+                                }
+                            }
+                        }
+                        if self.bad {
+                            return;
+                        }
+                    }
+                }
+            }
+            RecordKind::DeleteAbort { txid } => {
+                self.chunked.remove(txid);
             }
             RecordKind::Batch { entries } => {
                 for entry in entries {
@@ -1461,11 +1735,22 @@ impl VacuumChainState {
 /// no absolute epoch, so it resets the chain to unanchored: a
 /// later record's absolute epoch pin must re-anchor it. Acceptance
 /// (`Some`) additionally requires the final step to pin `live`
-/// itself (seal target rows, compress expected descriptor, or
-/// vacuum post-state). Any gap, unexplained step, or missing final
+/// itself (compress expected descriptor, vacuum post-state, or —
+/// round 2 — a seal's derived published body rows:
+/// `target_rows - deleted_below(target_rows)` over the latest
+/// layout-pinned successor bitmap in the window, never the raw
+/// fence). Delete/update overlay layouts in a window are pinned
+/// against the anchored epoch and previous publish; any mismatch
+/// poisons the chain. Any gap, unexplained step, or missing final
 /// pin is `None` — the caller keeps the refusal (fail closed).
 /// Purged/missing records explain nothing. Scan semantics mirror
 /// [`wal_layout_explains`].
+///
+/// `#[inline(never)]` (round 2, speed): this runs only on the
+/// superseded-vacuum replay arm; inlining it into the apply path
+/// bloats that function and shifts hot boot-path code layout
+/// (measured +12.3% restart on dev-03 for the round-1 binary).
+#[inline(never)]
 pub(super) fn wal_vacuum_chain_explains(
     wal: &crate::repl::log::Wal,
     table: &str,
@@ -1490,6 +1775,8 @@ pub(super) fn wal_vacuum_chain_explains(
         final_ok: false,
         final_kind: None,
         bad: false,
+        pending_delete: None,
+        chunked: HashMap::new(),
     };
     let last = wal.last_seq();
     if last <= record_seq {
@@ -1548,6 +1835,7 @@ pub(super) fn wal_vacuum_chain_explains(
 /// recorded seal body CRC recomputes from live bytes + WAL
 /// ([`wal_seal_body_pin`], the same pin the compress supersession
 /// arm uses). Fail closed on any unreadable shape.
+#[inline(never)]
 pub(super) fn vacuum_chain_content_ok(
     handle: &TableHandle,
     wal: &crate::repl::log::Wal,
