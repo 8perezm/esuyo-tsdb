@@ -3580,6 +3580,107 @@ async fn gateway_greeting_is_superuser_param() {
         "NOSUPERUSER role is_superuser"
     );
 
+    // #165: a startup packet that tries to SET is_superuser (via
+    // options or as a direct parameter) is refused FATAL 55P02 at
+    // the gateway greeting, as PostgreSQL refuses it — not
+    // silently greeted with the real flag.
+    async fn startup_refused_payload(
+        addr: SocketAddr,
+        user: &str,
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(&cstr("user"));
+        body.extend_from_slice(&cstr(user));
+        body.extend_from_slice(&cstr("database"));
+        body.extend_from_slice(&cstr("esuyo"));
+        for (k, v) in extra {
+            body.extend_from_slice(&cstr(k));
+            body.extend_from_slice(&cstr(v));
+        }
+        body.push(0);
+        let mut packet = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        stream.write_all(&packet).await.expect("startup write");
+        loop {
+            let (tag, payload) =
+                tokio::time::timeout(Duration::from_secs(20), read_one(&mut stream))
+                    .await
+                    .expect("startup read timeout")
+                    .expect("gateway closed during startup");
+            match tag {
+                b'E' => return payload,
+                b'Z' => panic!("startup with {extra:?} must be refused, not greeted"),
+                _ => {}
+            }
+        }
+    }
+
+    for (label, extra) in [
+        (
+            "options is_superuser=on",
+            &[("options", "-c is_superuser=on")][..],
+        ),
+        (
+            "options IS_SUPERUSER=off",
+            &[("options", "-c IS_SUPERUSER=off")][..],
+        ),
+        ("direct param", &[("is_superuser", "on")][..]),
+    ] {
+        let payload = startup_refused_payload(addr, "esuyo", extra).await;
+        assert!(
+            payload.windows(5).any(|w| w == b"55P02"),
+            "{label}: expected FATAL 55P02 payload, got {payload:?}"
+        );
+        let needle = b"parameter \"is_superuser\" cannot be changed";
+        assert!(
+            payload.windows(needle.len()).any(|w| w == needle),
+            "{label}: expected PG refusal message, got {payload:?}"
+        );
+    }
+
+    // Round 2 (F1): bad timeout values in the startup packet are
+    // refused FATAL 22023 at the gateway greeting too (PostgreSQL
+    // shape), via options or a direct parameter — never greeted and
+    // forwarded to a backend where they would be ignored.
+    for (label, extra, needle) in [
+        (
+            "options statement_timeout=5sec",
+            &[("options", "-c statement_timeout=5sec")][..],
+            "invalid value for parameter \"statement_timeout\": \"5sec\"",
+        ),
+        (
+            "direct statement_timeout=abc",
+            &[("statement_timeout", "abc")][..],
+            "invalid value for parameter \"statement_timeout\": \"abc\"",
+        ),
+        (
+            "options lock_timeout=5sec",
+            &[("options", "-c lock_timeout=5sec")][..],
+            "invalid value for parameter \"lock_timeout\": \"5sec\"",
+        ),
+        (
+            "options idle=1day",
+            &[("options", "-c idle_in_transaction_session_timeout=1day")][..],
+            "invalid value for parameter \"idle_in_transaction_session_timeout\": \"1day\"",
+        ),
+    ] {
+        let payload = startup_refused_payload(addr, "esuyo", extra).await;
+        assert!(
+            payload.windows(5).any(|w| w == b"22023"),
+            "{label}: expected FATAL 22023 payload, got {payload:?}"
+        );
+        assert!(
+            payload
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes()),
+            "{label}: expected {needle:?}, got {payload:?}"
+        );
+    }
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }

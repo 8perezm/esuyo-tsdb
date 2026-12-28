@@ -982,54 +982,6 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
     err_info(code, e.to_string())
 }
 
-/// Parse a PostgreSQL `statement_timeout` value (bare integer =
-/// milliseconds; suffixes `us`/`ms`/`s`/`min`/`h`/`d` and long forms)
-/// into milliseconds. `None` = unparseable (caller falls back to the
-/// server default).
-pub(super) fn parse_statement_timeout_value(raw: &str) -> Option<u64> {
-    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
-    if v.is_empty() || v.starts_with('-') {
-        return None;
-    }
-    const SUFFIXES: &[(&str, f64)] = &[
-        ("microseconds", 0.001),
-        ("microsecond", 0.001),
-        ("milliseconds", 1.0),
-        ("millisecond", 1.0),
-        ("seconds", 1_000.0),
-        ("second", 1_000.0),
-        ("minutes", 60_000.0),
-        ("minute", 60_000.0),
-        ("hours", 3_600_000.0),
-        ("hour", 3_600_000.0),
-        ("days", 86_400_000.0),
-        ("day", 86_400_000.0),
-        ("us", 0.001),
-        ("µs", 0.001),
-        ("ms", 1.0),
-        ("secs", 1_000.0),
-        ("sec", 1_000.0),
-        ("mins", 60_000.0),
-        ("min", 60_000.0),
-        ("hrs", 3_600_000.0),
-        ("hr", 3_600_000.0),
-        ("s", 1_000.0),
-        ("h", 3_600_000.0),
-        ("d", 86_400_000.0),
-    ];
-    let (num, mult) = SUFFIXES
-        .iter()
-        .find(|(suf, _)| v.ends_with(suf))
-        .map_or((v.as_str(), 1.0), |(suf, m)| {
-            (v[..v.len() - suf.len()].trim(), *m)
-        });
-    let n: f64 = num.trim().parse().ok()?;
-    if !n.is_finite() || n < 0.0 {
-        return None;
-    }
-    Some((n * mult).round().min(u64::MAX as f64) as u64)
-}
-
 /// Parse a per-query result memory limit. A bare integer is bytes;
 /// suffixes `kb`/`mb`/`gb` (case-insensitive, optional `b`, optional
 /// spaces) scale to bytes. `None` = unparseable (caller falls back to
@@ -1038,10 +990,9 @@ pub(super) fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
     crate::sql::mem_budget::parse_limit(raw)
 }
 
-/// Parse a libpq-style startup `options` string (`-c name=value`
-/// repeated).
-pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
-    // Tokenise on whitespace outside single quotes.
+/// Tokenise a libpq-style startup `options` string on whitespace
+/// outside single quotes.
+fn options_tokens(s: &str) -> Vec<String> {
     let mut toks: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -1061,6 +1012,13 @@ pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
     if !cur.is_empty() {
         toks.push(cur);
     }
+    toks
+}
+
+/// Parse a libpq-style startup `options` string (`-c name=value`
+/// repeated).
+pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
+    let toks = options_tokens(s);
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -1087,6 +1045,42 @@ pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Whether a startup `options` string carries a bare
+/// `-c is_superuser` (name with no `=value`, e.g. the spaced form
+/// `-c is_superuser = on`): PostgreSQL refuses it at connect time
+/// with `42601` (`-c is_superuser requires a value`), measured on
+/// PG 16.16/18.7 (#165).
+pub(super) fn options_have_bare_is_superuser(s: &str) -> bool {
+    let toks = options_tokens(s);
+    toks.windows(2)
+        .any(|w| w[0] == "-c" && w[1].eq_ignore_ascii_case("is_superuser"))
+}
+
+/// First integer-ms timeout GUC carried bare in a startup `options`
+/// string (`-c statement_timeout` with no `=value`, or the attached
+/// `-cstatement_timeout` form): PostgreSQL refuses it at connect
+/// time with `42601` (`-c statement_timeout requires a value`,
+/// measured round 2). Returns the lower-cased GUC name.
+pub(super) fn options_bare_timeout_guc(s: &str) -> Option<String> {
+    let toks = options_tokens(s);
+    for (i, tok) in toks.iter().enumerate() {
+        let Some(rest) = (if tok == "-c" {
+            toks.get(i + 1).map(String::as_str)
+        } else {
+            tok.strip_prefix("-c")
+        }) else {
+            continue;
+        };
+        if !rest.contains('=') {
+            let name = rest.trim().to_ascii_lowercase();
+            if crate::sql::session_guc::is_timeout_guc(&name) {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// Remove and count pending ParseComplete markers queued *after*

@@ -1260,6 +1260,32 @@ pub fn apply_function_scalar(
             match scalar_to_text_string(value_arg, dict) {
                 None => Ok(Value::Text(session_setting_value(&normalised))),
                 Some(value) => {
+                    // Round 2 (F1): integer-ms timeout GUCs are
+                    // validated and canonicalised exactly as at SET
+                    // (PG `set_config('statement_timeout','3000')`
+                    // returns `3s` and rejects `5sec` with 22023);
+                    // the esuyo limit GUCs reject unparseable values
+                    // instead of storing them for a resolver fallback.
+                    let mut store_value = value.clone();
+                    if super::super::session_guc::is_timeout_guc(&normalised) {
+                        store_value = super::super::session_guc::canonical_timeout_guc_value(
+                            &normalised,
+                            &value,
+                        )
+                        .map_err(|e| {
+                            Error::InvalidParameterValue(e.message(&normalised, &value))
+                        })?;
+                    } else if (matches!(
+                        normalised.as_str(),
+                        "esuyo_query_memory_limit" | "esuyo_result_memory_limit"
+                    ) && super::super::mem_budget::parse_limit(&value).is_none())
+                        || (normalised == "esuyo_timestamp_precision"
+                            && !matches!(value.trim().trim_matches('\''), "6" | "9"))
+                    {
+                        return Err(Error::InvalidParameterValue(format!(
+                            "invalid value for parameter \"{normalised}\": \"{value}\""
+                        )));
+                    }
                     // The per-statement memory budget is an
                     // operator-set safety ceiling: a registered
                     // non-superuser session may not raise or disable
@@ -1304,8 +1330,8 @@ pub fn apply_function_scalar(
                             })
                         }),
                     };
-                    super::super::session_guc::current_set(&normalised, &value, is_local);
-                    Ok(Value::Text(value))
+                    super::super::session_guc::current_set(&normalised, &store_value, is_local);
+                    Ok(Value::Text(store_value))
                 }
             }
         }

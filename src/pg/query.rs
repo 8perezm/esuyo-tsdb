@@ -465,9 +465,14 @@ where
                     }
                 }
             }
-            // #345: idle-timeout GUCs canonicalise (and reject bad
-            // values with 22023) at SET time, as PostgreSQL does.
-            if let Err(e) = canonicalise_idle_timeout_pairs(inner, &mut pairs) {
+            // #345/round-2 F1: integer-ms timeout GUCs canonicalise
+            // (and reject bad values with 22023) at SET time, as
+            // PostgreSQL does; esuyo limit values are validated the
+            // same way instead of being stored and ignored.
+            if let Err(e) = canonicalise_timeout_pairs(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            if let Err(e) = validate_esuyo_limit_pairs(&pairs) {
                 return Response::Error(Box::new(e));
             }
             if let Err(e) = validate_style_params(&mut pairs) {
@@ -523,10 +528,13 @@ where
             if let Err(e) = validate_safety_limit_sets(inner, &session, &pairs) {
                 return Response::Error(Box::new(e));
             }
-            // #345: idle-timeout GUCs canonicalise (and reject bad
-            // values with 22023) at SET LOCAL time too, before the
-            // outside-transaction warning below.
-            if let Err(e) = canonicalise_idle_timeout_pairs(inner, &mut pairs) {
+            // #345/round-2 F1: integer-ms timeout GUCs canonicalise
+            // (and reject bad values with 22023) at SET LOCAL time
+            // too, before the outside-transaction warning below.
+            if let Err(e) = canonicalise_timeout_pairs(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            if let Err(e) = validate_esuyo_limit_pairs(&pairs) {
                 return Response::Error(Box::new(e));
             }
             // PostgreSQL SET LOCAL outside a transaction block is a
@@ -680,25 +688,18 @@ where
                 }
             }
             let mut rows: Vec<Vec<String>> = Vec::new();
-            let guc_sid = lock_session(&session).seq_session_id;
+            // No is_superuser row: PostgreSQL's SHOW ALL omits it
+            // (#165) even though SHOW is_superuser reports it.
             for name in inner.all_setting_names() {
-                let value = if name == "is_superuser" {
-                    if inner.engine.session_is_superuser_guc(guc_sid) {
-                        "on".to_string()
-                    } else {
-                        "off".to_string()
-                    }
-                } else {
-                    canonical_show_value(
-                        inner,
-                        name,
-                        overrides
-                            .get(name)
-                            .cloned()
-                            .or_else(|| inner.default_setting(name))
-                            .unwrap_or_default(),
-                    )
-                };
+                let value = canonical_show_value(
+                    inner,
+                    name,
+                    overrides
+                        .get(name)
+                        .cloned()
+                        .or_else(|| inner.default_setting(name))
+                        .unwrap_or_default(),
+                );
                 rows.push(vec![name.to_string(), value, String::new()]);
             }
             // Custom (dotted) session values also appear, as in
@@ -707,7 +708,7 @@ where
                 let known = inner.all_setting_names();
                 let mut extras: Vec<(&String, &String)> = overrides
                     .iter()
-                    .filter(|(k, _)| !known.contains(&k.as_str()))
+                    .filter(|(k, _)| !known.contains(&k.as_str()) && k.as_str() != "is_superuser")
                     .collect();
                 extras.sort();
                 for (name, value) in extras {

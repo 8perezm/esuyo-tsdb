@@ -777,6 +777,36 @@ fn extract_consistency_option(options: &str) -> Option<String> {
     None
 }
 
+/// Whether a startup `options` string tries to set the read-only
+/// `is_superuser` GUC (#165), in either `-c name=value` or attached
+/// `-cname=value` form: `Some(true)`. A bare `-c is_superuser`
+/// (the spaced `-c is_superuser = on` shape) is `Some(false)`.
+/// PostgreSQL refuses the connection either way (55P02, resp.
+/// 42601 `-c is_superuser requires a value`), measured on PG
+/// 16.16/18.7; the direct server enforces the same in its startup
+/// handler, and the gateway must refuse before greeting because
+/// it terminates client startup itself.
+fn startup_options_is_superuser(options: &str) -> Option<bool> {
+    let tokens: Vec<&str> = options.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        let rest = if lower == "-c" {
+            tokens.get(i + 1).map(|s| s.to_ascii_lowercase())
+        } else {
+            lower.strip_prefix("-c").map(str::to_string)
+        };
+        if let Some(rest) = rest {
+            if rest == "is_superuser" {
+                return Some(false);
+            }
+            if rest.starts_with("is_superuser=") {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------
 // Connection entry: startup negotiation + auth termination
 // ---------------------------------------------------------------------
@@ -787,6 +817,70 @@ struct StartupParams {
     application_name: Option<String>,
     client_encoding: Option<String>,
     options: String,
+    /// A direct `is_superuser` startup parameter was present
+    /// (#165; captured before unknown keys are dropped).
+    has_is_superuser_param: bool,
+    /// Direct timeout/limit startup parameters (round 2, F1;
+    /// lower-cased name + raw value), captured before unknown keys
+    /// are dropped so bad values can be refused at the greeting
+    /// instead of being silently dropped.
+    timeout_params: Vec<(String, String)>,
+}
+
+/// Round 2 (F1): validate the timeout/limit values in a client
+/// startup packet (direct parameters + `options` `-c` pairs)
+/// exactly as PostgreSQL/value rules require: bad integer-ms
+/// timeout values refuse with FATAL 22023 (PG message shapes via
+/// the shared `sql::session_guc` grammar), the spaced bare
+/// `-c <guc>` form with 42601, and unparseable esuyo limit values
+/// with 22023. `None` = nothing to refuse.
+fn startup_timeout_refusal(
+    timeout_params: &[(String, String)],
+    options: &str,
+) -> Option<(String, String)> {
+    fn limit_refusal(name: &str, value: &str) -> Option<(String, String)> {
+        if crate::sql::session_guc::is_timeout_guc(name) {
+            return crate::sql::session_guc::canonical_timeout_guc_value(name, value)
+                .err()
+                .map(|e| ("22023".to_string(), e.message(name, value)));
+        }
+        let bad = match name {
+            "esuyo_query_memory_limit" | "esuyo_result_memory_limit" => {
+                crate::sql::mem_budget::parse_limit(value).is_none()
+            }
+            "esuyo_timestamp_precision" => !matches!(value.trim().trim_matches('\''), "6" | "9"),
+            _ => false,
+        };
+        bad.then(|| {
+            (
+                "22023".to_string(),
+                format!("invalid value for parameter \"{name}\": \"{value}\""),
+            )
+        })
+    }
+    for (name, value) in timeout_params {
+        if let Some(r) = limit_refusal(name, value) {
+            return Some(r);
+        }
+    }
+    let tokens: Vec<&str> = options.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        let rest = if lower == "-c" {
+            tokens.get(i + 1).map(|s| s.to_ascii_lowercase())
+        } else {
+            lower.strip_prefix("-c").map(str::to_string)
+        };
+        let Some(rest) = rest else { continue };
+        if let Some((name, value)) = rest.split_once('=') {
+            if let Some(r) = limit_refusal(name, value) {
+                return Some(r);
+            }
+        } else if crate::sql::session_guc::is_timeout_guc(&rest) {
+            return Some(("42601".to_string(), format!("-c {rest} requires a value")));
+        }
+    }
+    None
 }
 
 /// Auth material for one catalog role, fetched from the leader over
@@ -939,12 +1033,30 @@ pub async fn handle_connection(
                     let v = read_cstr(&body, &mut pos).unwrap_or_default();
                     map.insert(k, v);
                 }
+                let has_is_superuser_param =
+                    map.keys().any(|k| k.eq_ignore_ascii_case("is_superuser"));
+                let timeout_params: Vec<(String, String)> = map
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        let lk = k.to_ascii_lowercase();
+                        (crate::sql::session_guc::is_timeout_guc(&lk)
+                            || matches!(
+                                lk.as_str(),
+                                "esuyo_query_memory_limit"
+                                    | "esuyo_result_memory_limit"
+                                    | "esuyo_timestamp_precision"
+                            ))
+                        .then(|| (lk, v.clone()))
+                    })
+                    .collect();
                 break StartupParams {
                     user: map.remove("user").unwrap_or_default(),
                     database: map.remove("database"),
                     application_name: map.remove("application_name"),
                     client_encoding: map.remove("client_encoding"),
                     options: map.remove("options").unwrap_or_default(),
+                    has_is_superuser_param,
+                    timeout_params,
                 };
             }
             other => {
@@ -961,6 +1073,44 @@ pub async fn handle_connection(
             }
         }
     };
+
+    // #165: refuse startup packets that try to set the read-only
+    // `is_superuser` GUC, exactly as PostgreSQL does (55P02 for
+    // `is_superuser=value` direct or via options, 42601 for the
+    // bare `-c is_superuser` form), before any auth work.
+    let superuser_refusal = if params.has_is_superuser_param {
+        Some(("55P02", "parameter \"is_superuser\" cannot be changed"))
+    } else {
+        match startup_options_is_superuser(&params.options) {
+            Some(true) => Some(("55P02", "parameter \"is_superuser\" cannot be changed")),
+            Some(false) => Some(("42601", "-c is_superuser requires a value")),
+            None => None,
+        }
+    };
+    if let Some((code, message)) = superuser_refusal {
+        let _ = proto::write_raw(
+            &mut stream,
+            &proto::msg_error_response(code, "FATAL", message),
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Round 2 (F1): refuse bad timeout/limit startup values FATAL
+    // at the greeting (22023, or 42601 for the spaced bare form),
+    // as PostgreSQL does — never forward them to a backend to be
+    // seeded and ignored there. (Good values ride along in
+    // `options` via `filter_options` and seed normally; direct
+    // parameters are dropped by the gateway by design, as before.)
+    if let Some((code, message)) = startup_timeout_refusal(&params.timeout_params, &params.options)
+    {
+        let _ = proto::write_raw(
+            &mut stream,
+            &proto::msg_error_response(&code, "FATAL", &message),
+        )
+        .await;
+        return Ok(());
+    }
 
     // Only the configured user terminates at the gateway on the
     // pre-roles path (main behaviour); any other user takes the
@@ -1393,7 +1543,20 @@ pub async fn handle_connection(
         start_params: BackendStartParams {
             database: params.database.clone(),
             application_name: params.application_name.clone(),
-            options: filter_options(&params.options),
+            // Round 2 (F1): validated direct timeout parameters
+            // ride along as backend `-c` options (the gateway
+            // drops unknown direct parameters by design; these are
+            // the ones it accepted above, so they must not vanish).
+            options: {
+                let mut o = filter_options(&params.options);
+                for (name, value) in &params.timeout_params {
+                    if !o.is_empty() {
+                        o.push(' ');
+                    }
+                    o.push_str(&format!("-c {name}={value}"));
+                }
+                o
+            },
             client_encoding: params.client_encoding.clone(),
         },
         secret,
@@ -3548,6 +3711,79 @@ mod tests {
         );
         assert_eq!(extract_consistency_option("-c work_mem=64MB"), None);
         assert_eq!(extract_consistency_option(""), None);
+    }
+
+    #[test]
+    fn is_superuser_option_detection() {
+        // #165 forms PostgreSQL refuses at connect time.
+        assert_eq!(
+            startup_options_is_superuser("-c is_superuser=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c is_superuser=off"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c IS_SUPERUSER=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c search_path=public -c is_superuser=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-cis_superuser=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c is_superuser = on"),
+            Some(false)
+        );
+        // Controls that must not trigger.
+        assert_eq!(startup_options_is_superuser("-c search_path=public"), None);
+        assert_eq!(startup_options_is_superuser(""), None);
+        assert_eq!(
+            startup_options_is_superuser("-c esuyo.is_superuser=on"),
+            None
+        );
+    }
+
+    #[test]
+    fn timeout_startup_refusal_detection() {
+        // Round 2 (F1): bad timeout values refuse 22023 (PG shapes),
+        // the spaced bare form 42601, good values pass.
+        assert_eq!(
+            startup_timeout_refusal(&[], "-c statement_timeout=5sec"),
+            Some((
+                "22023".to_string(),
+                "invalid value for parameter \"statement_timeout\": \"5sec\"".to_string()
+            ))
+        );
+        assert_eq!(
+            startup_timeout_refusal(&[("statement_timeout".into(), "-5ms".into())], ""),
+            Some((
+                "22023".to_string(),
+                "-5 ms is outside the valid range for parameter \"statement_timeout\" (0 .. 2147483647)".to_string()
+            ))
+        );
+        assert_eq!(
+            startup_timeout_refusal(&[], "-c statement_timeout = 5s"),
+            Some((
+                "42601".to_string(),
+                "-c statement_timeout requires a value".to_string()
+            ))
+        );
+        assert_eq!(
+            startup_timeout_refusal(&[], "-c statement_timeout=5000 -c lock_timeout=1.5s"),
+            None
+        );
+        assert_eq!(
+            startup_timeout_refusal(&[("lock_timeout".into(), "5000".into())], ""),
+            None
+        );
+        assert_eq!(startup_timeout_refusal(&[], "-c search_path=public"), None);
+        assert_eq!(startup_timeout_refusal(&[], ""), None);
     }
 
     #[test]
