@@ -209,12 +209,19 @@ impl ServerInner {
             "integer_datetimes" => Some("on".to_string()),
             "standard_conforming_strings" => Some("on".to_string()),
             "search_path" => Some("\"$user\", public".to_string()),
-            "statement_timeout" => Some(self.config.statement_timeout_ms.to_string()),
+            "statement_timeout" => Some(
+                crate::sql::session_guc::canonical_timeout_guc_value(
+                    "statement_timeout",
+                    &self.config.statement_timeout_ms.to_string(),
+                )
+                .unwrap_or_else(|_| "0".to_string()),
+            ),
             "esuyo_timestamp_precision" => Some("6".to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
-            // `is_superuser` has no server-wide default: SHOW and
-            // SHOW ALL answer it from the session identity.
+            // `is_superuser` has no server-wide default: SHOW
+            // answers it from the session identity, and SHOW ALL
+            // omits it entirely, as in PostgreSQL (#165).
             "default_transaction_read_only" => Some(
                 if self
                     .replication_state()
@@ -240,6 +247,11 @@ impl ServerInner {
             "intervalstyle" => Some("postgres".to_string()),
             "application_name" => Some(String::new()),
             "lock_timeout" => Some("0".to_string()),
+            // Round 2 audit: PG defaults for the validated stub
+            // timeouts (no effect in esuyo, but SHOW must answer).
+            "deadlock_timeout" => Some("1s".to_string()),
+            "client_connection_check_interval" => Some("0".to_string()),
+            "transaction_timeout" => Some("0".to_string()),
             "idle_in_transaction_session_timeout" => Some(
                 self.engine
                     .canonical_idle_timeout_value(
@@ -319,7 +331,9 @@ impl ServerInner {
             "idle_in_transaction_session_timeout",
             "idle_session_timeout",
             "intervalstyle",
-            "is_superuser",
+            // No "is_superuser" row here: PostgreSQL's SHOW ALL /
+            // pg_show_all_settings has none (#165); the value is
+            // reported by SHOW is_superuser and ParameterStatus.
             "port",
             "esuyo_applied_seq",
             "esuyo_commit_index",
@@ -395,8 +409,16 @@ pub(super) fn seed_params_from_startup(
             "timezone"
                 | "intervalstyle"
                 | "datestyle"
+                | "statement_timeout"
+                | "lock_timeout"
+                | "deadlock_timeout"
+                | "client_connection_check_interval"
+                | "transaction_timeout"
                 | "idle_in_transaction_session_timeout"
                 | "idle_session_timeout"
+                | "esuyo_query_memory_limit"
+                | "esuyo_result_memory_limit"
+                | "esuyo_timestamp_precision"
         ) {
             apply_startup_param(params, &lower, v);
         }
@@ -457,7 +479,7 @@ async fn accept_loop(
                 match semaphore.clone().try_acquire_owned() {
                     Ok(permit) => {
                         if inner.config.log_queries {
-                            eprintln!(
+                            crate::log_line!(
                                 "[esuyo-pg] connection acquired ({} permits left)",
                                 semaphore.available_permits()
                             );
@@ -472,7 +494,7 @@ async fn accept_loop(
                     }
                     Err(_) => {
                         if inner.config.log_queries {
-                            eprintln!("[esuyo-pg] connection limit reached; rejecting");
+                            crate::log_line!("[esuyo-pg] connection limit reached; rejecting");
                         }
                         tokio::spawn(async move {
                             let mut stream = stream;

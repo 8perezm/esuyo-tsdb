@@ -284,8 +284,23 @@ pub(crate) enum ExtAggState {
     },
     /// `(Y, X)` moment state for the `regr_*` family, with shifted
     /// cross-products so values around a large offset keep precision.
+    /// Non-finite operands are counted per variable (#190), as in
+    /// the `Moment` state: `n_pair` counts every both-non-NULL pair
+    /// (that is `regr_count`), `sx`/`sxx` sum the finite x of every
+    /// pair (likewise `sy`/`syy`; `sxy` only both-finite pairs), so
+    /// the finite counts are `n_pair - nfx` / `n_pair - nfy` by
+    /// subtraction, and `nan_*`/`sinf_*` describe the non-finite
+    /// operands so the means follow PostgreSQL's float8 rules (NaN
+    /// poisons, opposite infinities cancel to NaN, a single
+    /// infinity sign wins), matching the window kernel.
     Regr {
-        n: u64,
+        n_pair: u64,
+        nfx: u64,
+        nfy: u64,
+        nan_x: u64,
+        nan_y: u64,
+        sinf_x: i64,
+        sinf_y: i64,
         shift_x: f64,
         shift_y: f64,
         sx: f64,
@@ -349,7 +364,13 @@ impl ExtAggState {
             | ExtAggFunc::RegrSyy
             | ExtAggFunc::RegrSxy
             | ExtAggFunc::RegrR2 => ExtAggState::Regr {
-                n: 0,
+                n_pair: 0,
+                nfx: 0,
+                nfy: 0,
+                nan_x: 0,
+                nan_y: 0,
+                sinf_x: 0,
+                sinf_y: 0,
                 shift_x: 0.0,
                 shift_y: 0.0,
                 sx: 0.0,
@@ -537,7 +558,13 @@ impl ExtAggState {
                 *s4 += d3 * d;
             }
             ExtAggState::Regr {
-                n,
+                n_pair,
+                nfx,
+                nfy,
+                nan_x,
+                nan_y,
+                sinf_x,
+                sinf_y,
                 shift_x,
                 shift_y,
                 sx,
@@ -556,21 +583,78 @@ impl ExtAggState {
                 }
                 let x = as_f64(xv)?;
                 let y = as_f64(yv)?;
-                if !x.is_finite() || !y.is_finite() {
-                    return Ok(());
+                // #190: count the pair and track non-finite
+                // operands per variable instead of silently
+                // dropping the pair; a finite operand still feeds
+                // its own variable's sums for this pair. (No
+                // finite sample of a variable yet exactly when
+                // every prior pair's that operand was non-finite:
+                // `n_pair == nfx` before this pair is counted.)
+                // The both-finite fast path below is the pre-#190
+                // body verbatim (shift set only on the very first
+                // pair), so finite data pays nothing for #190.
+                // If non-finite pairs came first, a variable's
+                // shift may still be the initial 0.0 when its
+                // first finite sample arrives here: centered sums
+                // and means are shift-invariant, so sums relative
+                // to 0.0 stay correct (only the large-offset
+                // precision benefit is lost for that variable,
+                // matching unshifted PostgreSQL); the slow path
+                // sets a missed shift only when no finite sample
+                // of that variable has been seen yet, so one
+                // state's sums never mix two shifts.
+                if x.is_finite() && y.is_finite() {
+                    if *n_pair == 0 {
+                        *shift_x = x;
+                        *shift_y = y;
+                    }
+                    let dx = x - *shift_x;
+                    let dy = y - *shift_y;
+                    *sx += dx;
+                    *sy += dy;
+                    *sxx += dx * dx;
+                    *syy += dy * dy;
+                    *sxy += dx * dy;
+                    *n_pair += 1;
+                } else {
+                    let x_fin = x.is_finite();
+                    let y_fin = y.is_finite();
+                    if x_fin {
+                        if *n_pair == *nfx {
+                            *shift_x = x;
+                        }
+                        let dx = x - *shift_x;
+                        *sx += dx;
+                        *sxx += dx * dx;
+                    } else {
+                        *nfx += 1;
+                        if x.is_nan() {
+                            *nan_x += 1;
+                        } else if x > 0.0 {
+                            *sinf_x += 1;
+                        } else {
+                            *sinf_x -= 1;
+                        }
+                    }
+                    if y_fin {
+                        if *n_pair == *nfy {
+                            *shift_y = y;
+                        }
+                        let dy = y - *shift_y;
+                        *sy += dy;
+                        *syy += dy * dy;
+                    } else {
+                        *nfy += 1;
+                        if y.is_nan() {
+                            *nan_y += 1;
+                        } else if y > 0.0 {
+                            *sinf_y += 1;
+                        } else {
+                            *sinf_y -= 1;
+                        }
+                    }
+                    *n_pair += 1;
                 }
-                if *n == 0 {
-                    *shift_x = x;
-                    *shift_y = y;
-                }
-                let dx = x - *shift_x;
-                let dy = y - *shift_y;
-                *n += 1;
-                *sx += dx;
-                *sy += dy;
-                *sxx += dx * dx;
-                *syy += dy * dy;
-                *sxy += dx * dy;
             }
             ExtAggState::Bits { acc, is_and } => {
                 let Some(v) = first else { return Ok(()) };
@@ -723,7 +807,13 @@ impl ExtAggState {
             }
             (
                 ExtAggState::Regr {
-                    n,
+                    n_pair,
+                    nfx,
+                    nfy,
+                    nan_x,
+                    nan_y,
+                    sinf_x,
+                    sinf_y,
                     shift_x,
                     shift_y,
                     sx,
@@ -733,7 +823,13 @@ impl ExtAggState {
                     sxy,
                 },
                 ExtAggState::Regr {
-                    n: on,
+                    n_pair: on_pair,
+                    nfx: onfx,
+                    nfy: onfy,
+                    nan_x: onan_x,
+                    nan_y: onan_y,
+                    sinf_x: osinf_x,
+                    sinf_y: osinf_y,
                     shift_x: osx,
                     shift_y: osy,
                     sx: os,
@@ -743,29 +839,60 @@ impl ExtAggState {
                     sxy: ost,
                 },
             ) => {
-                if on == 0 {
+                if on_pair == 0 {
                     return Ok(());
                 }
-                if *n == 0 {
-                    *n = on;
-                    *shift_x = osx;
-                    *shift_y = osy;
-                    *sx = os;
-                    *sy = ot;
-                    *sxx = oss;
-                    *syy = ott;
-                    *sxy = ost;
-                    return Ok(());
+                // Per-variable finite sums, rebased onto this
+                // state's shift (adopted wholesale while this
+                // state has no finite sample of that variable).
+                // Finite counts are derived: `n_pair - nfx`.
+                let on_x_fin = on_pair - onfx;
+                if on_x_fin > 0 {
+                    if *n_pair == *nfx {
+                        *shift_x = osx;
+                        *sx = os;
+                        *sxx = oss;
+                    } else {
+                        let dx = osx - *shift_x;
+                        let bn = on_x_fin as f64;
+                        *sxx += oss + 2.0 * dx * os + bn * dx * dx;
+                        *sx += os + bn * dx;
+                    }
                 }
-                let dx = osx - *shift_x;
-                let dy = osy - *shift_y;
-                let bn = on as f64;
-                *sxy += ost + dx * ot + dy * os + bn * dx * dy;
-                *sxx += oss + 2.0 * dx * os + bn * dx * dx;
-                *syy += ott + 2.0 * dy * ot + bn * dy * dy;
-                *sx += os + bn * dx;
-                *sy += ot + bn * dy;
-                *n += on;
+                let on_y_fin = on_pair - onfy;
+                if on_y_fin > 0 {
+                    if *n_pair == *nfy {
+                        *shift_y = osy;
+                        *sy = ot;
+                        *syy = ott;
+                    } else {
+                        let dy = osy - *shift_y;
+                        let bn = on_y_fin as f64;
+                        *syy += ott + 2.0 * dy * ot + bn * dy * dy;
+                        *sy += ot + bn * dy;
+                    }
+                }
+                // Cross sum, rebased onto the (possibly
+                // just-adopted) shifts above using the other
+                // state's per-variable sums. Exact whenever the
+                // merged cross sum can be observed (see the
+                // Moment merge in financial.rs): any non-finite
+                // operand anywhere forces a NaN cross sum at
+                // finalise, and with none anywhere the
+                // per-variable sums are the both-finite sums.
+                {
+                    let dx = osx - *shift_x;
+                    let dy = osy - *shift_y;
+                    let bn = on_pair as f64;
+                    *sxy += ost + dx * ot + dy * os + bn * dx * dy;
+                }
+                *n_pair += on_pair;
+                *nfx += onfx;
+                *nfy += onfy;
+                *nan_x += onan_x;
+                *nan_y += onan_y;
+                *sinf_x += osinf_x;
+                *sinf_y += osinf_y;
             }
             (ExtAggState::Bits { acc, is_and }, ExtAggState::Bits { acc: oa, .. }) => {
                 *acc = match (acc.take(), oa) {
@@ -886,7 +1013,13 @@ impl ExtAggState {
                 Ok(float_value(value))
             }
             ExtAggState::Regr {
-                n,
+                n_pair,
+                nfx,
+                nfy,
+                nan_x,
+                nan_y,
+                sinf_x,
+                sinf_y,
                 shift_x,
                 shift_y,
                 sx,
@@ -895,49 +1028,89 @@ impl ExtAggState {
                 syy,
                 sxy,
             } => {
-                // regr_count is 0 on an empty group, like count(col).
+                // regr_count counts every both-non-NULL pair,
+                // including non-finite ones (#190); it is 0 on an
+                // empty group, like count(col).
                 if func == ExtAggFunc::RegrCount {
-                    return Ok(Value::Long(*n as i64));
+                    return Ok(Value::Long(*n_pair as i64));
                 }
-                if *n == 0 {
+                if *n_pair == 0 {
                     return Ok(Value::Null);
                 }
-                let nf = *n as f64;
-                // Centered sums are invariant to the shift used during
+                // PostgreSQL float8 finals (#190), mirroring the
+                // window kernel: a variable that is non-finite in
+                // any pair has a NaN centered sum; the cross sum
+                // is NaN when either variable is. Centered sums
+                // are invariant to the shift used during
                 // accumulation.
-                let cxx_raw = *sxx - *sx * *sx / nf;
-                let cxx = if cxx_raw.is_finite() {
-                    cxx_raw.max(0.0)
-                } else {
-                    cxx_raw
+                let centered = |s2: f64, s1: f64, nn: u64| -> f64 {
+                    let raw = s2 - s1 * s1 / nn as f64;
+                    if raw.is_finite() {
+                        raw.max(0.0)
+                    } else {
+                        raw
+                    }
                 };
-                let cyy_raw = *syy - *sy * *sy / nf;
-                let cyy = if cyy_raw.is_finite() {
-                    cyy_raw.max(0.0)
+                let cxx = if *nfx > 0 {
+                    f64::NAN
                 } else {
-                    cyy_raw
+                    centered(*sxx, *sx, *n_pair - *nfx)
                 };
-                let cxy = *sxy - *sx * *sy / nf;
+                let cyy = if *nfy > 0 {
+                    f64::NAN
+                } else {
+                    centered(*syy, *sy, *n_pair - *nfy)
+                };
+                let cxy = if *nfx > 0 || *nfy > 0 {
+                    f64::NAN
+                } else {
+                    *sxy - *sx * *sy / *n_pair as f64
+                };
+                // Means over all pairs: NaN poisons, opposite
+                // infinities cancel to NaN, a single infinity sign
+                // wins (the finite part is the shifted sum over
+                // the finite samples of that variable).
+                let mean_pg =
+                    |n_fin: u64, n_nan: u64, sinf: i64, shift: f64, s: f64, n_nonfin: u64| -> f64 {
+                        if n_nan > 0 {
+                            f64::NAN
+                        } else {
+                            let total_inf = n_nonfin as i64 - n_nan as i64;
+                            let npos = (total_inf + sinf) / 2;
+                            let nneg = (total_inf - sinf) / 2;
+                            if npos > 0 && nneg > 0 {
+                                f64::NAN
+                            } else if npos > 0 {
+                                f64::INFINITY
+                            } else if nneg > 0 {
+                                f64::NEG_INFINITY
+                            } else {
+                                shift + s / n_fin as f64
+                            }
+                        }
+                    };
+                let avgx = mean_pg(*n_pair - *nfx, *nan_x, *sinf_x, *shift_x, *sx, *nfx);
+                let avgy = mean_pg(*n_pair - *nfy, *nan_y, *sinf_y, *shift_y, *sy, *nfy);
                 Ok(match func {
-                    ExtAggFunc::RegrCount => Value::Long(*n as i64),
-                    // `sx`/`sy` are sums of deviations from the shift:
-                    // restore the shift before reporting a mean.
-                    ExtAggFunc::RegrAvgx => float_value(*shift_x + *sx / nf),
-                    ExtAggFunc::RegrAvgy => float_value(*shift_y + *sy / nf),
+                    ExtAggFunc::RegrCount => Value::Long(*n_pair as i64),
+                    ExtAggFunc::RegrAvgx => float_value(avgx),
+                    ExtAggFunc::RegrAvgy => float_value(avgy),
                     ExtAggFunc::RegrSxx => float_value(cxx),
                     ExtAggFunc::RegrSyy => float_value(cyy),
                     ExtAggFunc::RegrSxy => float_value(cxy),
                     ExtAggFunc::RegrSlope | ExtAggFunc::RegrIntercept => {
-                        if *n < 2 || cxx == 0.0 {
+                        // The Sxx = 0 guard applies to the centered
+                        // sum itself (one finite pair is NULL; a NaN
+                        // Sxx propagates instead), as in the window
+                        // kernel and PostgreSQL.
+                        if cxx == 0.0 {
                             Value::Null
                         } else {
                             let slope = cxy / cxx;
                             let value = if func == ExtAggFunc::RegrSlope {
                                 slope
                             } else {
-                                let mx = *shift_x + *sx / nf;
-                                let my = *shift_y + *sy / nf;
-                                my - slope * mx
+                                avgy - slope * avgx
                             };
                             float_value(value)
                         }
@@ -949,7 +1122,9 @@ impl ExtAggState {
                             Value::Float(1.0)
                         } else {
                             let r = cxy / (cxx * cyy).sqrt();
-                            float_value(r.clamp(-1.0, 1.0).powi(2))
+                            float_value(
+                                (if r.is_finite() { r.clamp(-1.0, 1.0) } else { r }).powi(2),
+                            )
                         }
                     }
                     _ => Value::Null,

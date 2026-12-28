@@ -273,6 +273,142 @@ fn interval_in_precision_and_edges() {
 }
 
 #[test]
+fn date_lhs_partial_interval_in_284() {
+    // Issue #284: a DATE-typed left side (`ts::date`, or a DATE column)
+    // must lower partial/duration interval literals to the same
+    // half-open range as a TIMESTAMP left side, instead of falling
+    // through to date equality and refusing '2026-12' / '2026' /
+    // '2026-12-11;1d' with 22007.
+    let e = engine();
+    // Fixture: 9 rows in Dec 2026, 10 in calendar 2026 (incl. 30 Nov),
+    // 6 on 2026-12-11 (probed against reference engine B).
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12'"
+        ),
+        9
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026'"
+        ),
+        10
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12-11;1d'"
+        ),
+        6
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12-11;2d'"
+        ),
+        7
+    );
+    // A one-day-wide range on a DATE left side is equality to that day.
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12-11;24h'"
+        ),
+        6
+    );
+    // Partial-month start + duration widens the end exactly as on a
+    // TIMESTAMP left side ('2026-12;1M' ends 2027-01-31, so the
+    // 2027-01-01 row is inside).
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12;1M'"
+        ),
+        10
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date NOT IN '2026-12'"
+        ),
+        10
+    );
+    // Zero-width and negative ranges are empty, not errors.
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12-11;'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN '2026-12-11;-1d'"
+        ),
+        0
+    );
+    // The DATE form matches the explicit half-open date range row for row.
+    assert_eq!(
+        rows(
+            &e,
+            "SELECT ts, sym, px FROM trades WHERE ts::date IN '2026-12' ORDER BY ts, sym"
+        ),
+        rows(
+            &e,
+            "SELECT ts, sym, px FROM trades WHERE ts::date >= DATE '2026-12-01' AND ts::date < DATE '2027-01-01' ORDER BY ts, sym"
+        )
+    );
+    // A parenthesised single string operand is the same interval form
+    // on a DATE left side; a multi-element list keeps ordinary IN
+    // equality (unchanged result).
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN ('2026-12')"
+        ),
+        9
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts::date IN ('2026-12-11','2026-12-12')"
+        ),
+        7
+    );
+    // Junk and invalid dates still refuse on a DATE left side.
+    for lit in ["AAPL", "2023-02-29", "2026-13"] {
+        let sql = format!("SELECT count(*) AS n FROM trades WHERE ts::date IN '{lit}'");
+        assert!(e.execute(&sql).is_err(), "{sql} must be refused");
+    }
+    // A DATE column (not just a cast) lowers the same way.
+    e.execute("CREATE TABLE dcol (d DATE, v LONG)")
+        .expect("create dcol");
+    e.execute(
+        "INSERT INTO dcol VALUES \
+         ('2026-12-01',1),('2026-12-15',2),('2027-01-01',3),(NULL,4)",
+    )
+    .expect("insert dcol");
+    assert_eq!(
+        count(&e, "SELECT count(*) AS n FROM dcol WHERE d IN '2026-12'"),
+        2
+    );
+    assert_eq!(
+        count(&e, "SELECT count(*) AS n FROM dcol WHERE d IN '2026'"),
+        2
+    );
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM dcol WHERE d NOT IN '2026-12'"
+        ),
+        1
+    );
+}
+
+#[test]
 fn interval_in_refusals() {
     let e = engine();
     for lit in [

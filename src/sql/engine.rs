@@ -125,6 +125,13 @@ pub struct EngineOptions {
     /// `ESUYO_QUERY_MEMORY_LIMIT_BYTES` and, per wire session, with
     /// `SET esuyo_query_memory_limit`. Fast/streaming paths never charge.
     pub query_memory_limit_bytes: u64,
+    /// Operator-set ceiling for the per-query result-memory guard
+    /// (`esuyo_result_memory_limit`, round 2): the engine needs it
+    /// so ALTER ROLE validation can apply the same non-superuser
+    /// ceiling rule as for the query limit. `0` disables the guard
+    /// (no ceiling), mirroring the server config default; the wire
+    /// server sets it from `--result-memory-limit-bytes`.
+    pub result_memory_limit_bytes: u64,
     /// Process-wide budget across all active statements' retained
     /// bytes. `0` disables the guard. Default 4 GiB, overridable with
     /// `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`. Engine construction sets the
@@ -168,6 +175,7 @@ impl Default for EngineOptions {
             vacuum_min_waste_bytes: bytes,
             query_memory_limit_bytes: mem_budget::env_limit(mem_budget::QUERY_LIMIT_ENV)
                 .unwrap_or_else(mem_budget::default_query_limit),
+            result_memory_limit_bytes: 0,
             total_memory_limit_bytes: mem_budget::env_limit(mem_budget::TOTAL_LIMIT_ENV)
                 .unwrap_or_else(mem_budget::default_total_limit),
             tiers: Vec::new(),
@@ -507,11 +515,14 @@ impl Engine {
             engine.init_replication()?;
         } else {
             engine.recover_txdml_journals()?;
-            // #211: `Database::open` already ran the `.tx` ALTER
+            // #211/#229: `Database::open` already ran the `.tx` ALTER
             // journal roll-forward; any table still at mixed schema
             // versions has no proof of a completed roll-forward and
-            // must refuse loudly instead of opening half-broken.
-            crate::schema_alter::heal_interrupted_alter_from_wal(&engine)?;
+            // must refuse loudly instead of opening half-broken. The
+            // refusal reuses the per-table version sets captured by
+            // recovery's last `.schema` pass instead of re-scanning
+            // every partition a second time on every standalone open.
+            crate::schema_alter::refuse_mixed_versions_standalone(&engine)?;
         }
         // Upgrade backfill (#232): a tree written before `name_epoch`
         // records existed (or copied without those lines) has live
@@ -622,7 +633,9 @@ impl Engine {
                     let table = match db.table(&name) {
                         Ok(t) => t,
                         Err(e) => {
-                            eprintln!("warning: skipping table {name:?} during discovery: {e}");
+                            crate::log_line!(
+                                "warning: skipping table {name:?} during discovery: {e}"
+                            );
                             continue;
                         }
                     };
@@ -646,7 +659,7 @@ impl Engine {
                     if std::path::Path::new(&keyed::primary_key_path(root, &name)).exists()
                         && ids.is_none()
                     {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: ignoring malformed PRIMARY KEY file for table {name:?} during discovery"
                         );
                     }
@@ -671,7 +684,9 @@ impl Engine {
                 // never happened, so the statement never committed.
                 // Remove the staging table wholesale and do not
                 // register it — the final name simply never appears.
-                eprintln!("warning: removing orphaned CREATE TABLE AS staging table {name:?}");
+                crate::log_line!(
+                    "warning: removing orphaned CREATE TABLE AS staging table {name:?}"
+                );
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
@@ -693,7 +708,9 @@ impl Engine {
                     continue;
                 }
             } else if matview::is_matview_staging(&name) {
-                eprintln!("warning: removing orphaned materialized-view staging table {name:?}");
+                crate::log_line!(
+                    "warning: removing orphaned materialized-view staging table {name:?}"
+                );
                 if let Some(root) = self.backend().root() {
                     let _ = handle.remove_disk_partitions(root);
                     let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
@@ -877,6 +894,20 @@ impl Engine {
         } else {
             Ok(())
         }
+    }
+
+    /// The refusal error when this node's apply state is poisoned
+    /// (#505), for writer paths that never reach the planner gate
+    /// (tier layout statements, role-catalog DDL): those paths write
+    /// node-local state the log never carries, so on a poisoned node
+    /// (live tree may not match the applied watermark; restart
+    /// required) reporting success would silently diverge or lose
+    /// the write at the next snapshot/resync. `None` when not
+    /// poisoned (healthy followers keep their node-local writes).
+    pub(crate) fn apply_poison_error(&self) -> Option<Error> {
+        let state = self.replication()?;
+        state.apply_poison()?;
+        Some(state.read_only_error())
     }
 
     /// The on-disk root, if this is an on-disk engine.

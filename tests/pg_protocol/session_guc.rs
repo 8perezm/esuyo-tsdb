@@ -233,6 +233,55 @@ async fn set_config_is_per_session_and_cleared_by_discard_reset() {
     handle.shutdown().await;
 }
 
+/// #182: a wire `SET LOCAL <custom>` outside a transaction block is
+/// a no-op for the value (25001 warning), but the custom (dotted)
+/// placeholder becomes DEFINED at its boot value `""`, so
+/// `current_setting(x, true)` reads `''`, not NULL — matching
+/// PostgreSQL 18.7. A truly unknown name still reads NULL, and an
+/// in-transaction `SET LOCAL` still reverts to `''` at COMMIT.
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_set_local_outside_tx_defines_custom_placeholder() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let client = connect_ok(addr, "esuyo", None).await;
+
+    async fn setting(client: &Client, name: &str) -> Option<String> {
+        let rows = client
+            .query(&format!("SELECT current_setting('{name}', true)"), &[])
+            .await
+            .expect("current_setting probe");
+        rows[0].get::<_, Option<String>>(0)
+    }
+
+    // Outside a transaction: defined at "", value does not apply.
+    client
+        .batch_execute("SET LOCAL rev182.out = 'X'")
+        .await
+        .expect("set local outside tx");
+    assert_eq!(
+        setting(&client, "rev182.out").await.as_deref(),
+        Some(""),
+        "SET LOCAL outside a transaction defines the placeholder at its boot value"
+    );
+
+    // Inside a transaction: applies, then reverts to the boot value.
+    client.batch_execute("BEGIN").await.expect("begin");
+    client
+        .batch_execute("SET LOCAL rev182.in = 'V'")
+        .await
+        .expect("set local in tx");
+    assert_eq!(setting(&client, "rev182.in").await.as_deref(), Some("V"));
+    client.batch_execute("COMMIT").await.expect("commit");
+    assert_eq!(
+        setting(&client, "rev182.in").await.as_deref(),
+        Some(""),
+        "in-transaction SET LOCAL reverts at COMMIT to the boot value, not NULL"
+    );
+
+    // A name never defined still yields NULL with missing_ok.
+    assert_eq!(setting(&client, "rev182.never").await, None);
+    handle.shutdown().await;
+}
+
 /// `DISCARD ALL` resets the session identity to the login user
 /// (pooler reset semantics), enforcement included; `RESET ALL`
 /// leaves the role alone; `SET LOCAL ROLE` applies only inside

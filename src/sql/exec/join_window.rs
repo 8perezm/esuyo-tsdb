@@ -169,7 +169,7 @@ pub(super) fn execute_window_join(
     let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
     stats.materialised_join_rows += left_rel.len as u64;
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_entry left_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -182,7 +182,7 @@ pub(super) fn execute_window_join(
     // key hashing, no re-sorting of already-ordered sequences.
     if right_preds.is_empty() {
         if let Some(result) = try_window_join_direct(
-            engine, plan, right, &keys, &left_rel, lwidth, &right_out, dict_ref, stats,
+            engine, plan, right, &keys, &left_rel, lwidth, &right_out, dict_ref, now_ns, stats,
         ) {
             let agg_store = result?;
             let finished = finish_window_join(
@@ -195,7 +195,7 @@ pub(super) fn execute_window_join(
                 stats,
             );
             if let Some(t) = t_prof {
-                eprintln!(
+                crate::log_line!(
                     "[exec-profile] wj_entry total_ms={:.1}",
                     t.elapsed().as_secs_f64() * 1e3
                 );
@@ -539,7 +539,7 @@ fn try_build_window_join_columns<'s>(
     }
 
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_finish kept_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -628,7 +628,7 @@ fn try_build_window_join_columns<'s>(
             Err(e) => return Some(Err(e)),
         };
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_finish chunks_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -663,7 +663,7 @@ fn try_build_window_join_columns<'s>(
         }
     }
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_finish total_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -992,6 +992,11 @@ pub(super) struct WjPart {
     pub(super) ts: WjSlice,
     /// Deduped aggregate-argument columns, aligned with the slot list.
     args: Vec<WjSlice>,
+    /// Per-FILTER-flag tri-state codes aligned with this part's rows
+    /// (1 = flag TRUE, 0 = FALSE, 2 = NULL): one entry per deduped
+    /// `first`/`last` FILTER flag, evaluated once over the part's
+    /// rows. Empty when no aggregate carries a flag.
+    flags: Vec<Vec<u8>>,
     /// Symbol column slice, present only when this part can be
     /// transposed (grouped index over the full partition storage).
     pub(super) sym: Option<WjSlice>,
@@ -1159,10 +1164,18 @@ struct WjOwnedPart {
     pub(super) key: u32,
     pub(super) ts: WjOwnedCol,
     args: Vec<WjOwnedCol>,
+    /// Transposed FILTER-flag codes, aligned with the owned rows.
+    flags: Vec<Vec<u8>>,
 }
 
 impl WjOwnedPart {
-    pub(super) fn new(key: u32, ts: &WjSlice, args: &[WjSlice], capacity: usize) -> Self {
+    pub(super) fn new(
+        key: u32,
+        ts: &WjSlice,
+        args: &[WjSlice],
+        nflags: usize,
+        capacity: usize,
+    ) -> Self {
         Self {
             key,
             ts: WjOwnedCol::new_for(ts, capacity),
@@ -1170,13 +1183,23 @@ impl WjOwnedPart {
                 .iter()
                 .map(|s| WjOwnedCol::new_for(s, capacity))
                 .collect(),
+            flags: vec![Vec::with_capacity(capacity); nflags],
         }
     }
 
-    pub(super) fn push_row(&mut self, ts: &WjSlice, args: &[WjSlice], pos: usize) {
+    pub(super) fn push_row(
+        &mut self,
+        ts: &WjSlice,
+        args: &[WjSlice],
+        flags: &[Vec<u8>],
+        pos: usize,
+    ) {
         self.ts.push_from(ts, pos);
         for (col, slice) in self.args.iter_mut().zip(args) {
             col.push_from(slice, pos);
+        }
+        for (dst, src) in self.flags.iter_mut().zip(flags) {
+            dst.push(src[pos]);
         }
     }
 
@@ -1185,10 +1208,16 @@ impl WjOwnedPart {
     }
 
     fn into_wj_part(self) -> WjPart {
-        let Self { key, ts, args } = self;
+        let Self {
+            key,
+            ts,
+            args,
+            flags,
+        } = self;
         WjPart {
             ts: ts.into_slice(),
             args: args.into_iter().map(WjOwnedCol::into_slice).collect(),
+            flags,
             sym: None,
             index: WjIndex::Owned(key),
         }
@@ -1248,11 +1277,13 @@ fn wj_transpose_part(
             let mut staging: Vec<WjOwnedPart> = distinct
                 .iter()
                 .zip(&counts)
-                .map(|(&sid, &cap)| WjOwnedPart::new(sid, &part.ts, &part.args, cap as usize))
+                .map(|(&sid, &cap)| {
+                    WjOwnedPart::new(sid, &part.ts, &part.args, part.flags.len(), cap as usize)
+                })
                 .collect();
             for pos in start..end {
                 if let Some(kp) = key_pos_at(pos) {
-                    staging[kp].push_row(&part.ts, &part.args, pos);
+                    staging[kp].push_row(&part.ts, &part.args, &part.flags, pos);
                 }
             }
             Ok(staging
@@ -1339,10 +1370,11 @@ enum WjSpec {
     MinF(usize),
     MaxI(usize),
     MaxF(usize),
-    FirstI(usize),
-    FirstF(usize),
-    LastI(usize),
-    LastF(usize),
+    /// `(arg slot, FILTER flag index)`; `None` flag = every row competes.
+    FirstI(usize, Option<usize>),
+    FirstF(usize, Option<usize>),
+    LastI(usize, Option<usize>),
+    LastF(usize, Option<usize>),
 }
 
 /// Append-only deque over a plain `Vec` with a head index:
@@ -1450,20 +1482,42 @@ enum WjKernel {
     },
     FirstI {
         slot: usize,
+        flag: Option<usize>,
         q: WjDq,
     },
     FirstF {
         slot: usize,
+        flag: Option<usize>,
         q: WjDq,
     },
     LastI {
         slot: usize,
+        flag: Option<usize>,
         q: WjDq,
     },
     LastF {
         slot: usize,
+        flag: Option<usize>,
         q: WjDq,
     },
+}
+
+/// Hardware-prefetch the cache line holding byte `pos` (hint only).
+fn wj_prefetch_u8(addr: usize, pos: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: a prefetch hint never faults regardless of the target.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                (addr + pos) as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (addr, pos);
+    }
 }
 
 fn wj_fresh(spec: &WjSpec) -> WjKernel {
@@ -1498,27 +1552,31 @@ fn wj_fresh(spec: &WjSpec) -> WjKernel {
             slot,
             dq: WjDq::new(),
         },
-        WjSpec::FirstI(slot) => WjKernel::FirstI {
+        WjSpec::FirstI(slot, flag) => WjKernel::FirstI {
             slot,
+            flag,
             q: WjDq::new(),
         },
-        WjSpec::FirstF(slot) => WjKernel::FirstF {
+        WjSpec::FirstF(slot, flag) => WjKernel::FirstF {
             slot,
+            flag,
             q: WjDq::new(),
         },
-        WjSpec::LastI(slot) => WjKernel::LastI {
+        WjSpec::LastI(slot, flag) => WjKernel::LastI {
             slot,
+            flag,
             q: WjDq::new(),
         },
-        WjSpec::LastF(slot) => WjKernel::LastF {
+        WjSpec::LastF(slot, flag) => WjKernel::LastF {
             slot,
+            flag,
             q: WjDq::new(),
         },
     }
 }
 
 impl WjKernel {
-    pub(super) fn add(&mut self, seq: u32, vals: &[Option<WjVal>]) -> Result<()> {
+    pub(super) fn add(&mut self, seq: u32, vals: &[Option<WjVal>], flags: &[bool]) -> Result<()> {
         use std::cmp::Ordering;
         match self {
             WjKernel::CountStar(n) => *n += 1,
@@ -1579,13 +1637,18 @@ impl WjKernel {
                     dq.push_back((seq, v));
                 }
             }
-            WjKernel::FirstI { slot, q } | WjKernel::LastI { slot, q } => {
-                // NULL-valued rows queue too (#293): the extremal
-                // row wins even when its value is NULL.
-                q.push_back((seq, vals[*slot].unwrap_or(WjVal::Null)));
+            WjKernel::FirstI { slot, flag, q } | WjKernel::LastI { slot, flag, q } => {
+                // A FILTER-rejected row never queues (issue #365,
+                // round 2: the direct kernel now carries the flag);
+                // passing NULL-valued rows still queue (#293).
+                if flag.is_none_or(|fi| flags.get(fi).copied().unwrap_or(false)) {
+                    q.push_back((seq, vals[*slot].unwrap_or(WjVal::Null)));
+                }
             }
-            WjKernel::FirstF { slot, q } | WjKernel::LastF { slot, q } => {
-                q.push_back((seq, vals[*slot].unwrap_or(WjVal::Null)));
+            WjKernel::FirstF { slot, flag, q } | WjKernel::LastF { slot, flag, q } => {
+                if flag.is_none_or(|fi| flags.get(fi).copied().unwrap_or(false)) {
+                    q.push_back((seq, vals[*slot].unwrap_or(WjVal::Null)));
+                }
             }
         }
         Ok(())
@@ -1720,6 +1783,10 @@ fn sweep_wj_key(
 ) -> Result<WjKeyOut> {
     let mut kernels: Vec<WjKernel> = specs.iter().map(wj_fresh).collect();
     let mut vals: Vec<Option<WjVal>> = vec![None; nslots];
+    // Per-row FILTER flag verdicts (deduped flag index -> passes),
+    // filled from the part's flag columns on each add step.
+    let nflags = parts.iter().map(|p| p.flags.len()).max().unwrap_or(0);
+    let mut flag_vals: Vec<bool> = vec![false; nflags];
     let mut add_cur = WjCursor::new(segs);
     let mut in_cur = WjCursor::new(segs);
     let mut rem_cur = WjCursor::new(segs);
@@ -1777,6 +1844,9 @@ fn sweep_wj_key(
                     for slice in &part_ref.args {
                         slice.prefetch(pf_pos);
                     }
+                    for fcol in &part_ref.flags {
+                        wj_prefetch_u8(fcol.as_ptr() as usize, pf_pos);
+                    }
                 }
                 add_pf.next_loc();
             }
@@ -1788,8 +1858,11 @@ fn sweep_wj_key(
                     slice.i128_at(pos).map(WjVal::I)
                 };
             }
+            for (fi, fcol) in parts[part].flags.iter().enumerate() {
+                flag_vals[fi] = fcol.get(pos).copied() == Some(1);
+            }
             for k in &mut kernels {
-                k.add(add_n as u32, &vals)?;
+                k.add(add_n as u32, &vals, &flag_vals)?;
             }
             add_n += 1;
         }
@@ -1837,6 +1910,63 @@ fn sweep_wj_key(
     Ok(out)
 }
 
+/// Evaluate the deduped `first`/`last` FILTER flags over one part's
+/// `rows` rows (storage positions `0..rows`) into tri-state codes
+/// (1 = TRUE, 0 = FALSE, 2 = NULL), one `Vec<u8>` per flag.
+///
+/// Evaluation reuses the generic `eval_tri` kernel over borrowed
+/// column slices (only the flag-referenced columns), so flag
+/// semantics are exactly the materialised path's. Any failure
+/// (missing/short slice, evaluation error, cancellation) returns
+/// `None`, declining the whole direct path — the materialised path
+/// then re-evaluates and surfaces the same error there. The caller
+/// guarantees every slice in `full_slices` has `len() >= rows`.
+fn wj_eval_flags<'a>(
+    flag_exprs: &[Expr],
+    width: usize,
+    rows: usize,
+    full_slices: &[(usize, ColumnSlice<'a>)],
+    dict: &SymSnapshot,
+    now_ns: i64,
+    cancel: Option<&CancelToken>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut out: Vec<Vec<u8>> = flag_exprs.iter().map(|_| vec![2; rows]).collect();
+    let mut start = 0;
+    while start < rows {
+        if check_token(cancel).is_err() {
+            return None;
+        }
+        let end = (start + CHUNK_ROWS).min(rows);
+        let mut slices: Vec<Option<ChunkCol<'a>>> = (0..width).map(|_| None).collect();
+        for &(col, full) in full_slices {
+            slices[col] = Some(ChunkCol::Storage(sub_slice(full, start..end)));
+        }
+        let chunk = ChunkView {
+            slices,
+            len: end - start,
+            deleted: None,
+            base_row: 0,
+            dict,
+            now_ns,
+        };
+        for (fi, expr) in flag_exprs.iter().enumerate() {
+            let tri = eval_tri(expr, &chunk).ok()?;
+            if tri.len() != end - start {
+                return None;
+            }
+            for (i, t) in tri.iter().enumerate() {
+                out[fi][start + i] = match t {
+                    1 => 1,
+                    0 => 0,
+                    _ => 2,
+                };
+            }
+        }
+        start = end;
+    }
+    Some(out)
+}
+
 fn wj_mem_slice(col: &super::super::catalog::MemColumn, is_float: bool) -> Option<WjSlice> {
     match (col, is_float) {
         (super::super::catalog::MemColumn::Long(v), false) => Some(WjSlice::i64s(v, WjOwner::Mem)),
@@ -1875,6 +2005,7 @@ fn try_window_join_direct(
     lwidth: usize,
     right_out: &[CombinedColumn],
     dict: &SymSnapshot,
+    now_ns: i64,
     stats: &mut ExecStats,
 ) -> Option<Result<WjAggStore>> {
     let prof = exec_profile_enabled();
@@ -1930,10 +2061,34 @@ fn try_window_join_direct(
     // integer/float storage only; everything else declines).
     let mut slots: Vec<(usize, bool)> = Vec::new();
     let mut specs: Vec<WjSpec> = Vec::with_capacity(plan.aggregates.len());
+    // Deduped `first`/`last` FILTER flags (combined column space);
+    // evaluated once per part below and carried into the kernels.
+    let mut flag_exprs: Vec<Expr> = Vec::new();
     for def in &plan.aggregates {
         if def.distinct {
             return None;
         }
+        // `first`/`last` carry `FILTER (WHERE p)` as a single trailing
+        // boolean flag operand (see `plan_aggregate`): keep the direct
+        // kernel and honour it via the flag columns (round 2). Any
+        // other trailing operand (financial/percentile/...) declines,
+        // as the direct kernels have no input for it.
+        let flag_idx: Option<usize> = if def.extra_args.is_empty() {
+            None
+        } else if matches!(def.func, AggFunc::First | AggFunc::Last)
+            && def.extra_args.len() == 1
+            && matches!(def.extra_args[0].ty(), SqlType::Bool | SqlType::Null)
+        {
+            match flag_exprs.iter().position(|e| e == &def.extra_args[0]) {
+                Some(p) => Some(p),
+                None => {
+                    flag_exprs.push(def.extra_args[0].clone());
+                    Some(flag_exprs.len() - 1)
+                }
+            }
+        } else {
+            return None;
+        };
         let arg_slot =
             |def: &AggregateDef, slots: &mut Vec<(usize, bool)>| -> Option<(usize, bool)> {
                 let local = plain(def.arg.as_ref()?)?.checked_sub(lwidth)?;
@@ -2001,21 +2156,47 @@ fn try_window_join_direct(
             AggFunc::First => {
                 let (slot, is_float) = arg_slot(def, &mut slots)?;
                 specs.push(if is_float {
-                    WjSpec::FirstF(slot)
+                    WjSpec::FirstF(slot, flag_idx)
                 } else {
-                    WjSpec::FirstI(slot)
+                    WjSpec::FirstI(slot, flag_idx)
                 });
             }
             AggFunc::Last => {
                 let (slot, is_float) = arg_slot(def, &mut slots)?;
                 specs.push(if is_float {
-                    WjSpec::LastF(slot)
+                    WjSpec::LastF(slot, flag_idx)
                 } else {
-                    WjSpec::LastI(slot)
+                    WjSpec::LastI(slot, flag_idx)
                 });
             }
             _ => return None,
         }
+    }
+
+    // FILTER flags in right-local column space (the planner already
+    // rejects left-side references in aggregate arguments for WINDOW
+    // JOIN; decline defensively rather than evaluate a remapped
+    // left index as a right column).
+    let rwidth = right_out.len();
+    let right_map: Vec<Option<usize>> = (0..lwidth + rwidth)
+        .map(|i| if i >= lwidth { Some(i - lwidth) } else { None })
+        .collect();
+    let mut flag_exprs_local: Vec<Expr> = Vec::with_capacity(flag_exprs.len());
+    let mut flag_cols: Vec<usize> = Vec::new();
+    for e in &flag_exprs {
+        if expr_column_set(e).iter().any(|&c| c < lwidth) {
+            return None;
+        }
+        let local = remap_expr_columns(e, &right_map);
+        if expr_column_set(&local).iter().any(|&c| c >= rwidth) {
+            return None;
+        }
+        for c in expr_column_set(&local) {
+            if !flag_cols.contains(&c) {
+                flag_cols.push(c);
+            }
+        }
+        flag_exprs_local.push(local);
     }
 
     let handle = match engine.lookup_table(right_name) {
@@ -2204,6 +2385,29 @@ fn try_window_join_direct(
                 }
                 arg_slices.push(s);
             }
+            // FILTER flags evaluated once over this part's rows from
+            // borrowed slices; any failure declines the direct path.
+            let flags = if flag_exprs_local.is_empty() {
+                Vec::new()
+            } else {
+                let mut full: Vec<(usize, ColumnSlice<'_>)> = Vec::with_capacity(flag_cols.len());
+                for &col in &flag_cols {
+                    let s = columns.get(col)?.as_slice();
+                    if s.len() < rows {
+                        return None;
+                    }
+                    full.push((col, s));
+                }
+                wj_eval_flags(
+                    &flag_exprs_local,
+                    rwidth,
+                    rows,
+                    &full,
+                    dict,
+                    now_ns,
+                    stats.cancel_token.as_deref(),
+                )?
+            };
             // The symbol slice is only needed to transpose grouped
             // parts; parted parts sweep contiguously already.
             let sym = match &index {
@@ -2218,6 +2422,7 @@ fn try_window_join_direct(
             parts.push(WjPart {
                 ts: WjSlice::i64s(ts_vec, WjOwner::Mem),
                 args: arg_slices,
+                flags,
                 sym,
                 index,
             });
@@ -2295,6 +2500,32 @@ fn try_window_join_direct(
                 }
                 arg_slices.push(s);
             }
+            // FILTER flags evaluated once over this part's rows from
+            // borrowed slices; any failure declines the direct path.
+            let flags = if flag_exprs_local.is_empty() {
+                Vec::new()
+            } else {
+                let mut full: Vec<(usize, ColumnSlice<'_>)> = Vec::with_capacity(flag_cols.len());
+                for &col in &flag_cols {
+                    let cs = match part.column(&schema[col].name) {
+                        Ok(c) => c,
+                        Err(_) => return None,
+                    };
+                    if cs.len() < rows {
+                        return None;
+                    }
+                    full.push((col, cs));
+                }
+                wj_eval_flags(
+                    &flag_exprs_local,
+                    rwidth,
+                    rows,
+                    &full,
+                    dict,
+                    now_ns,
+                    stats.cancel_token.as_deref(),
+                )?
+            };
             // As in the in-memory branch: the symbol slice serves
             // only the grouped-partition transpose.
             let sym = match &index {
@@ -2309,6 +2540,7 @@ fn try_window_join_direct(
             parts.push(WjPart {
                 ts: WjSlice::i64s(&ts_full[..rows], WjOwner::Disk(Arc::clone(part))),
                 args: arg_slices,
+                flags,
                 sym,
                 index,
             });
@@ -2316,7 +2548,7 @@ fn try_window_join_direct(
     }
     let _ = &mem_guard;
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_direct setup_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -2375,7 +2607,7 @@ fn try_window_join_direct(
         .collect();
 
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_direct scatter_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );
@@ -2405,7 +2637,7 @@ fn try_window_join_direct(
             Err(e) => return Some(Err(e)),
         }
         if let Some(t) = t_prof {
-            eprintln!(
+            crate::log_line!(
                 "[exec-profile] wj_direct transpose_ms={:.1}",
                 t.elapsed().as_secs_f64() * 1e3
             );
@@ -2491,7 +2723,7 @@ fn try_window_join_direct(
         Err(e) => return Some(Err(e)),
     };
     if let Some(t) = t_prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] wj_direct sweep_ms={:.1}",
             t.elapsed().as_secs_f64() * 1e3
         );

@@ -151,6 +151,27 @@ impl TierRegistry {
         crate::lock(&self.write_state).move_wanted.contains(&date)
     }
 
+    /// Test-only: put `date` into the finalization fence exactly as
+    /// `MoveGuard::begin_finalize_within` does (sets `move_wanted`
+    /// and wakes queued writers), without a mover thread, so a test
+    /// can hold a write guard on another thread and prove what a
+    /// nested/fresh-thread `begin_write` does against the fence
+    /// (#382 round 13 lock-order probe).
+    #[cfg(test)]
+    pub(crate) fn force_move_wanted_for_test(&self, date: Date) {
+        crate::lock(&self.write_state).move_wanted.insert(date);
+        self.write_cv.notify_all();
+    }
+
+    /// Test-only counterpart of [`Self::force_move_wanted_for_test`]:
+    /// clears the fence flag and wakes queued writers, as a mover
+    /// timeout/finish would.
+    #[cfg(test)]
+    pub(crate) fn clear_move_wanted_for_test(&self, date: Date) {
+        crate::lock(&self.write_state).move_wanted.remove(&date);
+        self.write_cv.notify_all();
+    }
+
     /// Register a live-table writer flush hook (pruned when dead).
     pub fn register_flush_hook(&self, hook: Arc<dyn FlushHook>) {
         crate::lock(&self.flush_hooks).push(hook);

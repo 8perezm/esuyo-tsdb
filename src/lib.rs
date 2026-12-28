@@ -86,6 +86,7 @@ pub mod delete_sched;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
+pub mod logging;
 pub mod manifest;
 pub(crate) mod manifest_recovery;
 pub(crate) mod manifest_writer;
@@ -125,7 +126,7 @@ pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use partition::{
     set_deferred_sync_fault, set_post_presync_hook, set_slow_fsync_ms, set_staging_sync_fault,
-    set_sync_dir_fault, set_sync_dir_fault_for_root, set_sync_live_delay_ms,
+    set_sync_dir_fault, set_sync_dir_fault_for_root, set_sync_live_delay_ms, set_writer_sync_fault,
 };
 pub use partition::{
     verify_data_dir, verify_partition_checksums_report, ChecksumsSidecarState,
@@ -282,6 +283,59 @@ pub fn insert_fsync_count() -> u64 {
     #[cfg(any(test, feature = "fault-inject"))]
     {
         INSERT_FSYNC_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    {
+        0
+    }
+}
+
+/// `Table::flush` call counter (#382 round 14): proves how often
+/// the per-statement durability paths reach a table flush (e.g.
+/// standalone autocommit writes via `Engine::sync`).
+#[cfg(any(test, feature = "fault-inject"))]
+static FLUSH_CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one `Table::flush` entry (see [`flush_call_count`]).
+pub(crate) fn note_flush_call() {
+    #[cfg(any(test, feature = "fault-inject"))]
+    FLUSH_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Number of `Table::flush` calls recorded (0 unless built with
+/// `feature = "fault-inject"`; see [`note_flush_call`]).
+#[doc(hidden)]
+pub fn flush_call_count() -> u64 {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        FLUSH_CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    {
+        0
+    }
+}
+
+/// Writer files cloned by `PartitionWriter::sync_file_clones`
+/// (#382 round 14): counts fd clones made for parallel flush syncs,
+/// so a probe can prove the fast path clones nothing.
+#[cfg(any(test, feature = "fault-inject"))]
+static WRITER_FILES_CLONED_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Record `n` writer files cloned for a fanned flush sync.
+pub(crate) fn note_writer_files_cloned(n: u64) {
+    #[cfg(any(test, feature = "fault-inject"))]
+    WRITER_FILES_CLONED_COUNT.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Number of writer files cloned for fanned flush syncs (0 unless
+/// built with `feature = "fault-inject"`).
+#[doc(hidden)]
+pub fn writer_files_cloned_count() -> u64 {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        WRITER_FILES_CLONED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
     }
     #[cfg(not(any(test, feature = "fault-inject")))]
     {

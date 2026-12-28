@@ -210,6 +210,10 @@ pub struct ClusterState {
     poll_lock: Mutex<()>,
     /// Failed client-authentication backoff (M-4).
     pub(crate) auth_throttle: Arc<crate::auth_throttle::AuthThrottle>,
+    /// Last leader identity already written to the log (#506):
+    /// outer `None` = no poll round observed yet, `Some(leader)`
+    /// = that leader (itself possibly `None`) was the last logged.
+    leader_log_state: std::sync::Mutex<Option<Option<usize>>>,
 }
 
 impl ClusterState {
@@ -233,6 +237,7 @@ impl ClusterState {
             metrics: Arc::new(crate::ops::MetricsRegistry::new()),
             poll_lock: Mutex::new(()),
             auth_throttle: Arc::new(crate::auth_throttle::AuthThrottle::from_env()),
+            leader_log_state: std::sync::Mutex::new(None),
         })
     }
 
@@ -466,6 +471,19 @@ impl ClusterState {
                 }
             }
         }
+        // Log leader changes (#506): the gateway previously logged
+        // no leader/election lines at all, so a failover could not
+        // be placed in wall-clock time from its log. One line per
+        // change (plus the first observation), via the one
+        // timestamped logging path.
+        let infos = self.snapshot().await;
+        let current = Self::leader_from(&infos);
+        let mut state = crate::lock(&self.leader_log_state);
+        if let Some(msg) = leader_log_message(*state, current, &infos) {
+            *state = Some(current);
+            drop(state);
+            crate::log_line!("{msg}");
+        }
     }
 
     async fn poll_loop(self: Arc<Self>) {
@@ -473,6 +491,40 @@ impl ClusterState {
             self.poll_once().await;
             tokio::time::sleep(Duration::from_millis(self.config.poll_interval_ms.max(10))).await;
         }
+    }
+}
+
+/// Leader label for log lines: the node's own label, or `none`.
+fn leader_label(infos: &[NodeInfo], idx: Option<usize>) -> String {
+    idx.and_then(|i| infos.get(i))
+        .map(|info| info.spec.label())
+        .unwrap_or_else(|| "none".to_string())
+}
+
+/// The log line for a poll round's leader observation (#506), or
+/// `None` when the leader is unchanged since the last logged one.
+/// `state` is the outer-`None`-unobserved / `Some(last)` pair held
+/// in [`ClusterState::leader_log_state`].
+fn leader_log_message(
+    state: Option<Option<usize>>,
+    current: Option<usize>,
+    infos: &[NodeInfo],
+) -> Option<String> {
+    let term = current
+        .and_then(|i| infos.get(i))
+        .map(|info| info.term)
+        .unwrap_or(0);
+    match state {
+        None => Some(format!(
+            "[gateway] leader: {} (term {term})",
+            leader_label(infos, current)
+        )),
+        Some(previous) if previous != current => Some(format!(
+            "[gateway] leader changed: {} -> {} (term {term})",
+            leader_label(infos, previous),
+            leader_label(infos, current)
+        )),
+        Some(_) => None,
     }
 }
 
@@ -795,6 +847,63 @@ mod tests {
         assert_eq!(i32::from_be_bytes(pkt[12..16].try_into().unwrap()), 99);
 
         accept_task.abort();
+    }
+
+    #[test]
+    fn leader_log_message_covers_change_and_steady_states() {
+        // N=5 transitions of the #506 leader-change log line.
+        fn info(idx: usize, term: u64) -> NodeInfo {
+            NodeInfo {
+                idx,
+                spec: NodeSpec::parse(&format!(
+                    "127.0.0.1:{}@127.0.0.1:{}",
+                    6100 + idx,
+                    6200 + idx
+                ))
+                .expect("spec"),
+                role: Some(Role::Leader),
+                term,
+                healthy: true,
+                applied_seq: 0,
+                last_seq: 0,
+                lag_records: 0,
+                lag_ms: 0,
+                reads: 0,
+                writes: 0,
+                in_flight: 0,
+            }
+        }
+        let infos = vec![info(0, 3), info(1, 5)];
+        // First observation logs the current leader.
+        assert_eq!(
+            leader_log_message(None, Some(1), &infos).as_deref(),
+            Some(format!("[gateway] leader: {} (term 5)", infos[1].spec.label()).as_str())
+        );
+        // Steady state logs nothing.
+        assert_eq!(leader_log_message(Some(Some(1)), Some(1), &infos), None);
+        assert_eq!(leader_log_message(Some(None), None, &infos), None);
+        // Failover and leader loss each log exactly one line.
+        assert_eq!(
+            leader_log_message(Some(Some(0)), Some(1), &infos).as_deref(),
+            Some(
+                format!(
+                    "[gateway] leader changed: {} -> {} (term 5)",
+                    infos[0].spec.label(),
+                    infos[1].spec.label()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            leader_log_message(Some(Some(1)), None, &infos).as_deref(),
+            Some(
+                format!(
+                    "[gateway] leader changed: {} -> none (term 0)",
+                    infos[1].spec.label()
+                )
+                .as_str()
+            )
+        );
     }
 
     #[test]

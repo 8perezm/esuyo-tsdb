@@ -488,49 +488,105 @@ pub(crate) fn enter_operator_ceiling_if_absent(limit: u64) -> OperatorCeilingGua
     }
 }
 
-/// Why an idle-timeout GUC value was rejected (#345), mirroring
-/// PostgreSQL 16's two error shapes (both SQLSTATE `22023`).
+/// The integer-millisecond timeout GUCs (round 2, F1): every entry
+/// path (wire `SET`/`SET LOCAL`, `set_config`, `ALTER ROLE ... SET`,
+/// startup packet) validates and canonicalises these values exactly
+/// as PostgreSQL does, so no accepted value can later be silently
+/// ignored by a resolver. `deadlock_timeout` is validated but has no
+/// effect in esuyo (no deadlock detector), as are
+/// `client_connection_check_interval` and `transaction_timeout`
+/// (a PG 17+ name esuyo accepts); the rest are honoured.
+/// `deadlock_timeout`'s valid range starts at 1 ms (PG).
+pub(crate) const TIMEOUT_GUCS: [&str; 7] = [
+    "statement_timeout",
+    "lock_timeout",
+    "deadlock_timeout",
+    "client_connection_check_interval",
+    "transaction_timeout",
+    "idle_in_transaction_session_timeout",
+    "idle_session_timeout",
+];
+
+/// The esuyo per-role limit/precision GUCs (#513, round 2): stored
+/// by `ALTER ROLE ... SET`, resolved into a session at login (and
+/// re-resolved on RESET/DISCARD ALL/FLOOR switches — one resolution
+/// path, `resolve_role_limits` in the pg layer and
+/// `Engine::resolve_role_limits_store` in the sql layer).
+pub(crate) const ROLE_LIMIT_GUCS: [&str; 3] = [
+    "esuyo_query_memory_limit",
+    "esuyo_result_memory_limit",
+    "esuyo_timestamp_precision",
+];
+
+/// Whether `name` is one of the integer-ms timeout GUCs above.
+pub(crate) fn is_timeout_guc(name: &str) -> bool {
+    TIMEOUT_GUCS.contains(&name)
+}
+
+/// Minimum valid value (ms) for a timeout GUC: PG's
+/// `deadlock_timeout` range is `1 .. 2147483647`, the rest `0 ..`.
+pub(crate) fn timeout_guc_min_ms(name: &str) -> i64 {
+    if name == "deadlock_timeout" {
+        1
+    } else {
+        0
+    }
+}
+
+/// Why a timeout GUC value was rejected (#345/#354, round 2 F1),
+/// mirroring PostgreSQL 16's error shapes (all SQLSTATE `22023`;
+/// PG 16.16 measured, PG 18.7 agrees except the range shape gains
+/// `ms` suffixes there — esuyo reports server version 160000).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IdleTimeoutValueError {
     /// Unparseable value: PG `invalid value for parameter "...": "..."`.
     Invalid,
-    /// Outside `0 .. 2147483647` ms: PG `-5 ms is outside the valid
-    /// range for parameter "..." (0 .. 2147483647)` (value in ms,
-    /// rounded as PG rounds).
+    /// Below the valid range (rounded ms): PG `-5 ms is outside the
+    /// valid range for parameter "..." (0 .. 2147483647)`.
     OutOfRange(i64),
+    /// Positive value past the int range: PG reports it as
+    /// `invalid value for parameter "...": "..."` with hint
+    /// `Value exceeds integer range.` (measured on PG 16.16/18.7
+    /// for `2147483648ms`, `999999999999ms`, `25d`).
+    ExceedsIntegerRange,
+}
+
+impl IdleTimeoutValueError {
+    /// PostgreSQL's message for this rejection of `value` for
+    /// parameter `name` (the unit hint on `Invalid` is not emitted:
+    /// esuyo's `ErrorInfo` carries no hint field).
+    pub(crate) fn message(&self, name: &str, value: &str) -> String {
+        match self {
+            IdleTimeoutValueError::Invalid | IdleTimeoutValueError::ExceedsIntegerRange => {
+                format!("invalid value for parameter \"{name}\": \"{value}\"")
+            }
+            IdleTimeoutValueError::OutOfRange(ms) => format!(
+                "{ms} ms is outside the valid range for parameter \"{name}\" ({} .. 2147483647)",
+                timeout_guc_min_ms(name)
+            ),
+        }
+    }
 }
 
 /// Parse a PostgreSQL integer-ms timeout value (bare = milliseconds;
-/// suffixes `us`/`ms`/`s`/`min`/`h`/`d` and long forms) for the two
-/// idle-timeout GUCs. Sub-millisecond results round half-to-even
-/// (PG uses `rint`): `500us`→0, `1500us`→2, `2500us`→2.
-fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
-    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
+/// suffixes exactly `us`/`ms`/`s`/`min`/`h`/`d`, as in PostgreSQL's
+/// unit list for these GUCs — long forms such as `day`/`hour`/
+/// `microseconds` and other short forms such as `sec`/`hr` are
+/// rejected, #354, measured on PG 16.16 and 18.7; suffixes are
+/// case-sensitive lowercase (`5S`/`5MS` rejected, round-2 oracle)
+/// for every integer-ms timeout GUC. Sub-millisecond results round
+/// half-to-even (PG uses `rint`): `500us`→0, `1500us`→2,
+/// `2500us`→2, `-0.5ms`→0.
+fn parse_timeout_ms(raw: &str, min_ms: i64) -> Result<u64, IdleTimeoutValueError> {
+    let v = raw.trim().trim_matches('\'').trim();
     if v.is_empty() {
         return Err(IdleTimeoutValueError::Invalid);
     }
+    // Order matters: `ms`/`us`/`min` must be tried before `s`.
     const SUFFIXES: &[(&str, f64)] = &[
-        ("microseconds", 0.001),
-        ("microsecond", 0.001),
-        ("milliseconds", 1.0),
-        ("millisecond", 1.0),
-        ("seconds", 1_000.0),
-        ("second", 1_000.0),
-        ("minutes", 60_000.0),
-        ("minute", 60_000.0),
-        ("hours", 3_600_000.0),
-        ("hour", 3_600_000.0),
-        ("days", 86_400_000.0),
-        ("day", 86_400_000.0),
         ("us", 0.001),
-        ("µs", 0.001),
         ("ms", 1.0),
-        ("secs", 1_000.0),
-        ("sec", 1_000.0),
-        ("mins", 60_000.0),
         ("min", 60_000.0),
-        ("hrs", 3_600_000.0),
-        ("hr", 3_600_000.0),
         ("s", 1_000.0),
         ("h", 3_600_000.0),
         ("d", 86_400_000.0),
@@ -538,9 +594,7 @@ fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
     let (num, mult) = SUFFIXES
         .iter()
         .find(|(suf, _)| v.ends_with(suf))
-        .map_or((v.as_str(), 1.0), |(suf, m)| {
-            (v[..v.len() - suf.len()].trim(), *m)
-        });
+        .map_or((v, 1.0), |(suf, m)| (v[..v.len() - suf.len()].trim(), *m));
     let n: f64 = num
         .trim()
         .parse()
@@ -549,15 +603,37 @@ fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
         return Err(IdleTimeoutValueError::Invalid);
     }
     let ms = (n * mult).round_ties_even();
-    if ms < 0.0 {
+    if ms < min_ms as f64 {
         return Err(IdleTimeoutValueError::OutOfRange(ms as i64));
     }
     if ms > 2_147_483_647.0 {
-        return Err(IdleTimeoutValueError::OutOfRange(
-            ms.min(i64::MAX as f64) as i64
-        ));
+        return Err(IdleTimeoutValueError::ExceedsIntegerRange);
     }
     Ok(ms as u64)
+}
+
+fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
+    parse_timeout_ms(raw, 0)
+}
+
+/// Validate + canonicalise a timeout-GUC value by GUC name (round 2,
+/// F1): the single grammar every entry path shares, so a value
+/// accepted anywhere is one the resolvers can apply.
+pub(crate) fn canonical_timeout_guc_value(
+    name: &str,
+    raw: &str,
+) -> Result<String, IdleTimeoutValueError> {
+    Ok(canonical_timeout_ms(parse_timeout_ms(
+        raw,
+        timeout_guc_min_ms(name),
+    )?))
+}
+
+/// Parse a bare integer-ms timeout value (min 0) to milliseconds,
+/// `None` when unparseable (resolver fallback for legacy values
+/// stored before entry-path validation existed).
+pub(crate) fn timeout_ms_value(raw: &str) -> Option<u64> {
+    parse_timeout_ms(raw, 0).ok()
 }
 
 /// PostgreSQL's SHOW form for an integer-ms timeout: the largest
@@ -930,12 +1006,53 @@ mod tests {
             ("'150ms'", Ok("150ms")),
             ("not-a-time", Err(IdleTimeoutValueError::Invalid)),
             ("10x", Err(IdleTimeoutValueError::Invalid)),
+            // #354: PostgreSQL's integer-ms unit list is exactly
+            // `us`, `ms`, `s`, `min`, `h`, `d` (measured on PG 16.16
+            // and PG 18.7); long unit names and other short forms
+            // (`sec`, `hr`, ...) are `invalid value ...` (22023).
+            ("1day", Err(IdleTimeoutValueError::Invalid)),
+            ("1 days", Err(IdleTimeoutValueError::Invalid)),
+            ("1 hour", Err(IdleTimeoutValueError::Invalid)),
+            ("1hour", Err(IdleTimeoutValueError::Invalid)),
+            ("1hours", Err(IdleTimeoutValueError::Invalid)),
+            ("1minute", Err(IdleTimeoutValueError::Invalid)),
+            ("1minutes", Err(IdleTimeoutValueError::Invalid)),
+            ("1second", Err(IdleTimeoutValueError::Invalid)),
+            ("1seconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1000milliseconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1000 microseconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1000microseconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1sec", Err(IdleTimeoutValueError::Invalid)),
+            ("1secs", Err(IdleTimeoutValueError::Invalid)),
+            ("1mins", Err(IdleTimeoutValueError::Invalid)),
+            ("1hr", Err(IdleTimeoutValueError::Invalid)),
+            ("1hrs", Err(IdleTimeoutValueError::Invalid)),
+            ("1000µs", Err(IdleTimeoutValueError::Invalid)),
             ("", Err(IdleTimeoutValueError::Invalid)),
             ("-5ms", Err(IdleTimeoutValueError::OutOfRange(-5))),
+            // Round 2 oracle (PG 16.16 + 18.7): positive overflow is
+            // `invalid value ...` + "Value exceeds integer range"
+            // hint, not the range shape the negative case uses.
             (
                 "3000000000ms",
-                Err(IdleTimeoutValueError::OutOfRange(3_000_000_000)),
+                Err(IdleTimeoutValueError::ExceedsIntegerRange),
             ),
+            (
+                "2147483648ms",
+                Err(IdleTimeoutValueError::ExceedsIntegerRange),
+            ),
+            (
+                "999999999999ms",
+                Err(IdleTimeoutValueError::ExceedsIntegerRange),
+            ),
+            ("25d", Err(IdleTimeoutValueError::ExceedsIntegerRange)),
+            ("2147483647ms", Ok("2147483647ms")),
+            // Case-sensitive lowercase units (round-2 oracle).
+            ("5S", Err(IdleTimeoutValueError::Invalid)),
+            ("5MS", Err(IdleTimeoutValueError::Invalid)),
+            ("5MIN", Err(IdleTimeoutValueError::Invalid)),
+            ("-0.5ms", Ok("0")),
+            ("1e3ms", Ok("1s")),
         ];
         for (raw, expect) in cases {
             let got = engine.canonical_idle_timeout_value(raw);
@@ -947,6 +1064,33 @@ mod tests {
             engine.idle_timeout_ms_value("1500us"),
             Ok(2),
             "rint half-to-even"
+        );
+        // Round 2: the by-name grammar carries each GUC's range
+        // (deadlock_timeout min 1 ms; PG oracle) and message shapes.
+        assert_eq!(
+            canonical_timeout_guc_value("deadlock_timeout", "0"),
+            Err(IdleTimeoutValueError::OutOfRange(0)),
+            "deadlock_timeout min 1"
+        );
+        assert_eq!(
+            canonical_timeout_guc_value("deadlock_timeout", "1"),
+            Ok("1ms".to_string())
+        );
+        assert_eq!(
+            canonical_timeout_guc_value("statement_timeout", "5000"),
+            Ok("5s".to_string())
+        );
+        assert_eq!(
+            IdleTimeoutValueError::OutOfRange(-5).message("statement_timeout", "-5ms"),
+            "-5 ms is outside the valid range for parameter \"statement_timeout\" (0 .. 2147483647)"
+        );
+        assert_eq!(
+            IdleTimeoutValueError::OutOfRange(0).message("deadlock_timeout", "0"),
+            "0 ms is outside the valid range for parameter \"deadlock_timeout\" (1 .. 2147483647)"
+        );
+        assert_eq!(
+            IdleTimeoutValueError::ExceedsIntegerRange.message("statement_timeout", "25d"),
+            "invalid value for parameter \"statement_timeout\": \"25d\""
         );
     }
 }

@@ -95,7 +95,7 @@ fn raise_nofile_limit() {
                 if lim.rlim_cur < wanted {
                     lim.rlim_cur = wanted;
                     if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
-                        eprintln!(
+                        crate::log_line!(
                             "[auth-throttle] setrlimit(RLIMIT_NOFILE, {wanted}) failed; \
                                  keeping current limit"
                         );
@@ -197,11 +197,13 @@ fn parse_bounded_env_value(name: &str, raw: &str, lo: u64, hi: u64) -> Option<u6
     match raw.trim().parse::<u64>() {
         Ok(n) if (lo..=hi).contains(&n) => Some(n),
         Ok(n) => {
-            eprintln!("[auth-throttle] ignoring {name}={n}: outside [{lo}, {hi}], using default");
+            crate::log_line!(
+                "[auth-throttle] ignoring {name}={n}: outside [{lo}, {hi}], using default"
+            );
             None
         }
         Err(_) => {
-            eprintln!("[auth-throttle] ignoring malformed {name}: using default");
+            crate::log_line!("[auth-throttle] ignoring malformed {name}: using default");
             None
         }
     }

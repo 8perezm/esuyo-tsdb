@@ -1,5 +1,33 @@
 use super::*;
 
+/// Round 2 (#248 review F5): backup tree walks must exclude
+/// `.drop-trash-*` generations entirely, so a background reaper
+/// deleting deferred trash can never race a backup/verify walk
+/// (a listed-then-vanished file would fail the backup).
+#[test]
+fn collect_tree_excludes_drop_trash() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let live = root.join("2026.12.11/t");
+    let trash = root.join("2026.12.11/.drop-trash-74657374-1-0");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::write(live.join(".schema"), b"ts:timestamp\n").unwrap();
+    std::fs::write(live.join("ts"), b"0123456789").unwrap();
+    std::fs::write(trash.join(".schema"), b"ts:timestamp\n").unwrap();
+    std::fs::write(trash.join("ts"), b"0123456789").unwrap();
+    let (dirs, files) = backup_tree::collect_tree(root).expect("collect");
+    assert!(
+        files.iter().any(|f| f == "2026.12.11/t/ts"),
+        "live files listed: {files:?}"
+    );
+    assert!(
+        !dirs.iter().any(|d| d.contains(".drop-trash-"))
+            && !files.iter().any(|f| f.contains(".drop-trash-")),
+        "trash excluded from backup walk: dirs={dirs:?} files={files:?}"
+    );
+}
+
 #[test]
 fn crc32c_known_vector() {
     // CRC32C check value for "123456789" (Castagnoli).

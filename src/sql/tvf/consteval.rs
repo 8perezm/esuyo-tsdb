@@ -583,3 +583,36 @@ pub(super) fn check_points(count: u128, limit_bytes: u64, what: &str) -> Result<
     }
     Ok(())
 }
+
+/// Refuse an expansion known only by a lower bound on its row
+/// count (`count_at_least`, e.g. `MAX_TVF_POINTS + 1` for a float
+/// or calendar series whose exact count is not computed): the
+/// message states the bound truthfully ("more than N rows")
+/// instead of inventing an exact count (#103). The memory limit
+/// is named as exceeded only when even the lower-bound estimate
+/// passes it, so it is certainly binding too.
+pub(super) fn check_points_at_least(
+    count_at_least: u128,
+    limit_bytes: u64,
+    what: &str,
+) -> Result<()> {
+    let eff: u128 = if limit_bytes == 0 {
+        u128::MAX
+    } else {
+        u128::from(limit_bytes)
+    };
+    let est = count_at_least.saturating_mul(TVF_ROW_BYTES);
+    if est > eff {
+        return Err(Error::ResultTooLarge(format!(
+            "{what} would produce more than {MAX_TVF_POINTS} rows \
+             (at least about {est} bytes), exceeding both \
+             the {MAX_TVF_POINTS}-row expansion cap and the per-query memory \
+             limit of {eff} bytes"
+        )));
+    }
+    Err(Error::ResultTooLarge(format!(
+        "{what} would produce more than {MAX_TVF_POINTS} rows \
+         (at least about {est} bytes), exceeding the \
+         {MAX_TVF_POINTS}-row expansion cap"
+    )))
+}

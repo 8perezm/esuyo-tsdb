@@ -864,7 +864,7 @@ fn fail(job: &Job, err: (std::io::ErrorKind, String)) {
 fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
     let backoff_ms = crate::bg_seal::requeue_backoff_ms(job.attempts);
     stats_add(|s| s.retries += 1);
-    eprintln!(
+    crate::log_line!(
         "[repl] bg vacuum job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
         job.root.display(),
         job.date,

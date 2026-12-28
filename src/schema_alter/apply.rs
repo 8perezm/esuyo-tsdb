@@ -84,7 +84,7 @@ fn publish_and_swap(
     let publish_started = std::time::Instant::now();
     let mut result = run_publish();
     if alter_timing_enabled() {
-        eprintln!(
+        crate::log_line!(
             "[esuyo-alter-timing] publish table={} txid={} elapsed={:?} ok={}",
             spec.table,
             spec.txid,
@@ -101,14 +101,14 @@ fn publish_and_swap(
                 return result;
             }
             Err(rb_err) => {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] ALTER publish rollback failed for {:?} ({rb_err:?}); \
                      attempting roll-forward",
                     spec.table
                 );
                 result = run_publish();
                 if result.is_err() {
-                    eprintln!(
+                    crate::log_line!(
                         "[esuyo] ALTER publish roll-forward also failed for {:?}; \
                          the table may be partially converted — restart required",
                         spec.table
@@ -223,7 +223,7 @@ pub(super) fn publish_fs(root: &Path, ctx: &AlterCtx, spec: &AlterSpec) -> Resul
     })();
     if result.is_err() {
         if let Err(rb_err) = rollback_all(&snaps, &cluster_path, cluster_before.as_deref()) {
-            eprintln!(
+            crate::log_line!(
                 "[esuyo] ALTER recovery rollback failed for {:?} ({rb_err:?}); \
                  the ALTER journal is retained and will be retried",
                 spec.table
@@ -361,7 +361,7 @@ pub(crate) fn leader_prebuild_alter(
     // build is complete and durable, the ALTER is not yet proposed.
     alter_prebuild_pause_hook();
     if alter_timing_enabled() {
-        eprintln!(
+        crate::log_line!(
             "[esuyo-alter-timing] prebuild table={table} txid={txid} elapsed={:?}",
             build_started.elapsed()
         );

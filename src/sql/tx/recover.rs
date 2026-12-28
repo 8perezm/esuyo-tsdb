@@ -67,7 +67,7 @@ impl crate::Engine {
         // visited-count check.
         let scan_from = from.max(wal.first_seq());
         if scan_from > from {
-            eprintln!(
+            crate::log_line!(
                 "[repl] startup tx scan: WAL head truncated above persisted applied_seq {} \
                  (first={}, last={last}); adopting retained head at seq {scan_from}",
                 from.saturating_sub(1),

@@ -21,7 +21,7 @@ pub(super) const COLUMN_WIDTH: usize = 8;
 /// Below this much elapsed time the device is not what the caller is
 /// waiting on (page cache or RAM disk), and starting threads would
 /// only add to the statement.
-const FAN_OUT_AFTER: Duration = Duration::from_micros(300);
+pub(crate) const FAN_OUT_AFTER: Duration = Duration::from_micros(300);
 
 /// Run `f` over `items` and return the results in item order. Items run
 /// inline until they have taken [`FAN_OUT_AFTER`]; the rest then run on
@@ -48,6 +48,23 @@ pub(crate) fn fan_out<T: Send, R: Send>(
         results.extend(side_by_side(width, rest, &f));
     }
     results.into_iter().collect()
+}
+
+/// [`fan_out`] without its inline probe: every item goes straight to
+/// the threaded drain. For callers that already probed inline
+/// themselves (the #382 round-14 `Table::flush` fast path synced a
+/// prefix in place and only cloned fds for the remainder once the
+/// device proved slow) — re-probing would re-run the first remainder
+/// item inline and double the slow-device prefix cost.
+pub(crate) fn fan_out_now<T: Send, R: Send>(
+    width: usize,
+    items: Vec<T>,
+    f: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    side_by_side(width, items, &f).into_iter().collect()
 }
 
 /// [`fan_out`]'s threaded part.

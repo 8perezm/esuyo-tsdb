@@ -73,6 +73,16 @@ pub(super) fn collect_tree(root: &Path) -> OpsResult<(Vec<String>, Vec<String>)>
             if dir == root && ft.is_file() && is_root_lock_file(&path) {
                 continue;
             }
+            // Round 2 (#248 review F5): detached DROP generations
+            // (`.drop-trash-*`) are excluded entirely — the
+            // background reaper may delete one at any moment, so
+            // listing it here would race the backup/verify walk
+            // (a listed-then-vanished file fails the backup).
+            if crate::database::is_drop_trash_name(
+                path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            ) {
+                continue;
+            }
             let rel = rel_slash_string(root, &path)?;
             if ft.is_dir() {
                 dirs.push(rel);
@@ -211,6 +221,15 @@ fn find_partition_dirs(root: &Path) -> OpsResult<Vec<PathBuf>> {
         for path in entries {
             let ft = fs::symlink_metadata(&path)?.file_type();
             if ft.is_dir() {
+                // Round 2: never descend into (or record) detached
+                // DROP generations — same exclusion as
+                // `collect_tree`, so the source scan cannot verdict
+                // a trash dir the reaper is deleting underfoot.
+                if crate::database::is_drop_trash_name(
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                ) {
+                    continue;
+                }
                 walk(&path, out, recorded)?;
             }
         }
