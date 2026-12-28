@@ -289,6 +289,59 @@ pub fn insert_fsync_count() -> u64 {
     }
 }
 
+/// `Table::flush` call counter (#382 round 14): proves how often
+/// the per-statement durability paths reach a table flush (e.g.
+/// standalone autocommit writes via `Engine::sync`).
+#[cfg(any(test, feature = "fault-inject"))]
+static FLUSH_CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record one `Table::flush` entry (see [`flush_call_count`]).
+pub(crate) fn note_flush_call() {
+    #[cfg(any(test, feature = "fault-inject"))]
+    FLUSH_CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Number of `Table::flush` calls recorded (0 unless built with
+/// `feature = "fault-inject"`; see [`note_flush_call`]).
+#[doc(hidden)]
+pub fn flush_call_count() -> u64 {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        FLUSH_CALL_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    {
+        0
+    }
+}
+
+/// Writer files cloned by `PartitionWriter::sync_file_clones`
+/// (#382 round 14): counts fd clones made for parallel flush syncs,
+/// so a probe can prove the fast path clones nothing.
+#[cfg(any(test, feature = "fault-inject"))]
+static WRITER_FILES_CLONED_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Record `n` writer files cloned for a fanned flush sync.
+pub(crate) fn note_writer_files_cloned(n: u64) {
+    #[cfg(any(test, feature = "fault-inject"))]
+    WRITER_FILES_CLONED_COUNT.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Number of writer files cloned for fanned flush syncs (0 unless
+/// built with `feature = "fault-inject"`).
+#[doc(hidden)]
+pub fn writer_files_cloned_count() -> u64 {
+    #[cfg(any(test, feature = "fault-inject"))]
+    {
+        WRITER_FILES_CLONED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(any(test, feature = "fault-inject")))]
+    {
+        0
+    }
+}
+
 // Checkpoint-path fsync counter (#495): counts successful file
 // syncs at the checkpoint chokepoints (the scoped checkpoint sync
 // loops and the manifest-certification syncs) on the *calling

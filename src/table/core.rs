@@ -533,18 +533,50 @@ impl Table {
     /// workers would queue behind a MOVE finalization while the
     /// mover waits for this caller's active count to drain — a
     /// circular wait until the mover's finalize timeout.
+    ///
+    /// #382 round 14 (review speed): the cached syncs are
+    /// serial-first — writers sync in place until
+    /// [`crate::partition::FAN_OUT_AFTER`] elapses, and only the
+    /// remainder clones fds for the fan-out. Standalone autocommit
+    /// flushes after every write, so on a fast device the round-12
+    /// clone-everything-first shape paid ~30 fd clones per flush
+    /// for zero parallelism (counter-verified: 200 DELETEs → 200
+    /// flushes → 6,000 clones). The inline comment at the cached
+    /// syncs carries the details; the stall behaviour is unchanged.
     pub fn flush(&self) -> Result<()> {
+        crate::note_flush_call();
         if self.is_read_only() {
             return Ok(()); // read-only tables hold no writers/dictionary writer
         }
         crate::lock(&self.symbols).flush()?;
         let dirty: Vec<Date> = {
             let mut writers = crate::lock(&self.writers);
+            // Serial-first (#382 round 14): standalone autocommit
+            // calls flush after EVERY write (Engine::sync), and on a
+            // fast device (tmpfs/page cache) every sync completes
+            // inside fan_out's inline probe — cloning every fd and
+            // building the groups first was pure per-statement
+            // overhead (~30 try_clone + PathBuf clones per flush at
+            // five partitions, counter-verified) with no parallelism
+            // gained. Sync writers in place (sync_all, no clones)
+            // until the same threshold fan_out uses is crossed; only
+            // the remainder pays clone + fan-out via fan_out_now
+            // (no second inline probe). On a slow device the first
+            // writer still pays one serial sync — bounded by its own
+            // column count — and the rest fan out as in round 12, so
+            // the stall fix is unchanged. The writers lock is held
+            // throughout; any error returns before the drain below,
+            // keeping dirty_evicted intact for a retry.
+            let started = std::time::Instant::now();
             let mut groups = Vec::new();
             for writer in writers.values_mut() {
+                if groups.is_empty() && started.elapsed() < crate::partition::FAN_OUT_AFTER {
+                    writer.sync_all()?;
+                    continue;
+                }
                 groups.push(writer.sync_file_clones()?);
             }
-            crate::partition::fan_out(crate::partition::PARTITION_WIDTH, groups, |group| {
+            crate::partition::fan_out_now(crate::partition::PARTITION_WIDTH, groups, |group| {
                 for (path, file) in &group.blobs {
                     crate::table::writer::sync_writer_file(file, path)?;
                 }
@@ -557,7 +589,7 @@ impl Table {
             // flushed to the OS but never fsynced (snapshot creation and
             // WAL compaction rely on this reaching them). Drain only
             // after every cached sync succeeded (#382 round 13): on a
-            // fan-out error above, `?` returns with
+            // sync error above, `?` returns with
             // `dirty_evicted` intact, so a retrying flush still
             // reaches the evicted partitions. The writers lock was
             // held across the fan-out, so no eviction can have added

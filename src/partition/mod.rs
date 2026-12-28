@@ -63,7 +63,7 @@ thread_local! {
 }
 mod audit;
 mod fanout;
-pub(crate) use self::fanout::{fan_out, PARTITION_WIDTH};
+pub(crate) use self::fanout::{fan_out, fan_out_now, FAN_OUT_AFTER, PARTITION_WIDTH};
 mod integrity;
 mod journal;
 mod live;

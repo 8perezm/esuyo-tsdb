@@ -258,6 +258,7 @@ impl PartitionWriter {
         for (writer, path) in self.columns.iter().zip(self.paths.iter()) {
             cols.push((path.clone(), writer.get_ref().try_clone()?));
         }
+        crate::note_writer_files_cloned((blobs.len() + cols.len()) as u64);
         Ok(WriterSyncGroup { blobs, cols })
     }
 
