@@ -675,11 +675,18 @@ impl crate::Engine {
             // Duplicate/replay of this exact commit is a no-op — do not
             // rewrite the pointer (it may name a later tx on a node whose
             // log overlaps; seq order still makes the last apply win).
+            // #509: except when the payload rename was lost while the
+            // pointer rename survived (staging name likewise gone —
+            // replicated staging is not dir-synced): then fall through
+            // and re-publish, rebuilding the bitmap from the record
+            // bytes. Boot recovery deferred this pointer to exactly
+            // this replay; skipping here would leave it dangling.
             let previous = DeletedPointer::read_from(&part_root)?;
-            if previous
-                .as_ref()
-                .is_some_and(|p| p.txid == txid && p.layout == part.layout)
-            {
+            if previous.as_ref().is_some_and(|p| {
+                p.txid == txid
+                    && p.layout == part.layout
+                    && (p.bitmap_len == 0 || p.bitmap_path(&part_root).is_file())
+            }) {
                 continue;
             }
 
@@ -749,8 +756,12 @@ impl crate::Engine {
                 // outside the guard (see `gc_inert_overlay_artifacts`).
                 // #507: replicated variant (no directory fsync): the
                 // bytes ride the WAL record, so replay re-stages them
-                // after a crash; the pointer flip's directory fsync in
-                // phase B still makes the rename durable.
+                // after a crash. #509: phase-B publish deliberately
+                // does not sync the directory either; boot recovery
+                // renames the surviving staging file or defers the
+                // live pointer to replay (which rebuilds the bitmap
+                // from the record), and retention stays clamped
+                // until a whole-tree sync persists the rename.
                 // #382 remainder (a): pre-stage the pointer temp
                 // here too, so phase B pays only rename + dir sync.
                 if !bitmap_bytes.is_empty() {
@@ -966,10 +977,13 @@ impl crate::Engine {
             let previous = UpdatedPointer::read_from(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("read .updated in {}", part_root.display()))
             })?;
-            if previous
-                .as_ref()
-                .is_some_and(|p| p.txid == txid && p.layout == part.layout)
-            {
+            // #509: duplicate-skip only when the patch payload is
+            // actually present; a lost patch rename (pointer kept,
+            // staging gone) falls through to re-publish from the
+            // record bytes — see the DeleteCommit twin above.
+            if previous.as_ref().is_some_and(|p| {
+                p.txid == txid && p.layout == part.layout && p.patch_path(&part_root).is_file()
+            }) {
                 continue;
             }
             let gen = live_generation_name(&part_root);
@@ -1086,8 +1100,8 @@ impl crate::Engine {
                 // #382 remainder (a): pre-stage the pointer temp
                 // here too, so phase B pays only rename + dir sync.
                 let bytes = encode_updated_patches(patches);
-                crate::partition::stage_updated_patch_file(part_root, txid, &bytes).map_err(
-                    |e| {
+                crate::partition::stage_updated_patch_file_replicated(part_root, txid, &bytes)
+                    .map_err(|e| {
                         crate::error::with_ctx(
                             e,
                             format!(
@@ -1095,8 +1109,7 @@ impl crate::Engine {
                                 part_root.join(updated_patch_file_name(txid)).display()
                             ),
                         )
-                    },
-                )?;
+                    })?;
                 pointer.stage_temp(part_root).map_err(|e| {
                     crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
                 })?;
@@ -1283,10 +1296,15 @@ impl crate::Engine {
                     )));
                 }
                 let previous = DeletedPointer::read_from(&part_root)?;
-                if previous
-                    .as_ref()
-                    .is_some_and(|p| p.txid == commit.txid && p.layout == part.layout)
-                {
+                // #509: duplicate-skip only with the payload present;
+                // a pointer whose bitmap rename was lost falls through
+                // to re-publish from the TxCommit record bytes (see
+                // the DeleteCommit twin in `apply_delete_commit`).
+                if previous.as_ref().is_some_and(|p| {
+                    p.txid == commit.txid
+                        && p.layout == part.layout
+                        && (p.bitmap_len == 0 || p.bitmap_path(&part_root).is_file())
+                }) {
                     continue;
                 }
                 let gen_name = live_generation_name(&part_root);
@@ -1355,10 +1373,13 @@ impl crate::Engine {
                     )));
                 }
                 let previous = UpdatedPointer::read_from(&part_root)?;
-                if previous
-                    .as_ref()
-                    .is_some_and(|p| p.txid == commit.txid && p.layout == part.layout)
-                {
+                // #509: duplicate-skip only with the patch present;
+                // see the delete twin above.
+                if previous.as_ref().is_some_and(|p| {
+                    p.txid == commit.txid
+                        && p.layout == part.layout
+                        && p.patch_path(&part_root).is_file()
+                }) {
                     continue;
                 }
                 let gen_name = live_generation_name(&part_root);
@@ -1624,7 +1645,11 @@ impl crate::Engine {
                 plan.updates.iter().collect::<Vec<_>>(),
                 |u: &UpdPlan| {
                     let bytes = encode_updated_patches(&u.patches);
-                    crate::partition::stage_updated_patch_file(&u.part_root, commit.txid, &bytes)?;
+                    crate::partition::stage_updated_patch_file_replicated(
+                        &u.part_root,
+                        commit.txid,
+                        &bytes,
+                    )?;
                     Ok(())
                 },
             )?;

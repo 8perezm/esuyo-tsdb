@@ -409,6 +409,15 @@ impl DamagedRegistry {
 #[derive(Debug)]
 pub struct Database {
     root: PathBuf,
+    /// Real replicated WAL directory as configured by the caller
+    /// (`ReplState::wal_dir()`; `None` for plain library opens,
+    /// whose WAL — if the tree carries one at all — is the
+    /// default `<root>/wal`). Pointer recovery's missing-payload
+    /// deferral (#509) keys off this hot-root location for EVERY
+    /// partition, tier-resident ones included; deriving it from
+    /// a partition's own (possibly warm/cold) root was the review
+    /// NO-GO tier gap.
+    wal_dir: Option<PathBuf>,
     /// Storage-tier registry (hot/warm/cold placement + moves),
     /// shared with every [`Table`] this database creates.
     tiers: Arc<crate::tiering::TierRegistry>,
@@ -1337,7 +1346,7 @@ impl Database {
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
     ) -> Result<Self> {
-        Self::open_with_tiers_inner(root, configured_tiers, false)
+        Self::open_with_tiers_inner(root, configured_tiers, false, None)
     }
 
     /// `open_with_tiers` with the #397 Step 1c boot-cut decision:
@@ -1347,18 +1356,25 @@ impl Database {
     /// discovery seeds visible counts from physical lengths.
     /// Plain opens (no replay follows: library opens, backup
     /// staging stats opens) pass false and get legacy recovery.
+    /// `wal_dir` is the caller's real replicated WAL location
+    /// (`ReplState::wal_dir()`), threaded to pointer recovery so
+    /// tier-resident partitions defer missing payloads against
+    /// the hot-root WAL (#509 review); `None` = default
+    /// `<root>/wal`.
     pub(crate) fn open_with_tiers_boot_cut(
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
         allow_boot_cut: bool,
+        wal_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        Self::open_with_tiers_inner(root, configured_tiers, allow_boot_cut)
+        Self::open_with_tiers_inner(root, configured_tiers, allow_boot_cut, wal_dir)
     }
 
     fn open_with_tiers_inner(
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
         allow_boot_cut: bool,
+        wal_dir: Option<PathBuf>,
     ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         // F-03: restore/refuse before creating anything (see
@@ -1385,6 +1401,7 @@ impl Database {
         let tiers = crate::tiering::TierRegistry::load(&root, configured_tiers, !read_only)?;
         let db = Database {
             root: root.clone(),
+            wal_dir,
             tiers,
             symbols: Arc::new(Mutex::new(dictionary)),
             read_only: Arc::new(AtomicBool::new(read_only)),
@@ -2074,6 +2091,21 @@ impl Database {
 
     fn recover_all_inner(&self, boot_cut: bool) -> Result<Vec<RecoveryReport>> {
         self.ensure_writable()?;
+        // #509 review: is there a WAL that replay will re-apply
+        // after this recovery? Decided ONCE here from the real,
+        // caller-configured location (hot root; default
+        // `<root>/wal` for plain opens) and applied to every
+        // partition below — tier-resident partitions included.
+        // Never guess `<partition_root>/../../wal`: warm/cold
+        // roots carry no WAL, which reintroduced the boot refusal
+        // on tiered trees. The same verdict gates the tx-staging
+        // sweep at the end (replicated trees skip it on every
+        // root, so WAL-referenced staging survives for replay).
+        let wal_present = self
+            .wal_dir
+            .as_ref()
+            .map(|d| d.is_dir())
+            .unwrap_or_else(|| self.root.join("wal").is_dir());
         // #397 Step 1c: the persisted replay floor gates the manifest
         // boot cut (only manifests covering the floor may cut — see
         // `manifest_recovery::prepare_boot_cut`). Best-effort read:
@@ -2240,7 +2272,7 @@ impl Database {
         // it would resurrect acked deletions), so this propagates.
         for root in &partition_roots {
             if let Ok(schema) = read_schema_file(&root.join(".schema")) {
-                recover_deleted_pointers(root, &schema)?;
+                recover_deleted_pointers(root, &schema, wal_present)?;
             }
         }
         // UPDATE overlay pointer validation + inert/orphan GC (same
@@ -2248,7 +2280,7 @@ impl Database {
         // open error, exactly like tombstones).
         for root in &partition_roots {
             if let Ok(schema) = read_schema_file(&root.join(".schema")) {
-                recover_updated_pointers(root, &schema)?;
+                recover_updated_pointers(root, &schema, wal_present)?;
             }
         }
         // Design §2.4 step 5 (standalone form): orphan tx staging
@@ -2257,7 +2289,11 @@ impl Database {
         // WAL replay / the Raft startup scan decides its fate (the
         // engine-side recovery GCs there).
         for tier_root in self.tiers.all_roots() {
-            if !tier_root.join("wal").is_dir() {
+            // #509 review: keyed on the ONE real hot-root WAL
+            // verdict above, not on a per-tier-root `wal/` guess
+            // (tier roots never carry one, so replicated tier
+            // staging was being swept before replay could use it).
+            if !wal_present {
                 cleanup_tx_staging(&tier_root, &std::collections::HashSet::new())?;
             }
         }

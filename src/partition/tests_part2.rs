@@ -1120,6 +1120,212 @@ fn presync_and_replicated_staging_skip_directory_fsyncs_507() {
     );
 }
 
+/// #509 (recovery-repair design): the payload rename is NOT
+/// directory-synced before the pointer flip (that cost DELETE
+/// +7.6% / UPDATE +5.1%, limit +2%). Power loss can therefore keep
+/// the pointer rename and lose the payload rename. Boot recovery
+/// must then (a) rename the surviving staged `.tmp` payload into
+/// place, or (b) when no staging survived, defer the live pointer
+/// to WAL replay — which rebuilds the payload from the record
+/// bytes — instead of refusing to boot. Without a WAL there is
+/// nothing to rebuild from and the refusal stands (negative
+/// control). The publish functions themselves record no partition
+/// dir sync (the zero-per-statement-cost contract).
+#[test]
+fn recover_missing_overlay_payload_defers_to_wal_replay_509() {
+    // Deleted, no WAL: hard error (standalone behaviour unchanged).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    write_partition_rows(&part, 10);
+    write_tombstone(&part, 5091, 10, &[3]);
+    fs::remove_file(part.join(deleted_bitmap_file_name(5091))).expect("drop bitmap");
+    assert!(!deleted_pointer_deferred(&part, 10, false));
+    assert!(matches!(
+        recover_deleted_pointers(&part, &schema(), false),
+        Err(Error::CorruptColumnFile(_))
+    ));
+
+    // Deleted, WAL present: deferred, pointer kept byte-intact,
+    // payload still absent (replay rebuilds it; recovery must not
+    // invent bytes).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    fs::create_dir_all(dir.path().join("wal")).expect("wal dir");
+    write_partition_rows(&part, 10);
+    write_tombstone(&part, 5091, 10, &[3]);
+    fs::remove_file(part.join(deleted_bitmap_file_name(5091))).expect("drop bitmap");
+    assert!(deleted_pointer_deferred(&part, 10, true));
+    recover_deleted_pointers(&part, &schema(), true).expect("deferred to replay");
+    assert!(part.join(DELETED_POINTER_FILE).exists(), "pointer kept");
+    assert!(
+        !part.join(deleted_bitmap_file_name(5091)).exists(),
+        "payload left for replay to rebuild"
+    );
+
+    // Updated, no WAL: hard error.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    write_partition_rows(&part, 10);
+    write_valid_live_updated(&part, 5092);
+    fs::remove_file(part.join(updated_patch_file_name(5092))).expect("drop patch");
+    assert!(matches!(
+        recover_updated_pointers(&part, &schema(), false),
+        Err(Error::CorruptColumnFile(_))
+    ));
+
+    // Updated, WAL present: deferred, pointer kept.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    fs::create_dir_all(dir.path().join("wal")).expect("wal dir");
+    write_partition_rows(&part, 10);
+    write_valid_live_updated(&part, 5092);
+    fs::remove_file(part.join(updated_patch_file_name(5092))).expect("drop patch");
+    recover_updated_pointers(&part, &schema(), true).expect("deferred to replay");
+    assert!(part.join(UPDATED_POINTER_FILE).exists(), "pointer kept");
+    assert!(
+        !part.join(updated_patch_file_name(5092)).exists(),
+        "patch left for replay to rebuild"
+    );
+}
+
+/// #509 review (tiered partitions): the WAL lives under the HOT
+/// root only; a warm-tier partition root has no `wal/` beside it.
+/// Deferral must be decided from the real (hot) WAL location, not
+/// guessed from `<partition_root>/../../wal`. Layout here mirrors
+/// the reviewer's injection: hot root carries `wal/`, the warm
+/// partition (deleted payload under a live pointer) has no WAL of
+/// its own. Pre-fix this hard-refuses exactly like pristine main.
+#[test]
+fn recover_tier_partition_defers_missing_payload_to_hot_wal_509() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hot = dir.path().join("db");
+    let warm = dir.path().join("db-warm");
+    let part = warm.join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    fs::create_dir_all(hot.join("wal")).expect("hot wal dir");
+    assert!(!warm.join("wal").exists(), "warm root has no wal (review shape)");
+    write_partition_rows(&part, 10);
+    write_tombstone(&part, 5099, 10, &[3]);
+    fs::remove_file(part.join(deleted_bitmap_file_name(5099))).expect("drop bitmap");
+    assert!(deleted_pointer_deferred(&part, 10, true));
+    // The verdict is about the HOT root's WAL: with no WAL the
+    // same tier partition hard-refuses (negative control).
+    assert!(!deleted_pointer_deferred(&part, 10, false));
+    recover_deleted_pointers(&part, &schema(), true).expect("tier partition defers to hot WAL replay");
+    assert!(part.join(DELETED_POINTER_FILE).exists(), "pointer kept");
+    assert!(
+        !part.join(deleted_bitmap_file_name(5099)).exists(),
+        "payload left for replay to rebuild"
+    );
+
+    // Updated twin on the warm root.
+    let part2 = warm.join("2026.12.14").join("t");
+    fs::create_dir_all(&part2).expect("part2 dir");
+    write_partition_rows(&part2, 10);
+    write_valid_live_updated(&part2, 5100);
+    fs::remove_file(part2.join(updated_patch_file_name(5100))).expect("drop patch");
+    recover_updated_pointers(&part2, &schema(), true).expect("tier updated defers to hot WAL replay");
+    assert!(part2.join(UPDATED_POINTER_FILE).exists(), "pointer kept");
+}
+
+/// #509 staging-rename repair: when power loss kept the pointer
+/// and lost the payload rename but the fsynced staging `.tmp`
+/// survived, recovery renames it into place and validation then
+/// proceeds exactly as for a synced publish — no WAL needed.
+#[test]
+fn recover_renames_surviving_staging_payload_509() {
+    // Deleted twin (no WAL dir at all).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    write_partition_rows(&part, 10);
+    write_tombstone(&part, 5093, 10, &[3]);
+    let mut bm = DeletedBitmap::new(10);
+    bm.set(3);
+    fs::remove_file(part.join(deleted_bitmap_file_name(5093))).expect("drop final bm");
+    fs::write(
+        part.join(deleted_bitmap_staging_name(5093)),
+        bm.as_bytes(),
+    )
+    .expect("stage bm tmp");
+    recover_deleted_pointers(&part, &schema(), false).expect("staging repair");
+    assert!(
+        part.join(deleted_bitmap_file_name(5093)).is_file(),
+        "staged bitmap renamed into place"
+    );
+    assert!(
+        !part.join(deleted_bitmap_staging_name(5093)).exists(),
+        "staging name consumed"
+    );
+
+    // Updated twin (no WAL dir at all).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    write_partition_rows(&part, 10);
+    write_valid_live_updated(&part, 5094);
+    fs::remove_file(part.join(updated_patch_file_name(5094))).expect("drop final patch");
+    fs::write(
+        part.join(updated_patch_staging_name(5094)),
+        encode_updated_patches(&[]),
+    )
+    .expect("stage patch tmp");
+    recover_updated_pointers(&part, &schema(), false).expect("staging repair");
+    assert!(
+        part.join(updated_patch_file_name(5094)).is_file(),
+        "staged patch renamed into place"
+    );
+    assert!(
+        !part.join(updated_patch_staging_name(5094)).exists(),
+        "staging name consumed"
+    );
+}
+
+/// #509 zero-per-statement-cost contract: `publish_staged_*` does
+/// not fsync the partition directory (recovery repair replaced the
+/// publish sync). The following pointer flip still syncs the same
+/// dir (negative control, so the recording is live).
+#[test]
+fn publish_staged_overlay_does_not_sync_partition_dir_509() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("2026.12.13").join("t");
+    let part = write_raw_partition(&root);
+    stage_deleted_bitmap_replicated(&part, 5095, &[0xff]).expect("stage bm");
+    stage_updated_patch_file_replicated(&part, 5096, b"patch").expect("stage patch");
+
+    crate::table::set_sync_recording(true);
+    let _ = crate::table::take_synced_files();
+    publish_staged_deleted_bitmap(&part, 5095, &[0xff]).expect("publish bm");
+    let synced_bm = crate::table::take_synced_files();
+    publish_staged_updated_patch_file(&part, 5096, b"patch").expect("publish patch");
+    let synced_upd = crate::table::take_synced_files();
+    let bm = DeletedBitmap::from_bytes(vec![0xff], 8).expect("bm");
+    let ptr = DeletedPointer::from_bitmap(5095, "-".into(), LayoutDesc::default(), &bm);
+    ptr.write_atomic(&part).expect("flip pointer");
+    let synced_flip = crate::table::take_synced_files();
+    crate::table::set_sync_recording(false);
+
+    assert!(
+        !synced_bm.contains(&part),
+        "bitmap publish must not fsync the partition dir (#509 recovery repair): {synced_bm:?}"
+    );
+    assert!(
+        !synced_upd.contains(&part),
+        "patch publish must not fsync the partition dir (#509 recovery repair): {synced_upd:?}"
+    );
+    assert!(
+        synced_flip.contains(&part),
+        "negative control: the pointer flip syncs the same dir: {synced_flip:?}"
+    );
+    assert!(part.join(".del-5095.bm").exists(), "bitmap published");
+    assert!(part.join(".upd-5096.bin").exists(), "patch published");
+}
+
+
 /// #434 reviewer case 2 through the product path: an in-place
 /// segment merge (`merge_segment_into_live` with
 /// `sync_live=false`, the standalone deferred-sync shape)

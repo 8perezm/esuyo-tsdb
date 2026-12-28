@@ -534,7 +534,8 @@ impl crate::Engine {
                         && matches!(
                             crate::manifest_writer::verify_partition_prefixes(
                                 &part,
-                                tier_reg.as_ref()
+                                tier_reg.as_ref(),
+                                state.wal_dir().is_dir()
                             ),
                             Ok(true)
                         );

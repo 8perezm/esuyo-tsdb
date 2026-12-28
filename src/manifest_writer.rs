@@ -202,6 +202,14 @@ pub(crate) struct CertifyRequest<'a> {
     /// Engine repl write lock (reentrant): held (with the writer
     /// guard, innermost last) at capture and re-verification.
     pub write_lock: Option<&'a parking_lot::ReentrantMutex<()>>,
+    /// Whether the engine's REAL replicated WAL exists (hot root /
+    /// `ReplState::wal_dir().is_dir()`, supplied by the caller —
+    /// never guessed from `part_root`, whose tier root carries no
+    /// WAL). A missing overlay payload under a byte-identical live
+    /// pointer defers certification to WAL replay repair (#509)
+    /// only when this is true; tier-resident partitions defer
+    /// against the hot-root WAL exactly like hot ones.
+    pub wal_present: bool,
     /// Tier registry (#446): when present, certification pins the
     /// captured `(date, tier)` location for its whole duration so a
     /// concurrent tier MOVE cannot switch and delete the captured
@@ -1006,6 +1014,25 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
                     // refuses exactly as before.
                     match fs::read(&overlay.pointer_path) {
                         Ok(now) if now == overlay.overlay.pointer_bytes => {
+                            // #509: power loss can keep the pointer
+                            // rename while losing the payload rename
+                            // (recovery defers the pointer to WAL
+                            // replay for exactly this state). At the
+                            // boot checkpoint the replay rebuild runs
+                            // around this certify, so defer: skip
+                            // this partition this round (its stamps
+                            // stay dirty and the next checkpoint
+                            // re-certifies the rebuilt payload)
+                            // instead of refusing to boot. Seed 8005
+                            // refused here. Without a WAL the refusal
+                            // below stands unchanged.
+                            if req.wal_present {
+                                return Ok(CertifyOutcome::Skipped(
+                                    "overlay payload missing under live pointer; \
+                                     deferring certification to WAL replay repair (#509)"
+                                        .to_string(),
+                                ));
+                            }
                             return fail(format!(
                                 "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
                                 path.display(),
@@ -1376,6 +1403,7 @@ fn compute_column_crc(
 pub(crate) fn certify_all(
     roots: &[PathBuf],
     hot_root: &Path,
+    wal_present: bool,
     lsn: u64,
     lsn_term: u64,
     has_pending_seal: bool,
@@ -1419,6 +1447,7 @@ pub(crate) fn certify_all(
                 let (table_id, name_epoch_seq) = identity(&table);
                 let req = CertifyRequest {
                     hot_root,
+                    wal_present,
                     part_root: &part_root,
                     lsn,
                     lsn_term,
@@ -1501,6 +1530,7 @@ pub(crate) fn certify_all(
 pub(crate) fn verify_recorded_prefixes(
     roots: &[PathBuf],
     tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+    wal_present: bool,
 ) -> Result<usize> {
     let mut verified = 0usize;
     for root in roots {
@@ -1520,7 +1550,7 @@ pub(crate) fn verify_recorded_prefixes(
                 if !part_root.is_dir() || !part_root.join(".schema").is_file() {
                     continue;
                 }
-                if verify_partition_prefixes(&part_root, tier_registry)? {
+                if verify_partition_prefixes(&part_root, tier_registry, wal_present)? {
                     verified += 1;
                 }
             }
@@ -1544,10 +1574,11 @@ enum VerifyFail {
 pub(crate) fn verify_partition_prefixes(
     part_root: &Path,
     tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+    wal_present: bool,
 ) -> Result<bool> {
     let mut attempt = 0usize;
     loop {
-        match verify_partition_once(part_root, tier_registry) {
+        match verify_partition_once(part_root, tier_registry, wal_present) {
             Ok(counted) => return Ok(counted),
             Err(VerifyFail::Retry(reason)) => {
                 attempt += 1;
@@ -1570,6 +1601,7 @@ pub(crate) fn verify_partition_prefixes(
 fn verify_partition_once(
     part_root: &Path,
     tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+    wal_present: bool,
 ) -> std::result::Result<bool, VerifyFail> {
     let fatal = |e: Error| VerifyFail::Fatal(e);
     // #446: pin the captured `(date, tier)` location before
@@ -1738,6 +1770,22 @@ fn verify_partition_once(
                     // refuses exactly as before.
                     match fs::read(&overlay.pointer_path) {
                         Ok(now) if now == overlay.overlay.pointer_bytes => {
+                            // #509: missing payload under a live
+                            // pointer with a WAL beside the root
+                            // defers to WAL replay repair (twin of
+                            // the `certify_partition` deferral):
+                            // retry, and every caller treats the
+                            // exhausted retry as unverified (floor
+                            // does not advance) rather than bricking
+                            // the boot. Without a WAL, refuse.
+                            if wal_present {
+                                return Err(VerifyFail::Retry(format!(
+                                    "{}: overlay payload {} missing under live pointer; \
+                                     deferring to WAL replay repair (#509)",
+                                    path.display(),
+                                    overlay.overlay.txid
+                                )));
+                            }
                             return Err(fatal(Error::CorruptColumnFile(format!(
                                 "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
                                 path.display(),
