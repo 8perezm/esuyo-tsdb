@@ -1,6 +1,19 @@
 use super::*;
 
 impl Engine {
+    /// Wire this engine's replication poison state into the tier
+    /// registry so the background policy mover skips its passes
+    /// while the node is apply-poisoned (#505: the mover initiates
+    /// new node-local moves, exactly like a MOVE statement, and
+    /// must refuse them on the same terms). No-op without
+    /// replication (standalone nodes cannot be poisoned).
+    pub(crate) fn install_tier_poison_gate(&self, tiers: &Arc<crate::tiering::TierRegistry>) {
+        let Some(state) = self.replication() else {
+            return;
+        };
+        tiers.set_apply_poison_check(Arc::new(move || state.apply_poison().is_some()));
+    }
+
     /// Whether a storage-tier move is in flight (R1: the throttled
     /// periodic checkpoint defers its filesystem-wide sync while a
     /// large MOVE copy has page cache filled).
@@ -271,6 +284,18 @@ impl Engine {
                 | crate::tiering::TierStatement::MoveOlderThan { .. }
                 | crate::tiering::TierStatement::SetPolicy(_)
         );
+        // #505: tier layout statements are handled here, ahead of
+        // the planner gate, and never enter the log — so the
+        // poison refusal every logged writer gets must be applied
+        // explicitly. On a poisoned node the live tree may not
+        // match the applied watermark; moving files (or starting
+        // the policy mover) under it would diverge further.
+        // Poison-only: a healthy follower keeps its node-local move.
+        if layout_statement {
+            if let Some(e) = self.apply_poison_error() {
+                return Err(e);
+            }
+        }
         if layout_statement && self.explicit_tx_is_active_current() {
             return Err(Error::TypeError(
                 "tier layout statement (MOVE PARTITION / SET TIER POLICY) cannot run \
@@ -484,6 +509,7 @@ impl Engine {
                 cmd("MOVE", moved)
             }
             crate::tiering::TierStatement::SetPolicy(policy) => {
+                self.install_tier_poison_gate(&tiers);
                 tiers.set_policy(policy)?;
                 tiers.ensure_mover_started(
                     self.options.tier_policy_scan_secs,

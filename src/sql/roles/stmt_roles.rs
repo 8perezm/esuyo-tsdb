@@ -312,6 +312,15 @@ impl crate::Engine {
             _ => None,
         };
         if let Some(what) = ddl_what {
+            // #505: catalog-mutating role DDL commits straight to
+            // the local roles file, ahead of the planner poison
+            // gate; refuse it on an apply-poisoned node (checked
+            // before any explicit-transaction publish below, which
+            // is itself a write). Session-local SET/RESET ROLE
+            // (ddl_what == None) stays allowed.
+            if let Some(e) = self.apply_poison_error() {
+                return Some(Err(e));
+            }
             if self.explicit_tx_is_active_current() {
                 let sid = crate::sql::sequences::current_session_id();
                 if let Err(e) = self.explicit_tx_non_tx_statement(sid, what, cancel) {
@@ -423,6 +432,12 @@ impl crate::Engine {
                 "unexpected trailing tokens in ALTER {} OWNER TO",
                 kind.to_ascii_uppercase()
             ))));
+        }
+        // #505: ALTER ... OWNER TO commits to the role catalog
+        // immediately, like role DDL; refuse it when poisoned
+        // (before the publish-first step below).
+        if let Some(e) = self.apply_poison_error() {
+            return Some(Err(e));
         }
         // R10 (F2): ownership lives in the role catalog, which
         // commits immediately — same publish-first + WARNING +

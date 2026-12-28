@@ -176,6 +176,11 @@ pub struct TierRegistry {
     /// registry instance. See [`MoverCtl`].
     pub(super) mover_ctl: Mutex<MoverCtl>,
     pub(super) move_seq: AtomicU64,
+    /// #505: optional apply-poison probe installed by the engine
+    /// (`true` = node poisoned, mover passes must skip). The
+    /// registry itself has no replication state; standalone
+    /// registries leave this unset and can never be poisoned.
+    pub(super) poison_check: std::sync::RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for TierRegistry {
@@ -336,6 +341,7 @@ impl TierRegistry {
             mover_pass_active: AtomicBool::new(false),
             mover_ctl: Mutex::new(MoverCtl::default()),
             move_seq: AtomicU64::new(0),
+            poison_check: std::sync::RwLock::new(None),
         });
         if writable {
             // Persist the merged non-hot configuration (rewrites the
