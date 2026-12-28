@@ -507,6 +507,17 @@ pub(crate) const TIMEOUT_GUCS: [&str; 7] = [
     "idle_session_timeout",
 ];
 
+/// The esuyo per-role limit/precision GUCs (#513, round 2): stored
+/// by `ALTER ROLE ... SET`, resolved into a session at login (and
+/// re-resolved on RESET/DISCARD ALL/FLOOR switches — one resolution
+/// path, `resolve_role_limits` in the pg layer and
+/// `Engine::resolve_role_limits_store` in the sql layer).
+pub(crate) const ROLE_LIMIT_GUCS: [&str; 3] = [
+    "esuyo_query_memory_limit",
+    "esuyo_result_memory_limit",
+    "esuyo_timestamp_precision",
+];
+
 /// Whether `name` is one of the integer-ms timeout GUCs above.
 pub(crate) fn is_timeout_guc(name: &str) -> bool {
     TIMEOUT_GUCS.contains(&name)

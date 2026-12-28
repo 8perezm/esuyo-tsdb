@@ -366,6 +366,36 @@ impl Drop for SessionState {
     }
 }
 
+/// The ONE wire-layer resolution path for per-role limits (#513
+/// round 2): for each name, fill `params` from `user`'s stored
+/// ALTER ROLE value when the param is absent (callers clear the
+/// param first at RESET / DISCARD ALL / SET ... TO DEFAULT, which
+/// is exactly PostgreSQL's "RESET restores the role boot value"),
+/// then mirror the resulting param into the session GUC store (or
+/// clear the store entry when neither source has a value). At
+/// login a startup-packet value already in `params` wins over the
+/// role value, as before. The engine-side twin for the store
+/// alone is `Engine::resolve_role_limits_store`.
+pub(super) fn resolve_role_limits(
+    params: &mut std::collections::HashMap<String, String>,
+    engine: &Engine,
+    sid: u64,
+    user: &str,
+    names: &[&str],
+) {
+    for &guc in names {
+        if !params.contains_key(guc) {
+            if let Some(v) = engine.role_guc_get(user, guc) {
+                params.insert(guc.to_string(), v);
+            }
+        }
+        match params.get(guc).cloned() {
+            Some(v) => engine.session_guc_set(sid, guc, &v, false),
+            None => engine.session_guc_reset(sid, Some(guc)),
+        }
+    }
+}
+
 pub(super) fn session_state<C>(
     client: &C,
     engine: &Arc<Engine>,
@@ -419,6 +449,18 @@ where
         if let Some(v) = state.params.get("lock_timeout").cloned() {
             engine.session_guc_set(state.seq_session_id, "lock_timeout", &v, false);
         }
+        // #513 (merged with #354 above; round 2: the ONE resolution
+        // function): ALTER ROLE ... SET of the esuyo limits seeds
+        // at login through `resolve_role_limits` — under any
+        // startup-packet value — mirroring into the GUC store so
+        // SHOW, current_setting() and the resolvers agree.
+        resolve_role_limits(
+            &mut state.params,
+            engine,
+            state.seq_session_id,
+            &user,
+            &crate::sql::session_guc::ROLE_LIMIT_GUCS,
+        );
         std::sync::Mutex::new(state)
     });
     // R5-4: the registered session now counts against the CONNECTION

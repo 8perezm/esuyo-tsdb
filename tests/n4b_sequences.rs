@@ -629,3 +629,28 @@ fn nextval_over_the_rows_of_a_table_is_refused() {
         assert_eq!(one_i64(engine, "SELECT nextval('t_id_seq')"), 1);
     });
 }
+
+/// #177: dropping the sequence that produced this session's last
+/// value invalidates `lastval()` (55000), matching PostgreSQL 18.7;
+/// dropping a DIFFERENT sequence leaves `lastval()` intact.
+#[test]
+fn lastval_invalidated_when_source_sequence_dropped() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE SEQUENCE s177a");
+    ok(&engine, "CREATE SEQUENCE s177b");
+    assert_eq!(one_i64(&engine, "SELECT nextval('s177a')"), 1);
+    assert_eq!(one_i64(&engine, "SELECT lastval()"), 1);
+
+    // Dropping a different sequence does not move lastval.
+    ok(&engine, "DROP SEQUENCE s177b");
+    assert_eq!(one_i64(&engine, "SELECT lastval()"), 1);
+
+    // Dropping the source sequence does.
+    ok(&engine, "DROP SEQUENCE s177a");
+    match engine.execute("SELECT lastval()") {
+        Err(Error::LastvalUndefined) => {}
+        other => panic!("expected lastval undefined after DROP SEQUENCE, got {other:?}"),
+    }
+    // currval on the dropped sequence errors too (already true).
+    assert!(engine.execute("SELECT currval('s177a')").is_err());
+}

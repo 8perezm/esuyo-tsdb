@@ -561,6 +561,16 @@ pub(super) fn scrub_safety_limit_params(
         let guard = lock_session(session);
         if !guard.params.contains_key("esuyo_query_memory_limit")
             && !guard.params.contains_key("esuyo_result_memory_limit")
+            // #513: role-login seeding also mirrors into the GUC
+            // store, which SHOW/resolvers consult after params.
+            && inner
+                .engine
+                .session_guc_get(guard.seq_session_id, "esuyo_query_memory_limit")
+                .is_none()
+            && inner
+                .engine
+                .session_guc_get(guard.seq_session_id, "esuyo_result_memory_limit")
+                .is_none()
         {
             return;
         }
@@ -580,6 +590,15 @@ pub(super) fn scrub_safety_limit_params(
             .is_some_and(|v| safety_limit_raises(operator, v));
         if raises {
             guard.params.remove(name);
+        }
+        // Keep the store mirror in step so SHOW/current_setting do
+        // not keep advertising a scrubbed raising value.
+        let store_raises = inner
+            .engine
+            .session_guc_get(sid, name)
+            .is_some_and(|v| safety_limit_raises(operator, &v));
+        if store_raises {
+            inner.engine.session_guc_reset(sid, Some(name));
         }
     }
 }
@@ -874,7 +893,7 @@ where
         crate::ops::StatementKind::Select,
         started,
     );
-    let digits = resolve_timestamp_precision(session);
+    let digits = resolve_timestamp_precision(inner, session);
     let stream = select_out::start_select_stream(
         scanner,
         fields,

@@ -897,11 +897,24 @@ pub(super) fn resolve_statement_timeout(
     }
 }
 
-pub(super) fn resolve_timestamp_precision(session: &Arc<std::sync::Mutex<SessionState>>) -> usize {
-    let raw = lock_session(session)
-        .params
-        .get("esuyo_timestamp_precision")
-        .cloned();
+pub(super) fn resolve_timestamp_precision(
+    inner: &ServerInner,
+    session: &Arc<std::sync::Mutex<SessionState>>,
+) -> usize {
+    // Round 2: consult the session GUC store first (like the
+    // memory resolvers) so resolver-side role-limit resolution on
+    // FLOOR switches takes effect without params surgery.
+    let (raw, sid) = {
+        let guard = lock_session(session);
+        (
+            guard.params.get("esuyo_timestamp_precision").cloned(),
+            guard.seq_session_id,
+        )
+    };
+    let raw = inner
+        .engine
+        .session_guc_get(sid, "esuyo_timestamp_precision")
+        .or(raw);
     match raw.as_deref() {
         Some("9") => 9,
         _ => 6,

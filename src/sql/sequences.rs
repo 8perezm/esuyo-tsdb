@@ -412,6 +412,23 @@ impl SequenceAllocator {
         guard.currval_order.retain(|&sid| sid != session_id);
     }
 
+    /// Forget every session's `currval`/`lastval` state for `seq_id`
+    /// (issue #177): when a sequence is dropped, PostgreSQL 18.7
+    /// invalidates the state in the dropping session AND in every
+    /// other session whose last value came from it — the next
+    /// `lastval()` there raises 55000. The durable high-water is
+    /// untouched (a recreated sequence gets a fresh id).
+    pub(crate) fn forget_sequence(&self, seq_id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.currvals.retain(|_, by_seq| {
+            by_seq.remove(&seq_id);
+            !by_seq.is_empty()
+        });
+        guard.lastvals.retain(|_, v| v.0 != seq_id);
+        let live: std::collections::BTreeSet<u64> = guard.currvals.keys().copied().collect();
+        guard.currval_order.retain(|sid| live.contains(sid));
+    }
+
     /// Explicit `setval(seq, value, is_called)`. Sets the high-water to
     /// `value + is_called` (so the next `nextval` returns exactly the value
     /// PG specifies), discards the leader's live block, and persists `.seq`

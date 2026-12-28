@@ -436,6 +436,10 @@ pub struct Database {
     /// instead of re-scanning every partition `.schema` a second time
     /// during the same open.
     schema_versions: Mutex<Option<BTreeMap<String, BTreeSet<u64>>>>,
+    /// Stops and joins this root's drop-trash reaper thread at drop
+    /// (round 2; declared before `lock_guard` so fields dropping in
+    /// order stop the reaper before the writer lock is released).
+    _drop_trash_reaper_guard: DropTrashReaperGuard,
     /// The held writer lock (releasable/reacquirable around a
     /// snapshot-install root swap). `None` only transiently during
     /// that swap.
@@ -796,6 +800,23 @@ pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
             }
         }
     }
+    if !remaining.is_empty() {
+        // #248: a deferred deletion (readers still holding the
+        // generation, permissions, ...) starts the background
+        // reaper for the trash's own root (grandparent of the
+        // trash dir: <root>/<date>/.drop-trash-*).
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for path in &remaining {
+            if let Some(root) = path.parent().and_then(|date| date.parent()) {
+                if !roots.iter().any(|r| r == root) {
+                    roots.push(root.to_path_buf());
+                }
+            }
+        }
+        for root in roots {
+            ensure_drop_trash_reaper_started(&root);
+        }
+    }
     remaining
 }
 
@@ -804,8 +825,18 @@ pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// logged and returned). This is the deferred-removal retry: run at
 /// startup and whenever a pending DROP is resolved, so generations
 /// whose files were pinned by readers at DROP time disappear once
-/// the last user releases them, whichever tier detached them.
+/// the last user releases them, whichever tier detached them. A
+/// sweep that leaves trash starts the background reaper (#248),
+/// which keeps retrying until the generation is gone.
 pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
+    sweep_drop_trash_inner(root, true)
+}
+
+/// `sweep_drop_trash` with control over the lazy reaper start: the
+/// reaper thread itself passes `false` (it IS the reaper — letting
+/// its own sweep resurrect a fresh registration after a stop would
+/// defeat the Database-drop shutdown, round 2).
+fn sweep_drop_trash_inner(root: &Path, revive_reaper: bool) -> Vec<PathBuf> {
     let mut remaining = Vec::new();
     let mut date_dirs = Vec::new();
     for r in drop_roots(root) {
@@ -843,7 +874,234 @@ pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
             crate::partition::sync_dir_best_effort(&date_dir);
         }
     }
+    if !remaining.is_empty() && revive_reaper {
+        // #248: deferred trash gets a background reaper (started
+        // lazily, only while trash actually remains).
+        ensure_drop_trash_reaper_started(root);
+    }
     remaining
+}
+
+/// One live drop-trash reaper registration (round 2): the `stop`
+/// flag the owning [`Database`] sets at drop, and the thread handle
+/// it then joins — a reaper never outlives its Database.
+struct DropTrashReaper {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Roots with a live drop-trash reaper thread (canonicalised keys).
+static DROP_TRASH_REAPERS: Mutex<Vec<(PathBuf, DropTrashReaper)>> = Mutex::new(Vec::new());
+
+/// Roots whose owning Database dropped (and whose reaper was
+/// stopped): a late internal restart attempt must not resurrect a
+/// reaper for a dead owner. Cleared when a Database opens the root
+/// again, or when a live-engine path (a fresh deferred deletion)
+/// revives the reaper.
+static DROP_TRASH_REAPER_STOPPED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Seconds between background reaper sweeps while trash remains.
+const DROP_TRASH_REAPER_INTERVAL_SECS: u64 = 2;
+
+/// Canonical registry key for a reaper root.
+fn drop_trash_root_key(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn drop_trash_reaper_is_stopped(key: &PathBuf) -> bool {
+    crate::lock(&DROP_TRASH_REAPER_STOPPED).contains(key)
+}
+
+fn drop_trash_reaper_clear_stopped(key: &Path) {
+    crate::lock(&DROP_TRASH_REAPER_STOPPED).retain(|r| r != key);
+}
+
+/// Remove `key`'s registration iff it still carries `stop` (ours).
+fn drop_trash_reaper_unregister(key: &Path, stop: &Arc<AtomicBool>) {
+    let mut regs = crate::lock(&DROP_TRASH_REAPERS);
+    if let Some(pos) = regs
+        .iter()
+        .position(|(k, r)| k == key && Arc::ptr_eq(&r.stop, stop))
+    {
+        regs.remove(pos);
+    }
+}
+
+/// Stop and JOIN the reaper for `root` (round 2, review F4): called
+/// from [`DropTrashReaperGuard`]'s Drop when the owning Database
+/// (hence its Engine) drops. Idempotent; also tombstones the root
+/// so a racing internal restart cannot resurrect the thread after
+/// the join. The join happens outside the registry lock (the
+/// thread needs it to unregister itself / take its final sweep).
+pub(crate) fn stop_drop_trash_reaper(root: &Path) {
+    let key = drop_trash_root_key(root);
+    let entry = {
+        let mut regs = crate::lock(&DROP_TRASH_REAPERS);
+        regs.iter()
+            .position(|(k, _)| k == &key)
+            .map(|pos| regs.remove(pos).1)
+    };
+    {
+        let mut stopped = crate::lock(&DROP_TRASH_REAPER_STOPPED);
+        if !stopped.contains(&key) {
+            stopped.push(key.clone());
+        }
+    }
+    if let Some(mut reaper) = entry {
+        reaper.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = reaper.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// RAII owner of a root's drop-trash reaper: held by every
+/// [`Database`]; its Drop stops and joins the reaper so no detached
+/// thread keeps deleting deferred trash after the engine is gone.
+#[derive(Debug)]
+pub(crate) struct DropTrashReaperGuard {
+    key: PathBuf,
+}
+
+impl DropTrashReaperGuard {
+    pub(crate) fn new(root: &Path) -> Self {
+        let key = drop_trash_root_key(root);
+        // A fresh Database owns the root again: revive its reaper.
+        drop_trash_reaper_clear_stopped(&key);
+        Self { key }
+    }
+}
+
+impl Drop for DropTrashReaperGuard {
+    fn drop(&mut self) {
+        stop_drop_trash_reaper(&self.key);
+    }
+}
+
+/// Any `.drop-trash-*` directory under any date dir of `root`'s
+/// root set (hot root + persisted tiers)?
+fn has_drop_trash(root: &Path) -> bool {
+    let mut date_dirs = Vec::new();
+    for r in drop_roots(root) {
+        date_dirs.extend(drop_date_dirs(&r));
+    }
+    for date_dir in date_dirs {
+        let Ok(rd) = fs::read_dir(&date_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if is_drop_trash_name(&name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Start (once per root) the background thread that retries
+/// [`sweep_drop_trash`] until no deferred trash remains (#248), so
+/// generations pinned by readers at DROP time are reaped once the
+/// readers end — not only at the next CREATE/startup. The thread
+/// exists only while trash remains: it unregisters itself when a
+/// sweep comes back clean (and stays stopped unless trash appears
+/// again and a sweep/failed deletion starts it afresh), so engines
+/// that never defer a deletion never grow a thread. One-shot
+/// deletion faults are consumed by the first failing sweep; later
+/// sweeps succeed.
+pub(crate) fn ensure_drop_trash_reaper_started(root: &Path) {
+    ensure_drop_trash_reaper_started_inner(root, true);
+}
+
+/// `revive=true` (live-engine paths: a fresh deferred deletion)
+/// clears the stopped tombstone; the reaper thread's own internal
+/// restart passes `false` so it cannot resurrect itself after its
+/// Database dropped (round 2).
+fn ensure_drop_trash_reaper_started_inner(root: &Path, revive: bool) {
+    let key = drop_trash_root_key(root);
+    if revive {
+        drop_trash_reaper_clear_stopped(&key);
+    } else if drop_trash_reaper_is_stopped(&key) {
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_key = key.clone();
+    let thread_stop = Arc::clone(&stop);
+    // Hold the registry lock across the spawn so two racing ensures
+    // can never both register a thread for the root. The thread's
+    // first registry touch is its exit unregister (after its first
+    // interruptible sleep), never the spawn itself.
+    let mut regs = crate::lock(&DROP_TRASH_REAPERS);
+    if regs.iter().any(|(k, _)| k == &key) {
+        return;
+    }
+    if !revive && drop_trash_reaper_is_stopped(&key) {
+        return;
+    }
+    let handle = std::thread::spawn(move || {
+        drop_trash_reaper_loop(thread_key, thread_stop);
+    });
+    regs.push((
+        key,
+        DropTrashReaper {
+            stop,
+            handle: Some(handle),
+        },
+    ));
+}
+
+/// Reaper thread body: interruptible sleep, then a sweep under the
+/// snapshot gate (round 2: a snapshot holds `snapshot_gate_write`
+/// for its whole walk, so the reaper's read-gate sweep can never
+/// delete trash out from under it; backup walks additionally
+/// exclude `.drop-trash-*` altogether). Exits clean (unregistering
+/// itself) when a sweep comes back clean and no trash landed in
+/// the gap; exits on `stop` (Database drop joins it).
+fn drop_trash_reaper_loop(key: PathBuf, stop: Arc<AtomicBool>) {
+    loop {
+        // Interruptible interval sleep: shutdown lands within one
+        // slice instead of waiting out the whole interval.
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(DROP_TRASH_REAPER_INTERVAL_SECS);
+        let mut stopped = false;
+        while std::time::Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if stopped || stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let swept = crate::bg_seal::with_snapshot_gate_read_cancellable(&key, &stop, || {
+            sweep_drop_trash_inner(&key, false)
+        });
+        let Some(remaining) = swept else {
+            break; // stopped while waiting for the snapshot gate
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if remaining.is_empty() {
+            // Unregister first (as before), then re-check: trash
+            // that landed in the gap (its deferring path found us
+            // registered and started nothing) keeps a reaper alive
+            // under a fresh registration — unless shutdown raced
+            // us, in which case the tombstone blocks the restart.
+            drop_trash_reaper_unregister(&key, &stop);
+            if stop.load(Ordering::SeqCst) || drop_trash_reaper_is_stopped(&key) {
+                break;
+            }
+            if !has_drop_trash(&key) {
+                break;
+            }
+            ensure_drop_trash_reaper_started_inner(&key, false);
+            break;
+        }
+    }
+    drop_trash_reaper_unregister(&key, &stop);
 }
 
 /// Resolve a pending DROP of `table` (durable `.drop-<hex>` marker
@@ -1126,13 +1384,14 @@ impl Database {
         // recovery (journal roll-forward settles placements first).
         let tiers = crate::tiering::TierRegistry::load(&root, configured_tiers, !read_only)?;
         let db = Database {
-            root,
+            root: root.clone(),
             tiers,
             symbols: Arc::new(Mutex::new(dictionary)),
             read_only: Arc::new(AtomicBool::new(read_only)),
             auto_seal_allowed: Arc::new(AtomicBool::new(true)),
             damaged: Arc::new(DamagedRegistry::new()),
             schema_versions: Mutex::new(None),
+            _drop_trash_reaper_guard: DropTrashReaperGuard::new(&root),
             lock_guard: Mutex::new(Some(guard)),
         };
         if !read_only {
@@ -2432,6 +2691,136 @@ mod tests {
             1
         );
         assert_eq!(db.tables().expect("tables"), vec!["t".to_string()]);
+    }
+
+    /// Issue #248: trash whose first deletion fails (files in use)
+    /// is reaped by the background reaper once the fault clears,
+    /// without a CREATE, another DROP, or a restart.
+    #[test]
+    fn drop_trash_reaped_in_background_after_deferred_delete() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        let date_dir = root.join("2026.12.11");
+        let trash = date_dir.join(format!("{}t-998-1", DROP_TRASH_PREFIX));
+        fs::create_dir_all(&trash).expect("trash dir");
+        fs::write(trash.join(".schema"), b"ts:timestamp\npx:float\n").expect("trash schema");
+
+        // First deletion attempt fails (one-shot fault); the retry
+        // must happen on the background reaper's own clock.
+        arm_drop_trash_delete_fault(&root);
+        let remaining = try_remove_drop_trash(std::slice::from_ref(&trash));
+        assert_eq!(remaining.len(), 1, "faulted first deletion is deferred");
+        assert!(trash.exists());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while trash.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !trash.exists(),
+            "background reaper removed deferred trash without CREATE/restart"
+        );
+    }
+
+    /// Round 2 (#248 review F4): the background reaper stops (and is
+    /// joined) when the owning Database drops — a locked trash dir
+    /// that could not be deleted while the engine lived must NOT be
+    /// deleted by a detached reaper after the drop, before unlock.
+    #[test]
+    fn drop_trash_reaper_stops_when_database_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        let db = Database::open(&root).expect("open");
+        let date_dir = root.join("2026.12.11");
+        let trash_ok = date_dir.join(format!("{}t-997-1", DROP_TRASH_PREFIX));
+        let trash_locked = date_dir.join(format!("{}t-996-1", DROP_TRASH_PREFIX));
+        for (path, locked) in [(&trash_ok, false), (&trash_locked, true)] {
+            fs::create_dir_all(path).expect("trash dir");
+            fs::write(path.join(".schema"), b"ts:timestamp\npx:float\n").expect("schema");
+            fs::write(path.join("px"), b"0123456789").expect("data");
+            if locked {
+                let sub = path.join("locked");
+                fs::create_dir_all(&sub).unwrap();
+                fs::write(sub.join("px"), b"0123456789").unwrap();
+                fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        }
+        // First deletion attempt fails (one-shot fault on trash_ok);
+        // the reaper must then remove trash_ok but keep failing on
+        // the permission-locked dir.
+        arm_drop_trash_delete_fault(&root);
+        let remaining = try_remove_drop_trash(&[trash_ok.clone(), trash_locked.clone()]);
+        assert_eq!(remaining.len(), 2, "both deferred on first attempt");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while trash_ok.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!trash_ok.exists(), "reaper alive: unlocked trash removed");
+        assert!(trash_locked.exists(), "locked trash still pending");
+
+        drop(db);
+        // Unlock only AFTER the drop: a joined reaper cannot act now.
+        let sub = trash_locked.join("locked");
+        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o700));
+        std::thread::sleep(Duration::from_secs(5));
+        let survived = trash_locked.exists();
+        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o500));
+        assert!(
+            survived,
+            "reaper kept deleting after Database drop (shutdown check)"
+        );
+    }
+
+    /// Round 2 (#248 review F5): while a snapshot holds the snapshot
+    /// gate (write), the reaper's sweep must wait; once released it
+    /// reaps normally.
+    #[test]
+    fn drop_trash_reaper_waits_for_snapshot_gate() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        let state = crate::repl::state::ReplState::new(
+            root.clone(),
+            crate::repl::state::ReplConfig {
+                node_id: "reaper-gate-test".to_string(),
+                initial_role: Some(crate::repl::state::Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        crate::bg_seal::register_repl_state(root.clone(), &state);
+        let _db = Database::open(&root).expect("open");
+        let trash = root
+            .join("2026.12.11")
+            .join(format!("{}t-995-1", DROP_TRASH_PREFIX));
+        fs::create_dir_all(&trash).expect("trash dir");
+        fs::write(trash.join(".schema"), b"ts:timestamp\npx:float\n").expect("schema");
+
+        arm_drop_trash_delete_fault(&root);
+        let remaining = try_remove_drop_trash(std::slice::from_ref(&trash));
+        assert_eq!(remaining.len(), 1, "first deletion deferred (fault)");
+
+        let gate = state.snapshot_gate_write();
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(
+            trash.exists(),
+            "reaper sweep must wait behind snapshot_gate_write"
+        );
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while trash.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!trash.exists(), "reaper reaps once the gate releases");
     }
 
     /// Issue #263: several tests arm the drop-trash deletion fault for
