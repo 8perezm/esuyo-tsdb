@@ -2381,23 +2381,76 @@ fn commit_update_replicated(
     )?;
     #[cfg(any(test, feature = "fault-inject"))]
     crate::partition::run_post_presync_hook();
+    // #520: partitions whose layouts this commit fences. A layout
+    // job scheduled by an earlier record flips its partition before
+    // this commit applies (apply waits the job out), so the commit
+    // may only log once no such job is in flight under the gate —
+    // the loops below drop the gate and settle gate-free instead of
+    // waiting under it (the #496 / explicit-tx shape; DELETE twin in
+    // `commit_delete_chunked`). Without the fence an UpdateCommit
+    // computed under the old layout logs behind the seal and fences
+    // every node at apply (#520) or poisons a standalone leader
+    // (#521). The apply-side layout fence itself is unchanged.
+    let layout_dates: Vec<Date> = staged.iter().map(|s| s.date).collect();
+    let layout_targets: Vec<(String, Date)> = staged
+        .iter()
+        .map(|s| (handle.name().to_string(), s.date))
+        .collect();
+
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        // Settle BEFORE gate+barrier (#382 round 8, DELETE twin):
-        // the recheck under gate+barrier fences any publish
-        // landing between the snapshot settle and the log write.
+        loop {
+            // Settle BEFORE gate+barrier (#382 round 8, DELETE twin):
+            // targeted gate-free settle first (seal/vacuum/compress
+            // for exactly these partitions), then the broad snapshot
+            // settle; the recheck under gate+barrier fences any
+            // publish landing between the settles and the log write.
+            settle_layout_partitions(engine, handle.name(), &layout_dates, cancel)?;
+            wait_layout_settled_cancellable(engine, cancel)?;
+            let _gate = rt.lock_write_gate();
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+            recheck()?;
+            if any_layout_inflight(engine, &layout_targets) {
+                continue;
+            }
+            check_token(cancel)?;
+            update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+            rt.propose_blocking(vec![kind])?;
+            publish_captured_successors(engine, handle, staged, txid)?;
+            if !super::super::keyed::capture_active() {
+                gc_superseded_update_patches(staged, txid);
+            }
+            return Ok(QueryResult::Command {
+                tag: "UPDATE".to_string(),
+                rows_affected: total_matched,
+            });
+        }
+    }
+
+    let state = engine
+        .replication()
+        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+    loop {
+        // Settle BEFORE barrier+repl lock (#382 round 8, DELETE twin):
+        // targeted gate-free settle first, then the broad snapshot.
+        settle_layout_partitions(engine, handle.name(), &layout_dates, cancel)?;
         wait_layout_settled_cancellable(engine, cancel)?;
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
         recheck()?;
+        if any_layout_inflight(engine, &layout_targets) {
+            continue;
+        }
         check_token(cancel)?;
         update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
-        rt.propose_blocking(vec![kind])?;
+        let rec = engine.log_and_apply_locked(kind)?;
         publish_captured_successors(engine, handle, staged, txid)?;
+        engine.wait_ack_mode(rec.seq)?;
         if !super::super::keyed::capture_active() {
             gc_superseded_update_patches(staged, txid);
         }
@@ -2406,27 +2459,6 @@ fn commit_update_replicated(
             rows_affected: total_matched,
         });
     }
-
-    let state = engine
-        .replication()
-        .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    // Settle BEFORE barrier+repl lock (#382 round 8, DELETE twin).
-    wait_layout_settled_cancellable(engine, cancel)?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    recheck()?;
-    check_token(cancel)?;
-    update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
-    let rec = engine.log_and_apply_locked(kind)?;
-    publish_captured_successors(engine, handle, staged, txid)?;
-    engine.wait_ack_mode(rec.seq)?;
-    if !super::super::keyed::capture_active() {
-        gc_superseded_update_patches(staged, txid);
-    }
-    Ok(QueryResult::Command {
-        tag: "UPDATE".to_string(),
-        rows_affected: total_matched,
-    })
 }
 
 /// UPDATE … FROM execution: scan target and source rows, match pairs
