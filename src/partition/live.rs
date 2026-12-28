@@ -625,6 +625,22 @@ pub(crate) fn sync_live_partition(partition_root: &Path, schema: &[ColumnDef]) -
     Ok(())
 }
 
+/// Columns+dirs fsync WITHOUT the checksum sidecar rewrite (`sync_live_partition`
+/// without F3), under the same writer guard. For the replicated COPY
+/// commit's fanned sync wave (#382 remainder (b)): the segment merge
+/// this replaces synced the merged live columns + dirs inline and
+/// never rewrote the sidecar (checkpoints certify later), so the wave
+/// must not re-read/CRC every column file per commit either — on the
+/// speed workload that cost ~19 ms per COPY statement.
+pub(crate) fn sync_live_partition_columns_only(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+) -> Result<()> {
+    let writer_guard = writer_guard_entry(partition_root);
+    let _writer_guard_lock = writer_guard.mutex.lock();
+    sync_live_columns_and_dirs(partition_root, schema)
+}
+
 /// Fsync every live column file (side by side) plus both directories,
 /// WITHOUT the checksum sidecar write. The caller holds the writer
 /// guard. Split out of [`sync_live_partition`] for the two-phase

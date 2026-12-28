@@ -3036,6 +3036,293 @@ fn unique_update_early_guard_fences_insert_382b() {
     assert_eq!(codes, vec![200, 300], "never two equal unique keys");
 }
 
+/// #382 remainder (a): a KEYED-table DELETE must not hold the
+/// delete guard across scan/stage/sync — only the commit closure
+/// (recheck → marker → flips → PK rebuild) takes it, which is
+/// what race B actually fences. Parked at the after-snapshot
+/// pause: no watchdog registration for the table, and another
+/// thread takes both guards immediately. Red on the pre-fix
+/// tree (early guard held since statement start).
+#[test]
+fn keyed_delete_holds_no_guard_after_snapshot_3823() {
+    let _serial = pause_serial_382b();
+    use std::sync::mpsc;
+    crate::rt_watchdog::spawn_watchdog();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE tkd3823 (id LONG PRIMARY KEY, v LONG)");
+    tomb_ok(&engine, "INSERT INTO tkd3823 VALUES (1, 10), (2, 20)");
+    crate::arm_delete_pause_for("tkd3823");
+    let eng = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || eng.execute("DELETE FROM tkd3823 WHERE id = 1"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keyed DELETE never reached the after-snapshot pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+    let regs: Vec<&str> = dump
+        .lines()
+        .filter(|ln| ln.contains("table=tkd3823"))
+        .collect();
+    let handle = engine.lookup_table("tkd3823").expect("handle");
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let h2 = Arc::clone(&handle);
+    let taker = std::thread::spawn(move || {
+        let _d = h2.delete_guard(None);
+        let _c = h2.commit_guard();
+        let _ = ack_tx.send(());
+    });
+    let took_both = ack_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    eprintln!("KEYDEL3823 regs={regs:?} took_both={took_both} dump={dump:?}");
+    crate::release_delete_pause();
+    let res = worker.join().expect("worker panicked");
+    let _ = taker.join();
+    res.expect("keyed DELETE must succeed after release");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT v FROM tkd3823 ORDER BY id"),
+        vec![20],
+        "id=1 deleted exactly"
+    );
+    assert!(
+        regs.is_empty(),
+        "keyed DELETE held a watchdog guard during scan/stage window: {regs:?}"
+    );
+    assert!(took_both, "another thread could not take both guards while DELETE parked");
+}
+
+/// #382 remainder (a), UPDATE twin: a keyed-table UPDATE assigning
+/// a non-PK column takes the delete guard only in its commit
+/// closure. Same parked-after-snapshot registry assertion.
+#[test]
+fn keyed_update_holds_no_guard_after_snapshot_3823() {
+    let _serial = pause_serial_382b();
+    use std::sync::mpsc;
+    crate::rt_watchdog::spawn_watchdog();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE tku3823 (id LONG PRIMARY KEY, v LONG)");
+    tomb_ok(&engine, "INSERT INTO tku3823 VALUES (1, 10), (2, 20)");
+    crate::arm_update_pause_for("tku3823");
+    let eng = Arc::clone(&engine);
+    let worker =
+        std::thread::spawn(move || eng.execute("UPDATE tku3823 SET v = 99 WHERE id = 1"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::update_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keyed UPDATE never reached the after-snapshot pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+    let regs: Vec<&str> = dump
+        .lines()
+        .filter(|ln| ln.contains("table=tku3823"))
+        .collect();
+    let handle = engine.lookup_table("tku3823").expect("handle");
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let h2 = Arc::clone(&handle);
+    let taker = std::thread::spawn(move || {
+        let _d = h2.delete_guard(None);
+        let _c = h2.commit_guard();
+        let _ = ack_tx.send(());
+    });
+    let took_both = ack_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    eprintln!("KEYUPD3823 regs={regs:?} took_both={took_both} dump={dump:?}");
+    crate::release_update_pause();
+    let res = worker.join().expect("worker panicked");
+    let _ = taker.join();
+    res.expect("keyed UPDATE must succeed after release");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT v FROM tku3823 ORDER BY id"),
+        vec![99, 20],
+        "id=1 updated exactly"
+    );
+    assert!(
+        regs.is_empty(),
+        "keyed UPDATE held a watchdog guard during scan/stage window: {regs:?}"
+    );
+    assert!(took_both, "another thread could not take both guards while UPDATE parked");
+}
+
+/// #382 remainder (a), unique twin: an UPDATE assigning a
+/// unique-indexed column likewise takes the guard only in its
+/// commit closure (where uniqueness is revalidated under the
+/// guards). Same parked-after-snapshot registry assertion.
+#[test]
+fn unique_update_holds_no_guard_after_snapshot_3823() {
+    let _serial = pause_serial_382b();
+    use std::sync::mpsc;
+    crate::rt_watchdog::spawn_watchdog();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE tund3823 (id LONG, code LONG)");
+    tomb_ok(
+        &engine,
+        "CREATE UNIQUE INDEX uq_tund3823_code ON tund3823 (code)",
+    );
+    tomb_ok(&engine, "INSERT INTO tund3823 VALUES (1, 100), (2, 200)");
+    crate::arm_update_pause_for("tund3823");
+    let eng = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || {
+        eng.execute("UPDATE tund3823 SET code = 300 WHERE id = 1")
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::update_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unique UPDATE never reached the after-snapshot pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+    let regs: Vec<&str> = dump
+        .lines()
+        .filter(|ln| ln.contains("table=tund3823"))
+        .collect();
+    let handle = engine.lookup_table("tund3823").expect("handle");
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let h2 = Arc::clone(&handle);
+    let taker = std::thread::spawn(move || {
+        let _d = h2.delete_guard(None);
+        let _c = h2.commit_guard();
+        let _ = ack_tx.send(());
+    });
+    let took_both = ack_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    eprintln!("UNIQUPD3823 regs={regs:?} took_both={took_both} dump={dump:?}");
+    crate::release_update_pause();
+    let res = worker.join().expect("worker panicked");
+    let _ = taker.join();
+    res.expect("unique UPDATE must succeed after release");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT code FROM tund3823 ORDER BY id"),
+        vec![300, 200],
+        "code updated exactly"
+    );
+    assert!(
+        regs.is_empty(),
+        "unique UPDATE held a watchdog guard during scan/stage window: {regs:?}"
+    );
+    assert!(took_both, "another thread could not take both guards while UPDATE parked");
+}
+
+/// #382 remainder (a), race-B preservation pin: while a keyed
+/// DELETE is parked after its snapshot (guard-free window), a
+/// plain INSERT of a new key and a keyed upsert of a surviving
+/// key both land. The DELETE must then either (i) fail
+/// pre-marker with retryable SchemaChanged (the upsert's
+/// pointer flip fails its recheck) and succeed on retry, or
+/// (ii) succeed with both appends intact — but never ack-and-
+/// lose an append. Final rows are exact either way.
+#[test]
+fn keyed_appends_during_delete_stage_window3823() {
+    let _serial = pause_serial_382b();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE tkb3823 (id LONG PRIMARY KEY, v LONG)");
+    tomb_ok(&engine, "INSERT INTO tkb3823 VALUES (1, 10), (2, 20)");
+    crate::arm_delete_pause_for("tkb3823");
+    let eng = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || eng.execute("DELETE FROM tkb3823 WHERE id = 1"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "keyed DELETE never reached the after-snapshot pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Appends during the guard-free window (may block pre-fix on
+    // the early guard; run them inline with the pause released
+    // only after they are issued from worker threads).
+    let eng2 = Arc::clone(&engine);
+    let appender = std::thread::spawn(move || {
+        let a = eng2.execute("INSERT INTO tkb3823 VALUES (3, 30)");
+        let b = eng2.execute(
+            "INSERT INTO tkb3823 VALUES (2, 222) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        );
+        (a, b)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    crate::release_delete_pause();
+    let del = worker.join().expect("worker panicked");
+    let (ins, ups) = appender.join().expect("appender panicked");
+    ins.expect("plain INSERT during window must succeed");
+    ups.expect("upsert during window must succeed");
+    match del {
+        Ok(_) => {}
+        Err(crate::Error::SchemaChanged(_)) => {
+            tomb_ok(&engine, "DELETE FROM tkb3823 WHERE id = 1");
+        }
+        Err(e) => panic!("keyed DELETE failed non-retryably: {e:?}"),
+    }
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT v FROM tkb3823 ORDER BY id"),
+        vec![222, 30],
+        "both appends intact, id=1 gone, exactly"
+    );
+}
+
+/// #382 remainder (a), unique preservation pin: an INSERT of the
+/// very unique value an in-flight UPDATE is assigning, issued
+/// while the UPDATE is parked after its snapshot. Exactly one
+/// side may win; the final codes must be unique. (Pre-fix the
+/// INSERT blocks on the early guard and then fails 23505;
+/// post-fix the UPDATE's closure revalidation must refuse —
+/// Ok-with-duplicates is the failure this pins against.)
+#[test]
+fn unique_insert_during_update_stage_window3823() {
+    let _serial = pause_serial_382b();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE tui3823 (id LONG, code LONG)");
+    tomb_ok(
+        &engine,
+        "CREATE UNIQUE INDEX uq_tui3823_code ON tui3823 (code)",
+    );
+    tomb_ok(&engine, "INSERT INTO tui3823 VALUES (1, 100), (2, 200)");
+    crate::arm_update_pause_for("tui3823");
+    let eng = Arc::clone(&engine);
+    let worker =
+        std::thread::spawn(move || eng.execute("UPDATE tui3823 SET code = 300 WHERE id = 1"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::update_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unique UPDATE never reached the after-snapshot pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let eng2 = Arc::clone(&engine);
+    let inserter = std::thread::spawn(move || eng2.execute("INSERT INTO tui3823 VALUES (3, 300)"));
+    std::thread::sleep(Duration::from_millis(500));
+    crate::release_update_pause();
+    let upd = worker.join().expect("worker panicked");
+    let ins = inserter.join().expect("inserter panicked");
+    eprintln!("UNIQ3823 upd={upd:?} ins={ins:?}");
+    assert!(
+        upd.is_ok() ^ ins.is_ok(),
+        "exactly one of UPDATE/INSERT may win the unique value: upd={upd:?} ins={ins:?}"
+    );
+    let codes = tomb_scan_nums(&engine, "SELECT code FROM tui3823 ORDER BY code");
+    let mut sorted = codes.clone();
+    sorted.dedup();
+    assert_eq!(codes.len(), sorted.len(), "unique codes hold exactly: {codes:?}");
+    assert!(codes.contains(&300), "the winning 300 is present: {codes:?}");
+}
+
 /// #382 round 8: settle waits on statement paths honour the
 /// cancel token. A seal job is parked before its build (the
 /// #366 pause hook, scoped to this partition root); a

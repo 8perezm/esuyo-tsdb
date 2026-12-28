@@ -490,13 +490,25 @@ impl crate::Engine {
                                 handle.drop_partition_writer(part.date)?;
                                 let mut on_renamed =
                                     || tx_fault_checkpoint(TX_FAULT_MID_SEGMENT_RENAME);
+                                // #382 remainder (b): merge bytes
+                                // always defer their syncs — the
+                                // replicated modes pay ONE fanned
+                                // sync wave after the move pass
+                                // (below) instead of per-column fsyncs
+                                // serially per partition under the
+                                // caller's delete/commit guards. The
+                                // WAL/journal record is already
+                                // durable and segments retained, so a
+                                // crash before the wave redoes the
+                                // merge exactly (the standalone
+                                // deferred-sync argument).
                                 partition::merge_segment_into_live(
                                     &part_root,
                                     handle.schema(),
                                     txid,
                                     start,
                                     part.row_count,
-                                    !defer_live_sync,
+                                    false,
                                     &mut on_renamed,
                                 )?;
                                 end as usize
@@ -617,7 +629,7 @@ impl crate::Engine {
                                                 txid,
                                                 start,
                                                 part.row_count,
-                                                !defer_live_sync,
+                                                false, // sync_live=false: deferred to the fanned wave below (#382 remainder (b))
                                                 &mut on_renamed,
                                             )?;
                                             surplus_done = true;
@@ -645,7 +657,7 @@ impl crate::Engine {
                                             txid,
                                             start,
                                             part.row_count,
-                                            !defer_live_sync,
+                                            false, // sync_live=false: deferred to the fanned wave below (#382 remainder (b))
                                             &mut on_renamed,
                                         )?;
                                     }
@@ -716,12 +728,10 @@ impl crate::Engine {
                 // (above), deleted now; registry entry dropped. With a
                 // deferred live sync (standalone) staging FILES stay on
                 // disk as the redo source until the caller's post-publish
-                // fsync finishes; only the registry entry goes.
-                if !defer_live_sync {
-                    for part in partitions {
-                        self.delete_staging_files_for(&handle, txid, part.date);
-                    }
-                }
+                // fsync finishes; only the registry entry goes. In the
+                // replicated modes the staging deletion moved below
+                // the fanned sync wave (#382 remainder (b)): a wave
+                // failure rolls back with segments retained for redo.
                 reg.txs.remove(&txid);
                 Ok(())
             })();
@@ -743,6 +753,65 @@ impl crate::Engine {
                 }
             }
             return Err(e);
+        }
+        // #382 remainder (b): one fanned sync wave for the merged
+        // live files (replicated modes; standalone defers to the
+        // caller's post-unlock `tx_finish_deferred_sync`). This
+        // replaces the per-column fsyncs the merge used to pay
+        // serially per partition under the caller's guards: the
+        // wave depth is syncs-per-partition × ceil(parts/width),
+        // not syncs × parts. A wave failure rolls every touched
+        // partition back to its allocated start (segments and
+        // staging retained for the WAL redo) exactly like a
+        // move-pass failure above.
+        if !defer_live_sync && !is_mem {
+            let wave: Result<()> = (|| {
+                let schema = handle.schema();
+                // Only Segment merges deferred syncs to this wave
+                // (their inline merge syncs moved here); InPlace /
+                // NewPartition placements keep their existing sync
+                // points exactly as before #382 remainder (b).
+                let mut items: Vec<(std::path::PathBuf, (u64, u64))> = Vec::new();
+                for part in partitions {
+                    if part.placement == TxPlacement::Segment {
+                        if let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? {
+                            items.push((part_root, (part.start_row, part.row_count)));
+                        }
+                    }
+                }
+                crate::partition::fan_out_now(
+                    crate::partition::PARTITION_WIDTH * 2,
+                    items,
+                    |(part_root, (start_row, row_count))| {
+                        // Columns+dirs only, no checksum sidecar
+                        // rewrite: the inline merge syncs this
+                        // replaces never rewrote it, and re-reading /
+                        // CRCing every column per COPY commit cost
+                        // ~19 ms per statement on the speed workload.
+                        partition::sync_live_partition_columns_only(&part_root, schema)?;
+                        crate::partition::rewrite_merged_ts_sorted(
+                            &part_root, schema, txid, start_row, row_count,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                Ok(())
+            })();
+            if let Err(e) = wave {
+                if !touched.is_empty() {
+                    if let Err(rb) =
+                        self.tx_rollback_touched(&handle, txid, &touched, defer_live_sync)
+                    {
+                        self.ban_writes(format!(
+                            "rollback of tx {txid} after commit sync-wave failure ({e}) failed: {rb}"
+                        ));
+                    }
+                }
+                return Err(e);
+            }
+            for part in partitions {
+                self.delete_staging_files_for(&handle, txid, part.date);
+            }
         }
         drop(_tier_guards);
         // Release the auto-seal holds taken at chunk land for this
@@ -822,17 +891,31 @@ impl crate::Engine {
             // #382 round 10: partitions are independent; their live
             // syncs run side by side (staging deletion below still
             // waits for every sync, as before).
-            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            let schema = handle.schema();
+            // #382 remainder (b): standalone merges defer the
+            // ts_sorted persist to this wave (see
+            // `rewrite_merged_ts_sorted`); segments are retained
+            // until staging deletion below, after this sync.
+            let mut items: Vec<(std::path::PathBuf, Option<(u64, u64)>)> = Vec::new();
             for part in partitions {
                 if let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? {
-                    roots.push(part_root);
+                    let seg = (part.placement == TxPlacement::Segment)
+                        .then_some((part.start_row, part.row_count));
+                    items.push((part_root, seg));
                 }
             }
-            let schema = handle.schema();
-            crate::partition::fan_out(
-                crate::partition::PARTITION_WIDTH,
-                roots,
-                |part_root: std::path::PathBuf| partition::sync_live_partition(&part_root, schema),
+            crate::partition::fan_out_now(
+                crate::partition::PARTITION_WIDTH * 2,
+                items,
+                |(part_root, seg)| {
+                    partition::sync_live_partition(&part_root, schema)?;
+                    if let Some((start_row, row_count)) = seg {
+                        crate::partition::rewrite_merged_ts_sorted(
+                            &part_root, schema, txid, start_row, row_count,
+                        )?;
+                    }
+                    Ok(())
+                },
             )?;
         }
         for part in partitions {

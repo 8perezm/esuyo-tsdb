@@ -586,6 +586,36 @@ impl DeletedPointer {
         Ok(())
     }
 
+    /// Pre-stage the pointer temp (write + fsync, no rename) so the
+    /// flip phase pays only rename + one dir sync (#382 remainder
+    /// (a): shallower sync depth per partition under the caller's
+    /// delete guard on the keyed apply path). Pair with
+    /// [`Self::flip_staged`]; a sweep that unlinks the temp in
+    /// between is covered by its `write_atomic` fallback.
+    pub fn stage_temp(&self, partition_root: &Path) -> Result<()> {
+        use std::io::Write;
+        let tmp = partition_root.join(".deleted.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(self.to_line().as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Flip a [`Self::stage_temp`]-staged pointer into place
+    /// (rename + dir sync); falls back to [`Self::write_atomic`]
+    /// when the staged temp vanished (concurrent sweep).
+    pub fn flip_staged(&self, partition_root: &Path) -> Result<()> {
+        let tmp = partition_root.join(".deleted.tmp");
+        match fs::rename(&tmp, partition_root.join(DELETED_POINTER_FILE)) {
+            Ok(()) => {
+                sync_dir(partition_root)?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.write_atomic(partition_root),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Read `<partition_root>/.deleted`; `Ok(None)` when absent
     /// (partition never deleted from — the common case).
     pub fn read_from(partition_root: &Path) -> Result<Option<Self>> {
@@ -1438,6 +1468,32 @@ impl UpdatedPointer {
         fs::rename(&tmp, partition_root.join(UPDATED_POINTER_FILE))?;
         sync_dir(partition_root)?;
         Ok(())
+    }
+
+    /// Pre-stage the pointer temp (write + fsync, no rename); pair
+    /// with [`Self::flip_staged`]. See `DeletedPointer::stage_temp`.
+    pub fn stage_temp(&self, partition_root: &Path) -> Result<()> {
+        use std::io::Write;
+        let tmp = partition_root.join(".updated.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(self.to_line().as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Flip a [`Self::stage_temp`]-staged pointer (rename + dir
+    /// sync), falling back to [`Self::write_atomic`] when the
+    /// staged temp vanished (concurrent sweep).
+    pub fn flip_staged(&self, partition_root: &Path) -> Result<()> {
+        let tmp = partition_root.join(".updated.tmp");
+        match fs::rename(&tmp, partition_root.join(UPDATED_POINTER_FILE)) {
+            Ok(()) => {
+                sync_dir(partition_root)?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.write_atomic(partition_root),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Read `<partition_root>/.updated`; `Ok(None)` when absent.

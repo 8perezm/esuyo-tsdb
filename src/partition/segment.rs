@@ -444,6 +444,24 @@ fn merged_ts_sorted(
 /// (preserving the cluster line). Errors propagate so the caller
 /// rolls the merge back instead of publishing rows under a stale
 /// flag (a wrong-true flag corrupts ORDER BY/LATEST results).
+/// Deferred-sync twin of the merge-time ts_sorted persist: recompute
+/// the flag from the retained segment + prefix and write it back.
+/// Called from the fanned sync waves (#382 remainder (b)) when the
+/// merge itself ran with `sync_live=false`; segments are retained
+/// until the wave completes, so the recomputation is identical.
+pub(crate) fn rewrite_merged_ts_sorted(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    start_row: u64,
+    row_count: u64,
+) -> Result<()> {
+    if let Some(sorted) = merged_ts_sorted(partition_root, schema, txid, start_row, row_count) {
+        write_merged_ts_sorted(partition_root, schema, sorted)?;
+    }
+    Ok(())
+}
+
 fn write_merged_ts_sorted(partition_root: &Path, schema: &[ColumnDef], sorted: bool) -> Result<()> {
     let Some(def) = schema.iter().find(|c| c.is_timestamp_column()) else {
         return Ok(());
@@ -850,11 +868,19 @@ pub(crate) fn merge_segment_into_live(
                     on_renamed()?;
                 }
             }
-            if let Some(sorted) = final_sorted {
-                write_merged_ts_sorted(partition_root, schema, sorted)?;
+            // #382 remainder (b): when the caller defers live syncs
+            // (sync_live=false), the ts_sorted persist and dir
+            // syncs move to its fanned sync wave (which recomputes
+            // the flag from the retained segments) — serial
+            // per-partition syncs here grew the commit guard hold
+            // linearly with partitions.
+            if sync_live {
+                if let Some(sorted) = final_sorted {
+                    write_merged_ts_sorted(partition_root, schema, sorted)?;
+                }
+                sync_dir_best_effort(&storage);
+                sync_dir_best_effort(partition_root);
             }
-            sync_dir_best_effort(&storage);
-            sync_dir_best_effort(partition_root);
             return Ok(());
         }
     }
@@ -941,9 +967,14 @@ pub(crate) fn merge_segment_into_live(
         // later columns still at the merged start.
         on_renamed()?;
     }
-    if let Some(sorted) = final_sorted {
-        write_merged_ts_sorted(partition_root, schema, sorted)?;
+    // #382 remainder (b): with deferred syncs these move to the
+    // caller's fanned wave (ts_sorted recomputed there from the
+    // retained segments; dirs synced by sync_live_partition).
+    if sync_live {
+        if let Some(sorted) = final_sorted {
+            write_merged_ts_sorted(partition_root, schema, sorted)?;
+        }
+        sync_dir(partition_root)?;
     }
-    sync_dir(partition_root)?;
     Ok(())
 }

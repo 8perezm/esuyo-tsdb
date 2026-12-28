@@ -998,12 +998,19 @@ fn execute_delete_once(
     // a small constant number of syncs under it); scan/stage/sync
     // run unguarded, fenced by the dispatch WriterUpdate lock
     // (held for the whole statement) plus the closure recheck of
-    // gen/layout and BOTH predecessor pointers. Keyed tables keep
-    // the early guard through flips and the PK rebuild (race B:
-    // a keyed upsert/INSERT must not interleave between our marker
-    // and our flips); replicated and explicit-tx executions keep
-    // the early guard unchanged (their commit plumbing is out of
-    // scope here).
+    // gen/layout and BOTH predecessor pointers. #382 remainder
+    // (a): keyed and unique-indexed tables take the same bounded
+    // closure now — the delete guard is held continuously from
+    // the closure recheck through the flips AND the PK rebuild
+    // (`fence_through_publish` below), which is exactly the
+    // window race B fences (a keyed upsert/INSERT's PK check
+    // blocks on the guard until the rebuilt index is visible);
+    // appends landing in the guard-free scan/stage window are
+    // fenced by the both-pointer recheck (an upsert publish
+    // flips UpdatedPointer and fails us pre-marker, retryable;
+    // a plain append lands in the kept tail and is picked up
+    // by the PK rebuild scan under the guard). Raft and
+    // explicit-tx executions keep the early guard unchanged.
     let explicit_tx_active_early = engine.explicit_tx_is_active_current();
     // Deferred also on the manual-WAL leader path (advice-382b §3
     // applied to the server's standalone mode): presync runs
@@ -1012,18 +1019,19 @@ fn execute_delete_once(
     let is_raft = engine
         .replication()
         .is_some_and(|state| state.is_raft_mode());
-    // Unique-indexed tables keep the early guard on DELETE too: a
-    // concurrent INSERT's unique check (delete_guard-fenced) must
-    // not interleave between our marker and our flips.
     let has_unique_indexes = engine
         .indexes_for_table(handle.name())
         .iter()
         .any(|i| i.def.unique);
-    let deferred_guard =
-        !handle.is_keyed() && !explicit_tx_active_early && !is_raft && !has_unique_indexes;
-    // Held (early path) for the whole statement incl. flips/PK
-    // rebuild; `None` on the deferred path, whose closure takes
-    // its own try-locked guard at the marker window.
+    // Keyed / unique-indexed tables: the closure guard is held
+    // through flips + PK rebuild (see decl comment); plain
+    // tables drop it at the marker as before.
+    let fence_through_publish = handle.is_keyed() || has_unique_indexes;
+    let deferred_guard = !explicit_tx_active_early && !is_raft;
+    // Held (early path: Raft / explicit-tx only now) for the whole
+    // statement incl. flips/PK rebuild; `None` on the deferred
+    // path, whose closure takes its own try-locked guard at the
+    // marker window.
     let _delete_lock = if deferred_guard {
         None
     } else {
@@ -1751,9 +1759,13 @@ fn execute_delete_once(
 
         // The marker is durable. Deferred path: its closure
         // delete+commit holds end here (a small constant number of
-        // syncs). Early-guard (keyed) path: the outer delete_lock
-        // stays held through the flips and the PK rebuild below
-        // (advice-382b race B). Publication continues under
+        // syncs) — except keyed / unique-indexed tables
+        // (`fence_through_publish`, #382 remainder (a)): there the
+        // closure delete guard stays held through the flips and
+        // the PK rebuild below (advice-382b race B: a keyed
+        // append's PK check must block until the rebuilt index is
+        // visible), dropping only at the end of this closure.
+        // Publication continues under
         // _seal_pub + the per-partition writer guards above (see
         // the fence comment at the top of this closure); tier
         // guards / delete holds fence MOVE and auto-seal in the
@@ -1767,7 +1779,9 @@ fn execute_delete_once(
         // our publication window instead of committing on pre-flip
         // pointers (races A and C). The execute_plan epilogue
         // releases it at statement end.
-        drop(_delete_try.take());
+        if !fence_through_publish {
+            drop(_delete_try.take());
+        }
         drop(_commit);
         delete_pause_after_journal(table);
 
@@ -1835,6 +1849,18 @@ fn execute_delete_once(
         delete_fault_after_marker(DELETE_FAULT_AFTER_PUBLISH, txid)?;
         drop(_seal_pub);
 
+        // Keyed path (#382 remainder (a)): rebuild the PK index
+        // from the post-flip live rows while the closure delete
+        // guard is still held, then drop it. Keyed appends take
+        // that guard across their PK check and append, so they
+        // either landed before this scan (included) or block
+        // until the rebuilt index is swapped in (race B).
+        if fence_through_publish && maintain_pk_index {
+            delete_pause_before_pk_rebuild(table);
+            super::super::keyed::rebuild_pk_index(engine, &handle);
+        }
+        drop(_delete_try.take());
+
         // Step 6 (journal half): the delete is published; a
         // failure here only leaves roll-forward work for the
         // next open (idempotent no-op flips, then deletion).
@@ -1869,15 +1895,17 @@ fn execute_delete_once(
     }
 
     // Standalone DELETE maintains the PRIMARY KEY index by rebuilding
-    // from the post-commit live rows. Keyed path (advice-382b §3
-    // step 5): the early delete lock is still held here, so this
-    // re-acquire is reentrant (no
-    // cancel token: the delete is committed) for the rebuild only.
+    // from the post-commit live rows. The bounded path rebuilt
+    // inside the closure above, still under its delete guard
+    // (#382 remainder (a)); this tail rebuild remains only for
+    // the early-guard path (Raft/explicit shapes that still land
+    // here), where the outer delete lock makes the re-acquire
+    // reentrant (no cancel token: the delete is committed).
     // Keyed appends take that same guard across their PK check and
     // append, so a rebuild running without it could replace the
     // index with a scan snapshot that missed a concurrent append's
     // newly inserted key, letting a later INSERT duplicate that key.
-    if maintain_pk_index {
+    if maintain_pk_index && !fence_through_publish {
         let _pk_rebuild_lock = handle.delete_guard(None)?;
         delete_pause_before_pk_rebuild(table);
         super::super::keyed::rebuild_pk_index(engine, &handle);
@@ -2634,8 +2662,21 @@ where
     // serialise the recheck with the marker append (no
     // seal/ALTER can move a descriptor between them). The append
     // itself is `append_no_wait`; the fsync wait + apply
-    // (`pipeline_finish_insert`) run off-lock. A settle error
+    // (`pipeline_finish_insert`) run off-lock — except on keyed /
+    // unique-indexed tables (#382 remainder (a)), where the
+    // delete guard is held through the finish (apply flips +
+    // PK rebuild) so a keyed append's PK check cannot interleave
+    // (race B); presync/ship/settle still ran unguarded, and the
+    // apply's own syncs are fanned per partition. A settle error
     // flows into `marker_record` so the shipped staging aborts.
+    let hold_guard_through_finish = deferred_guard_handle.is_some_and(|h| {
+        h.is_keyed()
+            || engine
+                .indexes_for_table(h.name())
+                .iter()
+                .any(|i| i.def.unique)
+    });
+    let mut finish_guard = None;
     let marker_record = loop {
         // Targeted gate-free settle first (see the Raft arm), then
         // the broad snapshot settle, then barrier+lock+recheck.
@@ -2680,6 +2721,12 @@ where
                                 for (date, post) in post_shrink_seeds() {
                                     state.pipeline_seed_entry(table, date, post);
                                 }
+                                // Move the guard out of the iteration
+                                // when it must span the finish below;
+                                // otherwise it drops with this iteration.
+                                if hold_guard_through_finish {
+                                    finish_guard = _deferred_delete_guard;
+                                }
                                 break Ok(Some(record));
                             }
                             Err(e) => {
@@ -2723,7 +2770,15 @@ where
             return Err(e);
         }
     };
-    let seq = engine.pipeline_finish_insert(record)?;
+    let seq = if hold_guard_through_finish {
+        // Held across fsync wait + apply (flips + PK rebuild run
+        // inside the finish's apply); dropped before the ack wait.
+        let _hold = finish_guard;
+        engine.pipeline_finish_insert(record)?
+    } else {
+        drop(finish_guard);
+        engine.pipeline_finish_insert(record)?
+    };
     engine.wait_ack_mode(seq)?;
     Ok(())
 }

@@ -707,10 +707,13 @@ impl crate::Engine {
 
         // All checks passed: write bitmaps/pointers, then publish once.
         // Flush first (all dates): buffered appends still in userspace
-        // are invisible to the path fsyncs below.
-        for plan in &plans {
-            handle.flush_disk_date(plan.0)?;
-        }
+        // are invisible to the path fsyncs below. Dates are
+        // independent — fan the flushes out (#382 remainder (a)).
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
+            plans.iter().collect::<Vec<_>>(),
+            |plan| handle.flush_disk_date(plan.0),
+        )?;
         // #382 round 11: TWO-PHASE publication. Phase A (parallel):
         // prepare every partition — F7 column sync (leader watermark
         // may skip it; followers/replay sync), the read-only #388
@@ -724,8 +727,8 @@ impl crate::Engine {
         // poisoning). Phase-B failures are rename/write_atomic IO
         // errors after staging succeeded; the retained WAL record
         // replays idempotently over them.
-        crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (_date, part_root, pointer, bitmap_bytes, _previous) = plan;
@@ -748,6 +751,8 @@ impl crate::Engine {
                 // bytes ride the WAL record, so replay re-stages them
                 // after a crash; the pointer flip's directory fsync in
                 // phase B still makes the rename durable.
+                // #382 remainder (a): pre-stage the pointer temp
+                // here too, so phase B pays only rename + dir sync.
                 if !bitmap_bytes.is_empty() {
                     crate::partition::stage_deleted_bitmap_replicated(
                         part_root,
@@ -755,6 +760,7 @@ impl crate::Engine {
                         bitmap_bytes,
                     )?;
                 }
+                pointer.stage_temp(part_root)?;
                 Ok(())
             },
         )?;
@@ -767,8 +773,8 @@ impl crate::Engine {
             (crate::types::Date, std::sync::Arc<DeletedState>),
             Option<(std::path::PathBuf, u64)>,
         );
-        let published: Vec<Published> = crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        let published: Vec<Published> = crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (date, part_root, pointer, bitmap_bytes, previous) = plan;
@@ -778,7 +784,7 @@ impl crate::Engine {
                 if !bitmap_bytes.is_empty() {
                     crate::partition::publish_staged_deleted_bitmap(part_root, txid, bitmap_bytes)?;
                 }
-                pointer.write_atomic(part_root)?;
+                pointer.flip_staged(part_root)?;
                 let target = (
                     *date,
                     std::sync::Arc::new(DeletedState::from_validated(
@@ -1039,21 +1045,26 @@ impl crate::Engine {
 
         // F7 ordering (see apply_delete_commit): flush writers
         // (buffered appends live in userspace until flushed) before
-        // the live columns are synced.
-        for plan in &plans {
-            let date = plan.0;
-            handle.flush_disk_date(date).map_err(|e| {
-                crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
-            })?;
-        }
+        // the live columns are synced. Dates are independent —
+        // fan the flushes out (#382 remainder (a)).
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
+            plans.iter().collect::<Vec<_>>(),
+            |plan| {
+                let date = plan.0;
+                handle.flush_disk_date(date).map_err(|e| {
+                    crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
+                })
+            },
+        )?;
         // #382 round 11: TWO-PHASE publication (see
         // apply_delete_commit). Phase A (parallel): prepare every
         // partition (column fsync unless watermark-covered, #388
         // verify, patch staging), flipping nothing. Phase B (only
         // after every prepare succeeded): certify + rename + flip
         // per partition under its writer guard.
-        crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (_date, part_root, pointer, patches, _previous) = plan;
@@ -1072,6 +1083,8 @@ impl crate::Engine {
                 })?;
                 // #435 round 2: stage outside the guard (see
                 // apply_delete_commit).
+                // #382 remainder (a): pre-stage the pointer temp
+                // here too, so phase B pays only rename + dir sync.
                 let bytes = encode_updated_patches(patches);
                 crate::partition::stage_updated_patch_file(part_root, txid, &bytes).map_err(
                     |e| {
@@ -1084,6 +1097,9 @@ impl crate::Engine {
                         )
                     },
                 )?;
+                pointer.stage_temp(part_root).map_err(|e| {
+                    crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
+                })?;
                 Ok(())
             },
         )?;
@@ -1092,8 +1108,8 @@ impl crate::Engine {
             (crate::types::Date, Arc<UpdatedState>),
             Option<(std::path::PathBuf, u64)>,
         );
-        let published: Vec<Published> = crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        let published: Vec<Published> = crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (date, part_root, pointer, patches, previous) = plan;
@@ -1111,7 +1127,7 @@ impl crate::Engine {
                             ),
                         )
                     })?;
-                pointer.write_atomic(part_root).map_err(|e| {
+                pointer.flip_staged(part_root).map_err(|e| {
                     crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
                 })?;
                 let target = (
