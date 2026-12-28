@@ -84,6 +84,7 @@ use self::core::parse_bool_literal;
 pub(crate) use self::core::parse_int_input;
 pub(crate) use self::core::parse_pg_array_literal;
 use self::core::pg_index_column_text;
+use self::core::pg_quote_ident;
 use self::core::pg_size_pretty;
 use self::core::regex_is_match;
 use self::core::rev_cmp;

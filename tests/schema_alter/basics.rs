@@ -745,3 +745,81 @@ fn alter_mem_remaining_ops() {
     );
     assert_eq!(value_rows(&engine, "SELECT n FROM t2 ORDER BY ts").len(), 3);
 }
+
+/// #308: ALTER RENAME COLUMN must certify the renamed column's
+/// files in the staging generation's `.checksums` in the same
+/// publish. The flip-time sidecar writer reads the pre-rename
+/// `.schema`, so without a post-flip re-certification the renamed
+/// TEXT column (`col2` offsets + `col2~var` blob) is absent from
+/// `.checksums` until a later checkpoint.
+#[test]
+fn alter_rename_column_certifies_renamed_sidecars_308() {
+    let _g = alter_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    ok(
+        &engine,
+        "CREATE TABLE tt (ts TIMESTAMP, col TEXT, extra TEXT, n LONG)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO tt VALUES \
+         ('2026-12-11 10:00:00', 'alpha', 'one', 1), \
+         ('2026-12-11 11:00:00', 'beta', 'two', 2), \
+         ('2026-12-11 12:00:00', 'alpha', 'one', 3)",
+    );
+    ok(&engine, "ALTER TABLE tt RENAME COLUMN col TO col2");
+    // Answers stay exact after the rename.
+    assert_eq!(
+        value_rows(&engine, "SELECT col2 FROM tt ORDER BY n"),
+        vec![
+            vec![Value::Text("alpha".to_string())],
+            vec![Value::Text("beta".to_string())],
+            vec![Value::Text("alpha".to_string())],
+        ]
+    );
+    drop(engine);
+
+    // Locate the CURRENT generation of tt's partition and require
+    // its `.checksums` to list the renamed column's files.
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.file_name().is_some_and(|n| n == "CURRENT") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let mut currents = Vec::new();
+    collect(&root, &mut currents);
+    assert!(!currents.is_empty(), "no CURRENT generation under {root:?}");
+    let mut examined = 0usize;
+    for current in &currents {
+        let part_root = current.parent().expect("partition root");
+        let gen = fs::read_to_string(current)
+            .expect("read CURRENT")
+            .trim()
+            .to_string();
+        let checksums = part_root.join(&gen).join(".checksums");
+        let text = fs::read_to_string(&checksums)
+            .unwrap_or_else(|e| panic!("current generation .checksums unreadable: {e}"));
+        examined += 1;
+        for want in ["col2 ", "col2~var "] {
+            assert!(
+                text.lines().any(|l| l.starts_with(want)),
+                "#308: {checksums:?} must certify {want:?}; got:\n{text}"
+            );
+        }
+        // The pre-rename names must not linger as certified entries.
+        assert!(
+            !text.lines().any(|l| l.starts_with("col ")),
+            "#308: stale `col` entry in {checksums:?}:\n{text}"
+        );
+    }
+    eprintln!("alter-rename certification examined: N={examined}");
+}
