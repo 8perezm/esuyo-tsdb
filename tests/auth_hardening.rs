@@ -187,6 +187,7 @@ async fn raw_scram_wrong_proof(
     // Startup packet: [len][196608][user\0][database\0][\0]
     let mut payload = Vec::new();
     payload.extend_from_slice(&196608i32.to_be_bytes());
+    payload.extend_from_slice(b"user\0");
     payload.extend_from_slice(user.as_bytes());
     payload.push(0);
     payload.extend_from_slice(b"database\0esuyo\0\0");

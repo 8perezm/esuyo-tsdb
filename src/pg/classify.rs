@@ -990,97 +990,202 @@ pub(super) fn parse_result_memory_limit_value(raw: &str) -> Option<u64> {
     crate::sql::mem_budget::parse_limit(raw)
 }
 
-/// Tokenise a libpq-style startup `options` string on whitespace
-/// outside single quotes.
-fn options_tokens(s: &str) -> Vec<String> {
-    let mut toks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in s.chars() {
-        match c {
-            '\'' => {
-                quoted = !quoted;
-            }
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    toks.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    toks
+/// One startup `name=value` pair from a PostgreSQL `options`
+/// string, names folded to lower case exactly as PG folds GUC
+/// names (values stay raw — quotes are ordinary characters to PG,
+/// measured: `-c 'search_path=public'` names the parameter
+/// `'search_path`, #512 F2).
+fn split_startup_pair(pair: &str) -> (String, String) {
+    let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+    (name.to_ascii_lowercase(), value.to_string())
 }
 
-/// Parse a libpq-style startup `options` string (`-c name=value`
-/// repeated).
-pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
-    let toks = options_tokens(s);
+/// Parse a libpq-style startup `options` string the way PostgreSQL
+/// parses its server command line (#512, measured on PG 18.7):
+/// tokens split on ASCII whitespace only (single quotes do NOT
+/// group — `-c 'a=b'` is one token naming `'a`), each token must be
+/// `-c name=value`, attached `-cname=value`, long `--name=value`,
+/// or a bare `--` separator; anything else is refused with PG's
+/// `42601` shapes (`invalid command-line argument for server
+/// process: X` for a stray/missing token, `-c X requires a value`
+/// / `--X requires a value` for a valueless name — including the
+/// spaced `-c name = value` form, where the name token is bare).
+/// Returns the pairs in order, or the (SQLSTATE, message) refusal.
+pub(crate) fn parse_startup_options(s: &str) -> Result<Vec<(String, String)>, (String, String)> {
+    let invalid = |tok: &str| {
+        (
+            "42601".to_string(),
+            format!("invalid command-line argument for server process: {tok}"),
+        )
+    };
+    let toks: Vec<&str> = s
+        .split(|c: char| c.is_ascii_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
-        let t = &toks[i];
-        if (t == "-c" || t == "--") && i + 1 < toks.len() {
-            let pair = &toks[i + 1];
-            if let Some(eq) = pair.find('=') {
-                out.push((
-                    pair[..eq].trim().to_ascii_lowercase(),
-                    pair[eq + 1..].trim().trim_matches('"').to_string(),
-                ));
-            }
-            i += 2;
-        } else if let Some(rest) = t.strip_prefix("-c") {
-            if let Some(eq) = rest.find('=') {
-                out.push((
-                    rest[..eq].trim().to_ascii_lowercase(),
-                    rest[eq + 1..].trim().trim_matches('"').to_string(),
-                ));
-            }
+        let t = toks[i];
+        if t == "--" {
             i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Whether a startup `options` string carries a bare
-/// `-c is_superuser` (name with no `=value`, e.g. the spaced form
-/// `-c is_superuser = on`): PostgreSQL refuses it at connect time
-/// with `42601` (`-c is_superuser requires a value`), measured on
-/// PG 16.16/18.7 (#165).
-pub(super) fn options_have_bare_is_superuser(s: &str) -> bool {
-    let toks = options_tokens(s);
-    toks.windows(2)
-        .any(|w| w[0] == "-c" && w[1].eq_ignore_ascii_case("is_superuser"))
-}
-
-/// First integer-ms timeout GUC carried bare in a startup `options`
-/// string (`-c statement_timeout` with no `=value`, or the attached
-/// `-cstatement_timeout` form): PostgreSQL refuses it at connect
-/// time with `42601` (`-c statement_timeout requires a value`,
-/// measured round 2). Returns the lower-cased GUC name.
-pub(super) fn options_bare_timeout_guc(s: &str) -> Option<String> {
-    let toks = options_tokens(s);
-    for (i, tok) in toks.iter().enumerate() {
-        let Some(rest) = (if tok == "-c" {
-            toks.get(i + 1).map(String::as_str)
-        } else {
-            tok.strip_prefix("-c")
-        }) else {
             continue;
-        };
-        if !rest.contains('=') {
-            let name = rest.trim().to_ascii_lowercase();
-            if crate::sql::session_guc::is_timeout_guc(&name) {
-                return Some(name);
-            }
         }
+        if t == "-c" {
+            let Some(pair) = toks.get(i + 1) else {
+                return Err(invalid("-c"));
+            };
+            if !pair.contains('=') {
+                return Err(("42601".to_string(), format!("-c {pair} requires a value")));
+            }
+            out.push(split_startup_pair(pair));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("-c") {
+            // Attached form; `t == "-c"` was handled above, so the
+            // rest is non-empty here.
+            if !rest.contains('=') {
+                return Err(("42601".to_string(), format!("-c {rest} requires a value")));
+            }
+            out.push(split_startup_pair(rest));
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("--") {
+            if !rest.contains('=') {
+                return Err(("42601".to_string(), format!("--{rest} requires a value")));
+            }
+            out.push(split_startup_pair(rest));
+            i += 1;
+            continue;
+        }
+        return Err(invalid(t));
     }
-    None
+    Ok(out)
+}
+
+/// Parse a libpq-style startup `options` string (`-c name=value`
+/// repeated) for session seeding. Post-validation shapes always
+/// parse; a malformed string (refused at connect time before
+/// seeding runs) yields no pairs.
+pub(super) fn parse_options_param(s: &str) -> Vec<(String, String)> {
+    // Seeding keeps the historical tolerance for double-quoted
+    // values (`-c search_path="public"` seeds `public`); the
+    // connect-time validator above judges the raw token exactly
+    // as PostgreSQL does.
+    parse_startup_options(s)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(n, v)| (n, v.trim_matches('"').to_string()))
+        .collect()
+}
+
+/// Whether `lower` (an already-folded parameter name) is a GUC
+/// esuyo knows at startup: a PostgreSQL user/superuser-settable
+/// name (the `PG_USER_SETTABLE_NAMES` catalogue the wire `SET`
+/// path accepts), an integer-ms timeout GUC, one of the three
+/// esuyo limit/precision GUCs, or an esuyo status GUC that SHOW
+/// reports. PostgreSQL refuses any other non-dotted name at
+/// connect time with `42704` (#512, measured on PG 18.7).
+fn startup_name_known(lower: &str) -> bool {
+    super::core::PG_USER_SETTABLE_NAMES.contains(&lower)
+        || crate::sql::session_guc::is_timeout_guc(lower)
+        || matches!(
+            lower,
+            "esuyo_query_memory_limit"
+                | "esuyo_result_memory_limit"
+                | "esuyo_timestamp_precision"
+                | "esuyo_applied_seq"
+                | "esuyo_commit_index"
+                | "esuyo_last_write_seq"
+                | "esuyo_raft_state"
+                | "esuyo_role"
+                | "esuyo_status"
+                | "esuyo_term"
+                | "port"
+                | "server_encoding"
+                | "integer_datetimes"
+        )
+}
+
+/// Whether an already-folded dotted name is a well-formed custom
+/// (placeholder) parameter name: PostgreSQL defines a custom GUC
+/// for it instead of refusing the connection (#512 oracle:
+/// `-c my518.x=1` connects).
+fn startup_custom_name_valid(lower: &str) -> bool {
+    !lower.starts_with('.')
+        && !lower.ends_with('.')
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// The connect-time refusal for one startup `name=value` pair, or
+/// `None` when the pair may proceed — shared by the `-c` pairs
+/// inside `options` (`direct = false`) and by direct startup
+/// packet parameters (`direct = true`, which additionally allow
+/// the protocol parameter names `user`/`database`/`options`/
+/// `replication`). The checks, in order, mirror PostgreSQL 18.7
+/// (#512, oracle-measured): the read-only `is_superuser` /
+/// `server_version` cannot be changed (`55P02`); a dotted custom
+/// name defines a placeholder; any other unknown name is
+/// `42704 unrecognized configuration parameter`; a known timeout
+/// or esuyo limit GUC with a bad value is `22023` in the SET
+/// error shapes. One preamble exception: the legacy PG16 range
+/// message shape for timeouts (see `IdleTimeoutValueError`).
+pub(crate) fn startup_pair_refusal(
+    name: &str,
+    value: &str,
+    direct: bool,
+) -> Option<(String, String)> {
+    let lower = name.to_ascii_lowercase();
+    if lower == "is_superuser" || lower == "server_version" {
+        return Some((
+            "55P02".to_string(),
+            format!("parameter \"{lower}\" cannot be changed"),
+        ));
+    }
+    if lower.contains('.') {
+        if startup_custom_name_valid(&lower) {
+            return None;
+        }
+        return Some((
+            "42704".to_string(),
+            format!("unrecognized configuration parameter \"{lower}\""),
+        ));
+    }
+    if direct
+        && matches!(
+            lower.as_str(),
+            "user" | "database" | "options" | "replication"
+        )
+    {
+        return None;
+    }
+    if !startup_name_known(&lower) {
+        return Some((
+            "42704".to_string(),
+            format!("unrecognized configuration parameter \"{lower}\""),
+        ));
+    }
+    if crate::sql::session_guc::is_timeout_guc(&lower) {
+        return crate::sql::session_guc::canonical_timeout_guc_value(&lower, value)
+            .err()
+            .map(|e| ("22023".to_string(), e.message(&lower, value)));
+    }
+    let bad_limit = match lower.as_str() {
+        "esuyo_query_memory_limit" | "esuyo_result_memory_limit" => {
+            crate::sql::mem_budget::parse_limit(value).is_none()
+        }
+        "esuyo_timestamp_precision" => !matches!(value.trim().trim_matches('\''), "6" | "9"),
+        _ => false,
+    };
+    bad_limit.then(|| {
+        (
+            "22023".to_string(),
+            format!("invalid value for parameter \"{lower}\": \"{value}\""),
+        )
+    })
 }
 
 /// Remove and count pending ParseComplete markers queued *after*
@@ -1097,4 +1202,120 @@ pub(super) fn take_parse_complete_markers(
         n += 1;
     }
     n
+}
+
+#[cfg(test)]
+mod startup_options_tests {
+    use super::{parse_startup_options, startup_pair_refusal};
+
+    #[test]
+    fn pg_options_token_rules() {
+        // PG 18.7 oracle shapes (#512): valid forms parse in order.
+        assert_eq!(
+            parse_startup_options(
+                "-c search_path=public -cstatement_timeout=5s --lock_timeout=1s --"
+            )
+            .unwrap(),
+            vec![
+                ("search_path".to_string(), "public".to_string()),
+                ("statement_timeout".to_string(), "5s".to_string()),
+                ("lock_timeout".to_string(), "1s".to_string()),
+            ]
+        );
+        assert_eq!(parse_startup_options("").unwrap(), vec![]);
+        // Structural refusals carry PG's 42601 messages.
+        for (input, needle) in [
+            ("-c", "invalid command-line argument for server process: -c"),
+            (
+                "foo",
+                "invalid command-line argument for server process: foo",
+            ),
+            ("-x", "invalid command-line argument for server process: -x"),
+            ("-", "invalid command-line argument for server process: -"),
+            (
+                "-c search_path=public extra",
+                "invalid command-line argument for server process: extra",
+            ),
+            ("-c search_path", "-c search_path requires a value"),
+            ("-c search_path = public", "-c search_path requires a value"),
+            ("-csearch_path", "-c search_path requires a value"),
+            ("--search_path", "--search_path requires a value"),
+            ("-c -c", "-c -c requires a value"),
+            (
+                "-- foo",
+                "invalid command-line argument for server process: foo",
+            ),
+        ] {
+            let (code, msg) = parse_startup_options(input).unwrap_err();
+            assert_eq!(code, "42601", "{input:?}");
+            assert_eq!(msg, needle, "{input:?}");
+        }
+        // Quotes are ordinary characters: the quoted whole token
+        // names `'search_path` (PG 42704 at the pair check).
+        let pairs = parse_startup_options("-c 'search_path=public'").unwrap();
+        assert_eq!(
+            pairs,
+            vec![("'search_path".to_string(), "public'".to_string())]
+        );
+    }
+
+    #[test]
+    fn pg_startup_pair_refusals() {
+        // Read-only GUCs (direct packet or -c pair alike).
+        assert_eq!(
+            startup_pair_refusal("is_superuser", "on", true).unwrap().0,
+            "55P02"
+        );
+        assert_eq!(
+            startup_pair_refusal("IS_SUPERUSER", "off", false)
+                .unwrap()
+                .0,
+            "55P02"
+        );
+        assert_eq!(
+            startup_pair_refusal("server_version", "x", true).unwrap().0,
+            "55P02"
+        );
+        // Unknown names refuse 42704; dotted customs pass.
+        assert_eq!(
+            startup_pair_refusal("nosuchguc518", "1", false).unwrap(),
+            (
+                "42704".to_string(),
+                "unrecognized configuration parameter \"nosuchguc518\"".to_string()
+            )
+        );
+        assert_eq!(
+            startup_pair_refusal("'is_superuser", "on'", false).unwrap(),
+            (
+                "42704".to_string(),
+                "unrecognized configuration parameter \"'is_superuser\"".to_string()
+            )
+        );
+        assert!(startup_pair_refusal("my518.x", "1", false).is_none());
+        assert!(startup_pair_refusal("esuyo.consistency", "leader", false).is_none());
+        // Protocol names pass only as direct parameters.
+        assert!(startup_pair_refusal("replication", "true", true).is_none());
+        assert_eq!(
+            startup_pair_refusal("replication", "true", false)
+                .unwrap()
+                .0,
+            "42704"
+        );
+        // Known names with bad timeout/limit values refuse 22023;
+        // the PG base-0 grammar accepts hex (checked above too).
+        assert_eq!(
+            startup_pair_refusal("statement_timeout", "5sec", false)
+                .unwrap()
+                .0,
+            "22023"
+        );
+        assert!(startup_pair_refusal("statement_timeout", "0x10ms", false).is_none());
+        assert_eq!(
+            startup_pair_refusal("esuyo_result_memory_limit", "bogus", true)
+                .unwrap()
+                .0,
+            "22023"
+        );
+        assert!(startup_pair_refusal("search_path", "public", false).is_none());
+    }
 }

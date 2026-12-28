@@ -781,7 +781,7 @@ async fn gateway_catalog_failures_throttled_and_indistinguishable() {
             .expect("connect");
         let mut payload = Vec::new();
         payload.extend_from_slice(&196608i32.to_be_bytes());
-        payload.extend_from_slice(b"reader\0");
+        payload.extend_from_slice(b"user\0reader\0");
         payload.extend_from_slice(b"database\0esuyo\0\0");
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
