@@ -594,6 +594,21 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
             let updated_crc32c = r.u64()?;
             let post_body_rows = r.u64()?;
             let post_parted_crc = r.u32()?;
+            // Trailing optional (#485): lowest tombstoned position
+            // (absent on legacy logs).
+            let deleted_min_pos = if r.remaining() == 0 {
+                None
+            } else {
+                match r.u8()? {
+                    0 => None,
+                    1 => Some(r.u64()?),
+                    flag => {
+                        return Err(corrupt(format!(
+                            "bad VacuumPartition deleted_min_pos flag {flag}"
+                        )))
+                    }
+                }
+            };
             RecordKind::VacuumPartition {
                 table,
                 date,
@@ -605,6 +620,7 @@ pub fn decode_payload(kind_byte: u8, payload: &[u8]) -> Result<RecordKind> {
                 updated_crc32c,
                 post_body_rows,
                 post_parted_crc,
+                deleted_min_pos,
             }
         }
         KIND_BATCH => {

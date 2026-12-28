@@ -1935,6 +1935,7 @@ impl crate::Engine {
                 updated_crc32c,
                 post_body_rows,
                 post_parted_crc,
+                ..
             } => {
                 // DELETE §9 fence, #404 F1+#456 shape: verify the
                 // source layout, the tombstone/UPDATE overlay

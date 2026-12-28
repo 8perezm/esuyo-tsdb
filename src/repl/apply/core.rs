@@ -946,7 +946,7 @@ impl Drop for PipelineTicketGuard {
 }
 
 /// Records scanned per batched WAL read in [`overlay_commit_after_seq`].
-const OVERLAY_SCAN_CHUNK: u64 = 512;
+pub(super) const OVERLAY_SCAN_CHUNK: u64 = 512;
 
 /// True when `kind` is a commit (Batch-unwrapped) of one of `txids`
 /// on `table`.
@@ -1278,101 +1278,6 @@ fn wal_update_superseded(
         lo = hi + 1;
     }
     false
-}
-
-/// Whether no later WAL record for (`table`, `date`) can have
-/// shifted physical row positions after `record_seq` (#485).
-/// On a degenerate 0/0 layout (unsealed: `body_rows`/`parted_crc`
-/// are the zero sentinel on both sides) the descriptor pins
-/// cannot tie a recorded patch position to the same physical row
-/// in the live body, so the content check alone proves only
-/// value coincidence at whatever survivor now sits at that
-/// position. The only order-preserving publish that can land
-/// back on a 0/0 descriptor while shifting positions is a
-/// VACUUM that removes tombstoned rows (`deleted_count > 0`):
-/// a compress refuses a live tombstone, and a seal/close-seal
-/// publishes a non-zero `body_rows` that already fails the
-/// caller's rows equality. So for 0/0 layouts positions are
-/// trusted only when the retained WAL after the UpdateCommit
-/// holds no such vacuum for this partition — the update's own
-/// explaining vacuum included (its removal of a tombstone
-/// created *before* the update shifts survivors just the same).
-/// Anywhere else (a non-zero layout, whose rows/parted pins
-/// bind the sealed body) this scan does not run. Fail closed on
-/// a purged gap or an undecodable retained frame: either could
-/// hide a shifting vacuum. Scan semantics mirror
-/// [`wal_update_superseded`]; batch entries are unwrapped.
-fn wal_positions_unshifted_after(
-    wal: &crate::repl::log::Wal,
-    table: &str,
-    date: Date,
-    record_seq: u64,
-) -> bool {
-    fn kind_shifts(kind: &RecordKind, table: &str, date: Date) -> bool {
-        match kind {
-            RecordKind::VacuumPartition {
-                table: t,
-                date: d,
-                deleted_count,
-                ..
-            } => t == table && *d == date && *deleted_count > 0,
-            RecordKind::Batch { entries } => entries.iter().any(|e| kind_shifts(e, table, date)),
-            _ => false,
-        }
-    }
-    let last = wal.last_seq();
-    if last <= record_seq {
-        return true;
-    }
-    let mut lo = (record_seq + 1).max(wal.first_seq());
-    if lo != record_seq + 1 {
-        return false;
-    }
-    while lo <= last {
-        let hi = (lo + OVERLAY_SCAN_CHUNK - 1).min(last);
-        match wal.read_range_raw(lo, hi) {
-            Ok(frames) => {
-                let covered = lo + frames.len() as u64;
-                for frame in &frames {
-                    match crate::repl::log::decode_frame_bytes(frame) {
-                        Ok(Some(rec)) => {
-                            if kind_shifts(&rec.kind, table, date) {
-                                return false;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(_) => return false,
-                    }
-                }
-                if covered <= hi {
-                    for seq in covered..=hi {
-                        match wal.read_at(seq) {
-                            Ok(Some(rec)) => {
-                                if kind_shifts(&rec.kind, table, date) {
-                                    return false;
-                                }
-                            }
-                            _ => return false,
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                for seq in lo..=hi {
-                    match wal.read_at(seq) {
-                        Ok(Some(rec)) => {
-                            if kind_shifts(&rec.kind, table, date) {
-                                return false;
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-            }
-        }
-        lo = hi + 1;
-    }
-    true
 }
 
 /// Final publish kind of a proven vacuum-supersession chain (#501).
@@ -2099,11 +2004,14 @@ fn update_patches_in_live_body(
 /// explains the successor publish for this txid, and every
 /// patched value is provably already in the live body. On a
 /// degenerate 0/0 layout there is one more condition (#485): no
-/// later WAL vacuum for this partition removed tombstoned rows
-/// (`deleted_count > 0`), because that shifts physical positions
-/// and the 0/0 descriptor cannot bind a recorded position to
-/// the same row — the content check would then accept value
-/// coincidence at a different survivor.
+/// later WAL vacuum for this partition removed a tombstone at
+/// or below a patched position (`deleted_min_pos` vs the
+/// patches' maximum position), because that shifts physical
+/// positions and the 0/0 descriptor cannot bind a recorded
+/// position to the same row — the content check would then
+/// accept value coincidence at a different survivor. A vacuum
+/// whose lowest tombstone sits strictly above every patched
+/// position moves none of them and does not fence.
 pub(super) fn update_commit_superseded_by_publish(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -2139,15 +2047,27 @@ pub(super) fn update_commit_superseded_by_publish(
     };
     // #485: on a degenerate 0/0 layout the rows/parted equality
     // above is vacuous (0 == 0), so a later tombstone-removing
-    // vacuum could have shifted every recorded position; trust
-    // positions only when the WAL proves none did.
-    if part.layout.body_rows == 0
-        && part.layout.parted_crc == 0
-        && !wal_positions_unshifted_after(wal.as_ref(), table, part.date, record_seq)
-    {
-        return false;
-    }
-    if !wal_update_superseded(
+    // vacuum could have shifted recorded positions; the fused
+    // scan proves explainer and position binding in one tail
+    // pass. Non-degenerate layouts keep the explainer-only scan.
+    if part.layout.body_rows == 0 && part.layout.parted_crc == 0 {
+        let max_patch_pos = part
+            .patches
+            .iter()
+            .flat_map(|p| p.positions.iter().map(|&pos| u64::from(pos)))
+            .max();
+        if !super::update_proof::wal_update_superseded_unshifted(
+            wal.as_ref(),
+            table,
+            part.date,
+            &part.layout,
+            live,
+            max_patch_pos,
+            record_seq,
+        ) {
+            return false;
+        }
+    } else if !wal_update_superseded(
         wal.as_ref(),
         table,
         part.date,
@@ -3203,6 +3123,7 @@ mod apply_barrier_target_tests {
                     updated_crc32c: 0,
                     post_body_rows: 0,
                     post_parted_crc: 0,
+                    deleted_min_pos: None,
                 },
                 vec![("t".to_string(), d)],
             ),

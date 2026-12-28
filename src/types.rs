@@ -1515,6 +1515,12 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// again vs both v9 and the v10 shape. Exact-version refusal as
 /// above; no migration — a v10-or-older marked directory (and its
 /// WAL) is refused loudly instead of being misdecoded.
+/// (Issue #485 round 2 adds a trailing optional `deleted_min_pos`
+/// to kind 21 only; the new decoder reads legacy frames with
+/// `None`, an old decoder fails the exact-consumption check
+/// loudly on the trailing bytes, and no other on-disk structure
+/// changes — so the disk format stays v11 and only the wire
+/// protocol bumps, see `PROTO_VERSION`.)
 pub const DISK_FORMAT_VERSION: u32 = 11;
 
 /// First token of the on-disk format marker line.

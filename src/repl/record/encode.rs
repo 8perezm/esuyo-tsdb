@@ -419,6 +419,7 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             updated_crc32c,
             post_body_rows,
             post_parted_crc,
+            deleted_min_pos,
         } => {
             check_name(table)?;
             w_str(&mut out, table);
@@ -443,6 +444,16 @@ pub fn encode_payload(kind: &RecordKind) -> Result<Vec<u8>> {
             w_u64(&mut out, *updated_crc32c);
             w_u64(&mut out, *post_body_rows);
             w_u32(&mut out, *post_parted_crc);
+            // Trailing optional (#485): lowest tombstoned position.
+            // Older binaries fail the exact-consumption check on
+            // these bytes and fence — never a silent ignore.
+            match deleted_min_pos {
+                Some(min_pos) => {
+                    w_u8(&mut out, 1);
+                    w_u64(&mut out, *min_pos);
+                }
+                None => w_u8(&mut out, 0),
+            }
         }
         RecordKind::Batch { entries } => {
             if entries.is_empty() {

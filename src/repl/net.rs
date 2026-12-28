@@ -80,7 +80,11 @@ use crate::LogRecord;
 /// stored pointer CRCs instead of a predicted descriptor); a v10
 /// peer would misdecode kind 21, so mixed pairs are refused
 /// fail-closed.
-pub const PROTO_VERSION: u32 = 11;
+/// v12 (issue #485 round 2): kind 21 gains a trailing optional
+/// `deleted_min_pos` (disk format stays v11: append-only field,
+/// new decoders read legacy frames, old decoders fence loud);
+/// mixed pairs refused at the handshake as above.
+pub const PROTO_VERSION: u32 = 12;
 
 /// Domain-separation labels for handshake proofs and session-key
 /// derivation. Every derived value binds the full transcript

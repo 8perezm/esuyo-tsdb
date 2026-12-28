@@ -28,6 +28,13 @@
 //! tombstone (VACUUM removes nothing, positions preserved) still
 //! reopens exact through the proof — the fence is specific to the
 //! position-shifting vacuum, not a blanket 0/0 rejection.
+//!
+//! Phase C (round-2 review P1): the tombstone sits BELOW no
+//! patched position (pos 3 removed, patch at pos 1) — vacuum
+//! `deleted_count = 1` but no recorded position moves, so the
+//! legitimate replay must reopen exact. Phase D (boundary): the
+//! tombstone is AT the patched position; binding is lost there
+//! too and the replay must fence.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -251,8 +258,112 @@ fn shifted_positions_on_unsealed_layout_must_fence_485() {
             "no-shift reopen must be exact"
         );
     }
+    // ---- Phase C (review P1, round 2): tombstone ABOVE every
+    // patched position. The vacuum removes pos 3 only; the patched
+    // row at pos 1 does not move, so the legitimate #474 replay
+    // must reopen EXACT — no fault injection anywhere. Round-1
+    // code fenced this on deleted_count > 0 alone (red here). ----
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        engine.execute(CREATE).expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 00:00:00','A',999.0,1,1), \
+                 ('2026-12-11 00:00:00','B',1.0,10,2), \
+                 ('2026-12-11 00:00:00','C',111.0,7,3), \
+                 ('2026-12-11 00:00:00','D',2.0,20,4)",
+            )
+            .expect("insert");
+        engine
+            .execute("DELETE FROM t WHERE rid = 4")
+            .expect("delete pos3 (above patch)");
+        let pre_u1_seq = state.applied_seq();
+        engine
+            .execute("UPDATE t SET px = 111.0, qty = 7 WHERE rid = 2")
+            .expect("update applied live");
+        let manifest_path = root.join("2026.12.11/t/.manifest");
+        let pre_vacuum_manifest = std::fs::read(&manifest_path).ok();
+        engine
+            .execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+            .expect("vacuum bakes update, removes only pos3");
+        assert_eq!(scalar_text(&engine, "SELECT qty FROM t WHERE rid = 2"), "7");
+        let live_rows = rows_of(&engine, "t");
+        drop(state);
+        drop(engine);
+        set_floors(&root, pre_u1_seq);
+        if let Some(bytes) = &pre_vacuum_manifest {
+            std::fs::write(&manifest_path, bytes).expect("restore stale manifest");
+        }
+        let (engine, _state) = try_open_wal(&root).unwrap_or_else(|e| {
+            panic!(
+                "P1 FALSE FENCE (#485 round 2): legitimate replay with tombstone \
+                 above patched positions refused boot: {e}"
+            )
+        });
+        assert_eq!(
+            rows_of(&engine, "t"),
+            live_rows,
+            "P1: non-shifting vacuum reopen must be exact"
+        );
+    }
+    // ---- Phase D (boundary): tombstone AT the patched position
+    // fences (deleted_min_pos <= max patched position). The row
+    // itself is removed by the vacuum, so position binding is
+    // lost at equality too. ----
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let (engine, state) = open_wal(&root);
+        engine.execute(CREATE).expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 00:00:00','A',999.0,1,1), \
+                 ('2026-12-11 00:00:00','B',1.0,10,2), \
+                 ('2026-12-11 00:00:00','C',111.0,7,3), \
+                 ('2026-12-11 00:00:00','D',2.0,20,4)",
+            )
+            .expect("insert");
+        let pre_u1_seq = state.applied_seq();
+        engine
+            .execute("UPDATE t SET px = 111.0, qty = 7 WHERE rid = 2")
+            .expect("update applied live");
+        engine
+            .execute("DELETE FROM t WHERE rid = 2")
+            .expect("delete patched row (tombstone at pos1)");
+        let manifest_path = root.join("2026.12.11/t/.manifest");
+        let pre_vacuum_manifest = std::fs::read(&manifest_path).ok();
+        engine
+            .execute("VACUUM TABLE t FOR DATE '2026-12-11'")
+            .expect("vacuum removes patched row");
+        drop(state);
+        drop(engine);
+        set_floors(&root, pre_u1_seq);
+        if let Some(bytes) = &pre_vacuum_manifest {
+            std::fs::write(&manifest_path, bytes).expect("restore stale manifest");
+        }
+        match try_open_wal(&root) {
+            Ok((engine, _state)) => {
+                panic!(
+                    "Phase D FALSE ACCEPT (#485 round 2): tombstone at patched \
+                     position must fence; reopened rows={:?}",
+                    rows_of(&engine, "t")
+                );
+            }
+            Err(e) => {
+                assert!(
+                    e.contains("UpdateCommit layout mismatch"),
+                    "Phase D must fence with layout mismatch, got: {e}"
+                );
+            }
+        }
+    }
     eprintln!(
         "shifted_positions_on_unsealed_layout_must_fence_485 cases examined: \
-         N=2 (shifted vacuum fences, unshifted vacuum exact)"
+         N=4 (shifted vacuum fences, unshifted vacuum exact, \
+         tombstone-above exact [P1], tombstone-at fences)"
     );
 }

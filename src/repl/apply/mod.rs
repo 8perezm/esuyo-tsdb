@@ -68,6 +68,7 @@ mod core;
 #[cfg(test)]
 mod tests;
 mod tx_dml;
+mod update_proof;
 mod wal_heal;
 use self::core::append_columns_same_shape;
 #[cfg(any(test, feature = "fault-inject"))]

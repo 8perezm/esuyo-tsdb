@@ -177,6 +177,7 @@ fn fabricated_vacuum_at_end(state: &ReplState) -> esuyo_tsdb::LogRecord {
             updated_crc32c: 0,
             post_body_rows: 0,
             post_parted_crc: 0,
+            deleted_min_pos: None,
         },
         1,
     )
