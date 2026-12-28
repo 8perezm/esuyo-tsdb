@@ -499,19 +499,101 @@ impl Table {
     /// appends to disk and fsync every open column file (dictionary
     /// durability precedes the columns referencing it; see
     /// [`Table::flush_partition_buffers_and_symbols`]).
+    ///
+    /// #382 round 12: the per-writer syncs (and the dirty-evicted
+    /// by-path syncs below) run side by side via
+    /// [`crate::partition::fan_out`]. Serially, a snapshot build's
+    /// phase-1 flush paid one saturated-device fsync per column
+    /// file of every open writer while holding the repl write
+    /// lock, freezing SM apply — and with it every DELETE/UPDATE
+    /// marker waiting on apply under its table guard (rehearsal 4:
+    /// node3 delete guard held 33,979 ms behind a snapshot build).
+    /// Writers are independent files; each writer's blob-before-
+    /// offsets order is preserved inside its group. The writers
+    /// lock stays held across the cached-writer fan-out (the
+    /// closure syncs fd clones only, never the cache), so the
+    /// append exclusion is exactly the serial version's, only
+    /// shorter. Every writer is attempted; the first error in
+    /// group order is returned (the #382 fan-out contract).
+    ///
+    /// #382 round 13 (review blocker): `dirty_evicted` is drained
+    /// only AFTER the cached-writer fan-out succeeds. Draining
+    /// before it dropped the drained dates on any cached-sync
+    /// error, and a retrying flush then returned `Ok` without
+    /// ever fsyncing the evicted partitions. Every other early
+    /// return keeps its retry contract: the dictionary flush and
+    /// the per-writer clone build run before the drain, and a
+    /// by-path sync error re-marks its dates dirty below.
+    ///
+    /// #382 round 13 (review lock-order risk): when the calling
+    /// thread already holds tier write guards (standalone COPY
+    /// commit across `flush_disk`), the by-path syncs run inline
+    /// on that thread instead of fanning out. `begin_write`'s
+    /// nested bypass is thread-local (`HELD_WRITE_GUARDS`): fan-out
+    /// workers would queue behind a MOVE finalization while the
+    /// mover waits for this caller's active count to drain — a
+    /// circular wait until the mover's finalize timeout.
+    ///
+    /// #382 round 14 (review speed): the cached syncs are
+    /// serial-first — writers sync in place until
+    /// [`crate::partition::FAN_OUT_AFTER`] elapses, and only the
+    /// remainder clones fds for the fan-out. Standalone autocommit
+    /// flushes after every write, so on a fast device the round-12
+    /// clone-everything-first shape paid ~30 fd clones per flush
+    /// for zero parallelism (counter-verified: 200 DELETEs → 200
+    /// flushes → 6,000 clones). The inline comment at the cached
+    /// syncs carries the details; the stall behaviour is unchanged.
     pub fn flush(&self) -> Result<()> {
+        crate::note_flush_call();
         if self.is_read_only() {
             return Ok(()); // read-only tables hold no writers/dictionary writer
         }
         crate::lock(&self.symbols).flush()?;
         let dirty: Vec<Date> = {
             let mut writers = crate::lock(&self.writers);
+            // Serial-first (#382 round 14): standalone autocommit
+            // calls flush after EVERY write (Engine::sync), and on a
+            // fast device (tmpfs/page cache) every sync completes
+            // inside fan_out's inline probe — cloning every fd and
+            // building the groups first was pure per-statement
+            // overhead (~30 try_clone + PathBuf clones per flush at
+            // five partitions, counter-verified) with no parallelism
+            // gained. Sync writers in place (sync_all, no clones)
+            // until the same threshold fan_out uses is crossed; only
+            // the remainder pays clone + fan-out via fan_out_now
+            // (no second inline probe). On a slow device the first
+            // writer still pays one serial sync — bounded by its own
+            // column count — and the rest fan out as in round 12, so
+            // the stall fix is unchanged. The writers lock is held
+            // throughout; any error returns before the drain below,
+            // keeping dirty_evicted intact for a retry.
+            let started = std::time::Instant::now();
+            let mut groups = Vec::new();
             for writer in writers.values_mut() {
-                writer.sync_all()?;
+                if groups.is_empty() && started.elapsed() < crate::partition::FAN_OUT_AFTER {
+                    writer.sync_all()?;
+                    continue;
+                }
+                groups.push(writer.sync_file_clones()?);
             }
+            crate::partition::fan_out_now(crate::partition::PARTITION_WIDTH, groups, |group| {
+                for (path, file) in &group.blobs {
+                    crate::table::writer::sync_writer_file(file, path)?;
+                }
+                for (path, file) in &group.cols {
+                    crate::table::writer::sync_writer_file(file, path)?;
+                }
+                Ok(())
+            })?;
             // Partitions whose writers were evicted after appends were
             // flushed to the OS but never fsynced (snapshot creation and
-            // WAL compaction rely on this reaching them).
+            // WAL compaction rely on this reaching them). Drain only
+            // after every cached sync succeeded (#382 round 13): on a
+            // sync error above, `?` returns with
+            // `dirty_evicted` intact, so a retrying flush still
+            // reaches the evicted partitions. The writers lock was
+            // held across the fan-out, so no eviction can have added
+            // dates in between (eviction takes this lock).
             let mut dirty: Vec<Date> = writers.dirty_evicted.drain().collect();
             dirty.sort();
             dirty
@@ -521,15 +603,49 @@ impl Table {
         // tier path and fences on `begin_write`, and waiting on that
         // fence while holding the writers lock would wedge against
         // the mover's in-fence buffer-drop hook (which needs the
-        // writers lock). Cached-writer `sync_all` above stays under
-        // the lock (fd-based, cannot hit a relocated path).
-        for (i, date) in dirty.iter().enumerate() {
-            if let Err(e) = self.sync_partition_files(*date) {
-                // Keep the failed and not-yet-attempted partitions
-                // dirty so a retrying flush still reaches them.
+        // writers lock). Cached-writer syncs above stay under the
+        // lock (fd clones, cannot hit a relocated path).
+        if !dirty.is_empty() {
+            let dirty_dates = dirty.clone();
+            let caller_holds_tier_guards = match &self.tiers {
+                Some(registry) if !registry.is_hot_only() => {
+                    registry.holds_any_write_guard_on_thread()
+                }
+                _ => false,
+            };
+            if caller_holds_tier_guards {
+                // #382 round 13: this thread already holds tier write
+                // guards (standalone COPY commit across `flush_disk`),
+                // so `begin_write` takes its nested bypass here and
+                // never queues behind a MOVE finalization. Fan-out
+                // workers have an empty thread-local guard table and
+                // would queue while the mover waits for this caller's
+                // active count — a circular wait to the mover timeout.
+                // Run inline, exactly as before the fan-out existed;
+                // dates this caller does not guard keep the ordinary
+                // fence wait (the mover does not wait on this caller
+                // for those dates, so no cycle is possible).
+                for (i, date) in dirty.iter().enumerate() {
+                    if let Err(e) = self.sync_partition_files(*date) {
+                        // Keep the failed and not-yet-attempted dates
+                        // dirty so a retrying flush still reaches them.
+                        crate::lock(&self.writers)
+                            .dirty_evicted
+                            .extend(dirty[i..].iter().copied());
+                        return Err(e);
+                    }
+                }
+            } else if let Err(e) =
+                crate::partition::fan_out(crate::partition::PARTITION_WIDTH, dirty, |date| {
+                    self.sync_partition_files(date)
+                })
+            {
+                // The fan-out attempted every date; re-mark them all
+                // dirty so a retrying flush resyncs the failed ones
+                // (resyncing a synced date is idempotent).
                 crate::lock(&self.writers)
                     .dirty_evicted
-                    .extend(dirty[i..].iter().copied());
+                    .extend(dirty_dates.iter().copied());
                 return Err(e);
             }
         }
