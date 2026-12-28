@@ -1327,7 +1327,10 @@ unrestricted. The effective current user decides, so
 `SET ROLE <plain>` from a superuser login is gated like a plain
 login until `RESET ROLE`. A startup-packet
 `options=-c esuyo_query_memory_limit=...` value above the operator
-limit is ignored for non-superuser logins. An operator value of `0`
+limit is dropped for non-superuser logins (the session then uses
+the login role's stored value when it has one, else the operator
+value — identically on direct connections and through the
+gateway). An operator value of `0`
 (no limit) leaves the setting fully client-controlled. The
 process-wide `--total-memory-limit-bytes` budget has no session
 setting and applies to every session regardless.

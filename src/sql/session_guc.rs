@@ -568,6 +568,95 @@ impl IdleTimeoutValueError {
     }
 }
 
+/// Parse the numeric part of a PostgreSQL integer-ms timeout value
+/// (#512, measured on PG 18.7): PG accepts C `strtol`-base-0 integer
+/// forms — hex `0x10`, binary `0b101`, octal `010` (= 8; `08`/`09`
+/// are rejected, as is `0o17`) — a hex fraction (`0x10.5` → 16.3125,
+/// but no `p` exponent: `0x1p4` is rejected), and decimal floats
+/// with fraction/exponent (`1.5`, `.5`, `5.`, `1e3`). Only ASCII
+/// whitespace separates the number from its unit: a non-breaking or
+/// em space is junk (PG 18.7 rejects `1\u{a0}s`), unlike a Rust
+/// Unicode `trim`.
+fn parse_timeout_number(s: &str) -> Result<f64, IdleTimeoutValueError> {
+    let invalid = || IdleTimeoutValueError::Invalid;
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if rest.is_empty() {
+        return Err(invalid());
+    }
+    // Base-0 integer forms (strtol base 0, as PG's GUC parser).
+    let hex = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"));
+    if let Some(hexs) = hex {
+        // Optional single hex fraction (`0x10.5`); `p` exponents are
+        // not accepted by PG's parser (measured).
+        let (int_part, frac_part) = match hexs.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (hexs, None),
+        };
+        if int_part.is_empty() && frac_part.is_none_or(|f| f.is_empty()) {
+            return Err(invalid());
+        }
+        if !int_part.chars().all(|c| c.is_ascii_hexdigit())
+            || frac_part.is_some_and(|f| !f.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(invalid());
+        }
+        let mut value: i128 = 0;
+        for c in int_part.chars() {
+            let d = c.to_digit(16).ok_or_else(invalid)? as i128;
+            value = value
+                .checked_mul(16)
+                .and_then(|v| v.checked_add(d))
+                .ok_or(IdleTimeoutValueError::ExceedsIntegerRange)?;
+        }
+        let mut n = value as f64;
+        if let Some(frac) = frac_part {
+            let mut place = 1.0_f64 / 16.0;
+            for c in frac.chars() {
+                let d = c.to_digit(16).ok_or_else(invalid)? as f64;
+                n += d * place;
+                place /= 16.0;
+            }
+        }
+        return Ok(if neg { -n } else { n });
+    }
+    let bin = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B"));
+    if let Some(bins) = bin {
+        if bins.is_empty() || !bins.chars().all(|c| c == '0' || c == '1') {
+            return Err(invalid());
+        }
+        let mut value: i128 = 0;
+        for c in bins.chars() {
+            value = value
+                .checked_mul(2)
+                .and_then(|v| v.checked_add((c as i128) - ('0' as i128)))
+                .ok_or(IdleTimeoutValueError::ExceedsIntegerRange)?;
+        }
+        let n = value as f64;
+        return Ok(if neg { -n } else { n });
+    }
+    // Leading-zero octal: an all-digits token starting `0` with more
+    // digits is octal (`010` → 8; `08` rejected, never decimal).
+    if rest.len() > 1 && rest.starts_with('0') && rest[1..].chars().all(|c| c.is_ascii_digit()) {
+        if !rest.chars().all(|c| ('0'..='7').contains(&c)) {
+            return Err(invalid());
+        }
+        let mut value: i128 = 0;
+        for c in rest.chars() {
+            value = value
+                .checked_mul(8)
+                .and_then(|v| v.checked_add((c as i128) - ('0' as i128)))
+                .ok_or(IdleTimeoutValueError::ExceedsIntegerRange)?;
+        }
+        let n = value as f64;
+        return Ok(if neg { -n } else { n });
+    }
+    // Decimal float (fraction/exponent forms included).
+    s.parse::<f64>().map_err(|_| invalid())
+}
+
 /// Parse a PostgreSQL integer-ms timeout value (bare = milliseconds;
 /// suffixes exactly `us`/`ms`/`s`/`min`/`h`/`d`, as in PostgreSQL's
 /// unit list for these GUCs — long forms such as `day`/`hour`/
@@ -578,7 +667,13 @@ impl IdleTimeoutValueError {
 /// half-to-even (PG uses `rint`): `500us`→0, `1500us`→2,
 /// `2500us`→2, `-0.5ms`→0.
 fn parse_timeout_ms(raw: &str, min_ms: i64) -> Result<u64, IdleTimeoutValueError> {
-    let v = raw.trim().trim_matches('\'').trim();
+    // ASCII whitespace only (#512): PG's C-locale `isspace` trim;
+    // a non-breaking/em space is not trimmed and fails the parse.
+    let ascii_ws = |c: char| c.is_ascii_whitespace();
+    let v = raw
+        .trim_matches(ascii_ws)
+        .trim_matches('\'')
+        .trim_matches(ascii_ws);
     if v.is_empty() {
         return Err(IdleTimeoutValueError::Invalid);
     }
@@ -594,11 +689,10 @@ fn parse_timeout_ms(raw: &str, min_ms: i64) -> Result<u64, IdleTimeoutValueError
     let (num, mult) = SUFFIXES
         .iter()
         .find(|(suf, _)| v.ends_with(suf))
-        .map_or((v, 1.0), |(suf, m)| (v[..v.len() - suf.len()].trim(), *m));
-    let n: f64 = num
-        .trim()
-        .parse()
-        .map_err(|_| IdleTimeoutValueError::Invalid)?;
+        .map_or((v, 1.0), |(suf, m)| {
+            (v[..v.len() - suf.len()].trim_matches(ascii_ws), *m)
+        });
+    let n = parse_timeout_number(num)?;
     if !n.is_finite() {
         return Err(IdleTimeoutValueError::Invalid);
     }
@@ -1053,6 +1147,39 @@ mod tests {
             ("5MIN", Err(IdleTimeoutValueError::Invalid)),
             ("-0.5ms", Ok("0")),
             ("1e3ms", Ok("1s")),
+            // #512 (PG 18.7 oracle): base-0 integer forms are
+            // accepted exactly as C strtol base 0 reads them, and
+            // only ASCII whitespace may surround/separate the unit.
+            ("0x10ms", Ok("16ms")),
+            ("0x10", Ok("16ms")),
+            ("0X10s", Ok("16s")),
+            ("+0x10ms", Ok("16ms")),
+            ("0x10.5ms", Ok("16ms")),
+            ("010ms", Ok("8ms")),
+            ("00ms", Ok("0")),
+            ("08ms", Err(IdleTimeoutValueError::Invalid)),
+            ("09ms", Err(IdleTimeoutValueError::Invalid)),
+            ("0b101ms", Ok("5ms")),
+            ("0B101ms", Ok("5ms")),
+            ("0b2ms", Err(IdleTimeoutValueError::Invalid)),
+            ("0o17ms", Err(IdleTimeoutValueError::Invalid)),
+            ("0x", Err(IdleTimeoutValueError::Invalid)),
+            ("0xgms", Err(IdleTimeoutValueError::Invalid)),
+            ("0x1p4s", Err(IdleTimeoutValueError::Invalid)),
+            ("1\u{a0}s", Err(IdleTimeoutValueError::Invalid)),
+            ("1\u{a0}ms", Err(IdleTimeoutValueError::Invalid)),
+            ("\u{a0}1s", Err(IdleTimeoutValueError::Invalid)),
+            ("1\u{2003}s", Err(IdleTimeoutValueError::Invalid)),
+            ("1_000ms", Err(IdleTimeoutValueError::Invalid)),
+            ("-0x10ms", Err(IdleTimeoutValueError::OutOfRange(-16))),
+            (
+                "077777777777777777777ms",
+                Err(IdleTimeoutValueError::ExceedsIntegerRange),
+            ),
+            (
+                "0xffffffffffffffffms",
+                Err(IdleTimeoutValueError::ExceedsIntegerRange),
+            ),
         ];
         for (raw, expect) in cases {
             let got = engine.canonical_idle_timeout_value(raw);

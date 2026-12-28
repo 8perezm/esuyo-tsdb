@@ -644,6 +644,93 @@ async fn pgwire_is_superuser_startup_options_refused() {
         "search_path option control must connect: {msgs:?}"
     );
 
+    // #512: malformed startup `options` strings PostgreSQL refuses
+    // (42601), quoted names it does not unquote (42704), and
+    // unknown parameter names (42704) — PG 18.7 oracle shapes,
+    // previously all accepted. The hex timeout control connects.
+    for (label, extra, code, needle) in [
+        (
+            "bare -c",
+            &[("options", "-c")][..],
+            "42601",
+            "invalid command-line argument for server process: -c",
+        ),
+        (
+            "bare word",
+            &[("options", "foo")][..],
+            "42601",
+            "invalid command-line argument for server process: foo",
+        ),
+        (
+            "bare -c name",
+            &[("options", "-c search_path")][..],
+            "42601",
+            "-c search_path requires a value",
+        ),
+        (
+            "spaced equals",
+            &[("options", "-c search_path = public")][..],
+            "42601",
+            "-c search_path requires a value",
+        ),
+        (
+            "empty name",
+            &[("options", "-c =public")][..],
+            "42704",
+            "unrecognized configuration parameter \"\"",
+        ),
+        (
+            "quoted is_superuser",
+            &[("options", "-c 'is_superuser=on'")][..],
+            "42704",
+            "unrecognized configuration parameter \"'is_superuser\"",
+        ),
+        (
+            "unknown -c guc",
+            &[("options", "-c nosuchguc518=1")][..],
+            "42704",
+            "unrecognized configuration parameter \"nosuchguc518\"",
+        ),
+        (
+            "unknown direct param",
+            &[("nosuchguc518", "1")][..],
+            "42704",
+            "unrecognized configuration parameter \"nosuchguc518\"",
+        ),
+    ] {
+        let msgs = startup_msgs(addr, "esuyo", extra).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some(code),
+            "{label} must be refused {code}: {msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|(_, p)| p.windows(needle.len()).any(|w| w == needle.as_bytes())),
+            "{label}: expected {needle:?} in {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|(k, _)| *k == b'Z'),
+            "{label} must not reach ReadyForQuery: {msgs:?}"
+        );
+    }
+    // PG base-0 timeout grammar (#512): hex connects, in `-c` form
+    // and as a direct parameter alike.
+    for (label, extra) in [
+        (
+            "options hex timeout",
+            &[("options", "-c statement_timeout=0x10ms")][..],
+        ),
+        ("direct hex timeout", &[("statement_timeout", "0x10ms")][..]),
+        ("custom dotted option", &[("options", "-c my518.x=1")][..]),
+    ] {
+        let msgs = startup_msgs(addr, "esuyo", extra).await;
+        assert!(
+            msgs.iter().any(|(k, _)| *k == b'Z'),
+            "{label} must connect: {msgs:?}"
+        );
+    }
+
     handle.shutdown().await;
 }
 
