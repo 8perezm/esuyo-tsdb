@@ -243,6 +243,25 @@ pub(crate) fn publish_new_partition(
     schema: &[ColumnDef],
     expected_rows: u64,
 ) -> Result<usize> {
+    prepare_new_partition_publish(partition_root, txid, schema)?;
+    flip_new_partition(partition_root, txid, schema, expected_rows)
+}
+
+/// Phase A of a fanned multi-partition NewPartition publish (#382
+/// remainder, follow-up 5): fsync every staging column file + the
+/// staging dir, WITHOUT renaming or flipping anything. Fanning
+/// this phase across partitions bounds the commit-guard sync
+/// depth to one partition's syncs instead of the serial sum;
+/// [`flip_new_partition`] then pays only rename + dir sync +
+/// CURRENT flip per partition. A staging fsync error (F-05)
+/// still aborts BEFORE any rename, leaving staging in place for
+/// redo. No-op when staging is already gone (redo states are
+/// resolved by the flip phase).
+pub(crate) fn prepare_new_partition_publish(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+) -> Result<()> {
     let staging = partition_root.join(copy_tmp_dir_name(txid));
     if staging.is_dir() {
         // Flipping CURRENT to a fresh raw generation must never
@@ -271,6 +290,31 @@ pub(crate) fn publish_new_partition(
             }
         }
         sync_dir(&staging)?;
+    }
+    Ok(())
+}
+
+/// Phase B of a fanned multi-partition NewPartition publish:
+/// rename the (already fsynced, see
+/// [`prepare_new_partition_publish`]) staging generation into
+/// place and flip `CURRENT`, or resolve the redo states exactly
+/// as [`publish_new_partition`] always has. The compression
+/// refusal is re-checked here so a flip-only caller can never
+/// discard a live compressed generation.
+pub(crate) fn flip_new_partition(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+    expected_rows: u64,
+) -> Result<usize> {
+    let staging = partition_root.join(copy_tmp_dir_name(txid));
+    if staging.is_dir() {
+        let live_storage = resolve_storage_dir(partition_root);
+        if CompressionPlan::load(&live_storage, schema)?.is_some_and(|p| p.rows > 0) {
+            return Err(Error::Unsupported(
+                "cannot publish a new partition generation over a compressed generation".into(),
+            ));
+        }
         let generation = next_generation_name(partition_root);
         let target = partition_root.join(&generation);
         if target.exists() {

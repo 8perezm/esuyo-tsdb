@@ -178,7 +178,6 @@ pub(crate) use self::live::rollback_new_partition_publish;
 pub(crate) use self::live::rollback_segment_rename;
 pub(crate) use self::live::schema_less_partition_is_provably_empty;
 pub(crate) use self::live::sync_live_partition;
-pub(crate) use self::live::sync_live_partition_columns_only;
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(unused_imports)]
 pub(crate) use self::live::sync_live_partition_presynced;
@@ -281,7 +280,9 @@ pub(crate) use self::recover::recover_update_journals;
 pub(crate) use self::recover::recover_updated_pointers;
 pub use self::recover::verify_data_dir;
 pub use self::recover::RecoveryReport;
+pub(crate) use self::segment::flip_new_partition;
 pub(crate) use self::segment::merge_segment_into_live;
+pub(crate) use self::segment::prepare_new_partition_publish;
 pub(crate) use self::segment::publish_new_partition;
 use self::segment::read_var_offsets;
 pub(crate) use self::segment::rewrite_merged_ts_sorted;

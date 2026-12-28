@@ -22,6 +22,210 @@ impl crate::Engine {
         Ok(())
     }
 
+    /// One collected Segment partition's byte move (#382 follow-up 5):
+    /// the former serial move-pass arm body, run fanned across
+    /// partitions by `apply_tx_commit_inner`. Per-partition
+    /// sync-before-return semantics are unchanged (`sync_live`
+    /// is `!defer_live_sync`, exactly as the serial calls passed);
+    /// only the cross-partition serialization is gone.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_segment_merge_item(
+        &self,
+        handle: &TableHandle,
+        txid: u64,
+        date: Date,
+        part_root: &Path,
+        start: u64,
+        row_count: u64,
+        sync_live: bool,
+        defer_live_sync: bool,
+        fire_mid_publish: bool,
+    ) -> Result<()> {
+        let end = start.saturating_add(row_count);
+        // .schema publish point (issue #303), formerly serial in
+        // the move-pass loop: on brand-new partitions this writes
+        // + syncs per partition and dominated the serial loop
+        // (~100 s of the 132 s byte-moves on the copynew shim).
+        self.ensure_schema_file(part_root, handle)?;
+        let zero_copy_state = start == 0
+            && row_count > 0
+            && handle.schema().iter().all(|def| {
+                let want = row_count.saturating_mul(def.width() as u64);
+                let seg = part_root.join(partition::seg_file_name(txid, &def.name));
+                let seg_full = std::fs::metadata(&seg).is_ok_and(|m| m.len() == want);
+                let storage = partition::resolve_storage_dir(part_root);
+                let live_len = std::fs::metadata(storage.join(&def.name))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                (live_len == 0 || live_len == want) && (seg_full || live_len == want)
+            });
+        let _end_visible: usize = if zero_copy_state {
+            handle.drop_partition_writer(date)?;
+            let mut on_renamed = || tx_fault_checkpoint(TX_FAULT_MID_SEGMENT_RENAME);
+            // Syncs stay per-partition before this merge returns
+            // (`sync_live` = !defer_live_sync, as the serial pass
+            // passed): deferring them to an end-of-pass wave let
+            // concurrent certify/delta readers consume unsynced
+            // merged bytes and broke power-loss boot (seeds
+            // 3002/3006, plfinal.log). The bound comes from
+            // fanning partitions, not from deferring syncs.
+            partition::merge_segment_into_live(
+                part_root,
+                handle.schema(),
+                txid,
+                start,
+                row_count,
+                sync_live,
+                &mut on_renamed,
+            )?;
+            end as usize
+        } else {
+            let visible = handle.row_count_for_date(date)? as u64;
+            let physical = handle.physical_row_count_for_date(date)? as u64;
+            let already = visible == end && physical == end;
+            if !already {
+                let mut surplus_done = false;
+                if visible != start {
+                    if visible < start {
+                        return Err(Error::LogGap(format!(
+                            "TxCommit Segment tx {txid} partition {}: visible={visible} \
+                 != allocated start={start} (predecessor commit missing?)",
+                            date
+                        )));
+                    }
+                    // #397 Step 1c surplus (#424 seeds
+                    // 3007/3016/3017): visible > start
+                    // at boot replay means the live
+                    // files already hold this commit's
+                    // window (and possibly later
+                    // records' rows) — the power-loss
+                    // frontier persisted merge writes
+                    // whose WAL commit record also
+                    // survived. The manifest boot cut
+                    // removes the surplus where a
+                    // manifest exists; where none does
+                    // (no checkpoint yet), verify the
+                    // [start, end) window against the
+                    // durable segment: on match the
+                    // rows are live exactly once and
+                    // the merge is skipped; on mismatch
+                    // truncate to `start` and merge
+                    // from the segment — the segment +
+                    // this commit record are the
+                    // authority, and every later record
+                    // replays after them in WAL order.
+                    // Never a bare guard loosening:
+                    // unverified surplus is not blessed.
+                    let storage = partition::resolve_storage_dir(part_root);
+                    let window_matches = visible >= end
+                        && (partition::segment_window_matches(
+                            part_root,
+                            &storage,
+                            handle.schema(),
+                            txid,
+                            start,
+                            row_count,
+                        ) || partition::segment_rows_present(
+                            part_root,
+                            &storage,
+                            handle.schema(),
+                            txid,
+                            row_count,
+                        ));
+                    if window_matches {
+                        crate::log_line!(
+                            "[bootcut] TxCommit Segment tx {txid} partition {}: \
+                             surplus visible={visible} verified against segment \
+                             window [{start},{end}); skipping merge",
+                            date
+                        );
+                        surplus_done = true;
+                    } else {
+                        crate::log_line!(
+                            "[bootcut] TxCommit Segment tx {txid} partition {}: \
+                             surplus visible={visible} NOT verified against \
+                             segment window [{start},{end}); truncating to \
+                             start and re-merging from segment",
+                            date
+                        );
+                        handle.drop_partition_writer(date)?;
+                        // #454: the cut to `start` is
+                        // proven by this commit record
+                        // itself (the allocated pre-tx
+                        // watermark the segment merge
+                        // below re-lands from the
+                        // durable segment), so it must
+                        // not go through the strict
+                        // live cut: at boot replay the
+                        // visible watermark was seeded
+                        // from the torn column files
+                        // (599000 of 600000 in #454),
+                        // and the #414 live guard then
+                        // refused the whole boot. Cut
+                        // boot-only during WAL replay
+                        // (no reader of this incarnation
+                        // exists yet); off replay use the
+                        // tx-exempt variants, exactly as
+                        // `tx_rollback_touched` cuts a
+                        // failed Segment commit back to
+                        // its allocated start.
+                        let replaying = self.replication().is_some_and(|s| s.replay_in_progress());
+                        if replaying {
+                            handle.truncate_partition_date_at_boot(date, start)?;
+                        } else if defer_live_sync {
+                            handle.truncate_partition_date_for_txid(date, start, Some(txid))?;
+                        } else {
+                            handle.truncate_partition_date_for_commit_record(
+                                date, start, txid, start,
+                            )?;
+                        }
+                        let mut on_renamed = || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
+                        partition::merge_segment_into_live(
+                            part_root,
+                            handle.schema(),
+                            txid,
+                            start,
+                            row_count,
+                            sync_live,
+                            &mut on_renamed,
+                        )?;
+                        surplus_done = true;
+                    }
+                }
+                if !surplus_done {
+                    // Drop the cached writer BEFORE the
+                    // merge in every case: (a) a zero-copy
+                    // rename inside the merge would strand
+                    // the writer on an unlinked inode, and
+                    // (b) a surviving writer's cached
+                    // ts_sorted/last_ts (and its `.attrs`
+                    // persist on eviction) would go stale
+                    // across the merged rows. Dropping
+                    // flushes buffers without persisting
+                    // the flag; the merge writes the final
+                    // `.attrs` itself, and the next writer
+                    // re-reads it.
+                    handle.drop_partition_writer(date)?;
+                    let mut on_renamed = || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
+                    partition::merge_segment_into_live(
+                        part_root,
+                        handle.schema(),
+                        txid,
+                        start,
+                        row_count,
+                        sync_live,
+                        &mut on_renamed,
+                    )?;
+                }
+            }
+            end as usize
+        };
+        if fire_mid_publish {
+            tx_fault_checkpoint(TX_FAULT_MID_PUBLISH)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_tx_commit(
         &self,
         txid: u64,
@@ -333,7 +537,21 @@ impl crate::Engine {
                 );
                 }
                 let t_moves = std::time::Instant::now();
-                // Byte-move + target pass.
+                // Byte-move + target pass. Segment merges and
+                // NewPartition publishes are COLLECTED here (their
+                // touched entries pushed serially, for rollback)
+                // and fanned out after the loop below (#382
+                // follow-up 5): per-partition sync-before-return
+                // semantics are preserved, but the guard-held sync
+                // depth is one partition's syncs x ceil(parts/width)
+                // instead of the serial sum over partitions. The
+                // deferred wave of the first #382-remainder-(b)
+                // cut is gone: syncing columns only after the whole
+                // move pass let concurrent certify/delta readers
+                // consume unsynced merged bytes (power-loss
+                // boot refusals on seeds 3002/3006, plfinal.log).
+                let mut seg_items: Vec<(usize, Date, PathBuf, u64, u64)> = Vec::new();
+                let mut new_items: Vec<(usize, Date, PathBuf, u64)> = Vec::new();
                 let mem_symbols = self.mem_symbols();
                 for (idx, part) in partitions.iter().enumerate() {
                     let end_visible: usize = match (is_mem, part.placement) {
@@ -457,7 +675,9 @@ impl crate::Engine {
                             // TxCommit record is already durable before
                             // apply runs, so a crash after this write
                             // replays the commit and redoes the merge.
-                            self.ensure_schema_file(&part_root, &handle)?;
+                            // (ensure_schema_file itself runs in the
+                            // fanned merge worker — see
+                            // apply_segment_merge_item.)
                             // Zero-copy states (clean, torn mid-rename,
                             // or fully renamed): every live column is
                             // empty or exactly the segment width, and
@@ -471,199 +691,14 @@ impl crate::Engine {
                             // allocated against an empty partition and
                             // log/journal order prevents any append from
                             // applying between allocation and this merge.
-                            let zero_copy_state = start == 0
-                                && part.row_count > 0
-                                && handle.schema().iter().all(|def| {
-                                    let want = part.row_count.saturating_mul(def.width() as u64);
-                                    let seg =
-                                        part_root.join(partition::seg_file_name(txid, &def.name));
-                                    let seg_full =
-                                        std::fs::metadata(&seg).is_ok_and(|m| m.len() == want);
-                                    let storage = partition::resolve_storage_dir(&part_root);
-                                    let live_len = std::fs::metadata(storage.join(&def.name))
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
-                                    (live_len == 0 || live_len == want)
-                                        && (seg_full || live_len == want)
-                                });
-                            if zero_copy_state {
-                                handle.drop_partition_writer(part.date)?;
-                                let mut on_renamed =
-                                    || tx_fault_checkpoint(TX_FAULT_MID_SEGMENT_RENAME);
-                                // #382 remainder (b): merge bytes
-                                // always defer their syncs — the
-                                // replicated modes pay ONE fanned
-                                // sync wave after the move pass
-                                // (below) instead of per-column fsyncs
-                                // serially per partition under the
-                                // caller's delete/commit guards. The
-                                // WAL/journal record is already
-                                // durable and segments retained, so a
-                                // crash before the wave redoes the
-                                // merge exactly (the standalone
-                                // deferred-sync argument).
-                                partition::merge_segment_into_live(
-                                    &part_root,
-                                    handle.schema(),
-                                    txid,
-                                    start,
-                                    part.row_count,
-                                    false,
-                                    &mut on_renamed,
-                                )?;
-                                end as usize
-                            } else {
-                                let visible = handle.row_count_for_date(part.date)? as u64;
-                                let physical =
-                                    handle.physical_row_count_for_date(part.date)? as u64;
-                                let already = visible == end && physical == end;
-                                if !already {
-                                    let mut surplus_done = false;
-                                    if visible != start {
-                                        if visible < start {
-                                            return Err(Error::LogGap(format!(
-                                    "TxCommit Segment tx {txid} partition {}: visible={visible} \
-                                     != allocated start={start} (predecessor commit missing?)",
-                                    part.date
-                                )));
-                                        }
-                                        // #397 Step 1c surplus (#424 seeds
-                                        // 3007/3016/3017): visible > start
-                                        // at boot replay means the live
-                                        // files already hold this commit's
-                                        // window (and possibly later
-                                        // records' rows) — the power-loss
-                                        // frontier persisted merge writes
-                                        // whose WAL commit record also
-                                        // survived. The manifest boot cut
-                                        // removes the surplus where a
-                                        // manifest exists; where none does
-                                        // (no checkpoint yet), verify the
-                                        // [start, end) window against the
-                                        // durable segment: on match the
-                                        // rows are live exactly once and
-                                        // the merge is skipped; on mismatch
-                                        // truncate to `start` and merge
-                                        // from the segment — the segment +
-                                        // this commit record are the
-                                        // authority, and every later record
-                                        // replays after them in WAL order.
-                                        // Never a bare guard loosening:
-                                        // unverified surplus is not blessed.
-                                        let storage = partition::resolve_storage_dir(&part_root);
-                                        let window_matches = visible >= end
-                                            && (partition::segment_window_matches(
-                                                &part_root,
-                                                &storage,
-                                                handle.schema(),
-                                                txid,
-                                                start,
-                                                part.row_count,
-                                            ) || partition::segment_rows_present(
-                                                &part_root,
-                                                &storage,
-                                                handle.schema(),
-                                                txid,
-                                                part.row_count,
-                                            ));
-                                        if window_matches {
-                                            crate::log_line!(
-                                                "[bootcut] TxCommit Segment tx {txid} partition {}: \
-                                                 surplus visible={visible} verified against segment \
-                                                 window [{start},{end}); skipping merge",
-                                                part.date
-                                            );
-                                            surplus_done = true;
-                                        } else {
-                                            crate::log_line!(
-                                                "[bootcut] TxCommit Segment tx {txid} partition {}: \
-                                                 surplus visible={visible} NOT verified against \
-                                                 segment window [{start},{end}); truncating to \
-                                                 start and re-merging from segment",
-                                                part.date
-                                            );
-                                            handle.drop_partition_writer(part.date)?;
-                                            // #454: the cut to `start` is
-                                            // proven by this commit record
-                                            // itself (the allocated pre-tx
-                                            // watermark the segment merge
-                                            // below re-lands from the
-                                            // durable segment), so it must
-                                            // not go through the strict
-                                            // live cut: at boot replay the
-                                            // visible watermark was seeded
-                                            // from the torn column files
-                                            // (599000 of 600000 in #454),
-                                            // and the #414 live guard then
-                                            // refused the whole boot. Cut
-                                            // boot-only during WAL replay
-                                            // (no reader of this incarnation
-                                            // exists yet); off replay use the
-                                            // tx-exempt variants, exactly as
-                                            // `tx_rollback_touched` cuts a
-                                            // failed Segment commit back to
-                                            // its allocated start.
-                                            let replaying = self
-                                                .replication()
-                                                .is_some_and(|s| s.replay_in_progress());
-                                            if replaying {
-                                                handle.truncate_partition_date_at_boot(
-                                                    part.date, start,
-                                                )?;
-                                            } else if defer_live_sync {
-                                                handle.truncate_partition_date_for_txid(
-                                                    part.date,
-                                                    start,
-                                                    Some(txid),
-                                                )?;
-                                            } else {
-                                                handle.truncate_partition_date_for_commit_record(
-                                                    part.date, start, txid, start,
-                                                )?;
-                                            }
-                                            let mut on_renamed =
-                                                || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
-                                            partition::merge_segment_into_live(
-                                                &part_root,
-                                                handle.schema(),
-                                                txid,
-                                                start,
-                                                part.row_count,
-                                                false, // sync_live=false: deferred to the fanned wave below (#382 remainder (b))
-                                                &mut on_renamed,
-                                            )?;
-                                            surplus_done = true;
-                                        }
-                                    }
-                                    if !surplus_done {
-                                        // Drop the cached writer BEFORE the
-                                        // merge in every case: (a) a zero-copy
-                                        // rename inside the merge would strand
-                                        // the writer on an unlinked inode, and
-                                        // (b) a surviving writer's cached
-                                        // ts_sorted/last_ts (and its `.attrs`
-                                        // persist on eviction) would go stale
-                                        // across the merged rows. Dropping
-                                        // flushes buffers without persisting
-                                        // the flag; the merge writes the final
-                                        // `.attrs` itself, and the next writer
-                                        // re-reads it.
-                                        handle.drop_partition_writer(part.date)?;
-                                        let mut on_renamed =
-                                            || tx_fault_checkpoint(TX_FAULT_MID_MERGE_COLUMN);
-                                        partition::merge_segment_into_live(
-                                            &part_root,
-                                            handle.schema(),
-                                            txid,
-                                            start,
-                                            part.row_count,
-                                            false, // sync_live=false: deferred to the fanned wave below (#382 remainder (b))
-                                            &mut on_renamed,
-                                        )?;
-                                    }
-                                }
-                                end as usize
-                            }
+                            seg_items.push((
+                                idx,
+                                part.date,
+                                part_root.clone(),
+                                start,
+                                part.row_count,
+                            ));
+                            end as usize
                         }
                         (false, TxPlacement::NewPartition) => {
                             let part_root = self
@@ -684,37 +719,97 @@ impl crate::Engine {
                                 row_count: part.row_count,
                                 prev_current,
                             });
-                            // Drop any cached writer BEFORE the flip,
-                            // mirroring both Segment branches above and
-                            // the NewPartition rollback: the writer's
-                            // file paths point into the superseded
-                            // generation, so a surviving writer would
-                            // append into the orphaned generation and
-                            // its cached physical row count (seeded for
-                            // the old files) would mis-seed positional
-                            // replication. The next append reopens on
-                            // the published generation.
-                            handle.drop_partition_writer(part.date)?;
-                            let rows = partition::publish_new_partition(
-                                &part_root,
-                                txid,
-                                handle.schema(),
-                                part.row_count,
-                            )?;
-                            if rows as u64 != part.row_count {
-                                return Err(Error::CorruptColumnFile(format!(
-                                    "TxCommit NewPartition tx {txid} partition {}: \
-                                 live rows {rows} != committed {}",
-                                    part.date, part.row_count
-                                )));
-                            }
+                            // Publish deferred to the fanned phases
+                            // after this loop (#382 follow-up 5): the
+                            // cached writer is dropped there BEFORE
+                            // the flip, mirroring the serial order
+                            // (writer paths point into the superseded
+                            // generation; a surviving writer would
+                            // append into the orphaned generation).
+                            new_items.push((idx, part.date, part_root, part.row_count));
                             part.row_count as usize
                         }
                     };
                     targets.push((Arc::clone(&handle), part.date, end_visible));
-                    if idx == 0 {
+                    // Segment/NewPartition idx0 fires MID_PUBLISH in
+                    // its fanned phase below (after its own publish);
+                    // every other arm fires here exactly as before.
+                    let deferred_arm = !is_mem
+                        && matches!(
+                            part.placement,
+                            TxPlacement::Segment | TxPlacement::NewPartition
+                        );
+                    if idx == 0 && !deferred_arm {
                         tx_fault_checkpoint(TX_FAULT_MID_PUBLISH)?;
                     }
+                }
+                // Fanned byte-move phases (#382 follow-up 5): Segment
+                // merges (sync-before-return per partition, as the
+                // serial pass) and NewPartition publishes (prepare
+                // syncs, then flips) run side by side across
+                // partitions. `touched` already holds every entry
+                // above, so any phase failure rolls all of them back
+                // through the existing move_result error path.
+                if !seg_items.is_empty() {
+                    let t_seg = std::time::Instant::now();
+                    let n_seg = seg_items.len();
+                    let sync_live = !defer_live_sync;
+                    crate::partition::fan_out_now(
+                        crate::partition::PARTITION_WIDTH * 2,
+                        seg_items,
+                        |(idx, date, part_root, start, row_count)| {
+                            self.apply_segment_merge_item(
+                                &handle,
+                                txid,
+                                date,
+                                &part_root,
+                                start,
+                                row_count,
+                                sync_live,
+                                defer_live_sync,
+                                idx == 0,
+                            )
+                        },
+                    )?;
+                    if timing {
+                        crate::log_line!(
+                            "[commit-timing] tx {txid} segment merges {:?} ({} partitions)",
+                            t_seg.elapsed(),
+                            n_seg
+                        );
+                    }
+                }
+                if !new_items.is_empty() {
+                    let schema = handle.schema();
+                    let prep_items = new_items.clone();
+                    crate::partition::fan_out_now(
+                        crate::partition::PARTITION_WIDTH * 2,
+                        prep_items,
+                        |(idx, date, part_root, _row_count)| {
+                            handle.drop_partition_writer(date)?;
+                            partition::prepare_new_partition_publish(&part_root, txid, schema)?;
+                            let _ = idx;
+                            Ok(())
+                        },
+                    )?;
+                    crate::partition::fan_out_now(
+                        crate::partition::PARTITION_WIDTH * 2,
+                        new_items,
+                        |(idx, date, part_root, row_count)| {
+                            let rows =
+                                partition::flip_new_partition(&part_root, txid, schema, row_count)?;
+                            if rows as u64 != row_count {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "TxCommit NewPartition tx {txid} partition {date}: \
+                                     live rows {rows} != committed {row_count}"
+                                )));
+                            }
+                            if idx == 0 {
+                                tx_fault_checkpoint(TX_FAULT_MID_PUBLISH)?;
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
                 tx_fault_checkpoint(TX_FAULT_AFTER_PUBLISH_MOVES)?;
                 if timing {
@@ -728,10 +823,12 @@ impl crate::Engine {
                 // (above), deleted now; registry entry dropped. With a
                 // deferred live sync (standalone) staging FILES stay on
                 // disk as the redo source until the caller's post-publish
-                // fsync finishes; only the registry entry goes. In the
-                // replicated modes the staging deletion moved below
-                // the fanned sync wave (#382 remainder (b)): a wave
-                // failure rolls back with segments retained for redo.
+                // fsync finishes; only the registry entry goes.
+                if !defer_live_sync {
+                    for part in partitions {
+                        self.delete_staging_files_for(&handle, txid, part.date);
+                    }
+                }
                 reg.txs.remove(&txid);
                 Ok(())
             })();
@@ -753,65 +850,6 @@ impl crate::Engine {
                 }
             }
             return Err(e);
-        }
-        // #382 remainder (b): one fanned sync wave for the merged
-        // live files (replicated modes; standalone defers to the
-        // caller's post-unlock `tx_finish_deferred_sync`). This
-        // replaces the per-column fsyncs the merge used to pay
-        // serially per partition under the caller's guards: the
-        // wave depth is syncs-per-partition × ceil(parts/width),
-        // not syncs × parts. A wave failure rolls every touched
-        // partition back to its allocated start (segments and
-        // staging retained for the WAL redo) exactly like a
-        // move-pass failure above.
-        if !defer_live_sync && !is_mem {
-            let wave: Result<()> = (|| {
-                let schema = handle.schema();
-                // Only Segment merges deferred syncs to this wave
-                // (their inline merge syncs moved here); InPlace /
-                // NewPartition placements keep their existing sync
-                // points exactly as before #382 remainder (b).
-                let mut items: Vec<(std::path::PathBuf, (u64, u64))> = Vec::new();
-                for part in partitions {
-                    if part.placement == TxPlacement::Segment {
-                        if let Some(part_root) = self.tx_partition_root(handle.name(), part.date)? {
-                            items.push((part_root, (part.start_row, part.row_count)));
-                        }
-                    }
-                }
-                crate::partition::fan_out_now(
-                    crate::partition::PARTITION_WIDTH * 2,
-                    items,
-                    |(part_root, (start_row, row_count))| {
-                        // Columns+dirs only, no checksum sidecar
-                        // rewrite: the inline merge syncs this
-                        // replaces never rewrote it, and re-reading /
-                        // CRCing every column per COPY commit cost
-                        // ~19 ms per statement on the speed workload.
-                        partition::sync_live_partition_columns_only(&part_root, schema)?;
-                        crate::partition::rewrite_merged_ts_sorted(
-                            &part_root, schema, txid, start_row, row_count,
-                        )?;
-                        Ok(())
-                    },
-                )?;
-                Ok(())
-            })();
-            if let Err(e) = wave {
-                if !touched.is_empty() {
-                    if let Err(rb) =
-                        self.tx_rollback_touched(&handle, txid, &touched, defer_live_sync)
-                    {
-                        self.ban_writes(format!(
-                            "rollback of tx {txid} after commit sync-wave failure ({e}) failed: {rb}"
-                        ));
-                    }
-                }
-                return Err(e);
-            }
-            for part in partitions {
-                self.delete_staging_files_for(&handle, txid, part.date);
-            }
         }
         drop(_tier_guards);
         // Release the auto-seal holds taken at chunk land for this

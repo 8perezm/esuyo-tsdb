@@ -2013,6 +2013,73 @@ fn copy_multi_partition_syncs_side_by_side_382() {
     assert_eq!(copytx_test_count(&engine), 12, "rows survive restart");
 }
 
+/// #382 remainder (follow-up 5): a COPY creating MANY brand-new
+/// partitions must not pay the per-partition publish syncs
+/// (`.schema` write, staging/segment syncs, dir syncs and the
+/// CURRENT flip) serially inside apply under the commit guards.
+/// With 100 ms injected per hooked sync and 16 new partitions
+/// the serial publish alone costs at least 4.8 s of commit time;
+/// the bounded (fanned merges/publish phases) commit must land
+/// in a small constant depth. Red on the pre-fix tree by the
+/// elapsed assert (and by the copynew shim guard events).
+#[test]
+fn copy_new_partitions_publish_side_by_side_382() {
+    // set_slow_fsync_ms is process-global: serialize with the other
+    // slow-sync COPY timing test.
+    let _serial = COPY_COMMIT_TEST_LOCK.lock().expect("copy serial lock");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = crate::Engine::open(dir.path()).expect("open disk engine");
+    engine
+        .execute("CREATE TABLE ctnew (ts TIMESTAMP, k LONG, v LONG)")
+        .expect("create");
+    let handle = engine.lookup_table("ctnew").expect("handle");
+    let mut tx = CopyTxState::new(&engine, &handle, None).expect("copy tx");
+    let targets = [0usize, 1, 2];
+    let mut builder = PartitionedColumns::new_with_sequences(
+        handle.schema().to_vec(),
+        &targets,
+        handle.designated_ts_index(),
+        None,
+    );
+    let day_ns = 1_704_067_200_000_000_000i64;
+    for d in 0..16i64 {
+        builder
+            .push_row(&[
+                RawScalar::Timestamp(day_ns + d * 86_400_000_000_000),
+                RawScalar::Long(200 + d),
+                RawScalar::Long(d),
+            ])
+            .expect("push row");
+    }
+    tx.land(&engine, &handle, builder.take_partitions(), None)
+        .expect("copy land");
+    tx.fsync_segment_files(&engine, &handle)
+        .expect("segment fsyncs");
+    crate::set_slow_fsync_ms(100);
+    let started = std::time::Instant::now();
+    let committed = tx.commit(&engine, &handle, None);
+    crate::set_slow_fsync_ms(0);
+    let commit_elapsed = started.elapsed();
+    committed.expect("copy commit");
+    assert!(
+        commit_elapsed < Duration::from_millis(2500),
+        "COPY commit creating 16 new partitions took {commit_elapsed:?} with \
+         100 ms injected per hooked sync (serial NewPartition publishes \
+         alone would be >= 4.8 s)"
+    );
+    let count_new = |engine: &crate::Engine| match engine.execute("SELECT count(*) FROM ctnew").expect("count") {
+        QueryResult::Rows(rs) => match &rs.rows()[0][0] {
+            Value::Long(n) => *n,
+            other => panic!("count cell: {other:?}"),
+        },
+        other => panic!("count result: {other:?}"),
+    };
+    assert_eq!(count_new(&engine), 16, "copied rows landed");
+    drop(engine);
+    let engine = crate::Engine::open(dir.path()).expect("reopen");
+    assert_eq!(count_new(&engine), 16, "rows survive restart");
+}
+
 fn assert_schema_changed(res: Result<()>, what: &str) {
     match res {
         Err(Error::SchemaChanged(_)) => {}
