@@ -472,7 +472,23 @@ impl RaftRuntime {
             // deadlock because completers and the SM apply task need
             // only the inner lock / no locks.
             drop(inner);
-            self.wait_applied_through_log_cancellable(state, check)?;
+            // #522: applied-through-WAL is not enough here. A
+            // layout record (VACUUM/SEAL) committed in the Raft log
+            // whose write reply already released its logger's
+            // barrier may not be in the WAL yet (the WAL seq is
+            // assigned at SM apply): the seed would read the
+            // pre-publish physical count, propose this Append after
+            // the layout record, and LogGap at apply once the
+            // publish shrinks the partition. Snapshot the Raft
+            // committed index alongside the WAL tail; a layout
+            // record committed before this snapshot applies (and
+            // schedules its bg job) before the seed closure reads
+            // counts, and its publish is then waited out there. A
+            // layout record committed after the snapshot cannot
+            // be proposed between snapshot and submit — its
+            // logger needs the pipeline barrier, which needs the
+            // submit lock this reservation holds.
+            self.wait_applied_through_committed_cancellable(state, check)?;
             check()?;
             inner = self.lock_pipeline_inner();
             if inner.barrier || inner.poisoned {
@@ -758,6 +774,54 @@ impl RaftRuntime {
             // re-read promptly.
             let remain = deadline - now;
             state.wait_for_seq(last, remain.min(Duration::from_millis(200)));
+        }
+    }
+
+    /// Wait until this leader's SM has applied every entry that was
+    /// Raft-committed (or WAL-visible) at snapshot time (#522): the
+    /// storage-side committed marker leads the WAL tail whenever the
+    /// SM lags the commit point, and a seed read in that window
+    /// would miss a just-committed layout record entirely. The
+    /// target is a fixed snapshot (seq = Raft index + 1, matching
+    /// `applied_seq`); entries committed after the snapshot are
+    /// behind any Append this reservation goes on to propose.
+    fn wait_applied_through_committed_cancellable(
+        &self,
+        state: &ReplState,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let committed = self.meta.committed_index();
+        let committed_seq = if committed > 0 {
+            committed.saturating_add(1)
+        } else {
+            0
+        };
+        let wal_last = state.wal().map(|w| w.last_seq()).unwrap_or(0);
+        let target = committed_seq.max(wal_last);
+        if target == 0 {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + self.write_timeout + Duration::from_secs(30);
+        loop {
+            check()?;
+            if state.applied_seq() >= target {
+                return Ok(());
+            }
+            if self.core_stopped() {
+                return Err(Error::NotLeader(
+                    "raft core stopped; statement not proposed".to_string(),
+                ));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::OutcomeUnknown(format!(
+                    "leader state machine lagging (applied_seq={} < committed_seq={target}); \
+                     statement not proposed — retry after re-reading",
+                    state.applied_seq()
+                )));
+            }
+            let remain = deadline - now;
+            state.wait_for_seq(target, remain.min(Duration::from_millis(200)));
         }
     }
 
