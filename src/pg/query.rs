@@ -535,6 +535,20 @@ where
             // (review N21).
             let sid = lock_session(&session).seq_session_id;
             if !inner.engine.explicit_tx_is_active(sid) {
+                // #182: outside a transaction block the VALUE does
+                // not apply, but a custom (dotted) placeholder
+                // becomes defined at its boot value "" in the
+                // session GUC store, so current_setting(x, true)
+                // reads '' (PG 18.7), not NULL. Mirroring here runs
+                // the store's own outside-transaction local rules,
+                // which are a no-op for non-custom names.
+                for (name, value) in &pairs {
+                    // Any value (DEFAULT included) goes through the
+                    // store's outside-transaction local rule: dotted
+                    // placeholders become defined at "", everything
+                    // else is unchanged.
+                    inner.engine.session_guc_set(sid, name, value, true);
+                }
                 send_notice(
                     client,
                     "25001",

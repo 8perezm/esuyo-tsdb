@@ -851,6 +851,18 @@ impl crate::Engine {
         // the single liveness point for wire logins (#195);
         // `clear_role_session` unpins by removing the state.
         self.session_guc_register(sid);
+        // #513: per-role esuyo limits/precision seed the session
+        // GUC store at registration (the wire login path then also
+        // seeds params, with startup-packet precedence).
+        for guc in [
+            "esuyo_query_memory_limit",
+            "esuyo_result_memory_limit",
+            "esuyo_timestamp_precision",
+        ] {
+            if let Some(v) = self.role_guc_get(user, guc) {
+                self.session_guc_set(sid, guc, &v, false);
+            }
+        }
         let sup = self.catalog_is_superuser(user);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(

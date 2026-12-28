@@ -743,6 +743,105 @@ mod wire {
         assert_eq!(show_limit(&plain).await, "100000");
     }
 
+    /// #513: `ALTER ROLE ... SET` of the esuyo memory/precision limits
+    /// must take effect at the next login (stored per-role, seeded
+    /// into the new session), never be accepted and ignored.
+    /// `RESET` removes the stored value; an invalid value is refused
+    /// rather than stored-and-ignored.
+    #[tokio::test]
+    async fn alter_role_limits_apply_at_login() {
+        let (addr, _server) = setup_roles(100_000, 200_000).await;
+        let admin = connect_as(addr, "esuyo").await;
+
+        admin
+            .simple_query("ALTER ROLE plain SET esuyo_query_memory_limit = '50000'")
+            .await
+            .expect("alter role set query limit");
+        admin
+            .simple_query("ALTER ROLE plain SET esuyo_result_memory_limit = '60000'")
+            .await
+            .expect("alter role set result limit");
+        admin
+            .simple_query("ALTER ROLE plain SET esuyo_timestamp_precision = 9")
+            .await
+            .expect("alter role set precision");
+
+        let plain = connect_as(addr, "plain").await;
+        assert_eq!(
+            show_limit(&plain).await,
+            "50000",
+            "role query limit seeded at login"
+        );
+        let row = plain
+            .query_one("SHOW esuyo_result_memory_limit", &[])
+            .await
+            .expect("show result limit");
+        assert_eq!(
+            row.get::<_, String>(0),
+            "60000",
+            "role result limit seeded at login"
+        );
+        let row = plain
+            .query_one("SHOW esuyo_timestamp_precision", &[])
+            .await
+            .expect("show precision");
+        assert_eq!(
+            row.get::<_, String>(0),
+            "9",
+            "role precision seeded at login"
+        );
+        let row = plain
+            .query_one("SELECT current_setting('esuyo_query_memory_limit')", &[])
+            .await
+            .expect("current_setting query limit");
+        assert_eq!(
+            row.get::<_, String>(0),
+            "50000",
+            "current_setting agrees with the login-seeded role limit"
+        );
+
+        // Invalid values are refused (22023), not stored and ignored.
+        let (code, msg) = err_code_msg(
+            &admin,
+            "ALTER ROLE plain SET esuyo_query_memory_limit = 'bogus'",
+        )
+        .await;
+        assert_eq!(code.as_deref(), Some("22023"), "bogus limit refused: {msg}");
+        let (code, msg) =
+            err_code_msg(&admin, "ALTER ROLE plain SET esuyo_timestamp_precision = 7").await;
+        assert_eq!(
+            code.as_deref(),
+            Some("22023"),
+            "bogus precision refused: {msg}"
+        );
+
+        // A non-superuser may not use ALTER ROLE to raise the
+        // operator query ceiling for itself (42501, as for SET).
+        let (code, msg) = err_code_msg(
+            &plain,
+            "ALTER ROLE plain SET esuyo_query_memory_limit = '200000'",
+        )
+        .await;
+        assert_eq!(
+            code.as_deref(),
+            Some("42501"),
+            "raise via alter role refused: {msg}"
+        );
+
+        // RESET removes the stored value: the next login sees the
+        // operator/server default again.
+        admin
+            .simple_query("ALTER ROLE plain RESET esuyo_query_memory_limit")
+            .await
+            .expect("alter role reset query limit");
+        let plain2 = connect_as(addr, "plain").await;
+        assert_eq!(
+            show_limit(&plain2).await,
+            "100000",
+            "reset restores operator default at login"
+        );
+    }
+
     #[tokio::test]
     async fn superuser_may_raise_and_set_role_plain_is_gated() {
         let (addr, _server) = setup_roles(100_000, 0).await;

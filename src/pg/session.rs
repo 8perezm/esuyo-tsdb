@@ -400,6 +400,26 @@ where
                 }
             }
         }
+        // #513: ALTER ROLE ... SET of the esuyo memory/precision
+        // limits seeds the same way, and is mirrored into the
+        // session GUC store so current_setting()/resolvers read the
+        // login value (startup-packet values, already in params,
+        // win over the role value as for the idle timeouts).
+        for guc in [
+            "esuyo_query_memory_limit",
+            "esuyo_result_memory_limit",
+            "esuyo_timestamp_precision",
+        ] {
+            if !state.params.contains_key(guc) {
+                if let Some(v) = engine.role_guc_get(&user, guc) {
+                    state.params.insert(guc.to_string(), v);
+                }
+            }
+            if let Some(v) = state.params.get(guc).cloned() {
+                let sid = state.seq_session_id;
+                engine.session_guc_set(sid, guc, &v, false);
+            }
+        }
         // #345: startup/role-seeded idle-timeout values land in the
         // same canonical store as SET; an unparseable seeded value
         // is dropped (the server default applies).

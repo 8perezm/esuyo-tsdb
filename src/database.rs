@@ -796,6 +796,23 @@ pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
             }
         }
     }
+    if !remaining.is_empty() {
+        // #248: a deferred deletion (readers still holding the
+        // generation, permissions, ...) starts the background
+        // reaper for the trash's own root (grandparent of the
+        // trash dir: <root>/<date>/.drop-trash-*).
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for path in &remaining {
+            if let Some(root) = path.parent().and_then(|date| date.parent()) {
+                if !roots.iter().any(|r| r == root) {
+                    roots.push(root.to_path_buf());
+                }
+            }
+        }
+        for root in roots {
+            ensure_drop_trash_reaper_started(&root);
+        }
+    }
     remaining
 }
 
@@ -804,7 +821,9 @@ pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// logged and returned). This is the deferred-removal retry: run at
 /// startup and whenever a pending DROP is resolved, so generations
 /// whose files were pinned by readers at DROP time disappear once
-/// the last user releases them, whichever tier detached them.
+/// the last user releases them, whichever tier detached them. A
+/// sweep that leaves trash starts the background reaper (#248),
+/// which keeps retrying until the generation is gone.
 pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
     let mut remaining = Vec::new();
     let mut date_dirs = Vec::new();
@@ -843,7 +862,77 @@ pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
             crate::partition::sync_dir_best_effort(&date_dir);
         }
     }
+    if !remaining.is_empty() {
+        // #248: deferred trash gets a background reaper (started
+        // lazily, only while trash actually remains).
+        ensure_drop_trash_reaper_started(root);
+    }
     remaining
+}
+
+/// Roots with a live drop-trash reaper thread (canonicalised).
+static DROP_TRASH_REAPER_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Seconds between background reaper sweeps while trash remains.
+const DROP_TRASH_REAPER_INTERVAL_SECS: u64 = 2;
+
+/// Any `.drop-trash-*` directory under any date dir of `root`'s
+/// root set (hot root + persisted tiers)?
+fn has_drop_trash(root: &Path) -> bool {
+    let mut date_dirs = Vec::new();
+    for r in drop_roots(root) {
+        date_dirs.extend(drop_date_dirs(&r));
+    }
+    for date_dir in date_dirs {
+        let Ok(rd) = fs::read_dir(&date_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                if is_drop_trash_name(&name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Start (once per root) the background thread that retries
+/// [`sweep_drop_trash`] until no deferred trash remains (#248), so
+/// generations pinned by readers at DROP time are reaped once the
+/// readers end — not only at the next CREATE/startup. The thread
+/// exists only while trash remains: it unregisters itself when a
+/// sweep comes back clean (and stays stopped unless trash appears
+/// again and a sweep/failed deletion starts it afresh), so engines
+/// that never defer a deletion never grow a thread. One-shot
+/// deletion faults are consumed by the first failing sweep; later
+/// sweeps succeed.
+pub(crate) fn ensure_drop_trash_reaper_started(root: &Path) {
+    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    {
+        let mut regs = crate::lock(&DROP_TRASH_REAPER_ROOTS);
+        if regs.contains(&key) {
+            return;
+        }
+        regs.push(key.clone());
+    }
+    let thread_key = key.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(
+            DROP_TRASH_REAPER_INTERVAL_SECS,
+        ));
+        if sweep_drop_trash(&thread_key).is_empty() {
+            crate::lock(&DROP_TRASH_REAPER_ROOTS).retain(|r| r != &thread_key);
+            if !has_drop_trash(&thread_key) {
+                break;
+            }
+            // Trash landed between the sweep and the unregister:
+            // keep reaping under a fresh registration.
+            ensure_drop_trash_reaper_started(&thread_key);
+            break;
+        }
+    });
 }
 
 /// Resolve a pending DROP of `table` (durable `.drop-<hex>` marker
@@ -2432,6 +2521,38 @@ mod tests {
             1
         );
         assert_eq!(db.tables().expect("tables"), vec!["t".to_string()]);
+    }
+
+    /// Issue #248: trash whose first deletion fails (files in use)
+    /// is reaped by the background reaper once the fault clears,
+    /// without a CREATE, another DROP, or a restart.
+    #[test]
+    fn drop_trash_reaped_in_background_after_deferred_delete() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        let date_dir = root.join("2026.12.11");
+        let trash = date_dir.join(format!("{}t-998-1", DROP_TRASH_PREFIX));
+        fs::create_dir_all(&trash).expect("trash dir");
+        fs::write(trash.join(".schema"), b"ts:timestamp\npx:float\n").expect("trash schema");
+
+        // First deletion attempt fails (one-shot fault); the retry
+        // must happen on the background reaper's own clock.
+        arm_drop_trash_delete_fault(&root);
+        let remaining = try_remove_drop_trash(std::slice::from_ref(&trash));
+        assert_eq!(remaining.len(), 1, "faulted first deletion is deferred");
+        assert!(trash.exists());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while trash.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !trash.exists(),
+            "background reaper removed deferred trash without CREATE/restart"
+        );
     }
 
     /// Issue #263: several tests arm the drop-trash deletion fault for

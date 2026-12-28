@@ -91,7 +91,11 @@ Common counters/gauges:
 Server-only gauges (from the live engine + filesystem at scrape
 time): `esuyo_wal_bytes` (WAL `*.seg` files),
 `esuyo_partitions_total`, `esuyo_sealed_partitions_total`,
-`esuyo_tables_total`, `esuyo_role{role=...}`,
+`esuyo_tables_total`, `esuyo_drop_trash_dirs`,
+`esuyo_drop_trash_bytes` (deferred-delete `.drop-trash-*`
+generations still on disk; excluded from the table/partition
+counts and reaped in the background once their readers end),
+`esuyo_role{role=...}`,
 `esuyo_replication_{applied_seq,last_write_seq,term,lag_records}`,
 and in Raft mode `esuyo_raft_state{state=...}`,
 `esuyo_raft_is_leader`, `esuyo_raft_leader_id`,
