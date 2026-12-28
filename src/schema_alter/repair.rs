@@ -569,22 +569,11 @@ fn cleanup_alter_tmps(root: &Path) {
             let Ok(tables) = fs::read_dir(date_dir.path()) else {
                 continue;
             };
-            let tables: Vec<_> = tables.flatten().collect();
-            // #514 round 3: never descend into a locked
-            // subdirectory (`.lock` in the date listing = nested
-            // inner root). Listing scan, no per-dir stat (S1).
-            if tables.iter().any(|e| e.file_name() == ".lock") {
-                continue;
-            }
-            for table in &tables {
+            for table in tables.flatten() {
                 let Ok(children) = fs::read_dir(table.path()) else {
                     continue;
                 };
-                let children: Vec<_> = children.flatten().collect();
-                if children.iter().any(|e| e.file_name() == ".lock") {
-                    continue;
-                }
-                for child in &children {
+                for child in children.flatten() {
                     let name = child.file_name();
                     if let Some(name) = name.to_str() {
                         if name.starts_with(".alter-tmp-") || name.starts_with(".alter-decoded-") {

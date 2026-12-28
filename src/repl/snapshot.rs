@@ -1894,6 +1894,17 @@ pub fn install_snapshot(
     // swap (F-03 secondary): receiver files are fsynced
     // individually, but their sub-directories were not.
     sync_incoming_dirs(incoming_dir)?;
+    // #514 round 4: take the exclusive directory lock on the
+    // incoming tree BEFORE any rename, and stash it for the hot
+    // guard reacquired after the swap. The lock follows the inode
+    // through `<root>.incoming-* -> <root>`, so the new tree is
+    // protected from before it lands until the engine reopens on
+    // it; the follower's ancestor shared locks (held by its
+    // Database across the swap) keep enclosing roots refused for
+    // the whole install. An unsupported filesystem falls back to
+    // the `.lock` file only, with a warning logged.
+    let prepared_dir_lock = crate::database::prepare_dir_lock_exclusive(incoming_dir)?;
+    engine.stash_snapshot_dir_lock(prepared_dir_lock);
     let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
     // Failure handling: everything after the engine is closed must

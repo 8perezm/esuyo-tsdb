@@ -432,10 +432,7 @@ impl TierRegistry {
             .into_iter()
             .filter_map(|(date, date_dir)| {
                 let part = date_dir.join(table);
-                // #514 round 3: a locked partition dir is a nested
-                // root, not a live partition of this registry.
-                (part.is_dir() && !crate::partition::dir_has_own_lock(&part))
-                    .then_some((date, part))
+                part.is_dir().then_some((date, part))
             })
             .collect()
     }
@@ -451,8 +448,7 @@ impl TierRegistry {
             let mut tables: Vec<(String, PathBuf)> = Vec::new();
             for entry in rd.flatten() {
                 let path = entry.path();
-                // #514 round 3: skip locked nested-root dirs.
-                if !path.is_dir() || crate::partition::dir_has_own_lock(&path) {
+                if !path.is_dir() {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();

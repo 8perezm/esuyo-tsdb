@@ -90,6 +90,9 @@ fn snapshot_transfer_preserves_numeric_var_pair() {
         expected,
         "snapshot tree lost the numeric-var blob"
     );
+    // Round 4 (#514): install takes an exclusive directory lock on
+    // the incoming tree; drop the oracle engine holding it first.
+    drop(snap);
 
     // A follower bootstrapped from the same snapshot must agree.
     let (follower, fstate) = repl_engine(&base.path().join("follower"), "follow", Role::Replica);

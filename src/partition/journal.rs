@@ -586,10 +586,6 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
         }
     }
     journals.sort_by_key(|(txid, _)| *txid);
-    // #514 round 3: set when a journal is skipped because a target
-    // sits under a locked nested root; group decision files are
-    // then preserved too (they still describe the skipped journal).
-    let mut any_journal_skipped = false;
     for (txid, path) in journals {
         let bytes = fs::read(&path)?;
         let records = journal_parse(&bytes);
@@ -625,37 +621,6 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
                 _ => None,
             })
         };
-        // #514 round 3: never roll forward / truncate / delete
-        // staging for a partition under a locked nested root
-        // inside this journal's root (locked date dir, locked
-        // intermediate, or locked partition). Skip the journal
-        // and preserve the file for its rightful owner.
-        {
-            let mut locked_target = false;
-            if let Some((table, _)) = &begin {
-                let mut dates: Vec<crate::types::Date> = Vec::new();
-                if let Some((_, parts)) = &commit {
-                    dates.extend(parts.iter().map(|p| p.0));
-                }
-                for rec in &mine {
-                    if let CopyJournalRecord::Touch { date, .. } = rec {
-                        dates.push(*date);
-                    }
-                }
-                for date in dates {
-                    if let Ok(base) = crate::tiering::date_root_on_disk(root, date) {
-                        if has_locked_intermediate_below(&base.join(table), &base) {
-                            locked_target = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if locked_target {
-                any_journal_skipped = true;
-                continue;
-            }
-        }
         if let (Some((table, _ver)), Some((commit_version, parts))) =
             (begin.clone(), commit.clone())
         {
@@ -798,15 +763,11 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
     // Group decision files are spent once every grouped journal is
     // resolved above (a crash before this point replays the same
     // roll-forward/discard idempotently).
-    // #514 round 3: preserve group files while any grouped journal
-    // was skipped for a locked nested target (see above).
-    if !any_journal_skipped {
-        for path in &group_files {
-            let _ = fs::remove_file(path);
-        }
-        if !group_files.is_empty() {
-            sync_dir_best_effort(&tx_dir);
-        }
+    for path in &group_files {
+        let _ = fs::remove_file(path);
+    }
+    if !group_files.is_empty() {
+        sync_dir_best_effort(&tx_dir);
     }
     Ok(())
 }

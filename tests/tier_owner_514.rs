@@ -28,17 +28,35 @@ fn tiers(pairs: &[(&str, &Path)]) -> Vec<(String, PathBuf)> {
 }
 
 /// Hold `<root>/.lock` exactly like a live writer-mode server in
-/// another process does: flock plus the server marker naming this
-/// root (written by a real holder at acquire time, round 2 B3).
+/// another process does: an exclusive flock on the lock file. The
+/// file's content is irrelevant (#514 round 4: no marker is written
+/// or read any more — the directory locks below are the ownership
+/// proof, and `<root>/.lock` is only the same-root lock file).
 fn hold_lock(root: &Path) -> fs::File {
-    use std::io::Write;
     fs::create_dir_all(root).expect("create root");
-    let canon = fs::canonicalize(root).expect("canon root");
-    let mut f = fs::File::create(root.join(".lock")).expect("create .lock");
-    write!(f, "esuyo-tsdb-server-root v1\nroot={}\n", canon.display())
-        .expect("write server marker");
+    let f = fs::File::create(root.join(".lock")).expect("create .lock");
     f.try_lock().expect("test holds the writer lock");
     f
+}
+
+/// Hold directory locks exactly like a live writer server in
+/// another process (#514 round 4): a shared flock on every ancestor
+/// directory of `root` and an exclusive flock on `root` itself.
+/// Returns the open files (drop = the other process died/exited).
+fn hold_server_dir_locks(root: &Path) -> Vec<fs::File> {
+    fs::create_dir_all(root).expect("create root");
+    let canon = fs::canonicalize(root).expect("canon root");
+    let mut held = Vec::new();
+    for anc in canon.ancestors().skip(1).collect::<Vec<_>>().iter().rev() {
+        let anc = *anc;
+        let f = fs::File::open(anc).expect("open ancestor dir");
+        f.try_lock_shared().expect("hold ancestor shared");
+        held.push(f);
+    }
+    let own = fs::File::open(&canon).expect("open root dir");
+    own.try_lock().expect("hold root dir exclusive");
+    held.push(own);
+    held
 }
 
 /// Whether a fresh fd can take `<root>/.lock` right now.
@@ -130,8 +148,9 @@ fn tier_root_nested_inside_live_hot_refused() {
     );
     drop(db_a);
 
-    // Another process: A holds hot_a/.lock.
+    // Another process: A holds hot_a's .lock and directory locks.
     let _holder = hold_lock(&hot_a);
+    let _dir_holder = hold_server_dir_locks(&hot_a);
     let staging = plant_staging(&nested);
     let err = Database::open_with_tiers(&hot_b, &tiers(&[("warm", &nested)]))
         .expect_err("tier root nested inside another process's live hot root must be refused");
@@ -142,18 +161,18 @@ fn tier_root_nested_inside_live_hot_refused() {
     assert!(staging.exists());
 }
 
-/// Round 3 (leader design change): the descendant walk at open is
-/// gone. The outer server opening *after* the inner one is allowed
-/// to run; safety comes from cleanup never descending into or
-/// removing anything under a subdirectory carrying its own `.lock`.
+/// Round 4 (#514 advice): directory intention locks refuse BOTH
+/// nesting orders. Inner live first, outer second is refused too
+/// (the round-3 outer-may-open-around-a-live-inner allowance is
+/// gone); the refused attempt must leave the inner tree untouched.
 #[test]
-fn outer_open_after_inner_live_allowed_and_temps_survive() {
+fn outer_open_after_inner_live_refused_and_temps_survive() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot_a = tmp.path().join("hot-a");
     let hot_b = tmp.path().join("hot-b");
     let nested = hot_a.join("nested");
 
-    // B live first with warm nested under hot_a's (future) path,
+    // B live first with warm nested under the future hot_a path,
     // with in-flight temps planted in its partition.
     let db_b = Database::open_with_tiers(&hot_b, &tiers(&[("warm", &nested)])).expect("open b");
     let inner_part = nested.join("2026.12.11").join("trades");
@@ -166,35 +185,33 @@ fn outer_open_after_inner_live_allowed_and_temps_survive() {
     let tmp_tier = nested.join("orphan.tmp-tier");
     fs::write(&tmp_tier, b"tmp").expect("plant tmp-tier");
 
-    // Same process: A opens the enclosing hot root — allowed now,
-    // and its Engine sweep + recovery must not touch B's tree.
-    let engine_a = Engine::open(&hot_a).expect("outer open after inner is allowed");
-    assert!(cow.exists(), "inner cow temp survives outer recovery");
+    // Same process: A opens the enclosing hot root - refused now.
+    assert!(
+        Engine::open(&hot_a).is_err(),
+        "outer open after inner live must be refused"
+    );
+    assert!(cow.exists(), "inner cow temp survives refused outer open");
     assert!(
         checksums.exists(),
-        "inner checksums staging survives outer sweep"
+        "inner checksums staging survives refused outer open"
     );
-    assert!(staging.exists(), "inner .tier-staging survives outer open");
-    assert!(tmp_tier.exists(), "inner .tmp-tier survives outer open");
-    drop(engine_a);
+    assert!(staging.exists(), "inner .tier-staging survives");
+    assert!(tmp_tier.exists(), "inner .tmp-tier survives");
     drop(db_b);
 
-    // Another process: B holds nested/.lock only (marker-bearing).
+    // Another process: B holds the nested root's directory locks.
     let _holder = hold_lock(&nested);
-    let engine_a = Engine::open(&hot_a).expect("outer open after inner process is allowed");
+    let _dir_holder = hold_server_dir_locks(&nested);
     assert!(
-        cow.exists(),
-        "inner cow temp survives (other-process inner)"
+        Engine::open(&hot_a).is_err(),
+        "outer open after inner process (directory locks) must be refused"
     );
+    assert!(cow.exists(), "inner cow temp survives (other-process)");
     assert!(
         checksums.exists(),
-        "inner checksums survives (other-process inner)"
+        "inner checksums survives (other-process)"
     );
-    assert!(
-        staging.exists(),
-        "inner staging survives (other-process inner)"
-    );
-    drop(engine_a);
+    assert!(staging.exists(), "inner staging survives (other-process)");
 }
 
 #[test]
@@ -419,6 +436,18 @@ fn snapshot_install_keeps_tier_owner_lock() {
         !lock_is_free(&follower_warm),
         "tier owner lock still held after snapshot install"
     );
+    // Round 4: the hot root's directory EX lock must also survive
+    // the swap (the incoming tree's pre-taken lock follows its
+    // inode through the rename): a root nested below the follower
+    // is refused, and the hot .lock file is held again.
+    assert!(
+        !lock_is_free(&follower_hot),
+        "hot .lock held after snapshot install"
+    );
+    assert!(
+        Database::open(follower_hot.join("nested-inside")).is_err(),
+        "nested root below installed follower must be refused (dir lock survives install)"
+    );
     // And the follower can still use its warm tier afterwards.
     follower
         .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
@@ -475,9 +504,9 @@ fn foreign_ancestor_lock_does_not_refuse() {
 }
 
 #[test]
-fn marker_with_wrong_root_does_not_refuse() {
-    // B3: a copied/stale marker naming another root is not this
-    // ancestor's live server identity.
+fn stale_lock_content_in_ancestor_ignored() {
+    // Round 4: .lock content is never read as identity any more;
+    // a stale marker naming another root is just ignored bytes.
     let tmp = tempfile::tempdir().expect("tempdir");
     let parent = tmp.path().join("parent");
     let data = parent.join("data");
@@ -491,34 +520,39 @@ fn marker_with_wrong_root_does_not_refuse() {
 }
 
 #[test]
-fn backup_lock_on_parent_does_not_refuse_restart_below() {
-    // B3 real trigger: `admin backup <parent>` holds <parent>/.lock
-    // via lock_data_dir (not a writer server root).
+fn backup_lock_on_parent_refuses_server_below_while_held() {
+    // Round 4 (advice): an offline lock (`lock_data_dir`, e.g.
+    // `admin backup <parent>`) takes the same directory locks as a
+    // writer server, so a server starting BELOW the held parent is
+    // refused while the backup lock is held - and allowed again
+    // the moment it is dropped. The backup itself works.
     let tmp = tempfile::tempdir().expect("tempdir");
     let parent = tmp.path().join("parent");
     let data = parent.join("data");
     fs::create_dir_all(&data).expect("data dir");
-    let _backup_guard = Database::lock_data_dir(&parent).expect("backup lock on parent");
-    let _db = Database::open(&data).expect("parent backup lock must not stop a server below it");
+    let backup_guard = Database::lock_data_dir(&parent).expect("backup lock on parent");
+    assert!(
+        Database::open(&data).is_err(),
+        "server below a backup-held parent dir must be refused while held"
+    );
+    drop(backup_guard);
+    let _db = Database::open(&data).expect("server below parent allowed after backup lock drops");
 }
 
 #[test]
-fn writer_marker_written_by_server_open_only() {
+fn no_marker_written_to_lock_files() {
+    // Round 4: the round-2 server marker is gone. A writer open
+    // creates <root>/.lock as an (empty) lock file and writes no
+    // identity content into it; an offline lock does the same.
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let warm = tmp.path().join("warm");
     let db = Database::open_with_tiers(&hot, &tiers(&[("warm", &warm)])).expect("writer open");
     for root in [&hot, &warm] {
         let content = fs::read_to_string(root.join(".lock")).expect("read .lock");
-        let canon = fs::canonicalize(root).expect("canon");
         assert!(
-            content.contains("esuyo-tsdb-server-root"),
-            "{} marker missing: {content:?}",
-            root.display()
-        );
-        assert!(
-            content.contains(&format!("root={}", canon.display())),
-            "{} marker root mismatch: {content:?}",
+            !content.contains("esuyo-tsdb-server-root"),
+            "{} must carry no server marker: {content:?}",
             root.display()
         );
     }
@@ -528,15 +562,15 @@ fn writer_marker_written_by_server_open_only() {
     let content = fs::read_to_string(tool_root.join(".lock")).expect("read tool .lock");
     assert!(
         !content.contains("esuyo-tsdb-server-root"),
-        "offline-tool lock must not carry the server marker: {content:?}"
+        "offline-tool lock must not carry a server marker: {content:?}"
     );
 }
 
 #[test]
-fn deep_inner_root_outer_open_allowed_and_temps_survive() {
-    // Round 3: a live root at depth 7 inside the opening root no
-    // longer refuses the outer open (descendant walk removed);
-    // outer cleanup must leave the deep tree untouched.
+fn deep_inner_root_outer_open_refused_and_temps_survive() {
+    // Round 4: a live root at depth 7 inside the opening root
+    // refuses the outer open (its shared lock on every ancestor,
+    // including the outer root itself, blocks the outer EX).
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot = tmp.path().join("hot");
     let mut deep = hot.clone();
@@ -544,88 +578,90 @@ fn deep_inner_root_outer_open_allowed_and_temps_survive() {
         deep = deep.join(format!("d{i}"));
     }
     fs::create_dir_all(&deep).expect("deep dir");
-    let canon = fs::canonicalize(&deep).expect("canon deep");
-    let marker = format!("esuyo-tsdb-server-root v1\nroot={}\n", canon.display());
-    let _holder = hold_lock_with_content(&deep, &marker);
+    let _dir_holder = hold_server_dir_locks(&deep);
     let planted = deep.join(".checksums-424242-1.tmp");
     fs::write(&planted, b"stage").expect("plant deep staging temp");
-    let engine = Engine::open(&hot).expect("outer open with deep inner root is allowed");
-    assert!(planted.exists(), "deep inner temp survives outer sweep");
-    drop(engine);
+    assert!(
+        Engine::open(&hot).is_err(),
+        "outer open with deep inner live root must be refused"
+    );
+    assert!(
+        planted.exists(),
+        "deep inner temp survives refused outer open"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn symlink_via_link_refused_enclosing_open_allowed() {
-    // B4 via_link: B opens through a symlink inside A's live root
-    // (inner opens second — ancestor probe still refuses).
+fn symlink_shapes_refused_both_directions() {
+    // Round 4: literal (as-passed) ancestors are locked as well as
+    // canonical ones, so a root reached through a symlink inside a
+    // live root is refused in EITHER start order.
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot_a = tmp.path().join("hot-a");
     let ext = tmp.path().join("ext");
     fs::create_dir_all(&hot_a).expect("hot-a");
     fs::create_dir_all(&ext).expect("ext");
     std::os::unix::fs::symlink(&ext, hot_a.join("link")).expect("symlink link->ext");
+
+    // Inner second: A live, B opens through the symlink inside A.
     let a = Database::open(&hot_a).expect("A live");
     let via_link = hot_a.join("link").join("b");
-    let err = Database::open(&via_link)
-        .expect_err("root reached through a symlink inside a live root must be refused");
     assert!(
-        err_text(&err).contains("live") || err_text(&err).contains("owner"),
-        "{err}"
+        Database::open(&via_link).is_err(),
+        "root reached through a symlink inside a live root must be refused"
     );
     drop(a);
 
-    // Converse (round 3): B live with warm=ext; A opens hot_a whose
-    // symlink reaches B's tier root. The descendant walk is gone,
-    // so A is allowed — and A's sweeps do not follow symlinks, so
-    // B's temps behind the link survive untouched.
-    let hot_b = tmp.path().join("hot-b");
-    let b = Database::open_with_tiers(&hot_b, &tiers(&[("warm", &ext)])).expect("B live");
-    let inner_part = ext.join("2026.12.11").join("trades");
-    fs::create_dir_all(&inner_part).expect("ext partition dir");
-    let planted = inner_part.join(".checksums-424242-1.tmp");
-    fs::write(&planted, b"stage").expect("plant ext staging temp");
-    let engine_a = Engine::open(&hot_a).expect("enclosing open via symlink escape is allowed");
+    // Inner first (through the link): B live as a HOT root at
+    // ext/b reached via the link path (its literal ancestors
+    // include hot_a, now shared-locked by B), then A opens the
+    // enclosing real root. (A tier root via the link would be
+    // canonicalized to ext/b by TierRegistry::load before any
+    // lock is taken - the documented target-side symlink hole.)
+    let b = Database::open(&via_link).expect("B live via link");
     assert!(
-        planted.exists(),
-        "live tree behind symlink survives enclosing open"
+        Database::open(&hot_a).is_err(),
+        "enclosing open refused when inner holds shared lock via symlink path"
     );
-    drop(engine_a);
     drop(b);
+    let _a2 = Database::open(&hot_a).expect("enclosing open allowed once inner is gone");
 }
 
 #[test]
-fn stale_marker_cleared_by_backup_lock() {
-    // S2: a stale server marker in <parent>/.lock, then an offline
-    // backup (`lock_data_dir`) takes that .lock — it must clear
-    // the marker, so <parent>/data is not refused while the
-    // backup lock is held.
+fn backup_lock_ignores_stale_lock_content_and_refuses_below_while_held() {
+    // Round 4: .lock content is ignored entirely (no marker to
+    // clear, nothing to preserve for identity). A backup lock on a
+    // parent with a stale marker takes the .lock fine, leaves the
+    // bytes untouched, and - via the parent directory EX lock -
+    // refuses a server below it while held.
     let tmp = tempfile::tempdir().expect("tempdir");
     let parent = tmp.path().join("parent");
     let data = parent.join("data");
     fs::create_dir_all(&data).expect("data dir");
     let canon = fs::canonicalize(&parent).expect("canon parent");
-    fs::write(
-        parent.join(".lock"),
-        format!("esuyo-tsdb-server-root v1\nroot={}\n", canon.display()),
-    )
-    .expect("plant stale marker");
-    let _backup = Database::lock_data_dir(&parent).expect("backup lock takes stale-marker .lock");
+    let stale = format!("esuyo-tsdb-server-root v1\nroot={}\n", canon.display());
+    fs::write(parent.join(".lock"), &stale).expect("plant stale marker");
+    let backup = Database::lock_data_dir(&parent).expect("backup lock takes stale-content .lock");
     let content = fs::read_to_string(parent.join(".lock")).expect("read .lock after backup lock");
-    assert!(
-        !content.contains("esuyo-tsdb-server-root"),
-        "non-server acquire must clear a stale server marker: {content:?}"
+    assert_eq!(
+        content, stale,
+        ".lock content ignored (left byte-identical)"
     );
-    let _db = Database::open(&data).expect("server below a backup-held parent is allowed");
+    assert!(
+        Database::open(&data).is_err(),
+        "server below backup-held parent refused while held"
+    );
+    drop(backup);
+    let _db = Database::open(&data).expect("server below allowed after backup lock drops");
 }
 
 #[test]
 fn non_marker_lock_content_preserved_by_backup_lock() {
-    // S2 fix is conditional: clearing applies only to a valid
-    // server marker for this root. A lone pre-existing `.lock`
-    // with unrelated content (restore-target "lock state") must
-    // survive a `lock_data_dir` acquire byte-identical (gate
-    // regression: ops restore test).
+    // A lone pre-existing `.lock` with unrelated content
+    // (restore-target "lock state") must survive a
+    // `lock_data_dir` acquire byte-identical (gate regression:
+    // ops restore test). Round 4: ALL .lock content is ignored.
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path().join("parent");
     fs::create_dir_all(&root).expect("parent dir");
@@ -639,10 +675,11 @@ fn non_marker_lock_content_preserved_by_backup_lock() {
 }
 
 #[test]
-fn outer_open_after_inner_at_date_dir_temps_survive() {
+fn outer_open_after_inner_at_date_dir_refused_and_temps_survive() {
     // Inner root sitting exactly on an outer date dir
-    // (warm = hot_a/2026.12.11): outer recovery/cleanup must skip
-    // that date dir entirely (it carries its own .lock).
+    // (warm = hot_a/2026.12.11) live first: the outer open is
+    // refused (the inner holds a shared lock on hot_a), and its
+    // planted temps survive the refused attempt untouched.
     let tmp = tempfile::tempdir().expect("tempdir");
     let hot_a = tmp.path().join("hot-a");
     let hot_b = tmp.path().join("hot-b");
@@ -656,19 +693,200 @@ fn outer_open_after_inner_at_date_dir_temps_survive() {
     fs::write(&cow, b"cow").expect("plant cow");
     fs::write(&checksums, b"stage").expect("plant checksums staging");
     fs::write(&seg, b"seg").expect("plant tx staging seg");
-    let engine_a = Engine::open(&hot_a).expect("outer open after date-dir inner is allowed");
     assert!(
-        cow.exists(),
-        "cow temp under locked date dir survives outer recovery"
+        Engine::open(&hot_a).is_err(),
+        "outer open after date-dir inner live must be refused"
     );
-    assert!(
-        checksums.exists(),
-        "checksums temp under locked date dir survives outer sweep"
-    );
-    assert!(
-        seg.exists(),
-        "tx staging under locked date dir survives outer cleanup"
-    );
-    drop(engine_a);
+    assert!(cow.exists(), "cow temp under date-dir inner survives");
+    assert!(checksums.exists(), "checksums temp survives");
+    assert!(seg.exists(), "tx staging survives");
     drop(b);
+    let _a = Engine::open(&hot_a).expect("outer open allowed once inner is gone");
+}
+
+// ---- Round 4 (advice falsifying shapes) ----
+
+#[test]
+fn hot_root_inside_hot_root_refused_both_orders() {
+    // Advice test 1 (hot in hot): whichever opens second refuses.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let outer = tmp.path().join("outer");
+    let inner = outer.join("inner");
+    let a = Database::open(&outer).expect("outer live first");
+    assert!(
+        Database::open(&inner).is_err(),
+        "inner hot second must be refused"
+    );
+    drop(a);
+    let b = Database::open(&inner).expect("inner live first");
+    assert!(
+        Database::open(&outer).is_err(),
+        "outer hot second must be refused"
+    );
+    drop(b);
+    let _a2 = Database::open(&outer).expect("outer allowed once inner gone");
+}
+
+#[test]
+fn hot_root_inside_live_tier_refused() {
+    // Advice test 1 (hot in tier): B's hot root inside A's live
+    // tier root is refused in either order.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot_a = tmp.path().join("hot-a");
+    let warm = tmp.path().join("warm");
+    let inside_warm = warm.join("inner");
+    let a = Database::open_with_tiers(&hot_a, &tiers(&[("warm", &warm)])).expect("A live");
+    assert!(
+        Database::open(&inside_warm).is_err(),
+        "hot root inside a live tier root must be refused"
+    );
+    drop(a);
+    let b = Database::open(&inside_warm).expect("inner live first");
+    assert!(
+        Database::open_with_tiers(&hot_a, &tiers(&[("warm", &warm)])).is_err(),
+        "tier root wrapping a live inner hot root must be refused"
+    );
+    drop(b);
+}
+
+#[test]
+fn depth40_nested_refused_both_orders() {
+    // Advice test 1 (depth 40): intention locks do not have the
+    // old depth-6/32 walk bound.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let outer = tmp.path().join("outer");
+    let mut deep = outer.clone();
+    for _ in 0..40 {
+        deep = deep.join("d");
+    }
+    let a = Database::open(&outer).expect("outer live");
+    assert!(
+        Database::open(&deep).is_err(),
+        "depth-40 inner second must be refused"
+    );
+    drop(a);
+    let b = Database::open(&deep).expect("deep live first");
+    assert!(
+        Database::open(&outer).is_err(),
+        "outer second over depth-40 inner must be refused"
+    );
+    drop(b);
+}
+
+#[test]
+fn siblings_work_and_drop_one_shared_handle_keeps_nesting_refused() {
+    // Advice test 6: siblings under a shared parent both run; two
+    // handles on ONE root in this process share; dropping one
+    // handle keeps the below-root refusal (the shared state still
+    // holds the directory EX lock until the last handle drops).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot_a = tmp.path().join("a");
+    let hot_b = tmp.path().join("b");
+    let a1 = Database::open(&hot_a).expect("sibling A");
+    let _b = Database::open(&hot_b).expect("sibling B under shared parent");
+    let a2 = Database::open(&hot_a).expect("second handle on same root shares");
+    assert!(!a2.is_read_only());
+    let nested = hot_a.join("nested");
+    assert!(
+        Database::open(&nested).is_err(),
+        "nested below a shared live root refused"
+    );
+    drop(a1);
+    assert!(
+        Database::open(&nested).is_err(),
+        "still refused after dropping one of two handles on the root"
+    );
+    drop(a2);
+    let _n = Database::open(&nested).expect("nested allowed after last handle drops");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_date_dir_not_enumerated() {
+    // Advice: a date-named child that is a symlink is refused by
+    // root enumeration (use a tier instead) - its tables are not
+    // discovered/recovered through the link.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let e = Engine::open(&hot).expect("seed engine");
+    e.execute("CREATE TABLE ext_t (ts TIMESTAMP, px DOUBLE)")
+        .expect("create");
+    e.execute("INSERT INTO ext_t VALUES ('2026-12-11 10:00:00', 1.5)")
+        .expect("insert");
+    drop(e);
+    // Drop the epoch partition CREATE materializes (1970.01.01),
+    // so the symlinked date dir is the ONLY place ext_t exists.
+    let _ = fs::remove_dir_all(hot.join("1970.01.01"));
+    // Move the real date dir outside and link it back by name.
+    let ext = tmp.path().join("elsewhere");
+    fs::rename(hot.join("2026.12.11"), &ext).expect("move date dir out");
+    std::os::unix::fs::symlink(&ext, hot.join("2026.12.11")).expect("symlink date dir back");
+    let db = Database::open(&hot).expect("open with symlinked date dir");
+    let tables = db.tables().expect("tables list");
+    assert!(
+        !tables.iter().any(|t| t == "ext_t"),
+        "table under symlinked date dir must not be discovered: {tables:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_ancestor_is_skipped() {
+    // Advice test 9: an ancestor the server cannot open (mode
+    // 0711) is skipped, not fatal - the hole is across users only.
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parent = tmp.path().join("parent");
+    let data = parent.join("data");
+    fs::create_dir_all(&data).expect("data dir");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o711)).expect("chmod 0711");
+    let db = Database::open(&data).expect("open below 0711 ancestor must skip it, not fail");
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert!(!db.is_read_only(), "writer below unreadable ancestor");
+    drop(db);
+}
+
+#[cfg(feature = "fault-inject")]
+#[test]
+fn unsupported_dir_lock_fallback_opens_with_lock_file_only() {
+    // Leader decision (round 4): if a filesystem cannot take the
+    // directory lock (NFS), do NOT refuse to start. The open falls
+    // back to same-root exclusivity via the `.lock` file (warning
+    // logged by the acquire - see the unit test in database.rs for
+    // the flag), and nesting is simply not detected there.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    esuyo_tsdb::arm_dir_lock_unsupported_for(&hot);
+    esuyo_tsdb::arm_dir_lock_unsupported_for(&warm);
+    let db = Database::open_with_tiers(&hot, &tiers(&[("warm", &warm)]))
+        .expect("fallback open must not refuse to start");
+    assert!(!db.is_read_only(), "fallback open is a writer");
+    assert!(
+        !lock_is_free(&hot),
+        ".lock file exclusivity still held (hot)"
+    );
+    assert!(
+        !lock_is_free(&warm),
+        ".lock file exclusivity still held (warm)"
+    );
+    // Nesting is NOT detected on the fallback filesystem: a root
+    // below the live hot root opens (documented limitation).
+    let nested = hot.join("nested");
+    esuyo_tsdb::arm_dir_lock_unsupported_for(&nested);
+    let db2 = Database::open(&nested).expect("nested opens under the fallback (undetected)");
+    drop(db2);
+    esuyo_tsdb::disarm_dir_lock_unsupported_for(&nested);
+    drop(db);
+    // Same-root exclusivity via a raw .lock holder still degrades
+    // a writer open to read-only under the fallback.
+    let _holder = hold_lock(&hot);
+    let ro = Database::open(&hot).expect("read-only open under fallback");
+    assert!(
+        ro.is_read_only(),
+        "equal-root .lock contention still excludes writers"
+    );
+    drop(ro);
+    esuyo_tsdb::disarm_dir_lock_unsupported_for(&hot);
+    esuyo_tsdb::disarm_dir_lock_unsupported_for(&warm);
 }

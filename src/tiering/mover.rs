@@ -128,24 +128,6 @@ impl TierRegistry {
         let dst_dir = dst_root.join(date.to_string());
         let staging_root = dst_root.join(STAGING_DIR);
         let staging_dir = staging_root.join(&fields.staging);
-        // #514 round 3: never roll a move forward/back across a
-        // locked nested root inside a tier root (locked source or
-        // target date dir, or a locked staging dir). Preserve the
-        // journal and refuse loudly instead of renaming/removing
-        // another server's tree.
-        if crate::partition::has_locked_intermediate_below(&src_dir, &src_root)
-            || crate::partition::has_locked_intermediate_below(&dst_dir, &dst_root)
-            || crate::partition::dir_has_own_lock(&staging_dir)
-        {
-            return Err(tier_error(format!(
-                "tier move journal for {date} touches a locked nested root \
-                 (source {}, target {}, staging {}); journal preserved for \
-                 its rightful owner",
-                src_dir.display(),
-                dst_dir.display(),
-                staging_dir.display()
-            )));
-        }
         if fields.phase == "COMMIT" {
             // Roll forward: complete the target, switch (again,
             // idempotent), delete the source once unpinned.
@@ -294,12 +276,7 @@ impl TierRegistry {
             if let Ok(rd) = fs::read_dir(&self.hot_root) {
                 for entry in rd.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    // #514 round 3: a locked `.tmp-tier` entry is a
-                    // nested root, never a torn atomic-write temp.
-                    if name.ends_with(".tmp-tier")
-                        && !crate::partition::dir_has_own_lock(&entry.path())
-                        && fs::remove_file(entry.path()).is_ok()
-                    {
+                    if name.ends_with(".tmp-tier") && fs::remove_file(entry.path()).is_ok() {
                         removed_tmp = true;
                     }
                 }
@@ -316,18 +293,9 @@ impl TierRegistry {
                 continue;
             }
             let staging_root = root.join(STAGING_DIR);
-            // #514 round 3: if the staging dir itself carries a
-            // `.lock`, it is a nested inner root — sweep nothing.
-            if crate::partition::dir_has_own_lock(&staging_root) {
-                continue;
-            }
             if let Ok(rd) = fs::read_dir(&staging_root) {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    // #514 round 3: never remove a locked entry.
-                    if crate::partition::dir_has_own_lock(&p) {
-                        continue;
-                    }
                     if p.is_dir() {
                         let _ = fs::remove_dir_all(&p);
                     } else {
@@ -642,11 +610,6 @@ impl TierRegistry {
                 continue;
             };
             let src_dir = src_root.join(date.to_string());
-            // #514 round 3: a locked source date dir is a nested
-            // inner root; never delete its tree from here.
-            if crate::partition::dir_has_own_lock(&src_dir) {
-                continue;
-            }
             if src_dir.exists() && remove_dir_all_if_exists(&src_dir).is_err() {
                 continue;
             }
@@ -694,11 +657,6 @@ impl TierRegistry {
             }
             if let Some(src_root) = self.tier_root(&fields.from) {
                 let dir = src_root.join(date.to_string());
-                // #514 round 3: never delete a locked nested root;
-                // preserve its journal for the rightful owner.
-                if crate::partition::dir_has_own_lock(&dir) {
-                    continue;
-                }
                 if dir.is_dir() {
                     remove_dir_all_if_exists(&dir)?;
                     crate::partition::sync_dir(&src_root)?;

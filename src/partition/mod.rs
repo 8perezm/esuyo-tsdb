@@ -308,14 +308,12 @@ use self::store::decoded_cache_put;
 pub(crate) use self::store::derive_layout_desc;
 pub(crate) use self::store::dictionary_strings;
 pub(crate) use self::store::dictionary_strings_tiered;
-pub(crate) use self::store::dir_has_own_lock;
 #[cfg(any(test, feature = "fault-inject"))]
 #[cfg(test)]
 pub use self::store::disarm_sync_dir_faults;
 pub(crate) use self::store::entry_unproven;
 pub(crate) use self::store::flip_current;
 pub use self::store::generation_name;
-pub(crate) use self::store::has_locked_intermediate_below;
 pub use self::store::is_generation_name;
 pub(crate) use self::store::is_manifest_staging_name;
 pub(crate) use self::store::is_truncate_cow_name;

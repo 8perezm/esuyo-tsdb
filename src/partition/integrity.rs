@@ -1411,22 +1411,7 @@ pub(crate) fn sweep_orphan_checksums_temps(root: &Path) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
-        // #514 round 3: never descend into a subdirectory carrying
-        // its own `.lock` (nested inner root at any depth). The
-        // walk root itself is exempt — it is this server's own
-        // root. Detected from the listing already being read (no
-        // per-dir stat: 3,600-dir trees must not pay one syscall
-        // per directory per sweep, S1): candidates collected from
-        // this subtree are rolled back via the checkpoint if a
-        // `.lock` entry appears anywhere in the listing.
-        // Symlinked dirs already fail `ft.is_dir()` below, so
-        // linked live trees are not followed either.
-        let checkpoint = out.len();
         for entry in entries.flatten() {
-            if depth > 0 && entry.file_name() == ".lock" {
-                out.truncate(checkpoint);
-                return;
-            }
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
@@ -1483,14 +1468,7 @@ pub(crate) fn write_all_partition_checksums(root: &Path) -> Result<usize> {
     };
     for date_entry in date_dirs.flatten() {
         let date_path = date_entry.path();
-        // #514 round 3: never write into a locked subdirectory
-        // (date-named dirs only pay the stat — bulk dirs have no
-        // partitions to certify, S1).
-        let date_name_ok = date_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
-        if !date_path.is_dir() || (date_name_ok && dir_has_own_lock(&date_path)) {
+        if !date_path.is_dir() {
             continue;
         }
         let Ok(table_dirs) = fs::read_dir(&date_path) else {
@@ -1498,7 +1476,7 @@ pub(crate) fn write_all_partition_checksums(root: &Path) -> Result<usize> {
         };
         for table_entry in table_dirs.flatten() {
             let part_root = table_entry.path();
-            if !part_root.is_dir() || dir_has_own_lock(&part_root) {
+            if !part_root.is_dir() {
                 continue;
             }
             let schema_path = part_root.join(".schema");
@@ -1537,13 +1515,7 @@ pub(crate) fn write_all_partition_checksums_best_effort(root: &Path) -> usize {
     };
     for date_entry in date_dirs.flatten() {
         let date_path = date_entry.path();
-        // #514 round 3: never write into a locked subdirectory
-        // (date-named dirs only pay the stat, S1).
-        let date_name_ok = date_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
-        if !date_path.is_dir() || (date_name_ok && dir_has_own_lock(&date_path)) {
+        if !date_path.is_dir() {
             continue;
         }
         let Ok(table_dirs) = fs::read_dir(&date_path) else {
@@ -1551,7 +1523,7 @@ pub(crate) fn write_all_partition_checksums_best_effort(root: &Path) -> usize {
         };
         for table_entry in table_dirs.flatten() {
             let part_root = table_entry.path();
-            if !part_root.is_dir() || dir_has_own_lock(&part_root) {
+            if !part_root.is_dir() {
                 continue;
             }
             let schema_path = part_root.join(".schema");

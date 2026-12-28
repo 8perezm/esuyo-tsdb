@@ -67,6 +67,18 @@ struct RootLockState {
     /// mutex until the fd is already closed — it can never miss the
     /// entry while the old fd still holds the OS lock.
     file: Mutex<Option<File>>,
+    /// #514 round 4: the exclusive flock on the root DIRECTORY
+    /// itself, held on a separate fd. This is the intention lock
+    /// that makes nesting impossible in either start order (its
+    /// ancestors' shared locks are held by the owning guard /
+    /// `Database`). `None` when the filesystem cannot flock a
+    /// directory (see `dir_unsupported`) - then only the `.lock`
+    /// file lock above stands between two writers of this root.
+    dir_file: Mutex<Option<File>>,
+    /// The directory lock could not be taken on this filesystem
+    /// (e.g. NFS): nesting is NOT detected for this root, same-root
+    /// exclusivity still comes from the `.lock` file.
+    dir_unsupported: bool,
     /// Identity of the locked file at acquisition time (see
     /// [`lock_file_id`]); validated on registry hits.
     id: Option<file_id::FileId>,
@@ -74,15 +86,24 @@ struct RootLockState {
 
 impl RootLockState {
     /// Close the lock fd now (releasing the OS advisory lock),
-    /// dropping the `File` if it is still open. Idempotent.
+    /// dropping the `File` if it is still open. Idempotent. Also
+    /// closes the directory-lock fd (same lifetime as the `.lock`).
     fn close_file(&self) {
         let file = crate::lock(&self.file).take();
         drop(file);
+        let dir_file = crate::lock(&self.dir_file).take();
+        drop(dir_file);
     }
 
     /// Whether the lock fd is still open.
     fn file_is_open(&self) -> bool {
         crate::lock(&self.file).is_some()
+    }
+
+    /// Whether the root directory lock fd is still open.
+    #[allow(dead_code)]
+    fn dir_file_is_open(&self) -> bool {
+        crate::lock(&self.dir_file).is_some()
     }
 }
 
@@ -98,7 +119,7 @@ impl RootLockState {
 /// the `<root>/.lock` currently at the path (see [`lock_file_id`]);
 /// after a snapshot-install swap the entry is replaced by a fresh
 /// lock on the new root's file.
-type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize, PathBuf, bool)>;
+type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize, PathBuf)>;
 
 fn root_lock_registry() -> &'static Mutex<RootLockRegistry> {
     static REGISTRY: OnceLock<Mutex<RootLockRegistry>> = OnceLock::new();
@@ -180,6 +201,20 @@ pub struct RootLockGuard {
     /// only under a fresh guard — a shared second open in the same
     /// process must not clean up under the first open's live writer.
     fresh: bool,
+    /// #514 round 4: shared flocks on every ancestor directory of
+    /// the root (canonical and as-passed literal ancestors), held
+    /// for this guard's life. A nested opener's shared lock on
+    /// this root conflicts with the directory EX lock in `state`;
+    /// an enclosing opener's EX on an ancestor conflicts with
+    /// these. For a `Database`'s HOT root the ancestors are moved
+    /// into the `Database` itself at open, so a snapshot-install
+    /// swap (which releases/reacquires this guard) never drops
+    /// them; tier and offline guards keep theirs here.
+    ancestors: Vec<File>,
+    /// The directory lock is unsupported on this filesystem
+    /// (fallback: `.lock` file only, nesting undetected).
+    #[allow(dead_code)]
+    dir_lock_unsupported: bool,
 }
 
 impl RootLockGuard {
@@ -189,6 +224,8 @@ impl RootLockGuard {
             key,
             state: None,
             fresh: false,
+            ancestors: Vec::new(),
+            dir_lock_unsupported: false,
         }
     }
 
@@ -201,6 +238,14 @@ impl RootLockGuard {
     /// a live earlier open's lock in this process).
     pub(crate) fn is_fresh(&self) -> bool {
         self.fresh
+    }
+
+    /// Whether directory locks are unsupported for this root's
+    /// filesystem (the `.lock`-only fallback is in effect and
+    /// nesting is not detected there).
+    #[allow(dead_code)]
+    pub(crate) fn dir_lock_unsupported(&self) -> bool {
+        self.dir_lock_unsupported || self.state.as_ref().is_some_and(|s| s.dir_unsupported)
     }
 }
 
@@ -216,7 +261,7 @@ impl Drop for RootLockGuard {
             // been replaced by a fresh lock on the new root's `.lock`
             // while stale guards of the old generation are still alive.
             let last = match registry.get_mut(&self.key) {
-                Some((entry_state, count, _owner, _server)) if Arc::ptr_eq(entry_state, &state) => {
+                Some((entry_state, count, _owner)) if Arc::ptr_eq(entry_state, &state) => {
                     *count = count.saturating_sub(1);
                     *count == 0
                 }
@@ -240,7 +285,7 @@ impl Drop for RootLockGuard {
                 // removed by a guard that does not own it).
                 let ours = matches!(
                     registry.get(&self.key),
-                    Some((entry_state, _, _, _)) if Arc::ptr_eq(entry_state, &state)
+                    Some((entry_state, _, _)) if Arc::ptr_eq(entry_state, &state)
                 );
                 if ours {
                     registry.remove(&self.key);
@@ -267,127 +312,412 @@ fn owner_refusal(msg: String) -> Error {
     Error::Repl(format!("tiering: {msg}"))
 }
 
-/// Marker written into `<root>/.lock` by the writer-server open
-/// that took the lock (#514 round 2, B3): identifiably an esuyo
-/// writer server's root. Offline-tool locks (`lock_data_dir`, e.g.
-/// a backup of a parent directory) write no marker, and neither do
-/// foreign applications' `.lock` files — neither refuses a server
-/// nested below them.
-const SERVER_LOCK_MARKER: &str = "esuyo-tsdb-server-root v1";
-
-fn server_lock_marker(canon: &Path) -> String {
-    format!("{SERVER_LOCK_MARKER}\nroot={}\n", canon.display())
+/// An exclusive directory lock taken ahead of a rename (snapshot
+/// install: the incoming tree is locked BEFORE it is renamed onto
+/// the live root path, so the lock follows the inode through the
+/// rename and there is no unprotected instant for the new tree).
+/// `file == None` + `unsupported` = the filesystem cannot flock
+/// directories (the `.lock`-only fallback).
+#[derive(Debug)]
+pub(crate) struct PreparedDirLock {
+    file: Option<File>,
+    unsupported: bool,
 }
 
-fn lock_content_is_server_root(content: &[u8], canon: &Path) -> bool {
-    let Ok(text) = std::str::from_utf8(content) else {
-        return false;
-    };
-    let root_line = format!("root={}", canon.display());
-    text.lines().next() == Some(SERVER_LOCK_MARKER) && text.lines().any(|l| l == root_line)
+/// Test/fault-inject hook: pretend directory locking is unsupported
+/// for `root` (simulates an NFS-like filesystem): opens fall back
+/// to the `.lock` file only, with the warning logged. Root-scoped
+/// (canon key) like the other root hooks.
+#[cfg(any(test, feature = "fault-inject"))]
+static DIR_LOCK_UNSUPPORTED_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn arm_dir_lock_unsupported_for(root: &Path) {
+    let _ = fs::create_dir_all(root);
+    crate::lock(&DIR_LOCK_UNSUPPORTED_ROOTS).push(root_lock_key(root));
 }
 
-/// Probe `<lock_path>` without creating it: true only when another
-/// holder currently holds it *and* it identifies as a live esuyo
-/// writer server root for `canon` (held flock + marker naming this
-/// exact root). A stale `.lock` left by a crashed owner probes
-/// free — flock state dies with the process, so a restart of the
-/// same server is never blocked by its own leftover file. A held
-/// foreign/backup `.lock` (no matching marker) never refuses.
-fn lock_holder_is_esuyo_server(lock_path: &Path, canon: &Path) -> bool {
-    use std::io::Read;
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
-        return false;
-    };
-    if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-        return false;
-    }
-    let Ok(mut probe) = OpenOptions::new().read(true).open(lock_path) else {
-        return false;
-    };
-    let mut content = Vec::new();
-    let _ = probe.by_ref().take(4096).read_to_end(&mut content);
-    lock_content_is_server_root(&content, canon)
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn disarm_dir_lock_unsupported_for(root: &Path) {
+    let key = root_lock_key(root);
+    crate::lock(&DIR_LOCK_UNSUPPORTED_ROOTS).retain(|k| k != &key);
 }
 
-/// Refuse when any strict ancestor of `canon` is a live esuyo
-/// server root in another process (#514): this root is nested
-/// inside that server's data/tier tree. Both canonical ancestors
-/// and the literal (possibly symlinked) ancestors of `display`
-/// are probed (#514 round 2, B4: a root reached through a symlink
-/// inside a live root). Only ancestors carrying a marker-bearing
-/// held `.lock` refuse; no files are created in ancestors, and
-/// this open's own roots are skipped.
-fn check_no_live_ancestor(canon: &Path, display: &Path, own: &[PathBuf]) -> Result<()> {
-    let mut dirs: Vec<PathBuf> = canon.ancestors().skip(1).map(|p| p.to_path_buf()).collect();
-    for anc in display.ancestors().skip(1) {
-        if !anc.as_os_str().is_empty() {
-            dirs.push(anc.to_path_buf());
+#[cfg(any(test, feature = "fault-inject"))]
+fn dir_lock_unsupported_armed(key: &Path) -> bool {
+    crate::lock(&DIR_LOCK_UNSUPPORTED_ROOTS).contains(&key.to_path_buf())
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn dir_lock_unsupported_armed(_key: &Path) -> bool {
+    false
+}
+
+/// Whether an io error from a directory flock attempt means "this
+/// filesystem cannot flock directories" (NFS returns EBADF: an
+/// exclusive lock needs a write fd a directory cannot have there;
+/// some filesystems answer EOPNOTSUPP/ENOLCK/ENOSYS/EINVAL).
+/// Contention (WouldBlock) and permission errors are NOT this.
+#[cfg(unix)]
+fn dir_lock_error_is_unsupported(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(9 | 22 | 38 | 46 | 95))
+        || e.kind() == std::io::ErrorKind::Unsupported
+}
+
+/// Result of one directory-lock attempt.
+#[cfg(unix)]
+enum DirLockOne {
+    Locked(File),
+    /// Ancestor could not be opened (EACCES on an 0711 ancestor,
+    /// or vanished): skipped, per the design's stated hole.
+    Skipped,
+    /// Held by another live server: retry briefly, then refuse.
+    Blocked(PathBuf),
+    /// Filesystem cannot flock directories.
+    Unsupported(PathBuf, std::io::Error),
+}
+
+#[cfg(unix)]
+fn lock_dir_one(path: &Path, exclusive: bool) -> DirLockOne {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+    // Retry budget ~1 s: short-lived foreign flocks on directories
+    // (systemd-tmpfiles) must not refuse a boot, a live server's
+    // lock still refuses after the budget expires.
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    loop {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e)
+                if !exclusive
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                return DirLockOne::Skipped;
+            }
+            Err(e) if dir_lock_error_is_unsupported(&e) => {
+                return DirLockOne::Unsupported(path.to_path_buf(), e);
+            }
+            Err(e) => {
+                // An unreadable own directory is unexpected: treat
+                // like a skip only for ancestors (handled above);
+                // for the root itself surface it via Blocked is
+                // wrong, so Unsupported is also wrong - retry is
+                // pointless, but the caller must not proceed as if
+                // locked. Report as Blocked with the io error in
+                // the name slot is confusing; use Unsupported only
+                // for the classified set, else fail the open.
+                return DirLockOne::Unsupported(path.to_path_buf(), e);
+            }
+        };
+        // Verify the fd still names `path` (a racing rename could
+        // have swapped the directory between open and lock).
+        let same_inode = file
+            .metadata()
+            .ok()
+            .zip(fs::metadata(path).ok())
+            .map(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+            .unwrap_or(false);
+        if !same_inode {
+            if Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            return DirLockOne::Blocked(path.to_path_buf());
+        }
+        let res = if exclusive {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match res {
+            Ok(()) => return DirLockOne::Locked(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                return DirLockOne::Blocked(path.to_path_buf());
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                if dir_lock_error_is_unsupported(&e) {
+                    return DirLockOne::Unsupported(path.to_path_buf(), e);
+                }
+                // Any other lock error on the root's own directory
+                // must fail loudly: map to Blocked (a refusal
+                // naming the directory) rather than proceeding
+                // unlocked. On ancestors the caller skips only
+                // EACCES opens; a lock error there also refuses.
+                let _ = &e;
+                return DirLockOne::Blocked(path.to_path_buf());
+            }
         }
     }
-    let mut probed: HashSet<PathBuf> = HashSet::new();
-    for anc in dirs {
-        let lock_path = anc.join(".lock");
-        if !probed.insert(lock_path.clone()) {
-            continue;
+}
+
+/// Directory locks taken for one root: shared locks on every
+/// ancestor plus (fresh acquires) the exclusive lock on the root.
+struct DirLocks {
+    ancestors: Vec<File>,
+    own: Option<File>,
+    unsupported: bool,
+}
+
+/// Ancestor directories to shared-lock for a root: canonical
+/// ancestors top-down, then as-passed (literal) ancestors top-down
+/// that canonicalization did not already cover. The literal set
+/// catches a root reached through a symlink inside a live root
+/// (`<live>/link/b`): its canonical ancestors never mention
+/// `<live>`, its literal ones do. Duplicate inodes are harmless
+/// (shared/shared never conflicts).
+fn ancestor_lock_paths(canon: &Path, display: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = canon.ancestors().skip(1).map(|p| p.to_path_buf()).collect();
+    out.reverse();
+    let display_abs = if display.is_absolute() {
+        display.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(display)
+    };
+    let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
+    let mut literal: Vec<PathBuf> = display_abs
+        .ancestors()
+        .skip(1)
+        .map(|p| p.to_path_buf())
+        .collect();
+    literal.reverse();
+    for anc in literal {
+        if seen.insert(anc.clone()) {
+            out.push(anc);
         }
-        let anc_canon = fs::canonicalize(&anc).unwrap_or_else(|_| anc.clone());
-        if own.contains(&anc_canon) {
-            continue;
+    }
+    out
+}
+
+fn warn_dir_lock_unsupported(canon: &Path, what: &str) {
+    crate::log_line!(
+        "warning: directory lock unsupported for root {} ({}); \
+         nesting not detected on this filesystem - same-root \
+         exclusivity via .lock only, nested roots are NOT refused there",
+        canon.display(),
+        what
+    );
+}
+
+/// Take shared locks on all ancestors of `canon` (literal set per
+/// `ancestor_lock_paths`). `Ok((files, unsupported))`: on an
+/// unsupported filesystem the taken locks are dropped and
+/// `unsupported` is true (the caller falls back as a whole).
+#[cfg(unix)]
+fn lock_ancestors(canon: &Path, display: &Path) -> Result<(Vec<File>, bool)> {
+    let mut held = Vec::new();
+    for anc in ancestor_lock_paths(canon, display) {
+        match lock_dir_one(&anc, false) {
+            DirLockOne::Locked(f) => held.push(f),
+            DirLockOne::Skipped => {}
+            DirLockOne::Unsupported(path, e) => {
+                warn_dir_lock_unsupported(canon, &format!("{}: {e}", path.display()));
+                return Ok((Vec::new(), true));
+            }
+            DirLockOne::Blocked(path) => {
+                return Err(owner_refusal(format!(
+                    "root {} cannot be opened: ancestor directory {} is \
+                     locked by another live server (a data/tier root has \
+                     one owner); stop the other server or move this root \
+                     outside it",
+                    display.display(),
+                    path.display()
+                )));
+            }
         }
-        if fs::symlink_metadata(&lock_path).is_ok()
-            && lock_holder_is_esuyo_server(&lock_path, &anc_canon)
-        {
-            return Err(owner_refusal(format!(
-                "root {} is nested inside the live server root {} \
-                 (a data/tier root has one owner); stop the other server or \
-                 move this root outside it",
+    }
+    Ok((held, false))
+}
+
+#[cfg(not(unix))]
+fn lock_ancestors(_canon: &Path, _display: &Path) -> Result<(Vec<File>, bool)> {
+    Ok((Vec::new(), false))
+}
+
+/// Take the full directory-lock set for a fresh writer acquire of
+/// `canon` (+ shared ancestors). A `prepared` lock (snapshot
+/// install) is used as the own-directory lock when its inode still
+/// matches `canon`; a mismatch drops it and locks afresh.
+fn acquire_dir_locks(
+    canon: &Path,
+    display: &Path,
+    prepared: Option<PreparedDirLock>,
+) -> Result<DirLocks> {
+    if dir_lock_unsupported_armed(canon) {
+        warn_dir_lock_unsupported(canon, "simulated unsupported (fault-inject)");
+        return Ok(DirLocks {
+            ancestors: Vec::new(),
+            own: None,
+            unsupported: true,
+        });
+    }
+    let (ancestors, unsupported) = lock_ancestors(canon, display)?;
+    if unsupported {
+        return Ok(DirLocks {
+            ancestors: Vec::new(),
+            own: None,
+            unsupported: true,
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(prep) = prepared {
+            if prep.unsupported {
+                warn_dir_lock_unsupported(canon, "prepared directory lock unsupported");
+                return Ok(DirLocks {
+                    ancestors: Vec::new(),
+                    own: None,
+                    unsupported: true,
+                });
+            }
+            if let Some(f) = prep.file {
+                let same = f
+                    .metadata()
+                    .ok()
+                    .zip(fs::metadata(canon).ok())
+                    .map(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+                    .unwrap_or(false);
+                if same {
+                    return Ok(DirLocks {
+                        ancestors,
+                        own: Some(f),
+                        unsupported: false,
+                    });
+                }
+                // Stale prepared lock (rollback restored the old
+                // tree): drop it and lock the real root below.
+            }
+        }
+        match lock_dir_one(canon, true) {
+            DirLockOne::Locked(f) => Ok(DirLocks {
+                ancestors,
+                own: Some(f),
+                unsupported: false,
+            }),
+            DirLockOne::Skipped => Err(owner_refusal(format!(
+                "root {} cannot be opened: its directory cannot be locked \
+                 (unreadable); a data/tier root has one owner",
+                display.display()
+            ))),
+            DirLockOne::Unsupported(path, e) => {
+                warn_dir_lock_unsupported(canon, &format!("{}: {e}", path.display()));
+                Ok(DirLocks {
+                    ancestors: Vec::new(),
+                    own: None,
+                    unsupported: true,
+                })
+            }
+            DirLockOne::Blocked(path) => Err(owner_refusal(format!(
+                "root {} is locked by another live server (directory {}); \
+                 a data/tier root has one owner - stop the other server first",
                 display.display(),
-                anc.display()
-            )));
+                path.display()
+            ))),
         }
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = prepared;
+        Ok(DirLocks {
+            ancestors,
+            own: None,
+            unsupported: false,
+        })
+    }
 }
 
-// #514 round 3: there is deliberately NO descendant walk at open
-// (it cost +6.4% on large trees, S1). A live root strictly inside
-// this open's roots does not refuse the open; safety for that
-// nesting comes from cleanup never descending into or removing
-// anything under a subdirectory carrying its own `.lock`
-// (`crate::partition::dir_has_own_lock` guards in every sweep and
-// recovery cleanup). The ancestor probe above (run after this
-// open's own locks are taken) still refuses the reverse order —
-// a root nested inside an already-live server.
+/// Take an exclusive directory lock on `path` ahead of renaming it
+/// (snapshot install's incoming tree). Unsupported filesystem =
+/// `Ok(unsupported)` fallback, never a refusal to install.
+pub(crate) fn prepare_dir_lock_exclusive(path: &Path) -> Result<PreparedDirLock> {
+    if dir_lock_unsupported_armed(path) {
+        return Ok(PreparedDirLock {
+            file: None,
+            unsupported: true,
+        });
+    }
+    #[cfg(unix)]
+    {
+        Ok(match lock_dir_one(path, true) {
+            DirLockOne::Locked(f) => PreparedDirLock {
+                file: Some(f),
+                unsupported: false,
+            },
+            DirLockOne::Unsupported(p, e) => {
+                warn_dir_lock_unsupported(path, &format!("{}: {e}", p.display()));
+                PreparedDirLock {
+                    file: None,
+                    unsupported: true,
+                }
+            }
+            DirLockOne::Blocked(p) => {
+                return Err(owner_refusal(format!(
+                    "directory {} is locked by another live server; \
+                     snapshot install refused",
+                    p.display()
+                )));
+            }
+            DirLockOne::Skipped => {
+                return Err(owner_refusal(format!(
+                    "directory {} cannot be locked for snapshot install",
+                    path.display()
+                )));
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(PreparedDirLock {
+            file: None,
+            unsupported: true,
+        })
+    }
+}
 
-/// Try to take the exclusive writer lock on `<root>/.lock`.
+/// Try to take the exclusive writer lock on `<root>/.lock`, then
+/// the directory intention locks (#514 round 4).
 ///
 /// Same-process re-opens of an already-locked root share the held
-/// lock (refcount++). `Ok((guard, false))` = writer mode;
-/// `Ok((guard, true))` = another process holds the lock and the
-/// caller is read-only; `Err(ReadOnly)` when `must_exclusive`
-/// (offline converter) cannot take it. The owner's server identity
-/// is its hot-root key (`owner`); an acquisition whose key is
-/// already held in this process by a *different* owner is refused
+/// lock (refcount++); a share takes no second directory EX (it
+/// would self-conflict) but does take its own ancestor shared
+/// locks. `Ok((guard, false))` = writer mode;
+/// `Ok((guard, true))` = another process holds the `.lock` and the
+/// caller is read-only (equal root only - read-only opens take no
+/// directory locks); `Err(ReadOnly)` when `must_exclusive`
+/// (offline converter) cannot take the `.lock`. A directory-lock
+/// conflict after the `.lock` succeeds is always an `Err` naming
+/// the directory, never a read-only degrade: this open is nested
+/// with a live server. The owner's server identity is its
+/// hot-root key (`owner`); an acquisition whose key is already
+/// held in this process by a *different* owner is refused
 /// instead of shared, whatever `must_exclusive` says (#514 round
-/// 2, B1). `mark_server` writes the esuyo-server marker into a
-/// freshly taken lock (writer-server opens only; offline tools
-/// pass false).
+/// 2, B1). No marker is written to or read from the `.lock` file
+/// any more (round 4): its content is ignored entirely.
 fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard, bool)> {
-    acquire_root_lock_owned(root, must_exclusive, &root_lock_key(root), false)
+    acquire_root_lock_owned(root, must_exclusive, &root_lock_key(root), None)
 }
 
 fn acquire_root_lock_owned(
     root: &Path,
     must_exclusive: bool,
     owner: &Path,
-    mark_server: bool,
+    prepared: Option<PreparedDirLock>,
 ) -> Result<(RootLockGuard, bool)> {
     let key = root_lock_key(root);
     let lock_path = root.join(".lock");
     let mut registry = crate::lock(root_lock_registry());
     let mut dead_entry = false;
-    if let Some((state, count, entry_owner, _server)) = registry.get_mut(&key) {
+    if let Some((state, count, entry_owner)) = registry.get_mut(&key) {
         // Share only if the registered lock still identifies the
         // file currently at `<root>/.lock`. After a snapshot-install
         // root swap the path names a new tree: the registered state
@@ -416,12 +746,25 @@ fn acquire_root_lock_owned(
                     entry_owner.display()
                 )));
             }
+            // Same-owner share: no second directory EX (the shared
+            // state already holds it), but this guard takes its own
+            // ancestor shared locks so its protection survives the
+            // first handle closing. A conflict here refuses the
+            // share (count restored before returning).
+            let (ancestors, unsupported) = if state.dir_unsupported {
+                (Vec::new(), true)
+            } else {
+                lock_ancestors(&key, root)?
+            };
+            let ancestors = if unsupported { Vec::new() } else { ancestors };
             *count += 1;
             return Ok((
                 RootLockGuard {
                     key,
                     state: Some(Arc::clone(state)),
                     fresh: false,
+                    ancestors,
+                    dir_lock_unsupported: state.dir_unsupported || unsupported,
                 },
                 false,
             ));
@@ -431,7 +774,7 @@ fn acquire_root_lock_owned(
     if dead_entry {
         registry.remove(&key);
     }
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
@@ -439,51 +782,27 @@ fn acquire_root_lock_owned(
         .open(&lock_path)?;
     match file.try_lock() {
         Ok(()) => {
-            {
-                // Identify this lock while the flock is held,
-                // before the caller runs its post-lock probes
-                // (B2 ordering). Server acquires write the marker
-                // (B3); non-server acquires (offline backup /
-                // converter via `lock_data_dir`) CLEAR any stale
-                // *valid server marker* a previous server left in
-                // this file, so a backup holding `<parent>/.lock`
-                // is never mistaken for a live server root (#514
-                // round 3, S2). Non-marker content is left
-                // untouched: a lone pre-existing `.lock` (e.g. a
-                // restore target's "lock state" file) is not ours
-                // to rewrite. Best-effort — a failed write
-                // degrades probes to "not identifiable", never
-                // blocks the lock itself.
-                use std::io::{Read, Seek, SeekFrom, Write};
-                let _ = file.seek(SeekFrom::Start(0));
-                if mark_server {
-                    let marker = server_lock_marker(&key);
-                    if file.write_all(marker.as_bytes()).is_ok() {
-                        let _ = file.set_len(marker.len() as u64);
-                    }
-                } else {
-                    let mut content = Vec::new();
-                    let _ = (&file).take(4096).read_to_end(&mut content);
-                    if lock_content_is_server_root(&content, &key) {
-                        let _ = file.seek(SeekFrom::Start(0));
-                        let _ = file.set_len(0);
-                    }
-                }
-            }
+            // Directory intention locks AFTER the `.lock` succeeds:
+            // equal-root contention already resolved above (read-
+            // only / must-exclusive refusal), so a block here is a
+            // nesting conflict and an error, never read-only. On
+            // failure `file` drops, releasing the `.lock` again.
+            let dir_locks = acquire_dir_locks(&key, root, prepared)?;
             let id = lock_file_id(&lock_path);
             let state = Arc::new(RootLockState {
                 file: Mutex::new(Some(file)),
+                dir_file: Mutex::new(dir_locks.own),
+                dir_unsupported: dir_locks.unsupported,
                 id,
             });
-            registry.insert(
-                key.clone(),
-                (Arc::clone(&state), 1, owner.to_path_buf(), mark_server),
-            );
+            registry.insert(key.clone(), (Arc::clone(&state), 1, owner.to_path_buf()));
             Ok((
                 RootLockGuard {
                     key,
                     state: Some(state),
                     fresh: true,
+                    ancestors: dir_locks.ancestors,
+                    dir_lock_unsupported: dir_locks.unsupported,
                 },
                 false,
             ))
@@ -623,13 +942,44 @@ pub struct Database {
     /// The held writer lock (releasable/reacquirable around a
     /// snapshot-install root swap). `None` only transiently during
     /// that swap.
-    lock_guard: Mutex<Option<RootLockGuard>>,
+    // Boxed: `RootLockGuard` grew with the round-4 ancestor locks,
+    // and `Database` is stored inline in the engine's `Backend`
+    // enum (kept small for `clippy::large_enum_variant`).
+    lock_guard: Box<Mutex<Option<RootLockGuard>>>,
     /// #514: one owner lock per non-hot tier root, held for this
     /// database's life and released on drop. Deliberately NOT
     /// released by the snapshot-install hot-root swap: tier roots
     /// are not renamed by an install, so these guards (and their OS
     /// locks) survive it untouched — no loss, no deadlock.
     tier_lock_guards: Vec<RootLockGuard>,
+    /// #514 round 4: the hot root's ancestor shared directory
+    /// locks, held by the `Database` itself (not by `lock_guard`)
+    /// so a snapshot-install swap - which releases and reacquires
+    /// the hot guard - never drops them: an enclosing opener stays
+    /// refused for the whole install. Boxed so `Database` stays
+    /// small (it is stored inline in the engine's `Backend` enum).
+    hot_dir_ancestors: Box<Mutex<Vec<File>>>,
+    /// Directory EX lock pre-taken on a snapshot install's
+    /// incoming tree, handed to the reacquired hot guard (the lock
+    /// follows the inode through the rename - no gap). Consumed
+    /// (and inode-validated) by `reacquire_root_lock`; a rollback
+    /// to the old tree drops it as a mismatch and locks afresh.
+    /// Boxed (with `hot_dir_ancestors`) so `Database` stays small:
+    /// it is stored inline in the engine's `Backend` enum.
+    pending_dir_lock: Box<Mutex<Option<Box<PreparedDirLock>>>>,
+    /// The OLD hot root's directory EX lock, kept across a
+    /// snapshot swap when this guard was the sole holder: taken
+    /// out of the state at `release_root_lock` (only when a
+    /// prepared incoming lock is pending) so an equal-root opener
+    /// still conflicts with it during the swap's exists-window;
+    /// dropped at the start of `reacquire_root_lock` (on rollback
+    /// the restored tree is this same inode - a second EX fd
+    /// would self-conflict). (The brief path-missing instant
+    /// between the two renames cannot be flock-guarded - a opener
+    /// creating a fresh directory there is the advice's accepted
+    /// residual window; install rename failure + startup
+    /// reconciliation handle it loudly.)
+    swap_old_dir_lock: Box<Mutex<Option<File>>>,
 }
 
 /// F-03 startup reconciliation for snapshot-install root swaps.
@@ -872,10 +1222,6 @@ fn remove_drop_trash_dir(path: &Path) -> std::io::Result<()> {
 
 /// Date dirs directly under `root` (entries whose name parses as a
 /// `Date`), sorted. Unreadable roots yield an empty list.
-///
-/// #514 round 3: a date dir carrying its own `.lock` is a nested
-/// inner server root, not this root's date dir — never enumerated
-/// for drop/trash work (its tree is another server's live state).
 fn drop_date_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(rd) = fs::read_dir(root) {
@@ -887,11 +1233,7 @@ fn drop_date_dirs(root: &Path) -> Vec<PathBuf> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            // #514 round 3: locked date dirs are nested inner
-            // roots (checked only for date-named entries — the
-            // only ones returned — so bulk dirs cost no stat, S1).
-            if crate::types::Date::parse(name).is_ok() && !crate::partition::dir_has_own_lock(&path)
-            {
+            if crate::types::Date::parse(name).is_ok() {
                 dirs.push(path);
             }
         }
@@ -943,13 +1285,8 @@ pub(crate) fn detach_dropped_table_dirs_at(
     let mut detached = Vec::new();
     let mut leftover = Vec::new();
     for date_dir in date_dirs {
-        // #514 round 3: never detach anything under (or at) a
-        // directory carrying its own `.lock` (nested inner root).
-        if crate::partition::dir_has_own_lock(date_dir) {
-            continue;
-        }
         let dir = date_dir.join(table);
-        if !dir.exists() || crate::partition::dir_has_own_lock(&dir) {
+        if !dir.exists() {
             continue;
         }
         let mut done = false;
@@ -1055,11 +1392,6 @@ fn sweep_drop_trash_inner(root: &Path, revive_reaper: bool) -> Vec<PathBuf> {
                 continue;
             };
             if !is_drop_trash_name(&name) {
-                continue;
-            }
-            // #514 round 3: a trash-named dir carrying its own
-            // `.lock` is a nested root, never this root's trash.
-            if crate::partition::dir_has_own_lock(&path) {
                 continue;
             }
             match remove_drop_trash_dir(&path) {
@@ -1410,14 +1742,7 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
         for tier_root in drop_roots(root) {
             for date_dir in drop_date_dirs(&tier_root) {
                 let target = date_dir.join(&table);
-                // #514 round 3: `drop_date_dirs` already skips
-                // locked date dirs; keep the target-level guard
-                // too — never remove a pending DROP's namesake
-                // under a nested inner root.
-                if !target.exists()
-                    || crate::partition::dir_has_own_lock(&date_dir)
-                    || crate::partition::dir_has_own_lock(&target)
-                {
+                if !target.exists() {
                     continue;
                 }
                 match fs::remove_dir_all(&target) {
@@ -1585,8 +1910,12 @@ impl Database {
         // `Error::ReadOnly`, and reads proceed normally. A second
         // open in the *same* process shares the held lock (see the
         // registry) and stays a writer.
-        let (guard, read_only) = acquire_root_lock_owned(&root, false, &hot_key, true)?;
+        let (mut guard, read_only) = acquire_root_lock_owned(&root, false, &hot_key, None)?;
         let hot_fresh = guard.is_fresh();
+        // #514 round 4: the hot root's ancestor shared locks move
+        // into the Database (see `hot_dir_ancestors`) so the
+        // snapshot-install swap never drops them.
+        let hot_dir_ancestors = std::mem::take(&mut guard.ancestors);
         let dictionary = if read_only {
             SymbolDictionary::open_read_only(&root)?
         } else {
@@ -1596,25 +1925,21 @@ impl Database {
         // recorded roots refuse the open in both modes) and before
         // recovery (journal roll-forward settles placements first).
         let tiers = crate::tiering::TierRegistry::load(&root, configured_tiers, !read_only)?;
-        // #514: one owner per tier root. A writer open takes an
-        // exclusive `<tier-root>/.lock` per non-hot tier (held for
+        // #514: one owner per tier root. A writer open takes, per
+        // non-hot tier root, the exclusive `<tier-root>/.lock` plus
+        // the directory intention locks (shared on ancestors,
+        // exclusive on the tier root itself - round 4), held for
         // this Database's life, released on drop, untouched by a
-        // snapshot-install hot-root swap) and refuses a root that
-        // is *shared* with another live server (same key, different
-        // owner — registry check in the acquire) or *nested inside*
-        // a live server (ancestor marker probe, below). A root
-        // *wrapping* an already-live inner root is allowed to run
-        // (#514 round 3): safety comes from cleanup never entering
-        // a subdirectory carrying its own `.lock`, not from
-        // refusing the outer open. A read-only open takes none of
-        // this: it owns nothing, recovers nothing, cleans nothing.
+        // snapshot-install hot-root swap. The kernel then refuses
+        // a root shared with, nested inside, or wrapping another
+        // live server's root in EITHER start order - no descendant
+        // walk, no ancestor probe, no marker. A read-only open
+        // takes none of this: it owns nothing, recovers nothing,
+        // cleans nothing.
         //
-        // #514 round 2/3 (B2): take ALL own locks FIRST, then run
-        // the ancestor probe. A simultaneous nested starter that
-        // probes after the enclosing starter took its lock sees
-        // the marker and refuses; one that probes first starts,
-        // and the enclosing starter then runs safely alongside it
-        // via the cleanup guards (see `dir_has_own_lock`).
+        // #514 round 2/4 (B2): locks are taken before this open is
+        // considered live, so of two simultaneous nested starters
+        // exactly the kernel conflicts decide: one refuses.
         let mut tier_lock_guards: Vec<RootLockGuard> = Vec::new();
         if !read_only {
             let mut tier_roots: Vec<(String, PathBuf, PathBuf)> = tiers
@@ -1630,7 +1955,7 @@ impl Database {
             // 1) Own locks first (hot lock already taken above;
             //    TierRegistry::load has created any tier dirs).
             for (name, r, _canon) in &tier_roots {
-                let (g, tier_read_only) = acquire_root_lock_owned(r, true, &hot_key, true)
+                let (g, tier_read_only) = acquire_root_lock_owned(r, true, &hot_key, None)
                     .map_err(|e| match e {
                         Error::ReadOnly(inner) => owner_refusal(format!(
                             "tier {name:?} root {} is locked by another live \
@@ -1644,16 +1969,9 @@ impl Database {
                 debug_assert!(!tier_read_only, "must_exclusive never degrades");
                 tier_lock_guards.push(g);
             }
-            // 2) Then the ancestor probe (nested inside a live
-            // server refuses). No descendant walk at open (round 3).
-            let mut own_roots: Vec<(PathBuf, PathBuf)> = vec![(root.clone(), hot_key.clone())];
-            for (_name, r, canon) in &tier_roots {
-                own_roots.push((r.clone(), canon.clone()));
-            }
-            let own_keys: Vec<PathBuf> = own_roots.iter().map(|(_, c)| c.clone()).collect();
-            for (orig, canon) in &own_roots {
-                check_no_live_ancestor(canon, orig, &own_keys)?;
-            }
+            // No post-lock probe (round 4): the directory locks
+            // taken in step 1 (and for the hot root above) are the
+            // whole nesting proof, in either start order.
         }
         let db = Database {
             root: root.clone(),
@@ -1664,8 +1982,11 @@ impl Database {
             damaged: Arc::new(DamagedRegistry::new()),
             schema_versions: Mutex::new(None),
             _drop_trash_reaper_guard: DropTrashReaperGuard::new(&root),
-            lock_guard: Mutex::new(Some(guard)),
+            lock_guard: Box::new(Mutex::new(Some(guard))),
             tier_lock_guards,
+            hot_dir_ancestors: Box::new(Mutex::new(hot_dir_ancestors)),
+            pending_dir_lock: Box::new(Mutex::new(None)),
+            swap_old_dir_lock: Box::new(Mutex::new(None)),
         };
         if !read_only {
             // #515: move recovery (journal roll-forward, `.tmp-tier`
@@ -1876,12 +2197,15 @@ impl Database {
     }
 
     /// Take the exclusive writer lock on a data directory for an
-    /// offline tool (the clustering converter), refusing — never
-    /// degrading to read-only — when another process holds it or
-    /// this process already holds it read-only. Hold the returned
-    /// guard for the tool's whole run; dropping it releases the lock.
-    /// A same-process writer already holding the root shares its
-    /// lock (refcounted).
+    /// offline tool (backup/restore source or target, the
+    /// clustering converter), refusing — never degrading to
+    /// read-only — when another process holds it or this process
+    /// already holds it read-only. The guard also carries the
+    /// directory intention locks (round 4): while held, no server
+    /// may start at, below, or above this directory. Hold the
+    /// returned guard for the tool's whole run; dropping it
+    /// releases the locks. A same-process writer already holding
+    /// the root shares its lock (refcounted).
     pub fn lock_data_dir(root: impl AsRef<Path>) -> Result<RootLockGuard> {
         let root = root.as_ref();
         reconcile_snapshot_root(root)?;
@@ -1900,9 +2224,55 @@ impl Database {
 
     /// Release the writer lock (snapshot-install root swap: the root
     /// directory is renamed while no handle may point into it).
+    /// The hot ancestor shared locks stay in `hot_dir_ancestors`
+    /// (round 4): an enclosing opener remains refused for the
+    /// whole swap even though this guard drops.
     pub(crate) fn release_root_lock(&self) {
-        let guard = crate::lock(&self.lock_guard).take();
+        let mut guard = crate::lock(&self.lock_guard).take();
+        // Keep the old root's directory EX lock across the swap
+        // when a prepared incoming lock is pending and this guard
+        // is the sole holder (registry count 1): take the fd out
+        // of the state before the guard drop would close it, and
+        // stash it until `reacquire_root_lock` has the new lock.
+        let swap_pending = crate::lock(&self.pending_dir_lock).is_some();
+        if swap_pending {
+            if let Some(g) = guard.as_ref() {
+                if let Some(state) = g.state.clone() {
+                    let sole = {
+                        let registry = crate::lock(root_lock_registry());
+                        matches!(
+                            registry.get(&g.key),
+                            Some((entry_state, 1, _)) if Arc::ptr_eq(entry_state, &state)
+                        )
+                    };
+                    if sole {
+                        if let Some(f) = crate::lock(&state.dir_file).take() {
+                            *crate::lock(&self.swap_old_dir_lock) = Some(f);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(g) = guard.as_mut() {
+            // A reacquired guard may carry duplicate ancestor locks
+            // (the `Database`-held originals are authoritative):
+            // keep them only if the field is somehow empty.
+            let anc = std::mem::take(&mut g.ancestors);
+            if !anc.is_empty() {
+                let mut held = crate::lock(&self.hot_dir_ancestors);
+                if held.is_empty() {
+                    *held = anc;
+                }
+            }
+        }
         drop(guard);
+    }
+
+    /// Stash the directory lock pre-taken on a snapshot install's
+    /// incoming tree; `reacquire_root_lock` consumes it (see
+    /// `pending_dir_lock`).
+    pub(crate) fn stash_pending_dir_lock(&self, lock: PreparedDirLock) {
+        *crate::lock(&self.pending_dir_lock) = Some(Box::new(lock));
     }
 
     /// Reacquire the writer lock after a snapshot-install root swap
@@ -1913,12 +2283,24 @@ impl Database {
     /// completed swap.
     pub(crate) fn reacquire_root_lock(&self) -> Result<()> {
         if self.is_read_only() {
+            let _ = crate::lock(&self.pending_dir_lock).take();
+            let _ = crate::lock(&self.swap_old_dir_lock).take();
             *crate::lock(&self.lock_guard) =
                 Some(RootLockGuard::read_only(root_lock_key(&self.root)));
             return Ok(());
         }
         let root_key = root_lock_key(&self.root);
-        let (guard, read_only) = acquire_root_lock_owned(&self.root, false, &root_key, true)?;
+        // Round 4: hand over the incoming tree's pre-taken directory
+        // lock when present (inode-validated inside the acquire; a
+        // rollback to the old tree mismatches and locks afresh).
+        let prepared = crate::lock(&self.pending_dir_lock).take().map(|b| *b);
+        // Drop the stashed OLD root directory lock BEFORE acquiring
+        // the new one: on a rollback the restored tree is that same
+        // inode, and a fresh EX on a second fd would self-conflict
+        // with the stash. (Success path is covered by the prepared
+        // incoming-tree EX, held from before the rename.)
+        let _ = crate::lock(&self.swap_old_dir_lock).take();
+        let (guard, read_only) = acquire_root_lock_owned(&self.root, false, &root_key, prepared)?;
         self.read_only.store(read_only, Ordering::SeqCst);
         *crate::lock(&self.lock_guard) = Some(guard);
         Ok(())
@@ -2158,18 +2540,14 @@ impl Database {
                 }
                 let date_name = entry.file_name().to_string_lossy().into_owned();
                 let parsed_date = crate::types::Date::parse(&date_name).ok();
-                // #514 round 3: a date-named direct child carrying
-                // its own `.lock` is a nested inner root (or a
-                // locked date dir): recovery must never descend
-                // into it as if it were this root's date dir.
-                // (`dir_has_own_lock` resolves through symlinks, so
-                // a linked live tree is skipped the same way.)
-                // Checked only for date-named entries — the only
-                // ones recovery acts on (non-date entries reach
-                // only the read-only `.schema` discovery probes in
-                // `table()`/`tables()`, as on main) — so bulk
-                // non-date dirs cost no extra syscall per call.
-                if parsed_date.is_some() && crate::partition::dir_has_own_lock(&entry.path()) {
+                // #514 round 4 (advice): a date-named direct child
+                // that is a SYMLINK is refused here (use a tier):
+                // enumerating through it could walk into another
+                // root's tree. The file type is already read above
+                // (no extra syscall); checked only for date-named
+                // entries - the only ones recovery acts on.
+                let is_symlink = matches!(entry.file_type(), Ok(ft) if ft.is_symlink());
+                if parsed_date.is_some() && is_symlink {
                     continue;
                 }
                 let is_live_root = parsed_date
@@ -2318,24 +2696,6 @@ impl Database {
         let _tier_guard = self.tiers.begin_write(date)?;
         let owner_root = self.tiers.date_root(date)?;
         let path = owner_root.join(table);
-        // #514 round 3: never recover (truncate/cow-sweep/GC) a
-        // partition sitting under a nested inner root inside this
-        // partition's owner root — a locked date dir, a locked
-        // intermediate, or a locked partition dir itself. The
-        // inner tree is another server's live state; report a
-        // no-op so open-time recovery passes over it untouched.
-        if crate::partition::has_locked_intermediate_below(&path, &owner_root) {
-            return Ok(RecoveryReport {
-                path,
-                row_count: 0,
-                rows_dropped: 0,
-                partial_bytes_dropped: 0,
-                discarded_attrs: false,
-                discarded_gidx: Vec::new(),
-                quarantined_files: Vec::new(),
-                skipped_error: None,
-            });
-        }
         if !path.is_dir() {
             return Ok(RecoveryReport {
                 path,
@@ -2530,13 +2890,7 @@ impl Database {
                         continue;
                     }
                 };
-                // #514 round 3: a partition dir carrying its own
-                // `.lock` is a nested root, not a partition of
-                // this root — never recovered/GC'd from here.
-                if !entry.path().is_dir()
-                    || crate::partition::dir_has_own_lock(&entry.path())
-                    || !entry.path().join(".schema").exists()
-                {
+                if !entry.path().is_dir() || !entry.path().join(".schema").exists() {
                     // #307/#303: schema-less directories are left
                     // untouched at boot (orphan-skeleton cleanup is
                     // owned by the #303 recovery sweep; a provably
@@ -3420,5 +3774,83 @@ mod tests {
             "reacquire is a fresh writer"
         );
         drop(g4);
+    }
+
+    /// #514 round 4: unsupported-filesystem classification. EBADF
+    /// (9, the NFS directory-flock answer), EINVAL (22), ENOSYS
+    /// (38), ENOLCK (46) and EOPNOTSUPP (95) mean "cannot flock
+    /// directories here"; contention (11) and permission (13) do
+    /// not (they are refusal/skip paths, never the fallback).
+    #[cfg(unix)]
+    #[test]
+    fn dir_lock_error_classification() {
+        for errno in [9, 22, 38, 46, 95] {
+            let e = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                dir_lock_error_is_unsupported(&e),
+                "errno {errno} must classify as unsupported"
+            );
+        }
+        for errno in [11, 13, 2, 5] {
+            let e = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                !dir_lock_error_is_unsupported(&e),
+                "errno {errno} must NOT classify as unsupported"
+            );
+        }
+    }
+
+    /// #514 round 4 fallback: with directory locking simulated
+    /// unsupported, an acquire still becomes the exclusive writer
+    /// via the `.lock` file, carries the unsupported flag (the
+    /// acquire logs the nesting-not-detected warning), holds no
+    /// directory fd - and a nested acquire is NOT refused (the
+    /// documented fallback limitation). Without the simulation
+    /// the same nested acquire refuses.
+    #[cfg(unix)]
+    #[test]
+    fn dir_lock_unsupported_fallback_keeps_lock_file_exclusivity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).expect("nested dir");
+        arm_dir_lock_unsupported_for(&root);
+        arm_dir_lock_unsupported_for(&nested);
+        let (guard, read_only) = acquire_root_lock(&root, false).expect("fallback acquire");
+        assert!(guard.is_exclusive() && !read_only, "fallback is a writer");
+        assert!(
+            guard.dir_lock_unsupported(),
+            "fallback carries the unsupported flag"
+        );
+        let state = guard.state.clone().expect("writer state");
+        assert!(!state.dir_file_is_open(), "no directory fd under fallback");
+        // `.lock` file exclusivity: a fresh fd cannot take it.
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join(".lock"))
+            .expect("open .lock probe");
+        assert!(
+            probe.try_lock().is_err(),
+            ".lock file still exclusive under fallback"
+        );
+        // Nesting undetected under fallback.
+        let (nested_guard, _) =
+            acquire_root_lock(&nested, false).expect("nested allowed under fallback");
+        drop(nested_guard);
+        drop(guard);
+        disarm_dir_lock_unsupported_for(&root);
+        disarm_dir_lock_unsupported_for(&nested);
+        // Real directory locks again: nested now refuses.
+        let (outer, _) = acquire_root_lock(&root, false).expect("real acquire");
+        assert!(
+            outer.state.as_ref().expect("state").dir_file_is_open(),
+            "directory fd held on a flock-capable filesystem"
+        );
+        assert!(
+            acquire_root_lock(&nested, false).is_err(),
+            "nested acquire refused with real directory locks"
+        );
+        drop(outer);
     }
 }

@@ -770,6 +770,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Hand a directory lock pre-taken on a snapshot install's
+    /// incoming tree to the database, for `reacquire_root_lock`
+    /// to consume as the new hot root's own-directory lock
+    /// (#514 round 4). No-op for non-disk engines.
+    pub(crate) fn stash_snapshot_dir_lock(&self, lock: crate::database::PreparedDirLock) {
+        if let Backend::Disk { db } = self.backend() {
+            db.stash_pending_dir_lock(lock);
+        }
+    }
+
     pub(crate) fn reopen_after_snapshot_swap(&self) -> Result<()> {
         if let Backend::Disk { db } = self.backend() {
             db.reacquire_root_lock()?;

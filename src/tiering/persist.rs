@@ -430,15 +430,6 @@ pub(super) fn live_date_dirs_from(
             let Ok(date) = Date::parse(&entry.file_name().to_string_lossy()) else {
                 continue;
             };
-            // #514 round 3: a date dir carrying its own `.lock`
-            // is a nested inner root, not a live date dir of this
-            // root — never resolve partitions (or ALTER/RENAME
-            // recovery targets) through it. (Checked only for
-            // date-named entries — the only ones returned — so
-            // bulk non-date dirs cost no extra syscall, S1.)
-            if crate::partition::dir_has_own_lock(&path) {
-                continue;
-            }
             let is_live = match locations.get(&date) {
                 Some(tier) => tier == name,
                 None => name == HOT_TIER,
