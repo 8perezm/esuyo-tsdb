@@ -1213,3 +1213,249 @@ async fn raft_var_pair_byte_identical() {
     assert_byte_identical(&cluster).await;
     cluster.stop_all().await;
 }
+
+/// #520 choreography (blocking; run via spawn_blocking): `stmt_sql`
+/// on the leader parks in its commit-phase layout-settle gather
+/// (snapshot = no seal job); a real SEAL then proposes its
+/// SealPartition record and parks its leader bg publish at point 3.
+/// Releasing the gather lets the statement reach its commit recheck
+/// while the seal publish is still in flight (live layout still the
+/// old epoch). Returns (stmt result, seal result,
+/// commit-logged-while-parked, gather1, gather2, parked). All hooks
+/// are released before returning.
+#[cfg(feature = "fault-inject")]
+fn raft_seal_race_520(
+    eng: Arc<Engine>,
+    state: Arc<ReplState>,
+    root: PathBuf,
+    part: PathBuf,
+    stmt_sql: &str,
+) -> (String, String, bool, bool, bool, bool) {
+    let wal_last = |s: &Arc<ReplState>| -> u64 { s.wal().map(|w| w.last_seq()).unwrap_or(0) };
+    let describe = |r: Result<QueryResult, Error>| -> String {
+        match r {
+            Ok(QueryResult::Command { rows_affected, .. }) => format!("ok:{rows_affected}"),
+            Ok(_) => "ok:other".to_string(),
+            Err(e) => format!("err:{e}"),
+        }
+    };
+    esuyo_tsdb::bg_seal::set_gather_park_for_root(Some(&root));
+    esuyo_tsdb::bg_seal::set_pause_for_root(3, Some(&part));
+    let (stmt_tx, stmt_rx) = std::sync::mpsc::channel::<String>();
+    let e1 = Arc::clone(&eng);
+    let sql = stmt_sql.to_string();
+    let stmt_thread = std::thread::spawn(move || {
+        let _ = stmt_tx.send(describe(e1.execute(&sql)));
+    });
+    let gathered1 = esuyo_tsdb::bg_seal::wait_gather_count(1, Duration::from_secs(30));
+    esuyo_tsdb::bg_seal::release_gather_park();
+    let gathered2 = esuyo_tsdb::bg_seal::wait_gather_count(2, Duration::from_secs(30));
+    let tip_before_seal = wal_last(&state);
+    let (seal_tx, seal_rx) = std::sync::mpsc::channel::<String>();
+    let e2 = Arc::clone(&eng);
+    let seal_thread = std::thread::spawn(move || {
+        let _ = seal_tx.send(describe(
+            e2.execute("SEAL TABLE trades FOR DATE '2026-12-11'"),
+        ));
+    });
+    let parked = esuyo_tsdb::bg_seal::wait_pause(3, Duration::from_secs(30));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while wal_last(&state) <= tip_before_seal && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let seal_seq = wal_last(&state);
+    esuyo_tsdb::bg_seal::set_gather_park_for_root(None);
+    esuyo_tsdb::bg_seal::release_gather_park();
+    // Release repeatedly during the poll (the #366 pattern): an
+    // extra settle gather consumed before the commit-phase settle
+    // would otherwise mask the race behind a later gather ticket.
+    let mut logged_while_parked = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if wal_last(&state) > seal_seq {
+            logged_while_parked = true;
+            break;
+        }
+        esuyo_tsdb::bg_seal::release_gather_park();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    esuyo_tsdb::bg_seal::release_pause();
+    let stmt_res = stmt_rx
+        .recv_timeout(Duration::from_secs(90))
+        .unwrap_or_else(|_| "timeout".to_string());
+    let seal_res = seal_rx
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| "timeout".to_string());
+    let _ = stmt_thread.join();
+    let _ = seal_thread.join();
+    (
+        stmt_res,
+        seal_res,
+        logged_while_parked,
+        gathered1,
+        gathered2,
+        parked,
+    )
+}
+
+/// #520 seed: D11 sealed by rollover (epoch1) + post-seal tail, D12
+/// present. B rows on D11: 4 seeded + 2 tail = 6; total 13 rows.
+#[cfg(feature = "fault-inject")]
+async fn raft_seal_race_seed_520(cluster: &Cluster) -> usize {
+    let leader = create_clustered_trades_on_leader(cluster).await;
+    sql_on_leader(
+        cluster,
+        &insert_clustered_syms_sql(
+            "2026-12-11",
+            &[
+                ("B", 0),
+                ("A", 1),
+                ("B", 2),
+                ("A", 3),
+                ("B", 4),
+                ("A", 5),
+                ("B", 6),
+                ("A", 7),
+            ],
+        ),
+    )
+    .await;
+    sql_on_leader(
+        cluster,
+        &insert_clustered_syms_sql("2026-12-12", &[("A", 100)]),
+    )
+    .await; // rollover seals D11
+    wait_all_applied(cluster).await;
+    sql_on_leader(
+        cluster,
+        &insert_clustered_syms_sql("2026-12-11", &[("B", 20), ("A", 21), ("B", 22), ("A", 23)]),
+    )
+    .await; // post-seal tail
+    wait_all_applied(cluster).await;
+    leader
+}
+
+#[cfg(feature = "fault-inject")]
+fn raft_count_where(eng: &Engine, sql: &str) -> String {
+    match eng.execute(sql) {
+        Ok(QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(Value::Long(n)) => n.to_string(),
+            other => format!("other:{other:?}"),
+        },
+        Ok(other) => format!("other:{other:?}"),
+        Err(e) => format!("err:{e}"),
+    }
+}
+
+/// #520 (cluster, candidate-arm shape): an UPDATE whose commit-phase
+/// settle snapshot predates a SEAL must never propose its
+/// UpdateCommit behind the in-flight seal publish — pre-fix the
+/// entry logs after SealPartition, SM apply waits the publish,
+/// fences on epoch+1 and fail-stops every node. Post-fix the leader
+/// drops the gate, settles gate-free, loses the layout recheck and
+/// retries internally; all nodes converge. N=1 race.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_update_never_logged_behind_pending_seal_520() {
+    // raft_delete_lock (tokio) serializes this binary's pause-hook
+    // tests; the std serial366 guard would be held across awaits.
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let _seed_leader = raft_seal_race_seed_520(&cluster).await;
+    let leader = cluster.leader_idx().expect("a leader");
+    let eng = cluster.nodes[leader].eng();
+    let state = cluster.nodes[leader].st();
+    let root = cluster.nodes[leader].root.clone();
+    let part = root.join("2026.12.11").join("trades");
+    let (stmt_res, seal_res, logged, g1, g2, parked) = tokio::task::spawn_blocking(move || {
+        raft_seal_race_520(
+            eng,
+            state,
+            root,
+            part,
+            "UPDATE trades SET n = 900 WHERE sym = 'B'",
+        )
+    })
+    .await
+    .expect("race choreography task");
+    let failed_any = cluster
+        .nodes
+        .iter()
+        .any(|n| n.runtime.as_ref().is_some_and(|r| r.is_failed()));
+    eprintln!(
+        "RACE520-RAFT-UPDATE stmt={stmt_res} seal={seal_res} logged_while_parked={logged} \
+         gathered=({g1},{g2}) parked={parked} failed_any={failed_any} N=1"
+    );
+    assert!(g1 && g2 && parked, "choreography never parked (N=1 race)");
+    assert!(
+        !logged,
+        "UpdateCommit proposed behind an in-flight seal publish (#520)"
+    );
+    assert_eq!(stmt_res, "ok:6", "UPDATE must complete via internal retry");
+    assert_eq!(seal_res, "ok:1", "SEAL must complete (1 partition)");
+    assert!(
+        !failed_any,
+        "a node fail-stopped on the stale-layout commit"
+    );
+    wait_all_applied(&cluster).await;
+    for node in &cluster.nodes {
+        assert_eq!(
+            raft_count_where(&node.eng(), "SELECT count(*) FROM trades WHERE n = 900"),
+            "6",
+            "node {} patched count",
+            node.id
+        );
+    }
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
+
+/// #520 cluster twin for DELETE (control-arm shape was a
+/// DeleteCommit): the marker must never log behind the in-flight
+/// seal publish. N=1 race.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_delete_never_logged_behind_pending_seal_520() {
+    // raft_delete_lock (tokio) serializes this binary's pause-hook
+    // tests; the std serial366 guard would be held across awaits.
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let _seed_leader = raft_seal_race_seed_520(&cluster).await;
+    let leader = cluster.leader_idx().expect("a leader");
+    let eng = cluster.nodes[leader].eng();
+    let state = cluster.nodes[leader].st();
+    let root = cluster.nodes[leader].root.clone();
+    let part = root.join("2026.12.11").join("trades");
+    let (stmt_res, seal_res, logged, g1, g2, parked) = tokio::task::spawn_blocking(move || {
+        raft_seal_race_520(eng, state, root, part, "DELETE FROM trades WHERE sym = 'B'")
+    })
+    .await
+    .expect("race choreography task");
+    let failed_any = cluster
+        .nodes
+        .iter()
+        .any(|n| n.runtime.as_ref().is_some_and(|r| r.is_failed()));
+    eprintln!(
+        "RACE520-RAFT-DELETE stmt={stmt_res} seal={seal_res} logged_while_parked={logged} \
+         gathered=({g1},{g2}) parked={parked} failed_any={failed_any} N=1"
+    );
+    assert!(g1 && g2 && parked, "choreography never parked (N=1 race)");
+    assert!(
+        !logged,
+        "DeleteCommitMarker proposed behind an in-flight seal publish (#520)"
+    );
+    assert_eq!(stmt_res, "ok:6", "DELETE must complete via internal retry");
+    assert_eq!(seal_res, "ok:1", "SEAL must complete (1 partition)");
+    assert!(
+        !failed_any,
+        "a node fail-stopped on the stale-layout commit"
+    );
+    wait_all_applied(&cluster).await;
+    assert_delete_converged(&cluster, 7).await;
+    assert_clustered_layout_equal(&cluster, "trades", "2026-12-11");
+    assert_byte_identical(&cluster).await;
+    assert_no_failed_nodes(&cluster);
+    cluster.stop_all().await;
+}
