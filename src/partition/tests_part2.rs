@@ -1077,9 +1077,9 @@ fn recover_missing_overlay_payload_defers_to_wal_replay_509() {
     write_partition_rows(&part, 10);
     write_tombstone(&part, 5091, 10, &[3]);
     fs::remove_file(part.join(deleted_bitmap_file_name(5091))).expect("drop bitmap");
-    assert!(!deleted_pointer_deferred(&part, 10));
+    assert!(!deleted_pointer_deferred(&part, 10, false));
     assert!(matches!(
-        recover_deleted_pointers(&part, &schema()),
+        recover_deleted_pointers(&part, &schema(), false),
         Err(Error::CorruptColumnFile(_))
     ));
 
@@ -1093,8 +1093,8 @@ fn recover_missing_overlay_payload_defers_to_wal_replay_509() {
     write_partition_rows(&part, 10);
     write_tombstone(&part, 5091, 10, &[3]);
     fs::remove_file(part.join(deleted_bitmap_file_name(5091))).expect("drop bitmap");
-    assert!(deleted_pointer_deferred(&part, 10));
-    recover_deleted_pointers(&part, &schema()).expect("deferred to replay");
+    assert!(deleted_pointer_deferred(&part, 10, true));
+    recover_deleted_pointers(&part, &schema(), true).expect("deferred to replay");
     assert!(part.join(DELETED_POINTER_FILE).exists(), "pointer kept");
     assert!(
         !part.join(deleted_bitmap_file_name(5091)).exists(),
@@ -1109,7 +1109,7 @@ fn recover_missing_overlay_payload_defers_to_wal_replay_509() {
     write_valid_live_updated(&part, 5092);
     fs::remove_file(part.join(updated_patch_file_name(5092))).expect("drop patch");
     assert!(matches!(
-        recover_updated_pointers(&part, &schema()),
+        recover_updated_pointers(&part, &schema(), false),
         Err(Error::CorruptColumnFile(_))
     ));
 
@@ -1121,12 +1121,52 @@ fn recover_missing_overlay_payload_defers_to_wal_replay_509() {
     write_partition_rows(&part, 10);
     write_valid_live_updated(&part, 5092);
     fs::remove_file(part.join(updated_patch_file_name(5092))).expect("drop patch");
-    recover_updated_pointers(&part, &schema()).expect("deferred to replay");
+    recover_updated_pointers(&part, &schema(), true).expect("deferred to replay");
     assert!(part.join(UPDATED_POINTER_FILE).exists(), "pointer kept");
     assert!(
         !part.join(updated_patch_file_name(5092)).exists(),
         "patch left for replay to rebuild"
     );
+}
+
+/// #509 review (tiered partitions): the WAL lives under the HOT
+/// root only; a warm-tier partition root has no `wal/` beside it.
+/// Deferral must be decided from the real (hot) WAL location, not
+/// guessed from `<partition_root>/../../wal`. Layout here mirrors
+/// the reviewer's injection: hot root carries `wal/`, the warm
+/// partition (deleted payload under a live pointer) has no WAL of
+/// its own. Pre-fix this hard-refuses exactly like pristine main.
+#[test]
+fn recover_tier_partition_defers_missing_payload_to_hot_wal_509() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hot = dir.path().join("db");
+    let warm = dir.path().join("db-warm");
+    let part = warm.join("2026.12.13").join("t");
+    fs::create_dir_all(&part).expect("part dir");
+    fs::create_dir_all(hot.join("wal")).expect("hot wal dir");
+    assert!(!warm.join("wal").exists(), "warm root has no wal (review shape)");
+    write_partition_rows(&part, 10);
+    write_tombstone(&part, 5099, 10, &[3]);
+    fs::remove_file(part.join(deleted_bitmap_file_name(5099))).expect("drop bitmap");
+    assert!(deleted_pointer_deferred(&part, 10, true));
+    // The verdict is about the HOT root's WAL: with no WAL the
+    // same tier partition hard-refuses (negative control).
+    assert!(!deleted_pointer_deferred(&part, 10, false));
+    recover_deleted_pointers(&part, &schema(), true).expect("tier partition defers to hot WAL replay");
+    assert!(part.join(DELETED_POINTER_FILE).exists(), "pointer kept");
+    assert!(
+        !part.join(deleted_bitmap_file_name(5099)).exists(),
+        "payload left for replay to rebuild"
+    );
+
+    // Updated twin on the warm root.
+    let part2 = warm.join("2026.12.14").join("t");
+    fs::create_dir_all(&part2).expect("part2 dir");
+    write_partition_rows(&part2, 10);
+    write_valid_live_updated(&part2, 5100);
+    fs::remove_file(part2.join(updated_patch_file_name(5100))).expect("drop patch");
+    recover_updated_pointers(&part2, &schema(), true).expect("tier updated defers to hot WAL replay");
+    assert!(part2.join(UPDATED_POINTER_FILE).exists(), "pointer kept");
 }
 
 /// #509 staging-rename repair: when power loss kept the pointer
@@ -1149,7 +1189,7 @@ fn recover_renames_surviving_staging_payload_509() {
         bm.as_bytes(),
     )
     .expect("stage bm tmp");
-    recover_deleted_pointers(&part, &schema()).expect("staging repair");
+    recover_deleted_pointers(&part, &schema(), false).expect("staging repair");
     assert!(
         part.join(deleted_bitmap_file_name(5093)).is_file(),
         "staged bitmap renamed into place"
@@ -1171,7 +1211,7 @@ fn recover_renames_surviving_staging_payload_509() {
         encode_updated_patches(&[]),
     )
     .expect("stage patch tmp");
-    recover_updated_pointers(&part, &schema()).expect("staging repair");
+    recover_updated_pointers(&part, &schema(), false).expect("staging repair");
     assert!(
         part.join(updated_patch_file_name(5094)).is_file(),
         "staged patch renamed into place"

@@ -3600,18 +3600,28 @@ fn tier_move_during_certify_keeps_update_overlay_446() {
         .collect();
     assert_eq!(payloads.len(), 1, "warm copy payloads: {payloads:?}");
 
-    // Genuine loss (payload gone, pointer unchanged, no move)
-    // must still refuse certification — the fix must not mask
-    // corruption by skipping every missing payload.
+    // Genuine loss (payload gone, pointer unchanged, no move).
+    // #509 review semantics: this TIER partition now defers
+    // exactly like a hot one — the verdict comes from the real
+    // hot-root WAL (`state.wal_dir()`), not a tier-local `wal/`
+    // guess (which refused here pre-fix and reintroduced #509
+    // on tiered trees). The scoped certify SKIPS the partition
+    // (nothing certifies the missing payload; it stays dirty
+    // for the next round / boot replay repair), and the
+    // whole-tree verify gate still refuses to advance the
+    // synced floor over it.
     std::fs::remove_file(&payloads[0]).expect("delete warm payload");
-    let err = engine
+    engine
         .checkpoint_applied()
-        .expect_err("missing payload under a live pointer must refuse");
+        .expect("certify defers missing tier payload to hot-WAL replay repair (#509 review)");
+    let verified =
+        crate::manifest_writer::verify_partition_prefixes(&warm_part, Some(&tiers), true);
+    let err = verified.expect_err("verify gate must refuse the missing payload");
     assert!(
         err.to_string().contains("overlay payload"),
         "expected overlay-payload refusal, got: {err}"
     );
-    eprintln!("446 cases examined: N=2 (move-during-certify race preserved, genuine payload loss refused)");
+    eprintln!("446 cases examined: N=2 (move-during-certify race preserved, genuine tier payload loss deferred-not-certified, verify gate refuses)");
 }
 
 // ---- #399: checkpoint_applied must verify-before-certify

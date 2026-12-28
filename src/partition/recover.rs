@@ -302,7 +302,11 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
 /// [`Error::CorruptColumnFile`]. Finally every unreferenced
 /// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
 /// the live pointer's bitmap is the only survivor.
-pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+pub(crate) fn recover_deleted_pointers(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    wal_present: bool,
+) -> Result<()> {
     let mut pointer = DeletedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
@@ -347,7 +351,7 @@ pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDe
             }
         } else if (ptr.snapshot_end > physical_rows
             || (ptr.bitmap_len > 0 && !ptr.bitmap_path(partition_root).is_file()))
-            && wal_present(partition_root)
+            && wal_present
         {
             // #509: a missing payload under a live pointer (payload
             // rename lost, pointer rename kept) defers exactly like
@@ -360,7 +364,9 @@ pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDe
             // only advances after a tree sync that also persists
             // the payload rename. Without a WAL the read below
             // hard-errors as before.
-            // Deferred to WAL replay (see `wal_present`): replay
+            // Deferred to WAL replay (caller-supplied `wal_present`
+            // on the engine's real WAL dir, hot root — never guessed
+            // from this partition's tier root): replay
             // re-applies the DROP/DELETE records that resolve this
             // pointer, or fences loudly if it cannot. Keep pointer
             // + bitmap byte-intact (and exempt from orphan GC).
@@ -487,7 +493,11 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
 /// a stale pointer is inert (GC'd with its patch file); a live
 /// pointer is fully validated (hard error on any mismatch); orphan
 /// `.upd-*` files are removed.
-pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+pub(crate) fn recover_updated_pointers(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    wal_present: bool,
+) -> Result<()> {
     let mut pointer = UpdatedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
@@ -521,9 +531,10 @@ pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDe
             let _ = fs::remove_file(partition_root.join(UPDATED_POINTER_FILE));
             let _ = fs::remove_file(ptr.patch_path(partition_root));
         } else if (ptr.snapshot_end > physical_rows || !ptr.patch_path(partition_root).is_file())
-            && wal_present(partition_root)
+            && wal_present
         {
-            // Deferred to WAL replay (see `wal_present`): #509 — a
+            // Deferred to WAL replay (caller-supplied `wal_present`
+            // on the engine's real WAL dir): #509 — a
             // missing patch under a live pointer defers exactly
             // like the snapshot overrun. Replay re-applies the
             // UpdateCommit/TxCommit record and rebuilds the patch

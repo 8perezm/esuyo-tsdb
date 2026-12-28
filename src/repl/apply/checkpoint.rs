@@ -112,6 +112,7 @@ impl crate::Engine {
                 crate::manifest_writer::certify_all(
                     &roots,
                     root,
+                    state.wal_dir().is_dir(),
                     cand_lsn,
                     state.term(),
                     state.lowest_pending_seal_seq().is_some(),
@@ -334,6 +335,7 @@ impl crate::Engine {
             let sample = move || crate::manifest_writer::lock_sample_of(&st);
             let req = crate::manifest_writer::CertifyRequest {
                 hot_root: root,
+                wal_present: state.wal_dir().is_dir(),
                 part_root: part,
                 lsn: cand_lsn,
                 lsn_term,
@@ -554,6 +556,7 @@ impl crate::Engine {
                     let _ = crate::manifest_writer::certify_all(
                         &roots,
                         &root,
+                        st.wal_dir().is_dir(),
                         cand,
                         st.term(),
                         st.lowest_pending_seal_seq().is_some(),

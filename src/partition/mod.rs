@@ -94,7 +94,6 @@ pub(crate) use self::audit::storage_superseded;
 use self::audit::strict_manifest_issue;
 pub(crate) use self::audit::sym_dictionary_audit;
 pub(crate) use self::audit::sym_dictionary_len;
-use self::audit::wal_present;
 use self::audit::ReplStateWatermark;
 use self::audit::WalPartitionMeta;
 pub(crate) use self::integrity::body_content_crc;
@@ -247,7 +246,6 @@ pub(crate) use self::overlay::updated_patch_staging_name;
 pub use self::overlay::validate_deleted_pointer;
 pub(crate) use self::overlay::validate_updated_patches_against_schema;
 pub use self::overlay::validate_updated_pointer;
-pub(crate) use self::overlay::wal_present_at;
 #[cfg(test)]
 pub(crate) use self::overlay::write_deleted_bitmap;
 #[cfg(test)]

@@ -202,6 +202,14 @@ pub(crate) struct CertifyRequest<'a> {
     /// Engine repl write lock (reentrant): held (with the writer
     /// guard, innermost last) at capture and re-verification.
     pub write_lock: Option<&'a parking_lot::ReentrantMutex<()>>,
+    /// Whether the engine's REAL replicated WAL exists (hot root /
+    /// `ReplState::wal_dir().is_dir()`, supplied by the caller —
+    /// never guessed from `part_root`, whose tier root carries no
+    /// WAL). A missing overlay payload under a byte-identical live
+    /// pointer defers certification to WAL replay repair (#509)
+    /// only when this is true; tier-resident partitions defer
+    /// against the hot-root WAL exactly like hot ones.
+    pub wal_present: bool,
     /// Tier registry (#446): when present, certification pins the
     /// captured `(date, tier)` location for its whole duration so a
     /// concurrent tier MOVE cannot switch and delete the captured
@@ -773,20 +781,6 @@ fn write_manifest_idempotent(part_root: &Path, candidate: &PartitionManifest) ->
     }
 }
 
-/// #509: whether a WAL sits beside the data root holding
-/// `part_root` (`<root>/<date>/<table>`), i.e. whether WAL replay
-/// will run after recovery and can rebuild a missing overlay
-/// payload from the record that produced it. A missing payload
-/// under a byte-identical live pointer defers certification to
-/// that replay instead of refusing to boot; without a WAL there is
-/// nothing to rebuild from and the refusal stands.
-fn wal_beside_partition(part_root: &Path) -> bool {
-    part_root
-        .parent()
-        .and_then(|date_dir| date_dir.parent())
-        .is_some_and(crate::partition::wal_present_at)
-}
-
 /// Certify one partition (see the module docs for the protocol).
 /// Never panics on bad on-disk state: corruption is an `Err` in
 /// strict mode and a [`CertifyOutcome::Skipped`] in best-effort mode.
@@ -1032,7 +1026,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
                             // instead of refusing to boot. Seed 8005
                             // refused here. Without a WAL the refusal
                             // below stands unchanged.
-                            if wal_beside_partition(req.part_root) {
+                            if req.wal_present {
                                 return Ok(CertifyOutcome::Skipped(
                                     "overlay payload missing under live pointer; \
                                      deferring certification to WAL replay repair (#509)"
@@ -1409,6 +1403,7 @@ fn compute_column_crc(
 pub(crate) fn certify_all(
     roots: &[PathBuf],
     hot_root: &Path,
+    wal_present: bool,
     lsn: u64,
     lsn_term: u64,
     has_pending_seal: bool,
@@ -1452,6 +1447,7 @@ pub(crate) fn certify_all(
                 let (table_id, name_epoch_seq) = identity(&table);
                 let req = CertifyRequest {
                     hot_root,
+                    wal_present,
                     part_root: &part_root,
                     lsn,
                     lsn_term,
@@ -1534,6 +1530,7 @@ pub(crate) fn certify_all(
 pub(crate) fn verify_recorded_prefixes(
     roots: &[PathBuf],
     tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+    wal_present: bool,
 ) -> Result<usize> {
     let mut verified = 0usize;
     for root in roots {
@@ -1553,7 +1550,7 @@ pub(crate) fn verify_recorded_prefixes(
                 if !part_root.is_dir() || !part_root.join(".schema").is_file() {
                     continue;
                 }
-                if verify_partition_prefixes(&part_root, tier_registry)? {
+                if verify_partition_prefixes(&part_root, tier_registry, wal_present)? {
                     verified += 1;
                 }
             }
@@ -1577,10 +1574,11 @@ enum VerifyFail {
 pub(crate) fn verify_partition_prefixes(
     part_root: &Path,
     tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+    wal_present: bool,
 ) -> Result<bool> {
     let mut attempt = 0usize;
     loop {
-        match verify_partition_once(part_root, tier_registry) {
+        match verify_partition_once(part_root, tier_registry, wal_present) {
             Ok(counted) => return Ok(counted),
             Err(VerifyFail::Retry(reason)) => {
                 attempt += 1;
@@ -1603,6 +1601,7 @@ pub(crate) fn verify_partition_prefixes(
 fn verify_partition_once(
     part_root: &Path,
     tier_registry: Option<&std::sync::Arc<crate::tiering::TierRegistry>>,
+    wal_present: bool,
 ) -> std::result::Result<bool, VerifyFail> {
     let fatal = |e: Error| VerifyFail::Fatal(e);
     // #446: pin the captured `(date, tier)` location before
@@ -1779,7 +1778,7 @@ fn verify_partition_once(
                             // exhausted retry as unverified (floor
                             // does not advance) rather than bricking
                             // the boot. Without a WAL, refuse.
-                            if wal_beside_partition(part_root) {
+                            if wal_present {
                                 return Err(VerifyFail::Retry(format!(
                                     "{}: overlay payload {} missing under live pointer; \
                                      deferring to WAL replay repair (#509)",

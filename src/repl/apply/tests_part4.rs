@@ -1686,3 +1686,125 @@ fn replay_rebuilds_payload_below_applied_floor_509() {
         other => panic!("select must return rows, got {other:?}"),
     }
 }
+
+/// #509 review (B-shape through the REAL replicated DELETE path):
+/// every replicated DELETE emits DeleteBegin/DeleteChunk +
+/// DeleteCommitMarker (never a synthetic DeleteCommit). Replay at
+/// the marker persists applied_seq past the marker, so a lost
+/// payload rename under the live pointer is the B-shape for the
+/// marker kind: `load_replay_scope`'s repair floor must match
+/// DeleteCommitMarker (and rebuild staging from WAL on replay).
+/// Pre-fix this fails: the marker is never re-applied and the
+/// pointer stays dangling (open/select fence).
+#[test]
+fn chunked_delete_rebuilds_payload_below_applied_floor_509() {
+    use crate::QueryResult;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let open = |root: &std::path::Path| -> (Arc<Engine>, Arc<ReplState>) {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "bshape-marker-509".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        (engine, state)
+    };
+    let part = root.join("2026.12.11").join("t");
+
+    // Phase 1: seed + real SQL DELETE (chunked replicated path).
+    let bitmap_bytes: Vec<u8>;
+    {
+        let (engine, state) = open(&root);
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                     ('2026-12-11 10:00:00','AAA',1.5), \
+                     ('2026-12-11 10:00:01','BBB',2.5), \
+                     ('2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE sym = 'BBB'")
+            .expect("chunked delete");
+        // Prove the real path logged a DeleteCommitMarker (not a
+        // synthetic DeleteCommit) and applied past it.
+        let wal = state.wal().expect("wal");
+        let marker_seq = state.applied_seq();
+        let marker = wal.read_at(marker_seq).expect("read marker").expect("marker");
+        assert!(
+            matches!(marker.kind, crate::repl::RecordKind::DeleteCommitMarker { .. }),
+            "delete must go through the chunked marker path, got {:?}",
+            marker.kind
+        );
+        let payloads: Vec<_> = std::fs::read_dir(&part)
+            .expect("part dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".del-") && n.ends_with(".bm"))
+            .collect();
+        assert_eq!(payloads.len(), 1, "one bitmap payload published: {payloads:?}");
+        bitmap_bytes = std::fs::read(part.join(&payloads[0])).expect("bitmap bytes");
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint persists applied past the marker");
+    }
+
+    // B-shape on disk: live pointer kept, payload rename lost,
+    // persisted applied already past the DeleteCommitMarker.
+    for entry in std::fs::read_dir(&part).expect("part dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".del-") && name.ends_with(".bm") {
+            std::fs::remove_file(entry.path()).expect("drop payload (lost rename)");
+        }
+    }
+
+    // Phase 2 (reboot): replay must rebuild the payload from the
+    // retained chunk records via the marker, below the applied floor.
+    let (engine, _state) = open(&root);
+    let rebuilt: Vec<_> = std::fs::read_dir(&part)
+        .expect("part dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with(".del-") && n.ends_with(".bm")
+        })
+        .collect();
+    assert_eq!(rebuilt.len(), 1, "bitmap rebuilt at boot from the marker replay");
+    assert_eq!(
+        std::fs::read(&rebuilt[0]).expect("rebuilt bytes"),
+        bitmap_bytes,
+        "rebuilt bitmap must equal the pre-crash payload"
+    );
+    match engine.execute("SELECT sym FROM t ORDER BY ts").expect("select") {
+        QueryResult::Rows(rs) => {
+            let syms: Vec<String> = rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r[0].clone().expect("sym"))
+                .collect();
+            assert_eq!(syms, ["AAA", "CCC"], "delete still in effect");
+        }
+        other => panic!("select must return rows, got {other:?}"),
+    }
+}

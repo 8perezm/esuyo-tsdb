@@ -789,7 +789,13 @@ impl crate::Engine {
         // #509 B-shape repair: live pointers whose payload rename
         // was lost (recovery deferred them to WAL replay) but whose
         // producing record sits at/below the persisted applied
-        // floor would never be re-applied by replay. Detect them
+        // floor would never be re-applied by replay. Producing
+        // kinds matched below: DeleteCommit, DeleteCommitMarker
+        // (the chunked replicated DELETE path — every replicated
+        // DELETE), UpdateCommit, TxDmlCommit, and TxCommit (no
+        // overlay today; matched harmlessly). Batch entries are
+        // flattened above, so batched commits match at the batch
+        // seq. Detect them
         // before the scan; the scan below already decodes every
         // retained record up to `scan_floor`, so noting the lowest
         // producing seq costs no extra WAL reads. After the scan
@@ -822,15 +828,47 @@ impl crate::Engine {
                         RecordKind::TxBegin { txid, table, .. } => {
                             open.insert(*txid, table.clone());
                         }
-                        RecordKind::TxCommit { txid, .. } | RecordKind::TxAbort { txid } => {
+                        RecordKind::TxCommit { txid, .. } => {
+                            open.remove(txid);
+                            settled.insert(*txid);
+                            // #509 review: commit-kind audit for the
+                            // repair floor. TxCommit (COPY appends)
+                            // publishes no overlay today, but a txid
+                            // match against a missing-payload pointer
+                            // can only mean that tx produced it, and
+                            // re-apply is idempotent — match it too,
+                            // exactly like TxDmlCommit below.
+                            if need_del.contains(txid) || need_upd.contains(txid) {
+                                repair_floor = Some(
+                                    repair_floor.map_or(record.seq, |f: u64| f.min(record.seq)),
+                                );
+                            }
+                        }
+                        RecordKind::TxAbort { txid } => {
                             open.remove(txid);
                             settled.insert(*txid);
                         }
                         RecordKind::DeleteBegin { txid, table, .. } => {
                             open.insert(*txid, table.clone());
                         }
-                        RecordKind::DeleteCommitMarker { txid, .. }
-                        | RecordKind::DeleteAbort { txid } => {
+                        RecordKind::DeleteCommitMarker { txid, .. } => {
+                            open.remove(txid);
+                            settled.insert(*txid);
+                            // #509 review: ALL replicated DELETEs use
+                            // the chunked path (Begin/Chunk + this
+                            // marker), never DeleteCommit. Without
+                            // this arm the B-shape repair silently
+                            // missed every real replicated DELETE:
+                            // replay re-applies the marker, which
+                            // reconstructs its staging from the WAL
+                            // chunks and rebuilds the payload.
+                            if need_del.contains(txid) {
+                                repair_floor = Some(
+                                    repair_floor.map_or(record.seq, |f: u64| f.min(record.seq)),
+                                );
+                            }
+                        }
+                        RecordKind::DeleteAbort { txid } => {
                             open.remove(txid);
                             settled.insert(*txid);
                         }

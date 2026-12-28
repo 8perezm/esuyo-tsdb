@@ -1872,18 +1872,13 @@ pub(super) fn alter_keeps_deleted(partition_root: &Path) -> bool {
         .is_ok_and(|marker| marker.lines().any(|line| line.trim() == "carry_deleted=1"))
 }
 
-/// Whether a WAL directory sits directly under `root` (the data
-/// root beside which [`wal_present`] looks). Certify/verify callers
-/// outside the partition module (#509) use this to decide whether a
-/// missing overlay payload may defer to WAL replay.
-pub(crate) fn wal_present_at(root: &Path) -> bool {
-    root.join("wal").is_dir()
-}
-
 /// Whether a live tombstone pointer's validation should defer to
-/// WAL replay (see [`recover_deleted_pointers`]): a WAL sits beside
-/// the root and either the pointer's `snapshot_end` exceeds the
-/// recovered physical rows, or (#509) its bitmap payload is missing
+/// WAL replay (see [`recover_deleted_pointers`]): the caller
+/// passes `wal_present` for the engine's REAL WAL location (hot
+/// root / `ReplState::wal_dir()`, never guessed from the
+/// partition path — tier roots have no WAL beside them), and
+/// either the pointer's `snapshot_end` exceeds the recovered
+/// physical rows, or (#509) its bitmap payload is missing
 /// — a power loss persisted the pointer rename while losing the
 /// payload rename, and replay re-applies the record that produced
 /// the bitmap. Used by handle seeding at engine discovery, which
@@ -1891,8 +1886,12 @@ pub(crate) fn wal_present_at(root: &Path) -> bool {
 /// error and brick the boot the deferral just saved; skipping the
 /// seed leaves the lazy access-time load to fence loudly if replay
 /// never resolves the pointer.
-pub(crate) fn deleted_pointer_deferred(partition_root: &Path, physical_rows: u64) -> bool {
-    wal_present(partition_root)
+pub(crate) fn deleted_pointer_deferred(
+    partition_root: &Path,
+    physical_rows: u64,
+    wal_present: bool,
+) -> bool {
+    wal_present
         && matches!(
             DeletedPointer::read_from(partition_root),
             Ok(Some(ptr)) if ptr.snapshot_end > physical_rows
