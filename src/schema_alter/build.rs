@@ -1506,7 +1506,9 @@ pub(super) fn publish_partition(
     // reads the pre-ALTER `.schema` and would miss renamed files.
     // Hardlinked files with no delta appends reuse the basis
     // sidecar's certified CRCs (same inode bytes); everything else
-    // is CRC'd here, once. The stamp fsyncs + dir-syncs itself.
+    // is CRC'd here, once. The stamp fsyncs the sidecar file;
+    // its rename is journaled by the generation-dir sync after
+    // the rename below (#402: no third tmp-dir sync).
     {
         let mut reuse: HashMap<String, String> = HashMap::new();
         if delta_empty {
@@ -1545,6 +1547,13 @@ pub(super) fn publish_partition(
     seg = std::time::Instant::now();
     let gen_name = next_generation_name(part_root);
     fs::rename(&built.tmp, part_root.join(&gen_name))?;
+    // Journal the `.checksums` rename the stamp made inside the
+    // staging dir: syncing the renamed generation dir (same
+    // inode) before the flip makes the certified sidecar durable
+    // with the generation it certifies (#308 durability, #402
+    // sync budget: this replaces the stamp's tmp-dir sync; main
+    // pays the same generation-dir sync in its flip-time certify).
+    crate::partition::sync_dir(&part_root.join(&gen_name))?;
     // Journal the generation rename before CURRENT can be flipped.
     crate::partition::sync_dir(part_root)?;
     fault_checkpoint(ALTER_FAULT_PRE_FLIP)?;

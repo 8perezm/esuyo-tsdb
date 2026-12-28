@@ -1784,6 +1784,13 @@ pub(crate) fn write_generation_checksums_best_effort(partition_root: &Path, gene
 /// re-read. Every other file is CRC'd from disk. Strict (errors
 /// propagate): the caller stamps before its flip, so a failure
 /// aborts the publish before any reader sees the generation.
+/// The stamp file is fsynced before its rename, but the rename
+/// itself is NOT dir-synced here (#402): the staging dir was
+/// already dir-synced at build end and by the completion
+/// marker, and a third tmp-dir sync per partition re-pays a
+/// journal commit for one entry. The caller journals the
+/// `.checksums` rename by syncing the generation directory
+/// once after the staging rename (same inode), before the flip.
 pub(crate) fn stamp_generation_checksums(
     storage: &Path,
     schema: &[ColumnDef],
@@ -1822,7 +1829,7 @@ pub(crate) fn stamp_generation_checksums(
     }
     fs::rename(&tmp, storage.join(CHECKSUMS_FILE))
         .map_err(|e| crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)))?;
-    sync_dir(storage)
+    Ok(())
 }
 
 /// True iff `storage`'s existing `.checksums` (valid trailer)
