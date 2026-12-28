@@ -1036,6 +1036,105 @@ mod wire {
         assert_eq!(show_limit(&admin).await, "50000", "RESET after FLOOR");
     }
 
+    /// #518: a raising `set_config('esuyo_result_memory_limit', …)`
+    /// is scrubbed to the role's stored boot value — the same answer
+    /// on a direct login and through the gateway's backend session
+    /// (a FLOOR rebase: role value in the GUC store only, no wire
+    /// `params` seed). Before the fix the FLOOR/gateway path fell
+    /// back to the operator ceiling (200000), letting the role
+    /// exceed its own 60000 limit.
+    #[tokio::test]
+    async fn set_config_raise_scrubs_to_role_limit_direct_and_floor() {
+        let (addr, _server) = setup_roles(100_000, 200_000).await;
+        let admin = connect_as(addr, "esuyo").await;
+        admin
+            .simple_query("ALTER ROLE plain SET esuyo_query_memory_limit = '50000'")
+            .await
+            .expect("seed query limit");
+        admin
+            .simple_query("ALTER ROLE plain SET esuyo_result_memory_limit = '60000'")
+            .await
+            .expect("seed result limit");
+
+        // The same three probes must answer identically on a direct
+        // login and on a FLOOR-rebased (gateway backend) session.
+        async fn raised_result_shows_role_limit(c: &Client) -> String {
+            c.simple_query("SELECT set_config('esuyo_result_memory_limit','999999999',false)")
+                .await
+                .expect("set_config accepted, scrubbed on next statement");
+            let row = c
+                .query_one("SHOW esuyo_result_memory_limit", &[])
+                .await
+                .expect("show result after set_config raise");
+            row.get::<_, String>(0)
+        }
+        async fn refused_set_keeps_role_limit(c: &Client) -> (Option<String>, String) {
+            let r = err_code_msg(c, "SET esuyo_result_memory_limit = '999999999'").await;
+            let row = c
+                .query_one("SHOW esuyo_result_memory_limit", &[])
+                .await
+                .expect("show result after refused set");
+            assert_eq!(row.get::<_, String>(0), "60000", "refused SET keeps boot");
+            r
+        }
+
+        // Direct login.
+        let plain = connect_as(addr, "plain").await;
+        assert_eq!(
+            raised_result_shows_role_limit(&plain).await,
+            "60000",
+            "direct: set_config raise scrubs to role limit"
+        );
+        let (code, _) = refused_set_keeps_role_limit(&plain).await;
+        assert_eq!(code.as_deref(), Some("42501"), "direct SET raise refused");
+
+        // Gateway backend shape: FLOOR rebase of the admin session.
+        admin
+            .simple_query("SET SESSION AUTHORIZATION FLOOR plain")
+            .await
+            .expect("floor plain");
+        assert_eq!(
+            raised_result_shows_role_limit(&admin).await,
+            "60000",
+            "floor/gateway: set_config raise scrubs to role limit, not operator"
+        );
+        let (code, _) = refused_set_keeps_role_limit(&admin).await;
+        assert_eq!(code.as_deref(), Some("42501"), "floor SET raise refused");
+
+        // The query-limit twin refuses the raise outright (42501)
+        // on both shapes and keeps the boot value.
+        let (code, msg) = err_code_msg(
+            &admin,
+            "SELECT set_config('esuyo_query_memory_limit','999999999',false)",
+        )
+        .await;
+        assert_eq!(code.as_deref(), Some("42501"), "floor query raise: {msg}");
+        assert_eq!(show_limit(&admin).await, "50000");
+
+        // A within-operator raise above the boot value is still
+        // allowed on both shapes (the role value is the boot
+        // default, the operator value is the ceiling), and RESET
+        // restores the boot value.
+        admin
+            .simple_query("SET esuyo_result_memory_limit = '70000'")
+            .await
+            .expect("within-operator raise allowed");
+        let row = admin
+            .query_one("SHOW esuyo_result_memory_limit", &[])
+            .await
+            .expect("show raised");
+        assert_eq!(row.get::<_, String>(0), "70000");
+        admin
+            .simple_query("RESET esuyo_result_memory_limit")
+            .await
+            .expect("reset");
+        let row = admin
+            .query_one("SHOW esuyo_result_memory_limit", &[])
+            .await
+            .expect("show after reset");
+        assert_eq!(row.get::<_, String>(0), "60000", "RESET restores role boot");
+    }
+
     #[tokio::test]
     async fn superuser_may_raise_and_set_role_plain_is_gated() {
         let (addr, _server) = setup_roles(100_000, 0).await;

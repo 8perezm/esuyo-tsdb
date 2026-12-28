@@ -637,3 +637,76 @@ fn to_char_fx_and_milliseconds() {
         "123"
     );
 }
+
+/// #295: `quote_ident` follows PostgreSQL — quote only when the
+/// identifier is not a plain lower-case name or is a keyword that
+/// cannot stand bare (PG categories R/C/T; unreserved U stays
+/// bare). Expected values probed against PostgreSQL 18.7
+/// (`pg_get_keywords` catcodes + `quote_ident` output).
+#[test]
+fn quote_ident_follows_postgresql_295() {
+    let e = Engine::in_memory();
+    let cases: &[(&str, &str)] = &[
+        // Plain lower-case identifiers: bare.
+        ("hello", "hello"),
+        ("hello_world", "hello_world"),
+        ("_x", "_x"),
+        ("_", "_"),
+        ("x1", "x1"),
+        ("a__b9", "a__b9"),
+        // Unreserved keywords (U) stay bare.
+        ("over", "over"),
+        ("partition", "partition"),
+        ("by", "by"),
+        ("of", "of"),
+        ("recursive", "recursive"),
+        // Needs quoting: case, leading digit, empty, punctuation,
+        // spaces, dollar, embedded quote (doubled).
+        ("Hello", "\"Hello\""),
+        ("HELLO", "\"HELLO\""),
+        ("1x", "\"1x\""),
+        ("9", "\"9\""),
+        ("", "\"\""),
+        ("foo bar", "\"foo bar\""),
+        ("foo\"bar", "\"foo\"\"bar\""),
+        ("a.b", "\"a.b\""),
+        ("a-b", "\"a-b\""),
+        ("x$", "\"x$\""),
+        ("$x", "\"$x\""),
+        ("o'clock", "\"o'clock\""),
+        // Reserved / column-name / type-func keywords (R/C/T).
+        ("select", "\"select\""),
+        ("from", "\"from\""),
+        ("table", "\"table\""),
+        ("user", "\"user\""),
+        ("check", "\"check\""),
+        ("between", "\"between\""),
+        ("current_date", "\"current_date\""),
+        ("values", "\"values\""),
+        ("is", "\"is\""),
+        ("like", "\"like\""),
+        ("verbose", "\"verbose\""),
+        ("greatest", "\"greatest\""),
+        ("timestamp", "\"timestamp\""),
+    ];
+    for (input, want) in cases {
+        let sql_in = input.replace('\'', "''");
+        let got = one(&e, &format!("SELECT quote_ident('{sql_in}')"));
+        assert_eq!(got, *want, "quote_ident({input:?})");
+    }
+    // format()'s %I specifier is quote_ident in PostgreSQL.
+    assert_eq!(one(&e, "SELECT format('%I', 'hello')"), "hello");
+    assert_eq!(one(&e, "SELECT format('%I', 'select')"), "\"select\"");
+    assert_eq!(one(&e, "SELECT format('%I', 'Col')"), "\"Col\"");
+    // Round 2 (#295): PG rejects NULL for %I with this error,
+    // while quote_ident(NULL) legitimately returns NULL (below).
+    let fnull = err(&e, "SELECT format('%I', NULL)");
+    assert!(
+        fnull.contains("null values cannot be formatted as an SQL identifier"),
+        "format('%I', NULL) error mismatch: {fnull}"
+    );
+    // NULL propagates, like PG.
+    let rows = text_rows(&e, "SELECT quote_ident(NULL)");
+    assert_eq!(rows, vec![vec![None]]);
+    eprintln!("quote_ident cases examined: N={}", cases.len() + 1);
+}
