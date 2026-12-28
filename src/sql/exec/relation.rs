@@ -1473,7 +1473,7 @@ pub(super) fn materialize_base_relation(
             let needed: std::collections::HashSet<usize> =
                 plan.referenced_columns.iter().copied().collect();
             let preds = where_conjuncts(plan);
-            materialize_table(engine, name, &needed, &preds, dict, now_ns, stats)
+            materialize_table(engine, name, &needed, &preds, dict, now_ns, stats, None)
         }
         None => Ok(Relation {
             cols: Vec::new(),

@@ -557,7 +557,46 @@ pub(super) fn execute_asof_join(
     let (left_preds, _right_preds, post_preds) =
         split_join_where(preds, lwidth, JoinType::Asof, &right_keep, lwidth + rwidth);
 
-    let left_rel = execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?;
+    // #436 residual: when the top-k hint's first ORDER BY key is the
+    // left table's designated ts column, trim each partition/slice
+    // selection to its top-`k` by ts inside the scan itself, instead
+    // of materialising the whole table and heaping over it. The
+    // trimmed union is a superset of the global top-`k` (per-slice
+    // top-`k` with boundary-tie extension), and `trim_left_topk`
+    // below still selects the exact rows from it. Any other shape
+    // keeps the materialise-then-trim path.
+    let scan_trim: Option<(bool, usize)> = match (&left_topk, left) {
+        (Some(hint), SourcePlan::Table { name, sample, .. })
+            if sample.is_none() && engine.use_attributes() && post_preds.is_empty() =>
+        {
+            match (hint.order_by.first(), engine.lookup_table(name)) {
+                (Some(item), Ok(handle)) => match (&item.expr, handle.designated_ts_index()) {
+                    (Expr::Column { idx, .. }, Some(ti)) if *idx == ti => Some((item.desc, hint.k)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let left_rel = match (left, scan_trim) {
+        (
+            SourcePlan::Table {
+                name, sample: None, ..
+            },
+            Some(trim),
+        ) => materialize_table(
+            engine,
+            name,
+            &left_needed,
+            &left_preds,
+            dict,
+            now_ns,
+            stats,
+            Some(trim),
+        )?,
+        _ => execute_source(engine, left, &left_needed, &left_preds, dict, now_ns, stats)?,
+    };
     // #436: with no post-join predicates every WHERE conjunct was
     // already applied in the left scan, and ASOF emits one row per
     // left row, so only the top-k left rows can survive the
@@ -930,12 +969,22 @@ fn try_asof_direct(
             }
         }
     }
+    /// Unsealed tail rows after a parted body (`body_rows..rows`):
+    /// searched linearly per left row (sym + ts), merged with the
+    /// body-slice candidate by (ts, storage position) — the same
+    /// winner the materialised path's (time, storage-order) sort
+    /// would pick. `syms` is the tail segment of the key column.
+    struct TailScan {
+        range: std::ops::Range<usize>,
+        syms: Vec<u32>,
+    }
     struct DirectPart {
         ts: TsData,
         gi: Option<Arc<crate::attributes::GroupIndex>>,
         pi: Option<Arc<crate::attributes::PartedIndex>>,
         whole_sorted: bool,
         rows: usize,
+        tail: Option<TailScan>,
     }
     let mut parts: Vec<DirectPart> = Vec::new();
     let dates: Vec<Date> = match handle.list_dates() {
@@ -959,12 +1008,13 @@ fn try_asof_direct(
             };
             let rows = ts.len();
             let sorted_whole = handle.mem_sorted_flag(*date);
-            // Parted route: sealed by the key column, empty tail.
+            // Parted route: sealed by the key column; a tail after
+            // the body is scanned linearly (see `TailScan`).
             let pi: Option<Arc<crate::attributes::PartedIndex>> =
                 if !sorted_whole && key_right_idx.is_some() {
                     match (handle.cluster_col_idx(), handle.parted_index_for(*date)) {
                         (Some(cidx), Ok(Some(pi)))
-                            if Some(cidx) == key_right_idx && pi.body_rows() == rows =>
+                            if Some(cidx) == key_right_idx && pi.body_rows() <= rows =>
                         {
                             Some(pi)
                         }
@@ -974,6 +1024,20 @@ fn try_asof_direct(
                 } else {
                     None
                 };
+            let tail: Option<TailScan> = match (&pi, key_right_idx) {
+                (Some(pi), Some(kidx)) if pi.body_rows() < rows => match columns.get(kidx) {
+                    Some(super::super::catalog::MemColumn::Symbol(symbols))
+                        if symbols.len() >= rows =>
+                    {
+                        Some(TailScan {
+                            range: pi.body_rows()..rows,
+                            syms: symbols[pi.body_rows()..rows].to_vec(),
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             if !sorted_whole && pi.is_none() {
                 return None;
             }
@@ -996,6 +1060,7 @@ fn try_asof_direct(
                 pi,
                 whole_sorted: sorted_whole,
                 rows,
+                tail,
             });
         }
     } else {
@@ -1026,12 +1091,13 @@ fn try_asof_direct(
                 Ok(n) => n,
                 Err(e) => return Some(Err(e)),
             };
-            // Parted route: fully-sealed `.parted` for the key
-            // column (empty tail required), slices ts-ascending.
+            // Parted route: sealed `.parted` body for the key column
+            // (slices ts-ascending); rows after the body form the
+            // linearly scanned tail (see `TailScan`).
             let pi: Option<Arc<crate::attributes::PartedIndex>> = if !sorted_whole {
                 match key_col_name.as_ref() {
                     Some(col) => match part.parted_index(col) {
-                        Ok(Some(pi)) if pi.body_rows() == rows => Some(pi),
+                        Ok(Some(pi)) if pi.body_rows() <= rows => Some(pi),
                         Ok(_) => None,
                         Err(e) => return Some(Err(e)),
                     },
@@ -1040,10 +1106,40 @@ fn try_asof_direct(
             } else {
                 None
             };
-            if !sorted_whole && pi.is_none() {
+            let tail: Option<TailScan> = match (&pi, key_col_name.as_ref()) {
+                (Some(pi), Some(col)) if pi.body_rows() < rows => match part.symbol_column(col) {
+                    Ok(syms) if syms.len() >= rows => Some(TailScan {
+                        range: pi.body_rows()..rows,
+                        syms: syms[pi.body_rows()..rows].to_vec(),
+                    }),
+                    Ok(_) => None,
+                    Err(e) => return Some(Err(e)),
+                },
+                // Never-sealed partition of a table clustered by the
+                // ASOF key: whole-partition linear scan as the tail,
+                // under a left×rows work cap. Unclustered tables keep
+                // declining (their materialising fallback is the
+                // designed path, covered by fastpath_differential).
+                (None, Some(col))
+                    if !sorted_whole
+                        && handle.cluster_col_idx() == key_right_idx
+                        && (left_rel.len as u64).saturating_mul(rows as u64) <= 5_000_000 =>
+                {
+                    match part.symbol_column(col) {
+                        Ok(syms) if syms.len() >= rows => Some(TailScan {
+                            range: 0..rows,
+                            syms: syms[..rows].to_vec(),
+                        }),
+                        Ok(_) => None,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                _ => None,
+            };
+            if !sorted_whole && pi.is_none() && tail.is_none() {
                 return None;
             }
-            let gi = if pi.is_some() {
+            let gi = if pi.is_some() || tail.is_some() {
                 None
             } else {
                 match key_col_name.as_ref() {
@@ -1066,6 +1162,7 @@ fn try_asof_direct(
                 pi,
                 whole_sorted: sorted_whole,
                 rows,
+                tail,
             });
         }
     }
@@ -1128,7 +1225,7 @@ fn try_asof_direct(
         && !parts.is_empty()
         && parts
             .iter()
-            .all(|p| p.rows == 0 || p.pi.is_some() || p.gi.is_some())
+            .all(|p| p.rows == 0 || ((p.pi.is_some() || p.gi.is_some()) && p.tail.is_none()))
         && {
             // Per-symbol monotonicity plus a density gate: a gallop
             // cursor examines every right row it consumes, while
@@ -1284,36 +1381,42 @@ fn try_asof_direct(
                                     }
                                 }
                             }
-                            let cand_pos: Option<usize> = if key_right_idx.is_some() {
-                                let Some(sym) = left_syms[i] else {
-                                    continue;
-                                };
-                                let seq: Option<AsofSeq<'_>> = match &part.pi {
-                                    Some(pi) => Some(AsofSeq::Range(pi.slice(sym))),
-                                    None => part
-                                        .gi
-                                        .as_ref()
-                                        .map(|gi| AsofSeq::Positions(gi.positions(sym))),
-                                };
-                                let Some(seq) = seq else { continue };
-                                if seq.len() == 0 {
-                                    continue;
-                                }
-                                // Parted range skip (Phase 7c): slice is
-                                // ts-ascending; first ts past the bound
-                                // means no candidate in this partition.
-                                if let AsofSeq::Range(r) = &seq {
-                                    if let Some(&f) = part.ts.as_slice().get(r.start) {
-                                        let none_here =
-                                            if effective_strict { f >= lt } else { f > lt };
-                                        if none_here {
-                                            continue;
+                            let mut cand_pos: Option<usize> = None;
+                            let mut left_sym: Option<u32> = None;
+                            if key_right_idx.is_some() {
+                                if let Some(sym) = left_syms[i] {
+                                    left_sym = Some(sym);
+                                    let seq: Option<AsofSeq<'_>> = match &part.pi {
+                                        Some(pi) => Some(AsofSeq::Range(pi.slice(sym))),
+                                        None => part
+                                            .gi
+                                            .as_ref()
+                                            .map(|gi| AsofSeq::Positions(gi.positions(sym))),
+                                    };
+                                    if let Some(seq) = seq {
+                                        if seq.len() > 0 {
+                                            // Parted range skip (Phase 7c):
+                                            // slice is ts-ascending; first
+                                            // ts past the bound means no
+                                            // body candidate here (the tail
+                                            // below may still qualify).
+                                            let skip = matches!(&seq, AsofSeq::Range(r)
+                                            if part.ts.as_slice().get(r.start).is_some_and(|&f| {
+                                                if effective_strict { f >= lt } else { f > lt }
+                                            }));
+                                            if !skip {
+                                                examined +=
+                                                    u64::from((seq.len() as u64).ilog2()) + 1;
+                                                let ub = seq.upper_bound(
+                                                    part.ts.as_slice(),
+                                                    lt,
+                                                    effective_strict,
+                                                );
+                                                cand_pos = ub.checked_sub(1).map(|k| seq.pos_at(k));
+                                            }
                                         }
                                     }
                                 }
-                                examined += u64::from((seq.len() as u64).ilog2()) + 1;
-                                let ub = seq.upper_bound(part.ts.as_slice(), lt, effective_strict);
-                                ub.checked_sub(1).map(|k| seq.pos_at(k))
                             } else {
                                 examined += u64::from((part.rows as u64).ilog2()) + 1;
                                 let ub = if effective_strict {
@@ -1321,13 +1424,36 @@ fn try_asof_direct(
                                 } else {
                                     part.ts.as_slice().partition_point(|&t| t <= lt)
                                 };
-                                ub.checked_sub(1)
-                            };
-                            let Some(pos) = cand_pos else { continue };
-                            let t = part.ts.as_slice().get(pos).copied().unwrap_or(i64::MIN);
-                            if t == i64::MIN {
-                                continue;
+                                cand_pos = ub.checked_sub(1);
                             }
+                            // Merge the tail candidate: best by
+                            // (ts, storage position) across body+tail.
+                            let mut best: Option<(i64, usize)> = cand_pos
+                                .map(|pos| {
+                                    (
+                                        part.ts.as_slice().get(pos).copied().unwrap_or(i64::MIN),
+                                        pos,
+                                    )
+                                })
+                                .filter(|(t, _)| *t != i64::MIN);
+                            if let (Some(sym), Some(tail)) = (left_sym, &part.tail) {
+                                examined += tail.range.len() as u64;
+                                for pos in tail.range.clone() {
+                                    if tail.syms[pos - tail.range.start] != sym {
+                                        continue;
+                                    }
+                                    let t =
+                                        part.ts.as_slice().get(pos).copied().unwrap_or(i64::MIN);
+                                    if t == i64::MIN {
+                                        continue;
+                                    }
+                                    let in_bound = if effective_strict { t < lt } else { t <= lt };
+                                    if in_bound && best.is_none_or(|(bt, bp)| (t, pos) > (bt, bp)) {
+                                        best = Some((t, pos));
+                                    }
+                                }
+                            }
+                            let Some((t, pos)) = best else { continue };
                             if let Some(tol) = tolerance_ns {
                                 if lt - t > tol {
                                     found = None;

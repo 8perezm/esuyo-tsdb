@@ -2074,6 +2074,16 @@ pub(super) fn materialize_table(
     dict: &Arc<SymSnapshot>,
     now_ns: i64,
     stats: &mut ExecStats,
+    // #436 residual: `(desc, k)` when the caller (ASOF left side) only
+    // needs the first `k` rows by the designated-ts column. Each
+    // partition/slice selection is trimmed to its own top-`k` by ts
+    // (boundary ties extended) before any row is gathered, so the
+    // materialised relation is a superset of the global top-`k` with
+    // size independent of the table. Applied only with no pushed
+    // predicates (a predicate could keep rows past the per-partition
+    // prefix); tombstone-intersecting trims widen back to the full
+    // range, exactly as in `execute_select`.
+    topk_trim: Option<(bool, usize)>,
 ) -> Result<Relation> {
     let dict_ref: &SymSnapshot = dict.as_ref();
     let handle = engine.lookup_table(name)?;
@@ -2175,6 +2185,33 @@ pub(super) fn materialize_table(
             )
         })
         .collect();
+    if let Some((desc, k)) = topk_trim {
+        if preds.is_empty() {
+            if let Some(ti) = handle.designated_ts_index() {
+                for ((sel, _mask), (source, date)) in sel_pairs
+                    .iter_mut()
+                    .zip(sources.iter().zip(src_dates.iter()))
+                {
+                    let taken = std::mem::replace(sel, SourceSelection::Range(0..0));
+                    let trimmed = trim_selection_topk(
+                        &handle,
+                        *date,
+                        &schema,
+                        source,
+                        taken,
+                        Some(ti),
+                        desc,
+                        k,
+                    );
+                    *sel = if selection_intersects_deleted(source, &trimmed) {
+                        SourceSelection::Range(0..source.row_count())
+                    } else {
+                        trimmed
+                    };
+                }
+            }
+        }
+    }
     // Read-your-own-writes overlay: staged rows as full-range Mem
     // sources with no predicate enforced by selection (predicates
     // re-evaluate per row below, exactly as for unselected tails).
@@ -2460,7 +2497,7 @@ pub(super) fn execute_source(
 ) -> Result<Relation> {
     match source {
         SourcePlan::Table { name, sample, .. } => {
-            let rel = materialize_table(engine, name, needed, preds, dict, now_ns, stats)?;
+            let rel = materialize_table(engine, name, needed, preds, dict, now_ns, stats, None)?;
             match sample {
                 None => Ok(rel),
                 Some(s) => {
