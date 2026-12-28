@@ -1037,18 +1037,23 @@ impl crate::Engine {
                 ));
             }
             // Safety ceiling: a non-superuser may not raise/disable
-            // the operator per-statement memory budget through
-            // ALTER ROLE ... SET either (PostgreSQL SUSET rule,
-            // 42501), even though the SET form is stored nowhere
-            // today. RESET (restore the default) stays allowed.
+            // either operator memory budget (query or result —
+            // round 2 F3: they must match) through ALTER ROLE ...
+            // SET either (PostgreSQL SUSET rule, 42501). The token
+            // scan covers multi-SET forms too. RESET (restore the
+            // default) stays allowed.
             if cur.peek_word() == Some("set") && !ident.superuser {
                 let rest = &cur.toks[cur.pos..];
                 for (i, tok) in rest.iter().enumerate() {
-                    let is_name = matches!(tok, Tok::Word(w) | Tok::Ident(w)
-                        if w.eq_ignore_ascii_case("esuyo_query_memory_limit"));
-                    if !is_name {
-                        continue;
-                    }
+                    let lname = match tok {
+                        Tok::Word(w) | Tok::Ident(w) => w.to_ascii_lowercase(),
+                        _ => continue,
+                    };
+                    let operator = match lname.as_str() {
+                        "esuyo_query_memory_limit" => self.options.query_memory_limit_bytes,
+                        "esuyo_result_memory_limit" => self.options.result_memory_limit_bytes,
+                        _ => continue,
+                    };
                     let mut j = i + 1;
                     match rest.get(j) {
                         Some(Tok::Sym('=')) => j += 1,
@@ -1060,7 +1065,6 @@ impl crate::Engine {
                         Some(Tok::Word(w)) => Some(w.clone()),
                         _ => None,
                     };
-                    let operator = self.options.query_memory_limit_bytes;
                     let raises = operator > 0
                         && value.as_deref().is_some_and(|v| {
                             !v.eq_ignore_ascii_case("default")
@@ -1071,9 +1075,9 @@ impl crate::Engine {
                                 }
                         });
                     if raises {
-                        return Err(permission_denied(
-                            "permission denied to set parameter \"esuyo_query_memory_limit\"",
-                        ));
+                        return Err(permission_denied(format!(
+                            "permission denied to set parameter \"{lname}\""
+                        )));
                     }
                 }
             }
@@ -1106,14 +1110,30 @@ impl crate::Engine {
                     pos: cur.pos,
                 };
                 probe.eat_word(if is_set { "set" } else { "reset" });
+                // Round 2: a second SET/RESET clause after a stored
+                // GUC pair is a PostgreSQL syntax error (42601,
+                // oracle-measured), never an accepted no-op — the
+                // non-superuser ceiling scan above has already
+                // refused any raising multi-SET with 42501.
+                let mut multi_clause: Option<String> = None;
                 // action: (guc names to touch, Some(value)=set / None=remove)
                 let action: Option<(Vec<&'static str>, Option<String>)> = (|| {
                     let gname = probe.ident()?.to_ascii_lowercase();
                     if !is_set && gname == "all" {
+                        if !probe.at_end()
+                            && matches!(probe.peek_word(), Some("set") | Some("reset"))
+                        {
+                            multi_clause = probe.peek_word().map(|w| w.to_string());
+                        }
                         return probe.at_end().then_some((stored_gucs.clone(), None));
                     }
                     let guc = stored_gucs.iter().find(|g| **g == gname)?;
                     if !is_set {
+                        if !probe.at_end()
+                            && matches!(probe.peek_word(), Some("set") | Some("reset"))
+                        {
+                            multi_clause = probe.peek_word().map(|w| w.to_string());
+                        }
                         return probe.at_end().then_some((vec![guc], None));
                     }
                     probe.eat_word("to");
@@ -1122,6 +1142,10 @@ impl crate::Engine {
                         Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => w,
                         Tok::Sym(_) => return None,
                     };
+                    if !probe.at_end() && matches!(probe.peek_word(), Some("set") | Some("reset")) {
+                        multi_clause = probe.peek_word().map(str::to_string);
+                        return None;
+                    }
                     if !probe.at_end() || value.is_empty() || value.contains(['\t', '\n', '\r']) {
                         return None;
                     }
@@ -1131,6 +1155,12 @@ impl crate::Engine {
                         Some((vec![guc], Some(value)))
                     }
                 })();
+                if let Some(clause) = multi_clause {
+                    return Err(parse_error(format!(
+                        "syntax error at or near \"{}\"",
+                        clause.to_uppercase()
+                    )));
+                }
                 if let Some((gucs, value)) = action {
                     if self.role_def(&name).is_some() || name == ident.bootstrap_user {
                         // #345: ALTER ROLE shares the canonical

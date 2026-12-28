@@ -513,6 +513,29 @@ where
                         inner.engine.session_guc_set(sid, name, value, false);
                     }
                 }
+                // Round 2: SET <limit> TO DEFAULT restores the
+                // login owner's role value (PG boot value), through
+                // the one resolver — params were just cleared above.
+                let defaulted: Vec<&str> = report_pairs
+                    .iter()
+                    .filter(|(n, v)| {
+                        v.eq_ignore_ascii_case("DEFAULT")
+                            && crate::sql::session_guc::ROLE_LIMIT_GUCS.contains(&n.as_str())
+                    })
+                    .map(|(n, _)| {
+                        crate::sql::session_guc::ROLE_LIMIT_GUCS
+                            .iter()
+                            .find(|g| **g == n.as_str())
+                            .copied()
+                            .unwrap_or("")
+                    })
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                if !defaulted.is_empty() {
+                    let owner = inner.engine.identity_for_session(sid).login_user;
+                    let mut guard = lock_session(&session);
+                    resolve_role_limits(&mut guard.params, &inner.engine, sid, &owner, &defaulted);
+                }
             }
             feed_reported_params(client, &report_pairs).await;
             return Response::Execution(Tag::new("SET"));
@@ -628,6 +651,8 @@ where
                     "parameter \"is_superuser\" cannot be changed".to_string(),
                 )));
             }
+            let sid0 = lock_session(&session).seq_session_id;
+            let owner = inner.engine.identity_for_session(sid0).login_user;
             let mut guard = lock_session(&session);
             let sid = guard.seq_session_id;
             match &name {
@@ -638,6 +663,21 @@ where
             }
             // Mirror into the session GUC store (#176).
             inner.engine.session_guc_reset(sid, name.as_deref());
+            // Round 2: RESET (one limit, or ALL) restores the login
+            // owner's stored role value through the one resolver —
+            // PostgreSQL boot-value semantics, not the server
+            // default (review F2).
+            let names: Vec<&'static str> = match &name {
+                None => crate::sql::session_guc::ROLE_LIMIT_GUCS.to_vec(),
+                Some(n) => crate::sql::session_guc::ROLE_LIMIT_GUCS
+                    .iter()
+                    .copied()
+                    .filter(|g| *g == n.as_str())
+                    .collect(),
+            };
+            if !names.is_empty() {
+                resolve_role_limits(&mut guard.params, &inner.engine, sid, &owner, &names);
+            }
             return Response::Execution(Tag::new("RESET"));
         }
         SessionCmd::Show(name) => {
@@ -1027,6 +1067,21 @@ where
             // — current_user, session_user and, via the invalidated
             // cache, effective privileges and the superuser flag.
             inner.engine.reset_session_identity_to_login(sid);
+            // Round 2: DISCARD ALL re-resolves the (restored) login
+            // owner's role limits into params through the one
+            // resolver (the store side happens inside
+            // `reset_session_identity_to_login`).
+            {
+                let owner = inner.engine.identity_for_session(sid).login_user;
+                let mut guard = lock_session(&session);
+                resolve_role_limits(
+                    &mut guard.params,
+                    &inner.engine,
+                    sid,
+                    &owner,
+                    &crate::sql::session_guc::ROLE_LIMIT_GUCS,
+                );
+            }
             // Sequence component (#167): currval/lastval of this
             // session become undefined again, as in PostgreSQL.
             inner.engine.sequences().clear_session_state(sid);
@@ -1382,7 +1437,7 @@ where
             // DML command tags (`INSERT 0 n` / `DELETE n`) instead of
             // SELECT's. Both the simple and extended protocol reach this
             // arm through `handle_sql_inner`.
-            let digits = resolve_timestamp_precision(&session);
+            let digits = resolve_timestamp_precision(inner, &session);
             let _style_guard = enter_session_interval_style(&session);
             let Some(tag) = returning_command_tag(sql) else {
                 return query_response(

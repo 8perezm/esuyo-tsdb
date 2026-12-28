@@ -2961,6 +2961,17 @@ impl ReplState {
             Err(p) => p.into_inner(),
         }
     }
+    /// Non-blocking snapshot-gate read (#248 round 2): `None` while
+    /// a snapshot holds the gate. The drop-trash reaper polls this
+    /// so its sweep waits behind a snapshot without becoming
+    /// uninterruptible at Database/engine shutdown.
+    pub fn try_snapshot_gate_read(&self) -> Option<std::sync::RwLockReadGuard<'_, ()>> {
+        match self.snapshot_gate.try_read() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
     pub fn snapshot_gate_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
         match self.snapshot_gate.write() {
             Ok(g) => g,

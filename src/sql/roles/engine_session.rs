@@ -79,6 +79,27 @@ impl crate::Engine {
             .and_then(|r| r.gucs.get(name).cloned())
     }
 
+    /// The ONE store-side resolution path for per-role limits
+    /// (#513 round 2): for each name, the session store value
+    /// becomes `user`'s stored ALTER ROLE value, or is cleared
+    /// (server default) when the role stores none. Called at
+    /// session registration (login), on a FLOOR authorization
+    /// rebase (the gateway's login equivalent), on DISCARD ALL
+    /// identity reset, and after embedded RESET of a limit.
+    /// The wire layer mirrors the same resolution into session
+    /// params via `resolve_role_limits` (pg/session.rs). Plain
+    /// SET ROLE / SET SESSION AUTHORIZATION deliberately do NOT
+    /// call this: PostgreSQL keeps the login boot values across
+    /// authorization switches (oracle-measured round 2).
+    pub(crate) fn resolve_role_limits_store(&self, sid: u64, user: &str, names: &[&str]) {
+        for &guc in names {
+            self.session_guc_reset(sid, Some(guc));
+            if let Some(v) = self.role_guc_get(user, guc) {
+                self.session_guc_set(sid, guc, &v, false);
+            }
+        }
+    }
+
     /// Shared snapshot of the role catalog (O(1); the per-statement
     /// identity path). Mutations install a fresh Arc, so snapshots
     /// are immutable.
@@ -851,18 +872,10 @@ impl crate::Engine {
         // the single liveness point for wire logins (#195);
         // `clear_role_session` unpins by removing the state.
         self.session_guc_register(sid);
-        // #513: per-role esuyo limits/precision seed the session
-        // GUC store at registration (the wire login path then also
-        // seeds params, with startup-packet precedence).
-        for guc in [
-            "esuyo_query_memory_limit",
-            "esuyo_result_memory_limit",
-            "esuyo_timestamp_precision",
-        ] {
-            if let Some(v) = self.role_guc_get(user, guc) {
-                self.session_guc_set(sid, guc, &v, false);
-            }
-        }
+        // #513 round 2: per-role limits resolve into the store at
+        // registration through the one resolver (the wire login
+        // path then also seeds params, with startup precedence).
+        self.resolve_role_limits_store(sid, user, &crate::sql::session_guc::ROLE_LIMIT_GUCS);
         let sup = self.catalog_is_superuser(user);
         let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
         sessions.insert(
@@ -944,6 +957,13 @@ impl crate::Engine {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&sid);
+        drop(sessions);
+        // Round 2 (#513 review F1): FLOOR is the gateway's login
+        // rebase — the target becomes the login user, so role
+        // limits resolve for it through the one resolver. (Plain
+        // SET SESSION AUTHORIZATION below deliberately does not:
+        // PG keeps login boot values across switches.)
+        self.resolve_role_limits_store(sid, target, &crate::sql::session_guc::ROLE_LIMIT_GUCS);
     }
 
     pub fn set_session_authorization(&self, sid: u64, target: &str, login_fallback: &str) {
@@ -1053,15 +1073,24 @@ impl crate::Engine {
         // (#176 store); callers are the wire DISCARD ALL arm and the
         // embedded `stmt_discard`.
         self.session_guc_discard(sid);
-        let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(s) = sessions.get_mut(&sid) {
-            s.session_user = s.login_user.clone();
-            s.current_user = s.login_user.clone();
-            s.cached_version = u64::MAX;
-            Self::restore_login_guc(s);
-            s.tx_role_snapshot = None;
-            s.local_role_saved = None;
-            s.savepoint_role_snapshots.clear();
+        let login_user = {
+            let mut sessions = self.role_sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let login_user = sessions.get(&sid).map(|s| s.login_user.clone());
+            if let Some(s) = sessions.get_mut(&sid) {
+                s.session_user = s.login_user.clone();
+                s.current_user = s.login_user.clone();
+                s.cached_version = u64::MAX;
+                Self::restore_login_guc(s);
+                s.tx_role_snapshot = None;
+                s.local_role_saved = None;
+                s.savepoint_role_snapshots.clear();
+            }
+            login_user
+        };
+        // Round 2: DISCARD ALL re-resolves the login user's role
+        // limits (PG: RESET ALL component restores boot values).
+        if let Some(user) = login_user {
+            self.resolve_role_limits_store(sid, &user, &crate::sql::session_guc::ROLE_LIMIT_GUCS);
         }
     }
 

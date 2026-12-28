@@ -893,7 +893,7 @@ where
         crate::ops::StatementKind::Select,
         started,
     );
-    let digits = resolve_timestamp_precision(session);
+    let digits = resolve_timestamp_precision(inner, session);
     let stream = select_out::start_select_stream(
         scanner,
         fields,
