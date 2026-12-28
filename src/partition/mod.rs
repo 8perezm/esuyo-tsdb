@@ -239,12 +239,14 @@ pub(crate) use self::overlay::rename_staged_updated_patch_file;
 pub(crate) use self::overlay::stage_deleted_bitmap;
 pub(crate) use self::overlay::stage_deleted_bitmap_replicated;
 pub(crate) use self::overlay::stage_updated_patch_file;
+pub(crate) use self::overlay::stage_updated_patch_file_replicated;
 use self::overlay::updated_corrupt;
 pub(crate) use self::overlay::updated_patch_file_name;
 pub(crate) use self::overlay::updated_patch_staging_name;
 pub use self::overlay::validate_deleted_pointer;
 pub(crate) use self::overlay::validate_updated_patches_against_schema;
 pub use self::overlay::validate_updated_pointer;
+pub(crate) use self::overlay::wal_present_at;
 #[cfg(test)]
 pub(crate) use self::overlay::write_deleted_bitmap;
 #[cfg(test)]

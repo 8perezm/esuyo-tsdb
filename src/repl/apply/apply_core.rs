@@ -782,10 +782,24 @@ impl crate::Engine {
         // marker between `synced_seq` and applied must read as
         // settled so replay skips its publish. The data floor
         // itself is unchanged.
-        let applied_floor = state.applied_seq().min(wal.last_seq());
+        let mut applied_floor = state.applied_seq().min(wal.last_seq());
         let scan_floor = floor.max(applied_floor);
         let mut open: std::collections::HashMap<u64, String> = Default::default();
         let mut settled: std::collections::HashSet<u64> = Default::default();
+        // #509 B-shape repair: live pointers whose payload rename
+        // was lost (recovery deferred them to WAL replay) but whose
+        // producing record sits at/below the persisted applied
+        // floor would never be re-applied by replay. Detect them
+        // before the scan; the scan below already decodes every
+        // retained record up to `scan_floor`, so noting the lowest
+        // producing seq costs no extra WAL reads. After the scan
+        // the applied floor is lowered to just below that seq
+        // (seal-floor precedent): replay then re-applies the record
+        // — positional/tx duplicates skip on payload presence —
+        // and the payload-aware duplicate checks in the commit
+        // applies rebuild exactly the missing payloads.
+        let (need_del, need_upd) = self.missing_overlay_payload_txids();
+        let mut repair_floor: Option<u64> = None;
         // Batched span reads (see `replay_wal`): one WAL lock hold
         // per segment run instead of a file open per record.
         let mut seq = wal.first_seq().max(1);
@@ -820,6 +834,21 @@ impl crate::Engine {
                             open.remove(txid);
                             settled.insert(*txid);
                         }
+                        RecordKind::DeleteCommit { txid, .. } if need_del.contains(txid) => {
+                            repair_floor =
+                                Some(repair_floor.map_or(record.seq, |f: u64| f.min(record.seq)));
+                        }
+                        RecordKind::UpdateCommit { txid, .. } if need_upd.contains(txid) => {
+                            repair_floor =
+                                Some(repair_floor.map_or(record.seq, |f: u64| f.min(record.seq)));
+                        }
+                        RecordKind::TxDmlCommit(commit)
+                            if need_del.contains(&commit.txid)
+                                || need_upd.contains(&commit.txid) =>
+                        {
+                            repair_floor =
+                                Some(repair_floor.map_or(record.seq, |f: u64| f.min(record.seq)));
+                        }
                         other => {
                             let Some(name) = removed_table_name(other) else {
                                 continue;
@@ -839,12 +868,83 @@ impl crate::Engine {
                 seq += 1;
             }
         }
+        if let Some(min_seq) = repair_floor {
+            let lowered = min_seq.saturating_sub(1);
+            if lowered < applied_floor {
+                eprintln!(
+                    "[repl] #509: overlay payload missing under live pointer(s) with \
+                     producing record at seq {min_seq}; lowering applied replay floor \
+                     {applied_floor} -> {lowered} so replay rebuilds the payload from \
+                     the retained WAL record"
+                );
+                applied_floor = lowered;
+            }
+        }
         let seal_floor = state.seal_replay_floor().min(floor);
         state.set_replay_scope(floor, seal_floor, applied_floor, settled);
         // #397 Step 2a remainder: derive the manifest floor for
         // `applied_state`/retention at the same startup point.
         self.refresh_certified_floor();
         Ok(())
+    }
+
+    /// #509: txids of live deleted/update pointers whose payload file
+    /// is missing (the payload rename was lost while the pointer
+    /// rename survived power loss; staging likewise gone, else
+    /// partition recovery already renamed it). Walks the hot root
+    /// and every registered tier root once at boot; with no such
+    /// pointer the sets are empty and the caller changes nothing.
+    /// Pointers recovery already judged inert are GC'd before this
+    /// runs; a stray inert match here would only lower the replay
+    /// floor unnecessarily (idempotent re-apply), never corrupt.
+    pub(crate) fn missing_overlay_payload_txids(
+        &self,
+    ) -> (
+        std::collections::HashSet<u64>,
+        std::collections::HashSet<u64>,
+    ) {
+        let mut need_del: std::collections::HashSet<u64> = Default::default();
+        let mut need_upd: std::collections::HashSet<u64> = Default::default();
+        let Some(state) = self.replication() else {
+            return (need_del, need_upd);
+        };
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(r) = self.root() {
+            roots.push(r.to_path_buf());
+        }
+        roots.extend(state.sync_roots_list());
+        roots.sort();
+        roots.dedup();
+        for root in roots {
+            let Ok(date_dirs) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for date_entry in date_dirs.flatten() {
+                if !date_entry.path().is_dir() {
+                    continue;
+                }
+                let Ok(table_dirs) = std::fs::read_dir(date_entry.path()) else {
+                    continue;
+                };
+                for table_entry in table_dirs.flatten() {
+                    let part_root = table_entry.path();
+                    if !part_root.is_dir() || !part_root.join(".schema").is_file() {
+                        continue;
+                    }
+                    if let Ok(Some(p)) = crate::partition::DeletedPointer::read_from(&part_root) {
+                        if p.bitmap_len > 0 && !p.bitmap_path(&part_root).is_file() {
+                            need_del.insert(p.txid);
+                        }
+                    }
+                    if let Ok(Some(p)) = crate::partition::UpdatedPointer::read_from(&part_root) {
+                        if !p.patch_path(&part_root).is_file() {
+                            need_upd.insert(p.txid);
+                        }
+                    }
+                }
+            }
+        }
+        (need_del, need_upd)
     }
 
     /// True when the live tombstone/update overlay on this partition

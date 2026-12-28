@@ -773,6 +773,20 @@ fn write_manifest_idempotent(part_root: &Path, candidate: &PartitionManifest) ->
     }
 }
 
+/// #509: whether a WAL sits beside the data root holding
+/// `part_root` (`<root>/<date>/<table>`), i.e. whether WAL replay
+/// will run after recovery and can rebuild a missing overlay
+/// payload from the record that produced it. A missing payload
+/// under a byte-identical live pointer defers certification to
+/// that replay instead of refusing to boot; without a WAL there is
+/// nothing to rebuild from and the refusal stands.
+fn wal_beside_partition(part_root: &Path) -> bool {
+    part_root
+        .parent()
+        .and_then(|date_dir| date_dir.parent())
+        .is_some_and(crate::partition::wal_present_at)
+}
+
 /// Certify one partition (see the module docs for the protocol).
 /// Never panics on bad on-disk state: corruption is an `Err` in
 /// strict mode and a [`CertifyOutcome::Skipped`] in best-effort mode.
@@ -1006,6 +1020,25 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
                     // refuses exactly as before.
                     match fs::read(&overlay.pointer_path) {
                         Ok(now) if now == overlay.overlay.pointer_bytes => {
+                            // #509: power loss can keep the pointer
+                            // rename while losing the payload rename
+                            // (recovery defers the pointer to WAL
+                            // replay for exactly this state). At the
+                            // boot checkpoint the replay rebuild runs
+                            // around this certify, so defer: skip
+                            // this partition this round (its stamps
+                            // stay dirty and the next checkpoint
+                            // re-certifies the rebuilt payload)
+                            // instead of refusing to boot. Seed 8005
+                            // refused here. Without a WAL the refusal
+                            // below stands unchanged.
+                            if wal_beside_partition(req.part_root) {
+                                return Ok(CertifyOutcome::Skipped(
+                                    "overlay payload missing under live pointer; \
+                                     deferring certification to WAL replay repair (#509)"
+                                        .to_string(),
+                                ));
+                            }
                             return fail(format!(
                                 "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
                                 path.display(),
@@ -1738,6 +1771,22 @@ fn verify_partition_once(
                     // refuses exactly as before.
                     match fs::read(&overlay.pointer_path) {
                         Ok(now) if now == overlay.overlay.pointer_bytes => {
+                            // #509: missing payload under a live
+                            // pointer with a WAL beside the root
+                            // defers to WAL replay repair (twin of
+                            // the `certify_partition` deferral):
+                            // retry, and every caller treats the
+                            // exhausted retry as unverified (floor
+                            // does not advance) rather than bricking
+                            // the boot. Without a WAL, refuse.
+                            if wal_beside_partition(part_root) {
+                                return Err(VerifyFail::Retry(format!(
+                                    "{}: overlay payload {} missing under live pointer; \
+                                     deferring to WAL replay repair (#509)",
+                                    path.display(),
+                                    overlay.overlay.txid
+                                )));
+                            }
                             return Err(fatal(Error::CorruptColumnFile(format!(
                                 "{}: overlay payload {} unreadable: {e} — refusing to certify (#397 Step 1b)",
                                 path.display(),

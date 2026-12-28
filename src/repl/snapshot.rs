@@ -1979,6 +1979,24 @@ pub fn install_snapshot(
     let reopened = (|| -> Result<()> {
         state.set_term(manifest.term)?;
         let wal = Wal::open(state.wal_dir(), state.config().wal_config())?;
+        // #509: reset_to retires every WAL record up to the
+        // snapshot base — whatever retires a WAL range must first
+        // make the data tree durable. The installed tree's files
+        // were fsynced as received and its directories before the
+        // swap, but a whole-tree sync here (amortised: snapshot
+        // install is rare, never per-statement) also persists any
+        // payload/pointer rename inside the installed tree, so a
+        // power loss after the reset can never expose a live
+        // pointer whose overlay payload rename was lost with no
+        // WAL record left to rebuild it from. A sync failure aborts
+        // the reset and the closure's rollback path restores the
+        // old root.
+        super::apply::sync_filesystem(&root)?;
+        for tier_root in state.sync_roots_list() {
+            if tier_root != root {
+                super::apply::sync_filesystem(&tier_root)?;
+            }
+        }
         // #405 step 2: the reset is durable (BASE header), with the
         // base identity from the manifest (`base_leader` is `None`
         // only for manual-mode packages, where leader 0 is correct).
