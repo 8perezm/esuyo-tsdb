@@ -1514,7 +1514,12 @@ impl ReplState {
         // finalizing mid-pass defers its source deletion instead
         // of ENOENT-ing the reads into a refusal.
         let reg = self.tier_registry();
-        crate::manifest_writer::verify_recorded_prefixes(&roots, reg.as_ref()).map(|_| ())
+        crate::manifest_writer::verify_recorded_prefixes(
+            &roots,
+            reg.as_ref(),
+            self.wal_dir().is_dir(),
+        )
+        .map(|_| ())
     }
 
     /// The whole-tree verify-then-certify entry point for paths
@@ -1551,7 +1556,13 @@ impl ReplState {
     /// after the publish on any filesystem, mmap included.
     pub(crate) fn verify_and_mark_synced_to_focus(&self, upto: u64, focus: &Path) -> bool {
         let reg = self.tier_registry();
-        if crate::manifest_writer::verify_partition_prefixes(focus, reg.as_ref()).is_err() {
+        if crate::manifest_writer::verify_partition_prefixes(
+            focus,
+            reg.as_ref(),
+            self.wal_dir().is_dir(),
+        )
+        .is_err()
+        {
             return false;
         }
         self.sync_and_mark_after_verify(upto)

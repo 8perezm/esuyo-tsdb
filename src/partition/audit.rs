@@ -1845,18 +1845,22 @@ pub(crate) fn segment_rows_present(
     check().unwrap_or(false)
 }
 
-/// Whether a WAL sits beside this data root (`partition_root` is
-/// `<root>/<date>/<table>`/`). When it does, WAL replay runs after
-/// recovery and can complete the operation (DROP/DELETE) whose
-/// torn files make a pointer's `snapshot_end` exceed the recovered
-/// physical rows — e.g. a crash mid-`remove_dir_all` in DROP TABLE
-/// leaves `.deleted` behind after the column files are gone.
-/// Validation of such a pointer defers to replay (which re-applies
-/// the resolving record or fences loudly) instead of hard-refusing
-/// the boot before replay gets its chance (F7).
-pub(super) fn wal_present(partition_root: &Path) -> bool {
-    partition_root
-        .parent()
-        .and_then(|d| d.parent())
-        .is_some_and(|root| root.join("wal").is_dir())
-}
+// WAL-presence deferral rule (F7/#509), shared by pointer
+// recovery and handle seeding: it is the CALLER's job to decide
+// whether a WAL exists that replay will re-apply after recovery
+// (the replicated engine's real WAL dir under the HOT root) and
+// pass that verdict in as a plain `bool`. Never derive it from
+// the partition path: a tier-resident partition's root
+// (`<warm>/<date>/<table>`) has no `wal/` beside it — the WAL
+// lives under the hot root — so `<partition_root>/../../wal`
+// guessing silently reintroduced the #509 refusal on tiered
+// trees (review NO-GO, round 2). When a WAL is present, replay
+// runs after recovery and can complete the operation
+// (DROP/DELETE) whose torn files make a pointer's
+// `snapshot_end` exceed the recovered physical rows — e.g. a
+// crash mid-`remove_dir_all` in DROP TABLE leaves `.deleted`
+// behind after the column files are gone — or rebuild a missing
+// overlay payload from its record. Validation then defers to
+// replay (which re-applies the resolving record or fences
+// loudly) instead of hard-refusing the boot before replay gets
+// its chance.

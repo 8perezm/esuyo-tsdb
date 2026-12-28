@@ -582,6 +582,16 @@ impl crate::Engine {
         if seal_floor < applied {
             applied = seal_floor;
         }
+        // #509 B-shape: `load_replay_scope` may have lowered the
+        // applied replay floor below the persisted applied seq to
+        // rebuild a missing overlay payload from its retained WAL
+        // record (see `missing_overlay_payload_txids`). Start the
+        // loop there too; normally the floors are equal and this
+        // clamp is a no-op.
+        let applied_floor = state.applied_replay_floor();
+        if applied_floor < applied {
+            applied = applied_floor;
+        }
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
         // covers a lazily-persisted applied_seq (see

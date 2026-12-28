@@ -424,6 +424,12 @@ impl Engine {
             &root_buf,
             &options.tiers,
             options.replication.is_some(),
+            // #509 review: thread the REAL WAL location (the
+            // replication state's configured dir) into recovery;
+            // tier-resident partitions defer missing overlay
+            // payloads against this hot-root WAL, never a
+            // per-partition-path guess.
+            options.replication.as_ref().map(|s| s.wal_dir()),
         )?;
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
         // changes its layout on its own. The leader logs SealPartition

@@ -1887,10 +1887,10 @@ fn commit_delete_mem_replicated<F>(
     now_ns: i64,
     total_newly: u64,
     cancel: Option<&CancelToken>,
-    verify: F,
+    mut verify: F,
 ) -> Result<QueryResult>
 where
-    F: FnOnce() -> Result<()>,
+    F: FnMut() -> Result<()>,
 {
     let mem = handle
         .mem_table_arc()
@@ -2229,10 +2229,12 @@ fn commit_delete_chunked<F>(
     partitions: &[crate::repl::DeletePartitionCommit],
     mem_handle: Option<&Arc<TableHandle>>,
     cancel: Option<&CancelToken>,
-    recheck: F,
+    mut recheck: F,
 ) -> Result<()>
 where
-    F: FnOnce() -> Result<()>,
+    // FnMut (not FnOnce): the #520 marker loop re-runs the recheck
+    // after each gate-free settle iteration.
+    F: FnMut() -> Result<()>,
 {
     use crate::repl::RecordKind;
     let _frontend = DeleteFrontendGuard::new(engine, txid);
@@ -2265,6 +2267,26 @@ where
     let (ship_records, marker) =
         delete_ship_records(table, txid, schema_version, now_ns, partitions);
 
+    // #520: partitions whose layouts the marker fences. A layout job
+    // (seal/vacuum/compress) scheduled by an earlier log record
+    // flips its partition before this marker applies (apply waits
+    // the job out), so the marker may only log once no such job is
+    // in flight under the gate — the loop below drops the gate and
+    // settles gate-free instead of waiting under it (the #496 /
+    // explicit-tx shape). Without the fence a marker computed under
+    // the old layout logs behind the seal and fences every node at
+    // apply (`layout mismatch ... failed-stop`, #520) or poisons a
+    // standalone leader's apply state (#521).
+    let layout_table = engine
+        .lookup_table(table)
+        .map(|h| h.name().to_string())
+        .unwrap_or_else(|_| table.to_string());
+    let layout_dates: Vec<Date> = partitions.iter().map(|p| p.date).collect();
+    let layout_targets: Vec<(String, Date)> = partitions
+        .iter()
+        .map(|p| (layout_table.clone(), p.date))
+        .collect();
+
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         ship_delete_records_raft(&rt, txid, ship_records, cancel)?;
@@ -2282,26 +2304,45 @@ where
         // and honours cancellation, while the marker still logs
         // only against a settled layout. A settle error flows into
         // `marker_rx` so the shipped staging is aborted below.
-        let marker_rx = match wait_layout_settled_cancellable(engine, cancel) {
-            Err(e) => Err(e),
-            Ok(()) => {
-                let _gate = rt.lock_write_gate();
-                let _barrier =
-                    rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-                rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-                match recheck() {
-                    Ok(()) => match check_token(cancel) {
-                        Ok(()) => {
-                            delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
-                            let rx = rt.pipeline_submit(vec![marker])?;
-                            for (date, post) in post_shrink_seeds() {
-                                rt.pipeline_seed_entry(table, date, post);
+        let marker_rx = loop {
+            // Targeted gate-free settle first (seal/vacuum/compress
+            // jobs for exactly these partitions, re-gathered; no lock
+            // a publish needs is held across it), then the broad
+            // snapshot settle, then gate+barrier+recheck below.
+            if let Err(e) = settle_layout_partitions(engine, &layout_table, &layout_dates, cancel) {
+                break Err(e);
+            }
+            match wait_layout_settled_cancellable(engine, cancel) {
+                Err(e) => break Err(e),
+                Ok(()) => {
+                    let _gate = rt.lock_write_gate();
+                    let _barrier =
+                        rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+                    rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+                    match recheck() {
+                        Ok(()) => match check_token(cancel) {
+                            Ok(()) => {
+                                // #520 fence: a layout job scheduled by
+                                // an earlier record (applied through the
+                                // barrier above) but still in flight
+                                // would flip this partition's layout
+                                // before the marker applies. Drop the
+                                // gate and settle gate-free instead of
+                                // logging a stale-layout marker.
+                                if any_layout_inflight(engine, &layout_targets) {
+                                    continue;
+                                }
+                                delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+                                let rx = rt.pipeline_submit(vec![marker])?;
+                                for (date, post) in post_shrink_seeds() {
+                                    rt.pipeline_seed_entry(table, date, post);
+                                }
+                                break Ok(rx);
                             }
-                            Ok(rx)
-                        }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
+                            Err(e) => break Err(e),
+                        },
+                        Err(e) => break Err(e),
+                    }
                 }
             }
         };
@@ -2338,49 +2379,62 @@ where
     // itself is `append_no_wait`; the fsync wait + apply
     // (`pipeline_finish_insert`) run off-lock. A settle error
     // flows into `marker_record` so the shipped staging aborts.
-    let marker_record = match wait_layout_settled_cancellable(engine, cancel) {
-        Err(e) => Err(e),
-        Ok(()) => {
-            let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-            let _lock = lock_repl_write_cancellable(engine, cancel)?;
-            let precheck = (|| -> Result<()> {
-                recheck()?;
-                check_token(cancel)?;
-                delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
-                Ok(())
-            })();
-            match precheck {
-                Ok(()) => {
-                    state.pipeline_reserve_slot();
-                    let prev_last = wal.last_seq();
-                    match wal.append_no_wait(marker, state.term()) {
-                        Ok(record) => {
-                            state.pipeline_note_submitted(record.seq);
-                            for (date, post) in post_shrink_seeds() {
-                                state.pipeline_seed_entry(table, date, post);
-                            }
-                            Ok(Some(record))
+    let marker_record = loop {
+        // Targeted gate-free settle first (see the Raft arm), then
+        // the broad snapshot settle, then barrier+lock+recheck.
+        if let Err(e) = settle_layout_partitions(engine, &layout_table, &layout_dates, cancel) {
+            break Err(e);
+        }
+        match wait_layout_settled_cancellable(engine, cancel) {
+            Err(e) => break Err(e),
+            Ok(()) => {
+                let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+                let _lock = lock_repl_write_cancellable(engine, cancel)?;
+                let precheck = (|| -> Result<()> {
+                    recheck()?;
+                    check_token(cancel)?;
+                    delete_fault_checkpoint(DELETE_FAULT_BEFORE_LOG)?;
+                    Ok(())
+                })();
+                match precheck {
+                    Ok(()) => {
+                        // #520 fence (Raft twin above): never append a
+                        // stale-layout marker behind an in-flight
+                        // layout publish for a fenced partition.
+                        if any_layout_inflight(engine, &layout_targets) {
+                            continue;
                         }
-                        Err(e) => {
-                            if wal.last_seq() == prev_last {
-                                state.pipeline_rewind(&[]);
-                                Err(e)
-                            } else {
-                                state.poison_apply(format!(
-                                    "DELETE marker wal append failed ({e}) after indexing seq {}",
-                                    prev_last + 1
-                                ));
-                                state.pipeline_complete();
-                                Err(Error::OutcomeUnknown(format!(
-                                    "wal append failed ({e}); outcome unknown: marker seq {} \
+                        state.pipeline_reserve_slot();
+                        let prev_last = wal.last_seq();
+                        match wal.append_no_wait(marker, state.term()) {
+                            Ok(record) => {
+                                state.pipeline_note_submitted(record.seq);
+                                for (date, post) in post_shrink_seeds() {
+                                    state.pipeline_seed_entry(table, date, post);
+                                }
+                                break Ok(Some(record));
+                            }
+                            Err(e) => {
+                                if wal.last_seq() == prev_last {
+                                    state.pipeline_rewind(&[]);
+                                    break Err(e);
+                                } else {
+                                    state.poison_apply(format!(
+                                        "DELETE marker wal append failed ({e}) after indexing seq {}",
+                                        prev_last + 1
+                                    ));
+                                    state.pipeline_complete();
+                                    break Err(Error::OutcomeUnknown(format!(
+                                        "wal append failed ({e}); outcome unknown: marker seq {} \
                                  was indexed but not synced; node poisoned until restart",
-                                    prev_last + 1
-                                )))
+                                        prev_last + 1
+                                    )));
+                                }
                             }
                         }
                     }
+                    Err(e) => break Err(e),
                 }
-                Err(e) => Err(e),
             }
         }
     };

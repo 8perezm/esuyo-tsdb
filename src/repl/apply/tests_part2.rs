@@ -182,7 +182,11 @@ fn verify_holds_tier_pin_across_move_446() {
         part.is_dir(),
         "pinned tier source copy must survive until the pin drops (#446)"
     );
-    let verified = crate::manifest_writer::verify_partition_prefixes(&part, Some(&reg))
+    let verified = crate::manifest_writer::verify_partition_prefixes(
+        &part,
+        Some(&reg),
+        state.wal_dir().is_dir(),
+    )
         .expect("pinned tier copy must still verify by CRC");
     assert!(verified, "pinned tier copy is present and clean");
     drop(pin);

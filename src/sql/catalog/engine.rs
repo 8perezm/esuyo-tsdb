@@ -572,6 +572,17 @@ impl crate::Engine {
                                             if crate::partition::deleted_pointer_deferred(
                                                 partition.path(),
                                                 physical as u64,
+                                                // #509 review: the
+                                                // engine's real WAL
+                                                // location (hot root),
+                                                // never guessed from
+                                                // this partition's
+                                                // tier root.
+                                                self.replication()
+                                                    .map(|s| s.wal_dir().is_dir())
+                                                    .unwrap_or_else(|| {
+                                                        db.root().join("wal").is_dir()
+                                                    }),
                                             ) =>
                                         {
                                             crate::log_line!(

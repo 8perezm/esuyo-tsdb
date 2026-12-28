@@ -743,9 +743,13 @@ pub(super) fn source_ts_sorted(
 }
 
 /// Top-K eligibility (Phase 7a B4): `ORDER BY <designated ts>
-/// [ASC|DESC] LIMIT k` (no offset) whose WHERE conjuncts are all
-/// selection-exact (ts comparisons/between/in against constants, or
-/// symbol eq/in). Returns `(desc, k)`.
+/// [ASC|DESC] [, ...] LIMIT k` (no offset) whose WHERE conjuncts are
+/// all selection-exact (ts comparisons/between/in against constants,
+/// or symbol eq/in). Returns `(desc, k)` for the FIRST key. Later
+/// keys are irrelevant to the trim: per-partition candidates are the
+/// first `k` rows by ts with the boundary ts run extended whole, a
+/// superset of the global top-`k` under any tie-break cascade whose
+/// first key is ts. Returns `(desc, k)`.
 pub(super) fn topk_shape(plan: &SelectPlan, designated: Option<usize>) -> Option<(bool, usize)> {
     let ti = designated?;
     if plan.is_aggregate || plan.offset != 0 {
@@ -755,7 +759,7 @@ pub(super) fn topk_shape(plan: &SelectPlan, designated: Option<usize>) -> Option
     if limit == 0 || limit > 1_000_000 {
         return None;
     }
-    if plan.order_by.len() != 1 {
+    if plan.order_by.is_empty() {
         return None;
     }
     let item = &plan.order_by[0];
@@ -892,6 +896,61 @@ pub(super) fn topk_trim_ok(sel: &SourceSelection, plan: &SelectPlan, ti: usize) 
     }
 }
 
+/// Top-`k` positions by ts over an UNSORTED range: every position
+/// strictly better than the boundary value, plus the whole
+/// boundary-ts run (a superset of the segment's top-`k` under any
+/// ordering cascade whose first key is ts). `None` when the range
+/// holds a NULL ts (its placement could change the answer), when
+/// `k` covers the range, or when the candidate set is not smaller
+/// than the range. Only the ts column is read; no other column of a
+/// rejected row is ever gathered.
+fn topk_ts_positions(
+    ts: &[i64],
+    range: std::ops::Range<usize>,
+    desc: bool,
+    k: usize,
+) -> Option<Vec<u32>> {
+    if k == 0 || range.len() <= k {
+        return None;
+    }
+    let seg = ts.get(range.clone())?;
+    let threshold = if desc {
+        let mut h: std::collections::BinaryHeap<std::cmp::Reverse<i64>> =
+            std::collections::BinaryHeap::with_capacity(k + 1);
+        for &v in seg {
+            if v == crate::types::TIMESTAMP_NULL {
+                return None;
+            }
+            h.push(std::cmp::Reverse(v));
+            if h.len() > k {
+                h.pop();
+            }
+        }
+        h.peek().map(|r| r.0)?
+    } else {
+        let mut h: std::collections::BinaryHeap<i64> =
+            std::collections::BinaryHeap::with_capacity(k + 1);
+        for &v in seg {
+            if v == crate::types::TIMESTAMP_NULL {
+                return None;
+            }
+            h.push(v);
+            if h.len() > k {
+                h.pop();
+            }
+        }
+        *h.peek()?
+    };
+    let mut out = Vec::new();
+    for (i, &v) in seg.iter().enumerate() {
+        let keep = if desc { v >= threshold } else { v <= threshold };
+        if keep {
+            out.push((range.start + i) as u32);
+        }
+    }
+    (out.len() < range.len()).then_some(out)
+}
+
 /// Trim one selection to a per-segment top-k candidate set for
 /// `ORDER BY ts [DESC] LIMIT k` (B4). Segments are ts-sorted storage
 /// spans (sorted partitions, parted slices); per-segment top-k
@@ -955,9 +1014,34 @@ pub(super) fn trim_selection_topk(
                     ranges.push(ts_of(sl.clone()).unwrap_or(sl));
                 }
                 if range.end > body {
-                    ranges.push(body..range.end); // tail: whole (unsorted)
+                    // Unsorted tail: heap-select its top-k positions
+                    // by ts and merge with the trimmed body ranges
+                    // into one Positions selection (physical order),
+                    // instead of keeping the whole tail. NULL ts in
+                    // the tail declines to the whole-tail range.
+                    let tail = body..range.end;
+                    let tail_pos = source.column_slice(schema, ti).ok().and_then(|s| match s {
+                        ColumnSlice::Timestamp(ts) => topk_ts_positions(ts, tail.clone(), desc, k),
+                        _ => None,
+                    });
+                    if let Some(tail_pos) = tail_pos {
+                        let mut all: Vec<u32> = Vec::new();
+                        for r in &ranges {
+                            all.extend(r.clone().map(|p| p as u32));
+                        }
+                        all.extend(tail_pos);
+                        all.sort_unstable();
+                        return SourceSelection::Positions(all);
+                    }
+                    ranges.push(tail); // tail: whole (unsorted)
                 }
                 return SourceSelection::Ranges(ranges);
+            }
+            // Unsorted segment: heap-select top-k positions by ts.
+            if let Ok(ColumnSlice::Timestamp(ts)) = source.column_slice(schema, ti) {
+                if let Some(pos) = topk_ts_positions(ts, range.clone(), desc, k) {
+                    return SourceSelection::Positions(pos);
+                }
             }
             SourceSelection::Range(range)
         }
