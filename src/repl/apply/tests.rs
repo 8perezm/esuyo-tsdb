@@ -3053,6 +3053,83 @@ fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
         .expect("checkpoint completes");
 }
 
+/// #523 audit: the scoped synchronous checkpoint must never hold
+/// `seal_publish_guard` while waiting for the repl write lock.
+/// Snapshot capture takes the locks in the order repl-write ->
+/// seal-publish, so a checkpoint that takes seal-publish first and
+/// then blocks on the repl write lock inside `certify_partition`
+/// forms an AB-BA cycle with any concurrent capture. Apply-time
+/// checkpoints were safe only by accident (their callers already
+/// held the reentrant repl write lock); unlocked callers (tier
+/// MOVE's pre-move certification) deadlock. Choreography: this
+/// thread holds the repl write lock exactly as a capture does,
+/// a checkpoint runs unlocked on its own thread, and a publisher
+/// probe must acquire the seal-publish guard while the checkpoint
+/// is parked. Pre-fix the checkpoint holds the guard and the
+/// probe times out; post-fix the checkpoint waits for the repl
+/// lock before touching the guard and the probe succeeds at once.
+#[test]
+fn checkpoint_never_holds_seal_publish_while_waiting_for_repl_write_523() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = ReplState::new(
+        dir.path().to_path_buf(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "ckpt-seal-order-523".to_string(),
+            initial_role: Some(Role::Leader),
+            ack_mode: crate::AckMode::Local,
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAA', 1.5)")
+        .expect("seed");
+
+    // Hold the repl write lock exactly as snapshot capture does
+    // while it waits for the seal-publish guard.
+    let _repl = engine.repl_write_lock().lock();
+    let eng = Arc::clone(&engine);
+    let checkpoint = std::thread::spawn(move || eng.checkpoint_applied());
+    // Let the checkpoint reach its repl-write wait (the tree is
+    // tiny; the scoped walk is metadata-only).
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let (tx, rx) = mpsc::channel::<()>();
+    let publisher = std::thread::spawn(move || {
+        let _guard = crate::cluster::seal_publish_guard();
+        let _ = tx.send(());
+    });
+    let acquired = rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        acquired.is_ok(),
+        "seal_publish_guard must stay free while an unlocked checkpoint \
+         waits for the repl write lock (lock order repl-write -> \
+         seal-publish, #523)"
+    );
+    drop(_repl);
+    publisher.join().expect("publisher thread");
+    checkpoint
+        .join()
+        .expect("checkpoint thread")
+        .expect("checkpoint completes");
+}
+
 /// #483/#484 round 5: the worker-side certification predicates
 /// (the live successors of the deleted apply-time `publish_barrier`):
 /// `seal_rewrite_risk` must fire for a plain seal of an unsealed
