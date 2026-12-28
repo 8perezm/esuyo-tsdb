@@ -86,6 +86,7 @@ pub mod delete_sched;
 mod error;
 #[cfg(feature = "server")]
 pub mod gateway;
+pub mod logging;
 pub mod manifest;
 pub(crate) mod manifest_recovery;
 pub(crate) mod manifest_writer;

@@ -1341,7 +1341,7 @@ fn recover_partition_dir_inner(
         Some(cut) if cut.strict => {
             crate::manifest_recovery::verify_boot_cut_prefix(cut, &storage, schema)?;
             if torn_min_rows != cut.target_rows {
-                eprintln!(
+                crate::log_line!(
                     "[bootcut] {}: strict manifest (lsn={}, gen={:?}) cutting {} torn rows to certified {}",
                     path.display(),
                     cut.manifest.lsn,

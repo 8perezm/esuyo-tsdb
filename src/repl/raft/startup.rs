@@ -461,7 +461,7 @@ pub(super) fn seed_backup_log_base(
             m.vote = Some(v);
         }
     })?;
-    eprintln!(
+    crate::log_line!(
         "esuyo-server: raft: seeded log base at wal_seq {base_seq} (term {term} leader {hdr_leader}) \
          from restored backup WAL BASE header (bootstrap-from-backup: membership+vote \
          seeded); followers will converge via snapshot install"
@@ -506,7 +506,7 @@ pub(super) fn downgrade_resumed_leader_vote(
         return Ok(());
     }
     let term = vote.leader_id().term;
-    eprintln!(
+    crate::log_line!(
         "esuyo-server: raft: node {raft_id} held a committed self-vote at term {term}; \
          downgrading it to uncommitted so leadership is re-decided by election \
          (a torn WAL tail must never resume as leader with a short log)"
@@ -572,7 +572,7 @@ pub(super) fn reconcile_damaged_log_at_startup(
         // itself and no startup repair remains here.
         return Ok(());
     }
-    eprintln!(
+    crate::log_line!(
         "esuyo-server: raft: local log/state irreconcilable \
          (wal_first={first_wal} wal_last={wal_last} applied={applied_wal} \
          committed={committed_wal} coverage_wal={coverage_wal}); \
@@ -580,7 +580,7 @@ pub(super) fn reconcile_damaged_log_at_startup(
          leader heals it (snapshot/log catch-up)"
     );
     let kept = preserve_damaged_log(&state.wal_dir())?;
-    eprintln!(
+    crate::log_line!(
         "esuyo-server: raft: damaged log segments kept in {}",
         kept.display()
     );

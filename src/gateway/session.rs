@@ -545,7 +545,7 @@ fn parse_literal_set_config(sql: &str) -> Option<(String, String)> {
 impl Session {
     fn log(&self, msg: &str) {
         if self.cfg.log_routing {
-            eprintln!("[gateway] {msg}");
+            crate::log_line!("[gateway] {msg}");
         }
     }
 

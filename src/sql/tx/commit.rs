@@ -130,7 +130,7 @@ impl crate::Engine {
                 .filter(|p| !manifest_covered(p))
                 .cloned()
                 .collect();
-            eprintln!(
+            crate::log_line!(
                 "[bootcut] TxCommit tx {txid} seq {record_seq}: skipping {} \
                  manifest-covered piece(s)",
                 original_partitions.len() - filtered_partitions.len()
@@ -326,7 +326,7 @@ impl crate::Engine {
                 }
                 tx_fault_checkpoint(TX_FAULT_AFTER_COMMIT_VERIFY)?;
                 if timing {
-                    eprintln!(
+                    crate::log_line!(
                     "[commit-timing] tx {txid} verify+alloc-check {:?} ({} partitions, defer_sync={defer_live_sync})",
                     t_verify.elapsed(),
                     partitions.len()
@@ -555,7 +555,7 @@ impl crate::Engine {
                                                 part.row_count,
                                             ));
                                         if window_matches {
-                                            eprintln!(
+                                            crate::log_line!(
                                                 "[bootcut] TxCommit Segment tx {txid} partition {}: \
                                                  surplus visible={visible} verified against segment \
                                                  window [{start},{end}); skipping merge",
@@ -563,7 +563,7 @@ impl crate::Engine {
                                             );
                                             surplus_done = true;
                                         } else {
-                                            eprintln!(
+                                            crate::log_line!(
                                                 "[bootcut] TxCommit Segment tx {txid} partition {}: \
                                                  surplus visible={visible} NOT verified against \
                                                  segment window [{start},{end}); truncating to \
@@ -706,7 +706,7 @@ impl crate::Engine {
                 }
                 tx_fault_checkpoint(TX_FAULT_AFTER_PUBLISH_MOVES)?;
                 if timing {
-                    eprintln!(
+                    crate::log_line!(
                         "[commit-timing] tx {txid} byte-moves {:?} ({} touched)",
                         t_moves.elapsed(),
                         touched.len()

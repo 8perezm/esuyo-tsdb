@@ -236,7 +236,7 @@ impl Wal {
                     Err(e) => {
                         note_prealloc_failure();
                         if cfg!(any(test, debug_assertions)) {
-                            eprintln!("warning: WAL preallocation deferred: {e}");
+                            crate::log_line!("warning: WAL preallocation deferred: {e}");
                         }
                         false
                     }

@@ -683,7 +683,7 @@ impl crate::Engine {
         }
         let floor = crate::manifest_recovery::certified_global_floor(&lsns, state.applied_seq());
         state.set_certified_floor(floor);
-        eprintln!(
+        crate::log_line!(
             "[repl] derived certified_global_floor={floor} over {} certified partitions \
              (applied {}, synced {}; §5.2 step 6)",
             lsns.len(),

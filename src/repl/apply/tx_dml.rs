@@ -1724,7 +1724,7 @@ impl crate::Engine {
                             .map(|cur| (cur as u64) >= piece_end)
                             .unwrap_or(false);
                     if record_seq <= lsn && physically_present {
-                        eprintln!(
+                        crate::log_line!(
                             "[bootcut] skipping Append piece for {table:?} at {date} \
                              (seq {record_seq} <= manifest lsn {lsn}, certified rows {rows})"
                         );
@@ -1777,7 +1777,7 @@ impl crate::Engine {
             if replay || poison_skip {
                 let current = handle.physical_row_count_for_date(date)? as u64;
                 if replay || current >= start_row + n {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
                          {} columns vs schema v{} with {} columns (ALTER superseded it; \
                          {current} rows already on disk)",
@@ -1805,7 +1805,7 @@ impl crate::Engine {
                 if replay || poison_skip {
                     let current = handle.physical_row_count_for_date(date)? as u64;
                     if replay || current >= start_row + n {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] discarding Append to {table:?} at {date} start_row={start_row}: \
                              column {:?} type {:?} != schema {:?} (ALTER superseded it; \
                              {current} rows already on disk)",
@@ -1905,7 +1905,7 @@ impl crate::Engine {
                     // schema would corrupt column identity; F4 still
                     // governs v1 and partial-overlap torn tails.
                     if poison_skip && fully_overlapping && matches!(e, Error::CorruptLog(_)) {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] discarding superseded Append to {table:?} at {date} \
                              start_row={start_row}: fully overlapping replay record \
                              diverged from on-disk rows after ALTER ({e}); \
@@ -1939,7 +1939,7 @@ impl crate::Engine {
                     // to cut below the published watermark.
                     handle.truncate_partition_date_at_boot(date, start_row)?;
                     replay_verify_invalidate(&handle, date);
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] healed torn Append tail on {table:?} at {date} \
                          start_row={start_row} (record seq {record_seq}): truncated \
                          partition to the record start and re-landing from the WAL"

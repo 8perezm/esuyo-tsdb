@@ -360,7 +360,8 @@ the dictionary are appended in place and a raw copy can tear.
   Stop writes, seal/vacuum or add space before crossing that floor.
   `DELETE` does not reclaim space until `VACUUM` or `SEAL`; check
   logical size with `SELECT COUNT(*)`, not `du`.
-* **Watch:** `/health`, `/ready` and `/metrics` on the metrics port; in the logs,
+* **Watch:** `/health`, `/ready` and `/metrics` on the metrics port; in the logs
+  (each line starts with a UTC timestamp; search by the message text as before),
   any `runtime stalled`, `raft_failed`, `CorruptLog`, `checksum`/`MISMATCH`,
   `40001 write timed out`, `unsupported replication protocol`, or follower
   `applied_seq` falling behind (`esuyo_replication_lag_records`). The latency

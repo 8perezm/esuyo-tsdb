@@ -548,7 +548,7 @@ impl crate::Engine {
             }
         }
         if seeded > 0 {
-            eprintln!(
+            crate::log_line!(
                 "[repl] bootbound-495: seeded checkpoint stamps for {seeded} \
                  certified partitions ({} files) from durable evidence verified \
                  in-process; {unseeded} evidence-passing partition(s) left \
