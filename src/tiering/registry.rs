@@ -255,7 +255,7 @@ impl TierRegistry {
         }
         // Validate every non-hot root.
         let hot_canon = canonical_or_absolute(hot_root);
-        let mut seen_roots: HashMap<PathBuf, String> = HashMap::new();
+        let mut seen_roots: Vec<(PathBuf, String)> = Vec::new();
         let overlaps_hot =
             |c: &Path| c == hot_canon || is_within(c, &hot_canon) || is_within(&hot_canon, c);
         for (name, root) in tiers.iter().filter(|(n, _)| n.as_str() != HOT_TIER) {
@@ -267,12 +267,21 @@ impl TierRegistry {
                     hot_root.display()
                 )));
             }
-            if let Some(other) = seen_roots.insert(canon.clone(), name.clone()) {
+            // #514: tiers of one server must be disjoint trees, not
+            // merely unequal — a tier nested inside (or wrapping)
+            // another tier of the same server is the same one-owner
+            // violation one level down.
+            if let Some((other_canon, other)) = seen_roots
+                .iter()
+                .find(|(c, _)| c == &canon || is_within(&canon, c) || is_within(c, &canon))
+            {
                 return Err(tier_error(format!(
-                    "tiers {other:?} and {name:?} share root {}",
+                    "tiers {other:?} ({}) and {name:?} ({}) overlap (tiers must be disjoint trees)",
+                    other_canon.display(),
                     root.display()
                 )));
             }
+            seen_roots.push((canon.clone(), name.clone()));
             if !root.is_dir() {
                 if explicitly_configured.contains(name) {
                     if let Some(parent) = root.parent() {

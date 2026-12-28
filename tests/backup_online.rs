@@ -2301,6 +2301,103 @@ fn online_backups_under_delete_update_seal_drop_churn_succeed() {
     }
 }
 
+/// #523 deadlock regression: the snapshot capture held a catalog
+/// READ guard for the whole capture and then re-acquired the same
+/// std RwLock read guard on the same thread to walk the catalog.
+/// std RwLock is writer-preferring for new readers: with a DDL writer
+/// (CREATE/DROP/ALTER) queued for the catalog write lock between the
+/// two acquisitions, the second read parks forever — the thread
+/// waits for its own first read guard, itself waits for the queued
+/// writer, and every apply/publish behind the capture's other locks
+/// (repl write lock, pipeline barrier, seal-publish guard, snapshot
+/// gate) freezes with it (the mg509 whole-file hang: all threads in
+/// futex waits, no log progress).
+///
+/// Choreography: the fault hook parks the backup's capture thread
+/// after its first catalog read is held; a pg_catalog query on a
+/// second thread queues for the catalog write lock (its virtual-
+/// catalog refresh takes the write lock without the repl locks the
+/// capture holds, unlike DDL which parks on those first); the park
+/// is released and the backup must finish (and verify) well within
+/// the deadline — pre-fix it hangs at the second catalog read forever.
+#[cfg(feature = "fault-inject")]
+#[test]
+fn online_backup_with_catalog_writer_queued_during_capture_completes() {
+    use esuyo_tsdb::repl::snapshot::{
+        release_snapshot_pause, set_snapshot_pause_for_root, wait_snapshot_pause,
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, _state) = repl_leader(&data);
+    ok(&leader, CREATE_T);
+    insert_rows(&leader, 1, 10);
+    ok(&leader, "SEAL TABLE t");
+
+    set_snapshot_pause_for_root(1, Some(&data));
+    let dest = tmp.path().join("backup-523");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backup_engine = Arc::clone(&leader);
+    let backup_dest = dest.clone();
+    let backup_handle = std::thread::spawn(move || {
+        let r = backup_online(&backup_engine, &backup_dest, &opts_default());
+        let _ = tx.send(r);
+    });
+    assert!(
+        wait_snapshot_pause(1, Duration::from_secs(30)),
+        "snapshot capture never parked at the fault point"
+    );
+
+    // Queue a catalog writer behind the capture's held read guard.
+    // A pg_catalog query is the writer that can queue here: execute()
+    // refreshes the virtual catalogs (taking the catalog WRITE lock
+    // to register them) before planning, without taking the repl
+    // write lock or pipeline barrier the capture holds — ordinary
+    // DDL would park on those first and never reach the catalog.
+    let (wtx, wrx) = std::sync::mpsc::channel();
+    let writer_engine = Arc::clone(&leader);
+    let writer_handle = std::thread::spawn(move || {
+        let _ = wtx.send(());
+        let _ = writer_engine.execute("SELECT relname FROM pg_catalog.pg_class");
+    });
+    wrx.recv_timeout(Duration::from_secs(10))
+        .expect("writer thread never started");
+    // Let the writer reach and queue on the catalog write lock. It
+    // signals before executing; the park holds no deadline pressure
+    // (the hook self-releases after 30 s), so 2 s is ample for the
+    // in-process statement to park in the write acquisition.
+    std::thread::sleep(Duration::from_secs(2));
+
+    release_snapshot_pause();
+    let backup_result = rx
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| {
+            panic!(
+                "online backup deadlocked with a catalog writer queued \
+             during capture (#523 recursive catalog read)"
+            )
+        });
+    backup_result.expect("online backup must succeed once released");
+    verify_backup(&dest).expect("backup taken under queued writer must verify");
+    backup_handle.join().expect("backup thread");
+
+    // The queued pg_catalog query now proceeds (capture guards dropped).
+    timeout_join(writer_handle, Duration::from_secs(60))
+        .expect("queued pg_catalog query never completed after the backup");
+    let _ = fs::remove_dir_all(&dest);
+}
+
+#[cfg(feature = "fault-inject")]
+fn timeout_join<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+    timeout: Duration,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(handle.join());
+    });
+    rx.recv_timeout(timeout).ok().and_then(|r| r.ok())
+}
+
 /// txdml3 deadlock regression: an explicit-transaction COMMIT (and
 /// the statement kinds that can run inside the block) must not wedge
 /// against a background seal publish that is parked just before

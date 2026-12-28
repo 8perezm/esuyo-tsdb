@@ -63,6 +63,79 @@ fn snap_io_ctx(e: Error, ctx: String) -> Error {
     }
 }
 
+// Fault-inject pause (#523): point 1 parks the capture thread after the
+// catalog read guard, snapshot gate and tier fence are held, before the
+// capture walk reads the catalog. Scoped to one engine root (the state
+// is process-global, so an unscoped park could catch another test's
+// snapshot in the same binary). Mirrors the bg-seal pause hooks.
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_POINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_REACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static SNAPSHOT_PAUSE_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Arm a one-shot snapshot-capture pause at `point` (1 = after the
+/// catalog read guard is held, before the capture walk) for snapshots
+/// whose engine root is under `root` (`None` = every root).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_snapshot_pause_for_root(point: u32, root: Option<&std::path::Path>) {
+    *SNAPSHOT_PAUSE_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = root.map(std::path::Path::to_path_buf);
+    SNAPSHOT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    SNAPSHOT_PAUSE_REACHED.store(0, std::sync::atomic::Ordering::SeqCst);
+    SNAPSHOT_PAUSE_POINT.store(point, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Wait until a capture parks at `point` (false on timeout).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn wait_snapshot_pause(point: u32, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if SNAPSHOT_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst) == point {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
+}
+
+/// Release a parked capture.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn release_snapshot_pause() {
+    SNAPSHOT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn snapshot_pause_checkpoint(point: u32, root: &std::path::Path) {
+    use std::sync::atomic::Ordering;
+    let applies = {
+        let scoped = SNAPSHOT_PAUSE_ROOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        SNAPSHOT_PAUSE_POINT.load(Ordering::SeqCst) == point
+            && scoped.as_ref().is_none_or(|t| root.starts_with(t))
+    };
+    if !applies {
+        return;
+    }
+    SNAPSHOT_PAUSE_REACHED.store(point, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !SNAPSHOT_PAUSE_RELEASE.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if SNAPSHOT_PAUSE_POINT.load(Ordering::SeqCst) == point {
+        SNAPSHOT_PAUSE_POINT.store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn snapshot_pause_checkpoint(_point: u32, _root: &std::path::Path) {}
+
 /// File-naming detail for a snapshot refusal on a damaged partition
 /// (#468): the live-row verdict's own message is generic ("visible
 /// rows N exceed physical rows 0"), so name the offending column
@@ -646,7 +719,7 @@ pub fn create_snapshot_opts(
     // the whole snapshot: a DROP deleting a table directory mid-copy
     // would tear the captured tree. INSERTs only read the catalog, so
     // they are unaffected. Held to the end of the function.
-    let _catalog_read = match engine.catalog().read() {
+    let catalog_read = match engine.catalog().read() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
@@ -655,6 +728,11 @@ pub fn create_snapshot_opts(
     // move cannot switch/delete a source tree mid-walk; new moves wait
     // until the snapshot finishes.
     let _tier_fence = engine.tier_registry().map(|r| r.begin_snapshot());
+    // Fault-inject park (#523): the capture holds the catalog read
+    // guard, snapshot gate and tier fence here, before the walk below
+    // reads the catalog — the exact window a queued DDL writer turns
+    // into a self-deadlock if the walk re-acquires the catalog read.
+    snapshot_pause_checkpoint(1, &root);
     // Blocked-seq manifest (design §5.4 / A3): while a COPY
     // transaction is open, its `TX_CHUNK` records sit at/after
     // `blocked_before_seq`. Reporting `applied_seq` would claim
@@ -694,11 +772,11 @@ pub fn create_snapshot_opts(
     let mut visible_section: Vec<SnapshotVisible> = Vec::new();
     let mut tables_section: Vec<SnapshotTable> = Vec::new();
     {
-        let catalog = match engine.catalog().read() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        for handle in catalog.values() {
+        // Reuse the read guard taken above: re-acquiring the same std
+        // RwLock read on this thread deadlocks whenever a catalog
+        // writer queued in between (a pg_catalog refresh takes the
+        // write lock without the repl locks held here) — #523.
+        for handle in catalog_read.values() {
             handle
                 .flush_disk()
                 .map_err(|e| snap_io_ctx(e, format!("flush_disk({})", handle.name())))?;
@@ -1265,7 +1343,7 @@ pub fn create_snapshot_opts(
     // and captured bytes all describe the same instant. Release the
     // barrier and repl write lock so INSERTs resume; `_gate`
     // (snapshot gate WRITE), `_seal_pub` (no generation flips) and
-    // `_catalog_read` (no DDL) stay held through the phase-2 copy.
+    // `catalog_read` (no DDL) stay held through the phase-2 copy.
     // The gate blocks every apply EXCEPT append-class records
     // (Append/TxChunk/delete-staging — see `apply_log_record_inner`):
     // INSERTs keep flowing into the files past the captured limits,
@@ -1894,6 +1972,17 @@ pub fn install_snapshot(
     // swap (F-03 secondary): receiver files are fsynced
     // individually, but their sub-directories were not.
     sync_incoming_dirs(incoming_dir)?;
+    // #514 round 4: take the exclusive directory lock on the
+    // incoming tree BEFORE any rename, and stash it for the hot
+    // guard reacquired after the swap. The lock follows the inode
+    // through `<root>.incoming-* -> <root>`, so the new tree is
+    // protected from before it lands until the engine reopens on
+    // it; the follower's ancestor shared locks (held by its
+    // Database across the swap) keep enclosing roots refused for
+    // the whole install. An unsupported filesystem falls back to
+    // the `.lock` file only, with a warning logged.
+    let prepared_dir_lock = crate::database::prepare_dir_lock_exclusive(incoming_dir)?;
+    engine.stash_snapshot_dir_lock(prepared_dir_lock);
     let _barrier = state.pipeline_barrier_begin()?;
     let _wlock = engine.repl_write_lock().lock();
     // Failure handling: everything after the engine is closed must

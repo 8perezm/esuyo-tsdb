@@ -104,6 +104,9 @@ impl crate::Engine {
             }
             #[cfg(not(unix))]
             {
+                // Lock order repl-write -> seal-publish, as on the
+                // unix scoped path below (#523).
+                let _repl_guard = self.repl_write_lock().lock();
                 let _seal_pub = crate::cluster::seal_publish_guard();
                 let mut roots = vec![root.to_path_buf()];
                 roots.extend(state.sync_roots_list());
@@ -217,6 +220,16 @@ impl crate::Engine {
         // which tolerate vanished paths): a background publish /
         // deferred cleanup must not remove a generation directory
         // mid-walk.
+        // Lock order (repl-write -> seal-publish, matching snapshot
+        // capture): take the repl write lock BEFORE the seal-publish
+        // guard. `certify_partition` below re-acquires the same
+        // reentrant lock for its phase samples, so apply-time
+        // callers (already holding it) compose unchanged, while
+        // unlocked callers (tier MOVE certification) can no longer
+        // hold the seal guard parked behind a capture's repl lock
+        // (#523). Released together with the seal guard below,
+        // before the fsync loop.
+        let _repl_guard = self.repl_write_lock().lock();
         let _seal_pub = crate::cluster::seal_publish_guard();
         let Some(state) = self.replication() else {
             return Ok(saved.clone());
@@ -379,6 +392,7 @@ impl crate::Engine {
         // waiting SEAL publish proceeds while these syncs run
         // instead of queueing behind the whole checkpoint.
         drop(_seal_pub);
+        drop(_repl_guard);
         #[cfg(any(test, feature = "fault-inject"))]
         checkpoint_sync_delay_hook();
         // #495: sync the changed files in parallel. Sequentially,
