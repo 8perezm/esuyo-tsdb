@@ -140,6 +140,11 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 /// * The tail search (Phase B, budget fallthrough) accepts a
 ///   candidate only when it chains contiguously back to the
 ///   segment's first frame (C11/C13 stale-chain shapes).
+/// * In the last segment every frame before the candidate is
+///   body-verified too (S14/S15 residual): `scan_segment` stops at
+///   the first CRC/decode-bad frame, so seeking over earlier bodies
+///   made the header walk claim coverage past the real tip. A
+///   seq-0 frame likewise never counts (`scan_segment` stops there).
 ///
 /// Every inconclusive path returns `false` (no cut; legacy
 /// recovery owns the partition), so the safety gate is exactly
@@ -147,11 +152,14 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 /// bounded:
 ///
 /// * Phase A (forward header walk): reads 33-byte frame headers
-///   only (len + seq + kind), seeking over bodies without reading
-///   or CRC-ing them, until a frame reaches `applied`; that single
-///   candidate frame is then CRC+kind verified (bodies over the
-///   cap fall through to Phase B). A torn/implausible/gap header
-///   before `applied` stops the walk. The walk is budget-capped
+///   (len + seq + kind) and, in the last segment, CRC+kind-verifies
+///   every frame body up to and including the first frame reaching
+///   `applied` — `scan_segment` stops at the first bad frame, so a
+///   CRC-corrupt/bad-kind/decode-failing frame *before* the
+///   candidate breaks coverage exactly as one at the candidate does
+///   (S14/S15 residual). Bodies over the cap fall through to
+///   Phase B. A torn/implausible/gap header before `applied` stops
+///   the walk. The walk is budget-capped
 ///   in frames across all segments, so a segment of many tiny
 ///   frames falls through instead of paying per-frame syscalls
 ///   without bound — coverage proofs needing more degrade to
@@ -209,11 +217,14 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         CandidateBad,
     }
     // Sequential walk of one segment from offset 0 over 33-byte v3
-    // headers (len + crc + term + leader + seq + kind), bodies
-    // seeked over. `stop_at` (last segment only) ends the walk at
-    // the first frame reaching it, whose whole body is then
-    // CRC+kind verified (cap: larger candidates report `Budget` so
-    // the tail search below decides). In sealed mode (earlier
+    // headers (len + crc + term + leader + seq + kind). Every body
+    // visited is CRC+kind verified: in sealed mode all frames, in
+    // `stop_at` mode (last segment only) every frame up to and
+    // including the first reaching `stop_at`, whose walk then ends
+    // (cap: a larger visited frame reports `Budget` so the tail
+    // search below decides). Verifying only the candidate let a
+    // bad body earlier in the active segment pass while
+    // `scan_segment` stopped there (S14/S15). In sealed mode (earlier
     // segments) EVERY frame body is CRC+kind verified and the walk
     // must end at a clean EOF or an all-zero presized tail —
     // exactly `scan_segment`'s sealed-segment semantics — so a
@@ -296,11 +307,23 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
                 return Walk::Bad;
             }
             let seq = u64::from_le_bytes(header[24..32].try_into().unwrap_or([0; 8]));
+            if seq == 0 {
+                // `scan_segment` stops at a seq-0 frame (torn_at)
+                // before indexing it, so it can never be part of a
+                // chain reaching `applied` — even in a segment
+                // named for seq 0, where `seq == expected` holds.
+                return Walk::Bad;
+            }
             if seq != expected {
                 return Walk::Bad;
             }
             let is_candidate = stop_at.is_some_and(|want| seq >= want);
-            if sealed || is_candidate {
+            // Verify every visited body, not only the candidate:
+            // in `stop_at` mode the walk ends at the candidate, so
+            // `stop_at.is_some()` covers exactly the frames up to
+            // it. A bad frame before the candidate is `Bad` (the
+            // real tip stops there — S14/S15), never a header tip.
+            if sealed || stop_at.is_some() {
                 if len > CANDIDATE_CRC_CAP {
                     return Walk::Budget;
                 }
@@ -479,7 +502,9 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
             return None;
         }
         let seq = u64::from_le_bytes(window[off + 24..off + 32].try_into().ok()?);
-        if !(last_first..=max_seq).contains(&seq) {
+        if seq == 0 || !(last_first..=max_seq).contains(&seq) {
+            // Seq 0 stops `scan_segment` before indexing; it can
+            // never chain coverage (segment named for seq 0 shape).
             return None;
         }
         let crc_stored = u32::from_le_bytes(window[off + 4..off + 8].try_into().ok()?);
@@ -1841,6 +1866,62 @@ mod tests {
             assert!(
                 !wal_covers_applied(dir.path(), 3),
                 "F1: CRC-corrupt sealed frame must not prove coverage"
+            );
+        }
+        // S14/S15 (review-heal-397-2a-r2 residual on #450): a
+        // CRC-corrupt or bad-kind frame in the ACTIVE (last) segment
+        // BEFORE `applied`, followed by valid frames, must not prove
+        // coverage — `scan_segment` stops at the bad frame, so the
+        // real WAL tip never reaches `applied`. Visible consequence:
+        // `cut_floor` would return `applied` (boot/heal cut allowed)
+        // instead of `u64::MAX` (no cut; legacy recovery owns it).
+        for barrier in ["crc", "bad_kind", "decode"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let bad2 = if barrier == "crc" {
+                let mut b = noop(2);
+                b[8] ^= 0xFF; // first body byte (term): CRC breaks
+                b
+            } else if barrier == "decode" {
+                // CRC-valid TERM_START frame with a short payload:
+                // `decode_payload` fails, so `scan_segment` stops.
+                frame(2, crate::repl::record::KIND_TERM_START | 0xC0, &[1, 2])
+            } else {
+                bad_kind(2)
+            };
+            let mut bytes = noop(1);
+            bytes.extend_from_slice(&bad2);
+            bytes.extend_from_slice(&noop(3));
+            bytes.extend_from_slice(&noop(4));
+            std::fs::write(wal.join(seg_name(1)), &bytes).expect("write seg");
+            assert!(
+                wal_covers_applied(dir.path(), 1),
+                "S14/S15 control ({barrier}): valid frame 1 covers applied=1"
+            );
+            assert!(
+                !wal_covers_applied(dir.path(), 4),
+                "S14/S15 ({barrier}): bad frame before applied must not \
+                 prove coverage past the real WAL tip"
+            );
+            assert_eq!(
+                cut_floor(0, 4, wal_covers_applied(dir.path(), 4)),
+                u64::MAX,
+                "S14/S15 ({barrier}): uncovered applied must block the cut"
+            );
+        }
+        // Seq-0 segment (probe X01): frames 0,1,2 in a segment named
+        // for seq 0. `scan_segment` stops at the seq-0 frame, so
+        // coverage to applied=2 must not be claimed.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let wal = wal_dir(&dir);
+            let mut bytes = noop(0);
+            bytes.extend_from_slice(&noop(1));
+            bytes.extend_from_slice(&noop(2));
+            std::fs::write(wal.join(seg_name(0)), &bytes).expect("write seg0");
+            assert!(
+                !wal_covers_applied(dir.path(), 2),
+                "seq-0 frame must not prove coverage"
             );
         }
     }
