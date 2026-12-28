@@ -870,6 +870,69 @@ fn checksums_rename_io_error_propagates_on_live_storage() {
     eprintln!("checksums_rename_io_error_propagates_on_live_storage: N=2 cases + retries");
 }
 
+/// Batch-56 round 2: ALTER replay certification must be able to
+/// tell "final columns already certified by name" from "stale
+/// name-set". The pre-flip stamp (#308) already wrote the
+/// final-schema sidecar in the common crash cuts; a replay that
+/// rewrites it unconditionally pays a full CRC re-read + temp
+/// write + file fsync + rename + dir fsync per partition
+/// (measured 0.5-2.0 s per fsync under load), which pushed
+/// branch boots past the crashtest 30 s refusal timeout. Cases:
+/// no sidecar; fresh sidecar covers; append-grown file still
+/// covers BY NAME (length/CRC freshness is the checkpoint's
+/// prefix-verified job, as on main); basis-name sidecar (the
+/// flip-time writer's pre-rename output) does not cover.
+#[test]
+fn partition_checksums_cover_final_columns_detects_name_coverage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let schema = schema();
+    assert!(
+        !partition_checksums_cover_final_columns(&part, &schema),
+        "no sidecar yet -> must not cover"
+    );
+    write_partition_checksums_trusted(&part, &schema).expect("seed sidecar");
+    assert!(
+        partition_checksums_cover_final_columns(&part, &schema),
+        "freshly written sidecar must cover"
+    );
+    // Append-grown column file: recorded length/CRC are stale,
+    // but the name-coverage invariant (#308) still holds and
+    // the checkpoint re-certifies the prefix. Cover must hold
+    // so replay does not pay the rewrite's fsyncs.
+    {
+        use std::io::Write as _;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(part.join("px"))
+            .expect("open px");
+        f.write_all(&[9u8; 8]).expect("append px");
+    }
+    assert!(
+        partition_checksums_cover_final_columns(&part, &schema),
+        "append-grown file still covered by name"
+    );
+    // Stale the #308 way: a valid-trailer sidecar written from
+    // the BASIS schema (pre-rename column name), as a flip-time
+    // writer would have left it.
+    let basis_schema: Vec<ColumnDef> = schema
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            if c.name == "px" {
+                c.name = "px_old".to_string();
+            }
+            c
+        })
+        .collect();
+    write_partition_checksums_trusted(&part, &basis_schema).expect("seed basis sidecar");
+    assert!(
+        !partition_checksums_cover_final_columns(&part, &schema),
+        "basis-name sidecar must not cover the final schema"
+    );
+    eprintln!("partition_checksums_cover_final_columns_detects_name_coverage: N=4 cases");
+}
+
 /// #487 round 2: a genuine staging-create IO error (EACCES on a
 /// read-only live storage dir) must propagate from the integrity
 /// writer, not be skipped as superseded.

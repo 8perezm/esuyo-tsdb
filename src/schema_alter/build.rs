@@ -1119,6 +1119,10 @@ pub(super) fn publish_partition(
         // rebound; finish it from this ALTER's live-gen marker.
         carry_forward_alter_tombstones(part_root, spec.txid)?;
         carry_forward_alter_updated(part_root, spec.txid)?;
+        // #308: a crash between the `.schema` write and the
+        // post-flip re-certification replays here (schema already
+        // final); finish the certification idempotently.
+        certify_alter_generation(part_root, &spec.final_schema)?;
         return Ok(());
     }
 
@@ -1174,6 +1178,10 @@ pub(super) fn publish_partition(
             &actions,
             spec.final_cluster_by.as_deref(),
         )?;
+        // #308: certify from the final schema (the flip-time
+        // sidecar used the basis schema if the crash landed
+        // between flip and re-certification).
+        certify_alter_generation(part_root, &spec.final_schema)?;
         // The live generation carries THIS ALTER's marker (with the
         // pre-flip tombstone decision), so finish the carry-forward
         // even when the crash happened after the flip.
@@ -1493,14 +1501,65 @@ pub(super) fn publish_partition(
         // the file syncs just done create no entries (#402).
     }
 
+    // #308: stamp the staging generation's `.checksums` from the
+    // FINAL schema before the rename/flip — the flip-time writer
+    // reads the pre-ALTER `.schema` and would miss renamed files.
+    // Hardlinked files with no delta appends reuse the basis
+    // sidecar's certified CRCs (same inode bytes); everything else
+    // is CRC'd here, once. The stamp fsyncs the sidecar file;
+    // its rename is journaled by the generation-dir sync after
+    // the rename below (#402: no third tmp-dir sync).
+    {
+        let mut reuse: HashMap<String, String> = HashMap::new();
+        if delta_empty {
+            for (i, (fdef, action)) in spec.final_schema.iter().zip(actions.iter()).enumerate() {
+                if !built.linked[i] {
+                    continue;
+                }
+                if let ColAction::Link { old_idx } = action {
+                    let old = &basis[*old_idx];
+                    reuse.insert(fdef.name.clone(), old.name.clone());
+                    if fdef.is_var_blob_storage() && old.is_var_blob_storage() {
+                        reuse.insert(
+                            crate::types::var_blob_file_name(&fdef.name),
+                            crate::types::var_blob_file_name(&old.name),
+                        );
+                    }
+                }
+            }
+        }
+        let basis_entries: HashMap<String, (u64, u32)> =
+            match fs::read(resolve_storage_dir(part_root).join(".checksums")) {
+                Ok(bytes) => crate::partition::parse_checksums(&bytes)
+                    .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect())
+                    .unwrap_or_default(),
+                Err(_) => HashMap::new(),
+            };
+        crate::partition::stamp_generation_checksums(
+            &built.tmp,
+            &spec.final_schema,
+            &reuse,
+            &basis_entries,
+        )?;
+    }
+
     let fsync_elapsed = seg.elapsed();
     seg = std::time::Instant::now();
     let gen_name = next_generation_name(part_root);
     fs::rename(&built.tmp, part_root.join(&gen_name))?;
+    // Journal the `.checksums` rename the stamp made inside the
+    // staging dir: syncing the renamed generation dir (same
+    // inode) before the flip makes the certified sidecar durable
+    // with the generation it certifies (#308 durability, #402
+    // sync budget: this replaces the stamp's tmp-dir sync; main
+    // pays the same generation-dir sync in its flip-time certify).
+    crate::partition::sync_dir(&part_root.join(&gen_name))?;
     // Journal the generation rename before CURRENT can be flipped.
     crate::partition::sync_dir(part_root)?;
     fault_checkpoint(ALTER_FAULT_PRE_FLIP)?;
-    flip_current(part_root, &gen_name)?;
+    // #308: the generation arrives pre-certified (stamped above);
+    // the flip must not re-certify from the basis `.schema`.
+    crate::partition::flip_current_no_certify(part_root, &gen_name)?;
     fault_checkpoint(ALTER_FAULT_AFTER_FLIP)?;
     let flip_elapsed = seg.elapsed();
     seg = std::time::Instant::now();
@@ -1535,6 +1594,39 @@ pub(super) fn publish_partition(
         );
     }
     Ok(())
+}
+
+/// #308: certify the just-published generation's column files in
+/// its `.checksums` sidecar from the FINAL schema. `flip_current`
+/// writes the sidecar from the pre-ALTER `.schema` still on disk
+/// at flip time, so any alter that changes the sidecar file list
+/// (rename, add, drop-rebuild, var-storage change) leaves the new
+/// names uncertified until the next checkpoint. The trusted form
+/// is right here: this ALTER itself built the generation's bytes
+/// in the staging dir, so the bytes are provenance-known, not
+/// checkpoint-verified. Compressed generations carry a manifest
+/// instead and are skipped.
+fn certify_alter_generation(part_root: &Path, final_schema: &[ColumnDef]) -> Result<()> {
+    let storage = resolve_storage_dir(part_root);
+    if !storage.is_dir() || crate::compression::generation_is_compressed(&storage) {
+        return Ok(());
+    }
+    // Batch-56 round 2: in the common crash cuts the pre-flip
+    // stamp already certified this generation from the final
+    // schema. Rewriting the sidecar anyway (full CRC re-read +
+    // temp write + file fsync + rename + dir fsync, per partition)
+    // made replaying boots measurably slower than main (extra
+    // fsyncs at 0.5-2.0 s each under load) and tripped the
+    // crashtest boot-refusal timeout. Skip only when the
+    // sidecar already covers the final columns BY NAME (the
+    // #308 invariant; length/CRC freshness remains the
+    // checkpoint's prefix-verified job, as on main); a basis-name
+    // or missing-entry sidecar still takes the full trusted
+    // rewrite below.
+    if crate::partition::partition_checksums_cover_final_columns(&storage, final_schema) {
+        return Ok(());
+    }
+    crate::partition::write_partition_checksums_trusted(&storage, final_schema)
 }
 
 /// Undo one partition's publish: flip `CURRENT` back first (so
