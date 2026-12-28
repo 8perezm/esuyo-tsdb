@@ -822,6 +822,157 @@ fn eviction_persists_attrs_so_reopen_skips_full_ts_scan() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// #382 round 13 (review blocker): `Table::flush` used to drain
+/// `dirty_evicted` BEFORE the cached-writer fan-out, so a sync
+/// error in the fan-out dropped the drained dates and a retrying
+/// flush returned `Ok` without ever fsyncing the evicted
+/// partitions (review probe: `EVICTED_REACHED_ON_RETRY=0` of 52).
+/// With the writer-sync fault armed, the first flush must fail at
+/// the cached syncs; the retry (fault cleared) must still reach
+/// every dirty-evicted date (sync-recorder oracle).
+#[test]
+fn flush_retry_after_cached_sync_failure_still_syncs_evicted_382() {
+    let _budget_guard = crate::lock(&BUDGET_TEST_LOCK);
+    set_writer_file_budget_override(8); // two 4-column writers
+    let (mut table, root) = test_table();
+    let base_ts = 1_767_225_600_000_000_000i64;
+    for i in 0..6 {
+        table
+            .append_columns(
+                date_at(i),
+                batch(base_ts + i * 86_400_000_000_000, i as f64),
+            )
+            .expect("append");
+    }
+    let (dirty_before, cached_before): (Vec<Date>, Vec<Date>) = {
+        let writers = crate::lock(&table.writers);
+        (
+            writers.dirty_evicted.iter().copied().collect(),
+            writers.map.keys().copied().collect(),
+        )
+    };
+    assert!(
+        !dirty_before.is_empty(),
+        "seed must leave dirty-evicted dates, cached={cached_before:?}"
+    );
+    assert!(
+        !cached_before.is_empty(),
+        "seed must leave a cached writer for the fault to fail on"
+    );
+    let part_roots: Vec<std::path::PathBuf> = dirty_before
+        .iter()
+        .map(|d| table.partition_path(*d).expect("partition path"))
+        .collect();
+    crate::partition::set_writer_sync_fault(true);
+    let first = table.flush();
+    crate::partition::set_writer_sync_fault(false);
+    set_writer_file_budget_override(0);
+    let first_err = first.expect_err("flush must fail on the injected writer sync fault");
+    assert!(
+        first_err
+            .to_string()
+            .contains("injected writer sync failure"),
+        "first flush error must be the injected cached-sync failure: {first_err}"
+    );
+    crate::set_sync_recording(true);
+    let _ = crate::take_synced_files();
+    let retry = table.flush();
+    let synced = crate::take_synced_files();
+    crate::set_sync_recording(false);
+    retry.expect("retrying flush must succeed once the fault clears");
+    for part_root in &part_roots {
+        assert!(
+            synced.iter().any(|p| p.starts_with(part_root)),
+            "retry must sync evicted partition {part_root:?}; synced={synced:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// #382 round 13 (review lock-order risk): standalone COPY commit
+/// holds `TierWriteGuard`s on the calling thread across
+/// `flush_disk()`. `Table::flush`'s by-path fan-out used to run
+/// `sync_partition_files` on worker threads whose thread-local
+/// `HELD_WRITE_GUARDS` is empty, so `begin_write` lost the nested
+/// bypass and queued behind a MOVE finalization (`move_wanted`)
+/// while the mover waits for the caller's active count — a
+/// circular wait until the mover's finalize timeout. The flush
+/// runs on the guard-holding thread here (the COPY shape): it
+/// must pass the fence via the nested bypass, promptly, even
+/// with `move_wanted` set on a dirty-evicted date.
+#[test]
+fn flush_by_path_sync_keeps_nested_tier_bypass_when_caller_holds_guards_382() {
+    use std::sync::mpsc;
+    let (mut table, root) = test_table();
+    let warm = root.with_extension("warm382");
+    fs::create_dir_all(&warm).expect("warm tier dir");
+    let registry = Arc::new(
+        crate::tiering::TierRegistry::load(&root, &[("warm".to_string(), warm)], true)
+            .expect("registry"),
+    );
+    table.set_tiers(Arc::clone(&registry));
+    let base_ts = 1_767_225_600_000_000_000i64;
+    let dates: Vec<Date> = (0..16).map(date_at).collect();
+    for (i, d) in dates.iter().enumerate() {
+        table
+            .append_columns(
+                *d,
+                batch(base_ts + (i as i64) * 86_400_000_000_000, i as f64),
+            )
+            .expect("append");
+        table.drop_writer_for_date(*d).expect("drop writer");
+    }
+    {
+        let writers = crate::lock(&table.writers);
+        assert_eq!(
+            writers.dirty_evicted.len(),
+            dates.len(),
+            "every dropped writer must leave its date dirty-evicted"
+        );
+        assert!(
+            writers.map.is_empty(),
+            "no writer may stay cached in this scenario"
+        );
+    }
+    let target = *dates.last().expect("dates");
+    let (acq_tx, acq_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<(std::time::Duration, bool)>();
+    let t2 = table.clone();
+    let reg2 = Arc::clone(&registry);
+    let flush_thread = std::thread::spawn(move || {
+        let _guards: Vec<_> = dates
+            .iter()
+            .map(|d| reg2.begin_write(*d).expect("hold tier guard"))
+            .collect();
+        acq_tx.send(()).expect("acquired signal");
+        go_rx.recv().expect("go signal");
+        let t0 = std::time::Instant::now();
+        let r = t2.flush();
+        done_tx
+            .send((t0.elapsed(), r.is_ok()))
+            .expect("done signal");
+    });
+    acq_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("flush thread must hold the tier guards");
+    registry.force_move_wanted_for_test(target);
+    go_tx.send(()).expect("go signal");
+    let received = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    registry.clear_move_wanted_for_test(target);
+    let (elapsed, ok) = received.expect(
+        "flush must not wait behind the move fence while the caller holds \
+         the tier guards (#382 round 13: fan-out workers lost the nested bypass)",
+    );
+    assert!(ok, "flush must succeed");
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "flush {elapsed:?} must pass the fence via the caller's nested guard"
+    );
+    flush_thread.join().expect("flush thread");
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn truncate_partition_to_rolls_back_appended_rows() {
     let (mut table, root) = test_table();
