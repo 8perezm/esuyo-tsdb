@@ -842,7 +842,7 @@ impl TableHandle {
                     // atomic, and trash generations are swept at
                     // startup. Log loudly and proceed — returning the
                     // error here poisoned the node (issue #240).
-                    eprintln!(
+                    crate::log_line!(
                         "warning: cannot write DROP marker for {:?} ({}): {e}; \
                          proceeding with detached removal",
                         self.name,
@@ -898,7 +898,7 @@ impl TableHandle {
                         touched.dedup();
                         for date_dir in &touched {
                             if let Err(e) = crate::partition::sync_dir(date_dir) {
-                                eprintln!(
+                                crate::log_line!(
                                     "warning: cannot sync date dir {} after DROP of {:?}: \
                                      {e} (marker retained, retried at resolution)",
                                     date_dir.display(),
@@ -918,7 +918,7 @@ impl TableHandle {
                         // detach still cannot resurrect: whatever it
                         // misses keeps the marker (below) only if a
                         // leftover is reported — log loudly.
-                        eprintln!(
+                        crate::log_line!(
                             "warning: cannot list dates for DROP of {:?}: {e}; \
                              falling back to tier-root disk scan",
                             self.name
@@ -947,7 +947,7 @@ impl TableHandle {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
-                            eprintln!(
+                            crate::log_line!(
                                 "warning: cannot remove config of dropped table {:?} \
                                  ({}): {e} (deferred)",
                                 self.name,
@@ -967,20 +967,20 @@ impl TableHandle {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => {
-                            eprintln!(
+                            crate::log_line!(
                                 "warning: cannot remove DROP marker {}: {e} (deferred)",
                                 marker.display()
                             );
                         }
                     }
                     if let Err(e) = crate::partition::sync_dir(root) {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: cannot sync root after DROP of {:?}: {e}",
                             self.name
                         );
                     }
                 } else {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: DROP of {:?} partially deferred ({} dir(s) not \
                          detached, configs_ok={configs_ok}, sync_ok={sync_ok}); \
                          marker retained for startup/CREATE resolution",

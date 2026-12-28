@@ -1082,7 +1082,7 @@ impl RaftLogStorage<TypeConfig> for RaftLogStore {
                 Ok(())
             }
             Err(e) => {
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: raft log append failed (first log_id={first_log_id:?}): {e}"
                 );
                 let ioe = match &e {

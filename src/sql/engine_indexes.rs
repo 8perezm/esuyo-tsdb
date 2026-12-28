@@ -40,14 +40,14 @@ impl Engine {
                         );
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: skipping malformed index definition {}: {e}",
                             path.display()
                         );
                     }
                 },
                 Err(e) => {
-                    eprintln!("warning: skipping unreadable index {}: {e}", path.display());
+                    crate::log_line!("warning: skipping unreadable index {}: {e}", path.display());
                 }
             }
         }
@@ -181,7 +181,7 @@ impl Engine {
             let mut def = arc.def.clone();
             def.table = new.to_string();
             if let Err(e) = self.store_index(&def) {
-                eprintln!(
+                crate::log_line!(
                     "warning: failed to persist renamed index {:?} for table {new:?}: {e}",
                     def.name
                 );
@@ -246,7 +246,7 @@ impl Engine {
                 let mut new_def = def.clone();
                 new_def.columns = new_columns;
                 if let Err(e) = self.store_index(&new_def) {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: failed to persist altered index {:?}: {e}",
                         def.name
                     );

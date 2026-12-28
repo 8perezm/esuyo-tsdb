@@ -277,7 +277,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime.block_on(run_main()),
         Err(e) => {
-            eprintln!("esuyo-gateway: cannot start the async runtime: {e}");
+            esuyo_tsdb::log_line!("esuyo-gateway: cannot start the async runtime: {e}");
             ExitCode::FAILURE
         }
     }
@@ -289,7 +289,7 @@ async fn run_main() -> ExitCode {
     let args = match parse_args(&argv) {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("esuyo-gateway: {e}\n{USAGE}");
+            esuyo_tsdb::log_line!("esuyo-gateway: {e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -306,14 +306,14 @@ async fn run_main() -> ExitCode {
         args.frame_read_timeout_secs.to_string(),
     );
     if args.nodes.is_empty() {
-        eprintln!("esuyo-gateway: at least one --node <pg@repl> is required\n{USAGE}");
+        esuyo_tsdb::log_line!("esuyo-gateway: at least one --node <pg@repl> is required\n{USAGE}");
         return ExitCode::from(2);
     }
     if let Some(addr) = args.metrics_listen {
         if let Err(e) =
             esuyo_tsdb::ops::validate_metrics_addr(addr, args.metrics_allow_non_loopback)
         {
-            eprintln!("esuyo-gateway: {e}");
+            esuyo_tsdb::log_line!("esuyo-gateway: {e}");
             return ExitCode::from(2);
         }
     }
@@ -321,12 +321,12 @@ async fn run_main() -> ExitCode {
     let password = match resolve_password(&args.password_file, "ESUYO_PASSWORD") {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("esuyo-gateway: {e}");
+            esuyo_tsdb::log_line!("esuyo-gateway: {e}");
             return ExitCode::from(2);
         }
     };
     if args.auth != AuthMode::Trust && password.is_none() {
-        eprintln!(
+        esuyo_tsdb::log_line!(
             "esuyo-gateway: a client password is required for --auth {} \
              (use --password-file or $ESUYO_PASSWORD, or --auth trust on loopback)",
             args.auth.as_str()
@@ -337,12 +337,12 @@ async fn run_main() -> ExitCode {
         match resolve_password(&args.backend_password_file, "ESUYO_BACKEND_PASSWORD") {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("esuyo-gateway: {e}");
+                esuyo_tsdb::log_line!("esuyo-gateway: {e}");
                 return ExitCode::from(2);
             }
         };
     if args.backend_auth != AuthMode::Trust && backend_password.is_none() {
-        eprintln!(
+        esuyo_tsdb::log_line!(
             "esuyo-gateway: a backend password is required for --backend-auth {} \
              (use --backend-password-file or $ESUYO_BACKEND_PASSWORD, or --backend-auth trust)",
             args.backend_auth.as_str()
@@ -353,7 +353,7 @@ async fn run_main() -> ExitCode {
         Some(path) => match read_secret_file(std::path::Path::new(path)) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("esuyo-gateway: {e}");
+                esuyo_tsdb::log_line!("esuyo-gateway: {e}");
                 return ExitCode::from(2);
             }
         },
@@ -383,11 +383,11 @@ async fn run_main() -> ExitCode {
     let handle = match start(config).await {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("esuyo-gateway: {e}");
+            esuyo_tsdb::log_line!("esuyo-gateway: {e}");
             return ExitCode::from(1);
         }
     };
-    eprintln!(
+    esuyo_tsdb::log_line!(
         "[gateway] {} listening on {} with {} node(s): {}",
         esuyo_tsdb::VERSION,
         handle.local_addr(),
@@ -433,11 +433,11 @@ async fn run_main() -> ExitCode {
             .await
         {
             Ok(h) => {
-                eprintln!("[gateway] metrics listening on {}", h.local_addr());
+                esuyo_tsdb::log_line!("[gateway] metrics listening on {}", h.local_addr());
                 metrics_handle = Some(h);
             }
             Err(e) => {
-                eprintln!("esuyo-gateway: cannot start metrics server: {e}");
+                esuyo_tsdb::log_line!("esuyo-gateway: cannot start metrics server: {e}");
                 if let Some(t) = metrics_refresh.take() {
                     t.abort();
                 }
@@ -449,7 +449,7 @@ async fn run_main() -> ExitCode {
 
     match tokio::signal::ctrl_c().await {
         Ok(()) => {
-            eprintln!("[gateway] shutting down");
+            esuyo_tsdb::log_line!("[gateway] shutting down");
             if let Some(t) = metrics_refresh.take() {
                 t.abort();
             }
@@ -460,7 +460,7 @@ async fn run_main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("[gateway] signal handling failed: {e}");
+            esuyo_tsdb::log_line!("[gateway] signal handling failed: {e}");
             if let Some(t) = metrics_refresh.take() {
                 t.abort();
             }

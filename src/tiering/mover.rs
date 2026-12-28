@@ -871,7 +871,7 @@ impl TierRegistry {
             match self.move_date(info.date, desired, opts) {
                 Ok(_) => moved += 1,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: tier policy move of {} to {desired} failed: {e}",
                         info.date
                     );

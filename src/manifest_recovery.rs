@@ -561,7 +561,7 @@ pub(crate) fn prepare_boot_cut(
     // record ≤ lsn is piece-skipped or floor-skipped, everything
     // above replays. Legacy recovery + guards own the lagging case.
     if manifest.lsn < replay_floor {
-        eprintln!(
+        crate::log_line!(
             "[bootcut] {}: manifest lsn {} lags replay floor {}; leaving legacy recovery",
             path.display(),
             manifest.lsn,
@@ -615,7 +615,7 @@ pub(crate) fn prepare_boot_cut(
         // cut can keep later records' rows and replay duplicates
         // them. Legacy recovery + the TxCommit surplus path own
         // this partition; piece-skip still uses the manifest lsn.
-        eprintln!(
+        crate::log_line!(
             "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) names a superseded \
              generation vs live storage {}; leaving legacy recovery",
             path.display(),
@@ -626,7 +626,7 @@ pub(crate) fn prepare_boot_cut(
         );
         return Ok(None);
     } else {
-        eprintln!(
+        crate::log_line!(
             "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) is stale vs live \
              schema; applying certified row count only",
             path.display(),
@@ -912,7 +912,7 @@ pub(crate) fn restore_certified_state(path: &Path, cut: &BootCut) -> Result<()> 
         None => {
             let p = path.join(DELETED_POINTER_FILE);
             if p.exists() {
-                eprintln!(
+                crate::log_line!(
                     "[bootcut] {}: strict restore removing uncertified .deleted (manifest lsn={}, replay re-lands it)",
                     path.display(),
                     manifest.lsn
@@ -1008,7 +1008,7 @@ pub(crate) fn drop_overshot_pointers(path: &Path, target_rows: usize) -> Result<
             let p = path.join(DELETED_POINTER_FILE);
             std::fs::remove_file(&p)?;
             sync_dir(path)?;
-            eprintln!(
+            crate::log_line!(
                 "[bootcut] {}: dropping uncertified .deleted (snapshot_end {} > cut rows {})",
                 path.display(),
                 ptr.snapshot_end,
@@ -1021,7 +1021,7 @@ pub(crate) fn drop_overshot_pointers(path: &Path, target_rows: usize) -> Result<
             let p = path.join(UPDATED_POINTER_FILE);
             std::fs::remove_file(&p)?;
             sync_dir(path)?;
-            eprintln!(
+            crate::log_line!(
                 "[bootcut] {}: dropping uncertified .updated (snapshot_end {} > cut rows {})",
                 path.display(),
                 ptr.snapshot_end,
@@ -1064,7 +1064,7 @@ pub(crate) fn verify_compressed_manifest(
         None => storage == path,
     };
     if !generation_matches {
-        eprintln!(
+        crate::log_line!(
             "[bootcut] {}: compressed manifest names another generation; ignoring stale record",
             path.display()
         );

@@ -664,12 +664,12 @@ impl crate::Engine {
                     Some(def) => {
                         reg.insert(def.name.to_ascii_lowercase(), def);
                     }
-                    None => eprintln!(
+                    None => crate::log_line!(
                         "warning: skipping malformed materialized view record {}",
                         path.display()
                     ),
                 },
-                Err(e) => eprintln!(
+                Err(e) => crate::log_line!(
                     "warning: skipping unreadable materialized view record {}: {e}",
                     path.display()
                 ),
@@ -822,7 +822,7 @@ impl crate::Engine {
         };
         for key in orphan_keys {
             if let Some(handle) = self.remove_table(&key) {
-                eprintln!(
+                crate::log_line!(
                     "warning: removing orphaned materialized-view staging table {:?}",
                     handle.name()
                 );
@@ -859,7 +859,7 @@ impl crate::Engine {
                     continue;
                 }
                 if removed.insert(name.clone()) {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: removing orphaned materialized-view staging table {name:?}"
                     );
                 }
@@ -1148,7 +1148,7 @@ impl crate::Engine {
             }
             def.query_sql = replace_table_token(&def.query_sql, old, new);
             if let Err(e) = self.store_matview_def(&def) {
-                eprintln!("warning: persist matview {name:?} after source rename: {e}");
+                crate::log_line!("warning: persist matview {name:?} after source rename: {e}");
             }
         }
     }
@@ -1174,7 +1174,7 @@ impl crate::Engine {
                     "materialized view {name:?} is stale/invalid: defining query no longer plans after ALTER of {table:?}: {reason}"
                 ));
                 if let Err(e) = self.store_matview_def(&def) {
-                    eprintln!("warning: persist invalid matview {name:?}: {e}");
+                    crate::log_line!("warning: persist invalid matview {name:?}: {e}");
                 }
             }
         }
@@ -1185,7 +1185,7 @@ impl crate::Engine {
         if let Some(mut def) = self.matview_def(name) {
             def.invalid = Some(reason);
             if let Err(e) = self.store_matview_def(&def) {
-                eprintln!("warning: persist invalid matview {name:?}: {e}");
+                crate::log_line!("warning: persist invalid matview {name:?}: {e}");
             }
         }
     }

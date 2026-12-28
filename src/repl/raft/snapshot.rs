@@ -281,7 +281,7 @@ impl SnapshotBuilderImpl {
                 return;
             }
             if settle_cooldown_retry_now(remaining, self.snapshot_demand.load(Ordering::Relaxed)) {
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: raft snapshot build retrying settle after \
                      {remaining:?} of cooldown without waiting it out: a \
                      follower is waiting behind the snapshot coverage (#265)"
@@ -429,7 +429,7 @@ impl SnapshotBuilderImpl {
             ));
         };
         self.faults.note_snapshot_build_started();
-        eprintln!("esuyo-server: raft snapshot build starting (#281)");
+        crate::log_line!("esuyo-server: raft snapshot build starting (#281)");
         let delay = self.faults.snapshot_build_delay();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -477,7 +477,7 @@ impl SnapshotBuilderImpl {
                     .filter(|d| !d.is_zero())
             };
             if let Some(remaining) = remaining {
-                eprintln!(
+                crate::log_line!(
                     "esuyo-server: raft snapshot build waiting out settle-bound \
                      cooldown ({remaining:?} remaining); writes are not blocked (#101)"
                 );
@@ -593,7 +593,7 @@ impl SnapshotBuilderImpl {
                         matches!(&e, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound);
                     if transient && transient_attempts < 3 {
                         transient_attempts += 1;
-                        eprintln!(
+                        crate::log_line!(
                             "esuyo-server: raft snapshot build hit transient NotFound (attempt {transient_attempts}/3), retrying: {e}"
                         );
                         continue;
@@ -614,7 +614,7 @@ impl SnapshotBuilderImpl {
                     let msg = e.to_string();
                     let settle_failed = msg.contains("exceeded bound")
                         || msg.contains(crate::bg_latch::SNAPSHOT_REFUSED);
-                    eprintln!("esuyo-server: raft snapshot build failed: {e}");
+                    crate::log_line!("esuyo-server: raft snapshot build failed: {e}");
                     if settle_failed {
                         let cooldown = {
                             let mut g = match self.snapshot_settle_cooldown.lock() {
@@ -630,7 +630,7 @@ impl SnapshotBuilderImpl {
                             g.last_skip_logged = None;
                             cooldown
                         };
-                        eprintln!(
+                        crate::log_line!(
                             "esuyo-server: raft snapshot build settle-bound \
                              cooldown {cooldown:?} (attempt {attempt}); \
                              retrying build inside the builder (#101)"
@@ -712,7 +712,7 @@ impl SnapshotBuilderImpl {
                         true,
                     ),
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "esuyo-server: raft snapshot package rename to \
                              {} failed ({e}); keeping transient name (#281)",
                             named.display()
@@ -1226,7 +1226,7 @@ pub(super) fn sweep_snapshot_packages(root: &Path, meta: &RaftMeta, cluster_tag:
         };
         let keep_this = kept.is_none() && is_keeper;
         if keep_this {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft snapshot package sweep kept {} (#281)",
                 path.display()
             );
@@ -1261,7 +1261,7 @@ fn try_load_persisted_snapshot(
     cluster_tag: Option<&str>,
 ) -> Option<Snapshot<TypeConfig>> {
     if let Err(e) = validate_package_file(path) {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              validation failed: {e} (#281)",
             path.display()
@@ -1274,7 +1274,7 @@ fn try_load_persisted_snapshot(
     let manifest = &header.manifest;
     let seq = manifest.seq;
     if seq == 0 {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              manifest seq 0 (#281)",
             path.display()
@@ -1286,7 +1286,7 @@ fn try_load_persisted_snapshot(
         .applied_seq()
         .max(coverage.map(|l| l.index.saturating_add(1)).unwrap_or(0));
     if seq > applied_wal {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              seq {seq} beyond applied {applied_wal} (#281)",
             path.display()
@@ -1298,7 +1298,7 @@ fn try_load_persisted_snapshot(
         snapshot_last_log_id_for(seq, wal_term, meta, manifest.term, manifest.base_leader)?;
     if let Some(cov) = coverage {
         if last_log_id.index < cov.index {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft snapshot persisted package {} rejected: \
                  last_log_id {last_log_id:?} behind purge coverage {cov:?} (#281)",
                 path.display()
@@ -1308,7 +1308,7 @@ fn try_load_persisted_snapshot(
     }
     if let Some(recorded) = meta.snapshot {
         if recorded.index != last_log_id.index {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft snapshot persisted package {} rejected: \
                  recorded snapshot {recorded:?} != package {last_log_id:?} (#281)",
                 path.display()
@@ -1321,7 +1321,7 @@ fn try_load_persisted_snapshot(
         if persisted.log_id().map(|l| l.index) == Some(last_log_id.index)
             && *persisted != membership
         {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft snapshot persisted package {} rejected: \
                  membership mismatch at {last_log_id:?} (#281)",
                 path.display()
@@ -1337,7 +1337,7 @@ fn try_load_persisted_snapshot(
         meta.snapshot_pkg_id.as_ref(),
     );
     let (Some(recorded_digest), Some(recorded_lid), Some(recorded_id)) = recorded else {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              no recorded snapshot package identity in meta; \
              seq/filename alone is never trusted (#304)",
@@ -1347,7 +1347,7 @@ fn try_load_persisted_snapshot(
     };
     let stem = path.file_stem().and_then(|s| s.to_str());
     if stem != Some(recorded_id.as_str()) {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              package name {:?} != recorded snapshot id {recorded_id:?} (#304)",
             path.display(),
@@ -1356,7 +1356,7 @@ fn try_load_persisted_snapshot(
         return None;
     }
     if last_log_id != recorded_lid {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              last_log_id {last_log_id:?} != recorded {recorded_lid:?} (#304)",
             path.display()
@@ -1364,7 +1364,7 @@ fn try_load_persisted_snapshot(
         return None;
     }
     if manifest.cluster_tag.as_deref() != cluster_tag {
-        eprintln!(
+        crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
              cluster tag {:?} != this cluster's tag {:?} (#304)",
             path.display(),
@@ -1376,7 +1376,7 @@ fn try_load_persisted_snapshot(
     match sha256_hex_of_file(path) {
         Ok(actual) if actual == *recorded_digest => {}
         Ok(actual) => {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft snapshot persisted package {} rejected: \
                  digest mismatch (recorded {recorded_digest}, actual {actual}); \
                  ignoring package, falling back to build (#304)",
@@ -1385,7 +1385,7 @@ fn try_load_persisted_snapshot(
             return None;
         }
         Err(e) => {
-            eprintln!(
+            crate::log_line!(
                 "esuyo-server: raft snapshot persisted package {} rejected: \
                  cannot digest package: {e} (#304)",
                 path.display()

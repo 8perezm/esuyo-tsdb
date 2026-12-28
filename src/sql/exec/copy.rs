@@ -1283,7 +1283,7 @@ impl CopyTxState {
             // (HIGH-1; parse/convert/land were never serialized).
             let prepared = self.prepare_unique_sorted(handle, cancel)?;
             if timing {
-                eprintln!(
+                crate::log_line!(
                     "[commit-timing] standalone tx {} pre-lock (flush+segment fsync) {:?}",
                     self.txid,
                     t_all.elapsed()
@@ -1317,7 +1317,7 @@ impl CopyTxState {
             self.verify_unique_prepared(engine, handle, &prepared, cancel)?;
             drop(prepared);
             if timing {
-                eprintln!(
+                crate::log_line!(
                     "[commit-timing] standalone tx {} commit-lock wait {:?}, total so far {:?}",
                     self.txid,
                     t_lock_wait.elapsed(),
@@ -1347,7 +1347,7 @@ impl CopyTxState {
                 journal.commit(&self.table, self.schema_version, &parts)?;
             }
             if timing {
-                eprintln!(
+                crate::log_line!(
                     "[commit-timing] standalone tx {} allocate+journal {:?}, {} partitions",
                     self.txid,
                     t_alloc.elapsed(),
@@ -1402,7 +1402,7 @@ impl CopyTxState {
                     }
                 };
             if timing {
-                eprintln!(
+                crate::log_line!(
                     "[commit-timing] standalone tx {} apply (merge, deferred sync) {:?}",
                     self.txid,
                     t_apply.elapsed()
@@ -1489,7 +1489,7 @@ impl CopyTxState {
                     "deferred live fsync for tx {} failed: {e}",
                     self.txid
                 ));
-                eprintln!(
+                crate::log_line!(
                     "[repl] standalone COPY tx {} committed; deferred live fsync failed ({e}); \
                  journal retained for recovery redo, writes banned until restart",
                     self.txid
@@ -1497,7 +1497,7 @@ impl CopyTxState {
                 deferred_failed = true;
             }
             if timing {
-                eprintln!(
+                crate::log_line!(
                 "[commit-timing] standalone tx {} deferred live fsync+staging-delete {:?}, total {:?}",
                 self.txid,
                 t_sync.elapsed(),
@@ -1623,7 +1623,7 @@ impl CopyTxState {
             drop(_delete);
         };
         if timing {
-            eprintln!(
+            crate::log_line!(
                 "[commit-timing] manual tx {} repl-lock wait {:?} (INSERTs pause from here)",
                 self.txid,
                 t_lock_wait.elapsed()
@@ -1646,7 +1646,7 @@ impl CopyTxState {
             partitions,
         }])?;
         if timing {
-            eprintln!(
+            crate::log_line!(
                 "[commit-timing] manual tx {} lock-held log+apply {:?}",
                 self.txid,
                 t_held.elapsed()
@@ -1737,7 +1737,7 @@ impl CopyTxState {
             // Cancellable commit-guard wait (#382 round 8).
             let _commit = handle.commit_guard_cancellable(cancel)?;
             if timing {
-                eprintln!(
+                crate::log_line!(
                     "[commit-timing] raft tx {} gate wait {:?}, barrier {:?} (INSERTs pause from gate)",
                     self.txid,
                     t_barrier.duration_since(t_gate),
@@ -1782,7 +1782,7 @@ impl CopyTxState {
                 )));
             }
             if timing {
-                eprintln!(
+                crate::log_line!(
                     "[commit-timing] raft tx {} proposal+apply {:?}",
                     self.txid,
                     t_prop.elapsed()

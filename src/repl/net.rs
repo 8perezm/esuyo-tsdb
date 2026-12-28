@@ -917,7 +917,7 @@ pub async fn start_node(
         ));
     }
     if config.secret.is_none() && config.allow_insecure_loopback {
-        eprintln!(
+        crate::log_line!(
             "[repl] WARNING: replication without a cluster secret \
              (--repl-insecure-loopback): any local process can read the \
              replication stream; mutating admin operations (promote, \
@@ -1041,7 +1041,7 @@ fn handshake_error(message: &str) -> Vec<u8> {
 static VERSION_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 fn log_version_refusal(message: &str) {
     if !VERSION_REFUSAL_LOGGED.swap(true, Ordering::SeqCst) {
-        eprintln!("[repl] REFUSING mixed-version peer: {message}");
+        crate::log_line!("[repl] REFUSING mixed-version peer: {message}");
     }
 }
 
@@ -1905,7 +1905,7 @@ fn refuse_undecodable_record(state: &ReplState, e: &crate::Error) -> crate::Erro
         state.applied_seq().saturating_add(1)
     );
     if state.apply_poison().as_deref() != Some(reason.as_str()) {
-        eprintln!("[repl] REFUSING incompatible leader: {reason}");
+        crate::log_line!("[repl] REFUSING incompatible leader: {reason}");
         state.poison_apply(reason.clone());
     }
     crate::Error::Repl(reason)
@@ -1990,7 +1990,7 @@ async fn follower_loop(
             Ok(()) => {}
             Err(e) => {
                 if std::env::var_os("ESUYO_REPL_DEBUG").is_some() {
-                    eprintln!("[repl] follower session ended: {e}");
+                    crate::log_line!("[repl] follower session ended: {e}");
                 }
             }
         }
@@ -2135,7 +2135,7 @@ async fn follower_session(
     };
     let force_snapshot_now = state.needs_snapshot() || leader_behind;
     if std::env::var_os("ESUYO_REPL_DEBUG").is_some() {
-        eprintln!(
+        crate::log_line!(
             "[repl] follower session to {leader_addr}: welcome_term={} \
              welcome_last={} local_term={} local_applied={} probe_last={} \
              leader_behind={} from={}",
@@ -2149,10 +2149,11 @@ async fn follower_session(
         );
     }
     if leader_behind {
-        eprintln!(
+        crate::log_line!(
             "[repl] leader last_seq {} is behind local applied_seq {}; \
              forcing snapshot resync (divergent local history)",
-            session.welcome_last_seq, local_applied
+            session.welcome_last_seq,
+            local_applied
         );
     }
     session
@@ -2250,7 +2251,7 @@ async fn follower_session(
                     // `overlap_record_diverged`).
                     if record.seq <= state.applied_seq() {
                         if std::env::var_os("ESUYO_REPL_DEBUG").is_some() {
-                            eprintln!(
+                            crate::log_line!(
                                 "[repl] overlap record seq={} term={} applied={}",
                                 record.seq,
                                 record.term,
@@ -2336,7 +2337,7 @@ async fn follower_session(
                                 record.seq,
                                 format!("divergent record rejected at apply: {reason}"),
                             );
-                            eprintln!(
+                            crate::log_line!(
                                 "[repl] layout fence at seq {}: {reason}; \
                                  resyncing from leader snapshot",
                                 record.seq

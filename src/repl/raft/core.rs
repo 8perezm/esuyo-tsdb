@@ -106,7 +106,7 @@ pub(crate) fn raft_profile_record(stage: usize, dur: Duration) {
                 0.0
             }
         };
-        eprintln!(
+        crate::log_line!(
             "[raft-profile] stage={} count={} avg_us={:.1} max_us={:.1} total_ms={:.1} avg_batch_writes={avg_batch:.2}",
             RAFT_PROFILE_STAGE_NAMES[stage],
             count,

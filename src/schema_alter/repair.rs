@@ -110,7 +110,7 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
             for (old_p, new_p) in renamed_pairs.iter().rev() {
                 if new_p.is_dir() && !old_p.is_dir() {
                     if let Err(rb_err) = rename_with_retry(new_p, old_p) {
-                        eprintln!(
+                        crate::log_line!(
                             "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                             old_p.display()
                         );
@@ -118,37 +118,37 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
                 }
             }
             if let Err(rb_err) = restore_file_bytes(&cluster_old, cluster_old_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cluster_old.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&cluster_new, cluster_new_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cluster_new.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&pk_old, pk_old_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     pk_old.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&pk_new, pk_new_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     pk_new.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&cons_old, cons_old_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cons_old.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&cons_new, cons_new_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cons_new.display()
                 );
@@ -1009,7 +1009,7 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
                 if !pending_evidence {
                     continue;
                 }
-                eprintln!(
+                crate::log_line!(
                     "[repl] startup heal: rolling forward interrupted ALTER_TABLE \
                      for {table:?} (record seq {record_seq}) before replay"
                 );
@@ -1092,7 +1092,7 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
                 else {
                     continue;
                 };
-                eprintln!(
+                crate::log_line!(
                     "[repl] startup heal: finishing interrupted RENAME_TABLE \
                      {old_name:?} -> {new_name:?} (record seq {record_seq}) before replay"
                 );

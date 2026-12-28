@@ -663,10 +663,27 @@ pub(super) fn wstate_new(def: &AggregateDef) -> WState {
     }
 }
 
+/// Whether a row passes an aggregate's trailing FILTER flag operand
+/// (`first()`/`last()` carry `FILTER (WHERE p)` as a trailing boolean
+/// argument — see `plan_aggregate`). Mirrors the generic kernel in
+/// `update_agg`: no flag operand means every row competes; a flag
+/// that is not TRUE (FALSE or NULL) rejects the row outright. The
+/// planner types the flag Bool/Null, and `eval_warg` materialises a
+/// Null-typed flag as a non-Bool column whose rows never read TRUE,
+/// which is exactly the NULL-flag rejection.
+fn warg_flag_passes(extras: &[WArg], row: usize) -> bool {
+    match extras.first() {
+        None => true,
+        Some(WArg::Bool(v)) => matches!(v.get(row), Some(Some(true))),
+        Some(_) => false,
+    }
+}
+
 pub(super) fn wstate_add(
     st: &mut WState,
     def: &AggregateDef,
     arg: &WArg,
+    extras: &[WArg],
     row: usize,
     _pos: usize,
 ) -> Result<()> {
@@ -735,9 +752,15 @@ pub(super) fn wstate_add(
             }
         }
         WState::FirstLast(queue) => {
-            // Every row queues, NULL-valued rows included: the
-            // extremal row wins even when its value is NULL (#293).
-            queue.push_back(row);
+            // Every passing row queues, NULL-valued rows included:
+            // the extremal row wins even when its value is NULL
+            // (#293). A row rejected by FILTER (issue #365) never
+            // queues, so it can never win first/last; the queue
+            // removal side needs no matching check because a
+            // rejected row was never queued.
+            if warg_flag_passes(extras, row) {
+                queue.push_back(row);
+            }
         }
         WState::Fallback => {}
     }

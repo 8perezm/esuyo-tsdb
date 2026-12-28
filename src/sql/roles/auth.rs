@@ -186,7 +186,7 @@ pub fn validate_role_password(password: &str) -> Result<()> {
 pub fn warn_if_weak_configured_password(password: Option<&str>, what: &str) {
     if let Some(pw) = password {
         if let Some(problem) = password_policy_problem(pw) {
-            eprintln!(
+            crate::log_line!(
                 "[esuyo] WARNING: the configured {what} password is weak ({problem}); \
                  startup continues, but rotate to a password that satisfies the policy"
             );

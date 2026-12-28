@@ -332,7 +332,7 @@ impl NotifyHub {
                 self.cap_dropped.fetch_add(1, Ordering::Relaxed);
                 if !s.cap_drop_logged {
                     s.cap_drop_logged = true;
-                    eprintln!(
+                    crate::log_line!(
                         "[esuyo-notify] LISTEN pending queue full for a session; \
                          dropping notifications for that listener until it drains \
                          (cap {PER_SESSION_PENDING_CAP_BYTES} bytes)"

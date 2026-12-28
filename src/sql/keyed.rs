@@ -911,7 +911,7 @@ pub(crate) fn rebuild_pk_index(engine: &crate::Engine, handle: &super::catalog::
         Ok(set) => handle.pk_index().replace(set),
         Err(e) => {
             // Never brick on index maintenance: degrade to scan.
-            eprintln!(
+            crate::log_line!(
                 "warning: PRIMARY KEY index rebuild for {:?} failed ({e}); \
                  falling back to scan enforcement",
                 handle.name()

@@ -1170,7 +1170,7 @@ fn try_asof_direct(
             ok && distinct > 0 && keyed >= distinct.saturating_mul(16)
         };
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] asof_setup ms={:.3} parts={} gallop={}",
             t_setup.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             parts.len(),
@@ -1349,7 +1349,7 @@ fn try_asof_direct(
         }
     };
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] asof_match ms={:.3} left_rows={}",
             t_match.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             left_rel.len
@@ -1477,7 +1477,7 @@ fn try_asof_direct(
     let mut cols: Vec<RelCol> = left_rel.cols.clone();
     cols.extend(right_cols);
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] asof_gather ms={:.3}",
             t_gather.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3)
         );

@@ -2068,14 +2068,14 @@ impl crate::Engine {
                 Ok(sql) => match UserFunction::parse_definition(&sql) {
                     Ok(func) => loaded.push(func),
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "warning: skipping invalid function definition {}: {e}",
                             path.display()
                         );
                     }
                 },
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: skipping unreadable function file {}: {e}",
                         path.display()
                     );
