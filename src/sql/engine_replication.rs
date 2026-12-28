@@ -129,6 +129,15 @@ impl Engine {
             None => return Ok(()),
         };
         let is_disk = self.is_on_disk();
+        // #505: the background tier-policy mover (started at open
+        // when a policy is persisted, after this init) must skip
+        // its passes while this node is apply-poisoned.
+        if is_disk {
+            if let Backend::Disk { db } = self.backend() {
+                let tiers = db.tiers().clone();
+                self.install_tier_poison_gate(&tiers);
+            }
+        }
         if is_disk {
             // Torn column-append recovery before WAL replay — but
             // never on a read-only open (another process holds the

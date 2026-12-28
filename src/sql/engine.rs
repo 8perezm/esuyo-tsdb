@@ -899,6 +899,20 @@ impl Engine {
         }
     }
 
+    /// The refusal error when this node's apply state is poisoned
+    /// (#505), for writer paths that never reach the planner gate
+    /// (tier layout statements, role-catalog DDL): those paths write
+    /// node-local state the log never carries, so on a poisoned node
+    /// (live tree may not match the applied watermark; restart
+    /// required) reporting success would silently diverge or lose
+    /// the write at the next snapshot/resync. `None` when not
+    /// poisoned (healthy followers keep their node-local writes).
+    pub(crate) fn apply_poison_error(&self) -> Option<Error> {
+        let state = self.replication()?;
+        state.apply_poison()?;
+        Some(state.read_only_error())
+    }
+
     /// The on-disk root, if this is an on-disk engine.
     pub fn root(&self) -> Option<&Path> {
         self.backend.root()

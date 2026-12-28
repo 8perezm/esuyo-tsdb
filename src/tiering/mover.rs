@@ -848,6 +848,27 @@ impl TierRegistry {
         ctl.handle.is_some() && ctl.finished_generation < ctl.generation
     }
 
+    /// Install the apply-poison probe the background mover (and
+    /// direct `run_policy_pass` calls) consult before moving
+    /// anything (#505). `check` returns `true` while the owning
+    /// node is apply-poisoned.
+    pub fn set_apply_poison_check(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .poison_check
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(check);
+    }
+
+    /// Whether a poison probe is installed and currently reports
+    /// this node poisoned (#505).
+    pub(super) fn apply_poisoned(&self) -> bool {
+        let guard = self
+            .poison_check
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|f| f())
+    }
+
     /// One policy sweep against reference date `today`: every known
     /// partition older than a tier's threshold (and not already in a
     /// tier at least as cold) moves to the coldest applicable tier.
@@ -860,6 +881,14 @@ impl TierRegistry {
     ) -> Result<usize> {
         let policy = self.policy();
         if policy.is_empty() || !self.is_writable() {
+            return Ok(0);
+        }
+        // #505: a policy pass initiates new node-local moves, like
+        // MOVE statements; on an apply-poisoned node those moves
+        // are refused (restart clears the poison, then passes run
+        // again). Checked per pass and per partition below so a
+        // poison landing mid-pass stops the sweep too.
+        if self.apply_poisoned() {
             return Ok(0);
         }
         let today_days = date_to_days(today);
@@ -894,6 +923,9 @@ impl TierRegistry {
             let Some(desired) = desired else { continue };
             if coldness(desired) <= coldness(&info.tier) {
                 continue;
+            }
+            if self.apply_poisoned() {
+                break;
             }
             let opts = MoveOptions {
                 rate_bytes_per_sec,
