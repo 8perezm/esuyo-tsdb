@@ -3387,3 +3387,206 @@ fn repl_seal_capture_settle_cancellable_496() {
         .expect("retry seal");
     assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 2);
 }
+
+/// #520/#521 manual-WAL leader seed: day10 sealed (epoch1) with a
+/// post-seal tail, day11 present. Returns (engine, root, part10).
+#[cfg(any(test, feature = "fault-inject"))]
+fn seal_race_seed_520() -> (
+    Arc<crate::Engine>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = repl_test_engine(&root);
+    engine
+        .execute(
+            "CREATE TABLE t (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        )
+        .expect("create");
+    let mut vals = String::new();
+    for i in 1..=20i64 {
+        if !vals.is_empty() {
+            vals.push(',');
+        }
+        let sym = if i % 2 == 1 { "B" } else { "A" };
+        vals.push_str(&format!("({i},'2026-12-10T10:00:00','{sym}',1.0)"));
+    }
+    engine
+        .execute(&format!("INSERT INTO t VALUES {vals}"))
+        .expect("seed day10");
+    engine
+        .execute(
+            "INSERT INTO t VALUES (201,'2026-12-11T10:00:00','A',1.0),\
+             (202,'2026-12-11T10:00:00','A',1.0),(203,'2026-12-11T10:00:00','A',1.0),\
+             (204,'2026-12-11T10:00:00','A',1.0)",
+        )
+        .expect("seed day11 (rollover seals day10)");
+    crate::bg_seal::wait_all_settled(&root);
+    // Post-seal tail on day10: 2 more B rows (12 B total).
+    engine
+        .execute(
+            "INSERT INTO t VALUES (21,'2026-12-10T11:00:00','B',1.0),\
+             (22,'2026-12-10T11:00:00','A',1.0),(23,'2026-12-10T11:00:00','B',1.0),\
+             (24,'2026-12-10T11:00:00','A',1.0)",
+        )
+        .expect("day10 tail");
+    let part = root.join("2026.12.10").join("t");
+    (engine, root, part, dir)
+}
+
+/// #520/#521 choreography (manual WAL leader): `stmt_sql` parks in
+/// its marker-phase layout-settle gather (snapshot = no seal job);
+/// a real SEAL then logs its SealPartition record and parks its bg
+/// publish at point 3. Releasing the gather lets the statement reach
+/// its commit recheck while the seal publish is still in flight
+/// (live layout still the old epoch). Returns (stmt result, seal
+/// result, commit-record-logged-while-parked, flags). Everything is
+/// released before returning so a failure cannot wedge the suite.
+#[cfg(any(test, feature = "fault-inject"))]
+fn run_seal_race_520(
+    engine: &Arc<crate::Engine>,
+    root: &std::path::Path,
+    part: &std::path::Path,
+    stmt_sql: &str,
+) -> (String, String, bool, bool, bool, bool) {
+    use std::sync::mpsc;
+    let wal_last = |e: &Arc<crate::Engine>| -> u64 {
+        e.replication()
+            .and_then(|s| s.wal())
+            .map(|w| w.last_seq())
+            .unwrap_or(0)
+    };
+    let describe = |r| match r {
+        Ok(QueryResult::Command { rows_affected, .. }) => format!("ok:{rows_affected}"),
+        Ok(_) => "ok:other".to_string(),
+        Err(e) => format!("err:{e}"),
+    };
+    crate::bg_seal::set_gather_park_for_root(Some(root));
+    crate::bg_seal::set_pause_for_root(3, Some(part));
+    let (stmt_tx, stmt_rx) = mpsc::channel::<String>();
+    let eng = Arc::clone(engine);
+    let sql = stmt_sql.to_string();
+    let stmt_thread = std::thread::spawn(move || {
+        let _ = stmt_tx.send(describe(eng.execute(&sql)));
+    });
+    let gathered1 = crate::bg_seal::wait_gather_count(1, Duration::from_secs(30));
+    crate::bg_seal::release_gather_park();
+    let gathered2 = crate::bg_seal::wait_gather_count(2, Duration::from_secs(30));
+    let tip_before_seal = wal_last(engine);
+    let (seal_tx, seal_rx) = mpsc::channel::<String>();
+    let eng = Arc::clone(engine);
+    let seal_thread = std::thread::spawn(move || {
+        let _ = seal_tx.send(describe(
+            eng.execute("SEAL TABLE t FOR DATE '2026-12-10'"),
+        ));
+    });
+    let parked = crate::bg_seal::wait_pause(3, Duration::from_secs(30));
+    // SealPartition logged+applied (job scheduled and parked).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while wal_last(engine) <= tip_before_seal && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let seal_seq = wal_last(engine);
+    crate::bg_seal::set_gather_park_for_root(None);
+    crate::bg_seal::release_gather_park();
+    // Bounded poll: does the statement log its commit record behind
+    // the still-parked (in-flight) seal publish? Release repeatedly
+    // (the #366 pattern): an extra settle gather consumed between
+    // the statement-start settle and the marker-phase settle would
+    // otherwise park the statement on a later ticket until the
+    // gather deadline, masking the race.
+    let mut logged_while_parked = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if wal_last(engine) > seal_seq {
+            logged_while_parked = true;
+            break;
+        }
+        crate::bg_seal::release_gather_park();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    crate::bg_seal::release_pause();
+    let stmt_res = stmt_rx
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|_| "timeout".to_string());
+    let seal_res = seal_rx
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap_or_else(|_| "timeout".to_string());
+    let _ = stmt_thread.join();
+    let _ = seal_thread.join();
+    (stmt_res, seal_res, logged_while_parked, gathered1, gathered2, parked)
+}
+
+/// #521 (standalone/manual WAL): a DELETE whose marker-phase settle
+/// snapshot predates a SEAL must never log its DeleteCommitMarker
+/// behind the in-flight seal publish — pre-fix the marker logs, its
+/// apply waits the publish, fences on the new epoch and poisons the
+/// leader apply state (`outcome unknown ... poisoned`). Post-fix the
+/// statement drops its locks gate-free, settles, loses the layout
+/// recheck and retries internally to completion. N=1 race.
+#[test]
+fn delete_marker_never_logged_behind_pending_seal_521() {
+    let _serial = crate::bg_seal::serial366_lock();
+    let (engine, root, part, _dir) = seal_race_seed_520();
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t WHERE sym = 'B'"), 12);
+    let (stmt_res, seal_res, logged, g1, g2, parked) =
+        run_seal_race_520(&engine, &root, &part, "DELETE FROM t WHERE sym = 'B'");
+    let remaining_b = count496(&engine, "SELECT count(*) FROM t WHERE sym = 'B'");
+    let poisoned = engine
+        .replication()
+        .and_then(|s| s.apply_poison())
+        .is_some();
+    eprintln!(
+        "RACE521-DELETE stmt={stmt_res} seal={seal_res} logged_while_parked={logged} \
+         gathered=({g1},{g2}) parked={parked} remaining_b={remaining_b} poisoned={poisoned} N=1"
+    );
+    assert!(g1 && g2 && parked, "choreography never parked (N=1 race)");
+    assert!(
+        !logged,
+        "DeleteCommitMarker logged behind an in-flight seal publish (#521)"
+    );
+    assert_eq!(stmt_res, "ok:12", "DELETE must complete via internal retry");
+    assert_eq!(seal_res, "ok:1", "SEAL must complete (1 partition)");
+    assert!(!poisoned, "leader apply state poisoned (#521)");
+    assert_eq!(remaining_b, 0, "all B rows deleted exactly once");
+    engine
+        .execute("INSERT INTO t VALUES (301,'2026-12-11T10:00:00','A',1.0)")
+        .expect("writes still accepted after the race");
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t"), 17);
+}
+
+/// #520/#521 manual twin for UPDATE (the candidate-arm shape was an
+/// UpdateCommit): same choreography, statement must never log its
+/// UpdateCommit behind the in-flight seal publish. N=1 race.
+#[test]
+fn update_commit_never_logged_behind_pending_seal_521() {
+    let _serial = crate::bg_seal::serial366_lock();
+    let (engine, root, part, _dir) = seal_race_seed_520();
+    assert_eq!(count496(&engine, "SELECT count(*) FROM t WHERE sym = 'B'"), 12);
+    let (stmt_res, seal_res, logged, g1, g2, parked) = run_seal_race_520(
+        &engine,
+        &root,
+        &part,
+        "UPDATE t SET px = 9.0 WHERE sym = 'B'",
+    );
+    let updated = count496(&engine, "SELECT count(*) FROM t WHERE px = 9.0");
+    let poisoned = engine
+        .replication()
+        .and_then(|s| s.apply_poison())
+        .is_some();
+    eprintln!(
+        "RACE521-UPDATE stmt={stmt_res} seal={seal_res} logged_while_parked={logged} \
+         gathered=({g1},{g2}) parked={parked} updated={updated} poisoned={poisoned} N=1"
+    );
+    assert!(g1 && g2 && parked, "choreography never parked (N=1 race)");
+    assert!(
+        !logged,
+        "UpdateCommit logged behind an in-flight seal publish (#520/#521)"
+    );
+    assert_eq!(stmt_res, "ok:12", "UPDATE must complete via internal retry");
+    assert_eq!(seal_res, "ok:1", "SEAL must complete (1 partition)");
+    assert!(!poisoned, "leader apply state poisoned (#521)");
+    assert_eq!(updated, 12, "exactly the 12 B rows patched");
+}
