@@ -125,6 +125,13 @@ pub struct EngineOptions {
     /// `ESUYO_QUERY_MEMORY_LIMIT_BYTES` and, per wire session, with
     /// `SET esuyo_query_memory_limit`. Fast/streaming paths never charge.
     pub query_memory_limit_bytes: u64,
+    /// Operator-set ceiling for the per-query result-memory guard
+    /// (`esuyo_result_memory_limit`, round 2): the engine needs it
+    /// so ALTER ROLE validation can apply the same non-superuser
+    /// ceiling rule as for the query limit. `0` disables the guard
+    /// (no ceiling), mirroring the server config default; the wire
+    /// server sets it from `--result-memory-limit-bytes`.
+    pub result_memory_limit_bytes: u64,
     /// Process-wide budget across all active statements' retained
     /// bytes. `0` disables the guard. Default 4 GiB, overridable with
     /// `ESUYO_TOTAL_MEMORY_LIMIT_BYTES`. Engine construction sets the
@@ -168,6 +175,7 @@ impl Default for EngineOptions {
             vacuum_min_waste_bytes: bytes,
             query_memory_limit_bytes: mem_budget::env_limit(mem_budget::QUERY_LIMIT_ENV)
                 .unwrap_or_else(mem_budget::default_query_limit),
+            result_memory_limit_bytes: 0,
             total_memory_limit_bytes: mem_budget::env_limit(mem_budget::TOTAL_LIMIT_ENV)
                 .unwrap_or_else(mem_budget::default_total_limit),
             tiers: Vec::new(),
@@ -886,6 +894,20 @@ impl Engine {
         } else {
             Ok(())
         }
+    }
+
+    /// The refusal error when this node's apply state is poisoned
+    /// (#505), for writer paths that never reach the planner gate
+    /// (tier layout statements, role-catalog DDL): those paths write
+    /// node-local state the log never carries, so on a poisoned node
+    /// (live tree may not match the applied watermark; restart
+    /// required) reporting success would silently diverge or lose
+    /// the write at the next snapshot/resync. `None` when not
+    /// poisoned (healthy followers keep their node-local writes).
+    pub(crate) fn apply_poison_error(&self) -> Option<Error> {
+        let state = self.replication()?;
+        state.apply_poison()?;
+        Some(state.read_only_error())
     }
 
     /// The on-disk root, if this is an on-disk engine.

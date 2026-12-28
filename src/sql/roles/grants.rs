@@ -1312,6 +1312,13 @@ impl crate::Engine {
             self.require_schema_usage(ident)?;
             self.require_owner(ident, n, n)?;
         }
+        // #177: capture allocator ids before removal so every
+        // session's currval/lastval state for these sequences can be
+        // invalidated once the drop commits (PG 18.7 semantics).
+        let seq_ids: Vec<u64> = names
+            .iter()
+            .filter_map(|n| ident.catalog.sequences.get(n).map(|d| d.id))
+            .collect();
         let (cat, base, ticket) = self.mutate_catalog(|cat, _eng| {
             for n in &names {
                 cat.sequences.remove(n);
@@ -1321,7 +1328,20 @@ impl crate::Engine {
             }
             Ok(())
         })?;
-        crate::sql::exec::commit_role_catalog(self, cat, &base, ticket, "DROP SEQUENCE", cancel)
+        let committed = crate::sql::exec::commit_role_catalog(
+            self,
+            cat,
+            &base,
+            ticket,
+            "DROP SEQUENCE",
+            cancel,
+        );
+        if committed.is_ok() {
+            for id in &seq_ids {
+                self.sequences().forget_sequence(*id);
+            }
+        }
+        committed
     }
 
     pub(super) fn stmt_alter_default_privileges(

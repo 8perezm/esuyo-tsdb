@@ -2081,12 +2081,14 @@ async fn run() -> ExitCode {
             Arc::new(Engine::in_memory_with_options(EngineOptions {
                 replication: Some(Arc::clone(state)),
                 query_memory_limit_bytes: args.query_memory_limit_bytes,
+                result_memory_limit_bytes: args.result_memory_limit_bytes,
                 total_memory_limit_bytes: args.total_memory_limit_bytes,
                 ..EngineOptions::default()
             }))
         } else {
             Arc::new(Engine::in_memory_with_options(EngineOptions {
                 query_memory_limit_bytes: args.query_memory_limit_bytes,
+                result_memory_limit_bytes: args.result_memory_limit_bytes,
                 total_memory_limit_bytes: args.total_memory_limit_bytes,
                 ..EngineOptions::default()
             }))
@@ -2107,6 +2109,7 @@ async fn run() -> ExitCode {
         let opts = EngineOptions {
             replication: repl_state.clone(),
             query_memory_limit_bytes: args.query_memory_limit_bytes,
+            result_memory_limit_bytes: args.result_memory_limit_bytes,
             total_memory_limit_bytes: args.total_memory_limit_bytes,
             tiers: parsed_tiers,
             tier_move_rate_bytes_per_sec: args.tier_move_rate_bytes_per_sec.unwrap_or(0),

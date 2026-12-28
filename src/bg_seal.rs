@@ -354,6 +354,32 @@ fn repl_state_for_part_root(
         .map(|(_, root, s)| (root, s))
 }
 
+/// Run `f` under the owning engine's snapshot gate (read side),
+/// polling so a shutdown `stop` flag can abandon the wait (#248
+/// round 2: the drop-trash reaper's sweep must not race a snapshot
+/// — snapshots hold `snapshot_gate_write` for their whole walk —
+/// and must still stop promptly when its Database drops). Returns
+/// `None` when `stop` fired before the gate was acquired. Engines
+/// without replication state run `f` directly.
+pub(crate) fn with_snapshot_gate_read_cancellable<R>(
+    root: &Path,
+    stop: &AtomicBool,
+    f: impl FnOnce() -> R,
+) -> Option<R> {
+    let Some((_, repl)) = repl_state_for_part_root(root) else {
+        return Some(f());
+    };
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(_gate) = repl.try_snapshot_gate_read() {
+            return Some(f());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Clamp the owning engine's seal watermark below `seq` until the
 /// publish that `seq` scheduled settles (see
 /// `ReplState::note_seal_pending`). No-op for seq 0 and engines

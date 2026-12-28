@@ -4636,6 +4636,11 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   `0` fails with SQLSTATE `42501`
   (`permission denied to set parameter "esuyo_query_memory_limit"`),
   including via `SET LOCAL`, `set_config(...)` and `ALTER ROLE ... SET`.
+  `ALTER ROLE ... SET esuyo_query_memory_limit = ...` (likewise
+  `esuyo_result_memory_limit` and `esuyo_timestamp_precision`) is stored
+  per role and takes effect at the role's next login, like other
+  per-role settings; `ALTER ROLE ... RESET <name>` removes it again.
+  An invalid value is refused (`22023`) instead of being stored.
   A larger value in the startup-packet `options` is not an error: it is
   ignored and the session runs under the operator limit. The same rule applies to
   `esuyo_result_memory_limit` when the operator sets

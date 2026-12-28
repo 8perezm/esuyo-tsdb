@@ -236,8 +236,13 @@ impl Engine {
             }
             if w1.eq_ignore_ascii_case("all") && after1.trim().is_empty() {
                 // Embedded `RESET ALL`: forget this session's
-                // set_config values too (#176 store).
+                // set_config values too (#176 store), then round 2:
+                // re-resolve the login owner's role limits through
+                // the one resolver (PG boot-value restore).
                 session_guc::current_reset(None);
+                let sid = super::sequences::current_session_id();
+                let owner = self.identity_for_session(sid).login_user;
+                self.resolve_role_limits_store(sid, &owner, &super::session_guc::ROLE_LIMIT_GUCS);
                 return tag("RESET");
             }
             if !is_tz {
@@ -253,6 +258,16 @@ impl Engine {
                 let name = w1.trim().trim_matches('"').to_ascii_lowercase();
                 if !name.is_empty() && after1.trim().is_empty() {
                     session_guc::current_reset(Some(&name));
+                    // Round 2: resetting a limit name re-resolves
+                    // the login owner's stored value for it.
+                    if let Some(&guc) = super::session_guc::ROLE_LIMIT_GUCS
+                        .iter()
+                        .find(|g| **g == name.as_str())
+                    {
+                        let sid = super::sequences::current_session_id();
+                        let owner = self.identity_for_session(sid).login_user;
+                        self.resolve_role_limits_store(sid, &owner, &[guc]);
+                    }
                     return tag("RESET");
                 }
                 return Ok(None);
