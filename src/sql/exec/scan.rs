@@ -2063,6 +2063,36 @@ pub(super) fn source_output_columns(
     })
 }
 
+/// Per-partition top-`k` trim of materialisation selections.
+/// Outlined (`#[inline(never)]`, round 3) so the trim loop cannot
+/// perturb `materialize_table`'s shared gather codegen vs main —
+/// measured +4.151% on `unsealed_post` (identical work counters)
+/// with it inline, on a shape where the trim never even runs.
+#[inline(never)]
+fn trim_materialize_selections(
+    handle: &TableHandle,
+    schema: &[ColumnDef],
+    sources: &[PartitionSource<'_>],
+    src_dates: &[Date],
+    sel_pairs: &mut [(SourceSelection, Vec<bool>)],
+    ti: usize,
+    desc: bool,
+    k: usize,
+) {
+    for ((sel, _mask), (source, date)) in sel_pairs
+        .iter_mut()
+        .zip(sources.iter().zip(src_dates.iter()))
+    {
+        let taken = std::mem::replace(sel, SourceSelection::Range(0..0));
+        let trimmed = trim_selection_topk(handle, *date, schema, source, taken, Some(ti), desc, k);
+        *sel = if selection_intersects_deleted(source, &trimmed) {
+            SourceSelection::Range(0..source.row_count())
+        } else {
+            trimmed
+        };
+    }
+}
+
 /// Materialise one base table as a relation, opening only `needed`
 /// columns (plus predicate columns) and pruning partitions with the
 /// pushed-down predicates (leaf-schema indexes).
@@ -2188,27 +2218,16 @@ pub(super) fn materialize_table(
     if let Some((desc, k)) = topk_trim {
         if preds.is_empty() {
             if let Some(ti) = handle.designated_ts_index() {
-                for ((sel, _mask), (source, date)) in sel_pairs
-                    .iter_mut()
-                    .zip(sources.iter().zip(src_dates.iter()))
-                {
-                    let taken = std::mem::replace(sel, SourceSelection::Range(0..0));
-                    let trimmed = trim_selection_topk(
-                        &handle,
-                        *date,
-                        &schema,
-                        source,
-                        taken,
-                        Some(ti),
-                        desc,
-                        k,
-                    );
-                    *sel = if selection_intersects_deleted(source, &trimmed) {
-                        SourceSelection::Range(0..source.row_count())
-                    } else {
-                        trimmed
-                    };
-                }
+                trim_materialize_selections(
+                    &handle,
+                    &schema,
+                    &sources,
+                    &src_dates,
+                    &mut sel_pairs,
+                    ti,
+                    desc,
+                    k,
+                );
             }
         }
     }

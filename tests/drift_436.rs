@@ -546,3 +546,120 @@ fn asof_tail_big_postwhere_examined_bounded() {
         stats.asof_right_rows_examined
     );
 }
+
+#[test]
+fn asof_unsealed_postwhere_late_decline_exact_fallback() {
+    // Round 3 (`unsealed_post`, reviewer NO-GO +4.151% on dev-03):
+    // NOTHING is sealed, so appends auto-seal the early quotes
+    // partitions (parted body + 2000-row tail each) while the final
+    // partition stays unsealed and over the direct path's
+    // left x rows cap. The direct path therefore declines — but
+    // only at that last partition. Pre-fix, the loop paid full
+    // per-partition setup (ts/symbol reads, indexed-tail builds)
+    // for every earlier partition before declining (~2.2 ms of a
+    // 62 ms query at identical work counters). The round-3
+    // eligibility pre-pass must decline from metadata alone,
+    // before any column reads or tail builds, and the answers
+    // must stay exact against the unlimited oracle.
+    //
+    // Path assertion: the materialised fallback ran over the whole
+    // left side (`materialised_join_rows == left rows`); the direct
+    // path leaves that counter at zero. (Timing proof is the
+    // dev-03 ABBA block in the round-3 report; this test pins the
+    // exact-answers + fallback-selection contract.)
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open(dir.path()).expect("open disk engine");
+    ok(
+        &engine,
+        "CREATE TABLE trades (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    ok(
+        &engine,
+        "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    let mut seq: i64 = 0;
+    for day in 0..DAYS {
+        let base = BASE_NS + (day as i64) * 86_400 * NS_PER_SEC;
+        for _chunk_start in (0..PER_DAY).step_by(500) {
+            let mut sql = String::from("INSERT INTO trades (id, ts, sym, px, qty) VALUES ");
+            for j in 0..500 {
+                seq += 1;
+                if j > 0 {
+                    sql.push_str(", ");
+                }
+                let secs = (seq * 37) % 86_400;
+                let sym = SYMS[(seq as usize) % SYMS.len()];
+                let px = 100.0 + ((seq % 997) as f64) * 0.5;
+                sql.push_str(&format!(
+                    "({seq}, '{}', '{sym}', {px}, {})",
+                    fmt_ts(base + secs * NS_PER_SEC),
+                    (seq % 1000) + 1
+                ));
+            }
+            ok(&engine, &sql);
+        }
+        let mut sql = String::from("INSERT INTO quotes (ts, sym, px) VALUES ");
+        for i in 0..100usize {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            let secs = ((i * 7919 + day * 104_729) % 86_400) as i64;
+            sql.push_str(&format!(
+                "('{}', '{}', {})",
+                fmt_ts(base + secs * NS_PER_SEC),
+                SYMS[i % SYMS.len()],
+                50.0 + i as f64
+            ));
+        }
+        ok(&engine, &sql);
+        // No SEAL: appends to later dates auto-seal earlier ones.
+    }
+    // Late quotes tails on every date (2,000/day, px all pass the
+    // post-join predicate below).
+    for day in 0..DAYS {
+        let base = BASE_NS + (day as i64) * 86_400 * NS_PER_SEC;
+        let mut sql = String::from("INSERT INTO quotes (ts, sym, px) VALUES ");
+        for j in 0..2000i64 {
+            if j > 0 {
+                sql.push_str(", ");
+            }
+            let secs = (j * 7919 + (day as i64) * 104_729) % 86_400;
+            sql.push_str(&format!(
+                "('{}', '{}', {})",
+                fmt_ts(base + secs * NS_PER_SEC),
+                SYMS[(j as usize) % SYMS.len()],
+                2000.0 + j as f64
+            ));
+        }
+        ok(&engine, &sql);
+    }
+
+    let full = rows(
+        &engine,
+        &format!("{ASOF_Q} WHERE q.px > 140.0 ORDER BY t.ts, t.sym"),
+    );
+    assert!(full.len() > 40, "oracle too small: {} rows", full.len());
+    let (got, stats) = rows_with_stats(
+        &engine,
+        &format!("{ASOF_Q} WHERE q.px > 140.0 ORDER BY t.ts, t.sym LIMIT 20"),
+    );
+    assert_eq!(got, slice(&full, 0, 20), "LIMIT 20 must equal full[..20]");
+    assert_eq!(
+        stats.materialised_join_rows,
+        (DAYS * PER_DAY) as u64,
+        "unsealed shape must take the materialised fallback (pre-pass decline)"
+    );
+    let (got_off, stats_off) = rows_with_stats(
+        &engine,
+        &format!("{ASOF_Q} WHERE q.px > 140.0 ORDER BY t.ts, t.sym LIMIT 20 OFFSET 20"),
+    );
+    assert_eq!(
+        got_off,
+        slice(&full, 20, 20),
+        "LIMIT 20 OFFSET 20 must equal full[20..40]"
+    );
+    assert_eq!(
+        stats_off.materialised_join_rows,
+        stats.materialised_join_rows
+    );
+}

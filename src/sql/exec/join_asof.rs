@@ -481,6 +481,34 @@ pub(super) fn decompose_asof(
     })
 }
 
+/// Scan-trim eligibility for the ASOF left side (see the call site
+/// in `execute_asof_join`). Outlined (`#[inline(never)]`, round 3)
+/// so the added decision code cannot perturb `execute_asof_join`'s
+/// materialised-fallback codegen vs main — measured +4.151% on
+/// `unsealed_post` (identical work counters) with it inline.
+#[inline(never)]
+fn asof_left_scan_trim(
+    engine: &crate::Engine,
+    left: &SourcePlan,
+    left_topk: &Option<LeftTopK>,
+    post_preds_empty: bool,
+) -> Option<(bool, usize)> {
+    match (left_topk, left) {
+        (Some(hint), SourcePlan::Table { name, sample, .. })
+            if sample.is_none() && engine.use_attributes() && post_preds_empty =>
+        {
+            match (hint.order_by.first(), engine.lookup_table(name)) {
+                (Some(item), Ok(handle)) => match (&item.expr, handle.designated_ts_index()) {
+                    (Expr::Column { idx, .. }, Some(ti)) if *idx == ti => Some((item.desc, hint.k)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn execute_asof_join(
     engine: &crate::Engine,
     left: &SourcePlan,
@@ -564,21 +592,10 @@ pub(super) fn execute_asof_join(
     // trimmed union is a superset of the global top-`k` (per-slice
     // top-`k` with boundary-tie extension), and `trim_left_topk`
     // below still selects the exact rows from it. Any other shape
-    // keeps the materialise-then-trim path.
-    let scan_trim: Option<(bool, usize)> = match (&left_topk, left) {
-        (Some(hint), SourcePlan::Table { name, sample, .. })
-            if sample.is_none() && engine.use_attributes() && post_preds.is_empty() =>
-        {
-            match (hint.order_by.first(), engine.lookup_table(name)) {
-                (Some(item), Ok(handle)) => match (&item.expr, handle.designated_ts_index()) {
-                    (Expr::Column { idx, .. }, Some(ti)) if *idx == ti => Some((item.desc, hint.k)),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        _ => None,
-    };
+    // keeps the materialise-then-trim path. The decision lives in
+    // `asof_left_scan_trim` (outlined, round 3) so this function's
+    // fallback codegen stays identical to main's.
+    let scan_trim = asof_left_scan_trim(engine, left, &left_topk, post_preds.is_empty());
     let left_rel = match (left, scan_trim) {
         (
             SourcePlan::Table {
@@ -1111,6 +1128,35 @@ fn try_asof_direct(
         }
         mem_guard = handle.mem_guard();
         let guard = mem_guard.as_ref()?;
+        // Eligibility pre-pass (round 3, mirror of the disk one
+        // below): decline before cloning any partition's ts column
+        // when a later partition would decline the whole direct
+        // path anyway (auto-sealed early partitions, unsealed tail
+        // of the date range). Checks mirror the loop below exactly;
+        // the loop still re-verifies everything it relies on.
+        for date in &dates {
+            let Some(columns) = guard.get(date) else {
+                continue;
+            };
+            let rows = match columns.get(right_time_idx) {
+                Some(super::super::catalog::MemColumn::Timestamp(v)) => v.len(),
+                _ => return None,
+            };
+            if handle.mem_sorted_flag(*date) {
+                continue;
+            }
+            let accepted = key_right_idx.is_some()
+                && match (handle.cluster_col_idx(), handle.parted_index_for(*date)) {
+                    (Some(cidx), Ok(Some(pi))) => {
+                        Some(cidx) == key_right_idx && pi.body_rows() <= rows
+                    }
+                    (_, Err(e)) => return Some(Err(e)),
+                    _ => false,
+                };
+            if !accepted {
+                return None;
+            }
+        }
         for date in &dates {
             let Some(columns) = guard.get(date) else {
                 continue;
@@ -1180,7 +1226,59 @@ fn try_asof_direct(
         }
     } else {
         mem_guard = None;
-        for (date, snap) in dates.iter().zip(handle.disk_snapshots_grouped(&dates)) {
+        let snaps = handle.disk_snapshots_grouped(&dates);
+        // Eligibility pre-pass (round 3): run the loop's per-partition
+        // decline checks (tombstones, sorted flag, parted body,
+        // never-sealed cluster/cap eligibility) over ALL snapshots
+        // first, using only metadata the snapshots already carry —
+        // no ts/symbol column reads, no tail builds. Without it, a
+        // shape whose LAST partition declines (e.g. auto-sealed
+        // early partitions + an unsealed final partition over the
+        // left x rows cap, `unsealed_post`) paid full per-partition
+        // setup for every earlier partition before falling back
+        // (+3.5% vs main at identical work counters; segment pricing
+        // put the whole entry-to-decline span at ~2.2 ms of the
+        // 62 ms query). The loop below re-verifies every check it
+        // relies on, so acceptance semantics are unchanged.
+        let mut checked_snaps = Vec::with_capacity(snaps.len());
+        for snap in snaps {
+            let snap = match snap {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            if snap
+                .deleted
+                .as_ref()
+                .is_some_and(|d| d.any_deleted_in(0..snap.row_count))
+            {
+                return None;
+            }
+            let part = snap.partition.as_ref();
+            let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
+            let rows = match part.row_count() {
+                Ok(n) => n,
+                Err(e) => return Some(Err(e)),
+            };
+            if rows > 0 && !sorted_whole {
+                let pi_ok = match key_col_name.as_ref() {
+                    Some(col) => match part.parted_index(col) {
+                        Ok(Some(pi)) => pi.body_rows() <= rows,
+                        Ok(_) => false,
+                        Err(e) => return Some(Err(e)),
+                    },
+                    None => false,
+                };
+                if !pi_ok
+                    && !(key_right_idx.is_some()
+                        && handle.cluster_col_idx() == key_right_idx
+                        && (left_rel.len as u64).saturating_mul(rows as u64) <= 5_000_000)
+                {
+                    return None;
+                }
+            }
+            checked_snaps.push(Ok(snap));
+        }
+        for (date, snap) in dates.iter().zip(checked_snaps) {
             let snap = match snap {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),

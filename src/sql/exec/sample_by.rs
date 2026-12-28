@@ -1386,12 +1386,22 @@ fn try_sample_by_parted(
                             let (wrange, wrows) = &work_spans[si];
                             stats.rows_scanned += *wrows;
                             wave_slices.extend(work[wrange.clone()].iter().cloned());
+                            processed += 1;
                         }
                         None => wave_plain.push(di),
                     }
-                    processed += 1;
                     di += 1;
-                    if wave_slices.len() >= wave_target_slices {
+                    // Round 3: plain-only stretches must also form
+                    // waves. With no slice work the slice target is
+                    // never reached, so the collector previously ran
+                    // to the last date and the stop never applied on
+                    // the generic path (20 per-date generic
+                    // executions over the whole table where main
+                    // pays one bulk execution: +2.1% on
+                    // sampleby_tail). Mini-waves of 4 plain dates
+                    // bound the per-execution fixed overhead while
+                    // stopping within one wave of the needed prefix.
+                    if wave_slices.len() >= wave_target_slices || wave_plain.len() >= 4 {
                         break;
                     }
                 }
@@ -1409,6 +1419,7 @@ fn try_sample_by_parted(
                 // (plan clone, partition opens) otherwise costs more
                 // than the prefix saves on small/sealed tables.
                 for pdi in &wave_plain {
+                    processed += 1;
                     if plain_rows[*pdi] == 0 {
                         continue;
                     }
@@ -1418,6 +1429,9 @@ fn try_sample_by_parted(
                     };
                     groups += nonnull_groups(&rows);
                     tail_rows.extend(rows);
+                    if groups >= stop_k {
+                        break;
+                    }
                 }
             }
             stats.partitions_scanned += processed;
