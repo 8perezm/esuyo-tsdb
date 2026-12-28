@@ -584,7 +584,13 @@ SELECT TIMESTAMPTZ '2024-01-15 17:00:00+00' AT TIME ZONE 'America/New_York';
 
 - **Round-3 temporal details.** A connection's startup timezone is
   honoured: `options=-c timezone=…`, a direct `timezone`/`TimeZone`
-  startup parameter and `PGTZ` all seed the session zone, and the zone
+  startup parameter and `PGTZ` all seed the session zone. A startup
+  packet whose `options` string is malformed (a bare `-c` name, a
+  stray token, a quoted or unknown parameter name) is refused at
+  connect time with PostgreSQL's SQLSTATEs (`42601`/`42704`, and
+  `55P02` for `is_superuser`), on direct connections and through
+  the gateway alike; integer-ms timeout values follow PostgreSQL's
+  grammar, hex/octal/binary forms included. The zone
   and styles are reported as `ParameterStatus` (`timezone` and
   `TimeZone`, `intervalstyle`, `datestyle`) at connect and on `SET`.
   `SET intervalstyle` accepts `postgres`, `postgres_verbose`,
@@ -4642,7 +4648,10 @@ Differences that will bite if you assume stock PostgreSQL behaviour:
   per-role settings; `ALTER ROLE ... RESET <name>` removes it again.
   An invalid value is refused (`22023`) instead of being stored.
   A larger value in the startup-packet `options` is not an error: it is
-  ignored and the session runs under the operator limit. The same rule applies to
+  dropped and the session runs under the login role's stored value
+  when one exists, otherwise under the operator limit — the same
+  answer on a direct connection and through the gateway, including
+  after a `set_config(...)` raise. The same rule applies to
   `esuyo_result_memory_limit` when the operator sets
   `--result-memory-limit-bytes` to a positive value. When the
   operator limit is `0` (no limit set), any session value is allowed.
