@@ -2275,3 +2275,92 @@ fn window_join_partition_skip_matches_reference() {
         failures.join("\n\n")
     );
 }
+
+/// Issue #365: WINDOW JOIN `first()`/`last()` with a `FILTER` clause
+/// must honour the filter on every kernel (the direct typed queues
+/// and the materialised sliding queue), exactly like the plain /
+/// GROUP BY / SAMPLE BY paths since #293. Rows rejected by FILTER
+/// never compete — including the WJ prevailing row — while a genuine
+/// NULL value whose row passes the filter still wins (#293).
+#[test]
+fn window_join_first_last_filter_honoured() {
+    let engine = Engine::in_memory();
+    create(&engine, "trades", false);
+    create(&engine, "quotes", false);
+    ok(
+        &engine,
+        "INSERT INTO quotes VALUES \
+         (1, '2026-12-11 10:00:00', 'A', 'X', 100.0, 1), \
+         (2, '2026-12-11 10:01:00', 'A', 'X', 101.0, 5), \
+         (3, '2026-12-11 10:02:00', 'A', 'X', NULL, 5), \
+         (4, '2026-12-11 10:03:00', 'A', 'X', 103.0, 1), \
+         (5, '2026-12-11 10:04:00', 'A', 'X', 104.0, 5), \
+         (6, '2026-12-11 10:05:00', 'B', 'X', 999.0, 9)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO trades VALUES \
+         (1, '2026-12-11 10:02:00', 'A', 'X', 0.0, 1), \
+         (2, '2026-12-11 10:20:00', 'A', 'X', 0.0, 1)",
+    );
+    let cell = |s: &str| Some(s.to_string());
+
+    // WJ1 window around trade 1 covers quotes 1..5 (all 'A').
+    // FILTER (qty > 1) keeps rows 2, 3 (NULL px) and 5.
+    let sql = "SELECT t.id, \
+               first(q.px) FILTER (WHERE q.qty > 1), \
+               last(q.px) FILTER (WHERE q.qty > 1), \
+               first(q.px), last(q.px), \
+               first(q.qty) FILTER (WHERE q.px IS NULL), \
+               last(q.qty) FILTER (WHERE q.qty > 100), \
+               sum(q.px) FILTER (WHERE q.qty > 1), \
+               first(q.px) FILTER (WHERE q.qty > 1 AND q.px IS NULL) \
+               FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+               RANGE BETWEEN 10m PRECEDING AND 10m FOLLOWING WJ1 \
+               WHERE t.id = 1 ORDER BY t.id";
+    let expected = vec![vec![
+        cell("1"),
+        cell("101"), // first passing row, not filtered row 1 (100)
+        cell("104"), // last passing row (row 5; row 4's 103 filtered)
+        cell("100"), // unfiltered control
+        cell("104"), // unfiltered control
+        cell("5"),   // only row 3 passes (px NULL); its qty wins
+        None,        // every row filtered out -> NULL, not an extremal row
+        cell("205"), // 101 + 104 (NULL skipped); already worked pre-fix
+        None,        // row 3 passes and its px is genuinely NULL (#293)
+    ]];
+    assert_eq!(
+        texts(&engine, sql),
+        expected,
+        "direct WJ1 FILTER first/last"
+    );
+    assert_eq!(
+        texts(&engine, &force_generic(sql)),
+        expected,
+        "materialised WJ1 FILTER first/last"
+    );
+
+    // Prevailing row (WJ): trade 2's window is empty, so the set is
+    // the single prevailing quote (row 5, qty 5, px 104). A FILTER
+    // rejecting it must leave first/last NULL; a passing FILTER
+    // returns its px.
+    let sql2 = "SELECT t.id, \
+                first(q.px) FILTER (WHERE q.qty > 100), \
+                last(q.px) FILTER (WHERE q.qty > 100), \
+                first(q.px) FILTER (WHERE q.qty > 1), \
+                last(q.px) \
+                FROM trades t WINDOW JOIN quotes q ON (t.sym = q.sym) \
+                RANGE BETWEEN 2m PRECEDING AND 2m FOLLOWING WJ \
+                WHERE t.id = 2 ORDER BY t.id";
+    let expected2 = vec![vec![cell("2"), None, None, cell("104"), cell("104")]];
+    assert_eq!(
+        texts(&engine, sql2),
+        expected2,
+        "direct WJ prevailing FILTER first/last"
+    );
+    assert_eq!(
+        texts(&engine, &force_generic(sql2)),
+        expected2,
+        "materialised WJ prevailing FILTER first/last"
+    );
+}
