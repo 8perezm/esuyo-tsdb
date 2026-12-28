@@ -582,6 +582,22 @@ fn raft_append_partitioned(
                         &[(t.to_string(), d)],
                         &|| check_token(cancel),
                     )?;
+                    // #522: a logged VACUUM reaches this same seed
+                    // the same way — its record applies (scheduling
+                    // the bg job) between the pre-reserve wait and
+                    // here, e.g. an INSERT that queued on the submit
+                    // lock behind the vacuum's pipeline barrier.
+                    // Without this wait the seed reads the
+                    // pre-publish physical count and the Append —
+                    // proposed after the vacuum record — LogGaps at
+                    // apply on every node once the publish shrinks
+                    // the partition. Mirrors the manual seed barrier
+                    // in `pipeline_submit_insert`.
+                    crate::bg_vacuum::wait_pending_vacuum_cancellable(
+                        root,
+                        &[(t.to_string(), d)],
+                        &|| check_token(cancel),
+                    )?;
                 }
                 handle.physical_row_count_for_date(d).map(|n| n as u64)
             },

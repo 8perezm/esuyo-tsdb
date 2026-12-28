@@ -833,6 +833,11 @@ async fn committed_copy_snapshot_matches_wal_history() {
         "COPY snapshot matches WAL history"
     );
     assert_eq!(rows(&snap).len(), 7);
+    // Round 4 (#514): snapshot install takes an exclusive directory
+    // lock on the incoming tree before renaming it, so the oracle
+    // engine holding this tree as its hot root must be dropped
+    // first (a live owner of the incoming inode refuses the install).
+    drop(snap);
 
     // Bootstrap a follower from the snapshot and replay the tail (none
     // beyond the copy here) — it must be identical.

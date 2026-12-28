@@ -1457,3 +1457,354 @@ fn restart_seeded_verify_stamp_race_refused_495() {
     );
     eprintln!("boot495r4: verify-stamp race refused, synced unchanged");
 }
+
+/// #509: replay of a DeleteCommit whose pointer survived but whose
+/// bitmap payload rename was lost (power loss in the publish→flip
+/// window; replicated staging name likewise gone) must NOT take the
+/// duplicate-skip path — it must re-publish, rebuilding the bitmap
+/// from the record bytes. Pre-fix, the duplicate check matched on
+/// pointer txid+layout alone and skipped, leaving a dangling live
+/// pointer (campaign seed 12001 cut@4434: `deleted bitmap: tx …
+/// bitmap file .del-….bm missing for live pointer`).
+#[test]
+fn delete_commit_replay_rebuilds_missing_bitmap_509() {
+    use crate::QueryResult;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let state = ReplState::new(
+        root.clone(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "delete-replay-missing-bitmap-509".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00','AAA',1.5), \
+                 ('2026-12-11 10:00:01','BBB',2.5), \
+                 ('2026-12-11 10:00:02','CCC',3.5)",
+        )
+        .expect("seed");
+
+    let date = Date::new(2026, 12, 11).expect("date");
+    let part_root = root.join("2026.12.11").join("t");
+    let handle = engine.lookup_table("t").expect("handle");
+    let layout = handle
+        .current_layout_desc_for_date(date)
+        .expect("live layout");
+    let txid = 509_001u64;
+    // Row 1 (BBB) deleted: LSB-first bit 1 of byte 0.
+    let bitmap = vec![0b0000_0010u8];
+    let record = crate::repl::RecordKind::DeleteCommit {
+        txid,
+        table: "t".to_string(),
+        schema_version: handle.schema_version(),
+        now_ns: 0,
+        partitions: vec![crate::repl::DeletePartitionCommit {
+            date,
+            layout,
+            snapshot_end: 3,
+            deleted_count: 1,
+            bitmap: bitmap.clone(),
+        }],
+    };
+    let apply = |engine: &Engine| {
+        let _lock = engine.repl_write_lock().lock();
+        engine.log_and_apply_locked(record.clone())
+    };
+    apply(&engine).expect("first DeleteCommit apply");
+
+    let bm_name = format!(".del-{txid}.bm");
+    let bm_path = part_root.join(&bm_name);
+    assert!(bm_path.is_file(), "bitmap published by first apply");
+    let syms = |engine: &Engine| -> Vec<String> {
+        match engine.execute("SELECT sym FROM t ORDER BY ts").expect("select") {
+            QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r[0].clone().expect("sym"))
+                .collect(),
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    };
+    assert_eq!(syms(&engine), ["AAA", "CCC"], "BBB deleted by first apply");
+
+    // Simulate the #509 power-loss reconstruction: pointer rename
+    // kept, payload rename (and staging name) lost.
+    std::fs::remove_file(&bm_path).expect("drop payload");
+    assert!(
+        part_root.join(".deleted").is_file(),
+        "pointer survives the loss"
+    );
+
+    // Replay of the same record must rebuild the payload from the
+    // record bytes instead of duplicate-skipping.
+    apply(&engine).expect("replay DeleteCommit apply");
+    assert_eq!(
+        std::fs::read(&bm_path).expect("bitmap rebuilt by replay"),
+        bitmap,
+        "replay must rebuild the missing bitmap payload from the record"
+    );
+    assert_eq!(syms(&engine), ["AAA", "CCC"], "delete still in effect");
+}
+
+/// #509 B-shape: the applied watermark is persisted PAST a
+/// DeleteCommit whose bitmap payload rename was lost (pointer kept,
+/// staging gone). Program order should make this unreachable (every
+/// persisted-applied advancement is preceded by a sync covering the
+/// partition dir after the payload rename — the pointer flip's own
+/// dir sync suffices — and snapshot install syncs the tree before
+/// `set_applied_persisted`), but the state is constructible on disk
+/// and boot must not strand it: recovery defers the pointer to WAL
+/// replay, yet replay normally starts after the persisted applied
+/// seq and would never re-apply the record. `load_replay_scope`
+/// detects deferred missing payloads, finds the producing record in
+/// its existing boot scan, and lowers the applied replay floor to
+/// just below it so replay rebuilds the payload (seal-floor
+/// precedent). Pre-fix this test fails: the payload stays missing
+/// and SELECT fences with CorruptColumnFile.
+#[test]
+fn replay_rebuilds_payload_below_applied_floor_509() {
+    use crate::QueryResult;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let open = |root: &std::path::Path| -> (Arc<Engine>, Arc<ReplState>) {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "bshape-509".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        (engine, state)
+    };
+
+    let txid = 509_002u64;
+    let bitmap = vec![0b0000_0010u8];
+    let bm_path = root.join("2026.12.11").join("t").join(format!(".del-{txid}.bm"));
+    // Phase 1 (pre-crash process): create + seed + DeleteCommit,
+    // then checkpoint so the persisted applied/synced watermarks
+    // cover the DeleteCommit seq.
+    {
+        let (engine, _state) = open(&root);
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                     ('2026-12-11 10:00:00','AAA',1.5), \
+                     ('2026-12-11 10:00:01','BBB',2.5), \
+                     ('2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("seed");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let handle = engine.lookup_table("t").expect("handle");
+        let layout = handle
+            .current_layout_desc_for_date(date)
+            .expect("live layout");
+        let record = crate::repl::RecordKind::DeleteCommit {
+            txid,
+            table: "t".to_string(),
+            schema_version: handle.schema_version(),
+            now_ns: 0,
+            partitions: vec![crate::repl::DeletePartitionCommit {
+                date,
+                layout,
+                snapshot_end: 3,
+                deleted_count: 1,
+                bitmap: bitmap.clone(),
+            }],
+        };
+        {
+            let _lock = engine.repl_write_lock().lock();
+            engine.log_and_apply_locked(record).expect("apply delete");
+        }
+        assert!(bm_path.is_file(), "bitmap published in phase 1");
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint persists applied past the delete");
+    }
+
+    // The B-shape on disk: live pointer kept, payload rename lost,
+    // persisted applied already past the producing record.
+    std::fs::remove_file(&bm_path).expect("drop payload (lost rename)");
+
+    // Phase 2 (reboot): recovery defers the pointer; replay must
+    // rebuild the payload from the retained WAL record even though
+    // its seq is at/below the persisted applied floor.
+    let (engine, _state) = open(&root);
+    assert_eq!(
+        std::fs::read(&bm_path).expect("bitmap rebuilt at boot"),
+        bitmap,
+        "boot replay must rebuild a missing payload from its WAL record \
+         even below the persisted applied floor (#509 B-shape)"
+    );
+    match engine.execute("SELECT sym FROM t ORDER BY ts").expect("select") {
+        QueryResult::Rows(rs) => {
+            let syms: Vec<String> = rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r[0].clone().expect("sym"))
+                .collect();
+            assert_eq!(syms, ["AAA", "CCC"], "delete still in effect");
+        }
+        other => panic!("select must return rows, got {other:?}"),
+    }
+}
+
+/// #509 review (B-shape through the REAL replicated DELETE path):
+/// every replicated DELETE emits DeleteBegin/DeleteChunk +
+/// DeleteCommitMarker (never a synthetic DeleteCommit). Replay at
+/// the marker persists applied_seq past the marker, so a lost
+/// payload rename under the live pointer is the B-shape for the
+/// marker kind: `load_replay_scope`'s repair floor must match
+/// DeleteCommitMarker (and rebuild staging from WAL on replay).
+/// Pre-fix this fails: the marker is never re-applied and the
+/// pointer stays dangling (open/select fence).
+#[test]
+fn chunked_delete_rebuilds_payload_below_applied_floor_509() {
+    use crate::QueryResult;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let open = |root: &std::path::Path| -> (Arc<Engine>, Arc<ReplState>) {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "bshape-marker-509".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        (engine, state)
+    };
+    let part = root.join("2026.12.11").join("t");
+
+    // Phase 1: seed + real SQL DELETE (chunked replicated path).
+    let bitmap_bytes: Vec<u8>;
+    {
+        let (engine, state) = open(&root);
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                     ('2026-12-11 10:00:00','AAA',1.5), \
+                     ('2026-12-11 10:00:01','BBB',2.5), \
+                     ('2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE sym = 'BBB'")
+            .expect("chunked delete");
+        // Prove the real path logged a DeleteCommitMarker (not a
+        // synthetic DeleteCommit) and applied past it.
+        let wal = state.wal().expect("wal");
+        let marker_seq = state.applied_seq();
+        let marker = wal.read_at(marker_seq).expect("read marker").expect("marker");
+        assert!(
+            matches!(marker.kind, crate::repl::RecordKind::DeleteCommitMarker { .. }),
+            "delete must go through the chunked marker path, got {:?}",
+            marker.kind
+        );
+        let payloads: Vec<_> = std::fs::read_dir(&part)
+            .expect("part dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".del-") && n.ends_with(".bm"))
+            .collect();
+        assert_eq!(payloads.len(), 1, "one bitmap payload published: {payloads:?}");
+        bitmap_bytes = std::fs::read(part.join(&payloads[0])).expect("bitmap bytes");
+        engine
+            .checkpoint_applied()
+            .expect("checkpoint persists applied past the marker");
+    }
+
+    // B-shape on disk: live pointer kept, payload rename lost,
+    // persisted applied already past the DeleteCommitMarker.
+    for entry in std::fs::read_dir(&part).expect("part dir").flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".del-") && name.ends_with(".bm") {
+            std::fs::remove_file(entry.path()).expect("drop payload (lost rename)");
+        }
+    }
+
+    // Phase 2 (reboot): replay must rebuild the payload from the
+    // retained chunk records via the marker, below the applied floor.
+    let (engine, _state) = open(&root);
+    let rebuilt: Vec<_> = std::fs::read_dir(&part)
+        .expect("part dir")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with(".del-") && n.ends_with(".bm")
+        })
+        .collect();
+    assert_eq!(rebuilt.len(), 1, "bitmap rebuilt at boot from the marker replay");
+    assert_eq!(
+        std::fs::read(&rebuilt[0]).expect("rebuilt bytes"),
+        bitmap_bytes,
+        "rebuilt bitmap must equal the pre-crash payload"
+    );
+    match engine.execute("SELECT sym FROM t ORDER BY ts").expect("select") {
+        QueryResult::Rows(rs) => {
+            let syms: Vec<String> = rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r[0].clone().expect("sym"))
+                .collect();
+            assert_eq!(syms, ["AAA", "CCC"], "delete still in effect");
+        }
+        other => panic!("select must return rows, got {other:?}"),
+    }
+}

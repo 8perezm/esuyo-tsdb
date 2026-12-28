@@ -302,7 +302,11 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
 /// [`Error::CorruptColumnFile`]. Finally every unreferenced
 /// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
 /// the live pointer's bitmap is the only survivor.
-pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+pub(crate) fn recover_deleted_pointers(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    wal_present: bool,
+) -> Result<()> {
     let mut pointer = DeletedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
@@ -319,6 +323,25 @@ pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDe
             ptr.write_atomic(partition_root)?;
         }
     }
+    // #509 staging-rename repair: the payload rename is not synced
+    // before the pointer flip (per-statement cost), so power loss
+    // can keep the pointer rename and lose the payload rename
+    // while the staged `.tmps` content was fsynced before publish.
+    // If the staging file survived, rename it into place here (the
+    // validation below then checks it exactly as a synced publish
+    // would); the orphan GC below would otherwise delete it.
+    if let Some(ptr) = &pointer {
+        if ptr.gen_name == live_gen
+            && ptr.layout == layout
+            && ptr.bitmap_len > 0
+            && !ptr.bitmap_path(partition_root).is_file()
+            && partition_root
+                .join(deleted_bitmap_staging_name(ptr.txid))
+                .is_file()
+        {
+            rename_staged_deleted_bitmap(partition_root, ptr.txid)?;
+        }
+    }
     if let Some(ptr) = pointer {
         if ptr.gen_name != live_gen || ptr.layout != layout {
             // Inert (§18 step 4): GC pointer + its bitmap.
@@ -326,8 +349,24 @@ pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDe
             if ptr.bitmap_len != 0 {
                 let _ = fs::remove_file(ptr.bitmap_path(partition_root));
             }
-        } else if ptr.snapshot_end > physical_rows && wal_present(partition_root) {
-            // Deferred to WAL replay (see `wal_present`): replay
+        } else if (ptr.snapshot_end > physical_rows
+            || (ptr.bitmap_len > 0 && !ptr.bitmap_path(partition_root).is_file()))
+            && wal_present
+        {
+            // #509: a missing payload under a live pointer (payload
+            // rename lost, pointer rename kept) defers exactly like
+            // the snapshot overrun below. The applied watermark for
+            // the producing record was never persisted past this
+            // state (the publish batch persists after the flips),
+            // so WAL replay re-applies the record and rebuilds the
+            // bitmap from its bytes; retention cannot have retired
+            // the record, because the synced floor it clamps to
+            // only advances after a tree sync that also persists
+            // the payload rename. Without a WAL the read below
+            // hard-errors as before.
+            // Deferred to WAL replay (caller-supplied `wal_present`
+            // on the engine's real WAL dir, hot root — never guessed
+            // from this partition's tier root): replay
             // re-applies the DROP/DELETE records that resolve this
             // pointer, or fences loudly if it cannot. Keep pointer
             // + bitmap byte-intact (and exempt from orphan GC).
@@ -454,7 +493,11 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
 /// a stale pointer is inert (GC'd with its patch file); a live
 /// pointer is fully validated (hard error on any mismatch); orphan
 /// `.upd-*` files are removed.
-pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+pub(crate) fn recover_updated_pointers(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    wal_present: bool,
+) -> Result<()> {
     let mut pointer = UpdatedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
@@ -468,12 +511,35 @@ pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDe
             ptr.write_atomic(partition_root)?;
         }
     }
+    // #509 staging-rename repair (UPDATE twin of the deleted case
+    // above): if power loss kept the `.updated` pointer rename but
+    // lost the patch rename, rename the fsynced staging file into
+    // place before validation, instead of refusing to boot.
+    if let Some(ptr) = &pointer {
+        if ptr.gen_name == live_gen
+            && ptr.layout == layout
+            && !ptr.patch_path(partition_root).is_file()
+            && partition_root
+                .join(updated_patch_staging_name(ptr.txid))
+                .is_file()
+        {
+            rename_staged_updated_patch_file(partition_root, ptr.txid)?;
+        }
+    }
     if let Some(ptr) = pointer {
         if ptr.gen_name != live_gen || ptr.layout != layout {
             let _ = fs::remove_file(partition_root.join(UPDATED_POINTER_FILE));
             let _ = fs::remove_file(ptr.patch_path(partition_root));
-        } else if ptr.snapshot_end > physical_rows && wal_present(partition_root) {
-            // Deferred to WAL replay (see `wal_present`).
+        } else if (ptr.snapshot_end > physical_rows || !ptr.patch_path(partition_root).is_file())
+            && wal_present
+        {
+            // Deferred to WAL replay (caller-supplied `wal_present`
+            // on the engine's real WAL dir): #509 — a
+            // missing patch under a live pointer defers exactly
+            // like the snapshot overrun. Replay re-applies the
+            // UpdateCommit/TxCommit record and rebuilds the patch
+            // from its bytes; retention stays clamped below the
+            // record until a tree sync persists the rename.
             keep_txid = Some(ptr.txid);
         } else {
             let bytes = fs::read(ptr.patch_path(partition_root)).map_err(|e| {
@@ -1018,7 +1084,7 @@ impl RecoveryReport {
 /// drops its writer first). The data-dir writer lock (see
 /// `Database::open`) keeps a second process from racing this.
 pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, true, None)
+    recover_partition_dir_inner(path, schema, true, None, true)
 }
 
 /// Boot-recovery form (#397 Step 1c): the ONLY caller allowed to
@@ -1032,8 +1098,15 @@ pub(crate) fn recover_partition_dir_for_boot(
     schema: &[ColumnDef],
     cleanup_gens: bool,
     replay_floor: u64,
+    sweep_cow_temps: bool,
 ) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, cleanup_gens, Some(replay_floor))
+    recover_partition_dir_inner(
+        path,
+        schema,
+        cleanup_gens,
+        Some(replay_floor),
+        sweep_cow_temps,
+    )
 }
 
 /// Like [`recover_partition_dir`] but defers superseded-generation
@@ -1045,8 +1118,20 @@ pub(crate) fn recover_partition_dir_for_boot(
 pub(crate) fn recover_partition_dir_deferred_cleanup(
     path: &Path,
     schema: &[ColumnDef],
+    sweep_cow_temps: bool,
 ) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, false, None)
+    recover_partition_dir_inner(path, schema, false, None, sweep_cow_temps)
+}
+
+/// [`recover_partition_dir`] with the truncate-cow sweep gated
+/// (#515: a same-process second open sharing a live writer's lock
+/// must not sweep cow temps the live writer may still publish).
+pub(crate) fn recover_partition_dir_with_sweep(
+    path: &Path,
+    schema: &[ColumnDef],
+    sweep_cow_temps: bool,
+) -> Result<RecoveryReport> {
+    recover_partition_dir_inner(path, schema, true, None, sweep_cow_temps)
 }
 
 fn recover_partition_dir_inner(
@@ -1057,6 +1142,7 @@ fn recover_partition_dir_inner(
     // form applying the manifest boot cut, and only for manifests
     // covering the floor); `None` = runtime legacy recovery.
     replay_floor: Option<u64>,
+    sweep_cow_temps: bool,
 ) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::empty(path.to_path_buf());
     if !path.is_dir() {
@@ -1082,12 +1168,16 @@ fn recover_partition_dir_inner(
     let mut storage = resolve_storage_dir(path);
     // #397 Step 1c: sweep crash leftovers of boot-cut COW temps in the
     // live generation (an interrupted cut never published: the live
-    // file is intact and the redo below re-cuts it).
-    if let Ok(rd) = fs::read_dir(&storage) {
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(is_truncate_cow_name) {
-                let _ = fs::remove_file(entry.path());
+    // file is intact and the redo below re-cuts it). #515: skipped
+    // when the caller is a same-process second open sharing a live
+    // writer's lock — the temp may be that writer's in-flight cut.
+    if sweep_cow_temps {
+        if let Ok(rd) = fs::read_dir(&storage) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(is_truncate_cow_name) {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -1200,7 +1290,13 @@ fn recover_partition_dir_inner(
             // passes cleanup_gens=false.
             let adopted = cleanup_partition_generations(path, Some(schema))?;
             if adopted {
-                return recover_partition_dir_inner(path, schema, false, replay_floor);
+                return recover_partition_dir_inner(
+                    path,
+                    schema,
+                    false,
+                    replay_floor,
+                    sweep_cow_temps,
+                );
             }
         }
         report.row_count = plan.rows_usize();

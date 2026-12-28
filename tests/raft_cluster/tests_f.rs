@@ -711,3 +711,158 @@ async fn raft_multidate_single_insert_seals_older_day_then_delete() {
     assert_no_failed_nodes(&cluster);
     cluster.stop_all().await;
 }
+
+/// #522 regression (deterministic): an INSERT that passed the
+/// pre-reserve vacuum wait and then queued behind a VACUUM barrier
+/// reseeds its `start_row` after the barrier. The Raft seed closure
+/// must wait out the now-pending bg vacuum publish (the
+/// `VacuumPartition` record has applied and scheduled its job)
+/// before reading the physical count; otherwise it reserves the
+/// pre-shrink count, and every node LogGap-failed-stops when the
+/// Append applies after the publish.
+///
+/// Choreography: pause leader apply, run VACUUM on a thread (it
+/// commits its record but cannot apply it, holding the pipeline
+/// barrier), run INSERT on a thread (passes the pre-reserve wait,
+/// then blocks on the submit lock), unpause apply (vacuum record
+/// applies; its bg job parks at pause point 1, before build), and
+/// while the job is parked assert the INSERT has NOT proposed its
+/// Append (leader log must not advance past the vacuum record):
+/// post-fix it is blocked in the seed wait. Release the park; the
+/// publish lands, the seed reads the post-shrink count, and the
+/// INSERT applies cleanly on all nodes.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_insert_reseed_waits_pending_vacuum_522() {
+    let _lock = raft_delete_lock().await;
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    sql_on_leader(&cluster, &insert_batch_sql(0, 100)).await;
+    assert_eq!(
+        delete_on_leader(&cluster, "DELETE FROM trades WHERE n >= 60").await,
+        40
+    );
+    wait_all_applied(&cluster).await;
+    for node in &cluster.nodes {
+        esuyo_tsdb::bg_vacuum::wait_all_settled(&node.root);
+    }
+    // Physical 100 rows, 40 tombstones; publish will shrink to 60.
+    let part_root = cluster.nodes[leader].root.join("2026.12.11").join("trades");
+    esuyo_tsdb::bg_vacuum::set_pause_for_root(1, Some(&part_root));
+    let leader_faults = cluster.nodes[leader].faults.clone();
+    leader_faults.set_apply_paused(true);
+
+    let last_log = |cluster: &Cluster| -> u64 {
+        let rt = cluster.nodes[leader].runtime.as_ref().expect("runtime");
+        rt.raft_handle()
+            .metrics()
+            .borrow()
+            .last_log_index
+            .unwrap_or(0)
+    };
+
+    // VACUUM on the leader commits its record while apply is
+    // paused, holding the write gate + pipeline barrier.
+    let (vac_tx, vac_rx) = std::sync::mpsc::channel();
+    let vac_engine = cluster.nodes[leader].eng();
+    std::thread::spawn(move || {
+        let r = vac_engine
+            .execute("VACUUM TABLE trades FOR DATE '2026-12-11'")
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"));
+        let _ = vac_tx.send(r);
+    });
+    let log0 = last_log(&cluster);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let vac_reached = loop {
+        if last_log(&cluster) > log0 {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let vacuum_log_idx = last_log(&cluster);
+
+    // INSERT on the leader: passes the pre-reserve wait (no bg job
+    // exists yet), then blocks on the submit lock the vacuum
+    // barrier holds. The settle sleep lets it reach that wait.
+    let (ins_tx, ins_rx) = std::sync::mpsc::channel();
+    let mut ins_rx_opt = None;
+    if vac_reached {
+        let ins_engine = cluster.nodes[leader].eng();
+        std::thread::spawn(move || {
+            let r = ins_engine
+                .execute("INSERT INTO trades VALUES ('2026-12-11 12:00:00', 1000)")
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"));
+            let _ = ins_tx.send(r);
+        });
+        ins_rx_opt = Some(ins_rx);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // Unpause: the vacuum record applies and schedules its bg job,
+    // which parks at pause point 1 (before build/publish). The
+    // barrier drops; the INSERT reseeds — post-fix it waits the
+    // pending publish in the seed closure instead of proposing a
+    // pre-shrink Append.
+    leader_faults.set_apply_paused(false);
+    let parked = vac_reached
+        && tokio::task::spawn_blocking(|| {
+            esuyo_tsdb::bg_vacuum::wait_pause(1, Duration::from_secs(20))
+        })
+        .await
+        .expect("wait_pause task");
+    let mut proposed_while_parked = false;
+    if parked {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if last_log(&cluster) > vacuum_log_idx {
+                proposed_while_parked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    esuyo_tsdb::bg_vacuum::release_pause();
+    let vac_res = vac_rx.recv_timeout(Duration::from_secs(30));
+    let ins_res = ins_rx_opt
+        .as_ref()
+        .map(|rx| rx.recv_timeout(Duration::from_secs(30)));
+    let _ = cluster.nodes[leader].faults.clone();
+    cluster.nodes[leader].faults.set_apply_paused(false);
+    if !proposed_while_parked && parked {
+        // Green path only: converge, then the asserts below judge.
+        wait_all_applied(&cluster).await;
+        for node in &cluster.nodes {
+            esuyo_tsdb::bg_vacuum::wait_all_settled(&node.root);
+            wait_count(node, 61, Duration::from_secs(25)).await;
+        }
+    }
+    let failed = cluster
+        .nodes
+        .iter()
+        .map(|n| n.diag())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    cluster.stop_all().await;
+    assert!(vac_reached, "vacuum record never reached the leader log");
+    assert!(parked, "bg vacuum job never parked at pause point 1");
+    assert!(
+        !proposed_while_parked,
+        "#522: INSERT proposed an Append (leader log advanced past \
+         vacuum index {vacuum_log_idx}) while the vacuum publish was \
+         parked; its start_row names the pre-shrink physical count \
+         and apply must LogGap. vac={vac_res:?} ins={ins_res:?} \
+         ({failed})"
+    );
+    assert_eq!(vac_res, Ok(Ok(())), "VACUUM statement: {failed}");
+    assert_eq!(
+        ins_res,
+        Some(Ok(Ok(()))),
+        "#522: INSERT after VACUUM must ack cleanly ({failed})"
+    );
+}

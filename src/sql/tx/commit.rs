@@ -187,6 +187,12 @@ impl crate::Engine {
             let timing = commit_timing_enabled();
             let t_verify = std::time::Instant::now();
             let r: Result<()> = (|| {
+                // #461: boot WAL replay only — no reader of this
+                // incarnation exists yet and the replayed TxChunks
+                // (applied just before this commit, in log order)
+                // are the authority that re-lands the exact acked
+                // rows. The live-stream refusals below are unchanged.
+                let replaying = self.replication().is_some_and(|s| s.replay_in_progress());
                 // Verification pass (§3.2): every partition must be in a
                 // publishable or already-published state before any byte
                 // moves.
@@ -215,12 +221,39 @@ impl crate::Engine {
                         let end = part.start_row.saturating_add(part.row_count);
                         let ok = (visible == part.start_row && physical == end)
                             || (visible == end && physical == end);
-                        if !ok {
+                        // #461 torn replay: at boot the visible
+                        // watermark is seeded from the torn column
+                        // files, so it can sit strictly inside this
+                        // tx's window (seeded from the torn tail,
+                        // e.g. visible=2 of end=3) while the replayed
+                        // chunks have just re-landed physical rows to
+                        // exactly `end`. That state is proven by the
+                        // chunk records replayed above in log order —
+                        // publish (the byte-move arm returns `end`)
+                        // reconciles it exactly once. A physical
+                        // shortfall (no chunk source landed `end`)
+                        // still refuses below, as does any such state
+                        // off replay.
+                        let torn_replay_ok = replaying
+                            && physical == end
+                            && visible >= part.start_row
+                            && visible <= end;
+                        if !ok && !torn_replay_ok {
                             return Err(Error::LogGap(format!(
                                 "TxCommit InPlace tx {txid} partition {}: visible={visible} \
                              physical={physical}, expected start={} end={end}",
                                 part.date, part.start_row
                             )));
+                        }
+                        if torn_replay_ok && !ok {
+                            crate::log_line!(
+                                "[bootcut] TxCommit InPlace tx {txid} partition {}: \
+                                 torn-seeded visible={visible} inside [{}, {end}) with \
+                                 physical={physical} re-landed by replayed chunks; \
+                                 publishing the commit end",
+                                part.date,
+                                part.start_row
+                            );
                         }
                     }
                     if !is_mem && part.placement == TxPlacement::NewPartition {
@@ -238,8 +271,8 @@ impl crate::Engine {
                             .ok_or_else(|| {
                                 Error::Repl("tx commit on a disk table without a root".into())
                             })?;
-                        let staging_exists =
-                            part_root.join(partition::copy_tmp_dir_name(txid)).is_dir();
+                        let staging_dir = part_root.join(partition::copy_tmp_dir_name(txid));
+                        let staging_exists = staging_dir.is_dir();
                         if staging_exists {
                             let visible = handle.row_count_for_date(part.date)? as u64;
                             // Physical rows matter too, not just the
@@ -249,13 +282,66 @@ impl crate::Engine {
                             // rows whose only copy is the live files.
                             let physical = handle.physical_row_count_for_date(part.date)? as u64;
                             if visible != 0 || physical != 0 {
-                                return Err(Error::LogGap(format!(
-                                    "TxCommit NewPartition tx {txid} partition {}: \
+                                // #461 torn replay: the live generation
+                                // on disk is this commit's own already-
+                                // flipped generation, torn (visible/
+                                // physical seeded from the torn files,
+                                // at most this commit's row_count), and
+                                // the replayed chunks have just rebuilt
+                                // the staging generation from the WAL.
+                                // Flipping the rebuilt staging over the
+                                // torn generation restores exactly the
+                                // acked rows; later records replay after
+                                // this commit in log order. Require the
+                                // rebuilt staging to be complete (exact
+                                // row widths) — an incomplete staging
+                                // proves nothing and still refuses.
+                                // Off replay, and for live rows beyond
+                                // this commit, the concurrent-writer
+                                // refusal below is unchanged: no reader
+                                // of this incarnation exists at boot,
+                                // but a live writer's rows are the only
+                                // copy of those rows.
+                                let staging_complete = handle.schema().iter().all(|def| {
+                                    let file = staging_dir.join(&def.name);
+                                    let want = if def.is_var_blob_storage() {
+                                        part.row_count.saturating_add(1).saturating_mul(8)
+                                    } else {
+                                        match def.require_fixed_width() {
+                                            Ok(w) => part.row_count.saturating_mul(w as u64),
+                                            Err(_) => return false,
+                                        }
+                                    };
+                                    let len_ok =
+                                        std::fs::metadata(&file).is_ok_and(|m| m.len() == want);
+                                    len_ok
+                                        && (!def.is_var_blob_storage()
+                                            || PathBuf::from(crate::types::var_blob_file_name(
+                                                &file.to_string_lossy(),
+                                            ))
+                                            .exists())
+                                });
+                                let torn_replay_ok = replaying
+                                    && visible <= part.row_count
+                                    && physical <= part.row_count
+                                    && staging_complete;
+                                if !torn_replay_ok {
+                                    return Err(Error::LogGap(format!(
+                                        "TxCommit NewPartition tx {txid} partition {}: \
                                  staging present but visible rows = {visible}, \
                                  physical rows = {physical} \
                                  (concurrent writer owns this partition)",
-                                    part.date
-                                )));
+                                        part.date
+                                    )));
+                                }
+                                crate::log_line!(
+                                    "[bootcut] TxCommit NewPartition tx {txid} partition {}: \
+                                     torn live generation visible={visible} physical={physical} \
+                                     (<= committed {}), staging rebuilt complete by replayed \
+                                     chunks; flipping the rebuilt generation",
+                                    part.date,
+                                    part.row_count
+                                );
                             }
                         }
                     }
