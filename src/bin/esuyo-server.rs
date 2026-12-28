@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use esuyo_tsdb::pg::{serve, AuthMode, PgConfig};
+use esuyo_tsdb::pg::{AuthMode, PgConfig};
 use esuyo_tsdb::repl::net::{admin_command, read_secret_file, start_node, NodeConfig};
 use esuyo_tsdb::repl::raft::{start_raft_node, FaultControl, RaftConfig, RaftReadMode};
 use esuyo_tsdb::{AckMode, Engine, EngineOptions, ReplConfig, ReplMode, ReplState, Role, WalSync};
@@ -2344,27 +2344,36 @@ async fn run() -> ExitCode {
         ..PgConfig::default()
     };
 
-    eprintln!(
-        "esuyo-server {} listening on {} (user {}, auth {}, data {})",
-        esuyo_tsdb::VERSION,
-        config.listen,
-        config.user,
-        config.auth.as_str(),
-        if data_dir == ":memory:" {
-            ":memory:".to_string()
-        } else {
-            data_dir
-        }
-    );
-
     let shutdown = async {
         match tokio::signal::ctrl_c().await {
             Ok(()) => {}
             Err(e) => eprintln!("esuyo-server: failed to install Ctrl-C handler: {e}"),
         }
     };
-    let outcome = match serve(engine, config, shutdown).await {
-        Ok(()) => {
+    // Start (not `serve`) so the log line can name the *bound*
+    // address: with `--listen 127.0.0.1:0` the requested port is 0
+    // and only the handle knows the assigned one (the metrics line
+    // above already logs its bound address the same way). Callers
+    // that pass port 0 — tests avoiding a free-port probe race —
+    // read the real port from this line.
+    let listen_user = config.user.clone();
+    let listen_auth = config.auth.as_str().to_string();
+    let outcome = match esuyo_tsdb::pg::start(engine, config).await {
+        Ok(handle) => {
+            eprintln!(
+                "esuyo-server {} listening on {} (user {}, auth {}, data {})",
+                esuyo_tsdb::VERSION,
+                handle.local_addr(),
+                listen_user,
+                listen_auth,
+                if data_dir == ":memory:" {
+                    ":memory:".to_string()
+                } else {
+                    data_dir
+                }
+            );
+            shutdown.await;
+            handle.shutdown().await;
             eprintln!("esuyo-server: shut down");
             ExitCode::SUCCESS
         }

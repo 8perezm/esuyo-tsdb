@@ -2702,29 +2702,33 @@ fn throttled_checkpoint_runs_detached_and_advances_watermark() {
     );
 
     // The detached worker refreshes the sidecar and certifies
-    // the sampled seq; poll briefly for both effects.
+    // the sampled seq. Wait for the worker to *finish* — the
+    // in-flight post clears only at worker exit, after certify,
+    // sync and mark — instead of polling for the effects within a
+    // wall-clock deadline: under host load the worker's certify
+    // sweep + whole-filesystem sync can take longer than any
+    // fixed seconds while still progressing (the #30 flake
+    // failed 1/20 at load 24 on the old 15 s poll). The 60 s
+    // bound is only a hang guard (the sibling checkpoint tests'
+    // drain bound); a worker that finishes without certifying
+    // still fails the effect assertions below.
     let state_path = root.join(".repl_state");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut synced_ok = false;
-    while std::time::Instant::now() < deadline {
-        if sidecar.exists() {
-            if let Ok(text) = std::fs::read_to_string(&state_path) {
-                if text.contains(&format!("synced_seq={last_seq}")) {
-                    synced_ok = true;
-                    break;
-                }
-            }
-        }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while state.checkpoint_in_flight_for_test() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    assert!(
+        !state.checkpoint_in_flight_for_test(),
+        "detached checkpoint worker did not finish within 60s"
+    );
     assert!(
         sidecar.exists(),
         "detached checkpoint must write the sidecar"
     );
+    let state_text = std::fs::read_to_string(&state_path).unwrap_or_default();
     assert!(
-        synced_ok,
-        "detached checkpoint must advance synced_seq to {last_seq}; state file: {}",
-        std::fs::read_to_string(&state_path).unwrap_or_default()
+        state_text.contains(&format!("synced_seq={last_seq}")),
+        "detached checkpoint must advance synced_seq to {last_seq}; state file: {state_text}"
     );
 }
 
