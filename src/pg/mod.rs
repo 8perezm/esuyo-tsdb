@@ -177,6 +177,7 @@ use self::classify::err_info;
 use self::classify::first_word;
 use self::classify::map_engine_error;
 use self::classify::next_token;
+use self::classify::options_have_bare_is_superuser;
 use self::classify::parse_options_param;
 use self::classify::parse_result_memory_limit_value;
 use self::classify::parse_statement_timeout_value;

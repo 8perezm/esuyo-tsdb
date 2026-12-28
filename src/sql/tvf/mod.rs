@@ -196,6 +196,7 @@ use self::builders::table_fn_args;
 use self::builders::unwrap_nested;
 use self::consteval::add_interval;
 use self::consteval::check_points;
+use self::consteval::check_points_at_least;
 use self::consteval::const_to_expr;
 use self::consteval::eval_const;
 use self::consteval::parse_array_text_const;

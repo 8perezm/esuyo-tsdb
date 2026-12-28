@@ -3580,6 +3580,68 @@ async fn gateway_greeting_is_superuser_param() {
         "NOSUPERUSER role is_superuser"
     );
 
+    // #165: a startup packet that tries to SET is_superuser (via
+    // options or as a direct parameter) is refused FATAL 55P02 at
+    // the gateway greeting, as PostgreSQL refuses it — not
+    // silently greeted with the real flag.
+    async fn startup_refused_payload(
+        addr: SocketAddr,
+        user: &str,
+        extra: &[(&str, &str)],
+    ) -> Vec<u8> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(&cstr("user"));
+        body.extend_from_slice(&cstr(user));
+        body.extend_from_slice(&cstr("database"));
+        body.extend_from_slice(&cstr("esuyo"));
+        for (k, v) in extra {
+            body.extend_from_slice(&cstr(k));
+            body.extend_from_slice(&cstr(v));
+        }
+        body.push(0);
+        let mut packet = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        packet.extend_from_slice(&body);
+        stream.write_all(&packet).await.expect("startup write");
+        loop {
+            let (tag, payload) =
+                tokio::time::timeout(Duration::from_secs(20), read_one(&mut stream))
+                    .await
+                    .expect("startup read timeout")
+                    .expect("gateway closed during startup");
+            match tag {
+                b'E' => return payload,
+                b'Z' => panic!("startup with {extra:?} must be refused, not greeted"),
+                _ => {}
+            }
+        }
+    }
+
+    for (label, extra) in [
+        (
+            "options is_superuser=on",
+            &[("options", "-c is_superuser=on")][..],
+        ),
+        (
+            "options IS_SUPERUSER=off",
+            &[("options", "-c IS_SUPERUSER=off")][..],
+        ),
+        ("direct param", &[("is_superuser", "on")][..]),
+    ] {
+        let payload = startup_refused_payload(addr, "esuyo", extra).await;
+        assert!(
+            payload.windows(5).any(|w| w == b"55P02"),
+            "{label}: expected FATAL 55P02 payload, got {payload:?}"
+        );
+        let needle = b"parameter \"is_superuser\" cannot be changed";
+        assert!(
+            payload.windows(needle.len()).any(|w| w == needle),
+            "{label}: expected PG refusal message, got {payload:?}"
+        );
+    }
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }

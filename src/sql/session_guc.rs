@@ -501,7 +501,10 @@ pub(crate) enum IdleTimeoutValueError {
 }
 
 /// Parse a PostgreSQL integer-ms timeout value (bare = milliseconds;
-/// suffixes `us`/`ms`/`s`/`min`/`h`/`d` and long forms) for the two
+/// suffixes exactly `us`/`ms`/`s`/`min`/`h`/`d`, as in PostgreSQL's
+/// unit list for these GUCs — long forms such as `day`/`hour`/
+/// `microseconds` and other short forms such as `sec`/`hr` are
+/// rejected, #354, measured on PG 16.16 and 18.7) for the two
 /// idle-timeout GUCs. Sub-millisecond results round half-to-even
 /// (PG uses `rint`): `500us`→0, `1500us`→2, `2500us`→2.
 fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
@@ -509,28 +512,11 @@ fn parse_idle_timeout_ms(raw: &str) -> Result<u64, IdleTimeoutValueError> {
     if v.is_empty() {
         return Err(IdleTimeoutValueError::Invalid);
     }
+    // Order matters: `ms`/`us`/`min` must be tried before `s`.
     const SUFFIXES: &[(&str, f64)] = &[
-        ("microseconds", 0.001),
-        ("microsecond", 0.001),
-        ("milliseconds", 1.0),
-        ("millisecond", 1.0),
-        ("seconds", 1_000.0),
-        ("second", 1_000.0),
-        ("minutes", 60_000.0),
-        ("minute", 60_000.0),
-        ("hours", 3_600_000.0),
-        ("hour", 3_600_000.0),
-        ("days", 86_400_000.0),
-        ("day", 86_400_000.0),
         ("us", 0.001),
-        ("µs", 0.001),
         ("ms", 1.0),
-        ("secs", 1_000.0),
-        ("sec", 1_000.0),
-        ("mins", 60_000.0),
         ("min", 60_000.0),
-        ("hrs", 3_600_000.0),
-        ("hr", 3_600_000.0),
         ("s", 1_000.0),
         ("h", 3_600_000.0),
         ("d", 86_400_000.0),
@@ -930,6 +916,28 @@ mod tests {
             ("'150ms'", Ok("150ms")),
             ("not-a-time", Err(IdleTimeoutValueError::Invalid)),
             ("10x", Err(IdleTimeoutValueError::Invalid)),
+            // #354: PostgreSQL's integer-ms unit list is exactly
+            // `us`, `ms`, `s`, `min`, `h`, `d` (measured on PG 16.16
+            // and PG 18.7); long unit names and other short forms
+            // (`sec`, `hr`, ...) are `invalid value ...` (22023).
+            ("1day", Err(IdleTimeoutValueError::Invalid)),
+            ("1 days", Err(IdleTimeoutValueError::Invalid)),
+            ("1 hour", Err(IdleTimeoutValueError::Invalid)),
+            ("1hour", Err(IdleTimeoutValueError::Invalid)),
+            ("1hours", Err(IdleTimeoutValueError::Invalid)),
+            ("1minute", Err(IdleTimeoutValueError::Invalid)),
+            ("1minutes", Err(IdleTimeoutValueError::Invalid)),
+            ("1second", Err(IdleTimeoutValueError::Invalid)),
+            ("1seconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1000milliseconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1000 microseconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1000microseconds", Err(IdleTimeoutValueError::Invalid)),
+            ("1sec", Err(IdleTimeoutValueError::Invalid)),
+            ("1secs", Err(IdleTimeoutValueError::Invalid)),
+            ("1mins", Err(IdleTimeoutValueError::Invalid)),
+            ("1hr", Err(IdleTimeoutValueError::Invalid)),
+            ("1hrs", Err(IdleTimeoutValueError::Invalid)),
+            ("1000µs", Err(IdleTimeoutValueError::Invalid)),
             ("", Err(IdleTimeoutValueError::Invalid)),
             ("-5ms", Err(IdleTimeoutValueError::OutOfRange(-5))),
             (

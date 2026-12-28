@@ -574,6 +574,40 @@ impl StartupHandler for EnumStartupHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        // #165: PostgreSQL refuses connections whose startup packet
+        // tries to set the read-only `is_superuser` GUC — via
+        // `options=-c is_superuser=...` (any value, any case) or as
+        // a direct startup parameter — with FATAL 55P02
+        // `parameter "is_superuser" cannot be changed`, and the
+        // spaced `-c is_superuser = on` form with 42601
+        // `-c is_superuser requires a value` (measured on PG 16.16
+        // and 18.7). Checked before any slot reservation/auth.
+        if let PgWireFrontendMessage::Startup(startup) = &message {
+            let refused = |code: &str, text: &str| {
+                Err(PgWireError::UserError(Box::new(err_info(
+                    code,
+                    text.to_string(),
+                ))))
+            };
+            if startup
+                .parameters
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("is_superuser"))
+            {
+                return refused("55P02", "parameter \"is_superuser\" cannot be changed");
+            }
+            if let Some(options) = startup.parameters.get("options") {
+                if options_have_bare_is_superuser(options) {
+                    return refused("42601", "-c is_superuser requires a value");
+                }
+                if parse_options_param(options)
+                    .iter()
+                    .any(|(name, _)| name == "is_superuser")
+                {
+                    return refused("55P02", "parameter \"is_superuser\" cannot be changed");
+                }
+            }
+        }
         // Role login gate + per-role CONNECTION LIMIT, checked from
         // the startup packet BEFORE the inner handler runs: after
         // `finish_authentication` has sent AuthenticationOk +

@@ -776,6 +776,43 @@ async fn show_canonical_form_and_set_rejection() {
     );
     assert_eq!(show_idle(&mut a).await, "3661s", "rejected SET not stored");
 
+    // #354: long unit names (and non-PG short forms) are rejected
+    // with 22023 on PG 16/18.7 (`us`/`ms`/`s`/`min`/`h`/`d` only),
+    // leaving the prior value unchanged.
+    for bad in [
+        "1day",
+        "1 hour",
+        "1000 microseconds",
+        "1seconds",
+        "1minutes",
+        "1hr",
+        "1sec",
+    ] {
+        let msgs = raw_simple(
+            &mut a,
+            &format!("SET idle_in_transaction_session_timeout = '{bad}'"),
+        )
+        .await;
+        let fields =
+            error_fields(&msgs).unwrap_or_else(|| panic!("22023 expected for {bad:?}: {msgs:?}"));
+        assert_eq!(
+            fields.get(&b'C').map(String::as_str),
+            Some("22023"),
+            "{bad:?}: {fields:?}"
+        );
+        assert!(
+            fields.get(&b'M').is_some_and(|m| m.contains(&format!(
+                "invalid value for parameter \"idle_in_transaction_session_timeout\": \"{bad}\""
+            ))),
+            "{bad:?} message: {fields:?}"
+        );
+        assert_eq!(
+            show_idle(&mut a).await,
+            "3661s",
+            "rejected long-unit SET {bad:?} not stored"
+        );
+    }
+
     // Negative -> PG range error (22023).
     let msgs = raw_simple(&mut a, "SET idle_in_transaction_session_timeout = '-5ms'").await;
     let fields = error_fields(&msgs).expect("22023 expected");

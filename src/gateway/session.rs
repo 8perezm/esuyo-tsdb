@@ -777,6 +777,36 @@ fn extract_consistency_option(options: &str) -> Option<String> {
     None
 }
 
+/// Whether a startup `options` string tries to set the read-only
+/// `is_superuser` GUC (#165), in either `-c name=value` or attached
+/// `-cname=value` form: `Some(true)`. A bare `-c is_superuser`
+/// (the spaced `-c is_superuser = on` shape) is `Some(false)`.
+/// PostgreSQL refuses the connection either way (55P02, resp.
+/// 42601 `-c is_superuser requires a value`), measured on PG
+/// 16.16/18.7; the direct server enforces the same in its startup
+/// handler, and the gateway must refuse before greeting because
+/// it terminates client startup itself.
+fn startup_options_is_superuser(options: &str) -> Option<bool> {
+    let tokens: Vec<&str> = options.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        let rest = if lower == "-c" {
+            tokens.get(i + 1).map(|s| s.to_ascii_lowercase())
+        } else {
+            lower.strip_prefix("-c").map(str::to_string)
+        };
+        if let Some(rest) = rest {
+            if rest == "is_superuser" {
+                return Some(false);
+            }
+            if rest.starts_with("is_superuser=") {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------
 // Connection entry: startup negotiation + auth termination
 // ---------------------------------------------------------------------
@@ -787,6 +817,9 @@ struct StartupParams {
     application_name: Option<String>,
     client_encoding: Option<String>,
     options: String,
+    /// A direct `is_superuser` startup parameter was present
+    /// (#165; captured before unknown keys are dropped).
+    has_is_superuser_param: bool,
 }
 
 /// Auth material for one catalog role, fetched from the leader over
@@ -939,12 +972,15 @@ pub async fn handle_connection(
                     let v = read_cstr(&body, &mut pos).unwrap_or_default();
                     map.insert(k, v);
                 }
+                let has_is_superuser_param =
+                    map.keys().any(|k| k.eq_ignore_ascii_case("is_superuser"));
                 break StartupParams {
                     user: map.remove("user").unwrap_or_default(),
                     database: map.remove("database"),
                     application_name: map.remove("application_name"),
                     client_encoding: map.remove("client_encoding"),
                     options: map.remove("options").unwrap_or_default(),
+                    has_is_superuser_param,
                 };
             }
             other => {
@@ -961,6 +997,28 @@ pub async fn handle_connection(
             }
         }
     };
+
+    // #165: refuse startup packets that try to set the read-only
+    // `is_superuser` GUC, exactly as PostgreSQL does (55P02 for
+    // `is_superuser=value` direct or via options, 42601 for the
+    // bare `-c is_superuser` form), before any auth work.
+    let superuser_refusal = if params.has_is_superuser_param {
+        Some(("55P02", "parameter \"is_superuser\" cannot be changed"))
+    } else {
+        match startup_options_is_superuser(&params.options) {
+            Some(true) => Some(("55P02", "parameter \"is_superuser\" cannot be changed")),
+            Some(false) => Some(("42601", "-c is_superuser requires a value")),
+            None => None,
+        }
+    };
+    if let Some((code, message)) = superuser_refusal {
+        let _ = proto::write_raw(
+            &mut stream,
+            &proto::msg_error_response(code, "FATAL", message),
+        )
+        .await;
+        return Ok(());
+    }
 
     // Only the configured user terminates at the gateway on the
     // pre-roles path (main behaviour); any other user takes the
@@ -3548,6 +3606,42 @@ mod tests {
         );
         assert_eq!(extract_consistency_option("-c work_mem=64MB"), None);
         assert_eq!(extract_consistency_option(""), None);
+    }
+
+    #[test]
+    fn is_superuser_option_detection() {
+        // #165 forms PostgreSQL refuses at connect time.
+        assert_eq!(
+            startup_options_is_superuser("-c is_superuser=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c is_superuser=off"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c IS_SUPERUSER=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c search_path=public -c is_superuser=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-cis_superuser=on"),
+            Some(true)
+        );
+        assert_eq!(
+            startup_options_is_superuser("-c is_superuser = on"),
+            Some(false)
+        );
+        // Controls that must not trigger.
+        assert_eq!(startup_options_is_superuser("-c search_path=public"), None);
+        assert_eq!(startup_options_is_superuser(""), None);
+        assert_eq!(
+            startup_options_is_superuser("-c esuyo.is_superuser=on"),
+            None
+        );
     }
 
     #[test]

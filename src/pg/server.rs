@@ -213,8 +213,9 @@ impl ServerInner {
             "esuyo_timestamp_precision" => Some("6".to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
-            // `is_superuser` has no server-wide default: SHOW and
-            // SHOW ALL answer it from the session identity.
+            // `is_superuser` has no server-wide default: SHOW
+            // answers it from the session identity, and SHOW ALL
+            // omits it entirely, as in PostgreSQL (#165).
             "default_transaction_read_only" => Some(
                 if self
                     .replication_state()
@@ -319,7 +320,9 @@ impl ServerInner {
             "idle_in_transaction_session_timeout",
             "idle_session_timeout",
             "intervalstyle",
-            "is_superuser",
+            // No "is_superuser" row here: PostgreSQL's SHOW ALL /
+            // pg_show_all_settings has none (#165); the value is
+            // reported by SHOW is_superuser and ParameterStatus.
             "port",
             "esuyo_applied_seq",
             "esuyo_commit_index",

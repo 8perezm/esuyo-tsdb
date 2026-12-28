@@ -59,11 +59,22 @@ pub(crate) enum FinAggState {
         numeric: bool,
     },
     /// Shifted cross-product sums for `covar_samp`/`covar_pop`/`corr`.
-    /// Sums are taken relative to the first `(x, y)` sample so values
-    /// clustered around a large offset keep their precision; merging
-    /// rebases one state's sums onto the other's shift.
+    /// Sums are taken relative to the first finite sample of each
+    /// variable so values clustered around a large offset keep their
+    /// precision; merging rebases one state's sums onto the other's
+    /// shift. Non-finite operands are counted per variable (#190)
+    /// instead of silently skipped: `n_pair` counts every
+    /// both-non-NULL pair, `sx`/`sxx` sum the finite x of every pair
+    /// (likewise `sy`/`syy`; `sxy` only both-finite pairs), so the
+    /// finite counts are `n_pair - nfx` / `n_pair - nfy` by
+    /// subtraction, and the finaliser applies PostgreSQL's float8
+    /// rules (a variable that is non-finite anywhere has a NaN
+    /// centered sum; the cross sum is NaN if either variable is),
+    /// matching the window kernel in `exec::window`.
     Moment {
-        n: u64,
+        n_pair: u64,
+        nfx: u64,
+        nfy: u64,
         shift_x: f64,
         shift_y: f64,
         sx: f64,
@@ -149,7 +160,9 @@ impl FinAggState {
                 _ => MomentKind::Corr,
             };
             FinAggState::Moment {
-                n: 0,
+                n_pair: 0,
+                nfx: 0,
+                nfy: 0,
                 shift_x: 0.0,
                 shift_y: 0.0,
                 sx: 0.0,
@@ -229,7 +242,9 @@ impl FinAggState {
                 *n += 1;
             }
             FinAggState::Moment {
-                n,
+                n_pair,
+                nfx,
+                nfy,
                 shift_x,
                 shift_y,
                 sx,
@@ -246,21 +261,65 @@ impl FinAggState {
                     return Ok(());
                 }
                 let (x, y) = (as_f64(a)?, as_f64(b)?);
-                if !x.is_finite() || !y.is_finite() {
-                    return Ok(());
+                // #190: non-finite operands count toward the pair
+                // (and poison the affected centered sums at
+                // finalise), as in PostgreSQL, instead of being
+                // silently dropped. A finite operand still feeds
+                // its own variable's sums for this pair. (No
+                // finite sample of a variable yet exactly when
+                // every prior pair's that operand was non-finite:
+                // `n_pair == nfx` before this pair is counted.)
+                // The both-finite fast path below is the pre-#190
+                // body verbatim (shift set only on the very first
+                // pair), so finite data pays nothing for #190.
+                // If non-finite pairs came first, a variable's
+                // shift may still be the initial 0.0 when its
+                // first finite sample arrives here: centered sums
+                // and means are shift-invariant, so sums relative
+                // to 0.0 stay correct (only the large-offset
+                // precision benefit is lost for that variable,
+                // matching unshifted PostgreSQL); the slow path
+                // sets a missed shift only when no finite sample
+                // of that variable has been seen yet, so one
+                // state's sums never mix two shifts.
+                if x.is_finite() && y.is_finite() {
+                    if *n_pair == 0 {
+                        *shift_x = x;
+                        *shift_y = y;
+                    }
+                    let dx = x - *shift_x;
+                    let dy = y - *shift_y;
+                    *sx += dx;
+                    *sy += dy;
+                    *sxx += dx * dx;
+                    *syy += dy * dy;
+                    *sxy += dx * dy;
+                    *n_pair += 1;
+                } else {
+                    let x_fin = x.is_finite();
+                    let y_fin = y.is_finite();
+                    if x_fin {
+                        if *n_pair == *nfx {
+                            *shift_x = x;
+                        }
+                        let dx = x - *shift_x;
+                        *sx += dx;
+                        *sxx += dx * dx;
+                    } else {
+                        *nfx += 1;
+                    }
+                    if y_fin {
+                        if *n_pair == *nfy {
+                            *shift_y = y;
+                        }
+                        let dy = y - *shift_y;
+                        *sy += dy;
+                        *syy += dy * dy;
+                    } else {
+                        *nfy += 1;
+                    }
+                    *n_pair += 1;
                 }
-                if *n == 0 {
-                    *shift_x = x;
-                    *shift_y = y;
-                }
-                let dx = x - *shift_x;
-                let dy = y - *shift_y;
-                *n += 1;
-                *sx += dx;
-                *sy += dy;
-                *sxx += dx * dx;
-                *syy += dy * dy;
-                *sxy += dx * dy;
             }
             FinAggState::Percentile {
                 fraction, values, ..
@@ -317,7 +376,9 @@ impl FinAggState {
             }
             (
                 FinAggState::Moment {
-                    n,
+                    n_pair,
+                    nfx,
+                    nfy,
                     shift_x,
                     shift_y,
                     sx,
@@ -328,7 +389,9 @@ impl FinAggState {
                     kind,
                 },
                 FinAggState::Moment {
-                    n: on,
+                    n_pair: on_pair,
+                    nfx: onfx,
+                    nfy: onfy,
                     shift_x: osx,
                     shift_y: osy,
                     sx: os,
@@ -344,31 +407,59 @@ impl FinAggState {
                         "covariance state kind mismatch while merging".into(),
                     ));
                 }
-                if *on == 0 {
+                if *on_pair == 0 {
                     return Ok(());
                 }
-                if *n == 0 {
-                    *n = *on;
-                    *shift_x = *osx;
-                    *shift_y = *osy;
-                    *sx = *os;
-                    *sy = *ot;
-                    *sxx = *oss;
-                    *syy = *ott;
-                    *sxy = *ost;
-                    return Ok(());
+                // Per-variable finite sums, rebased onto this
+                // state's shift (adopted wholesale while this state
+                // has no finite sample of that variable yet: every
+                // pair so far had that operand non-finite). For
+                // every row, x_A' = x_B' + dx and y_A' = y_B' + dy.
+                // Finite counts are derived: `n_pair - nfx`.
+                let on_x_fin = *on_pair - *onfx;
+                if on_x_fin > 0 {
+                    if *n_pair == *nfx {
+                        *shift_x = *osx;
+                        *sx = *os;
+                        *sxx = *oss;
+                    } else {
+                        let dx = *osx - *shift_x;
+                        let bn = on_x_fin as f64;
+                        *sxx += *oss + 2.0 * dx * *os + bn * dx * dx;
+                        *sx += *os + bn * dx;
+                    }
                 }
-                // Rebase B's shifted sums onto A's shift. For every row,
-                // x_A' = x_B' + dx and y_A' = y_B' + dy.
-                let dx = *osx - *shift_x;
-                let dy = *osy - *shift_y;
-                let bn = *on as f64;
-                *sxy += *ost + dx * *ot + dy * *os + bn * dx * dy;
-                *sxx += *oss + 2.0 * dx * *os + bn * dx * dx;
-                *syy += *ott + 2.0 * dy * *ot + bn * dy * dy;
-                *sx += *os + bn * dx;
-                *sy += *ot + bn * dy;
-                *n += *on;
+                let on_y_fin = *on_pair - *onfy;
+                if on_y_fin > 0 {
+                    if *n_pair == *nfy {
+                        *shift_y = *osy;
+                        *sy = *ot;
+                        *syy = *ott;
+                    } else {
+                        let dy = *osy - *shift_y;
+                        let bn = on_y_fin as f64;
+                        *syy += *ott + 2.0 * dy * *ot + bn * dy * dy;
+                        *sy += *ot + bn * dy;
+                    }
+                }
+                // Cross sum, rebased onto the (possibly
+                // just-adopted) shifts above using the other
+                // state's per-variable sums. That rebase is exact
+                // whenever the merged cross sum can be observed:
+                // if either operand was non-finite anywhere, the
+                // merged counters force a NaN cross sum at
+                // finalise regardless of `sxy`; if nothing was
+                // non-finite anywhere, every constituent state's
+                // per-variable sums are its both-finite sums.
+                {
+                    let dx = *osx - *shift_x;
+                    let dy = *osy - *shift_y;
+                    let bn = *on_pair as f64;
+                    *sxy += *ost + dx * *ot + dy * *os + bn * dx * dy;
+                }
+                *n_pair += *on_pair;
+                *nfx += *onfx;
+                *nfy += *onfy;
             }
             (
                 FinAggState::Percentile {
@@ -429,7 +520,9 @@ impl FinAggState {
                 }
             }
             FinAggState::Moment {
-                n,
+                n_pair,
+                nfx,
+                nfy,
                 sx,
                 sy,
                 sxx,
@@ -438,37 +531,61 @@ impl FinAggState {
                 kind,
                 ..
             } => {
-                if *n == 0 {
+                if *n_pair == 0 {
                     return Ok(Value::Null);
                 }
-                let nf = *n as f64;
-                // Centered sums are invariant to the shift used during
+                // PostgreSQL float8 finals (#190), mirroring the
+                // window kernel: a variable that is non-finite in
+                // any pair has a NaN centered sum, and the cross
+                // sum is NaN when either variable is. Centered sums
+                // are invariant to the shift used during
                 // accumulation: cxy = Σ(x-x̄)(y-ȳ), etc.
-                let cxy = *sxy - *sx * *sy / nf;
+                let centered = |s2: f64, s1: f64, nn: u64| -> f64 {
+                    let raw = s2 - s1 * s1 / nn as f64;
+                    if raw.is_finite() {
+                        raw.max(0.0)
+                    } else {
+                        raw
+                    }
+                };
+                let cxx = if *nfx > 0 {
+                    f64::NAN
+                } else {
+                    centered(*sxx, *sx, *n_pair - *nfx)
+                };
+                let cyy = if *nfy > 0 {
+                    f64::NAN
+                } else {
+                    centered(*syy, *sy, *n_pair - *nfy)
+                };
+                let cxy = if *nfx > 0 || *nfy > 0 {
+                    f64::NAN
+                } else {
+                    *sxy - *sx * *sy / *n_pair as f64
+                };
                 match kind {
-                    MomentKind::CovarPop => Ok(float_value(cxy / nf)),
+                    MomentKind::CovarPop => Ok(float_value(cxy / *n_pair as f64)),
                     MomentKind::CovarSamp => {
-                        if *n < 2 {
+                        if *n_pair < 2 {
                             Ok(Value::Null)
                         } else {
-                            Ok(float_value(cxy / (*n - 1) as f64))
+                            Ok(float_value(cxy / (*n_pair - 1) as f64))
                         }
                     }
                     MomentKind::Corr => {
-                        if *n < 2 {
+                        // The zero guard applies to the centered
+                        // sums themselves (a one-pair frame, or a
+                        // constant variable, is NULL; a NaN sum is
+                        // not zero and propagates).
+                        if cxx == 0.0 || cyy == 0.0 {
                             return Ok(Value::Null);
                         }
-                        let cxx = *sxx - *sx * *sx / nf;
-                        let cyy = *syy - *sy * *sy / nf;
                         let prod = cxx * cyy;
                         let denom = if prod.is_finite() {
                             prod.max(0.0).sqrt()
                         } else {
                             prod.sqrt()
                         };
-                        if denom == 0.0 {
-                            return Ok(Value::Null);
-                        }
                         let corr = cxy / denom;
                         Ok(float_value(if corr.is_finite() {
                             corr.clamp(-1.0, 1.0)

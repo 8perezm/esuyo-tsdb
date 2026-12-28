@@ -125,7 +125,10 @@ pub(super) fn gen_series(
         }
         let ratio = (hi - lo).abs() / step.abs() + 1e-9;
         if !ratio.is_finite() || ratio > MAX_TVF_POINTS as f64 {
-            check_points(MAX_TVF_POINTS + 1, limit, "generate_series")?;
+            // The exact count may be astronomically large (or the
+            // ratio infinite); refuse by lower bound, not by an
+            // invented exact count (#103).
+            check_points_at_least(MAX_TVF_POINTS + 1, limit, "generate_series")?;
         }
         let count = ratio.floor() as u128 + 1;
         check_points(count, limit, "generate_series")?;
@@ -249,7 +252,9 @@ pub(super) fn gen_series(
             break;
         }
         if rows.len() as u128 >= MAX_TVF_POINTS {
-            check_points(rows.len() as u128 + 1, limit, "generate_series")?;
+            // At least one row past the cap is still coming; state
+            // the lower bound that is actually known (#103).
+            check_points_at_least(MAX_TVF_POINTS + 1, limit, "generate_series")?;
             return Err(Error::ResultTooLarge(format!(
                 "generate_series would produce more than {MAX_TVF_POINTS} rows, \
                  exceeding the {MAX_TVF_POINTS}-row expansion cap"
