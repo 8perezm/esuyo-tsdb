@@ -254,6 +254,24 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
         let records = journal_parse_delete(&bytes);
         let commit = records.iter().rev().find(|r| r.txid == txid).cloned();
         if let Some(commit) = commit {
+            // #514 round 3: if any target partition sits under a
+            // locked nested root inside this journal's root, skip
+            // the journal entirely and preserve the file — never
+            // flip pointers in another server's tree. The journal
+            // stays for its rightful owner / a later open.
+            let mut locked_target = false;
+            for part in &commit.partitions {
+                if let Ok(base) = crate::tiering::date_root_on_disk(root, part.date) {
+                    let part_root = base.join(&commit.table);
+                    if has_locked_intermediate_below(&part_root, &base) {
+                        locked_target = true;
+                        break;
+                    }
+                }
+            }
+            if locked_target {
+                continue;
+            }
             // Verify every committed bitmap before flipping any
             // pointer, so a corrupt journal cannot half-publish.
             for part in &commit.partitions {
@@ -303,6 +321,20 @@ pub(crate) fn recover_delete_journals(root: &Path) -> Result<()> {
 /// `.del-*.bm` / `.del-*.bm.tmp` / `.deleted.tmp` orphan is removed;
 /// the live pointer's bitmap is the only survivor.
 pub(crate) fn recover_deleted_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    // #514 round 3: never GC pointers/bitmaps under a nested
+    // inner root (locked partition, or locked date-dir parent).
+    if dir_has_own_lock(partition_root) {
+        return Ok(());
+    }
+    if let Some(parent) = partition_root.parent() {
+        let parent_is_date = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
+        if parent_is_date && dir_has_own_lock(parent) {
+            return Ok(());
+        }
+    }
     let mut pointer = DeletedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
@@ -418,6 +450,23 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
         let records = journal_parse_update(&bytes);
         let commit = records.iter().rev().find(|r| r.txid == txid).cloned();
         if let Some(commit) = commit {
+            // #514 round 3: skip (and preserve) a journal whose
+            // target sits under a locked nested root inside this
+            // journal's root; never flip pointers in another
+            // server's tree.
+            let mut locked_target = false;
+            for part in &commit.partitions {
+                if let Ok(base) = crate::tiering::date_root_on_disk(root, part.date) {
+                    let part_root = base.join(&commit.table);
+                    if has_locked_intermediate_below(&part_root, &base) {
+                        locked_target = true;
+                        break;
+                    }
+                }
+            }
+            if locked_target {
+                continue;
+            }
             for part in &commit.partitions {
                 let part_root =
                     crate::tiering::date_root_on_disk(root, part.date)?.join(&commit.table);
@@ -455,6 +504,20 @@ pub(crate) fn recover_update_journals(root: &Path) -> Result<()> {
 /// pointer is fully validated (hard error on any mismatch); orphan
 /// `.upd-*` files are removed.
 pub(crate) fn recover_updated_pointers(partition_root: &Path, schema: &[ColumnDef]) -> Result<()> {
+    // #514 round 3: never GC pointers/patches under a nested
+    // inner root (locked partition, or locked date-dir parent).
+    if dir_has_own_lock(partition_root) {
+        return Ok(());
+    }
+    if let Some(parent) = partition_root.parent() {
+        let parent_is_date = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
+        if parent_is_date && dir_has_own_lock(parent) {
+            return Ok(());
+        }
+    }
     let mut pointer = UpdatedPointer::read_from(partition_root)?;
     let live_gen = live_generation_name(partition_root);
     let layout = current_layout_desc(partition_root)?;
@@ -1081,6 +1144,25 @@ fn recover_partition_dir_inner(
     let mut report = RecoveryReport::empty(path.to_path_buf());
     if !path.is_dir() {
         return Ok(report);
+    }
+    // #514 round 3: never recover/truncate/cow-sweep a partition
+    // that is itself a nested root, or whose date-dir parent is a
+    // nested inner root (the partition is another server's live
+    // state under an enclosing open). Direct partition recovery
+    // for a partition whose parent is its owning root (no date
+    // shape, e.g. unit-test roots) is unaffected: only a
+    // date-named parent is treated as a possible inner root.
+    if dir_has_own_lock(path) {
+        return Ok(report);
+    }
+    if let Some(parent) = path.parent() {
+        let parent_is_date = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
+        if parent_is_date && dir_has_own_lock(parent) {
+            return Ok(report);
+        }
     }
     // Writer guard (#274 audit): held across the whole recovery —
     // storage resolution, generation cleanup/adoption, checksum

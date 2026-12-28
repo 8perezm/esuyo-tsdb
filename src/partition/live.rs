@@ -941,12 +941,26 @@ pub(crate) fn remove_orphan_partition_skeleton(partition_root: &Path) -> bool {
             Err(_) => return false,
         }
     }
+    // #514 round 3: a `.lock` entry already fails the predicate
+    // below (this partition is itself a nested root); a locked
+    // date-dir parent is checked here — only skeleton candidates
+    // (predicate true, the rare path) pay the stat, never every
+    // partition on a large tree (S1).
     if !names.iter().any(|n| n == ".schema")
         || !names
             .iter()
             .all(|n| matches!(n.as_str(), ".schema" | ".attrs" | ".checksums"))
     {
         return false;
+    }
+    if let Some(parent) = partition_root.parent() {
+        let parent_is_date = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
+        if parent_is_date && dir_has_own_lock(parent) {
+            return false;
+        }
     }
     // Detached DROP trash is the drop sweep's business, never ours.
     let Some(table_name) = partition_root.file_name() else {
@@ -974,6 +988,11 @@ pub(crate) fn remove_orphan_partition_skeleton(partition_root: &Path) -> bool {
             break 'scan false;
         };
         for date_dir in date_dirs.flatten() {
+            // #514 round 3: a locked date dir is a nested inner
+            // root; its partitions are not this tree's siblings.
+            if dir_has_own_lock(&date_dir.path()) {
+                continue;
+            }
             let candidate = date_dir.path().join(table_name);
             if candidate == partition_root || !candidate.is_dir() {
                 continue;
@@ -1034,7 +1053,16 @@ pub fn cleanup_orphan_partition_skeletons(root: &Path) {
         let Ok(tables) = fs::read_dir(date_dir.path()) else {
             continue;
         };
-        for table in tables.flatten() {
+        let tables: Vec<_> = tables.flatten().collect();
+        // #514 round 3: never descend into a locked subdirectory
+        // (`.lock` in the date listing = nested inner root).
+        // Listing scan, no per-dir stat (S1); the per-table lock
+        // is detected inside `remove_orphan_partition_skeleton`
+        // from the names it already collects.
+        if tables.iter().any(|e| e.file_name() == ".lock") {
+            continue;
+        }
+        for table in &tables {
             if table.path().is_dir() {
                 let _ = remove_orphan_partition_skeleton(&table.path());
             }
@@ -1047,6 +1075,20 @@ pub fn cleanup_orphan_partition_skeletons(root: &Path) {
 /// When the deletion strands a skeleton (the transaction was this
 /// partition's only reason to exist), the skeleton goes too.
 pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
+    // #514 round 3: never delete staging under a nested inner
+    // root (locked partition, or locked date-dir parent).
+    if dir_has_own_lock(partition_root) {
+        return;
+    }
+    if let Some(parent) = partition_root.parent() {
+        let parent_is_date = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| crate::types::Date::parse(n).is_ok());
+        if parent_is_date && dir_has_own_lock(parent) {
+            return;
+        }
+    }
     let Ok(entries) = fs::read_dir(partition_root) else {
         return;
     };
@@ -1082,14 +1124,26 @@ pub fn cleanup_tx_staging(root: &Path, keep_txids: &std::collections::HashSet<u6
         let Ok(tables) = fs::read_dir(date_dir.path()) else {
             continue;
         };
-        for table in tables.flatten() {
+        let tables: Vec<_> = tables.flatten().collect();
+        // #514 round 3: never descend into a locked subdirectory.
+        // Detected from the listing just read (no per-dir stat —
+        // large trees, S1); a `.lock` entry in the date listing
+        // means the date dir is a nested inner root.
+        if tables.iter().any(|e| e.file_name() == ".lock") {
+            continue;
+        }
+        for table in &tables {
             if !table.path().is_dir() {
                 continue;
             }
             let Ok(children) = fs::read_dir(table.path()) else {
                 continue;
             };
-            for child in children.flatten() {
+            let children: Vec<_> = children.flatten().collect();
+            if children.iter().any(|e| e.file_name() == ".lock") {
+                continue;
+            }
+            for child in &children {
                 let Some(name) = child.file_name().into_string().ok() else {
                     continue;
                 };

@@ -48,6 +48,43 @@ pub(crate) fn sync_dir_best_effort(dir: &Path) {
     }
 }
 
+/// #514 round 3: whether `dir` carries its own `.lock` file, i.e.
+/// it is (or was) some server's data/tier root in its own right.
+/// Open-time sweeps and recovery cleanup must never descend into
+/// or remove anything under such a directory: the enclosing
+/// server's cleanup walks predate any knowledge of an inner root
+/// created before it opened, and the inner tree is another
+/// server's live (or crashed-owner) state, not this root's temps.
+pub(crate) fn dir_has_own_lock(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".lock")).is_ok()
+}
+
+/// #514 round 3: whether `path` itself or any ancestor strictly
+/// below `root` (lexically) carries its own `.lock` — i.e. the
+/// path sits under a nested server root inside `root`'s tree.
+/// `root` itself is excluded: an owning root legitimately carries
+/// the caller's own lock. Used by journal/partition recovery to
+/// refuse to mutate (or even clean) a partition that belongs to a
+/// nested inner root rather than to `root`'s owner.
+pub(crate) fn has_locked_intermediate_below(path: &Path, root: &Path) -> bool {
+    if !path.starts_with(root) {
+        return false;
+    }
+    let mut cur = path;
+    loop {
+        if cur == root {
+            return false;
+        }
+        if dir_has_own_lock(cur) {
+            return true;
+        }
+        match cur.parent() {
+            Some(parent) if parent.starts_with(root) => cur = parent,
+            _ => return false,
+        }
+    }
+}
+
 /// Arm/disarm the directory-sync fault on the calling thread: strict
 /// [`sync_dir`] calls on this thread then fail with an injected I/O
 /// error, simulating a failing device at exactly a commit point.

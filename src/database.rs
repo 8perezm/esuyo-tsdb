@@ -267,44 +267,6 @@ fn owner_refusal(msg: String) -> Error {
     Error::Repl(format!("tiering: {msg}"))
 }
 
-/// Whether two canonical root keys strictly overlap (one inside the
-/// other, either way; equality is not strict overlap).
-fn roots_strictly_overlap(a: &Path, b: &Path) -> bool {
-    a != b && (a.starts_with(b) || b.starts_with(a))
-}
-
-/// Refuse when a live root in this process strictly overlaps
-/// `candidate` (#514, same-process half): a root nested inside or
-/// wrapping another live server's root in the same process. Equal
-/// keys are not refused here — the hot root equal case shares the
-/// writer lock by design, and an equal tier root is judged by its
-/// recorded owner in `acquire_root_lock_owned`.
-fn check_registry_strict_overlap(candidate: &Path, display: &Path) -> Result<()> {
-    let live: Vec<PathBuf> = {
-        let registry = crate::lock(root_lock_registry());
-        registry
-            .iter()
-            // Only writer-server entries count as live roots here:
-            // an offline-tool lock (`lock_data_dir`, e.g. a backup
-            // of a parent directory) held in this process must not
-            // refuse a server nested below it (#514 round 2, B3).
-            .filter(|(_, (state, count, _, server))| *server && *count > 0 && state.file_is_open())
-            .map(|(k, _)| k.clone())
-            .collect()
-    };
-    for other in live {
-        if roots_strictly_overlap(candidate, &other) {
-            return Err(owner_refusal(format!(
-                "root {} overlaps the live server root {} in this process \
-                 (a data/tier root has one owner; roots must be disjoint trees)",
-                display.display(),
-                other.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Marker written into `<root>/.lock` by the writer-server open
 /// that took the lock (#514 round 2, B3): identifiably an esuyo
 /// writer server's root. Offline-tool locks (`lock_data_dir`, e.g.
@@ -388,53 +350,15 @@ fn check_no_live_ancestor(canon: &Path, display: &Path, own: &[PathBuf]) -> Resu
     Ok(())
 }
 
-/// Refuse when a live esuyo server root sits strictly inside
-/// `canon` (#514, cross-process half): some descendant directory
-/// carries a held, marker-bearing `.lock`. The walk follows
-/// symlinked directories (cycle-safe via a visited set of canonical
-/// directories) to depth 32 (#514 round 2, B4/B5), never descends
-/// into this open's own roots, and skips `wal/`. Stale (unlocked)
-/// or foreign `.lock` files do not refuse.
-fn check_no_live_descendant(canon: &Path, display: &Path, own: &[PathBuf]) -> Result<()> {
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    visited.insert(canon.to_path_buf());
-    let mut stack: Vec<(PathBuf, usize)> = vec![(canon.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-        let Ok(rd) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ft.is_file() && entry.file_name() == ".lock" && dir_canon != *canon {
-                if !own.contains(&dir_canon) && lock_holder_is_esuyo_server(&path, &dir_canon) {
-                    return Err(owner_refusal(format!(
-                        "root {} contains the live server root {} \
-                         ({} is held by another live server; a data/tier root \
-                         has one owner)",
-                        display.display(),
-                        dir.display(),
-                        path.display()
-                    )));
-                }
-            } else if (ft.is_dir() || (ft.is_symlink() && path.is_dir())) && depth < 32 {
-                // `wal/` holds segments, never roots; don't descend.
-                if depth == 0 && entry.file_name() == "wal" && ft.is_dir() {
-                    continue;
-                }
-                let Ok(child_canon) = fs::canonicalize(&path) else {
-                    continue;
-                };
-                if own.contains(&child_canon) || !visited.insert(child_canon) {
-                    continue;
-                }
-                stack.push((path, depth + 1));
-            }
-        }
-    }
-    Ok(())
-}
+// #514 round 3: there is deliberately NO descendant walk at open
+// (it cost +6.4% on large trees, S1). A live root strictly inside
+// this open's roots does not refuse the open; safety for that
+// nesting comes from cleanup never descending into or removing
+// anything under a subdirectory carrying its own `.lock`
+// (`crate::partition::dir_has_own_lock` guards in every sweep and
+// recovery cleanup). The ancestor probe above (run after this
+// open's own locks are taken) still refuses the reverse order —
+// a root nested inside an already-live server.
 
 /// Try to take the exclusive writer lock on `<root>/.lock`.
 ///
@@ -515,18 +439,35 @@ fn acquire_root_lock_owned(
         .open(&lock_path)?;
     match file.try_lock() {
         Ok(()) => {
-            if mark_server {
-                // Identify this lock as a live esuyo writer
-                // server's root for cross-process probes (B3).
-                // Written while the flock is held, before the
-                // caller runs its post-lock probes (B2 ordering);
-                // best-effort — a failed write degrades probes to
-                // "not identifiable", never blocks the lock itself.
-                use std::io::{Seek, SeekFrom, Write};
-                let marker = server_lock_marker(&key);
+            {
+                // Identify this lock while the flock is held,
+                // before the caller runs its post-lock probes
+                // (B2 ordering). Server acquires write the marker
+                // (B3); non-server acquires (offline backup /
+                // converter via `lock_data_dir`) CLEAR any stale
+                // *valid server marker* a previous server left in
+                // this file, so a backup holding `<parent>/.lock`
+                // is never mistaken for a live server root (#514
+                // round 3, S2). Non-marker content is left
+                // untouched: a lone pre-existing `.lock` (e.g. a
+                // restore target's "lock state" file) is not ours
+                // to rewrite. Best-effort — a failed write
+                // degrades probes to "not identifiable", never
+                // blocks the lock itself.
+                use std::io::{Read, Seek, SeekFrom, Write};
                 let _ = file.seek(SeekFrom::Start(0));
-                if file.write_all(marker.as_bytes()).is_ok() {
-                    let _ = file.set_len(marker.len() as u64);
+                if mark_server {
+                    let marker = server_lock_marker(&key);
+                    if file.write_all(marker.as_bytes()).is_ok() {
+                        let _ = file.set_len(marker.len() as u64);
+                    }
+                } else {
+                    let mut content = Vec::new();
+                    let _ = (&file).take(4096).read_to_end(&mut content);
+                    if lock_content_is_server_root(&content, &key) {
+                        let _ = file.seek(SeekFrom::Start(0));
+                        let _ = file.set_len(0);
+                    }
                 }
             }
             let id = lock_file_id(&lock_path);
@@ -931,6 +872,10 @@ fn remove_drop_trash_dir(path: &Path) -> std::io::Result<()> {
 
 /// Date dirs directly under `root` (entries whose name parses as a
 /// `Date`), sorted. Unreadable roots yield an empty list.
+///
+/// #514 round 3: a date dir carrying its own `.lock` is a nested
+/// inner server root, not this root's date dir — never enumerated
+/// for drop/trash work (its tree is another server's live state).
 fn drop_date_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(rd) = fs::read_dir(root) {
@@ -942,7 +887,11 @@ fn drop_date_dirs(root: &Path) -> Vec<PathBuf> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if crate::types::Date::parse(name).is_ok() {
+            // #514 round 3: locked date dirs are nested inner
+            // roots (checked only for date-named entries — the
+            // only ones returned — so bulk dirs cost no stat, S1).
+            if crate::types::Date::parse(name).is_ok() && !crate::partition::dir_has_own_lock(&path)
+            {
                 dirs.push(path);
             }
         }
@@ -994,8 +943,13 @@ pub(crate) fn detach_dropped_table_dirs_at(
     let mut detached = Vec::new();
     let mut leftover = Vec::new();
     for date_dir in date_dirs {
+        // #514 round 3: never detach anything under (or at) a
+        // directory carrying its own `.lock` (nested inner root).
+        if crate::partition::dir_has_own_lock(date_dir) {
+            continue;
+        }
         let dir = date_dir.join(table);
-        if !dir.exists() {
+        if !dir.exists() || crate::partition::dir_has_own_lock(&dir) {
             continue;
         }
         let mut done = false;
@@ -1101,6 +1055,11 @@ fn sweep_drop_trash_inner(root: &Path, revive_reaper: bool) -> Vec<PathBuf> {
                 continue;
             };
             if !is_drop_trash_name(&name) {
+                continue;
+            }
+            // #514 round 3: a trash-named dir carrying its own
+            // `.lock` is a nested root, never this root's trash.
+            if crate::partition::dir_has_own_lock(&path) {
                 continue;
             }
             match remove_drop_trash_dir(&path) {
@@ -1451,7 +1410,14 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
         for tier_root in drop_roots(root) {
             for date_dir in drop_date_dirs(&tier_root) {
                 let target = date_dir.join(&table);
-                if !target.exists() {
+                // #514 round 3: `drop_date_dirs` already skips
+                // locked date dirs; keep the target-level guard
+                // too — never remove a pending DROP's namesake
+                // under a nested inner root.
+                if !target.exists()
+                    || crate::partition::dir_has_own_lock(&date_dir)
+                    || crate::partition::dir_has_own_lock(&target)
+                {
                     continue;
                 }
                 match fs::remove_dir_all(&target) {
@@ -1610,12 +1576,7 @@ impl Database {
         // `reconcile_snapshot_root`).
         reconcile_snapshot_root(&root)?;
         create_root_synced(&root)?;
-        // #514 (same-process half): refuse a hot root strictly
-        // nested inside or wrapping a root already live in this
-        // process, before taking any lock. Equality is the existing
-        // same-process share below, not a refusal.
         let hot_key = root_lock_key(&root);
-        check_registry_strict_overlap(&hot_key, &root)?;
         // Inter-process exclusion FIRST: recovery truncates files on
         // open, so it may only run under the exclusive writer lock
         // (`<root>/.lock`, std `File::try_lock`). If another process
@@ -1638,19 +1599,22 @@ impl Database {
         // #514: one owner per tier root. A writer open takes an
         // exclusive `<tier-root>/.lock` per non-hot tier (held for
         // this Database's life, released on drop, untouched by a
-        // snapshot-install hot-root swap) and refuses a tier root
-        // shared with, nested inside, or wrapping another live
-        // server's root — in this process (registry + recorded
-        // owner) or in another (ancestor/descendant `.lock` probes).
-        // A read-only open takes none of this: it owns nothing,
-        // recovers nothing and cleans up nothing.
+        // snapshot-install hot-root swap) and refuses a root that
+        // is *shared* with another live server (same key, different
+        // owner — registry check in the acquire) or *nested inside*
+        // a live server (ancestor marker probe, below). A root
+        // *wrapping* an already-live inner root is allowed to run
+        // (#514 round 3): safety comes from cleanup never entering
+        // a subdirectory carrying its own `.lock`, not from
+        // refusing the outer open. A read-only open takes none of
+        // this: it owns nothing, recovers nothing, cleans nothing.
         //
-        // #514 round 2 (B2): take ALL own locks FIRST, then run the
-        // probes. Whichever of two simultaneous starters probes
-        // second must see the other's lock+marker — both refusing
-        // is acceptable, both running is not. (Probing before
-        // locking let the nested-tier starter pass before the
-        // enclosing server's `.lock` existed, and vice versa.)
+        // #514 round 2/3 (B2): take ALL own locks FIRST, then run
+        // the ancestor probe. A simultaneous nested starter that
+        // probes after the enclosing starter took its lock sees
+        // the marker and refuses; one that probes first starts,
+        // and the enclosing starter then runs safely alongside it
+        // via the cleanup guards (see `dir_has_own_lock`).
         let mut tier_lock_guards: Vec<RootLockGuard> = Vec::new();
         if !read_only {
             let mut tier_roots: Vec<(String, PathBuf, PathBuf)> = tiers
@@ -1680,18 +1644,15 @@ impl Database {
                 debug_assert!(!tier_read_only, "must_exclusive never degrades");
                 tier_lock_guards.push(g);
             }
-            // 2) Then the overlap probes against live servers.
+            // 2) Then the ancestor probe (nested inside a live
+            // server refuses). No descendant walk at open (round 3).
             let mut own_roots: Vec<(PathBuf, PathBuf)> = vec![(root.clone(), hot_key.clone())];
             for (_name, r, canon) in &tier_roots {
                 own_roots.push((r.clone(), canon.clone()));
             }
             let own_keys: Vec<PathBuf> = own_roots.iter().map(|(_, c)| c.clone()).collect();
             for (orig, canon) in &own_roots {
-                check_registry_strict_overlap(canon, orig)?;
                 check_no_live_ancestor(canon, orig, &own_keys)?;
-            }
-            for (orig, canon) in &own_roots {
-                check_no_live_descendant(canon, orig, &own_keys)?;
             }
         }
         let db = Database {
@@ -2180,11 +2141,38 @@ impl Database {
                 // every other directory (recovery-on-open reports the
                 // damage per partition instead).
                 let Ok(entry) = entry else { continue };
-                if !entry.path().is_dir() {
+                // `file_type()` comes from the readdir entry (no
+                // syscall on mainstream filesystems); symlinks and
+                // unknown types fall back to the stat path so
+                // linked date dirs are still followed, as before.
+                // (S1: this enumeration runs several times per
+                // open over every root child.)
+                let is_dir = match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => true,
+                    Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+                    Ok(_) => false,
+                    Err(_) => entry.path().is_dir(),
+                };
+                if !is_dir {
                     continue;
                 }
                 let date_name = entry.file_name().to_string_lossy().into_owned();
-                let is_live_root = crate::types::Date::parse(&date_name)
+                let parsed_date = crate::types::Date::parse(&date_name).ok();
+                // #514 round 3: a date-named direct child carrying
+                // its own `.lock` is a nested inner root (or a
+                // locked date dir): recovery must never descend
+                // into it as if it were this root's date dir.
+                // (`dir_has_own_lock` resolves through symlinks, so
+                // a linked live tree is skipped the same way.)
+                // Checked only for date-named entries — the only
+                // ones recovery acts on (non-date entries reach
+                // only the read-only `.schema` discovery probes in
+                // `table()`/`tables()`, as on main) — so bulk
+                // non-date dirs cost no extra syscall per call.
+                if parsed_date.is_some() && crate::partition::dir_has_own_lock(&entry.path()) {
+                    continue;
+                }
+                let is_live_root = parsed_date
                     .map(|d| matches!(self.tiers.tier_root_of_date(d), Ok(r) if r == *root))
                     .unwrap_or(false);
                 match by_date.get(&date_name) {
@@ -2328,7 +2316,26 @@ impl Database {
         // Fence resolve + truncate (#250): a concurrent MOVE must
         // not switch/delete the source tree mid-recovery.
         let _tier_guard = self.tiers.begin_write(date)?;
-        let path = self.tiers.date_root(date)?.join(table);
+        let owner_root = self.tiers.date_root(date)?;
+        let path = owner_root.join(table);
+        // #514 round 3: never recover (truncate/cow-sweep/GC) a
+        // partition sitting under a nested inner root inside this
+        // partition's owner root — a locked date dir, a locked
+        // intermediate, or a locked partition dir itself. The
+        // inner tree is another server's live state; report a
+        // no-op so open-time recovery passes over it untouched.
+        if crate::partition::has_locked_intermediate_below(&path, &owner_root) {
+            return Ok(RecoveryReport {
+                path,
+                row_count: 0,
+                rows_dropped: 0,
+                partial_bytes_dropped: 0,
+                discarded_attrs: false,
+                discarded_gidx: Vec::new(),
+                quarantined_files: Vec::new(),
+                skipped_error: None,
+            });
+        }
         if !path.is_dir() {
             return Ok(RecoveryReport {
                 path,
@@ -2523,7 +2530,13 @@ impl Database {
                         continue;
                     }
                 };
-                if !entry.path().is_dir() || !entry.path().join(".schema").exists() {
+                // #514 round 3: a partition dir carrying its own
+                // `.lock` is a nested root, not a partition of
+                // this root — never recovered/GC'd from here.
+                if !entry.path().is_dir()
+                    || crate::partition::dir_has_own_lock(&entry.path())
+                    || !entry.path().join(".schema").exists()
+                {
                     // #307/#303: schema-less directories are left
                     // untouched at boot (orphan-skeleton cleanup is
                     // owned by the #303 recovery sweep; a provably
