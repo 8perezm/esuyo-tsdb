@@ -2692,6 +2692,350 @@ fn commit_guard_cancellable_aborts_when_cancelled_382() {
     );
 }
 
+/// #382 round 15 follow-up: UPDATE ... FROM must not hold its
+/// outer delete_guard across inner per-row commits (the tracked
+/// hold otherwise spans every inner row's fsyncs and grows
+/// linearly with matched rows — measured 4.3 s at 100 rows /
+/// 47.8 s at 1,000 rows under a 5 ms fsync shim). Choreography:
+/// the first inner UPDATE commit parks at the post-journal pause
+/// hook (by then the inner guards are dropped, round 15 design);
+/// while parked, the watchdog registry must show NO delete-guard
+/// registration for the target table — the outer guard is dropped
+/// around the inner call, exactly like the commit guard. On the
+/// pre-fix loop the outer registration is present for the whole
+/// park. N = 1 parked-inner case examined.
+/// Post-journal/snapshot pause hooks are process-global one-shots:
+/// tests arming them must serialize (parallel lib runs otherwise
+/// steal each other's arm — observed as a gate failure where the
+/// loop test's inner UPDATE never paused).
+static PAUSE_382_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pause_serial_382b() -> std::sync::MutexGuard<'static, ()> {
+    PAUSE_382_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn update_from_outer_delete_guard_dropped_around_inner_382() {
+    let _serial = pause_serial_382b();
+    crate::rt_watchdog::spawn_watchdog();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    // Non-keyed on purpose (advice-382b): the inner UPDATE takes
+    // the deferred path and drops its closure guards at the
+    // marker; a keyed table would keep the early guard by design.
+    tomb_ok(&engine, "CREATE TABLE tloop382 (id LONG, v LONG)");
+    tomb_ok(&engine, "CREATE TABLE sloop382 (id LONG, nv LONG)");
+    tomb_ok(&engine, "INSERT INTO tloop382 VALUES (1, 1), (2, 2), (3, 3)");
+    tomb_ok(&engine, "INSERT INTO sloop382 VALUES (1, 10), (2, 20), (3, 30)");
+    crate::arm_update_pause_after_journal_for("tloop382");
+    let eng = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || {
+        eng.execute("UPDATE tloop382 SET v = sloop382.nv FROM sloop382 \
+                     WHERE sloop382.id = tloop382.id")
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::update_pause_after_journal_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "inner UPDATE never reached the post-journal pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+    let n_delete_regs = dump
+        .lines()
+        .filter(|ln| ln.contains("kind=delete") && ln.contains("table=tloop382"))
+        .count();
+    // Release everything before asserting.
+    crate::release_update_pause_after_journal();
+    let res = worker.join().expect("worker panicked");
+    eprintln!("LOOP382 parked delete_regs={n_delete_regs} dump={dump:?}");
+    res.expect("UPDATE FROM must succeed after release");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT v FROM tloop382 ORDER BY id"),
+        vec![10, 20, 30],
+        "all rows applied after release"
+    );
+    assert_eq!(
+        n_delete_regs, 0,
+        "outer delete_guard must be dropped around the inner call \
+         while the inner commit is parked post-journal; dump:\n{dump}"
+    );
+}
+
+/// advice-382b race C: an explicit COMMIT issued while an
+/// autocommit DELETE is parked post-marker must not be
+/// overwritten by the winner's flip. Round-15 tree: the explicit
+/// DELETE+COMMIT validate/apply against pre-flip pointers
+/// (WriterUpdate released at the marker) and ack, then the
+/// winner's DeletedPointer flip overwrites theirs — row B
+/// resurrects. Post-fix: WriterUpdate is held by the winner for
+/// the whole statement, so the explicit DELETE blocks at dispatch
+/// and commits on the post-flip base; both rows end deleted.
+#[test]
+fn race_c_explicit_commit_not_overwritten_382b() {
+    let _serial = pause_serial_382b();
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(
+        &engine,
+        "CREATE TABLE traccc (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO traccc VALUES ('2026-12-11 10:00:00', 'A', 1), \
+         ('2026-12-11 10:01:00', 'B', 2)",
+    );
+    crate::arm_delete_pause_after_journal_for("traccc");
+    let eng = Arc::clone(&engine);
+    let winner = std::thread::spawn(move || eng.execute("DELETE FROM traccc WHERE sym = 'A'"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::delete_pause_after_journal_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "winner DELETE never reached the post-journal pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (done_tx, done_rx) = mpsc::channel::<std::result::Result<u64, String>>();
+    let eng2 = Arc::clone(&engine);
+    let tx_thread = std::thread::spawn(move || {
+        let sid = 777001u64;
+        let r = (|| -> std::result::Result<u64, String> {
+            eng2.explicit_tx_begin(sid);
+            eng2.execute_in_session("DELETE FROM traccc WHERE sym = 'B'", sid)
+                .map_err(|e| format!("DELETE B: {e}"))?;
+            eng2.explicit_tx_commit(sid, None)
+                .map_err(|e| format!("COMMIT: {e}"))
+        })();
+        let _ = done_tx.send(r);
+    });
+    let early = done_rx.recv_timeout(Duration::from_secs(3));
+    let committed_early = matches!(early, Ok(Ok(_)));
+    eprintln!("RACEC382B committed_while_parked={committed_early} early={early:?}");
+    crate::release_delete_pause_after_journal();
+    let winner_res = winner.join().expect("winner panicked");
+    let tx_res = match early {
+        Ok(r) => r,
+        Err(_) => done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("explicit tx hung"),
+    };
+    let _ = tx_thread.join();
+    winner_res.expect("winner DELETE must succeed");
+    tx_res.expect("explicit COMMIT must succeed");
+    let remaining = tomb_scan_nums(&engine, "SELECT px FROM traccc");
+    eprintln!("RACEC382B remaining={remaining:?}");
+    assert!(
+        remaining.is_empty(),
+        "both serial orders delete A and B; got resurrection: {remaining:?}"
+    );
+}
+
+/// advice-382b race D + §Tests-2: while a winner DELETE on table
+/// `td1` is parked post-marker (holding the process-wide
+/// seal_publish guard through its flips), a deferred DELETE on a
+/// different table `td2` must hold NO delete/commit guard while
+/// it waits (try-lock retry holding nothing). Round-15 tree: td2's
+/// statement takes delete_guard early and commit_guard in its
+/// closure, then blocks on seal_pub holding both — its tracked
+/// hold grows with the winner's flip wave.
+#[test]
+fn deferred_delete_holds_no_guard_while_seal_pub_busy_382b() {
+    let _serial = pause_serial_382b();
+    crate::rt_watchdog::spawn_watchdog();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(
+        &engine,
+        "CREATE TABLE td1 (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    tomb_ok(
+        &engine,
+        "CREATE TABLE td2 (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO td1 VALUES ('2026-12-11 10:00:00', 'A', 1), \
+         ('2026-12-11 10:01:00', 'B', 2)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO td2 VALUES ('2026-12-11 10:00:00', 'A', 1), \
+         ('2026-12-11 10:01:00', 'B', 2)",
+    );
+    crate::arm_delete_pause_after_journal_for("td1");
+    let eng = Arc::clone(&engine);
+    let winner = std::thread::spawn(move || eng.execute("DELETE FROM td1 WHERE sym = 'A'"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::delete_pause_after_journal_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "winner DELETE never reached the post-journal pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let eng2 = Arc::clone(&engine);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+    let done2 = done_tx.clone();
+    let loser = std::thread::spawn(move || {
+        let _ = done2.send(true);
+        eng2.execute("DELETE FROM td2 WHERE sym = 'B'")
+    });
+    // loser signals it is about to execute; give it time to reach
+    // the closure try-lock retry loop, then sample the registry.
+    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(700));
+    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+    let td2_regs: Vec<&str> = dump
+        .lines()
+        .filter(|ln| ln.contains("table=td2"))
+        .collect();
+    eprintln!("RACED td2_regs_while_parked={td2_regs:?} dump={dump:?}");
+    crate::release_delete_pause_after_journal();
+    let winner_res = winner.join().expect("winner panicked");
+    let loser_res = loser.join().expect("loser panicked");
+    winner_res.expect("winner DELETE must succeed");
+    loser_res.expect("loser DELETE must succeed after release");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM td2"),
+        vec![1],
+        "td2 row B deleted, row A remains"
+    );
+    assert!(
+        td2_regs.is_empty(),
+        "deferred DELETE must hold no watchdog guard while seal_pub \
+         is busy (try-lock retry holding nothing); regs={td2_regs:?}"
+    );
+}
+
+/// advice-382b §Tests-2: a deferred (non-keyed) DELETE parked
+/// after its snapshot — before scan/stage/sync — holds NO
+/// delete/commit guard, and another thread can take both guards
+/// immediately. (Keyed statements keep the early guard by design;
+/// see the unique-column test below.)
+#[test]
+fn deferred_delete_holds_no_guard_after_snapshot_382b() {
+    let _serial = pause_serial_382b();
+    use std::sync::mpsc;
+    crate::rt_watchdog::spawn_watchdog();
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(
+        &engine,
+        "CREATE TABLE tsnap382b (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    tomb_ok(
+        &engine,
+        "INSERT INTO tsnap382b VALUES ('2026-12-11 10:00:00', 'A', 1), \
+         ('2026-12-11 10:01:00', 'B', 2)",
+    );
+    crate::arm_delete_pause_for("tsnap382b");
+    let eng = Arc::clone(&engine);
+    let worker = std::thread::spawn(move || eng.execute("DELETE FROM tsnap382b WHERE sym = 'A'"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::delete_pause_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "DELETE never reached the after-snapshot pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+    let regs: Vec<&str> = dump
+        .lines()
+        .filter(|ln| ln.contains("table=tsnap382b"))
+        .collect();
+    // Another thread must be able to take both guards right away.
+    let handle = engine.lookup_table("tsnap382b").expect("handle");
+    let (ack_tx, ack_rx) = mpsc::channel::<()>();
+    let h2 = Arc::clone(&handle);
+    let taker = std::thread::spawn(move || {
+        let _d = h2.delete_guard(None);
+        let _c = h2.commit_guard();
+        let _ = ack_tx.send(());
+    });
+    let took_both = ack_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    eprintln!("SNAP382B regs={regs:?} took_both={took_both} dump={dump:?}");
+    crate::release_delete_pause();
+    let res = worker.join().expect("worker panicked");
+    let _ = taker.join();
+    res.expect("DELETE must succeed after release");
+    assert_eq!(
+        tomb_scan_nums(&engine, "SELECT px FROM tsnap382b"),
+        vec![2],
+        "row A deleted exactly"
+    );
+    assert!(
+        regs.is_empty(),
+        "deferred DELETE held a watchdog guard during scan/stage window: {regs:?}"
+    );
+    assert!(took_both, "another thread could not take both guards while DELETE parked");
+}
+
+/// advice-382b §Tests-5: an UPDATE assigning a unique-indexed
+/// column keeps the early delete guard (its validation relies on
+/// fencing keyed/unique appends). Parked post-journal, a
+/// concurrent INSERT of the new unique value must block on the
+/// guard, then fail 23505 after release — never two equal keys.
+#[test]
+fn unique_update_early_guard_fences_insert_382b() {
+    let _serial = pause_serial_382b();
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().expect("dir");
+    let root = dir.path().to_path_buf();
+    let engine = Arc::new(crate::Engine::open(&root).expect("open"));
+    tomb_ok(&engine, "CREATE TABLE tund382b (id LONG, code LONG)");
+    tomb_ok(
+        &engine,
+        "CREATE UNIQUE INDEX uq_tund382b_code ON tund382b (code)",
+    );
+    tomb_ok(&engine, "INSERT INTO tund382b VALUES (1, 100), (2, 200)");
+    crate::arm_update_pause_after_journal_for("tund382b");
+    let eng = Arc::clone(&engine);
+    let winner = std::thread::spawn(move || {
+        eng.execute("UPDATE tund382b SET code = 300 WHERE id = 1")
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !crate::update_pause_after_journal_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "UPDATE never reached the post-journal pause"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (ins_tx, ins_rx) = mpsc::channel::<bool>();
+    let eng2 = Arc::clone(&engine);
+    let inserter = std::thread::spawn(move || {
+        let r = eng2.execute("INSERT INTO tund382b VALUES (3, 300)");
+        let _ = ins_tx.send(r.is_ok());
+        r
+    });
+    let blocked = ins_rx.recv_timeout(Duration::from_millis(700)).is_err();
+    eprintln!("UNIQ382B insert_blocked_while_parked={blocked}");
+    crate::release_update_pause_after_journal();
+    winner
+        .join()
+        .expect("winner panicked")
+        .expect("winner UPDATE must succeed");
+    let ins_res = inserter.join().expect("inserter panicked");
+    let codes = tomb_scan_nums(&engine, "SELECT code FROM tund382b ORDER BY code");
+    eprintln!("UNIQ382B insert_res={ins_res:?} codes={codes:?}");
+    assert!(blocked, "INSERT must block on the early guard while winner parked");
+    assert!(
+        ins_res.is_err(),
+        "INSERT of duplicate unique value must fail after release; codes={codes:?}"
+    );
+    assert_eq!(codes, vec![200, 300], "never two equal unique keys");
+}
+
 /// #382 round 8: settle waits on statement paths honour the
 /// cancel token. A seal job is parked before its build (the
 /// #366 pause hook, scoped to this partition root); a

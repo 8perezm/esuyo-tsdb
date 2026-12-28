@@ -235,6 +235,35 @@ impl TableHandle {
         std::sync::Arc::clone(&self.commit_lock)
     }
 
+    /// Non-blocking [`Self::commit_guard`]: `None` when another
+    /// thread holds it (reentrant acquisition by this thread still
+    /// succeeds). advice-382b §3 step 3: deferred-guard statements
+    /// try-lock every guard and retry holding nothing, so no
+    /// statement ever waits on another's fsync while holding one.
+    #[track_caller]
+    pub(crate) fn try_commit_guard(&self) -> Option<TrackedGuard<'_>> {
+        let inner = self.commit_lock.try_lock()?;
+        let id = crate::rt_watchdog::register_guard(
+            "commit",
+            self.name(),
+            std::panic::Location::caller(),
+        );
+        Some(TrackedGuard { inner, id })
+    }
+
+    /// Non-blocking [`Self::delete_guard`]; see
+    /// [`Self::try_commit_guard`].
+    #[track_caller]
+    pub(crate) fn try_delete_guard(&self) -> Option<TrackedGuard<'_>> {
+        let inner = self.delete_lock.try_lock()?;
+        let id = crate::rt_watchdog::register_guard(
+            "delete",
+            self.name(),
+            std::panic::Location::caller(),
+        );
+        Some(TrackedGuard { inner, id })
+    }
+
     /// The per-table DELETE lock (design §6.1), acquired
     /// cancellably: a statement cancelled while queued behind
     /// another DELETE errors before touching any state.
