@@ -388,23 +388,42 @@ where
         // startup packet metadata saved at connect time.
         let metadata = client.metadata().clone();
         seed_params_from_startup(&metadata, &mut state.params);
-        // #318: ALTER ROLE ... SET idle-timeout defaults seed at
-        // login, under any startup-packet value for the same name.
-        for guc in [
-            "idle_in_transaction_session_timeout",
-            "idle_session_timeout",
-        ] {
+        // #318/round-2 F1: ALTER ROLE ... SET timeout defaults seed
+        // at login, under any startup-packet value for the same name.
+        for guc in TIMEOUT_GUCS {
             if !state.params.contains_key(guc) {
                 if let Some(v) = engine.role_guc_get(&user, guc) {
                     state.params.insert(guc.to_string(), v);
                 }
             }
         }
-        // #513: ALTER ROLE ... SET of the esuyo memory/precision
-        // limits seeds the same way, and is mirrored into the
-        // session GUC store so current_setting()/resolvers read the
-        // login value (startup-packet values, already in params,
-        // win over the role value as for the idle timeouts).
+        // #345/round-2 F1: startup/role-seeded timeout values land
+        // in the same canonical store as SET; an unparseable seeded
+        // value (only reachable from a legacy catalog row written
+        // before entry-path validation) is dropped (the server
+        // default applies).
+        for guc in TIMEOUT_GUCS {
+            if let Some(v) = state.params.get(guc).cloned() {
+                match crate::sql::session_guc::canonical_timeout_guc_value(guc, &v) {
+                    Ok(c) => {
+                        state.params.insert(guc.to_string(), c);
+                    }
+                    Err(_) => {
+                        state.params.remove(guc);
+                    }
+                }
+            }
+        }
+        // The lock-timeout resolver reads the session GUC store, so
+        // mirror a seeded lock_timeout there (wire SET mirrors too).
+        if let Some(v) = state.params.get("lock_timeout").cloned() {
+            engine.session_guc_set(state.seq_session_id, "lock_timeout", &v, false);
+        }
+        // #513 (merged with #354 above): ALTER ROLE ... SET of the
+        // esuyo memory/precision limits seeds at login through the
+        // same path — under any startup-packet value — and mirrors
+        // into the session GUC store so SHOW, current_setting() and
+        // the memory/precision resolvers read the login value.
         for guc in [
             "esuyo_query_memory_limit",
             "esuyo_result_memory_limit",
@@ -418,21 +437,6 @@ where
             if let Some(v) = state.params.get(guc).cloned() {
                 let sid = state.seq_session_id;
                 engine.session_guc_set(sid, guc, &v, false);
-            }
-        }
-        // #345: startup/role-seeded idle-timeout values land in the
-        // same canonical store as SET; an unparseable seeded value
-        // is dropped (the server default applies).
-        for guc in IDLE_TIMEOUT_GUCS {
-            if let Some(v) = state.params.get(guc).cloned() {
-                match engine.canonical_idle_timeout_value(&v) {
-                    Ok(c) => {
-                        state.params.insert(guc.to_string(), c);
-                    }
-                    Err(_) => {
-                        state.params.remove(guc);
-                    }
-                }
             }
         }
         std::sync::Mutex::new(state)

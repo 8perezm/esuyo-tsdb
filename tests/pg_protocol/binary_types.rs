@@ -527,6 +527,122 @@ async fn pgwire_is_superuser_status_show_and_rejected_writes() {
             "{sql}: {msgs:?}"
         );
     }
+    // #165: PostgreSQL's SHOW ALL has no is_superuser row (the
+    // value is reported by SHOW / current_setting / ParameterStatus
+    // only), measured 0 rows on PG 16.16 and 18.7.
+    let msgs = raw_simple(&mut stream, "SHOW ALL").await;
+    let all_rows: Vec<Vec<Option<String>>> = msgs
+        .iter()
+        .filter(|(kind, _)| *kind == b'D')
+        .map(|(_, payload)| decode_text_row(payload))
+        .collect();
+    assert!(
+        all_rows.iter().any(|r| r
+            .first()
+            .is_some_and(|c| c.as_deref() == Some("search_path"))),
+        "SHOW ALL sanity (search_path present): {all_rows:?}"
+    );
+    assert!(
+        !all_rows.iter().any(|r| r
+            .first()
+            .is_some_and(|c| c.as_deref() == Some("is_superuser"))),
+        "SHOW ALL must have no is_superuser row (#165): {all_rows:?}"
+    );
+
+    handle.shutdown().await;
+}
+
+/// #165: a startup packet carrying `is_superuser` — via
+/// `options=-c is_superuser=...` (either value, either case) or as
+/// a direct startup parameter — is refused with FATAL 55P02
+/// `parameter "is_superuser" cannot be changed`, as on PostgreSQL
+/// 16.16/18.7 (measured with a raw-socket oracle probe). A plain
+/// startup still connects and reports the real flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgwire_is_superuser_startup_options_refused() {
+    let engine = Arc::new(Engine::in_memory());
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+
+    fn packet(user: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608i32.to_be_bytes());
+        body.extend_from_slice(&cstr("user"));
+        body.extend_from_slice(&cstr(user));
+        body.extend_from_slice(&cstr("database"));
+        body.extend_from_slice(&cstr("esuyo"));
+        for (k, v) in extra {
+            body.extend_from_slice(&cstr(k));
+            body.extend_from_slice(&cstr(v));
+        }
+        body.push(0);
+        let mut out = Vec::new();
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    async fn startup_msgs(
+        addr: std::net::SocketAddr,
+        user: &str,
+        extra: &[(&str, &str)],
+    ) -> Vec<(u8, Vec<u8>)> {
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        stream
+            .write_all(&packet(user, extra))
+            .await
+            .expect("write startup");
+        let mut msgs = Vec::new();
+        loop {
+            match read_backend_msg(&mut stream).await {
+                Some((kind, payload)) => {
+                    let done = kind == b'Z' || kind == b'E';
+                    msgs.push((kind, payload));
+                    if done {
+                        return msgs;
+                    }
+                }
+                None => return msgs,
+            }
+        }
+    }
+
+    // Plain startup still works and reports the login flag.
+    let msgs = startup_msgs(addr, "esuyo", &[]).await;
+    assert!(
+        msgs.iter().any(|(k, _)| *k == b'Z'),
+        "plain startup must reach ReadyForQuery: {msgs:?}"
+    );
+    // Every is_superuser-carrying shape is refused 55P02.
+    for (label, extra) in [
+        ("options on", &[("options", "-c is_superuser=on")][..]),
+        ("options off", &[("options", "-c is_superuser=off")][..]),
+        (
+            "options uppercase",
+            &[("options", "-c IS_SUPERUSER=on")][..],
+        ),
+        (
+            "options second -c",
+            &[("options", "-c search_path=public -c is_superuser=on")][..],
+        ),
+        ("direct param", &[("is_superuser", "on")][..]),
+    ] {
+        let msgs = startup_msgs(addr, "esuyo", extra).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("55P02"),
+            "{label} must be refused 55P02: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|(k, _)| *k == b'Z'),
+            "{label} must not reach ReadyForQuery: {msgs:?}"
+        );
+    }
+    // Control: an unrelated startup option still connects.
+    let msgs = startup_msgs(addr, "esuyo", &[("options", "-c search_path=public")]).await;
+    assert!(
+        msgs.iter().any(|(k, _)| *k == b'Z'),
+        "search_path option control must connect: {msgs:?}"
+    );
 
     handle.shutdown().await;
 }

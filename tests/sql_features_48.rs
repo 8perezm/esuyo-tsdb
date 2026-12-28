@@ -667,6 +667,211 @@ fn two_operand_window_infinities_match_pg() {
     );
 }
 
+/// #190: the scalar forms of the same aggregates must apply
+/// PostgreSQL's float8 transition/final rules to non-finite pairs
+/// instead of silently skipping them. Expected values measured on
+/// PostgreSQL 18.7 (and 16.16) oracles; they agree with the window
+/// forms above over the same pair sets.
+#[test]
+fn scalar_corr_regr_nonfinite_match_pg() {
+    let engine = Engine::in_memory();
+    ok(&engine, "CREATE TABLE e (id INT, x DOUBLE, y DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO e VALUES (1, 1.0, 2.0), (2, 2.0, 4.0), \
+         (3, 'Infinity', 6.0), (4, 4.0, '-Infinity')",
+    );
+    // PG 18.7: (nan, nan, nan, inf, -inf, nan, nan, nan, nan, nan, nan, 4)
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT corr(y, x), covar_pop(y, x), covar_samp(y, x), \
+             regr_avgx(y, x), regr_avgy(y, x), regr_slope(y, x), \
+             regr_intercept(y, x), regr_r2(y, x), regr_sxx(y, x), \
+             regr_syy(y, x), regr_sxy(y, x), regr_count(y, x) FROM e"
+        ),
+        vec![row!(
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("Infinity"),
+            Some("-Infinity"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("4")
+        )]
+    );
+    // One-pair frames (WHERE id = 3 has x = +Infinity, y = 6):
+    // corr NULL (Syy = 0), slope NaN (Sxx = NaN), r2 1 (Syy = 0).
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT corr(y, x), covar_pop(y, x), covar_samp(y, x), \
+             regr_avgx(y, x), regr_avgy(y, x), regr_slope(y, x), \
+             regr_intercept(y, x), regr_r2(y, x), regr_sxx(y, x), \
+             regr_syy(y, x), regr_sxy(y, x), regr_count(y, x) \
+             FROM e WHERE id = 3"
+        ),
+        vec![row!(
+            None,
+            Some("NaN"),
+            None,
+            Some("Infinity"),
+            Some("6"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("1"),
+            Some("NaN"),
+            Some("0"),
+            Some("NaN"),
+            Some("1")
+        )]
+    );
+    // One pair with x = 4, y = -Infinity: corr/slope/r2 NULL (Sxx = 0).
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT corr(y, x), covar_pop(y, x), regr_avgx(y, x), \
+             regr_avgy(y, x), regr_slope(y, x), regr_r2(y, x), \
+             regr_sxx(y, x), regr_syy(y, x), regr_count(y, x) \
+             FROM e WHERE id = 4"
+        ),
+        vec![row!(
+            None,
+            Some("NaN"),
+            Some("4"),
+            Some("-Infinity"),
+            None,
+            None,
+            Some("0"),
+            Some("NaN"),
+            Some("1")
+        )]
+    );
+    // x finite in every pair but one y = +Infinity: avgx and Sxx
+    // stay finite over ALL pairs (PG counts the pair for x).
+    ok(&engine, "CREATE TABLE e2 (x DOUBLE, y DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO e2 VALUES (1.0, 2.0), (2.0, 'Infinity'), (3.0, 4.0)",
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT corr(y, x), covar_pop(y, x), regr_avgx(y, x), \
+             regr_avgy(y, x), regr_slope(y, x), regr_r2(y, x), \
+             regr_sxx(y, x), regr_syy(y, x), regr_sxy(y, x), \
+             regr_count(y, x) FROM e2"
+        ),
+        vec![row!(
+            Some("NaN"),
+            Some("NaN"),
+            Some("2"),
+            Some("Infinity"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("2"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("3")
+        )]
+    );
+    // A NaN x poisons avgx/Sxx/corr but not avgy/Syy. (Via a
+    // derived VALUES table: a NaN stored in a column loads back
+    // as NULL — the storage sentinel — in both scalar and window
+    // forms alike, so the genuine-NaN value case is exercised
+    // with computed rows.)
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT corr(y, x), regr_avgx(y, x), regr_avgy(y, x), \
+             regr_slope(y, x), regr_r2(y, x), regr_sxx(y, x), \
+             regr_syy(y, x), regr_count(y, x) \
+             FROM (VALUES (1.0, 2.0), ('NaN'::DOUBLE, 4.0), (3.0, 6.0)) AS t(x, y)"
+        ),
+        vec![row!(
+            Some("NaN"),
+            Some("NaN"),
+            Some("4"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("8"),
+            Some("3")
+        )]
+    );
+    // Both infinities in x cancel to a NaN mean; the count still
+    // includes the non-finite pairs.
+    ok(&engine, "CREATE TABLE e4 (x DOUBLE, y DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO e4 VALUES ('Infinity', 1.0), ('-Infinity', 2.0)",
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT regr_avgx(y, x), regr_avgy(y, x), corr(y, x), \
+             regr_slope(y, x), regr_r2(y, x), regr_count(y, x) FROM e4"
+        ),
+        vec![row!(
+            Some("NaN"),
+            Some("1.5"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("NaN"),
+            Some("2")
+        )]
+    );
+    // GROUP BY exercises the per-group merge of the non-finite
+    // counters: group 1 is the finite pair set, group 2 has the
+    // infinities.
+    ok(&engine, "CREATE TABLE e5 (g INT, x DOUBLE, y DOUBLE)");
+    ok(
+        &engine,
+        "INSERT INTO e5 VALUES (1, 1.0, 2.0), (1, 2.0, 4.0), \
+         (2, 1.0, 2.0), (2, 'Infinity', 6.0), (2, 4.0, '-Infinity')",
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT g, corr(y, x), regr_avgx(y, x), regr_count(y, x), \
+             covar_pop(y, x) FROM e5 GROUP BY g ORDER BY g"
+        ),
+        vec![
+            row!(Some("1"), Some("1"), Some("1.5"), Some("2"), Some("0.5")),
+            row!(
+                Some("2"),
+                Some("NaN"),
+                Some("Infinity"),
+                Some("3"),
+                Some("NaN")
+            ),
+        ]
+    );
+    // Finite pairs still give the ordinary answers (no poisoning
+    // from the tracking itself).
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT corr(y, x), covar_pop(y, x), regr_slope(y, x), \
+             regr_intercept(y, x), regr_r2(y, x), regr_count(y, x) \
+             FROM e WHERE x IN (1.0, 2.0)"
+        ),
+        vec![row!(
+            Some("1"),
+            Some("0.5"),
+            Some("2"),
+            Some("0"),
+            Some("1"),
+            Some("2")
+        )]
+    );
+}
+
 #[test]
 fn two_operand_window_exclude_and_groups_frames() {
     let engine = Engine::in_memory();

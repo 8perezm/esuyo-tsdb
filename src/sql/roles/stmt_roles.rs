@@ -1077,27 +1077,29 @@ impl crate::Engine {
                     }
                 }
             }
-            // #318/#513: the two idle-timeout GUCs and the three
-            // esuyo safety/precision GUCs ARE stored (as ROLEGUC
-            // catalog rows) and seeded into new wire sessions at
-            // login, unlike the general no-op above: an accepted
-            // `ALTER ROLE ... SET` must never be silently ignored.
-            // Forms: `SET <guc> [=|TO] <value|DEFAULT>`,
-            // `RESET <guc>|ALL`. Anything else (other names, extra
-            // tokens) keeps the historic accepted no-op.
+            // #318/round-2 F1 + #513 (merged): the integer-ms
+            // timeout GUCs AND the three esuyo limit/precision GUCs
+            // ARE stored (as ROLEGUC catalog rows) and seeded into
+            // new wire sessions at login, unlike the general no-op
+            // above — one stored list, one validation/canonicalisation
+            // path below (the round-2 validate-but-do-not-store scan
+            // for the esuyo names is subsumed by storage). Forms:
+            // `SET <guc> [=|TO] <value|DEFAULT>`, `RESET <guc>|ALL`.
+            // Anything else (other names, extra tokens) keeps the
+            // historic accepted no-op; the esuyo names additionally
+            // refuse an unknown role instead of being ignored (#513).
             {
-                const ROLE_GUCS: [&str; 5] = [
-                    "idle_in_transaction_session_timeout",
-                    "idle_session_timeout",
+                const TIMEOUT_GUCS: [&str; 7] = crate::sql::session_guc::TIMEOUT_GUCS;
+                const ESUYO_GUCS: [&str; 3] = [
                     "esuyo_query_memory_limit",
                     "esuyo_result_memory_limit",
                     "esuyo_timestamp_precision",
                 ];
-                const NEW_GUCS: [&str; 3] = [
-                    "esuyo_query_memory_limit",
-                    "esuyo_result_memory_limit",
-                    "esuyo_timestamp_precision",
-                ];
+                let stored_gucs: Vec<&'static str> = TIMEOUT_GUCS
+                    .iter()
+                    .chain(ESUYO_GUCS.iter())
+                    .copied()
+                    .collect();
                 let is_set = cur.peek_word() == Some("set");
                 let mut probe = Cursor {
                     toks: cur.toks,
@@ -1108,9 +1110,9 @@ impl crate::Engine {
                 let action: Option<(Vec<&'static str>, Option<String>)> = (|| {
                     let gname = probe.ident()?.to_ascii_lowercase();
                     if !is_set && gname == "all" {
-                        return probe.at_end().then_some((ROLE_GUCS.to_vec(), None));
+                        return probe.at_end().then_some((stored_gucs.clone(), None));
                     }
-                    let guc = ROLE_GUCS.iter().find(|g| **g == gname)?;
+                    let guc = stored_gucs.iter().find(|g| **g == gname)?;
                     if !is_set {
                         return probe.at_end().then_some((vec![guc], None));
                     }
@@ -1137,42 +1139,32 @@ impl crate::Engine {
                         let value = match &value {
                             Some(v) => {
                                 let gname = gucs[0];
-                                let canonical = if gname == "esuyo_query_memory_limit"
-                                    || gname == "esuyo_result_memory_limit"
-                                {
-                                    // #513: store the canonical byte
-                                    // count; an unparseable limit is
-                                    // refused (22023), never stored
-                                    // and ignored.
-                                    crate::sql::mem_budget::parse_limit(v)
-                                        .map(|n| n.to_string())
-                                        .ok_or_else(|| {
-                                            Error::InvalidParameterValue(format!(
+                                let canonical = if ESUYO_GUCS.contains(&gname) {
+                                    // #513 under the #354 rules: same
+                                    // 22023 shape as the timeouts;
+                                    // memory limits store canonical
+                                    // bytes, precision only 6/9.
+                                    if gname == "esuyo_timestamp_precision" {
+                                        if v == "6" || v == "9" {
+                                            v.clone()
+                                        } else {
+                                            return Err(Error::InvalidParameterValue(format!(
                                                 "invalid value for parameter \"{gname}\": \"{v}\""
-                                            ))
-                                        })?
-                                } else if gname == "esuyo_timestamp_precision" {
-                                    // Only 6 (microsecond) and 9
-                                    // (nanosecond) have meaning; any
-                                    // other value is refused (22023).
-                                    if v == "6" || v == "9" {
-                                        v.clone()
+                                            )));
+                                        }
                                     } else {
-                                        return Err(Error::InvalidParameterValue(format!(
-                                            "invalid value for parameter \"{gname}\": \"{v}\""
-                                        )));
+                                        crate::sql::mem_budget::parse_limit(v)
+                                            .map(|n| n.to_string())
+                                            .ok_or_else(|| {
+                                                Error::InvalidParameterValue(format!(
+                                                    "invalid value for parameter \"{gname}\": \"{v}\""
+                                                ))
+                                            })?
                                     }
                                 } else {
-                                    self.canonical_idle_timeout_value(v).map_err(|e| {
-                                        use crate::sql::session_guc::IdleTimeoutValueError as E;
-                                        Error::InvalidParameterValue(match e {
-                                            E::Invalid => format!(
-                                                "invalid value for parameter \"{gname}\": \"{v}\""
-                                            ),
-                                            E::OutOfRange(ms) => format!(
-                                                "{ms} ms is outside the valid range for parameter \"{gname}\" (0 .. 2147483647)"
-                                            ),
-                                        })
+                                    crate::sql::session_guc::canonical_timeout_guc_value(gname, v)
+                                        .map_err(|e| {
+                                        Error::InvalidParameterValue(e.message(gname, v))
                                     })?
                                 };
                                 Some(canonical)
@@ -1204,7 +1196,7 @@ impl crate::Engine {
                             "ALTER ROLE",
                             cancel,
                         );
-                    } else if gucs.iter().any(|g| NEW_GUCS.contains(g)) {
+                    } else if gucs.iter().any(|g| ESUYO_GUCS.contains(g)) {
                         // #513: a stored-and-seeded-at-login GUC for
                         // a role that does not exist must be refused,
                         // never accepted and ignored.

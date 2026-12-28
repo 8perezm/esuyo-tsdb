@@ -1096,6 +1096,66 @@ mod wire {
         handle.shutdown().await;
     }
 
+    /// Round 2 (F1): a bad `statement_timeout` value ('5sec' — the
+    /// exact reviewer example — '1day', negative, overflow) must be
+    /// rejected 22023 at SET with the previous value kept, never
+    /// accepted and then silently ignored (which would run the slow
+    /// statement below with NO limit). The kept good value still
+    /// aborts the slow statement with 57014.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn bad_statement_timeout_rejected_prior_kept_and_slow_query_times_out() {
+        let _guard = serial_guard();
+        let (addr, handle) = start_server(0).await;
+        let (mut stream, _msgs) = raw_connect(addr).await;
+
+        let msgs = raw_simple(&mut stream, "SET statement_timeout = '50ms'").await;
+        assert_eq!(error_code(&msgs), None, "SET 50ms failed: {msgs:?}");
+        for bad in ["5sec", "1day", "-5ms", "2147483648ms", "abc"] {
+            let msgs = raw_simple(&mut stream, &format!("SET statement_timeout = '{bad}'")).await;
+            assert_eq!(
+                error_code(&msgs).as_deref(),
+                Some("22023"),
+                "SET {bad:?} must be rejected, got {msgs:?}"
+            );
+            let msgs = raw_simple(&mut stream, "SHOW statement_timeout").await;
+            assert!(
+                msgs.iter()
+                    .any(|(k, p)| *k == b'D' && p.windows(4).any(|w| w == b"50ms")),
+                "prior 50ms must be kept after rejected {bad:?}: {msgs:?}"
+            );
+        }
+        // set_config rejects the same way.
+        let msgs = raw_simple(
+            &mut stream,
+            "SELECT set_config('statement_timeout', '5sec', false)",
+        )
+        .await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("22023"),
+            "set_config 5sec must be rejected: {msgs:?}"
+        );
+
+        // The kept 50ms deadline still aborts the slow statement.
+        let t0 = Instant::now();
+        let msgs = raw_simple(&mut stream, WINDOW_SQL).await;
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("57014"),
+            "expected 57014 under kept statement_timeout, got {msgs:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "session-timeout abort took {elapsed:?}"
+        );
+        let msgs = raw_simple(&mut stream, "SET statement_timeout = 0").await;
+        assert_eq!(error_code(&msgs), None, "SET 0 failed: {msgs:?}");
+        assert_usable(&mut stream).await;
+        handle.shutdown().await;
+    }
+
     fn parse_frame(name: &str, query: &str) -> Vec<u8> {
         let mut p = cstr(name);
         p.extend_from_slice(&cstr(query));

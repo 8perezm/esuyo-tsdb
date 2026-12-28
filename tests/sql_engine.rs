@@ -82,6 +82,42 @@ fn generate_series_over_cap_message_states_the_row_cap() {
     );
 }
 
+/// #103 (remaining paths): the float and calendar-timestamp
+/// over-cap refusals must not state a fabricated exact row count
+/// (previously the sentinel `100001`), and must name the
+/// 100,000-row expansion cap that actually fired. The integer
+/// path's exact-count message is covered above.
+#[test]
+fn generate_series_over_cap_float_and_calendar_messages() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT * FROM generate_series(1.0, 200000.0)",
+        "SELECT r FROM generate_series('1900-01-01'::timestamp, \
+         '2200-01-01'::timestamp, '1 day'::interval) s(r)",
+    ] {
+        let err = engine
+            .execute(sql)
+            .expect_err(&format!("over-cap series must be refused: {sql}"));
+        assert!(
+            matches!(err, Error::ResultTooLarge(_)),
+            "{sql}: expected ResultTooLarge (53200), got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("more than 100000 rows"),
+            "{sql}: message must state a lower-bound row count: {msg}"
+        );
+        assert!(
+            !msg.contains("100001 rows"),
+            "{sql}: message must not invent an exact 100001 count: {msg}"
+        );
+        assert!(
+            msg.contains("100000-row expansion cap"),
+            "{sql}: the binding cap must be named: {msg}"
+        );
+    }
+}
+
 /// Design §5.1 at the SQL layer: inserting the genuine `bigint`
 /// minimum (`i64::MIN`, via arithmetic — the literal spelling may
 /// parse as a float) is `22003`, never a silent NULL; an explicit

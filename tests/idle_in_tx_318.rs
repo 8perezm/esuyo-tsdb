@@ -776,6 +776,43 @@ async fn show_canonical_form_and_set_rejection() {
     );
     assert_eq!(show_idle(&mut a).await, "3661s", "rejected SET not stored");
 
+    // #354: long unit names (and non-PG short forms) are rejected
+    // with 22023 on PG 16/18.7 (`us`/`ms`/`s`/`min`/`h`/`d` only),
+    // leaving the prior value unchanged.
+    for bad in [
+        "1day",
+        "1 hour",
+        "1000 microseconds",
+        "1seconds",
+        "1minutes",
+        "1hr",
+        "1sec",
+    ] {
+        let msgs = raw_simple(
+            &mut a,
+            &format!("SET idle_in_transaction_session_timeout = '{bad}'"),
+        )
+        .await;
+        let fields =
+            error_fields(&msgs).unwrap_or_else(|| panic!("22023 expected for {bad:?}: {msgs:?}"));
+        assert_eq!(
+            fields.get(&b'C').map(String::as_str),
+            Some("22023"),
+            "{bad:?}: {fields:?}"
+        );
+        assert!(
+            fields.get(&b'M').is_some_and(|m| m.contains(&format!(
+                "invalid value for parameter \"idle_in_transaction_session_timeout\": \"{bad}\""
+            ))),
+            "{bad:?} message: {fields:?}"
+        );
+        assert_eq!(
+            show_idle(&mut a).await,
+            "3661s",
+            "rejected long-unit SET {bad:?} not stored"
+        );
+    }
+
     // Negative -> PG range error (22023).
     let msgs = raw_simple(&mut a, "SET idle_in_transaction_session_timeout = '-5ms'").await;
     let fields = error_fields(&msgs).expect("22023 expected");
@@ -815,5 +852,322 @@ async fn show_canonical_form_and_set_rejection() {
         Some("22023"),
         "ALTER ROLE invalid: {msgs:?}"
     );
+    handle.shutdown().await;
+}
+
+/// Round 2 (F1): `statement_timeout` (and the other honoured integer-ms
+/// timeout GUCs) must never be accepted and then ignored. Bad values
+/// are rejected at SET with 22023 (previous value kept, PG 16.16/18.7
+/// oracle shapes), good values SHOW in PostgreSQL's canonical form,
+/// and `set_config`/`ALTER ROLE ... SET` reject the same way.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn statement_and_lock_timeout_set_show_and_rejection() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+    let mut a = raw_connect(addr).await;
+
+    async fn show(a: &mut TcpStream, name: &str) -> String {
+        let msgs = raw_simple(a, &format!("SHOW {name}")).await;
+        assert_eq!(error_code(&msgs), None, "SHOW {name}: {msgs:?}");
+        data_rows(&msgs)[0][0].clone()
+    }
+    async fn set_expect_ok(a: &mut TcpStream, stmt: &str) {
+        let msgs = raw_simple(a, stmt).await;
+        assert_eq!(error_code(&msgs), None, "{stmt}: {msgs:?}");
+    }
+    async fn set_expect_22023(a: &mut TcpStream, stmt: &str, needle: &str) {
+        let msgs = raw_simple(a, stmt).await;
+        let fields =
+            error_fields(&msgs).unwrap_or_else(|| panic!("22023 expected for {stmt}: {msgs:?}"));
+        assert_eq!(
+            fields.get(&b'C').map(String::as_str),
+            Some("22023"),
+            "{stmt}: {fields:?}"
+        );
+        assert!(
+            fields.get(&b'M').is_some_and(|m| m.contains(needle)),
+            "{stmt}: expected {needle:?} in {fields:?}"
+        );
+    }
+
+    // statement_timeout canonical SHOW forms (PG oracle).
+    assert_eq!(show(&mut a, "statement_timeout").await, "0", "default");
+    for (sql_value, want) in [
+        ("5000", "5s"),
+        ("'1500ms'", "1500ms"),
+        ("'1.5s'", "1500ms"),
+        ("'2500us'", "2ms"),
+        ("'500us'", "0"),
+        ("'1min'", "1min"),
+        ("'1e3ms'", "1s"),
+        ("'3661s'", "3661s"),
+    ] {
+        set_expect_ok(&mut a, &format!("SET statement_timeout = {sql_value}")).await;
+        assert_eq!(
+            show(&mut a, "statement_timeout").await,
+            want,
+            "SET statement_timeout = {sql_value}"
+        );
+    }
+    // Bad values: 22023 (PG shapes), previous value kept.
+    for (bad, needle) in [
+        (
+            "5sec",
+            "invalid value for parameter \"statement_timeout\": \"5sec\"",
+        ),
+        (
+            "1day",
+            "invalid value for parameter \"statement_timeout\": \"1day\"",
+        ),
+        (
+            "5 seconds",
+            "invalid value for parameter \"statement_timeout\": \"5 seconds\"",
+        ),
+        (
+            "-5ms",
+            "-5 ms is outside the valid range for parameter \"statement_timeout\" (0 .. 2147483647)",
+        ),
+        (
+            "2147483648ms",
+            "invalid value for parameter \"statement_timeout\": \"2147483648ms\"",
+        ),
+        (
+            "abc",
+            "invalid value for parameter \"statement_timeout\": \"abc\"",
+        ),
+    ] {
+        set_expect_22023(
+            &mut a,
+            &format!("SET statement_timeout = '{bad}'"),
+            needle,
+        )
+        .await;
+        assert_eq!(
+            show(&mut a, "statement_timeout").await,
+            "3661s",
+            "rejected SET {bad:?} must keep prior value"
+        );
+    }
+
+    // lock_timeout shares the integer-ms grammar and SHOW form.
+    set_expect_ok(&mut a, "SET lock_timeout = '5000'").await;
+    assert_eq!(show(&mut a, "lock_timeout").await, "5s", "lock SHOW");
+    set_expect_22023(
+        &mut a,
+        "SET lock_timeout = '5sec'",
+        "invalid value for parameter \"lock_timeout\": \"5sec\"",
+    )
+    .await;
+    assert_eq!(show(&mut a, "lock_timeout").await, "5s", "lock kept");
+    set_expect_22023(
+        &mut a,
+        "SET lock_timeout = '-5ms'",
+        "-5 ms is outside the valid range for parameter \"lock_timeout\" (0 .. 2147483647)",
+    )
+    .await;
+    assert_eq!(show(&mut a, "lock_timeout").await, "5s", "lock kept");
+
+    // Validated stub timeout GUCs: bad rejected, good canonical.
+    set_expect_22023(
+        &mut a,
+        "SET deadlock_timeout = '5sec'",
+        "invalid value for parameter \"deadlock_timeout\": \"5sec\"",
+    )
+    .await;
+    set_expect_ok(&mut a, "SET deadlock_timeout = '1000'").await;
+    assert_eq!(
+        show(&mut a, "deadlock_timeout").await,
+        "1s",
+        "deadlock SHOW"
+    );
+    set_expect_22023(
+        &mut a,
+        "SET client_connection_check_interval = 'abc'",
+        "invalid value for parameter \"client_connection_check_interval\": \"abc\"",
+    )
+    .await;
+
+    // set_config: bad rejected (22023, prior kept), good returns and
+    // stores the canonical form (PG returns `3s` for input `3000`).
+    set_expect_22023(
+        &mut a,
+        "SELECT set_config('statement_timeout', '5sec', false)",
+        "invalid value for parameter \"statement_timeout\": \"5sec\"",
+    )
+    .await;
+    assert_eq!(
+        show(&mut a, "statement_timeout").await,
+        "3661s",
+        "set_config rejection keeps prior"
+    );
+    let msgs = raw_simple(
+        &mut a,
+        "SELECT set_config('statement_timeout', '3000', false)",
+    )
+    .await;
+    assert_eq!(error_code(&msgs), None, "set_config good: {msgs:?}");
+    assert_eq!(
+        data_rows(&msgs)[0][0],
+        "3s",
+        "set_config returns canonical form"
+    );
+    assert_eq!(show(&mut a, "statement_timeout").await, "3s");
+    set_expect_22023(
+        &mut a,
+        "SELECT set_config('idle_in_transaction_session_timeout', '1day', false)",
+        "invalid value for parameter \"idle_in_transaction_session_timeout\": \"1day\"",
+    )
+    .await;
+
+    // esuyo limit GUCs: unparseable values are rejected instead of
+    // being silently stored and fallen back from at resolve time.
+    let mem_before = show(&mut a, "esuyo_query_memory_limit").await;
+    set_expect_22023(
+        &mut a,
+        "SET esuyo_query_memory_limit = 'bogus'",
+        "invalid value for parameter \"esuyo_query_memory_limit\": \"bogus\"",
+    )
+    .await;
+    assert_eq!(
+        show(&mut a, "esuyo_query_memory_limit").await,
+        mem_before,
+        "rejected memory-limit SET keeps prior"
+    );
+    assert_eq!(
+        show(&mut a, "esuyo_timestamp_precision").await,
+        "6",
+        "precision default"
+    );
+    set_expect_22023(
+        &mut a,
+        "SET esuyo_timestamp_precision = 7",
+        "invalid value for parameter \"esuyo_timestamp_precision\": \"7\"",
+    )
+    .await;
+    assert_eq!(
+        show(&mut a, "esuyo_timestamp_precision").await,
+        "6",
+        "rejected precision SET keeps prior"
+    );
+
+    // ALTER ROLE ... SET statement_timeout: bad rejected (22023),
+    // good stored and seeded into the next login's session.
+    set_expect_22023(
+        &mut a,
+        "ALTER ROLE esuyo SET statement_timeout = '5sec'",
+        "invalid value for parameter \"statement_timeout\": \"5sec\"",
+    )
+    .await;
+    set_expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout = '2500ms'").await;
+    let mut b = raw_connect(addr).await;
+    assert_eq!(
+        show(&mut b, "statement_timeout").await,
+        "2500ms",
+        "ALTER ROLE-seeded statement_timeout"
+    );
+    set_expect_ok(&mut a, "ALTER ROLE esuyo RESET statement_timeout").await;
+    handle.shutdown().await;
+}
+
+/// Round 2 (F1): bad timeout values in the startup packet (options
+/// `-c` pairs and direct parameters) are refused FATAL 22023, as in
+/// PostgreSQL; good values seed the session (direct parameter too);
+/// the spaced bare form is refused 42601.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn timeout_startup_packet_refused_or_seeded() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+
+    async fn startup_msgs(addr: SocketAddr, extra: &[(&str, &str)]) -> Vec<(u8, Vec<u8>)> {
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        stream
+            .write_all(&startup_packet(extra))
+            .await
+            .expect("write startup");
+        read_until_ready(&mut stream).await
+    }
+
+    for (label, extra, code, needle) in [
+        (
+            "options stmt=5sec",
+            &[("options", "-c statement_timeout=5sec")][..],
+            "22023",
+            "invalid value for parameter \"statement_timeout\": \"5sec\"",
+        ),
+        (
+            "direct stmt=abc",
+            &[("statement_timeout", "abc")][..],
+            "22023",
+            "invalid value for parameter \"statement_timeout\": \"abc\"",
+        ),
+        (
+            "options stmt=-5ms",
+            &[("options", "-c statement_timeout=-5ms")][..],
+            "22023",
+            "-5 ms is outside the valid range for parameter \"statement_timeout\" (0 .. 2147483647)",
+        ),
+        (
+            "options lock=5sec",
+            &[("options", "-c lock_timeout=5sec")][..],
+            "22023",
+            "invalid value for parameter \"lock_timeout\": \"5sec\"",
+        ),
+        (
+            "options idle=1day",
+            &[(
+                "options",
+                "-c idle_in_transaction_session_timeout=1day",
+            )][..],
+            "22023",
+            "invalid value for parameter \"idle_in_transaction_session_timeout\": \"1day\"",
+        ),
+        (
+            "options deadlock=5sec",
+            &[("options", "-c deadlock_timeout=5sec")][..],
+            "22023",
+            "invalid value for parameter \"deadlock_timeout\": \"5sec\"",
+        ),
+        (
+            "options stmt spaced",
+            &[("options", "-c statement_timeout = 5s")][..],
+            "42601",
+            "-c statement_timeout requires a value",
+        ),
+    ] {
+        let msgs = startup_msgs(addr, extra).await;
+        let fields =
+            error_fields(&msgs).unwrap_or_else(|| panic!("{label}: refusal expected: {msgs:?}"));
+        assert_eq!(
+            fields.get(&b'C').map(String::as_str),
+            Some(code),
+            "{label}: {fields:?}"
+        );
+        assert!(
+            fields.get(&b'M').is_some_and(|m| m.contains(needle)),
+            "{label}: expected {needle:?} in {fields:?}"
+        );
+    }
+
+    // Good values via options and as a direct parameter both seed.
+    for extra in [
+        &[("options", "-c statement_timeout=5000")][..],
+        &[("statement_timeout", "5000")][..],
+    ] {
+        let mut stream = TcpStream::connect(addr).await.expect("raw connect");
+        stream
+            .write_all(&startup_packet(extra))
+            .await
+            .expect("write startup");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(error_code(&msgs), None, "good startup {extra:?}: {msgs:?}");
+        let msgs = raw_simple(&mut stream, "SHOW statement_timeout").await;
+        assert_eq!(
+            data_rows(&msgs)[0][0],
+            "5s",
+            "startup-seeded SHOW for {extra:?}"
+        );
+    }
     handle.shutdown().await;
 }
