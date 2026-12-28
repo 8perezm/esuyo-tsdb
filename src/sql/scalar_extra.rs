@@ -253,7 +253,7 @@ fn bucket_value(name: &str, spec: BucketSpec, ts_ns: i64, is_tstz: bool) -> Resu
 }
 
 /// Parse a compact interval spelling (`'1h'`, `'30m'`, `'500ms'`) for
-/// `timestamp_floor`, whose reference-dialect idiom is the compact form.
+/// the bucket functions, whose reference-dialect idiom is the compact form.
 /// Calendar units (`M` month, `y` year) have no fixed width and are
 /// refused, never guessed. Returns None when the text is not compact.
 fn parse_compact_interval(raw: &str) -> Option<i128> {
@@ -301,8 +301,9 @@ pub(crate) struct BucketSpec {
 impl BucketSpec {
     /// Parse interval text into a spec. `compact` additionally
     /// accepts the compact spellings (`'1h'`, `'7d'`, bare `'w'`)
-    /// that only `timestamp_floor` accepts verbosely-failed text.
-    fn from_text(raw: &str, compact: bool) -> Result<Self> {
+    /// that `timestamp_floor` accepts (and, since #261, so do
+    /// `xbar`/`bar`/`time_bucket`).
+    pub(crate) fn from_text(raw: &str, compact: bool) -> Result<Self> {
         let stride = match parse_interval_str(raw) {
             Ok(ns) => ns,
             Err(e) => {
@@ -349,14 +350,13 @@ impl BucketSpec {
 }
 
 /// The bucket functions and whether their interval may use compact
-/// spellings: `timestamp_floor` accepts `'1h'`/`'7d'`/`'w'`;
-/// `xbar`/`bar`/`time_bucket` accept only the verbose forms.
+/// spellings: all of them accept `'1h'`/`'7d'`/`'w'` exactly as
+/// `timestamp_floor` does (issue #261).
 /// `xbar`/`bar` return a timestamp only for the timestamp overload.
 pub(crate) fn bucket_compact(name: &str, ty: SqlType) -> Option<bool> {
     match name {
-        "timestamp_floor" => Some(true),
-        "time_bucket" => Some(false),
-        "xbar" | "bar" if ty == SqlType::Timestamp => Some(false),
+        "timestamp_floor" | "time_bucket" => Some(true),
+        "xbar" | "bar" if ty == SqlType::Timestamp => Some(true),
         _ => None,
     }
 }
@@ -1910,7 +1910,7 @@ pub(crate) fn apply_extra(
             if args.iter().any(|a| a.is_null()) {
                 Value::Null
             } else if ty == SqlType::Timestamp {
-                let spec = BucketSpec::from_scalar(arg(args, 0), dict, false)?;
+                let spec = BucketSpec::from_scalar(arg(args, 0), dict, true)?;
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
                 bucket_value(name, spec, ts_ns, is_tstz)?
@@ -2115,7 +2115,7 @@ pub(crate) fn apply_extra(
             if arg(args, 0).is_null() || arg(args, 1).is_null() {
                 Value::Null
             } else {
-                let spec = BucketSpec::from_scalar(arg(args, 0), dict, false)?;
+                let spec = BucketSpec::from_scalar(arg(args, 0), dict, true)?;
                 let ts_ns = ts_arg(arg(args, 1))?;
                 let is_tstz = matches!(arg_tys.get(1), Some(SqlType::TimestampTz));
                 bucket_value(name, spec, ts_ns, is_tstz)?

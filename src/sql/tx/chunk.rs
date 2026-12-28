@@ -751,7 +751,7 @@ impl crate::Engine {
                 // outcome peek above — the whole tx is discarded,
                 // exactly as a schema-changed discard at BEGIN.
                 drop(reg);
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] skipping TxChunk for unknown tx {txid} \
                      (chunk_seq={chunk_seq}): BEGIN not replayed; discarding tx"
                 );

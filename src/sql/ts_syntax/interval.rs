@@ -473,10 +473,10 @@ fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<Interval
 /// `<expr> IN (__interval_in_257 '<string>')` so sqlparser yields a
 /// distinct typed/prefixed literal node, and the planner recognises the
 /// marker, deciding from the resolved left-hand type whether to
-/// lower to the interval range (TIMESTAMP/TIMESTAMPTZ only) or to
-/// ordinary single-string equality (every other type, as reference
-/// engine B does). A user-written parenthesised list stays an
-/// ordinary `IN` list.
+/// lower to the interval range (TIMESTAMP/TIMESTAMPTZ/DATE, #284) or
+/// to ordinary single-string equality (every other type, as
+/// reference engine B does). A user-written parenthesised list stays
+/// an ordinary `IN` list.
 pub(crate) const INTERVAL_IN_MARKER: &str = "__interval_in_257";
 
 /// Parse an interval-IN literal `'<date>[;<interval>]'` into the

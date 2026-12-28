@@ -413,7 +413,7 @@ impl Engine {
                 Err(e) if checkpoint_refusal(&e, damaged_nonempty) => {
                     // Landed + published; only the trailing
                     // checkpoint refused on the damaged partition.
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup replay: record seq {} applied; its checkpoint refused \
                          on the damaged partition (#388): {e}",
                         record.seq
@@ -452,7 +452,7 @@ impl Engine {
                             match self.apply_log_record_locked_from_wal(&sub) {
                                 Ok(()) => {}
                                 Err(e2) if checkpoint_refusal(&e2, damaged_nonempty) => {
-                                    eprintln!(
+                                    crate::log_line!(
                                         "[repl] startup replay: Batch entry at seq {} applied; \
                                          its checkpoint refused on the damaged partition (#388): {e2}",
                                         record.seq
@@ -460,7 +460,7 @@ impl Engine {
                                 }
                                 Err(e2) if damaged_target_refusal(&e2, damaged_nonempty) => {
                                     skipped += 1;
-                                    eprintln!(
+                                    crate::log_line!(
                                         "[repl] startup replay: skipping Batch entry at seq {} \
                                          targeting a damaged partition (#472): {e2}",
                                         record.seq
@@ -471,7 +471,7 @@ impl Engine {
                         }
                     } else {
                         skipped += 1;
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup replay: skipping record seq {} targeting a damaged \
                              partition (#472, durable watermarks fenced below it): {e}",
                             record.seq
@@ -510,7 +510,7 @@ impl Engine {
             self.damaged_skip_floor
                 .store(fence, std::sync::atomic::Ordering::SeqCst);
             state.set_damaged_skip_floor(fence);
-            eprintln!(
+            crate::log_line!(
                 "[repl] startup replay (#472): skipped {skipped} record(s) targeting damaged \
                  partition(s); durable watermarks fenced below seq {fence} until the partition \
                  is restored or healed (skipped records stay in the WAL and replay then)"
@@ -537,7 +537,7 @@ impl Engine {
                     if checkpoint_refusal(&e, damaged_nonempty)
                         || damaged_target_refusal(&e, damaged_nonempty) =>
                 {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup replay (#472): end-of-replay checkpoint refused on the \
                          damaged partition; continuing without certifying it: {e}"
                     );

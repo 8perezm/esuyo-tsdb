@@ -110,7 +110,7 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
             for (old_p, new_p) in renamed_pairs.iter().rev() {
                 if new_p.is_dir() && !old_p.is_dir() {
                     if let Err(rb_err) = rename_with_retry(new_p, old_p) {
-                        eprintln!(
+                        crate::log_line!(
                             "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                             old_p.display()
                         );
@@ -118,37 +118,37 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
                 }
             }
             if let Err(rb_err) = restore_file_bytes(&cluster_old, cluster_old_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cluster_old.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&cluster_new, cluster_new_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cluster_new.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&pk_old, pk_old_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     pk_old.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&pk_new, pk_new_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     pk_new.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&cons_old, cons_old_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cons_old.display()
                 );
             }
             if let Err(rb_err) = restore_file_bytes(&cons_new, cons_new_before.as_deref()) {
-                eprintln!(
+                crate::log_line!(
                     "[esuyo] RENAME rollback could not restore {} ({rb_err:?})",
                     cons_new.display()
                 );
@@ -746,6 +746,66 @@ fn fail_if_mixed_versions(root: &Path, tables: &[String], wal_detail: &str) -> R
     Ok(())
 }
 
+/// #229: the pure-standalone mixed-version refusal (#211) without a
+/// second full partition scan.
+///
+/// What this check protects: a tree left at mixed per-partition
+/// schema versions by an ALTER whose roll-forward proof is gone —
+/// standalone mode has no WAL, and the `.tx` ALTER journal heal in
+/// `Database::open` already ran before this point, so anything still
+/// mixed at engine open has no proof and must refuse loudly instead
+/// of opening half-broken. That is the whole of the standalone
+/// outcome: `heal_interrupted_alter_from_wal` in standalone mode
+/// routes every gate (no replication, no WAL, empty/absent WAL) to
+/// `fail_if_mixed_versions`, which refuses iff some table carries
+/// more than one `#version`; a live `.alter-complete` marker or a
+/// split rename alone never refuses there.
+///
+/// Where the evidence now comes from: `Database::open`'s recovery
+/// already reads every partition's `.schema` (several passes), and
+/// its last pass (`refresh_damaged_partitions`, after the `.tx`
+/// journal roll-forwards and stale-schema repairs have settled the
+/// tree) captures the per-table version sets — see
+/// [`Database::captured_schema_versions`]. This gate consults that
+/// capture: a uniform capture opens with no extra reads at all (the
+/// #229 cost), a mixed capture re-scans only the offending table to
+/// build the same detailed refusal, and a missing/incomplete
+/// capture (read-only opens return above; writer opens always
+/// capture, but be safe) falls back to the unchanged full heal.
+pub(crate) fn refuse_mixed_versions_standalone(engine: &crate::Engine) -> Result<()> {
+    let Backend::Disk { db } = engine.backend() else {
+        return Ok(());
+    };
+    if db.is_read_only() {
+        return Ok(());
+    }
+    let root = db.root().to_path_buf();
+    let tables = db.tables().unwrap_or_default();
+    let Some(versions) = db.captured_schema_versions() else {
+        return heal_interrupted_alter_from_wal(engine);
+    };
+    for table in &tables {
+        let mixed = versions.get(table).is_some_and(|set| set.len() > 1);
+        if !mixed {
+            continue;
+        }
+        // Rare path: build the refusal from a fresh scan of this
+        // table only, exactly as `fail_if_mixed_versions` would.
+        let states = heal_partition_states(&root, table);
+        if heal_versions(&states).len() > 1 {
+            return Err(mixed_schema_error(
+                table,
+                &states,
+                "standalone mode has no WAL and no surviving .tx ALTER journal \
+                 healed this tree",
+            ));
+        }
+        // The capture and the rescan disagree (the tree changed
+        // between them): trust the rescan, which is current state.
+    }
+    Ok(())
+}
+
 /// Startup roll-forward for a replicated ALTER (or table RENAME) that
 /// a kill interrupted mid-publish (#205).
 ///
@@ -789,7 +849,10 @@ fn fail_if_mixed_versions(root: &Path, tables: &[String], wal_detail: &str) -> R
 /// The scan is gated on the cheap on-disk signals above: a clean
 /// tree (one version per table, no live marker, no split rename)
 /// pays only the per-partition `.schema`/marker reads every open
-/// already does elsewhere, and no WAL is read at all. The
+/// already does elsewhere, and no WAL is read at all. (Pure
+/// standalone opens no longer run this scan at all: they consult
+/// the version sets recovery captured during `Database::open` —
+/// see `refuse_mixed_versions_standalone` (#229).) The
 /// marker-only gate scans just the unapplied WAL tail (a pending
 /// flipped partition's ALTER record cannot be checkpointed applied
 /// — its apply never returned); the mixed-version and split-rename
@@ -946,7 +1009,7 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
                 if !pending_evidence {
                     continue;
                 }
-                eprintln!(
+                crate::log_line!(
                     "[repl] startup heal: rolling forward interrupted ALTER_TABLE \
                      for {table:?} (record seq {record_seq}) before replay"
                 );
@@ -1029,7 +1092,7 @@ pub(crate) fn heal_interrupted_alter_from_wal(engine: &crate::Engine) -> Result<
                 else {
                     continue;
                 };
-                eprintln!(
+                crate::log_line!(
                     "[repl] startup heal: finishing interrupted RENAME_TABLE \
                      {old_name:?} -> {new_name:?} (record seq {record_seq}) before replay"
                 );

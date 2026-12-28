@@ -669,7 +669,7 @@ fn requeue_job(
     stats_add(|s| s.retries += 1);
     // #483/#484 round 5: carry the failure text — a requeue with no
     // cause on a healthy node (review B1) was undiagnosable from logs.
-    eprintln!(
+    crate::log_line!(
         "[repl] bg compress job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4): {:?}: {}",
         job.root.display(),
         job.date,

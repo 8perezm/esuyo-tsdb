@@ -38,7 +38,7 @@ impl Engine {
                     views.insert(stem.to_string(), sql);
                 }
                 Err(e) => {
-                    eprintln!("warning: skipping unreadable view {stem:?} during load: {e}");
+                    crate::log_line!("warning: skipping unreadable view {stem:?} during load: {e}");
                 }
             }
         }

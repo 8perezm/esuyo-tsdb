@@ -21,7 +21,7 @@
 //! with user rows; an epoch partition that later receives rows is
 //! indistinguishable from a normal one.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -428,6 +428,14 @@ pub struct Database {
     /// Partitions recovery skipped as damaged (#468), shared with
     /// every [`Table`] this database creates.
     damaged: Arc<DamagedRegistry>,
+    /// Per-table `.schema` version sets captured by the last complete
+    /// [`Database::refresh_damaged_partitions`] pass (#229): `None`
+    /// until such a pass ran on this tree (a read-only open runs no
+    /// recovery; a pass that hits an unreadable date directory stores
+    /// nothing). The standalone mixed-version refusal reads this
+    /// instead of re-scanning every partition `.schema` a second time
+    /// during the same open.
+    schema_versions: Mutex<Option<BTreeMap<String, BTreeSet<u64>>>>,
     /// The held writer lock (releasable/reacquirable around a
     /// snapshot-install root swap). `None` only transiently during
     /// that swap.
@@ -468,7 +476,7 @@ fn reconcile_snapshot_root(root: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some(sibling) = sibling {
-        eprintln!(
+        crate::log_line!(
             "warning: database root {} is missing but snapshot sibling {} \
              exists; restoring it as the live root (interrupted snapshot \
              install)",
@@ -753,7 +761,7 @@ pub(crate) fn detach_dropped_table_dirs_at(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: cannot detach dropped table directory {} \
                          (deferred; retried at startup): {e}",
                         dir.display()
@@ -780,7 +788,7 @@ pub(crate) fn try_remove_drop_trash(paths: &[PathBuf]) -> Vec<PathBuf> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!(
+                crate::log_line!(
                     "warning: cannot remove dropped table trash {} (deferred): {e}",
                     path.display()
                 );
@@ -823,7 +831,7 @@ pub(crate) fn sweep_drop_trash(root: &Path) -> Vec<PathBuf> {
                 Ok(()) => touched = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: cannot remove dropped table trash {} (deferred): {e}",
                         path.display()
                     );
@@ -863,7 +871,7 @@ pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                eprintln!(
+                crate::log_line!(
                     "warning: cannot remove config of dropped table {table:?} \
                      ({}): {e}",
                     cfg.display()
@@ -882,7 +890,7 @@ pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
-            eprintln!(
+            crate::log_line!(
                 "warning: cannot remove DROP marker {}: {e}",
                 marker.display()
             );
@@ -984,7 +992,7 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
             Err(e) => return Err(Error::Io(e)),
         }
         crate::partition::sync_dir(root)?;
-        eprintln!("[recovery] completed interrupted DROP TABLE {table:?}");
+        crate::log_line!("[recovery] completed interrupted DROP TABLE {table:?}");
     }
     if root_dirty {
         crate::partition::sync_dir(root)?;
@@ -1124,6 +1132,7 @@ impl Database {
             read_only: Arc::new(AtomicBool::new(read_only)),
             auto_seal_allowed: Arc::new(AtomicBool::new(true)),
             damaged: Arc::new(DamagedRegistry::new()),
+            schema_versions: Mutex::new(None),
             lock_guard: Mutex::new(Some(guard)),
         };
         if !read_only {
@@ -1142,7 +1151,7 @@ impl Database {
             };
             for report in &reports {
                 if let Some(error) = &report.skipped_error {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: recovery skipped damaged partition {}: {error} \
                          — left untouched; the error will surface on access \
                          to that partition",
@@ -1177,6 +1186,16 @@ impl Database {
         self.damaged.error_for(path)
     }
 
+    /// The per-table `.schema` version sets captured by the last
+    /// complete [`Database::refresh_damaged_partitions`] pass on this
+    /// database (#229), or `None` when no complete pass has run
+    /// (read-only open, or a pass that could not enumerate every
+    /// directory). Callers that need the sets must fall back to a
+    /// fresh scan on `None` rather than treating it as uniform.
+    pub(crate) fn captured_schema_versions(&self) -> Option<BTreeMap<String, BTreeSet<u64>>> {
+        crate::lock(&self.schema_versions).clone()
+    }
+
     /// Rebuild the damaged-partition registry read-only after the
     /// root tree was replaced wholesale (snapshot install, including
     /// the rollback-to-old-tree path): verdict caches from the old
@@ -1189,7 +1208,15 @@ impl Database {
     pub(crate) fn refresh_damaged_partitions(&self) {
         crate::partition::clear_partition_checksum_verdicts();
         self.damaged.clear_all();
+        // #229: capture each table's `.schema` version set from this
+        // same pass (the schemas are read anyway), so a later
+        // standalone mixed-version check needs no second scan. A pass
+        // that cannot enumerate some directory stores nothing, and
+        // the caller then falls back to the full scan.
+        let mut versions: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        let mut complete = true;
         let Ok(dates) = self.root_subdirs() else {
+            *crate::lock(&self.schema_versions) = None;
             return;
         };
         for date_dir in dates {
@@ -1203,6 +1230,7 @@ impl Database {
                 continue;
             };
             let Ok(entries) = fs::read_dir(&date_dir) else {
+                complete = false;
                 continue;
             };
             for entry in entries.flatten() {
@@ -1211,6 +1239,7 @@ impl Database {
                     continue;
                 }
                 let Ok(table_name) = entry.file_name().into_string() else {
+                    complete = false;
                     continue;
                 };
                 if is_drop_trash_name(&table_name) {
@@ -1220,13 +1249,17 @@ impl Database {
                 if schema_file_is_empty(&schema_path) {
                     continue;
                 }
-                let schema = match read_schema_file(&schema_path) {
-                    Ok(s) => s,
+                let (schema, version) = match read_schema_file_full(&schema_path) {
+                    Ok(parsed) => (parsed.columns, parsed.version),
                     Err(e) => {
                         self.damaged.register(&part_path, e.to_string());
                         continue;
                     }
                 };
+                versions
+                    .entry(table_name.clone())
+                    .or_default()
+                    .insert(version);
                 let partition =
                     crate::partition::Partition::new(part_path.clone(), date, table_name, schema);
                 if let Err(e) = partition.row_count() {
@@ -1238,6 +1271,7 @@ impl Database {
                 }
             }
         }
+        *crate::lock(&self.schema_versions) = complete.then_some(versions);
     }
 
     /// Whether local `append`-triggered auto-seal is enabled (design
@@ -2189,6 +2223,43 @@ mod tests {
             )
             .expect("append");
         table.flush().expect("flush");
+    }
+
+    /// #229: recovery's last `.schema` pass captures per-table version
+    /// sets for the standalone mixed-version gate: a fresh tree at
+    /// version 1 captures `{1}`, and after a completed ALTER (every
+    /// partition republished) the capture is `{2}` — the settled,
+    /// post-roll-forward state, not a pre-heal one.
+    #[test]
+    fn captured_schema_versions_reflect_recovered_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        seed_db(&root);
+        let db = Database::open(&root).expect("reopen");
+        let captured = db
+            .captured_schema_versions()
+            .expect("complete recovery pass captures version sets");
+        assert_eq!(
+            captured.get("t"),
+            Some(&BTreeSet::from([1])),
+            "fresh tree is uniformly version 1: {captured:?}"
+        );
+        drop(db);
+        {
+            let engine = crate::Engine::open(&root).expect("engine open");
+            engine
+                .execute("ALTER TABLE t ADD COLUMN extra DOUBLE DEFAULT 1.5")
+                .expect("alter");
+        }
+        let db = Database::open(&root).expect("reopen after alter");
+        let captured = db
+            .captured_schema_versions()
+            .expect("complete recovery pass captures version sets");
+        assert_eq!(
+            captured.get("t"),
+            Some(&BTreeSet::from([2])),
+            "completed ALTER republishes every partition at version 2: {captured:?}"
+        );
     }
 
     /// F-03: a snapshot-install crash between the root rename and

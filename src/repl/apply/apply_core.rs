@@ -743,7 +743,7 @@ impl crate::Engine {
                     && record_has_bg_publish(&record.kind)
                     && !removes_a_table_name(&record.kind)
                 {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] certification checkpoint failed at record seq {} before \
                          bg publish: {e}; the publish worker will certify or latch (#404)",
                         record.seq
@@ -982,13 +982,13 @@ impl crate::Engine {
                         // would fail loudly. Stale name-reuse ancestors
                         // are already skipped at the apply entry point
                         // via the durable epoch map.
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] CreateTable for {name:?} is a superseded ancestor \
                              (catalog at schema v{}) — keeping current generation",
                             handle.schema_version()
                         );
                     } else if mismatch {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] CreateTable for {name:?} replaces existing table \
                              with a different schema/cluster (replay reconciliation)"
                         );
@@ -1126,7 +1126,7 @@ impl crate::Engine {
                     self.store_user_function(&func)
                 })();
                 if let Err(e) = applied {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: skipping unappliable CreateFunction record for {name:?} \
                          (function will be missing on this node): {e}"
                     );
@@ -1163,7 +1163,7 @@ impl crate::Engine {
                     Ok(())
                 })();
                 if let Err(e) = applied {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: skipping unappliable CreateIndex record for {name:?} \
                          (index will be missing on this node): {e}"
                     );
@@ -1260,7 +1260,7 @@ impl crate::Engine {
                 // hand-corrupted record so replay never bricks a node.
                 let state = crate::sql::catalog_meta::EnforcementState::from_text(payload);
                 if let Err(e) = crate::sql::constraints::publish_enforcement(self, table, state) {
-                    eprintln!(
+                    crate::log_line!(
                         "warning: skipping unappliable SetTableConstraints record for {table:?}: {e}"
                     );
                 }
@@ -1357,7 +1357,7 @@ impl crate::Engine {
                             .seal_column_for_date(*date)
                             .is_some_and(|col| handle.validate_seal_column(&col).is_err());
                     if invalid_seal {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] skipping ClosePartition for {table:?} at {date}: invalid cluster column"
                         );
                     } else if self.overlay_commits_after(&handle, table, *date, record_seq) {
@@ -1454,7 +1454,7 @@ impl crate::Engine {
                                 )?;
                             }
                         }
-                        Err(e) => eprintln!(
+                        Err(e) => crate::log_line!(
                             "[repl] skipping invalid SealPartition for {table:?} at {date}: {e}"
                         ),
                     }
@@ -1483,7 +1483,7 @@ impl crate::Engine {
                 // Missing table: poison-skip no-op (dropped table).
                 if let Ok(handle) = self.lookup_table(table) {
                     if handle.is_in_memory() {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] skipping CompressPartition for in-memory table {table:?} at {date}"
                         );
                     } else if *suite != crate::compress::SUITE_VERSION {
@@ -1802,7 +1802,7 @@ impl crate::Engine {
                                 let superseded = seal_heal_superseded(&cur);
                                 if exact_post || superseded {
                                     if superseded {
-                                        eprintln!(
+                                        crate::log_line!(
                                             "[repl] CompressPartition replay for {table:?} at {date} \
                                              already superseded by later layout epoch {} (expected {})",
                                             cur.epoch, expected_desc.epoch
@@ -1833,7 +1833,7 @@ impl crate::Engine {
                                     && desc_parted_pin(&src);
                                 let superseded = seal_heal_superseded(&src);
                                 if already_post || superseded {
-                                    eprintln!(
+                                    crate::log_line!(
                                         "[repl] CompressPartition replay for {table:?} at {date} \
                                          already applied over raw generation (live epoch {}, expected {})",
                                         src.epoch, expected_desc.epoch
@@ -1914,7 +1914,7 @@ impl crate::Engine {
                                         ),
                                     ));
                                 }
-                                eprintln!(
+                                crate::log_line!(
                                     "[repl] CompressPartition replay for {table:?} at {date} \
                                      already applied (live layout is the expected post-state) \
                                      despite local refusal: {e}"
@@ -1953,7 +1953,7 @@ impl crate::Engine {
                 // the leader never logs a record for mem tables).
                 if let Ok(handle) = self.lookup_table(table) {
                     if handle.is_in_memory() {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] skipping VacuumPartition for in-memory table {table:?} at {date}"
                         );
                     } else {
@@ -2010,7 +2010,7 @@ impl crate::Engine {
                                         })
                                     });
                             if chain_skip {
-                                eprintln!(
+                                crate::log_line!(
                                     "[repl] VacuumPartition replay for {table:?} at {date} \
                                      superseded by later layout epoch {} (WAL chain + \
                                      live content verified, #501)",
@@ -2378,7 +2378,7 @@ impl crate::Engine {
             },
             create_seq,
         );
-        eprintln!(
+        crate::log_line!(
             "[repl] reconstructed matview staging table {table:?} from its \
              CREATE_TABLE record at seq {create_seq} (restart orphan sweep \
              had removed it before seq {before_seq} applied)"
@@ -2551,7 +2551,7 @@ impl crate::Engine {
         })();
         match replay {
             Ok(rows) => {
-                eprintln!(
+                crate::log_line!(
                     "[repl] reconstructed matview staging table {table:?} for publish \
                      at seq {publish_seq} (restart orphan sweep had removed it after \
                      its APPENDs applied; replayed {rows} WAL rows)"

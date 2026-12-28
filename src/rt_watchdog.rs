@@ -191,7 +191,7 @@ pub fn spawn_watchdog() {
                     let due = last_log.is_none_or(|t| t.elapsed() >= RELOG_EVERY);
                     if due {
                         last_log = Some(Instant::now());
-                        eprintln!(
+                        crate::log_line!(
                             "esuyo-server: runtime stalled: no apply progress for {}s; {}",
                             silent.as_secs(),
                             dump_holders(STALL_AFTER)

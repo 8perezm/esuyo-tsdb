@@ -55,7 +55,7 @@ impl crate::Engine {
                 root,
                 &[(table.to_string(), date_s, seq, end_row, horizon)],
             ) {
-                eprintln!(
+                crate::log_line!(
                     "[repl] heal-proof advance for {table:?} {date} failed ({e}); \
                      marker remains at floor {floor}"
                 );
@@ -63,7 +63,7 @@ impl crate::Engine {
         } else if let Err(e) =
             crate::partition::clear_heal_proof_partitions(root, &[(table.to_string(), date_s)])
         {
-            eprintln!(
+            crate::log_line!(
                 "[repl] heal-proof expiry for {table:?} {date} failed ({e}); \
                  marker remains at floor {floor}"
             );
@@ -106,7 +106,7 @@ impl crate::Engine {
             .collect();
         if !live.is_empty() {
             if let Err(e) = crate::partition::clear_heal_proof_partitions(root, &live) {
-                eprintln!("[repl] heal-proof clear on rewrite record failed ({e})");
+                crate::log_line!("[repl] heal-proof clear on rewrite record failed ({e})");
             }
         }
     }
@@ -665,7 +665,7 @@ impl crate::Engine {
                                 &mut healed_generations,
                             )? {
                                 let rewind_to = epoch_seq - 1;
-                                eprintln!(
+                                crate::log_line!(
                                     "[repl] startup recovery: table {table:?} partition state \
                                      is behind WAL (record seq {}); discarding damaged \
                                      generation and replaying from CREATE at seq {epoch_seq}",
@@ -887,7 +887,7 @@ impl crate::Engine {
             let frames = match wal.read_range_raw(seq, to) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: WAL scan failed at seq {seq} ({e}); \
                          abandoning excess-row heal (no truncation)"
                     );
@@ -896,7 +896,7 @@ impl crate::Engine {
                 }
             };
             if frames.is_empty() {
-                eprintln!(
+                crate::log_line!(
                     "[repl] startup heal: WAL scan missing seq {seq}; \
                      abandoning excess-row heal (no truncation)"
                 );
@@ -916,7 +916,7 @@ impl crate::Engine {
                     ),
                     Ok(None) => {
                         scan_complete = false;
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup heal: undecodable WAL frame in scan; \
                              abandoning excess-row heal (no truncation)"
                         );
@@ -924,7 +924,7 @@ impl crate::Engine {
                     }
                     Err(e) => {
                         scan_complete = false;
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup heal: WAL frame decode failed ({e}); \
                              abandoning excess-row heal (no truncation)"
                         );
@@ -1031,7 +1031,7 @@ impl crate::Engine {
             let handle = match self.lookup_table(&table) {
                 Ok(h) => h,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: \
                          lookup failed ({e}); skipping excess-row truncation"
                     );
@@ -1041,7 +1041,7 @@ impl crate::Engine {
             let physical = match handle.physical_row_count_for_date(date) {
                 Ok(n) => n as u64,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: \
                          physical row count failed ({e}); skipping"
                     );
@@ -1053,7 +1053,7 @@ impl crate::Engine {
                     if fold_proof.is_none_or(|f| certified_rows <= f) =>
                 {
                     manifest_lsns.push(lsn);
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: \
                          manifest-certified cut to {certified_rows} rows (manifest lsn={lsn} \
                          >= heal floor {applied_floor}; fold proof {:?})",
@@ -1071,7 +1071,7 @@ impl crate::Engine {
                     // looser certified count over the log proof.
                     manifest_lsns.push(lsn);
                     let proven_rows = fold_proof.expect("fold proof present in this arm");
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: \
                          fold proof {proven_rows} tighter than manifest rows \
                          {certified_rows} (lsn={lsn}); fold proof wins"
@@ -1087,7 +1087,7 @@ impl crate::Engine {
             }
         }
         if !manifest_lsns.is_empty() {
-            eprintln!(
+            crate::log_line!(
                 "[repl] startup heal: derived certified_global_floor={} \
                  (min over {} manifest-covered partition lsns, applied floor {applied_floor}; \
                  stored floor {} now feeds applied_state/retention, §5.2 step 6)",
@@ -1114,7 +1114,7 @@ impl crate::Engine {
         if !marker_entries.is_empty() {
             if let Some(r) = &root {
                 if let Err(e) = crate::partition::write_heal_proof(r, &marker_entries) {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: heal-proof marker write failed ({e}); \
                          abandoning excess-row truncation (no unprovenanced cuts)"
                     );
@@ -1177,7 +1177,7 @@ impl crate::Engine {
             if let Err(e) =
                 crate::partition::write_partition_checksums_trusted(&storage, handle.schema())
             {
-                eprintln!(
+                crate::log_line!(
                     "[repl] startup heal: table {table:?} partition {date}: \
                      post-heal sidecar rewrite failed ({e}); will retry next startup"
                 );
@@ -1201,7 +1201,7 @@ impl crate::Engine {
                 if let Ok(Some(m)) = crate::manifest::PartitionManifest::read_from(&part) {
                     if m.rows > proven_rows {
                         let _ = std::fs::remove_file(part.join(".manifest"));
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup heal: table {table:?} partition {date}: \
                              dropped superseded manifest (certified {} rows > \
                              log-proven {proven_rows}); next checkpoint re-certifies",
@@ -1234,7 +1234,7 @@ impl crate::Engine {
                     {
                         match crate::manifest_recovery::restore_certified_state(&part_path, cut) {
                             Ok(()) => handle.invalidate_date_bg(date),
-                            Err(e) => eprintln!(
+                            Err(e) => crate::log_line!(
                                 "[repl] startup heal: table {table:?} partition {date}: \
                                  certified overlay restore failed ({e}); partition left as-is"
                             ),
@@ -1293,7 +1293,7 @@ impl crate::Engine {
                         Some(upd.max(del) as u64)
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup heal: table {table:?} partition {date}: \
                              overlay snapshot probe failed ({e}); skipping truncation"
                         );
@@ -1302,7 +1302,7 @@ impl crate::Engine {
                 };
                 match overlay_end {
                     Some(end) if end > proven_rows => {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup heal: table {table:?} partition {date}: \
                              {physical} physical rows exceed log-proven {proven_rows} but a \
                              live overlay indexes {end} rows; skipping truncation"
@@ -1315,7 +1315,7 @@ impl crate::Engine {
             }
             match self.sealed_parted_index(&handle, date) {
                 Ok(Some((_, pi))) if (proven_rows as usize) < pi.body_rows() => {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: \
                          {physical} physical rows exceed log-proven {proven_rows} but the \
                          cut reaches into the sealed body ({} rows); skipping",
@@ -1325,7 +1325,7 @@ impl crate::Engine {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: \
                          sealed-body probe failed ({e}); skipping"
                     );
@@ -1340,7 +1340,7 @@ impl crate::Engine {
                     if let Err(e) =
                         crate::manifest_recovery::verify_certified_overlay_payloads(&part_path, cut)
                     {
-                        eprintln!(
+                        crate::log_line!(
                             "[repl] startup heal: table {table:?} partition {date}: \
                              certified overlay payload verification failed ({e}); \
                              skipping truncation"
@@ -1355,7 +1355,7 @@ impl crate::Engine {
             // count strands no mapping.
             match handle.truncate_partition_date_at_boot(date, proven_rows) {
                 Ok(actual) => {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: table {table:?} partition {date}: truncated \
                          {physical} physical rows to the log-proven {proven_rows} \
                          ({actual} rows remain; surplus rows belonged to entries absent \
@@ -1375,7 +1375,7 @@ impl crate::Engine {
                             match crate::manifest_recovery::restore_certified_state(&part_path, cut)
                             {
                                 Ok(()) => handle.invalidate_date_bg(date),
-                                Err(e) => eprintln!(
+                                Err(e) => crate::log_line!(
                                     "[repl] startup heal: table {table:?} partition {date}: \
                                      certified overlay restore failed ({e})"
                                 ),
@@ -1392,7 +1392,7 @@ impl crate::Engine {
                         stale_clears.push((table.clone(), date.to_string()));
                     }
                 }
-                Err(e) => eprintln!(
+                Err(e) => crate::log_line!(
                     "[repl] startup heal: table {table:?} partition {date}: \
                      truncation to {proven_rows} rows failed ({e}); skipping"
                 ),
@@ -1401,7 +1401,7 @@ impl crate::Engine {
         if !stale_clears.is_empty() {
             if let Some(r) = &root {
                 if let Err(e) = crate::partition::clear_heal_proof_partitions(r, &stale_clears) {
-                    eprintln!(
+                    crate::log_line!(
                         "[repl] startup heal: stale heal-marker expiry failed ({e}); \
                          will retry next startup"
                     );

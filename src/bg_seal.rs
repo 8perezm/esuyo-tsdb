@@ -295,7 +295,7 @@ pub(crate) fn checkpoint_after_vacuum(part_root: &Path) {
         // adds none. A mismatched focus prefix (or a failed sync)
         // certifies nothing this round.
         if !repl.verify_and_mark_synced_to_focus(upto, part_root) {
-            eprintln!(
+            crate::log_line!(
                 "esuyo: post-vacuum checkpoint verification/sync failed (#439); watermark not advanced"
             )
         }
@@ -1641,7 +1641,7 @@ fn clone_target(target: &Target) -> Target {
 fn requeue_job(job: &mut Job, tx: &Sender<Job>) {
     let backoff_ms = requeue_backoff_ms(job.attempts);
     stats_add(|s| s.retries += 1);
-    eprintln!(
+    crate::log_line!(
         "[repl] bg seal job for {} at {} requeued after attempt {} (backoff {backoff_ms} ms, #404 F4)",
         job.root.display(),
         job.date,
@@ -1936,7 +1936,7 @@ fn heal_torn_publish_at(
     // line + sorted flag, slice-triviality rule over the live
     // parted offsets), then the root `.layout` write.
     if let Err(e) = persist.write_atomic(&storage) {
-        eprintln!(
+        crate::log_line!(
             "[repl] torn seal publish heal failed at {}: {e}",
             root.display()
         );
@@ -1958,7 +1958,7 @@ fn heal_torn_publish_at(
         flags.insert(def.name.clone(), sorted);
     }
     if let Err(e) = crate::attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col)) {
-        eprintln!(
+        crate::log_line!(
             "[repl] torn seal publish heal failed at {}: {e}",
             root.display()
         );
@@ -1974,7 +1974,7 @@ fn heal_torn_publish_at(
             // DELETE/UPDATE publishes exactly like the seal/vacuum
             // callers that already hold it.
             crate::partition::gc_inert_overlay_artifacts(root, false);
-            eprintln!(
+            crate::log_line!(
                 "[repl] healed torn seal publish at {}: completed .layout \
                  epoch {expected} for generation {gen_number}",
                 root.display()
@@ -1982,7 +1982,7 @@ fn heal_torn_publish_at(
             true
         }
         Err(e) => {
-            eprintln!(
+            crate::log_line!(
                 "[repl] torn seal publish heal failed at {}: {e}",
                 root.display()
             );

@@ -1444,7 +1444,7 @@ pub(super) fn run_plan_over_relation(
         .collect();
     let outputs: Vec<TaskOutput> = collect_first_error(collected)?;
     if prof {
-        eprintln!(
+        crate::log_line!(
             "[exec-profile] relation_chunks ms={:.3} chunks={}",
             t_chunks.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3),
             outputs.len()
