@@ -1773,3 +1773,54 @@ pub(crate) fn write_generation_checksums_best_effort(partition_root: &Path, gene
     };
     let _ = write_partition_checksums(&storage, &schema);
 }
+
+/// Stamp a staging generation's `.checksums` for a publisher
+/// that built the generation's bytes itself (ALTER, #308): files
+/// whose bytes are unchanged hardlinks of the basis generation
+/// (`reuse`: final name → basis name, only offered by the caller
+/// when no delta appends landed) reuse the basis sidecar's
+/// certified `(len, crc)` when the length still matches — the
+/// bytes are the same inode, so the CRC carries over without a
+/// re-read. Every other file is CRC'd from disk. Strict (errors
+/// propagate): the caller stamps before its flip, so a failure
+/// aborts the publish before any reader sees the generation.
+pub(crate) fn stamp_generation_checksums(
+    storage: &Path,
+    schema: &[ColumnDef],
+    reuse: &HashMap<String, String>,
+    basis_entries: &HashMap<String, (u64, u32)>,
+) -> Result<()> {
+    use std::io::Write as _;
+    if !storage.is_dir() {
+        return Ok(());
+    }
+    let mut content = String::from(CHECKSUMS_HEADER);
+    content.push('\n');
+    for name in column_sidecar_files(schema) {
+        let path = storage.join(&name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let crc = match reuse
+            .get(&name)
+            .and_then(|old| basis_entries.get(old))
+            .filter(|(len, _)| *len == meta.len())
+        {
+            Some((_, crc)) => *crc,
+            None => crc32c_full_and_prefix(&path, meta.len(), None)?.1,
+        };
+        content.push_str(&format!("{name} {} {crc:08x}\n", meta.len()));
+    }
+    let trailer = crc32c_fast(content.as_bytes());
+    content.push_str(&format!("#end {trailer:08x}\n"));
+    let tmp = checksums_staging_path(storage);
+    {
+        let mut f = File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.sync_all().map_err(|e| crate::error::io_path(e, &tmp))?;
+    }
+    fs::rename(&tmp, storage.join(CHECKSUMS_FILE))
+        .map_err(|e| crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)))?;
+    sync_dir(storage)
+}

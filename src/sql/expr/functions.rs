@@ -596,7 +596,7 @@ pub fn apply_function_scalar(
                                     's' => out.push_str(&s.unwrap_or_default()),
                                     'I' => {
                                         let s = s.unwrap_or_default();
-                                        out.push_str(&format!("\"{}\"", s.replace('"', "\"\"")));
+                                        out.push_str(&pg_quote_ident(&s));
                                     }
                                     _ => match s {
                                         None => out.push_str("NULL"),
@@ -973,7 +973,7 @@ pub fn apply_function_scalar(
             let x = args.first().copied().unwrap_or(ScalarRef::Null);
             match scalar_to_text_string(x, dict) {
                 None => Ok(Value::Null),
-                Some(s) => Ok(Value::Text(format!("\"{}\"", s.replace('"', "\"\"")))),
+                Some(s) => Ok(Value::Text(pg_quote_ident(&s))),
             }
         }
         "quote_literal" => {

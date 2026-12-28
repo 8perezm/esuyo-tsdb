@@ -112,6 +112,7 @@ pub(crate) use self::integrity::read_heal_proof;
 #[cfg(any(test, feature = "fault-inject"))]
 #[cfg(test)]
 pub use self::integrity::set_checksums_pause_hook;
+pub(crate) use self::integrity::stamp_generation_checksums;
 pub(crate) use self::integrity::sweep_orphan_checksums_temps;
 pub(crate) use self::integrity::verify_partition_checksums;
 pub use self::integrity::verify_partition_checksums_report;
@@ -311,6 +312,7 @@ pub(crate) use self::store::dictionary_strings_tiered;
 pub use self::store::disarm_sync_dir_faults;
 pub(crate) use self::store::entry_unproven;
 pub(crate) use self::store::flip_current;
+pub(crate) use self::store::flip_current_no_certify;
 pub use self::store::generation_name;
 pub use self::store::is_generation_name;
 pub(crate) use self::store::is_manifest_staging_name;

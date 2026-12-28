@@ -662,6 +662,23 @@ pub(crate) fn writer_guard_entry(partition_root: &Path) -> Arc<WriterGuardEntry>
 /// into the superseded generation across the flip. Reentrant:
 /// callers may already hold the guard across flip+delete.
 pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()> {
+    flip_current_inner(partition_root, generation, true)
+}
+
+/// `flip_current` without the flip-time `.checksums` write, for
+/// publishers that stamped the generation's sidecar themselves
+/// before the flip (ALTER, #308 — its on-disk `.schema` still
+/// describes the basis at flip time, so the disk-reading form
+/// would certify the wrong file names).
+pub(crate) fn flip_current_no_certify(partition_root: &Path, generation: &str) -> Result<()> {
+    flip_current_inner(partition_root, generation, false)
+}
+
+fn flip_current_inner(
+    partition_root: &Path,
+    generation: &str,
+    certify_from_disk_schema: bool,
+) -> Result<()> {
     use std::io::Write;
     let entry = writer_guard_entry(partition_root);
     let _writer_guard = entry.mutex.lock();
@@ -675,7 +692,9 @@ pub(crate) fn flip_current(partition_root: &Path, generation: &str) -> Result<()
     // F3: certify the generation's bytes in its checksum sidecar
     // before the flip publishes it (best-effort; checkpoints
     // rewrite every sidecar).
-    write_generation_checksums_best_effort(partition_root, generation);
+    if certify_from_disk_schema {
+        write_generation_checksums_best_effort(partition_root, generation);
+    }
     fs::rename(&tmp, partition_root.join(CURRENT_FILE))?;
     // F-10: the flip is a commit point — a failed dir fsync must
     // surface instead of leaving CURRENT's durability to chance
