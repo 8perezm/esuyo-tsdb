@@ -595,6 +595,16 @@ pub fn apply_function_scalar(
                                 match kind {
                                     's' => out.push_str(&s.unwrap_or_default()),
                                     'I' => {
+                                        // PostgreSQL: NULL cannot be
+                                        // formatted as an identifier
+                                        // (quote_ident(NULL) is NULL,
+                                        // but format %I errors).
+                                        if a.is_null() {
+                                            return Err(Error::TypeError(
+                                                "null values cannot be formatted as an SQL identifier"
+                                                    .to_string(),
+                                            ));
+                                        }
                                         let s = s.unwrap_or_default();
                                         out.push_str(&pg_quote_ident(&s));
                                     }

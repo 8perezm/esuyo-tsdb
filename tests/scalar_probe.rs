@@ -698,6 +698,13 @@ fn quote_ident_follows_postgresql_295() {
     assert_eq!(one(&e, "SELECT format('%I', 'hello')"), "hello");
     assert_eq!(one(&e, "SELECT format('%I', 'select')"), "\"select\"");
     assert_eq!(one(&e, "SELECT format('%I', 'Col')"), "\"Col\"");
+    // Round 2 (#295): PG rejects NULL for %I with this error,
+    // while quote_ident(NULL) legitimately returns NULL (below).
+    let fnull = err(&e, "SELECT format('%I', NULL)");
+    assert!(
+        fnull.contains("null values cannot be formatted as an SQL identifier"),
+        "format('%I', NULL) error mismatch: {fnull}"
+    );
     // NULL propagates, like PG.
     let rows = text_rows(&e, "SELECT quote_ident(NULL)");
     assert_eq!(rows, vec![vec![None]]);

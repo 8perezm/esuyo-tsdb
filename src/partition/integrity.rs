@@ -1824,3 +1824,53 @@ pub(crate) fn stamp_generation_checksums(
         .map_err(|e| crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)))?;
     sync_dir(storage)
 }
+
+/// True iff `storage`'s existing `.checksums` (valid trailer)
+/// already certifies, BY NAME, exactly the column files
+/// `schema` requires present on disk. Name coverage is the
+/// #308 invariant: the pre-flip stamp (or a flip-time writer
+/// whose schema names match the final ones) has certified the
+/// final file list; length/CRC freshness beyond that is the
+/// checkpoint's job (prefix-verified there, #388) exactly as
+/// on a main-built generation — and skipping the rewrite also
+/// avoids blessing bytes changed since (corruption or plain
+/// appends) with a fresh trusted CRC. Any doubt — missing or
+/// corrupt sidecar, duplicate entry, missing/extra name — is
+/// false, so callers fall back to the full trusted rewrite
+/// (batch-56 round 2: ALTER replay used that rewrite
+/// unconditionally, paying a full CRC re-read + temp write +
+/// file fsync + rename + dir fsync per partition on every
+/// replayed publish even when the stamp had already landed;
+/// under load those fsyncs measured 0.5-2.0 s each and pushed
+/// branch boots past the crashtest 30 s boot-refusal timeout).
+pub(crate) fn partition_checksums_cover_final_columns(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> bool {
+    if !storage.is_dir() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(storage.join(CHECKSUMS_FILE)) else {
+        return false;
+    };
+    let Ok(entries) = parse_checksums(&bytes) else {
+        return false;
+    };
+    let mut recorded: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(entries.len());
+    for (name, _, _) in entries {
+        if !recorded.insert(name) {
+            return false;
+        }
+    }
+    let mut present = 0usize;
+    for name in column_sidecar_files(schema) {
+        if storage.join(&name).is_file() {
+            present += 1;
+            if !recorded.contains(&name) {
+                return false;
+            }
+        }
+    }
+    present == recorded.len()
+}

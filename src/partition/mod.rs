@@ -109,6 +109,7 @@ pub(crate) use self::integrity::heal_proof_cached;
 pub(crate) use self::integrity::is_checksums_staging_name;
 pub(crate) use self::integrity::parse_checksums;
 use self::integrity::partition_checksum_error;
+pub(crate) use self::integrity::partition_checksums_cover_final_columns;
 pub(crate) use self::integrity::read_heal_proof;
 #[cfg(any(test, feature = "fault-inject"))]
 #[cfg(test)]

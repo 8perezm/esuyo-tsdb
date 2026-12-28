@@ -1602,6 +1602,21 @@ fn certify_alter_generation(part_root: &Path, final_schema: &[ColumnDef]) -> Res
     if !storage.is_dir() || crate::compression::generation_is_compressed(&storage) {
         return Ok(());
     }
+    // Batch-56 round 2: in the common crash cuts the pre-flip
+    // stamp already certified this generation from the final
+    // schema. Rewriting the sidecar anyway (full CRC re-read +
+    // temp write + file fsync + rename + dir fsync, per partition)
+    // made replaying boots measurably slower than main (extra
+    // fsyncs at 0.5-2.0 s each under load) and tripped the
+    // crashtest boot-refusal timeout. Skip only when the
+    // sidecar already covers the final columns BY NAME (the
+    // #308 invariant; length/CRC freshness remains the
+    // checkpoint's prefix-verified job, as on main); a basis-name
+    // or missing-entry sidecar still takes the full trusted
+    // rewrite below.
+    if crate::partition::partition_checksums_cover_final_columns(&storage, final_schema) {
+        return Ok(());
+    }
     crate::partition::write_partition_checksums_trusted(&storage, final_schema)
 }
 
