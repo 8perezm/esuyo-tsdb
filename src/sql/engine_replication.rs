@@ -165,6 +165,21 @@ impl Engine {
                 if db.is_read_only() {
                     return Ok(());
                 }
+                // #450 F2: open the WAL before this boot-form
+                // `recover_all` so its coverage gate reuses the
+                // `Wal::open` scan tip instead of re-verifying
+                // the segment in the standalone predicate. (The
+                // common `<root>/wal` case already attached the
+                // boot open's `Arc<Wal>` at engine open; this
+                // covers custom wal dirs and lazily-attached
+                // states. The mem path below keeps its open.)
+                if state.wal().is_none() {
+                    let wal = crate::repl::Wal::open(state.wal_dir(), state.config().wal_config())?;
+                    state.attach_wal(wal);
+                }
+                if let Some(w) = state.wal() {
+                    db.set_boot_wal_tip(w.last_seq());
+                }
                 let _ = db.recover_all()?;
             }
         } else if state.config().wal_dir.is_none() {

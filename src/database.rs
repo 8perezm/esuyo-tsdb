@@ -404,6 +404,37 @@ impl DamagedRegistry {
     }
 }
 
+/// WAL opened during `Database::open` (writer opens that will
+/// replay) so the manifest boot cut can reuse the exact
+/// `Wal::open` scan tip instead of re-verifying every frame body
+/// in a separate predicate pass (#450 F2). `tip` is set either
+/// from that open or by `init_replication` when it opens (or
+/// already holds) the WAL before its boot-form `recover_all`.
+/// Cleared on snapshot-install root swap (`release_root_lock`):
+/// the tip belongs to the swapped-out tree.
+struct BootWal {
+    wal: Option<Arc<crate::repl::Wal>>,
+    tip: Option<u64>,
+}
+
+impl BootWal {
+    fn covers_tip(&self) -> Option<u64> {
+        match &self.wal {
+            Some(w) => Some(w.last_seq()),
+            None => self.tip,
+        }
+    }
+}
+
+impl std::fmt::Debug for BootWal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootWal")
+            .field("open", &self.wal.is_some())
+            .field("tip", &self.tip)
+            .finish()
+    }
+}
+
 /// A database rooted at a directory. Cheap to think of as a handle: tables
 /// created from it share its symbol dictionary.
 #[derive(Debug)]
@@ -436,6 +467,11 @@ pub struct Database {
     /// instead of re-scanning every partition `.schema` a second time
     /// during the same open.
     schema_versions: Mutex<Option<BTreeMap<String, BTreeSet<u64>>>>,
+    /// Boot-cut WAL reuse (#450 F2): the `Wal::open` this open
+    /// performed (writer + boot-cut opens with a config) and/or
+    /// its tip, so `recover_all`'s coverage gate reads the scan
+    /// `Wal::open` already made instead of re-reading the segment.
+    boot_wal: Mutex<BootWal>,
     /// Stops and joins this root's drop-trash reaper thread at drop
     /// (round 2; declared before `lock_guard` so fields dropping in
     /// order stop the reaper before the writer lock is released).
@@ -1337,7 +1373,7 @@ impl Database {
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
     ) -> Result<Self> {
-        Self::open_with_tiers_inner(root, configured_tiers, false)
+        Self::open_with_tiers_inner(root, configured_tiers, false, None, None)
     }
 
     /// `open_with_tiers` with the #397 Step 1c boot-cut decision:
@@ -1347,18 +1383,36 @@ impl Database {
     /// discovery seeds visible counts from physical lengths.
     /// Plain opens (no replay follows: library opens, backup
     /// staging stats opens) pass false and get legacy recovery.
+    ///
+    /// `boot_wal_config`/`boot_wal_tip` (#450 F2): when the caller
+    /// knows this open will replay the WAL under `<root>/wal`, it
+    /// passes its `WalConfig` (the open then performs the one
+    /// `Wal::open` scan, stores the `Arc<Wal>` for the caller to
+    /// attach to repl state, and the boot cut reuses its tip) or
+    /// a tip from an already-open WAL. `None`/`None` keeps the
+    /// standalone predicate fallback in `recover_all`.
     pub(crate) fn open_with_tiers_boot_cut(
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
         allow_boot_cut: bool,
+        boot_wal_config: Option<crate::repl::WalConfig>,
+        boot_wal_tip: Option<u64>,
     ) -> Result<Self> {
-        Self::open_with_tiers_inner(root, configured_tiers, allow_boot_cut)
+        Self::open_with_tiers_inner(
+            root,
+            configured_tiers,
+            allow_boot_cut,
+            boot_wal_config,
+            boot_wal_tip,
+        )
     }
 
     fn open_with_tiers_inner(
         root: impl AsRef<Path>,
         configured_tiers: &[(String, PathBuf)],
         allow_boot_cut: bool,
+        boot_wal_config: Option<crate::repl::WalConfig>,
+        boot_wal_tip: Option<u64>,
     ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         // F-03: restore/refuse before creating anything (see
@@ -1391,6 +1445,10 @@ impl Database {
             auto_seal_allowed: Arc::new(AtomicBool::new(true)),
             damaged: Arc::new(DamagedRegistry::new()),
             schema_versions: Mutex::new(None),
+            boot_wal: Mutex::new(BootWal {
+                wal: None,
+                tip: boot_wal_tip,
+            }),
             _drop_trash_reaper_guard: DropTrashReaperGuard::new(&root),
             lock_guard: Mutex::new(Some(guard)),
         };
@@ -1404,6 +1462,21 @@ impl Database {
             // opens, backup staging stats opens) gets legacy
             // recovery — see `recover_all_legacy`.
             let reports = if allow_boot_cut {
+                // #450 F2: perform the boot's one `Wal::open` scan
+                // here (writer branch only — a read-only open must
+                // never truncate or spawn a flusher against a live
+                // writer) and let the boot cut reuse its tip; the
+                // caller attaches this same `Arc<Wal>` to repl
+                // state so replay does not scan a second time. An
+                // open refusal (sealed corruption, BASE mismatch)
+                // fails this open exactly where `init_replication`
+                // surfaced it before.
+                if let Some(cfg) = boot_wal_config {
+                    let wal = crate::repl::Wal::open(root.join("wal"), cfg)?;
+                    let mut bw = crate::lock(&db.boot_wal);
+                    bw.tip = Some(wal.last_seq());
+                    bw.wal = Some(wal);
+                }
                 db.recover_all()?
             } else {
                 db.recover_all_legacy()?
@@ -1586,6 +1659,15 @@ impl Database {
     /// Release the writer lock (snapshot-install root swap: the root
     /// directory is renamed while no handle may point into it).
     pub(crate) fn release_root_lock(&self) {
+        // The boot WAL/tip belong to the outgoing tree (#450 F2):
+        // drop them with the lock so no handle points into the
+        // directory being renamed and post-swap recovery falls
+        // back to the standalone predicate on the new tree.
+        {
+            let mut bw = crate::lock(&self.boot_wal);
+            bw.wal = None;
+            bw.tip = None;
+        }
         let guard = crate::lock(&self.lock_guard).take();
         drop(guard);
     }
@@ -1611,6 +1693,21 @@ impl Database {
     /// Root directory of the database.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The WAL this open performed for the boot cut (#450 F2), if
+    /// any: the replicated-engine caller attaches it to repl
+    /// state so `init_replication` reuses the same open (one scan).
+    pub(crate) fn boot_wal(&self) -> Option<Arc<crate::repl::Wal>> {
+        crate::lock(&self.boot_wal).wal.clone()
+    }
+
+    /// Record an externally opened WAL's tip for later boot-form
+    /// `recover_all` calls (#450 F2, `init_replication` disk path
+    /// where the WAL lives outside `<root>/wal` or was opened
+    /// there): coverage then reads the open's scan result.
+    pub(crate) fn set_boot_wal_tip(&self, tip: u64) {
+        crate::lock(&self.boot_wal).tip = Some(tip);
     }
 
     /// The storage-tier registry (placement, moves, policy, metrics).
@@ -2092,8 +2189,10 @@ impl Database {
             // the replication loader refuses it outright at replay
             // init — it is never accepted as a legacy shape. An
             // absent file has no watermarks to protect (floor 0).
-            // WAL coverage is the bounded tail check, not a full
-            // segment scan (#448).
+            // WAL coverage reuses the boot `Wal::open` tip when
+            // this open performed one (#450 F2); otherwise it is
+            // the bounded predicate check, not a full segment
+            // scan by the predicate itself (#448).
             match fs::read_to_string(self.root.join(".repl_state")) {
                 Err(_) => Some(0),
                 Ok(text) if !crate::repl::state::repl_state_crc_verified(&text) => Some(u64::MAX),
@@ -2107,10 +2206,17 @@ impl Database {
                             .unwrap_or(0)
                     };
                     let applied = field("applied_seq=");
+                    let covers = match crate::lock(&self.boot_wal).covers_tip() {
+                        // The `Wal::open` scan this boot already
+                        // made IS the coverage oracle: its tip is
+                        // `scan_segment`'s tip by construction.
+                        Some(tip) => tip >= applied,
+                        None => crate::manifest_recovery::wal_covers_applied(&self.root, applied),
+                    };
                     Some(crate::manifest_recovery::cut_floor(
                         field("synced_seq="),
                         applied,
-                        crate::manifest_recovery::wal_covers_applied(&self.root, applied),
+                        covers,
                     ))
                 }
             }

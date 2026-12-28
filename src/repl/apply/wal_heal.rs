@@ -988,9 +988,11 @@ impl crate::Engine {
         // persisted applied watermark (the 1c `cut_floor` gate —
         // never cut rows replay cannot re-land). Returns
         // `(certified_rows, manifest_lsn)`.
-        let wal_covers = root
-            .as_ref()
-            .is_some_and(|r| crate::manifest_recovery::wal_covers_applied(r, state.applied_seq()));
+        // #450 F2: this heal only runs with the WAL open (early
+        // return above when `state.wal()` is `None`), so coverage
+        // reuses that `Wal::open` scan's tip instead of paying a
+        // second full verification pass in the predicate.
+        let wal_covers = wal.last_seq() >= state.applied_seq();
         let mut manifest_lsns: Vec<u64> = Vec::new();
         let manifest_proof = |table: &str,
                               date: Date,

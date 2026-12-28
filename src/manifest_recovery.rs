@@ -157,8 +157,10 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 ///   `applied` — `scan_segment` stops at the first bad frame, so a
 ///   CRC-corrupt/bad-kind/decode-failing frame *before* the
 ///   candidate breaks coverage exactly as one at the candidate does
-///   (S14/S15 residual). Bodies over the cap fall through to
-///   Phase B. A torn/implausible/gap header before `applied` stops
+///   (S14/S15 residual). There is no per-frame size cap (F1): a
+///   production-legal Append frame may exceed any fixed cap, and
+///   bodies are buffered in a reused buffer bounded by the segment
+///   file length. A torn/implausible/gap header before `applied` stops
 ///   the walk. The walk is budget-capped
 ///   in frames across all segments, so a segment of many tiny
 ///   frames falls through instead of paying per-frame syscalls
@@ -177,12 +179,17 @@ pub(crate) fn cut_floor(synced_seq: u64, applied_seq: u64, wal_covers_applied: b
 ///   end), then scans a bounded window around it backward for a
 ///   CRC+kind-valid frame with `seq >= applied` chained back to
 ///   the segment start as above.
+///
+/// Production boot paths that already opened the WAL pass its tip
+/// (`Database` boot WAL, Raft heal's open `Wal`) instead of paying
+/// this standalone verification scan a second time (F2); this
+/// predicate is the fallback for callers without an open WAL and
+/// for the differential probes, and stays exact there.
 pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     if applied_seq == 0 {
         return true;
     }
     const WALK_FRAME_BUDGET: usize = 8192;
-    const CANDIDATE_CRC_CAP: usize = 4 * 1024 * 1024;
     const PROBE_CHUNK: u64 = 1024 * 1024;
     const PROBE_BUDGET: u64 = 16 * PROBE_CHUNK;
     const TAIL_SLACK: u64 = 2 * 1024 * 1024;
@@ -220,9 +227,10 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     // headers (len + crc + term + leader + seq + kind). Every body
     // visited is CRC+kind verified: in sealed mode all frames, in
     // `stop_at` mode (last segment only) every frame up to and
-    // including the first reaching `stop_at`, whose walk then ends
-    // (cap: a larger visited frame reports `Budget` so the tail
-    // search below decides). Verifying only the candidate let a
+    // including the first reaching `stop_at`, whose walk then ends.
+    // No per-frame size cap (F1): legal Append frames exceed any
+    // fixed cap; the reused body buffer is bounded by `file_len`.
+    // Verifying only the candidate let a
     // bad body earlier in the active segment pass while
     // `scan_segment` stopped there (S14/S15). In sealed mode (earlier
     // segments) EVERY frame body is CRC+kind verified and the walk
@@ -284,6 +292,7 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
         let mut off: u64 = 0;
         let mut expected: u64 = first_seq;
         let mut tip: Option<u64> = None;
+        let mut body_buf: Vec<u8> = Vec::new();
         loop {
             if *budget == 0 {
                 return Walk::Budget;
@@ -324,16 +333,20 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
             // it. A bad frame before the candidate is `Bad` (the
             // real tip stops there — S14/S15), never a header tip.
             if sealed || stop_at.is_some() {
-                if len > CANDIDATE_CRC_CAP {
-                    return Walk::Budget;
-                }
-                let mut body = vec![0u8; len - 4];
-                body[..25].copy_from_slice(&header[8..33]);
-                if file.read_exact(&mut body[25..]).is_err() {
+                // No per-frame size rejection (F1): a production-
+                // legal Append frame can exceed any fixed cap, and
+                // refusing it would deny real coverage. The body
+                // buffer is reused across frames and bounded by
+                // the segment file itself (`off + 4 + len` checked
+                // against `file_len` above), the same bound
+                // `Wal::open`'s whole-segment read already takes.
+                body_buf.resize(len - 4, 0);
+                body_buf[..25].copy_from_slice(&header[8..33]);
+                if file.read_exact(&mut body_buf[25..]).is_err() {
                     return Walk::Bad;
                 }
                 let crc_stored = u32::from_le_bytes(header[4..8].try_into().unwrap_or([0; 4]));
-                let valid = frame_body_valid(crc_stored, &body);
+                let valid = frame_body_valid(crc_stored, &body_buf);
                 if is_candidate && !sealed {
                     return if valid {
                         Walk::CandidateOk
@@ -1924,6 +1937,81 @@ mod tests {
                 "seq-0 frame must not prove coverage"
             );
         }
+    }
+
+    /// F1 (review-walcover-450): a production-legal v3 `Append`
+    /// frame larger than the old 4 MiB candidate cap, sitting
+    /// before `applied`, must still prove coverage — real
+    /// `Wal::open` indexes it (no Append size cap). The same frame
+    /// with a flipped payload byte must not prove coverage.
+    #[test]
+    fn wal_covers_applied_proves_legal_overcap_frame() {
+        fn frame(seq: u64, kind: u8, payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_le_bytes());
+            body.extend_from_slice(&7u64.to_le_bytes());
+            body.extend_from_slice(&seq.to_le_bytes());
+            body.push(kind);
+            body.extend_from_slice(payload);
+            let mut out = Vec::new();
+            out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+            out.extend_from_slice(&crc32c(&body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        }
+        fn noop2(seq: u64) -> Vec<u8> {
+            frame(seq, crate::repl::record::KIND_NOOP | 0xC0, &[])
+        }
+        fn append_frame(seq: u64, payload_bytes: usize) -> Vec<u8> {
+            use crate::repl::record::{encode_payload, kind_byte_of, RecordKind};
+            use crate::types::{ColumnData, Date};
+            let kind = RecordKind::Append {
+                table: "t".into(),
+                date: Date::parse("2026.12.12").expect("date"),
+                start_row: 0,
+                columns: vec![ColumnData::Long(vec![
+                    0x3333_3333_3333_3333;
+                    payload_bytes / 8
+                ])],
+            };
+            let payload = encode_payload(&kind).expect("encode append");
+            frame(seq, kind_byte_of(&kind) | 0xC0, &payload)
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal = dir.path().join("wal");
+        std::fs::create_dir_all(&wal).expect("mkdir wal");
+        let big = append_frame(2, 4 * 1024 * 1024);
+        assert!(big.len() > 4 * 1024 * 1024, "fixture exceeds the old cap");
+        let mut bytes = noop2(1);
+        bytes.extend_from_slice(&big);
+        bytes.extend_from_slice(&noop2(3));
+        bytes.extend_from_slice(&noop2(4));
+        std::fs::write(wal.join("00000000000000000001.seg"), &bytes).expect("write seg");
+        assert!(
+            wal_covers_applied(dir.path(), 4),
+            "legal >4 MiB frame before applied must prove coverage"
+        );
+        assert_eq!(
+            cut_floor(0, 4, wal_covers_applied(dir.path(), 4)),
+            4,
+            "legal over-cap coverage must allow the cut floor"
+        );
+        assert!(
+            wal_covers_applied(dir.path(), 2),
+            "legal >4 MiB frame at applied must prove coverage"
+        );
+        // Corrupt twin: one flipped payload byte in the big frame.
+        let mut bad = append_frame(2, 4 * 1024 * 1024);
+        bad[40] ^= 0xFF;
+        let mut bytes = noop2(1);
+        bytes.extend_from_slice(&bad);
+        bytes.extend_from_slice(&noop2(3));
+        bytes.extend_from_slice(&noop2(4));
+        std::fs::write(wal.join("00000000000000000001.seg"), &bytes).expect("rewrite seg");
+        assert!(
+            !wal_covers_applied(dir.path(), 4),
+            "CRC-corrupt >4 MiB frame before applied must not prove coverage"
+        );
     }
 
     /// Frame v3 gate (#405, #451 class): a CRC-valid pre-v3 frame
