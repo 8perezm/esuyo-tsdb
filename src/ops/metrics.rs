@@ -378,6 +378,11 @@ pub struct MetricsSnapshot {
     pub partitions: Option<u64>,
     pub sealed_partitions: Option<u64>,
     pub tables: Option<u64>,
+    /// Deferred-delete generations (`.drop-trash-*` dirs) still on
+    /// disk under the hot root (#248): excluded from the counts
+    /// above and accounted here instead.
+    pub drop_trash_dirs: Option<u64>,
+    pub drop_trash_bytes: Option<u64>,
     pub applied_seq: Option<u64>,
     pub last_write_seq: Option<u64>,
     pub term: Option<u64>,
@@ -611,6 +616,24 @@ pub fn render_prometheus(snap: &MetricsSnapshot) -> String {
             &mut out,
         );
         render_gauge(&mut out, "esuyo_tables_total", "", v as f64);
+    }
+    if let Some(v) = snap.drop_trash_dirs {
+        help(
+            "esuyo_drop_trash_dirs",
+            "gauge",
+            "Deferred-delete generation directories (.drop-trash-*) still on disk under the data root; excluded from table/partition counts.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_drop_trash_dirs", "", v as f64);
+    }
+    if let Some(v) = snap.drop_trash_bytes {
+        help(
+            "esuyo_drop_trash_bytes",
+            "gauge",
+            "Bytes held by deferred-delete generations (.drop-trash-* directories) under the data root.",
+            &mut out,
+        );
+        render_gauge(&mut out, "esuyo_drop_trash_bytes", "", v as f64);
     }
     if let Some(v) = snap.applied_seq {
         help(
@@ -917,11 +940,32 @@ pub fn data_dir_writable(dir: &Path) -> bool {
 /// the table discoverable but contributes no partition to these
 /// user-facing counts (the table itself is still counted in `tables`).
 pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
+    let (tables, partitions, sealed, _, _) = scan_counts(root);
+    (tables, partitions, sealed)
+}
+
+/// Deferred-delete generations under `root`: `(directories, bytes)`
+/// of every `.drop-trash-*` directory in a date directory (#248).
+/// These generations are already detached from their tables; they
+/// hold disk until the background reaper (or a sweep) removes them.
+pub fn drop_trash_stats(root: &Path) -> (u64, u64) {
+    let (_, _, _, dirs, bytes) = scan_counts(root);
+    (dirs, bytes)
+}
+
+/// One filesystem scan for [`count_partitions`] plus the deferred
+/// `.drop-trash-*` accounting: `(tables, partitions, sealed,
+/// trash_dirs, trash_bytes)`. Trash directories are NEVER counted
+/// as tables/partitions (#248) — a dropped generation awaiting
+/// physical deletion is not a live table.
+fn scan_counts(root: &Path) -> (u64, u64, u64, u64, u64) {
     let mut tables = BTreeSet::new();
     let mut partitions = 0u64;
     let mut sealed = 0u64;
+    let mut trash_dirs = 0u64;
+    let mut trash_bytes = 0u64;
     let Ok(date_dirs) = fs::read_dir(root) else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0, 0);
     };
     for date_entry in date_dirs.flatten() {
         let date_path = date_entry.path();
@@ -939,11 +983,21 @@ pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
         };
         for entry in tables_in_date.flatten() {
             let p = entry.path();
-            if !p.is_dir() || !p.join(".schema").is_file() {
+            if !p.is_dir() {
                 continue;
             }
             if let Ok(name) = entry.file_name().into_string() {
-                tables.insert(name);
+                if crate::database::is_drop_trash_name(&name) {
+                    trash_dirs += 1;
+                    trash_bytes += dir_file_bytes(&p);
+                    continue;
+                }
+                if p.join(".schema").is_file() {
+                    tables.insert(name);
+                }
+            }
+            if !p.join(".schema").is_file() {
+                continue;
             }
             if !crate::partition::partition_dir_has_rows(&p) {
                 continue;
@@ -954,7 +1008,35 @@ pub fn count_partitions(root: &Path) -> (u64, u64, u64) {
             }
         }
     }
-    (tables.len() as u64, partitions, sealed)
+    (
+        tables.len() as u64,
+        partitions,
+        sealed,
+        trash_dirs,
+        trash_bytes,
+    )
+}
+
+/// Total file bytes under `dir`, recursively. Symlinks are not
+/// followed (their own length counts, a link target never does);
+/// unreadable entries contribute nothing. Scrape-time only.
+fn dir_file_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            total += dir_file_bytes(&path);
+        } else if let Ok(md) = entry.metadata() {
+            total += md.len();
+        }
+    }
+    total
 }
 
 /// Total physical bytes of `*.seg` WAL segment files directly inside
@@ -993,14 +1075,18 @@ pub fn engine_snapshot(engine: &crate::Engine) -> MetricsSnapshot {
         None => true, // in-memory engine: nothing to write
     };
     if let Some(r) = &root {
-        let (tables, partitions, sealed) = count_partitions(r);
+        let (tables, partitions, sealed, trash_dirs, trash_bytes) = scan_counts(r);
         snap.tables = Some(tables);
         snap.partitions = Some(partitions);
         snap.sealed_partitions = Some(sealed);
+        snap.drop_trash_dirs = Some(trash_dirs);
+        snap.drop_trash_bytes = Some(trash_bytes);
     } else {
         snap.partitions = Some(0);
         snap.sealed_partitions = Some(0);
         snap.tables = Some(0);
+        snap.drop_trash_dirs = Some(0);
+        snap.drop_trash_bytes = Some(0);
     }
 
     match engine.replication() {

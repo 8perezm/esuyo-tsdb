@@ -312,6 +312,15 @@ impl crate::Engine {
             _ => None,
         };
         if let Some(what) = ddl_what {
+            // #505: catalog-mutating role DDL commits straight to
+            // the local roles file, ahead of the planner poison
+            // gate; refuse it on an apply-poisoned node (checked
+            // before any explicit-transaction publish below, which
+            // is itself a write). Session-local SET/RESET ROLE
+            // (ddl_what == None) stays allowed.
+            if let Some(e) = self.apply_poison_error() {
+                return Some(Err(e));
+            }
             if self.explicit_tx_is_active_current() {
                 let sid = crate::sql::sequences::current_session_id();
                 if let Err(e) = self.explicit_tx_non_tx_statement(sid, what, cancel) {
@@ -423,6 +432,12 @@ impl crate::Engine {
                 "unexpected trailing tokens in ALTER {} OWNER TO",
                 kind.to_ascii_uppercase()
             ))));
+        }
+        // #505: ALTER ... OWNER TO commits to the role catalog
+        // immediately, like role DDL; refuse it when poisoned
+        // (before the publish-first step below).
+        if let Some(e) = self.apply_poison_error() {
+            return Some(Err(e));
         }
         // R10 (F2): ownership lives in the role catalog, which
         // commits immediately — same publish-first + WARNING +
@@ -1037,18 +1052,23 @@ impl crate::Engine {
                 ));
             }
             // Safety ceiling: a non-superuser may not raise/disable
-            // the operator per-statement memory budget through
-            // ALTER ROLE ... SET either (PostgreSQL SUSET rule,
-            // 42501), even though the SET form is stored nowhere
-            // today. RESET (restore the default) stays allowed.
+            // either operator memory budget (query or result —
+            // round 2 F3: they must match) through ALTER ROLE ...
+            // SET either (PostgreSQL SUSET rule, 42501). The token
+            // scan covers multi-SET forms too. RESET (restore the
+            // default) stays allowed.
             if cur.peek_word() == Some("set") && !ident.superuser {
                 let rest = &cur.toks[cur.pos..];
                 for (i, tok) in rest.iter().enumerate() {
-                    let is_name = matches!(tok, Tok::Word(w) | Tok::Ident(w)
-                        if w.eq_ignore_ascii_case("esuyo_query_memory_limit"));
-                    if !is_name {
-                        continue;
-                    }
+                    let lname = match tok {
+                        Tok::Word(w) | Tok::Ident(w) => w.to_ascii_lowercase(),
+                        _ => continue,
+                    };
+                    let operator = match lname.as_str() {
+                        "esuyo_query_memory_limit" => self.options.query_memory_limit_bytes,
+                        "esuyo_result_memory_limit" => self.options.result_memory_limit_bytes,
+                        _ => continue,
+                    };
                     let mut j = i + 1;
                     match rest.get(j) {
                         Some(Tok::Sym('=')) => j += 1,
@@ -1060,7 +1080,6 @@ impl crate::Engine {
                         Some(Tok::Word(w)) => Some(w.clone()),
                         _ => None,
                     };
-                    let operator = self.options.query_memory_limit_bytes;
                     let raises = operator > 0
                         && value.as_deref().is_some_and(|v| {
                             !v.eq_ignore_ascii_case("default")
@@ -1071,77 +1090,65 @@ impl crate::Engine {
                                 }
                         });
                     if raises {
-                        return Err(permission_denied(
-                            "permission denied to set parameter \"esuyo_query_memory_limit\"",
-                        ));
+                        return Err(permission_denied(format!(
+                            "permission denied to set parameter \"{lname}\""
+                        )));
                     }
                 }
             }
-            // Round 2 (F1): the esuyo limit GUCs are not stored by
-            // ALTER ROLE (historic no-op below), but an unparseable
-            // value is rejected 22023 instead of being acked and
-            // ignored (the SET/set_config paths reject it too).
-            if cur.peek_word() == Some("set") {
-                let rest = &cur.toks[cur.pos..];
-                for (i, tok) in rest.iter().enumerate() {
-                    let lname = match tok {
-                        Tok::Word(w) | Tok::Ident(w) => w.to_ascii_lowercase(),
-                        _ => continue,
-                    };
-                    if !matches!(
-                        lname.as_str(),
-                        "esuyo_query_memory_limit"
-                            | "esuyo_result_memory_limit"
-                            | "esuyo_timestamp_precision"
-                    ) {
-                        continue;
-                    }
-                    let mut j = i + 1;
-                    match rest.get(j) {
-                        Some(Tok::Sym('=')) => j += 1,
-                        Some(Tok::Word(w)) if w == "to" => j += 1,
-                        _ => {}
-                    }
-                    if let Some(Tok::Str(v) | Tok::Word(v) | Tok::Ident(v)) = rest.get(j) {
-                        if v.eq_ignore_ascii_case("default") {
-                            continue;
-                        }
-                        let bad = if lname == "esuyo_timestamp_precision" {
-                            !matches!(v.trim(), "6" | "9")
-                        } else {
-                            crate::sql::mem_budget::parse_limit(v).is_none()
-                        };
-                        if bad {
-                            return Err(Error::InvalidParameterValue(format!(
-                                "invalid value for parameter \"{lname}\": \"{v}\""
-                            )));
-                        }
-                    }
-                }
-            }
-            // #318/round-2 F1: the integer-ms timeout GUCs ARE
-            // stored (as ROLEGUC catalog rows) and seeded into new
-            // wire sessions, unlike the general no-op above. Forms:
+            // #318/round-2 F1 + #513 (merged): the integer-ms
+            // timeout GUCs AND the three esuyo limit/precision GUCs
+            // ARE stored (as ROLEGUC catalog rows) and seeded into
+            // new wire sessions at login, unlike the general no-op
+            // above — one stored list, one validation/canonicalisation
+            // path below (the round-2 validate-but-do-not-store scan
+            // for the esuyo names is subsumed by storage). Forms:
             // `SET <guc> [=|TO] <value|DEFAULT>`, `RESET <guc>|ALL`.
-            // Anything else (other names, extra tokens, unknown
-            // role) keeps the historic accepted no-op.
+            // Anything else (other names, extra tokens) keeps the
+            // historic accepted no-op; the esuyo names additionally
+            // refuse an unknown role instead of being ignored (#513).
             {
                 const TIMEOUT_GUCS: [&str; 7] = crate::sql::session_guc::TIMEOUT_GUCS;
-                let idle_gucs: &[&str] = &TIMEOUT_GUCS;
+                const ESUYO_GUCS: [&str; 3] = [
+                    "esuyo_query_memory_limit",
+                    "esuyo_result_memory_limit",
+                    "esuyo_timestamp_precision",
+                ];
+                let stored_gucs: Vec<&'static str> = TIMEOUT_GUCS
+                    .iter()
+                    .chain(ESUYO_GUCS.iter())
+                    .copied()
+                    .collect();
                 let is_set = cur.peek_word() == Some("set");
                 let mut probe = Cursor {
                     toks: cur.toks,
                     pos: cur.pos,
                 };
                 probe.eat_word(if is_set { "set" } else { "reset" });
+                // Round 2: a second SET/RESET clause after a stored
+                // GUC pair is a PostgreSQL syntax error (42601,
+                // oracle-measured), never an accepted no-op — the
+                // non-superuser ceiling scan above has already
+                // refused any raising multi-SET with 42501.
+                let mut multi_clause: Option<String> = None;
                 // action: (guc names to touch, Some(value)=set / None=remove)
                 let action: Option<(Vec<&'static str>, Option<String>)> = (|| {
                     let gname = probe.ident()?.to_ascii_lowercase();
                     if !is_set && gname == "all" {
-                        return probe.at_end().then_some((idle_gucs.to_vec(), None));
+                        if !probe.at_end()
+                            && matches!(probe.peek_word(), Some("set") | Some("reset"))
+                        {
+                            multi_clause = probe.peek_word().map(|w| w.to_string());
+                        }
+                        return probe.at_end().then_some((stored_gucs.clone(), None));
                     }
-                    let guc = idle_gucs.iter().find(|g| **g == gname)?;
+                    let guc = stored_gucs.iter().find(|g| **g == gname)?;
                     if !is_set {
+                        if !probe.at_end()
+                            && matches!(probe.peek_word(), Some("set") | Some("reset"))
+                        {
+                            multi_clause = probe.peek_word().map(|w| w.to_string());
+                        }
                         return probe.at_end().then_some((vec![guc], None));
                     }
                     probe.eat_word("to");
@@ -1150,6 +1157,10 @@ impl crate::Engine {
                         Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => w,
                         Tok::Sym(_) => return None,
                     };
+                    if !probe.at_end() && matches!(probe.peek_word(), Some("set") | Some("reset")) {
+                        multi_clause = probe.peek_word().map(str::to_string);
+                        return None;
+                    }
                     if !probe.at_end() || value.is_empty() || value.contains(['\t', '\n', '\r']) {
                         return None;
                     }
@@ -1159,18 +1170,50 @@ impl crate::Engine {
                         Some((vec![guc], Some(value)))
                     }
                 })();
+                if let Some(clause) = multi_clause {
+                    return Err(parse_error(format!(
+                        "syntax error at or near \"{}\"",
+                        clause.to_uppercase()
+                    )));
+                }
                 if let Some((gucs, value)) = action {
                     if self.role_def(&name).is_some() || name == ident.bootstrap_user {
                         // #345: ALTER ROLE shares the canonical
                         // store: validate + canonicalise before
                         // storing (22023 via InvalidParameterValue).
                         let value = match &value {
-                            Some(v) => Some(
-                                crate::sql::session_guc::canonical_timeout_guc_value(gucs[0], v)
-                                    .map_err(|e| {
-                                        Error::InvalidParameterValue(e.message(gucs[0], v))
-                                    })?,
-                            ),
+                            Some(v) => {
+                                let gname = gucs[0];
+                                let canonical = if ESUYO_GUCS.contains(&gname) {
+                                    // #513 under the #354 rules: same
+                                    // 22023 shape as the timeouts;
+                                    // memory limits store canonical
+                                    // bytes, precision only 6/9.
+                                    if gname == "esuyo_timestamp_precision" {
+                                        if v == "6" || v == "9" {
+                                            v.clone()
+                                        } else {
+                                            return Err(Error::InvalidParameterValue(format!(
+                                                "invalid value for parameter \"{gname}\": \"{v}\""
+                                            )));
+                                        }
+                                    } else {
+                                        crate::sql::mem_budget::parse_limit(v)
+                                            .map(|n| n.to_string())
+                                            .ok_or_else(|| {
+                                                Error::InvalidParameterValue(format!(
+                                                    "invalid value for parameter \"{gname}\": \"{v}\""
+                                                ))
+                                            })?
+                                    }
+                                } else {
+                                    crate::sql::session_guc::canonical_timeout_guc_value(gname, v)
+                                        .map_err(|e| {
+                                        Error::InvalidParameterValue(e.message(gname, v))
+                                    })?
+                                };
+                                Some(canonical)
+                            }
                             None => None,
                         };
                         let (cat, base, ticket) = self.mutate_catalog(|cat, eng| {
@@ -1198,6 +1241,11 @@ impl crate::Engine {
                             "ALTER ROLE",
                             cancel,
                         );
+                    } else if gucs.iter().any(|g| ESUYO_GUCS.contains(g)) {
+                        // #513: a stored-and-seeded-at-login GUC for
+                        // a role that does not exist must be refused,
+                        // never accepted and ignored.
+                        return Err(Error::UndefinedRole(name.clone()));
                     }
                 }
             }

@@ -201,6 +201,17 @@ impl Visitor<'_> {
                     .sequences()
                     .session_lastval(self.session_id)
                     .ok_or(Error::LastvalUndefined)?;
+                // #177 belt-and-braces: a dropped standalone sequence
+                // (or a serial sequence whose table is gone) no longer
+                // exists in the catalog, so lastval is undefined even
+                // if this session's allocator state was not invalidated
+                // (e.g. a catalog-only DROP SEQUENCE apply on a
+                // follower). PG raises 55000 in both cases.
+                if def_for_id(self.engine, seq_id).is_none()
+                    && !serial_seq_exists(self.engine, seq_id)
+                {
+                    return Err(Error::LastvalUndefined);
+                }
                 display_value(raw, &def_for_id(self.engine, seq_id))
             }
             "setval" => {
@@ -443,6 +454,24 @@ pub(crate) fn resolve(engine: &Engine, expr: &sast::Expr) -> Result<(u64, Column
 fn def_for_id(engine: &Engine, seq_id: u64) -> Option<crate::sql::roles::SequenceDef> {
     let cat = engine.roles_snapshot_arc();
     cat.sequences.values().find(|d| d.id == seq_id).cloned()
+}
+
+/// Whether a live column default still references sequence `id`
+/// (a serial column's implicit sequence; standalone sequences are
+/// covered by [`def_for_id`]).
+fn serial_seq_exists(engine: &Engine, id: u64) -> bool {
+    let catalog = engine.catalog();
+    let guard = catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.values().any(|handle| {
+        handle.schema().iter().any(|def| {
+            matches!(
+                def.default.as_ref(),
+                Some(crate::types::ColumnDefault::NextVal(found)) if *found == id
+            )
+        })
+    })
 }
 
 fn type_for_id(engine: &Engine, id: u64) -> ColumnType {

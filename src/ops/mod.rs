@@ -143,6 +143,7 @@ use self::core::BACKUP_STAGING_MARKER_MAGIC;
 pub use self::core::BACKUP_STAGING_MARKER_NAME;
 pub use self::metrics::count_partitions;
 pub use self::metrics::data_dir_writable;
+pub use self::metrics::drop_trash_stats;
 pub use self::metrics::engine_snapshot;
 pub use self::metrics::gateway_readiness;
 #[cfg(feature = "server")]

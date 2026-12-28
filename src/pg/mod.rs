@@ -318,6 +318,7 @@ use self::session::enter_session_interval_style;
 use self::session::feed_reported_params;
 use self::session::lock_session;
 use self::session::register_pg_session;
+use self::session::resolve_role_limits;
 use self::session::resolve_session_interval_style;
 use self::session::resolve_session_timeout_ms;
 use self::session::resolve_session_zone_name;

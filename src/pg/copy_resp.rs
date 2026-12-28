@@ -382,7 +382,7 @@ where
             return file_error_response(e);
         }
     };
-    let digits = resolve_timestamp_precision(session);
+    let digits = resolve_timestamp_precision(inner, session);
     let format = spec.format;
     let max_bytes = inner.config.copy_file_max_bytes;
 
@@ -1029,7 +1029,7 @@ where
             arming.token.clone(),
             arming,
             metrics,
-            resolve_timestamp_precision(&session),
+            resolve_timestamp_precision(inner, &session),
             resolve_session_zone_name(&session),
             scanner_iv,
         );
@@ -1089,7 +1089,7 @@ where
                     &defs,
                     &rs,
                     Some(&arming.token),
-                    resolve_timestamp_precision(&session),
+                    resolve_timestamp_precision(inner, &session),
                     resolve_session_interval_style(&session),
                 )
             };
