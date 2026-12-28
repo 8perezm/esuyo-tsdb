@@ -297,18 +297,29 @@ fn truncate_races_publication_converges_exact_382b() {
         .expect("truncate hung");
     trunc.join().expect("truncate thread");
     eprintln!("TRUNC382B del={del:?} trunc={tru:?}");
-    let rows = exact_rows(&engine);
-    eprintln!("TRUNC382B rows={rows:?}");
-    // Serial outcomes: TRUNCATE-first → empty; DELETE-first →
-    // empty; fence-refused TRUNCATE → B rows only. Anything else
-    // (A rows present, or rows beyond B) is non-serializable.
+    // Fenced serial outcome (leader follow-up): TRUNCATE's publish
+    // waits behind the parked DELETE's publication, so DELETE
+    // commits first (client sees Ok, not a post-marker
+    // SchemaChanged) and TRUNCATE then empties the rest.
     assert!(
-        rows.is_empty() || rows.len() == 2,
-        "state must be a serial outcome (empty, or B rows only): {rows:?}"
+        matches!(
+            del,
+            Ok(QueryResult::Command {
+                rows_affected: 2,
+                ..
+            })
+        ),
+        "parked DELETE must commit Ok: {del:?}"
     );
     assert!(
-        rows.iter().all(|r| r.contains("'B'")),
-        "A rows must never survive (delete committed or truncated): {rows:?}"
+        matches!(tru, Ok(QueryResult::Command { .. })),
+        "TRUNCATE must succeed after the fence: {tru:?}"
+    );
+    let rows = exact_rows(&engine);
+    eprintln!("TRUNC382B rows={rows:?}");
+    assert!(
+        rows.is_empty(),
+        "DELETE-then-TRUNCATE must be empty: {rows:?}"
     );
     // No staged bitmap leftovers in partition dirs.
     let leftovers = staging_txids(dir.path(), ".bm.tmp");
@@ -316,6 +327,190 @@ fn truncate_races_publication_converges_exact_382b() {
     drop(engine);
     let reopened = Engine::open(dir.path()).expect("reopen");
     assert_eq!(exact_rows(&reopened), rows, "reopen changed rows");
+}
+
+/// Leader follow-up (fence item 2, ALTER twin): ALTER's publish
+/// must wait behind a parked DELETE's publication (seal_publish
+/// fence), then apply cleanly on the post-DELETE state — the
+/// DELETE client sees Ok and no A row resurrects in the new schema.
+#[test]
+fn alter_races_publication_fenced_382b() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+    seed(&engine);
+
+    arm_delete_pause_after_journal_for("t");
+    let (winner_rx, winner) = spawn_exec(Arc::clone(&engine), "DELETE FROM t WHERE sym = 'A'");
+    wait_until(
+        "winner post-journal pause",
+        delete_pause_after_journal_reached,
+    );
+
+    let (alter_rx, alter) = spawn_exec(
+        Arc::clone(&engine),
+        "ALTER TABLE t ADD COLUMN qty LONG DEFAULT 7",
+    );
+    assert!(
+        alter_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "ALTER published while DELETE publication was parked post-marker"
+    );
+    release_delete_pause_after_journal();
+    let del = winner_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("winner hung");
+    winner.join().expect("winner thread");
+    let alt = alter_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("alter hung");
+    alter.join().expect("alter thread");
+    assert!(
+        matches!(
+            del,
+            Ok(QueryResult::Command {
+                rows_affected: 2,
+                ..
+            })
+        ),
+        "parked DELETE must commit Ok: {del:?}"
+    );
+    assert!(alt.is_ok(), "fenced ALTER must succeed: {alt:?}");
+    let rows = match run(&engine, "SELECT sym, px, qty FROM t ORDER BY ts") {
+        QueryResult::Rows(rs) => rs
+            .to_text_rows()
+            .iter()
+            .map(|r| format!("{r:?}"))
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    eprintln!("ALTER382B rows={rows:?}");
+    assert_eq!(rows.len(), 2, "only B rows survive: {rows:?}");
+    assert!(
+        rows.iter().all(|r| r.contains("\"B\"") && r.contains("7")),
+        "B rows with ALTER default 7, no resurrected A: {rows:?}"
+    );
+    drop(engine);
+    let reopened = Engine::open(dir.path()).expect("reopen");
+    let rows2 = match run(&reopened, "SELECT sym, px, qty FROM t ORDER BY ts") {
+        QueryResult::Rows(rs) => rs
+            .to_text_rows()
+            .iter()
+            .map(|r| format!("{r:?}"))
+            .collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(rows2, rows, "reopen changed rows");
+}
+
+/// Leader follow-up (fence item 2, DROP twin): DROP's publish must
+/// wait behind a parked DELETE's publication, then remove the
+/// table cleanly — the DELETE client sees Ok.
+#[test]
+fn drop_races_publication_fenced_382b() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+    seed(&engine);
+
+    arm_delete_pause_after_journal_for("t");
+    let (winner_rx, winner) = spawn_exec(Arc::clone(&engine), "DELETE FROM t WHERE sym = 'A'");
+    wait_until(
+        "winner post-journal pause",
+        delete_pause_after_journal_reached,
+    );
+
+    let (drop_rx, drop_thread) = spawn_exec(Arc::clone(&engine), "DROP TABLE t");
+    assert!(
+        drop_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "DROP published while DELETE publication was parked post-marker"
+    );
+    release_delete_pause_after_journal();
+    let del = winner_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("winner hung");
+    winner.join().expect("winner thread");
+    let drp = drop_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("drop hung");
+    drop_thread.join().expect("drop thread");
+    assert!(
+        matches!(
+            del,
+            Ok(QueryResult::Command {
+                rows_affected: 2,
+                ..
+            })
+        ),
+        "parked DELETE must commit Ok: {del:?}"
+    );
+    assert!(drp.is_ok(), "fenced DROP must succeed: {drp:?}");
+    assert!(
+        engine.execute("SELECT ts FROM t").is_err(),
+        "table must be gone after DROP"
+    );
+    drop(engine);
+    let reopened = Engine::open(dir.path()).expect("reopen");
+    assert!(
+        reopened.execute("SELECT ts FROM t").is_err(),
+        "table must stay gone after reopen"
+    );
+}
+
+/// Leader follow-up (fence item 2, UPDATE twin): TRUNCATE racing a
+/// parked UPDATE publication — TRUNCATE waits at the fence, UPDATE
+/// commits Ok, TRUNCATE then empties the table.
+#[test]
+fn truncate_races_parked_update_fenced_382b() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open"));
+    seed(&engine);
+
+    arm_update_pause_after_journal_for("t");
+    let (winner_rx, winner) = spawn_exec(
+        Arc::clone(&engine),
+        "UPDATE t SET px = px + 100 WHERE sym = 'A'",
+    );
+    wait_until(
+        "winner update post-journal pause",
+        update_pause_after_journal_reached,
+    );
+
+    let (trunc_rx, trunc) = spawn_exec(Arc::clone(&engine), "TRUNCATE TABLE t");
+    assert!(
+        trunc_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "TRUNCATE published while UPDATE publication was parked post-marker"
+    );
+    release_update_pause_after_journal();
+    let upd = winner_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("winner hung");
+    winner.join().expect("winner thread");
+    let tru = trunc_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("truncate hung");
+    trunc.join().expect("truncate thread");
+    assert!(
+        matches!(
+            upd,
+            Ok(QueryResult::Command {
+                rows_affected: 2,
+                ..
+            })
+        ),
+        "parked UPDATE must commit Ok: {upd:?}"
+    );
+    assert!(
+        matches!(tru, Ok(QueryResult::Command { .. })),
+        "TRUNCATE must succeed after the fence: {tru:?}"
+    );
+    assert!(
+        exact_rows(&engine).is_empty(),
+        "UPDATE-then-TRUNCATE must be empty"
+    );
+    drop(engine);
+    let reopened = Engine::open(dir.path()).expect("reopen");
+    assert!(exact_rows(&reopened).is_empty(), "reopen must stay empty");
 }
 
 #[test]

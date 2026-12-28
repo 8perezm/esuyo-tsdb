@@ -939,7 +939,17 @@ pub(super) fn execute_drop(
     }
     for (_name, handle) in handles {
         if let Some(handle) = handle {
-            remove_table_everywhere(engine, &handle)?;
+            // Fence (#382 follow-up): removal/retirement waits out
+            // a DELETE/UPDATE commit closure holding
+            // seal_publish (recheck -> flips), so the parked writer
+            // commits Ok and the DROP then removes the published
+            // state serially. Held only across the removal itself,
+            // which takes no delete/commit/seal locks — no lock
+            // order inversion, no deadlock.
+            {
+                let _seal_pub = crate::cluster::seal_publish_guard();
+                remove_table_everywhere(engine, &handle)?;
+            }
             engine.catalog_object_dropped(handle.name())?;
             engine.record_direct_schema_epochs(&crate::repl::RecordKind::DropTable {
                 name: handle.name().to_string(),
@@ -1166,7 +1176,21 @@ pub(super) fn execute_truncate(
         // Signal in-flight writers that the table contents are being
         // replaced (review N2): their commit recheck observes
         // the generation bump and aborts with retryable 40001.
-        handle.bump_layout_generation();
+        // Fence (#382 follow-up): the bump itself takes
+        // `seal_publish_guard`, which a DELETE/UPDATE commit closure
+        // holds from its recheck through its flips — so the bump
+        // either lands before that recheck (writer fails
+        // pre-marker, correctly retryable) or waits out the whole
+        // publication (writer commits; the bump is serial-after).
+        // The guard is held only across the bump counter write —
+        // never while waiting on delete/commit locks — so the
+        // lock order (delete -> commit -> seal_publish) cannot
+        // invert or deadlock; the inner whole-table DELETE below
+        // takes seal_publish itself in its closure.
+        {
+            let _seal_pub = crate::cluster::seal_publish_guard();
+            handle.bump_layout_generation();
+        }
         let result = execute_delete(
             engine,
             name,
@@ -1191,7 +1215,11 @@ pub(super) fn execute_truncate(
         // layout generation is bumped again now that the contents have
         // really been replaced (merge of fix/owndata2 with main: main's
         // post-delete bump kept, main's pk_index().clear() dropped).
-        handle.bump_layout_generation();
+        // Same seal_publish fence as the pre-bump above.
+        {
+            let _seal_pub = crate::cluster::seal_publish_guard();
+            handle.bump_layout_generation();
+        }
         if restart_identity {
             for def in &schema {
                 if let Some(ColumnDefault::NextVal(seq_id)) = def.default {

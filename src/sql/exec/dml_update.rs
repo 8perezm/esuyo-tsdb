@@ -1672,11 +1672,15 @@ fn execute_update_once(
     if engine.replication().is_some() {
         if deferred_guard {
             // advice-382b §3 on the manual-WAL leader path (DELETE
-            // twin): presync before the delete guard, guard around
-            // the log+apply commit; the recheck under
-            // barrier+repl lock fences presync races.
+            // twin): presync before the delete guard. The guard is
+            // taken inside the commit around the marker append
+            // only (recheck + no-wait append under barrier+repl
+            // lock); the fsync WAIT + apply run off-guard through
+            // the pipeline finish — a small constant ring of syncs
+            // under the guard, not the whole log+apply (#382
+            // follow-up). The recheck under barrier+repl lock
+            // fences presync races.
             presync_update_replicated(engine, &handle, &staged)?;
-            let _delete_guard = handle.delete_guard(cancel)?;
             commit_update_replicated_after_presync(
                 engine,
                 &handle,
@@ -1688,6 +1692,7 @@ fn execute_update_once(
                 now_ns,
                 total_matched,
                 cancel,
+                Some(&handle),
             )?;
         } else {
             commit_update_replicated(
@@ -1703,6 +1708,9 @@ fn execute_update_once(
                 cancel,
             )?;
         }
+        // Record applied on this leader: committed for the touch
+        // epilogue (entry.rs), as at the standalone marker.
+        super::entry::note_statement_committed_publish();
         return Ok(update_final_result(update_returning_rows, total_matched));
     }
 
@@ -1932,6 +1940,10 @@ fn execute_update_once(
             f.sync_all()?;
         }
         marker_durable = true;
+        // Point of no return for the touch epilogue (entry.rs):
+        // a racing DDL invalidation from here on is serial-after
+        // this commit, not a retryable SchemaChanged.
+        super::entry::note_statement_committed_publish();
         crate::partition::sync_dir(&tx_dir).map_err(|e| {
             Error::OutcomeUnknown(format!(
                 "UPDATE tx {txid} committed but syncing its journal directory \
@@ -2509,6 +2521,9 @@ fn commit_update_replicated(
     cancel: Option<&CancelToken>,
 ) -> Result<QueryResult> {
     presync_update_replicated(engine, handle, staged)?;
+    // Early-guard path (keyed / unique-assigning / Raft / explicit):
+    // the caller already holds the delete guard across the whole
+    // commit; no deferred handle.
     commit_update_replicated_after_presync(
         engine,
         handle,
@@ -2520,6 +2535,7 @@ fn commit_update_replicated(
         now_ns,
         total_matched,
         cancel,
+        None,
     )
 }
 
@@ -2534,6 +2550,13 @@ fn commit_update_replicated_after_presync(
     now_ns: i64,
     total_matched: u64,
     cancel: Option<&CancelToken>,
+    // advice-382b deferred path (#382 follow-up): when Some (manual
+    // WAL only — the deferred eligibility rule excludes Raft), the
+    // delete guard is taken inside the manual loop around the
+    // marker append only and drops before the pipeline finish
+    // (fsync wait + apply) runs off-guard. None: the early-guard
+    // caller holds it across the whole log+apply commit.
+    deferred_guard_handle: Option<&Arc<TableHandle>>,
 ) -> Result<QueryResult> {
     use crate::partition::{current_layout_desc, live_generation_name, UpdatedPointer};
     use crate::repl::{RecordKind, UpdateColumnPatch, UpdatePartitionCommit};
@@ -2620,49 +2643,122 @@ fn commit_update_replicated_after_presync(
     // Presync already ran (see presync_update_replicated): on the
     // early-guard path under the caller's delete guard, on the
     // deferred path before it was taken; the apply skips its
-    // column sync when the watermark covers it.
+    // column sync when the watermark covers it. (Merge resolution:
+    // #520's inline presync here is that same code, now factored
+    // into presync_update_replicated; not run twice.)
+    // #520: partitions whose layouts this commit fences. A layout
+    // job scheduled by an earlier record flips its partition before
+    // this commit applies (apply waits the job out), so the commit
+    // may only log once no such job is in flight under the gate —
+    // the loops below drop the gate and settle gate-free instead of
+    // waiting under it (the #496 / explicit-tx shape; DELETE twin in
+    // `commit_delete_chunked`). Without the fence an UpdateCommit
+    // computed under the old layout logs behind the seal and fences
+    // every node at apply (#520) or poisons a standalone leader
+    // (#521). The apply-side layout fence itself is unchanged.
+    let layout_dates: Vec<Date> = staged.iter().map(|s| s.date).collect();
+    let layout_targets: Vec<(String, Date)> = staged
+        .iter()
+        .map(|s| (handle.name().to_string(), s.date))
+        .collect();
     #[cfg(feature = "server")]
     if let Some(rt) = engine.raft_runtime() {
         let state = engine
             .replication()
             .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-        // Settle BEFORE gate+barrier (#382 round 8, DELETE twin):
-        // the recheck under gate+barrier fences any publish
-        // landing between the snapshot settle and the log write.
-        wait_layout_settled_cancellable(engine, cancel)?;
-        let _gate = rt.lock_write_gate();
-        let _barrier = rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
-        rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
-        recheck()?;
-        check_token(cancel)?;
-        update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
-        rt.propose_blocking(vec![kind])?;
-        publish_captured_successors(engine, handle, staged, txid)?;
-        if !super::super::keyed::capture_active() {
-            gc_superseded_update_patches(staged, txid);
+        loop {
+            // Settle BEFORE gate+barrier (#382 round 8, DELETE twin):
+            // targeted gate-free settle first (seal/vacuum/compress
+            // for exactly these partitions), then the broad snapshot
+            // settle; the recheck under gate+barrier fences any
+            // publish landing between the settles and the log write.
+            settle_layout_partitions(engine, handle.name(), &layout_dates, cancel)?;
+            wait_layout_settled_cancellable(engine, cancel)?;
+            let _gate = rt.lock_write_gate();
+            let _barrier =
+                rt.pipeline_barrier_begin_cancellable(&state, &|| check_token(cancel))?;
+            rt.wait_applied_through_log_cancellable(&state, &|| check_token(cancel))?;
+            recheck()?;
+            if any_layout_inflight(engine, &layout_targets) {
+                continue;
+            }
+            check_token(cancel)?;
+            update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+            rt.propose_blocking(vec![kind])?;
+            publish_captured_successors(engine, handle, staged, txid)?;
+            if !super::super::keyed::capture_active() {
+                gc_superseded_update_patches(staged, txid);
+            }
+            return Ok(QueryResult::Command {
+                tag: "UPDATE".to_string(),
+                rows_affected: total_matched,
+            });
         }
-        return Ok(QueryResult::Command {
-            tag: "UPDATE".to_string(),
-            rows_affected: total_matched,
-        });
     }
 
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    // Settle BEFORE barrier+repl lock (#382 round 8, DELETE twin).
-    wait_layout_settled_cancellable(engine, cancel)?;
-    let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
-    let _lock = lock_repl_write_cancellable(engine, cancel)?;
-    recheck()?;
-    check_token(cancel)?;
-    update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
-    let rec = engine.log_and_apply_locked(kind)?;
+    // Deferred path (#382 follow-up, chunked-DELETE twin): settle
+    // gate-free unguarded, take the delete guard only for the
+    // marker window (barrier + recheck + #520 fence + no-wait
+    // append — no fsyncs), drop guard/barrier/repl lock, then run
+    // the pipeline finish (group-fsync wait, apply turn, apply)
+    // off-guard. The apply still runs in WAL order under the repl
+    // write lock, and the #520 fence (`any_layout_inflight` under
+    // the barrier, just before the append) guarantees nothing is
+    // logged behind a pending seal: a layout job scheduled by an
+    // earlier record is either settled by the loop above or the
+    // loop retries gate-free; a job scheduled by a LATER record
+    // applies after this commit in log order. Concurrent
+    // autocommit writers stay behind the dispatch WriterUpdate
+    // lock (held whole-statement); INSERTs apply after this
+    // record in WAL order and touch only positions >= snapshot_end.
+    // Record capture buffers instead of logging (no fsyncs), and
+    // the early-guard path keeps its caller-held guard — both
+    // stay on the serial log+apply below.
+    let use_pipeline = deferred_guard_handle.is_some() && !super::super::keyed::capture_active();
+    let marker_record = loop {
+        // Settle BEFORE barrier+repl lock (#382 round 8, DELETE twin):
+        // targeted gate-free settle first, then the broad snapshot.
+        settle_layout_partitions(engine, handle.name(), &layout_dates, cancel)?;
+        wait_layout_settled_cancellable(engine, cancel)?;
+        let _deferred_delete_guard = match deferred_guard_handle {
+            Some(h) => Some(h.delete_guard(cancel)?),
+            None => None,
+        };
+        let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
+        let _lock = lock_repl_write_cancellable(engine, cancel)?;
+        recheck()?;
+        if any_layout_inflight(engine, &layout_targets) {
+            continue;
+        }
+        check_token(cancel)?;
+        update_fault_checkpoint(UPDATE_FAULT_BEFORE_LOG)?;
+        if !use_pipeline {
+            let rec = engine.log_and_apply_locked(kind)?;
+            publish_captured_successors(engine, handle, staged, txid)?;
+            engine.wait_ack_mode(rec.seq)?;
+            if !super::super::keyed::capture_active() {
+                gc_superseded_update_patches(staged, txid);
+            }
+            return Ok(QueryResult::Command {
+                tag: "UPDATE".to_string(),
+                rows_affected: total_matched,
+            });
+        }
+        break match engine.log_append_pipeline_locked(kind) {
+            Ok(record) => Ok(record),
+            Err(e) => Err(e),
+        };
+    };
+    // Guard/barrier/repl lock dropped with the loop iteration:
+    // fsync wait + apply run off-guard via the pipeline finish.
+    let record = marker_record?;
+    let seq = engine.pipeline_finish_insert(record)?;
     publish_captured_successors(engine, handle, staged, txid)?;
-    engine.wait_ack_mode(rec.seq)?;
-    if !super::super::keyed::capture_active() {
-        gc_superseded_update_patches(staged, txid);
-    }
+    engine.wait_ack_mode(seq)?;
+    gc_superseded_update_patches(staged, txid);
     Ok(QueryResult::Command {
         tag: "UPDATE".to_string(),
         rows_affected: total_matched,

@@ -519,6 +519,11 @@ impl crate::Engine {
                             &settle_targets,
                             &|| crate::sql::cancel::check_token(cancel),
                         )?;
+                        crate::bg_compress::wait_partitions_settled_cancellable(
+                            root,
+                            &settle_targets,
+                            &|| crate::sql::cancel::check_token(cancel),
+                        )?;
                     }
                     let delete_guards: Vec<_> = handles
                         .iter()
@@ -531,6 +536,7 @@ impl crate::Engine {
                     let inflight = self.root().is_some_and(|root| {
                         crate::bg_seal::any_inflight(root, &settle_targets)
                             || crate::bg_vacuum::any_inflight(root, &settle_targets)
+                            || crate::bg_compress::any_inflight(root, &settle_targets)
                     });
                     if !inflight {
                         break (delete_guards, barrier, lock);
@@ -607,6 +613,11 @@ impl crate::Engine {
                                 &settle_targets,
                                 &|| crate::sql::cancel::check_token(cancel),
                             )?;
+                            crate::bg_compress::wait_partitions_settled_cancellable(
+                                root,
+                                &settle_targets,
+                                &|| crate::sql::cancel::check_token(cancel),
+                            )?;
                         }
                         let mut delete_guards = Vec::with_capacity(handles.len());
                         for (_, h) in &handles {
@@ -619,6 +630,7 @@ impl crate::Engine {
                         let inflight = self.root().is_some_and(|root| {
                             crate::bg_seal::any_inflight(root, &settle_targets)
                                 || crate::bg_vacuum::any_inflight(root, &settle_targets)
+                                || crate::bg_compress::any_inflight(root, &settle_targets)
                         });
                         if !inflight {
                             break (delete_guards, gate, barrier);

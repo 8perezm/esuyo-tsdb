@@ -2213,6 +2213,100 @@ impl crate::Engine {
         }
     }
 
+    /// Split-append half of [`Self::log_and_apply_locked`] for the
+    /// pipelined finish (#382 follow-up, UPDATE manual-WAL twin of
+    /// the chunked DELETE marker): everything
+    /// `log_and_apply_locked` does BEFORE its fsyncing append —
+    /// poison / read-only checks, pending SeqAlloc wrapping,
+    /// latched-failure refusal, append preflight — then a
+    /// no-wait WAL append under the caller's repl write lock (the
+    /// caller also holds the pipeline barrier, so no seal can be
+    /// logged between the caller's layout fence check and this
+    /// append: nothing is logged behind a pending seal, #520).
+    /// The caller drops its locks and runs
+    /// [`Self::pipeline_finish_insert`]: group-fsync wait, apply
+    /// turn in WAL order, apply under the repl write lock.
+    /// Failure semantics after a successful index match the
+    /// pipeline permanently: an indexed-but-unsynced record poisons
+    /// the node and returns OutcomeUnknown (never a rollback past
+    /// a durable record); deterministic failures surface at
+    /// preflight, before anything is logged. Record capture is
+    /// NOT handled here — the caller keeps capture on the serial
+    /// `log_and_apply_locked` path. Manual-WAL mode only.
+    pub(crate) fn log_append_pipeline_locked(&self, kind: RecordKind) -> Result<LogRecord> {
+        let state = self
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let wal = state
+            .wal()
+            .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        if state.is_raft_mode() {
+            return Err(Error::Repl(
+                "log_append_pipeline_locked is manual-WAL only".into(),
+            ));
+        }
+        if let Some(reason) = state.apply_poison() {
+            return Err(Error::OutcomeUnknown(format!(
+                "statement not attempted: leader apply state poisoned ({reason}); \
+                 restart required"
+            )));
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let ops = self.sequences.pending();
+        let mut pending: Vec<RecordKind> = ops.iter().map(|op| op.into_record()).collect();
+        let kind = if pending.is_empty() {
+            kind
+        } else {
+            match kind {
+                RecordKind::Batch { entries } => {
+                    pending.extend(entries);
+                    RecordKind::Batch { entries: pending }
+                }
+                other => {
+                    pending.push(other);
+                    RecordKind::Batch { entries: pending }
+                }
+            }
+        };
+        if let Some(root) = self.root() {
+            crate::bg_latch::refuse_record(root, &kind, u64::MAX)?;
+        }
+        self.preflight_appends(&kind)?;
+        state.pipeline_reserve_slot();
+        let prev_last = wal.last_seq();
+        match wal.append_no_wait(kind, state.term()) {
+            Ok(record) => {
+                // Indexed: the SeqAlloc marks ride this frame, so
+                // they are logged even if the pipelined apply later
+                // poisons (replay applies the retained batch).
+                self.sequences.mark_logged(&ops);
+                state.pipeline_note_submitted(record.seq);
+                Ok(record)
+            }
+            Err(e) => {
+                if wal.last_seq() == prev_last {
+                    state.pipeline_rewind(&[]);
+                    Err(e)
+                } else {
+                    state.poison_apply(format!(
+                        "pipelined wal append failed ({e}) after indexing seq {}; \
+                         record retained unapplied",
+                        prev_last + 1
+                    ));
+                    state.pipeline_complete();
+                    Err(Error::OutcomeUnknown(format!(
+                        "wal append failed ({e}); outcome unknown: record seq {} was \
+                         indexed but not synced; record retained unapplied; node \
+                         poisoned until restart",
+                        prev_last + 1
+                    )))
+                }
+            }
+        }
+    }
+
     /// Validate every `Append` entry of a leader statement exactly as
     /// apply would (deterministic parts only) and open the writers of
     /// every partition the statement will extend. Returns the
