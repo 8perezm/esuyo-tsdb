@@ -882,7 +882,16 @@ pub(super) fn resolve_statement_timeout(
         .engine
         .session_guc_get(sid, "statement_timeout")
         .or(raw);
-    match raw.as_deref().and_then(parse_statement_timeout_value) {
+    // Round 2 (F1): every entry path (SET/SET LOCAL, set_config,
+    // ALTER ROLE, startup packet) validates and canonicalises the
+    // value with the shared PG grammar, so an unparseable stored
+    // value is unreachable post-validation; `None` here means "no
+    // session value" (server default) or a legacy pre-validation
+    // stored value.
+    match raw
+        .as_deref()
+        .and_then(crate::sql::session_guc::timeout_ms_value)
+    {
         Some(ms) => ms,
         None => inner.config.statement_timeout_ms,
     }

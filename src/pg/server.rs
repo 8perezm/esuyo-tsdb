@@ -209,7 +209,13 @@ impl ServerInner {
             "integer_datetimes" => Some("on".to_string()),
             "standard_conforming_strings" => Some("on".to_string()),
             "search_path" => Some("\"$user\", public".to_string()),
-            "statement_timeout" => Some(self.config.statement_timeout_ms.to_string()),
+            "statement_timeout" => Some(
+                crate::sql::session_guc::canonical_timeout_guc_value(
+                    "statement_timeout",
+                    &self.config.statement_timeout_ms.to_string(),
+                )
+                .unwrap_or_else(|_| "0".to_string()),
+            ),
             "esuyo_timestamp_precision" => Some("6".to_string()),
             "esuyo_result_memory_limit" => Some(self.config.result_memory_limit_bytes.to_string()),
             "esuyo_query_memory_limit" => Some(self.config.query_memory_limit_bytes.to_string()),
@@ -241,6 +247,11 @@ impl ServerInner {
             "intervalstyle" => Some("postgres".to_string()),
             "application_name" => Some(String::new()),
             "lock_timeout" => Some("0".to_string()),
+            // Round 2 audit: PG defaults for the validated stub
+            // timeouts (no effect in esuyo, but SHOW must answer).
+            "deadlock_timeout" => Some("1s".to_string()),
+            "client_connection_check_interval" => Some("0".to_string()),
+            "transaction_timeout" => Some("0".to_string()),
             "idle_in_transaction_session_timeout" => Some(
                 self.engine
                     .canonical_idle_timeout_value(
@@ -398,8 +409,16 @@ pub(super) fn seed_params_from_startup(
             "timezone"
                 | "intervalstyle"
                 | "datestyle"
+                | "statement_timeout"
+                | "lock_timeout"
+                | "deadlock_timeout"
+                | "client_connection_check_interval"
+                | "transaction_timeout"
                 | "idle_in_transaction_session_timeout"
                 | "idle_session_timeout"
+                | "esuyo_query_memory_limit"
+                | "esuyo_result_memory_limit"
+                | "esuyo_timestamp_precision"
         ) {
             apply_startup_param(params, &lower, v);
         }

@@ -465,9 +465,14 @@ where
                     }
                 }
             }
-            // #345: idle-timeout GUCs canonicalise (and reject bad
-            // values with 22023) at SET time, as PostgreSQL does.
-            if let Err(e) = canonicalise_idle_timeout_pairs(inner, &mut pairs) {
+            // #345/round-2 F1: integer-ms timeout GUCs canonicalise
+            // (and reject bad values with 22023) at SET time, as
+            // PostgreSQL does; esuyo limit values are validated the
+            // same way instead of being stored and ignored.
+            if let Err(e) = canonicalise_timeout_pairs(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            if let Err(e) = validate_esuyo_limit_pairs(&pairs) {
                 return Response::Error(Box::new(e));
             }
             if let Err(e) = validate_style_params(&mut pairs) {
@@ -523,10 +528,13 @@ where
             if let Err(e) = validate_safety_limit_sets(inner, &session, &pairs) {
                 return Response::Error(Box::new(e));
             }
-            // #345: idle-timeout GUCs canonicalise (and reject bad
-            // values with 22023) at SET LOCAL time too, before the
-            // outside-transaction warning below.
-            if let Err(e) = canonicalise_idle_timeout_pairs(inner, &mut pairs) {
+            // #345/round-2 F1: integer-ms timeout GUCs canonicalise
+            // (and reject bad values with 22023) at SET LOCAL time
+            // too, before the outside-transaction warning below.
+            if let Err(e) = canonicalise_timeout_pairs(&mut pairs) {
+                return Response::Error(Box::new(e));
+            }
+            if let Err(e) = validate_esuyo_limit_pairs(&pairs) {
                 return Response::Error(Box::new(e));
             }
             // PostgreSQL SET LOCAL outside a transaction block is a

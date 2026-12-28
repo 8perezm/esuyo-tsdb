@@ -192,64 +192,78 @@ where
         .await;
 }
 
-/// The two idle-timeout GUCs (#318/#345): canonicalised on the way
-/// into the session store (PostgreSQL integer-ms form) and rejected
-/// at SET time when unparseable, unlike other accepted-but-stored
-/// GUCs.
-pub(super) const IDLE_TIMEOUT_GUCS: [&str; 2] = [
-    "idle_in_transaction_session_timeout",
-    "idle_session_timeout",
-];
+/// The integer-ms timeout GUCs (#318/#345, round 2 F1):
+/// canonicalised on the way into the session store (PostgreSQL
+/// integer-ms form) and rejected at SET time when unparseable,
+/// unlike other accepted-but-stored GUCs. The list lives in
+/// `sql::session_guc` so `set_config` and `ALTER ROLE` share it.
+pub(super) const TIMEOUT_GUCS: [&str; 7] = crate::sql::session_guc::TIMEOUT_GUCS;
 
-fn is_idle_timeout_guc(name: &str) -> bool {
-    IDLE_TIMEOUT_GUCS.contains(&name)
+fn is_timeout_guc(name: &str) -> bool {
+    crate::sql::session_guc::is_timeout_guc(name)
 }
 
-/// PostgreSQL's rejection for a bad idle-timeout value (both shapes
-/// are SQLSTATE `22023`): `invalid value for parameter "x": "y"`,
-/// or the range error for out-of-range numbers.
-fn idle_timeout_value_error(
+/// PostgreSQL's rejection for a bad timeout value (all shapes are
+/// SQLSTATE `22023`): `invalid value for parameter "x": "y"`, or
+/// the range error for below-range numbers.
+fn timeout_value_error(
     name: &str,
     value: &str,
     e: &crate::sql::session_guc::IdleTimeoutValueError,
 ) -> ErrorInfo {
-    use crate::sql::session_guc::IdleTimeoutValueError as E;
-    let message = match e {
-        E::Invalid => format!("invalid value for parameter \"{name}\": \"{value}\""),
-        E::OutOfRange(ms) => {
-            format!("{ms} ms is outside the valid range for parameter \"{name}\" (0 .. 2147483647)")
-        }
-    };
-    err_info("22023", message)
+    err_info("22023", e.message(name, value))
 }
 
-/// Canonicalise idle-timeout pairs in place at SET / SET LOCAL time
-/// (#345); `Err` is the PostgreSQL `22023` rejection. `DEFAULT`
-/// passes through (it resets to the server default).
-pub(super) fn canonicalise_idle_timeout_pairs(
-    inner: &ServerInner,
-    pairs: &mut [(String, String)],
-) -> Result<(), ErrorInfo> {
+/// Canonicalise timeout pairs in place at SET / SET LOCAL time
+/// (#345, round 2 F1: `statement_timeout`/`lock_timeout` join the
+/// idle GUCs); `Err` is the PostgreSQL `22023` rejection.
+/// `DEFAULT` passes through (it resets to the server default).
+pub(super) fn canonicalise_timeout_pairs(pairs: &mut [(String, String)]) -> Result<(), ErrorInfo> {
     for (name, value) in pairs.iter_mut() {
-        if is_idle_timeout_guc(name) && !value.eq_ignore_ascii_case("DEFAULT") {
-            match inner.engine.canonical_idle_timeout_value(value) {
+        if is_timeout_guc(name) && !value.eq_ignore_ascii_case("DEFAULT") {
+            match crate::sql::session_guc::canonical_timeout_guc_value(name, value) {
                 Ok(c) => *value = c,
-                Err(e) => return Err(idle_timeout_value_error(name, value, &e)),
+                Err(e) => return Err(timeout_value_error(name, value, &e)),
             }
         }
     }
     Ok(())
 }
 
-/// SHOW form of an idle-timeout value (#345): canonicalise whatever
-/// the store holds (covers `set_config` raw values too); values
-/// that no longer parse pass through untouched.
-pub(super) fn canonical_show_value(inner: &ServerInner, name: &str, value: String) -> String {
-    if is_idle_timeout_guc(name) {
-        inner
-            .engine
-            .canonical_idle_timeout_value(&value)
-            .unwrap_or(value)
+/// Reject unparseable esuyo limit values at SET / SET LOCAL time
+/// (round 2 audit): `esuyo_query_memory_limit` /
+/// `esuyo_result_memory_limit` must parse as a byte limit and
+/// `esuyo_timestamp_precision` must be `6` or `9` — anything else
+/// was stored and then silently fallen back from by the resolvers,
+/// the same accept-then-ignore gap as F1. `DEFAULT` passes through.
+pub(super) fn validate_esuyo_limit_pairs(pairs: &[(String, String)]) -> Result<(), ErrorInfo> {
+    for (name, value) in pairs {
+        if value.eq_ignore_ascii_case("DEFAULT") {
+            continue;
+        }
+        let bad = match name.as_str() {
+            "esuyo_query_memory_limit" | "esuyo_result_memory_limit" => {
+                crate::sql::mem_budget::parse_limit(value).is_none()
+            }
+            "esuyo_timestamp_precision" => !matches!(value.trim().trim_matches('\''), "6" | "9"),
+            _ => false,
+        };
+        if bad {
+            return Err(err_info(
+                "22023",
+                format!("invalid value for parameter \"{name}\": \"{value}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// SHOW form of a timeout value (#345, round 2 F1): canonicalise
+/// whatever the store holds (covers `set_config` raw values too);
+/// values that no longer parse pass through untouched.
+pub(super) fn canonical_show_value(_inner: &ServerInner, name: &str, value: String) -> String {
+    if is_timeout_guc(name) {
+        crate::sql::session_guc::canonical_timeout_guc_value(name, &value).unwrap_or(value)
     } else {
         value
     }

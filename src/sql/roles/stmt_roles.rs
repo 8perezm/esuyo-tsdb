@@ -1077,17 +1077,57 @@ impl crate::Engine {
                     }
                 }
             }
-            // #318: the two idle-timeout GUCs ARE stored (as ROLEGUC
-            // catalog rows) and seeded into new wire sessions, unlike
-            // the general no-op above. Forms: `SET <guc> [=|TO]
-            // <value|DEFAULT>`, `RESET <guc>|ALL`. Anything else
-            // (other names, extra tokens, unknown role) keeps the
-            // historic accepted no-op.
+            // Round 2 (F1): the esuyo limit GUCs are not stored by
+            // ALTER ROLE (historic no-op below), but an unparseable
+            // value is rejected 22023 instead of being acked and
+            // ignored (the SET/set_config paths reject it too).
+            if cur.peek_word() == Some("set") {
+                let rest = &cur.toks[cur.pos..];
+                for (i, tok) in rest.iter().enumerate() {
+                    let lname = match tok {
+                        Tok::Word(w) | Tok::Ident(w) => w.to_ascii_lowercase(),
+                        _ => continue,
+                    };
+                    if !matches!(
+                        lname.as_str(),
+                        "esuyo_query_memory_limit"
+                            | "esuyo_result_memory_limit"
+                            | "esuyo_timestamp_precision"
+                    ) {
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    match rest.get(j) {
+                        Some(Tok::Sym('=')) => j += 1,
+                        Some(Tok::Word(w)) if w == "to" => j += 1,
+                        _ => {}
+                    }
+                    if let Some(Tok::Str(v) | Tok::Word(v) | Tok::Ident(v)) = rest.get(j) {
+                        if v.eq_ignore_ascii_case("default") {
+                            continue;
+                        }
+                        let bad = if lname == "esuyo_timestamp_precision" {
+                            !matches!(v.trim(), "6" | "9")
+                        } else {
+                            crate::sql::mem_budget::parse_limit(v).is_none()
+                        };
+                        if bad {
+                            return Err(Error::InvalidParameterValue(format!(
+                                "invalid value for parameter \"{lname}\": \"{v}\""
+                            )));
+                        }
+                    }
+                }
+            }
+            // #318/round-2 F1: the integer-ms timeout GUCs ARE
+            // stored (as ROLEGUC catalog rows) and seeded into new
+            // wire sessions, unlike the general no-op above. Forms:
+            // `SET <guc> [=|TO] <value|DEFAULT>`, `RESET <guc>|ALL`.
+            // Anything else (other names, extra tokens, unknown
+            // role) keeps the historic accepted no-op.
             {
-                const IDLE_GUCS: [&str; 2] = [
-                    "idle_in_transaction_session_timeout",
-                    "idle_session_timeout",
-                ];
+                const TIMEOUT_GUCS: [&str; 7] = crate::sql::session_guc::TIMEOUT_GUCS;
+                let idle_gucs: &[&str] = &TIMEOUT_GUCS;
                 let is_set = cur.peek_word() == Some("set");
                 let mut probe = Cursor {
                     toks: cur.toks,
@@ -1098,9 +1138,9 @@ impl crate::Engine {
                 let action: Option<(Vec<&'static str>, Option<String>)> = (|| {
                     let gname = probe.ident()?.to_ascii_lowercase();
                     if !is_set && gname == "all" {
-                        return probe.at_end().then_some((IDLE_GUCS.to_vec(), None));
+                        return probe.at_end().then_some((idle_gucs.to_vec(), None));
                     }
-                    let guc = IDLE_GUCS.iter().find(|g| **g == gname)?;
+                    let guc = idle_gucs.iter().find(|g| **g == gname)?;
                     if !is_set {
                         return probe.at_end().then_some((vec![guc], None));
                     }
@@ -1126,18 +1166,10 @@ impl crate::Engine {
                         // storing (22023 via InvalidParameterValue).
                         let value = match &value {
                             Some(v) => Some(
-                                self.canonical_idle_timeout_value(v).map_err(|e| {
-                                    use crate::sql::session_guc::IdleTimeoutValueError as E;
-                                    let gname = gucs[0];
-                                    Error::InvalidParameterValue(match e {
-                                        E::Invalid => format!(
-                                            "invalid value for parameter \"{gname}\": \"{v}\""
-                                        ),
-                                        E::OutOfRange(ms) => format!(
-                                            "{ms} ms is outside the valid range for parameter \"{gname}\" (0 .. 2147483647)"
-                                        ),
-                                    })
-                                })?,
+                                crate::sql::session_guc::canonical_timeout_guc_value(gucs[0], v)
+                                    .map_err(|e| {
+                                        Error::InvalidParameterValue(e.message(gucs[0], v))
+                                    })?,
                             ),
                             None => None,
                         };

@@ -607,6 +607,59 @@ impl StartupHandler for EnumStartupHandler {
                     return refused("55P02", "parameter \"is_superuser\" cannot be changed");
                 }
             }
+            // Round 2 (F1): PostgreSQL refuses the connection when a
+            // startup packet carries a bad integer-ms timeout value
+            // (`options=-c statement_timeout=5sec`, a direct
+            // `statement_timeout` parameter, ...) with FATAL 22023
+            // and the SET error shape — measured on PG 16.16/18.7 —
+            // and the spaced bare form (`-c statement_timeout = 5s`)
+            // with 42601. The esuyo limit GUCs get the same refusal
+            // instead of being seeded and then ignored by resolvers.
+            fn esuyo_limit_bad(name: &str, value: &str) -> bool {
+                match name {
+                    "esuyo_query_memory_limit" | "esuyo_result_memory_limit" => {
+                        crate::sql::mem_budget::parse_limit(value).is_none()
+                    }
+                    "esuyo_timestamp_precision" => {
+                        !matches!(value.trim().trim_matches('\''), "6" | "9")
+                    }
+                    _ => false,
+                }
+            }
+            for (key, value) in &startup.parameters {
+                let name = key.to_ascii_lowercase();
+                if crate::sql::session_guc::is_timeout_guc(&name) {
+                    if let Err(e) =
+                        crate::sql::session_guc::canonical_timeout_guc_value(&name, value)
+                    {
+                        return refused("22023", &e.message(&name, value));
+                    }
+                } else if esuyo_limit_bad(&name, value) {
+                    return refused(
+                        "22023",
+                        &format!("invalid value for parameter \"{name}\": \"{value}\""),
+                    );
+                }
+            }
+            if let Some(options) = startup.parameters.get("options") {
+                if let Some(bare) = options_bare_timeout_guc(options) {
+                    return refused("42601", &format!("-c {bare} requires a value"));
+                }
+                for (name, value) in parse_options_param(options) {
+                    if crate::sql::session_guc::is_timeout_guc(&name) {
+                        if let Err(e) =
+                            crate::sql::session_guc::canonical_timeout_guc_value(&name, &value)
+                        {
+                            return refused("22023", &e.message(&name, &value));
+                        }
+                    } else if esuyo_limit_bad(&name, &value) {
+                        return refused(
+                            "22023",
+                            &format!("invalid value for parameter \"{name}\": \"{value}\""),
+                        );
+                    }
+                }
+            }
         }
         // Role login gate + per-role CONNECTION LIMIT, checked from
         // the startup packet BEFORE the inner handler runs: after

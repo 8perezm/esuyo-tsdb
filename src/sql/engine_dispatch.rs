@@ -115,7 +115,9 @@ impl Engine {
         };
         if word.eq_ignore_ascii_case("set") {
             let (w, after) = first(rest);
+            let mut is_local = false;
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
+                is_local = w.eq_ignore_ascii_case("local");
                 rest = after;
             }
             let (w1, after1) = first(rest);
@@ -123,6 +125,27 @@ impl Engine {
                 return Err(crate::error::Error::ParameterCannotBeChanged(
                     "parameter \"is_superuser\" cannot be changed".into(),
                 ));
+            }
+            // Round 2 (F1): embedded `SET` of an integer-ms timeout
+            // GUC validates/canonicalises with the shared PG grammar
+            // (22023 on bad values) into the session store, instead
+            // of falling through to be acked and ignored.
+            {
+                let lname = w1.to_ascii_lowercase();
+                if session_guc::is_timeout_guc(&lname) {
+                    let value = strip_value_prefix(after1);
+                    let name = value.trim().trim_matches(|c| c == '\'' || c == '"');
+                    if name.eq_ignore_ascii_case("default") {
+                        session_guc::current_reset(Some(&lname));
+                    } else {
+                        let canon = session_guc::canonical_timeout_guc_value(&lname, name)
+                            .map_err(|e| {
+                                crate::error::Error::InvalidParameterValue(e.message(&lname, name))
+                            })?;
+                        session_guc::current_set(&lname, &canon, is_local);
+                    }
+                    return tag("SET");
+                }
             }
             // SET intervalstyle / datestyle: validate
             // eagerly (22023-style error) instead of accepting bogus

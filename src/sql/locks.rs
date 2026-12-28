@@ -426,52 +426,14 @@ impl LockManager {
     }
 }
 
-/// Parse a `lock_timeout` GUC value (bare integer = milliseconds;
-/// `us`/`ms`/`s`/`min`/`h`/`d` suffixes) into milliseconds. `None` =
-/// unparseable/disabled. Mirrors the statement-timeout parser in the
-/// pg layer (kept local: this module must not depend on the wire
-/// layer).
+/// Parse a `lock_timeout` GUC value into milliseconds. Round 2
+/// (F1): delegates to the shared PostgreSQL integer-ms grammar
+/// (`sql::session_guc::timeout_ms_value`) — the old local copy
+/// accepted long unit forms (`day`, `seconds`, `sec`, ...) that
+/// PostgreSQL rejects at SET; entry paths now validate, so this
+/// only ever sees canonical values (legacy fallback: `None`).
 fn parse_lock_timeout_ms(raw: &str) -> Option<u64> {
-    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
-    if v.is_empty() || v.starts_with('-') {
-        return None;
-    }
-    const SUFFIXES: &[(&str, f64)] = &[
-        ("microseconds", 0.001),
-        ("microsecond", 0.001),
-        ("milliseconds", 1.0),
-        ("millisecond", 1.0),
-        ("seconds", 1_000.0),
-        ("second", 1_000.0),
-        ("minutes", 60_000.0),
-        ("minute", 60_000.0),
-        ("hours", 3_600_000.0),
-        ("hour", 3_600_000.0),
-        ("days", 86_400_000.0),
-        ("day", 86_400_000.0),
-        ("us", 0.001),
-        ("ms", 1.0),
-        ("secs", 1_000.0),
-        ("sec", 1_000.0),
-        ("mins", 60_000.0),
-        ("min", 60_000.0),
-        ("hrs", 3_600_000.0),
-        ("hr", 3_600_000.0),
-        ("s", 1_000.0),
-        ("h", 3_600_000.0),
-        ("d", 86_400_000.0),
-    ];
-    let (num, mult) = SUFFIXES
-        .iter()
-        .find(|(suf, _)| v.ends_with(suf))
-        .map_or((v.as_str(), 1.0), |(suf, m)| {
-            (v[..v.len() - suf.len()].trim(), *m)
-        });
-    let n: f64 = num.trim().parse().ok()?;
-    if !n.is_finite() || n < 0.0 {
-        return None;
-    }
-    Some((n * mult).round().min(u64::MAX as f64) as u64)
+    crate::sql::session_guc::timeout_ms_value(raw)
 }
 
 /// Test/fault-inject pause (#237): freezes an autocommit INSERT right

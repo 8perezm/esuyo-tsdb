@@ -3642,6 +3642,45 @@ async fn gateway_greeting_is_superuser_param() {
         );
     }
 
+    // Round 2 (F1): bad timeout values in the startup packet are
+    // refused FATAL 22023 at the gateway greeting too (PostgreSQL
+    // shape), via options or a direct parameter — never greeted and
+    // forwarded to a backend where they would be ignored.
+    for (label, extra, needle) in [
+        (
+            "options statement_timeout=5sec",
+            &[("options", "-c statement_timeout=5sec")][..],
+            "invalid value for parameter \"statement_timeout\": \"5sec\"",
+        ),
+        (
+            "direct statement_timeout=abc",
+            &[("statement_timeout", "abc")][..],
+            "invalid value for parameter \"statement_timeout\": \"abc\"",
+        ),
+        (
+            "options lock_timeout=5sec",
+            &[("options", "-c lock_timeout=5sec")][..],
+            "invalid value for parameter \"lock_timeout\": \"5sec\"",
+        ),
+        (
+            "options idle=1day",
+            &[("options", "-c idle_in_transaction_session_timeout=1day")][..],
+            "invalid value for parameter \"idle_in_transaction_session_timeout\": \"1day\"",
+        ),
+    ] {
+        let payload = startup_refused_payload(addr, "esuyo", extra).await;
+        assert!(
+            payload.windows(5).any(|w| w == b"22023"),
+            "{label}: expected FATAL 22023 payload, got {payload:?}"
+        );
+        assert!(
+            payload
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes()),
+            "{label}: expected {needle:?}, got {payload:?}"
+        );
+    }
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }

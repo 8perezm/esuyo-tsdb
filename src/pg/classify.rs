@@ -982,38 +982,6 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
     err_info(code, e.to_string())
 }
 
-/// Parse a PostgreSQL `statement_timeout` value (bare integer =
-/// milliseconds; suffixes exactly `us`/`ms`/`s`/`min`/`h`/`d` — the
-/// same integer-ms unit list as the idle-timeout GUCs, #354)
-/// into milliseconds. `None` = unparseable (caller falls back to the
-/// server default).
-pub(super) fn parse_statement_timeout_value(raw: &str) -> Option<u64> {
-    let v = raw.trim().trim_matches('\'').trim().to_ascii_lowercase();
-    if v.is_empty() || v.starts_with('-') {
-        return None;
-    }
-    // Order matters: `ms`/`us`/`min` must be tried before `s`.
-    const SUFFIXES: &[(&str, f64)] = &[
-        ("us", 0.001),
-        ("ms", 1.0),
-        ("min", 60_000.0),
-        ("s", 1_000.0),
-        ("h", 3_600_000.0),
-        ("d", 86_400_000.0),
-    ];
-    let (num, mult) = SUFFIXES
-        .iter()
-        .find(|(suf, _)| v.ends_with(suf))
-        .map_or((v.as_str(), 1.0), |(suf, m)| {
-            (v[..v.len() - suf.len()].trim(), *m)
-        });
-    let n: f64 = num.trim().parse().ok()?;
-    if !n.is_finite() || n < 0.0 {
-        return None;
-    }
-    Some((n * mult).round().min(u64::MAX as f64) as u64)
-}
-
 /// Parse a per-query result memory limit. A bare integer is bytes;
 /// suffixes `kb`/`mb`/`gb` (case-insensitive, optional `b`, optional
 /// spaces) scale to bytes. `None` = unparseable (caller falls back to
@@ -1088,6 +1056,31 @@ pub(super) fn options_have_bare_is_superuser(s: &str) -> bool {
     let toks = options_tokens(s);
     toks.windows(2)
         .any(|w| w[0] == "-c" && w[1].eq_ignore_ascii_case("is_superuser"))
+}
+
+/// First integer-ms timeout GUC carried bare in a startup `options`
+/// string (`-c statement_timeout` with no `=value`, or the attached
+/// `-cstatement_timeout` form): PostgreSQL refuses it at connect
+/// time with `42601` (`-c statement_timeout requires a value`,
+/// measured round 2). Returns the lower-cased GUC name.
+pub(super) fn options_bare_timeout_guc(s: &str) -> Option<String> {
+    let toks = options_tokens(s);
+    for (i, tok) in toks.iter().enumerate() {
+        let Some(rest) = (if tok == "-c" {
+            toks.get(i + 1).map(String::as_str)
+        } else {
+            tok.strip_prefix("-c")
+        }) else {
+            continue;
+        };
+        if !rest.contains('=') {
+            let name = rest.trim().to_ascii_lowercase();
+            if crate::sql::session_guc::is_timeout_guc(&name) {
+                return Some(name);
+            }
+        }
+    }
+    None
 }
 
 /// Remove and count pending ParseComplete markers queued *after*
