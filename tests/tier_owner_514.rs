@@ -28,10 +28,15 @@ fn tiers(pairs: &[(&str, &Path)]) -> Vec<(String, PathBuf)> {
 }
 
 /// Hold `<root>/.lock` exactly like a live writer-mode server in
-/// another process does (the hot-root lock mechanism).
+/// another process does: flock plus the server marker naming this
+/// root (written by a real holder at acquire time, round 2 B3).
 fn hold_lock(root: &Path) -> fs::File {
+    use std::io::Write;
     fs::create_dir_all(root).expect("create root");
-    let f = fs::File::create(root.join(".lock")).expect("create .lock");
+    let canon = fs::canonicalize(root).expect("canon root");
+    let mut f = fs::File::create(root.join(".lock")).expect("create .lock");
+    write!(f, "esuyo-tsdb-server-root v1\nroot={}\n", canon.display())
+        .expect("write server marker");
     f.try_lock().expect("test holds the writer lock");
     f
 }
@@ -394,4 +399,159 @@ fn snapshot_install_keeps_tier_owner_lock() {
         follower_warm.join("2026.12.11").is_dir(),
         "partition moved into owned warm root"
     );
+}
+
+// ---- Round 2 (review NO-GO shapes B1/B3/B4/B5) ----
+
+/// Hold `<root>/.lock` with given content, flocked like another
+/// process/application would.
+fn hold_lock_with_content(root: &Path, content: &str) -> fs::File {
+    use std::io::Write;
+    fs::create_dir_all(root).expect("create root");
+    let mut f = fs::File::create(root.join(".lock")).expect("create .lock");
+    f.write_all(content.as_bytes()).expect("write lock content");
+    f.try_lock().expect("test holds lock");
+    f
+}
+
+#[test]
+fn hot_root_equal_to_live_tier_same_process_refused() {
+    // B1: B takes A's live tier root as its hot root in one process.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot_a = tmp.path().join("hot-a");
+    let warm = tmp.path().join("warm");
+    let a = Database::open_with_tiers(&hot_a, &tiers(&[("warm", &warm)])).expect("A live");
+    let staging = plant_staging(&warm);
+
+    let err = Database::open(&warm)
+        .expect_err("hot root equal to another live server's tier root must be refused");
+    let msg = err_text(&err);
+    assert!(
+        msg.contains("owner") || msg.contains("locked"),
+        "refusal must be clear: {msg}"
+    );
+    assert!(staging.exists(), "live owner's staging survives");
+    drop(a);
+    let _b = Database::open(&warm).expect("same open succeeds once owner is gone");
+}
+
+#[test]
+fn foreign_ancestor_lock_does_not_refuse() {
+    // B3: an unrelated application's held .lock in an ancestor dir.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parent = tmp.path().join("parent");
+    let data = parent.join("data");
+    fs::create_dir_all(&data).expect("data dir");
+    let _foreign = hold_lock_with_content(&parent, "other-app-library\n");
+    let _db = Database::open(&data).expect("foreign ancestor .lock must not refuse a restart");
+}
+
+#[test]
+fn marker_with_wrong_root_does_not_refuse() {
+    // B3: a copied/stale marker naming another root is not this
+    // ancestor's live server identity.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parent = tmp.path().join("parent");
+    let data = parent.join("data");
+    fs::create_dir_all(&data).expect("data dir");
+    let fake = format!(
+        "esuyo-tsdb-server-root v1\nroot={}\n",
+        tmp.path().join("somewhere-else").display()
+    );
+    let _holder = hold_lock_with_content(&parent, &fake);
+    let _db = Database::open(&data).expect("marker naming another root must not refuse");
+}
+
+#[test]
+fn backup_lock_on_parent_does_not_refuse_restart_below() {
+    // B3 real trigger: `admin backup <parent>` holds <parent>/.lock
+    // via lock_data_dir (not a writer server root).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let parent = tmp.path().join("parent");
+    let data = parent.join("data");
+    fs::create_dir_all(&data).expect("data dir");
+    let _backup_guard = Database::lock_data_dir(&parent).expect("backup lock on parent");
+    let _db = Database::open(&data).expect("parent backup lock must not stop a server below it");
+}
+
+#[test]
+fn writer_marker_written_by_server_open_only() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let db = Database::open_with_tiers(&hot, &tiers(&[("warm", &warm)])).expect("writer open");
+    for root in [&hot, &warm] {
+        let content = fs::read_to_string(root.join(".lock")).expect("read .lock");
+        let canon = fs::canonicalize(root).expect("canon");
+        assert!(
+            content.contains("esuyo-tsdb-server-root"),
+            "{} marker missing: {content:?}",
+            root.display()
+        );
+        assert!(
+            content.contains(&format!("root={}", canon.display())),
+            "{} marker root mismatch: {content:?}",
+            root.display()
+        );
+    }
+    drop(db);
+    let tool_root = tmp.path().join("tool-root");
+    let _guard = Database::lock_data_dir(&tool_root).expect("offline tool lock");
+    let content = fs::read_to_string(tool_root.join(".lock")).expect("read tool .lock");
+    assert!(
+        !content.contains("esuyo-tsdb-server-root"),
+        "offline-tool lock must not carry the server marker: {content:?}"
+    );
+}
+
+#[test]
+fn deep_descendant_live_root_refused() {
+    // B5: live root at depth 7 under the opening root.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let mut deep = hot.clone();
+    for i in 0..7 {
+        deep = deep.join(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).expect("deep dir");
+    let canon = fs::canonicalize(&deep).expect("canon deep");
+    let marker = format!("esuyo-tsdb-server-root v1\nroot={}\n", canon.display());
+    let _holder = hold_lock_with_content(&deep, &marker);
+    let err = Database::open(&hot).expect_err("live root at depth 7 must be refused");
+    assert!(err_text(&err).contains("live"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_shapes_refused_both_directions() {
+    // B4 via_link: B opens through a symlink inside A's live root.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot_a = tmp.path().join("hot-a");
+    let ext = tmp.path().join("ext");
+    fs::create_dir_all(&hot_a).expect("hot-a");
+    fs::create_dir_all(&ext).expect("ext");
+    std::os::unix::fs::symlink(&ext, hot_a.join("link")).expect("symlink link->ext");
+    let a = Database::open(&hot_a).expect("A live");
+    let via_link = hot_a.join("link").join("b");
+    let err = Database::open(&via_link)
+        .expect_err("root reached through a symlink inside a live root must be refused");
+    assert!(
+        err_text(&err).contains("live") || err_text(&err).contains("owner"),
+        "{err}"
+    );
+    drop(a);
+
+    // Converse: B live with warm=ext; A opens hot_a whose symlink
+    // reaches B's tier root.
+    let hot_b = tmp.path().join("hot-b");
+    let b = Database::open_with_tiers(&hot_b, &tiers(&[("warm", &ext)])).expect("B live");
+    // Re-point link at ext (it already does); opening A must see
+    // B's held tier .lock through the symlink.
+    let err = Database::open(&hot_a)
+        .expect_err("hot root containing (via symlink) a live tier root must be refused");
+    assert!(
+        err_text(&err).contains("live") || err_text(&err).contains("owner"),
+        "{err}"
+    );
+    drop(b);
 }

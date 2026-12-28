@@ -21,7 +21,7 @@
 //! with user rows; an epoch partition that later receives rows is
 //! indistinguishable from a normal one.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,7 +98,7 @@ impl RootLockState {
 /// the `<root>/.lock` currently at the path (see [`lock_file_id`]);
 /// after a snapshot-install swap the entry is replaced by a fresh
 /// lock on the new root's file.
-type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize, PathBuf)>;
+type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize, PathBuf, bool)>;
 
 fn root_lock_registry() -> &'static Mutex<RootLockRegistry> {
     static REGISTRY: OnceLock<Mutex<RootLockRegistry>> = OnceLock::new();
@@ -216,7 +216,7 @@ impl Drop for RootLockGuard {
             // been replaced by a fresh lock on the new root's `.lock`
             // while stale guards of the old generation are still alive.
             let last = match registry.get_mut(&self.key) {
-                Some((entry_state, count, _owner)) if Arc::ptr_eq(entry_state, &state) => {
+                Some((entry_state, count, _owner, _server)) if Arc::ptr_eq(entry_state, &state) => {
                     *count = count.saturating_sub(1);
                     *count == 0
                 }
@@ -240,7 +240,7 @@ impl Drop for RootLockGuard {
                 // removed by a guard that does not own it).
                 let ours = matches!(
                     registry.get(&self.key),
-                    Some((entry_state, _, _)) if Arc::ptr_eq(entry_state, &state)
+                    Some((entry_state, _, _, _)) if Arc::ptr_eq(entry_state, &state)
                 );
                 if ours {
                     registry.remove(&self.key);
@@ -284,7 +284,11 @@ fn check_registry_strict_overlap(candidate: &Path, display: &Path) -> Result<()>
         let registry = crate::lock(root_lock_registry());
         registry
             .iter()
-            .filter(|(_, (state, count, _))| *count > 0 && state.file_is_open())
+            // Only writer-server entries count as live roots here:
+            // an offline-tool lock (`lock_data_dir`, e.g. a backup
+            // of a parent directory) held in this process must not
+            // refuse a server nested below it (#514 round 2, B3).
+            .filter(|(_, (state, count, _, server))| *server && *count > 0 && state.file_is_open())
             .map(|(k, _)| k.clone())
             .collect()
     };
@@ -301,26 +305,77 @@ fn check_registry_strict_overlap(candidate: &Path, display: &Path) -> Result<()>
     Ok(())
 }
 
-/// Probe `<lock_path>` without creating it: true when another lock
-/// holder (any process, including this one via a different fd)
-/// currently holds it. A stale `.lock` file left by a crashed owner
-/// probes free — flock state dies with the process, so a restart of
-/// the same server is never blocked by its own leftover file.
-fn lock_probe_held(lock_path: &Path) -> bool {
+/// Marker written into `<root>/.lock` by the writer-server open
+/// that took the lock (#514 round 2, B3): identifiably an esuyo
+/// writer server's root. Offline-tool locks (`lock_data_dir`, e.g.
+/// a backup of a parent directory) write no marker, and neither do
+/// foreign applications' `.lock` files — neither refuses a server
+/// nested below them.
+const SERVER_LOCK_MARKER: &str = "esuyo-tsdb-server-root v1";
+
+fn server_lock_marker(canon: &Path) -> String {
+    format!("{SERVER_LOCK_MARKER}\nroot={}\n", canon.display())
+}
+
+fn lock_content_is_server_root(content: &[u8], canon: &Path) -> bool {
+    let Ok(text) = std::str::from_utf8(content) else {
+        return false;
+    };
+    let root_line = format!("root={}", canon.display());
+    text.lines().next() == Some(SERVER_LOCK_MARKER) && text.lines().any(|l| l == root_line)
+}
+
+/// Probe `<lock_path>` without creating it: true only when another
+/// holder currently holds it *and* it identifies as a live esuyo
+/// writer server root for `canon` (held flock + marker naming this
+/// exact root). A stale `.lock` left by a crashed owner probes
+/// free — flock state dies with the process, so a restart of the
+/// same server is never blocked by its own leftover file. A held
+/// foreign/backup `.lock` (no matching marker) never refuses.
+fn lock_holder_is_esuyo_server(lock_path: &Path, canon: &Path) -> bool {
+    use std::io::Read;
     let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
         return false;
     };
-    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    if !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return false;
+    }
+    let Ok(mut probe) = OpenOptions::new().read(true).open(lock_path) else {
+        return false;
+    };
+    let mut content = Vec::new();
+    let _ = probe.by_ref().take(4096).read_to_end(&mut content);
+    lock_content_is_server_root(&content, canon)
 }
 
-/// Refuse when any strict ancestor of `canon` is a live root in
-/// another process (#514): this root is nested inside that server's
-/// data/tier tree. Only ancestors that actually carry a `.lock`
-/// file are probed (no files are created in ancestors).
-fn check_no_live_ancestor(canon: &Path, display: &Path) -> Result<()> {
-    for anc in canon.ancestors().skip(1) {
+/// Refuse when any strict ancestor of `canon` is a live esuyo
+/// server root in another process (#514): this root is nested
+/// inside that server's data/tier tree. Both canonical ancestors
+/// and the literal (possibly symlinked) ancestors of `display`
+/// are probed (#514 round 2, B4: a root reached through a symlink
+/// inside a live root). Only ancestors carrying a marker-bearing
+/// held `.lock` refuse; no files are created in ancestors, and
+/// this open's own roots are skipped.
+fn check_no_live_ancestor(canon: &Path, display: &Path, own: &[PathBuf]) -> Result<()> {
+    let mut dirs: Vec<PathBuf> = canon.ancestors().skip(1).map(|p| p.to_path_buf()).collect();
+    for anc in display.ancestors().skip(1) {
+        if !anc.as_os_str().is_empty() {
+            dirs.push(anc.to_path_buf());
+        }
+    }
+    let mut probed: HashSet<PathBuf> = HashSet::new();
+    for anc in dirs {
         let lock_path = anc.join(".lock");
-        if fs::symlink_metadata(&lock_path).is_ok() && lock_probe_held(&lock_path) {
+        if !probed.insert(lock_path.clone()) {
+            continue;
+        }
+        let anc_canon = fs::canonicalize(&anc).unwrap_or_else(|_| anc.clone());
+        if own.contains(&anc_canon) {
+            continue;
+        }
+        if fs::symlink_metadata(&lock_path).is_ok()
+            && lock_holder_is_esuyo_server(&lock_path, &anc_canon)
+        {
             return Err(owner_refusal(format!(
                 "root {} is nested inside the live server root {} \
                  (a data/tier root has one owner); stop the other server or \
@@ -333,22 +388,27 @@ fn check_no_live_ancestor(canon: &Path, display: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse when a live root sits strictly inside `canon` (#514,
-/// cross-process half): some descendant directory carries a held
-/// `.lock`. Bounded walk (depth 6, symlinks not followed) over the
-/// root being opened — the same bound the open-time orphan sweep
-/// already walks. Stale (unlocked) `.lock` files do not refuse.
-fn check_no_live_descendant(canon: &Path, display: &Path) -> Result<()> {
+/// Refuse when a live esuyo server root sits strictly inside
+/// `canon` (#514, cross-process half): some descendant directory
+/// carries a held, marker-bearing `.lock`. The walk follows
+/// symlinked directories (cycle-safe via a visited set of canonical
+/// directories) to depth 32 (#514 round 2, B4/B5), never descends
+/// into this open's own roots, and skips `wal/`. Stale (unlocked)
+/// or foreign `.lock` files do not refuse.
+fn check_no_live_descendant(canon: &Path, display: &Path, own: &[PathBuf]) -> Result<()> {
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    visited.insert(canon.to_path_buf());
     let mut stack: Vec<(PathBuf, usize)> = vec![(canon.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
+        let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             let path = entry.path();
-            if ft.is_file() && entry.file_name() == ".lock" && dir != canon {
-                if lock_probe_held(&path) {
+            if ft.is_file() && entry.file_name() == ".lock" && dir_canon != *canon {
+                if !own.contains(&dir_canon) && lock_holder_is_esuyo_server(&path, &dir_canon) {
                     return Err(owner_refusal(format!(
                         "root {} contains the live server root {} \
                          ({} is held by another live server; a data/tier root \
@@ -358,9 +418,15 @@ fn check_no_live_descendant(canon: &Path, display: &Path) -> Result<()> {
                         path.display()
                     )));
                 }
-            } else if ft.is_dir() && depth < 6 {
+            } else if (ft.is_dir() || (ft.is_symlink() && path.is_dir())) && depth < 32 {
                 // `wal/` holds segments, never roots; don't descend.
-                if depth == 0 && entry.file_name() == "wal" {
+                if depth == 0 && entry.file_name() == "wal" && ft.is_dir() {
+                    continue;
+                }
+                let Ok(child_canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if own.contains(&child_canon) || !visited.insert(child_canon) {
                     continue;
                 }
                 stack.push((path, depth + 1));
@@ -377,23 +443,27 @@ fn check_no_live_descendant(canon: &Path, display: &Path) -> Result<()> {
 /// `Ok((guard, true))` = another process holds the lock and the
 /// caller is read-only; `Err(ReadOnly)` when `must_exclusive`
 /// (offline converter) cannot take it. The owner's server identity
-/// is its hot-root key (`owner`); a `must_exclusive` acquisition
-/// whose root is already held in this process by a *different*
-/// server is refused instead of shared (#514).
+/// is its hot-root key (`owner`); an acquisition whose key is
+/// already held in this process by a *different* owner is refused
+/// instead of shared, whatever `must_exclusive` says (#514 round
+/// 2, B1). `mark_server` writes the esuyo-server marker into a
+/// freshly taken lock (writer-server opens only; offline tools
+/// pass false).
 fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard, bool)> {
-    acquire_root_lock_owned(root, must_exclusive, &root_lock_key(root))
+    acquire_root_lock_owned(root, must_exclusive, &root_lock_key(root), false)
 }
 
 fn acquire_root_lock_owned(
     root: &Path,
     must_exclusive: bool,
     owner: &Path,
+    mark_server: bool,
 ) -> Result<(RootLockGuard, bool)> {
     let key = root_lock_key(root);
     let lock_path = root.join(".lock");
     let mut registry = crate::lock(root_lock_registry());
     let mut dead_entry = false;
-    if let Some((state, count, entry_owner)) = registry.get_mut(&key) {
+    if let Some((state, count, entry_owner, _server)) = registry.get_mut(&key) {
         // Share only if the registered lock still identifies the
         // file currently at `<root>/.lock`. After a snapshot-install
         // root swap the path names a new tree: the registered state
@@ -409,11 +479,12 @@ fn acquire_root_lock_owned(
         let dead = *count == 0 || !state.file_is_open();
         let aliased = state.id.is_some() && state.id != lock_file_id(&lock_path);
         if !dead && !aliased {
-            // #514: a must-exclusive (tier-root / offline-tool)
-            // acquisition must not share a lock held by a different
-            // server in this process. The hot-root acquire passes
-            // owner == its own key, so this never fires for it.
-            if must_exclusive && entry_owner.as_path() != owner {
+            // #514 round 2 (B1): a key already held by a different
+            // owner refuses whatever `must_exclusive` says — a tier
+            // root of one live server can never become the hot root
+            // (or tier root) of another in this process. Same-owner
+            // re-opens (owner == own hot key) still share.
+            if entry_owner.as_path() != owner {
                 return Err(Error::ReadOnly(format!(
                     "root {} is locked by another live server in this process \
                      (owner root {}); a data/tier root has one owner",
@@ -436,7 +507,7 @@ fn acquire_root_lock_owned(
     if dead_entry {
         registry.remove(&key);
     }
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
@@ -444,12 +515,29 @@ fn acquire_root_lock_owned(
         .open(&lock_path)?;
     match file.try_lock() {
         Ok(()) => {
+            if mark_server {
+                // Identify this lock as a live esuyo writer
+                // server's root for cross-process probes (B3).
+                // Written while the flock is held, before the
+                // caller runs its post-lock probes (B2 ordering);
+                // best-effort — a failed write degrades probes to
+                // "not identifiable", never blocks the lock itself.
+                use std::io::{Seek, SeekFrom, Write};
+                let marker = server_lock_marker(&key);
+                let _ = file.seek(SeekFrom::Start(0));
+                if file.write_all(marker.as_bytes()).is_ok() {
+                    let _ = file.set_len(marker.len() as u64);
+                }
+            }
             let id = lock_file_id(&lock_path);
             let state = Arc::new(RootLockState {
                 file: Mutex::new(Some(file)),
                 id,
             });
-            registry.insert(key.clone(), (Arc::clone(&state), 1, owner.to_path_buf()));
+            registry.insert(
+                key.clone(),
+                (Arc::clone(&state), 1, owner.to_path_buf(), mark_server),
+            );
             Ok((
                 RootLockGuard {
                     key,
@@ -1536,7 +1624,7 @@ impl Database {
         // `Error::ReadOnly`, and reads proceed normally. A second
         // open in the *same* process shares the held lock (see the
         // registry) and stays a writer.
-        let (guard, read_only) = acquire_root_lock(&root, false)?;
+        let (guard, read_only) = acquire_root_lock_owned(&root, false, &hot_key, true)?;
         let hot_fresh = guard.is_fresh();
         let dictionary = if read_only {
             SymbolDictionary::open_read_only(&root)?
@@ -1550,12 +1638,19 @@ impl Database {
         // #514: one owner per tier root. A writer open takes an
         // exclusive `<tier-root>/.lock` per non-hot tier (held for
         // this Database's life, released on drop, untouched by a
-        // snapshot-install hot-root swap) and first refuses a tier
-        // root shared with, nested inside, or wrapping another live
+        // snapshot-install hot-root swap) and refuses a tier root
+        // shared with, nested inside, or wrapping another live
         // server's root — in this process (registry + recorded
         // owner) or in another (ancestor/descendant `.lock` probes).
         // A read-only open takes none of this: it owns nothing,
         // recovers nothing and cleans up nothing.
+        //
+        // #514 round 2 (B2): take ALL own locks FIRST, then run the
+        // probes. Whichever of two simultaneous starters probes
+        // second must see the other's lock+marker — both refusing
+        // is acceptable, both running is not. (Probing before
+        // locking let the nested-tier starter pass before the
+        // enclosing server's `.lock` existed, and vice versa.)
         let mut tier_lock_guards: Vec<RootLockGuard> = Vec::new();
         if !read_only {
             let mut tier_roots: Vec<(String, PathBuf, PathBuf)> = tiers
@@ -1568,21 +1663,11 @@ impl Database {
                 })
                 .collect();
             tier_roots.sort_by(|a, b| a.2.cmp(&b.2));
-            let mut own_roots: Vec<(PathBuf, PathBuf)> = vec![(root.clone(), hot_key.clone())];
-            for (_name, r, canon) in &tier_roots {
-                own_roots.push((r.clone(), canon.clone()));
-            }
-            for (orig, canon) in &own_roots {
-                check_registry_strict_overlap(canon, orig)?;
-                check_no_live_ancestor(canon, orig)?;
-            }
-            for (orig, canon) in &own_roots {
-                check_no_live_descendant(canon, orig)?;
-            }
-            for (name, r, canon) in &tier_roots {
-                check_registry_strict_overlap(canon, r)?;
-                let (g, tier_read_only) =
-                    acquire_root_lock_owned(r, true, &hot_key).map_err(|e| match e {
+            // 1) Own locks first (hot lock already taken above;
+            //    TierRegistry::load has created any tier dirs).
+            for (name, r, _canon) in &tier_roots {
+                let (g, tier_read_only) = acquire_root_lock_owned(r, true, &hot_key, true)
+                    .map_err(|e| match e {
                         Error::ReadOnly(inner) => owner_refusal(format!(
                             "tier {name:?} root {} is locked by another live \
                              server ({}); a tier root has one owner — stop the \
@@ -1593,8 +1678,20 @@ impl Database {
                         other => other,
                     })?;
                 debug_assert!(!tier_read_only, "must_exclusive never degrades");
-                let _ = canon;
                 tier_lock_guards.push(g);
+            }
+            // 2) Then the overlap probes against live servers.
+            let mut own_roots: Vec<(PathBuf, PathBuf)> = vec![(root.clone(), hot_key.clone())];
+            for (_name, r, canon) in &tier_roots {
+                own_roots.push((r.clone(), canon.clone()));
+            }
+            let own_keys: Vec<PathBuf> = own_roots.iter().map(|(_, c)| c.clone()).collect();
+            for (orig, canon) in &own_roots {
+                check_registry_strict_overlap(canon, orig)?;
+                check_no_live_ancestor(canon, orig, &own_keys)?;
+            }
+            for (orig, canon) in &own_roots {
+                check_no_live_descendant(canon, orig, &own_keys)?;
             }
         }
         let db = Database {
@@ -1859,7 +1956,8 @@ impl Database {
                 Some(RootLockGuard::read_only(root_lock_key(&self.root)));
             return Ok(());
         }
-        let (guard, read_only) = acquire_root_lock(&self.root, false)?;
+        let root_key = root_lock_key(&self.root);
+        let (guard, read_only) = acquire_root_lock_owned(&self.root, false, &root_key, true)?;
         self.read_only.store(read_only, Ordering::SeqCst);
         *crate::lock(&self.lock_guard) = Some(guard);
         Ok(())
