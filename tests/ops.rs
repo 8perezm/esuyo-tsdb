@@ -81,6 +81,36 @@ fn http_get_std(port: u16, path: &str) -> Option<(u16, String)> {
     Some((status, body))
 }
 
+/// Port a spawned server/gateway child actually bound, parsed from
+/// its stderr log after `needle`. Binary tests pass port 0 so the
+/// kernel assigns the port: the old `free_port()` probe released
+/// its listener before the child bound, so any parallel test or
+/// process could take the port in the gap — widened under load,
+/// when the child's exec-to-bind window stretches — and the child
+/// then exited on a bind error while `wait_http` reported only
+/// "metrics port never answered" (#30). Poll the log (bounded
+/// hang guard) and fail with the log tail if the line never
+/// appears.
+fn wait_listening_port(log: &Path, needle: &str, timeout: Duration) -> u16 {
+    fn port_after(text: &str, needle: &str) -> Option<u16> {
+        let hay = text.get(text.find(needle)? + needle.len()..)?;
+        let digits: String = hay.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let text = fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = port_after(&text, needle) {
+            return port;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child never logged {needle:?}; log={text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn wait_http(port: u16, path: &str, timeout: Duration) -> (u16, String) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -679,22 +709,35 @@ fn spawn_server_bin(args: &[String], stderr_path: &Path) -> ChildGuard {
 async fn server_binary_metrics_flag_and_offline_backup_cli() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
-    let pg_port = free_port();
-    let mport = free_port();
+    // Port 0: the kernel assigns; read the bound ports back from
+    // the child's log (see wait_listening_port, #30).
     let log = tmp.path().join("server.log");
     let mut child = spawn_server_bin(
         &[
             "--data-dir".into(),
             data.to_string_lossy().into_owned(),
             "--listen".into(),
-            format!("127.0.0.1:{pg_port}"),
+            "127.0.0.1:0".into(),
             "--auth".into(),
             "trust".into(),
             "--metrics-listen".into(),
-            format!("127.0.0.1:{mport}"),
+            "127.0.0.1:0".into(),
         ],
         &log,
     );
+    let mport = wait_listening_port(
+        &log,
+        "metrics listening on 127.0.0.1:",
+        Duration::from_secs(30),
+    );
+    // The pg line follows the metrics line and both contain
+    // "listening on"; the versioned prefix matches only the pg
+    // line ("esuyo-server metrics listening on ..." does not).
+    let pg_needle = format!(
+        "esuyo-server {} listening on 127.0.0.1:",
+        esuyo_tsdb::VERSION
+    );
+    let pg_port = wait_listening_port(&log, &pg_needle, Duration::from_secs(30));
 
     let (status, body) = wait_http(mport, "/health", Duration::from_secs(10));
     assert_eq!(
@@ -853,16 +896,18 @@ fn server_binary_refuses_non_loopback_metrics_without_opt_in() {
 async fn gateway_binary_metrics_readiness_without_leader() {
     let tmp = tempfile::tempdir().unwrap();
     let log = tmp.path().join("gateway.log");
+    // pg_port/dummy_repl are dial-only targets nothing should
+    // answer on (readiness must stay 503), so a probed free port is
+    // right there. The child's own binds use port 0 (kernel-assigned,
+    // read back from its log — see wait_listening_port, #30).
     let pg_port = free_port();
     let dummy_repl = free_port();
-    let mport = free_port();
-    let gw_port = free_port();
     let stderr = fs::File::create(&log).unwrap();
     let mut child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_esuyo-gateway"))
             .args([
                 "--listen",
-                &format!("127.0.0.1:{gw_port}"),
+                "127.0.0.1:0",
                 "--node",
                 &format!("127.0.0.1:{pg_port}@127.0.0.1:{dummy_repl}"),
                 "--auth",
@@ -870,13 +915,18 @@ async fn gateway_binary_metrics_readiness_without_leader() {
                 "--backend-auth",
                 "trust",
                 "--metrics-listen",
-                &format!("127.0.0.1:{mport}"),
+                "127.0.0.1:0",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr))
             .spawn()
             .expect("spawn esuyo-gateway"),
+    );
+    let mport = wait_listening_port(
+        &log,
+        "metrics listening on 127.0.0.1:",
+        Duration::from_secs(30),
     );
 
     // No node answers its repl status poll: process healthy, not ready.
@@ -1001,22 +1051,33 @@ fn running_server_lock_blocks_backup_and_restore() {
     let backup_tree = tree_map(&backup.join("data"));
 
     // Start a real server process holding the data-dir lock.
-    let pg_port = free_port();
-    let mport = free_port();
+    // Port 0 + read-back (see wait_listening_port, #30); the pg
+    // port is parsed for completeness even though this test only
+    // dials the metrics port and the admin CLI.
     let log = tmp.path().join("server.log");
     let mut child = spawn_server_bin(
         &[
             "--data-dir".into(),
             data.to_string_lossy().into_owned(),
             "--listen".into(),
-            format!("127.0.0.1:{pg_port}"),
+            "127.0.0.1:0".into(),
             "--auth".into(),
             "trust".into(),
             "--metrics-listen".into(),
-            format!("127.0.0.1:{mport}"),
+            "127.0.0.1:0".into(),
         ],
         &log,
     );
+    let mport = wait_listening_port(
+        &log,
+        "metrics listening on 127.0.0.1:",
+        Duration::from_secs(30),
+    );
+    let pg_needle = format!(
+        "esuyo-server {} listening on 127.0.0.1:",
+        esuyo_tsdb::VERSION
+    );
+    let _pg_port = wait_listening_port(&log, &pg_needle, Duration::from_secs(30));
     let (status, body) = wait_http(mport, "/health", Duration::from_secs(10));
     assert_eq!(
         status,
