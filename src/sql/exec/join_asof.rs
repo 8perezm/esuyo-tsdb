@@ -969,14 +969,127 @@ fn try_asof_direct(
             }
         }
     }
-    /// Unsealed tail rows after a parted body (`body_rows..rows`):
-    /// searched linearly per left row (sym + ts), merged with the
-    /// body-slice candidate by (ts, storage position) — the same
-    /// winner the materialised path's (time, storage-order) sort
-    /// would pick. `syms` is the tail segment of the key column.
+    /// Unsealed tail rows after a parted body (`body_rows..rows`), or
+    /// a whole never-sealed partition treated as one tail. The tail
+    /// candidate merges with the body-slice candidate by (ts,
+    /// storage position) — the same winner the materialised path's
+    /// (time, storage-order) sort would pick.
+    ///
+    /// Round 2 (review NO-GO): the tail used to be scanned linearly
+    /// once per left row — O(left x tail), and the scan ran even for
+    /// partitions newer than the left row. With a post-join
+    /// predicate declining the left trim, 62k left rows x 2,000-row
+    /// tails/day measured +392.8% vs main. When the estimated
+    /// linear work exceeds building a per-symbol index (positions
+    /// sorted by (sym, ts, position)), lookup is a binary search;
+    /// small left/tail products keep the linear scan. The builder's
+    /// cost comparison bounds the linear case by ~the cost of
+    /// sorting the tail once, which the materialised fallback pays
+    /// over the whole right side anyway.
     struct TailScan {
         range: std::ops::Range<usize>,
-        syms: Vec<u32>,
+        kind: TailKind,
+    }
+    enum TailKind {
+        Linear(Vec<u32>),
+        Indexed {
+            sorted: Vec<usize>,
+            segments: Vec<(u32, std::ops::Range<usize>)>,
+        },
+    }
+    fn build_tail_scan(
+        range: std::ops::Range<usize>,
+        syms: &[u32],
+        ts: &[i64],
+        left_len: usize,
+    ) -> TailScan {
+        let tail_len = range.len() as u64;
+        let log = if tail_len > 1 {
+            tail_len.ilog2() as u64 + 1
+        } else {
+            1
+        };
+        let linear_cost = (left_len as u64).saturating_mul(tail_len);
+        let index_cost = tail_len
+            .saturating_mul(log)
+            .saturating_mul(3)
+            .saturating_add((left_len as u64).saturating_mul(log));
+        if tail_len >= 32 && index_cost < linear_cost {
+            let mut sorted: Vec<usize> = range.clone().collect();
+            let sym_at = |pos: usize| syms[pos - range.start];
+            let ts_at = |pos: usize| ts.get(pos).copied().unwrap_or(i64::MIN);
+            sorted.sort_by_key(|&a| (sym_at(a), ts_at(a), a));
+            let mut segments: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+            for (i, &pos) in sorted.iter().enumerate() {
+                let s = sym_at(pos);
+                match segments.last_mut() {
+                    Some((ls, lr)) if *ls == s => lr.end = i + 1,
+                    _ => segments.push((s, i..i + 1)),
+                }
+            }
+            TailScan {
+                range,
+                kind: TailKind::Indexed { sorted, segments },
+            }
+        } else {
+            TailScan {
+                range,
+                kind: TailKind::Linear(syms.to_vec()),
+            }
+        }
+    }
+    fn tail_candidate(
+        tail: &TailScan,
+        ts: &[i64],
+        sym: u32,
+        lt: i64,
+        strict: bool,
+    ) -> (Option<(i64, usize)>, u64) {
+        match &tail.kind {
+            TailKind::Linear(syms) => {
+                let mut best: Option<(i64, usize)> = None;
+                for pos in tail.range.clone() {
+                    if syms[pos - tail.range.start] != sym {
+                        continue;
+                    }
+                    let t = ts.get(pos).copied().unwrap_or(i64::MIN);
+                    if t == i64::MIN {
+                        continue;
+                    }
+                    let in_bound = if strict { t < lt } else { t <= lt };
+                    if in_bound && best.is_none_or(|(bt, bp)| (t, pos) > (bt, bp)) {
+                        best = Some((t, pos));
+                    }
+                }
+                (best, tail.range.len() as u64)
+            }
+            TailKind::Indexed { sorted, segments } => {
+                let seg_idx = segments.partition_point(|(s, _)| *s < sym);
+                let Some((_, seg)) = segments.get(seg_idx).filter(|(s, _)| *s == sym) else {
+                    return (None, 1);
+                };
+                let slice = &sorted[seg.clone()];
+                let ub = slice.partition_point(|&pos| {
+                    let t = ts.get(pos).copied().unwrap_or(i64::MIN);
+                    if strict {
+                        t < lt
+                    } else {
+                        t <= lt
+                    }
+                });
+                let examined = u64::from((slice.len() as u64).ilog2()) + 2;
+                if ub == 0 {
+                    return (None, examined);
+                }
+                let pos = slice[ub - 1];
+                let t = ts.get(pos).copied().unwrap_or(i64::MIN);
+                if t == i64::MIN {
+                    (None, examined)
+                } else {
+                    (Some((t, pos)), examined)
+                }
+            }
+        }
     }
     struct DirectPart {
         ts: TsData,
@@ -1009,7 +1122,7 @@ fn try_asof_direct(
             let rows = ts.len();
             let sorted_whole = handle.mem_sorted_flag(*date);
             // Parted route: sealed by the key column; a tail after
-            // the body is scanned linearly (see `TailScan`).
+            // the body is searched via `TailScan`.
             let pi: Option<Arc<crate::attributes::PartedIndex>> =
                 if !sorted_whole && key_right_idx.is_some() {
                     match (handle.cluster_col_idx(), handle.parted_index_for(*date)) {
@@ -1029,10 +1142,12 @@ fn try_asof_direct(
                     Some(super::super::catalog::MemColumn::Symbol(symbols))
                         if symbols.len() >= rows =>
                     {
-                        Some(TailScan {
-                            range: pi.body_rows()..rows,
-                            syms: symbols[pi.body_rows()..rows].to_vec(),
-                        })
+                        Some(build_tail_scan(
+                            pi.body_rows()..rows,
+                            &symbols[pi.body_rows()..rows],
+                            &ts,
+                            left_rel.len,
+                        ))
                     }
                     _ => None,
                 },
@@ -1083,17 +1198,21 @@ fn try_asof_direct(
             }
             let part = snap.partition.as_ref();
             let sorted_whole = matches!(part.sorted_attr(&time_col_name), Ok(true));
-            let ts_full = match part.timestamp_column(&time_col_name) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
             let rows = match part.row_count() {
                 Ok(n) => n,
                 Err(e) => return Some(Err(e)),
             };
+            // Empty partitions (epoch) carry no candidates; skip
+            // them before any per-partition reads. (Round 2: they
+            // previously entered as empty tails, which kept the
+            // loop alive into the first real partition on shapes
+            // that then declined to materialising.)
+            if rows == 0 {
+                continue;
+            }
             // Parted route: sealed `.parted` body for the key column
             // (slices ts-ascending); rows after the body form the
-            // linearly scanned tail (see `TailScan`).
+            // tail (see `TailScan`).
             let pi: Option<Arc<crate::attributes::PartedIndex>> = if !sorted_whole {
                 match key_col_name.as_ref() {
                     Some(col) => match part.parted_index(col) {
@@ -1106,12 +1225,35 @@ fn try_asof_direct(
             } else {
                 None
             };
+            // Early decline (round 2): a partition with neither a
+            // parted body nor never-sealed eligibility declines the
+            // whole direct path HERE, before the ts read and any
+            // tail symbol reads — the same point (and roughly the
+            // same cost) as main's `pi.is_none()` decline. On
+            // unsealed+postwhere shapes this avoids the first real
+            // partition's setup+index lookups on every query that
+            // then falls back to materialising (+3.9% was measured
+            // without it vs main).
+            if !sorted_whole
+                && pi.is_none()
+                && !(key_right_idx.is_some()
+                    && handle.cluster_col_idx() == key_right_idx
+                    && (left_rel.len as u64).saturating_mul(rows as u64) <= 5_000_000)
+            {
+                return None;
+            }
+            let ts_full = match part.timestamp_column(&time_col_name) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let tail: Option<TailScan> = match (&pi, key_col_name.as_ref()) {
                 (Some(pi), Some(col)) if pi.body_rows() < rows => match part.symbol_column(col) {
-                    Ok(syms) if syms.len() >= rows => Some(TailScan {
-                        range: pi.body_rows()..rows,
-                        syms: syms[pi.body_rows()..rows].to_vec(),
-                    }),
+                    Ok(syms) if syms.len() >= rows => Some(build_tail_scan(
+                        pi.body_rows()..rows,
+                        &syms[pi.body_rows()..rows],
+                        ts_full,
+                        left_rel.len,
+                    )),
                     Ok(_) => None,
                     Err(e) => return Some(Err(e)),
                 },
@@ -1126,10 +1268,12 @@ fn try_asof_direct(
                         && (left_rel.len as u64).saturating_mul(rows as u64) <= 5_000_000 =>
                 {
                     match part.symbol_column(col) {
-                        Ok(syms) if syms.len() >= rows => Some(TailScan {
-                            range: 0..rows,
-                            syms: syms[..rows].to_vec(),
-                        }),
+                        Ok(syms) if syms.len() >= rows => Some(build_tail_scan(
+                            0..rows,
+                            &syms[..rows],
+                            ts_full,
+                            left_rel.len,
+                        )),
                         Ok(_) => None,
                         Err(e) => return Some(Err(e)),
                     }
@@ -1437,18 +1581,16 @@ fn try_asof_direct(
                                 })
                                 .filter(|(t, _)| *t != i64::MIN);
                             if let (Some(sym), Some(tail)) = (left_sym, &part.tail) {
-                                examined += tail.range.len() as u64;
-                                for pos in tail.range.clone() {
-                                    if tail.syms[pos - tail.range.start] != sym {
-                                        continue;
-                                    }
-                                    let t =
-                                        part.ts.as_slice().get(pos).copied().unwrap_or(i64::MIN);
-                                    if t == i64::MIN {
-                                        continue;
-                                    }
-                                    let in_bound = if effective_strict { t < lt } else { t <= lt };
-                                    if in_bound && best.is_none_or(|(bt, bp)| (t, pos) > (bt, bp)) {
+                                let (tail_cand, ex) = tail_candidate(
+                                    tail,
+                                    part.ts.as_slice(),
+                                    sym,
+                                    lt,
+                                    effective_strict,
+                                );
+                                examined += ex;
+                                if let Some((t, pos)) = tail_cand {
+                                    if best.is_none_or(|(bt, bp)| (t, pos) > (bt, bp)) {
                                         best = Some((t, pos));
                                     }
                                 }

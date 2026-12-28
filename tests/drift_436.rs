@@ -430,3 +430,119 @@ fn sampleby_desc_and_having_still_exact() {
     );
     assert_eq!(got_h, slice(&full_h, 0, 50));
 }
+
+#[test]
+fn asof_tail_big_postwhere_examined_bounded() {
+    // Review NO-GO shape (round 2): sealed bodies PLUS large late
+    // tails on the right side, with a post-join predicate. The
+    // predicate declines the left top-k trim, so every left row
+    // reaches the direct path; previously each left row linearly
+    // scanned the whole tail of every visited partition (including
+    // partitions newer than the left row, where no tail row can be
+    // in bound), giving `asof_right_rows_examined` ~1e8+ here
+    // (reviewer measured 1,302,586,510 vs main's 929,990 at
+    // 62k left x 2,000 tail rows/day, +392.8% wall time). The tail
+    // must be indexed (per-symbol sorted positions) or otherwise
+    // bounded so examined work stays near left x partitions x log.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open(dir.path()).expect("open disk engine");
+    ok(
+        &engine,
+        "CREATE TABLE trades (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE, qty LONG) CLUSTER BY (sym)",
+    );
+    ok(
+        &engine,
+        "CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+    );
+    const TDAYS: usize = 10;
+    const TPER_DAY: usize = 2000;
+    let mut seq: i64 = 0;
+    for day in 0..TDAYS {
+        let base = BASE_NS + (day as i64) * 86_400 * NS_PER_SEC;
+        for _chunk in (0..TPER_DAY).step_by(500) {
+            let mut sql = String::from("INSERT INTO trades (id, ts, sym, px, qty) VALUES ");
+            for j in 0..500 {
+                seq += 1;
+                if j > 0 {
+                    sql.push_str(", ");
+                }
+                let secs = (seq * 37) % 86_400;
+                sql.push_str(&format!(
+                    "({seq}, '{}', '{}', {}, 1)",
+                    fmt_ts(base + secs * NS_PER_SEC),
+                    SYMS[(seq as usize) % SYMS.len()],
+                    100.0 + (seq % 997) as f64
+                ));
+            }
+            ok(&engine, &sql);
+        }
+        let mut sql = String::from("INSERT INTO quotes (ts, sym, px) VALUES ");
+        for i in 0..100usize {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            let secs = ((i * 7919 + day * 104_729) % 86_400) as i64;
+            sql.push_str(&format!(
+                "('{}', '{}', {})",
+                fmt_ts(base + secs * NS_PER_SEC),
+                SYMS[i % SYMS.len()],
+                50.0 + i as f64
+            ));
+        }
+        ok(&engine, &sql);
+        let d = fmt_ts(base);
+        let date = &d[..10];
+        ok(&engine, &format!("SEAL TABLE trades FOR DATE '{date}'"));
+        ok(&engine, &format!("SEAL TABLE quotes FOR DATE '{date}'"));
+    }
+    // Late tails after sealing: 100 trades/day, 1000 quotes/day.
+    for day in 0..TDAYS {
+        let base = BASE_NS + (day as i64) * 86_400 * NS_PER_SEC;
+        let mut sql = String::from("INSERT INTO trades (id, ts, sym, px, qty) VALUES ");
+        for j in 0..100i64 {
+            if j > 0 {
+                sql.push_str(", ");
+            }
+            let secs = (j * 104_729 + 12345) % 86_400;
+            sql.push_str(&format!(
+                "({}, '{}', '{}', 999.0, 1)",
+                10_000_000 + (day as i64) * 100_000 + j,
+                fmt_ts(base + secs * NS_PER_SEC),
+                SYMS[(j as usize) % SYMS.len()]
+            ));
+        }
+        ok(&engine, &sql);
+        let mut sql = String::from("INSERT INTO quotes (ts, sym, px) VALUES ");
+        for j in 0..1000i64 {
+            if j > 0 {
+                sql.push_str(", ");
+            }
+            let secs = (j * 7919 + (day as i64) * 104_729) % 86_400;
+            sql.push_str(&format!(
+                "('{}', '{}', {})",
+                fmt_ts(base + secs * NS_PER_SEC),
+                SYMS[(j as usize) % SYMS.len()],
+                2000.0 + j as f64
+            ));
+        }
+        ok(&engine, &sql);
+    }
+
+    let full = rows(
+        &engine,
+        &format!("{ASOF_Q} WHERE q.px > 140.0 ORDER BY t.ts, t.sym"),
+    );
+    // Nearly every left row matches (dense quotes); a few earliest
+    // rows have no in-bound quote with px > 140 yet.
+    assert!(full.len() > (TDAYS * (TPER_DAY + 100)) - 100);
+    let (got, stats) = rows_with_stats(
+        &engine,
+        &format!("{ASOF_Q} WHERE q.px > 140.0 ORDER BY t.ts, t.sym LIMIT 20"),
+    );
+    assert_eq!(got, slice(&full, 0, 20), "LIMIT 20 must equal full[..20]");
+    assert!(
+        stats.asof_right_rows_examined < 5_000_000,
+        "ASOF examined {} right rows (linear tail scan per left row; indexed tail should be ~left x partitions x log)",
+        stats.asof_right_rows_examined
+    );
+}
