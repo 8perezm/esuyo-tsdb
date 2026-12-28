@@ -110,6 +110,8 @@ pub mod vacuum;
 pub use vacuum::set_vacuum_fault;
 
 pub use attributes::{binary_search_range, check_sorted, is_sorted, GroupIndex};
+#[cfg(any(test, feature = "fault-inject"))]
+pub use database::{arm_dir_lock_unsupported_for, disarm_dir_lock_unsupported_for};
 pub use database::{Database, RootLockGuard};
 pub use decimal::Decimal;
 #[cfg(any(test, feature = "fault-inject"))]

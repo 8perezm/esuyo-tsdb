@@ -473,7 +473,11 @@ pub fn live_table_partition_dirs_on_disk(hot_root: &Path, table: &str) -> Vec<(D
 /// partition onto the hot root, so placement/config files are
 /// meaningless — and stale — there).
 pub fn is_tier_state_rel(rel: &str) -> bool {
-    rel == TIERS_FILE
+    // #514: the per-root owner lock file (`<root>/.lock`, also the
+    // hot root's) is node-local live state, never backup input.
+    rel == ".lock"
+        || rel.split(['/', '\\']).any(|c| c == ".lock")
+        || rel == TIERS_FILE
         || rel == LOCATIONS_FILE
         || rel == POLICY_FILE
         || rel.starts_with(".tier-move-")

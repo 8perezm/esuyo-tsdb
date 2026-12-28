@@ -1345,7 +1345,11 @@ mod copy_tail {
     fn snapshot_install_carries_live_overlay() {
         use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
 
+        // Leader and replica roots are SIBLING tempdirs: a replica
+        // root inside the leader's live root is refused by the
+        // directory intention locks (#514 round 4).
         let dir = tempfile::tempdir().expect("tempdir");
+        let rdir = tempfile::tempdir().expect("replica tempdir");
         let (leader, lstate) = repl_engine(dir.path(), Role::Leader, "leader-snap");
         ok(
             &leader,
@@ -1370,8 +1374,7 @@ mod copy_tail {
         let snap_dir = dir.path().join("snap");
         let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("create snapshot");
 
-        let rdir = dir.path().join("replica");
-        let (replica, rstate) = repl_engine(&rdir, Role::Replica, "replica-snap");
+        let (replica, rstate) = repl_engine(rdir.path(), Role::Replica, "replica-snap");
         install_snapshot(&replica, &rstate, &snap_dir, &manifest, false).expect("install snapshot");
         assert_eq!(
             text_of(&replica, "SELECT sym, px FROM trades ORDER BY px"),
@@ -1393,7 +1396,7 @@ mod copy_tail {
         // Restart the replica from the installed tree.
         drop(replica);
         drop(rstate);
-        let (replica2, _rstate2) = repl_engine(&rdir, Role::Replica, "replica-snap");
+        let (replica2, _rstate2) = repl_engine(rdir.path(), Role::Replica, "replica-snap");
         assert_eq!(
             text_of(
                 &replica2,
