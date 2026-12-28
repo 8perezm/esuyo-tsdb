@@ -435,7 +435,10 @@ impl Engine {
         // Orphan `.checksums` staging sweep (STEP 4): the root lock
         // is held here (Database::open took it) and a read-only open
         // shares another process's lock, so only sweep as the writer.
-        if !db.is_read_only() {
+        // #515: a same-process second open sharing the first open's
+        // lock (`root_lock_fresh() == false`) must not sweep under
+        // the live first writer either.
+        if !db.is_read_only() && db.root_lock_fresh() {
             crate::partition::sweep_orphan_checksums_temps(&root_buf);
         }
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));

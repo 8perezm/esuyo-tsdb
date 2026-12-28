@@ -274,6 +274,7 @@ pub(crate) use self::recover::recover_deleted_pointers;
 pub use self::recover::recover_partition_dir;
 pub(crate) use self::recover::recover_partition_dir_deferred_cleanup;
 pub(crate) use self::recover::recover_partition_dir_for_boot;
+pub(crate) use self::recover::recover_partition_dir_with_sweep;
 pub(crate) use self::recover::recover_update_journals;
 pub(crate) use self::recover::recover_updated_pointers;
 pub use self::recover::verify_data_dir;

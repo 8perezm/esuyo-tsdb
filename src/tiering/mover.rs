@@ -221,15 +221,41 @@ impl TierRegistry {
 
     /// Recover interrupted moves at open (writer mode only — at open
     /// no reader pins exist yet, so roll-forward may delete at once).
-    pub fn recover_moves(self: &Arc<Self>) -> Result<()> {
+    ///
+    /// #515: `hot_fresh` / `fresh_roots` (canonical keys) say which
+    /// roots this open took its owner lock fresh. Journal
+    /// roll-forward and the `.tmp-tier` sweep run only for a fresh
+    /// hot root (and journal work only when every tier root is also
+    /// fresh); the `.tier-staging` orphan sweep runs per fresh
+    /// root. A same-process second open sharing a live writer's
+    /// lock therefore cleans up nothing under that writer; the
+    /// leftovers are settled by the next fresh open.
+    pub fn recover_moves(self: &Arc<Self>, hot_fresh: bool, fresh_roots: &[PathBuf]) -> Result<()> {
+        let root_fresh = |root: &Path| -> bool {
+            if root == self.hot_root.as_path()
+                || canonical_or_absolute(root) == canonical_or_absolute(&self.hot_root)
+            {
+                return hot_fresh;
+            }
+            let canon = canonical_or_absolute(root);
+            fresh_roots.contains(&canon)
+        };
+        let all_fresh = hot_fresh
+            && self
+                .tiers()
+                .iter()
+                .filter(|(n, _)| n != HOT_TIER)
+                .all(|(_, r)| root_fresh(r));
         let mut entries: Vec<(PathBuf, JournalFields)> = Vec::new();
-        if let Ok(rd) = fs::read_dir(&self.hot_root) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".tier-move-") && name.ends_with(".journal") {
-                    let path = entry.path();
-                    let fields = parse_journal_file(&path)?;
-                    entries.push((path, fields));
+        if all_fresh {
+            if let Ok(rd) = fs::read_dir(&self.hot_root) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with(".tier-move-") && name.ends_with(".journal") {
+                        let path = entry.path();
+                        let fields = parse_journal_file(&path)?;
+                        entries.push((path, fields));
+                    }
                 }
             }
         }
@@ -244,13 +270,15 @@ impl TierRegistry {
         // when a hard kill lands between the temp write and rename. They
         // are never live state; sweep them so the tier root stays clean
         // and the harness's stray-state invariant holds after every crash
-        // point.
+        // point. #515: only under a fresh hot-root guard.
         let mut removed_tmp = false;
-        if let Ok(rd) = fs::read_dir(&self.hot_root) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".tmp-tier") && fs::remove_file(entry.path()).is_ok() {
-                    removed_tmp = true;
+        if hot_fresh {
+            if let Ok(rd) = fs::read_dir(&self.hot_root) {
+                for entry in rd.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.ends_with(".tmp-tier") && fs::remove_file(entry.path()).is_ok() {
+                        removed_tmp = true;
+                    }
                 }
             }
         }
@@ -258,8 +286,12 @@ impl TierRegistry {
             crate::partition::sync_dir_best_effort(&self.hot_root);
         }
         // Orphan staging sweep: with no live mover at open, every
-        // remaining staging tree is garbage from a torn move.
+        // remaining staging tree is garbage from a torn move. #515:
+        // per root, only when this open took that root fresh.
         for (_, root) in self.tiers() {
+            if !root_fresh(&root) {
+                continue;
+            }
             let staging_root = root.join(STAGING_DIR);
             if let Ok(rd) = fs::read_dir(&staging_root) {
                 for entry in rd.flatten() {

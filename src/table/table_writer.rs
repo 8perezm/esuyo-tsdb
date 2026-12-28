@@ -238,7 +238,7 @@ impl Table {
         // (`Database::recover_all`, before any builder runs); the
         // append path only needs torn-tail truncation.
         if !self.is_read_only() {
-            let _ = recover_partition_dir_deferred_cleanup(path, &self.schema)?;
+            let _ = recover_partition_dir_deferred_cleanup(path, &self.schema, true)?;
         }
         // Fault-inject pause between recovery and the column-file
         // opens: the exact resolve->open window a generation switch

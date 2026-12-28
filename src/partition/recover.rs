@@ -1018,7 +1018,7 @@ impl RecoveryReport {
 /// drops its writer first). The data-dir writer lock (see
 /// `Database::open`) keeps a second process from racing this.
 pub fn recover_partition_dir(path: &Path, schema: &[ColumnDef]) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, true, None)
+    recover_partition_dir_inner(path, schema, true, None, true)
 }
 
 /// Boot-recovery form (#397 Step 1c): the ONLY caller allowed to
@@ -1032,8 +1032,15 @@ pub(crate) fn recover_partition_dir_for_boot(
     schema: &[ColumnDef],
     cleanup_gens: bool,
     replay_floor: u64,
+    sweep_cow_temps: bool,
 ) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, cleanup_gens, Some(replay_floor))
+    recover_partition_dir_inner(
+        path,
+        schema,
+        cleanup_gens,
+        Some(replay_floor),
+        sweep_cow_temps,
+    )
 }
 
 /// Like [`recover_partition_dir`] but defers superseded-generation
@@ -1045,8 +1052,20 @@ pub(crate) fn recover_partition_dir_for_boot(
 pub(crate) fn recover_partition_dir_deferred_cleanup(
     path: &Path,
     schema: &[ColumnDef],
+    sweep_cow_temps: bool,
 ) -> Result<RecoveryReport> {
-    recover_partition_dir_inner(path, schema, false, None)
+    recover_partition_dir_inner(path, schema, false, None, sweep_cow_temps)
+}
+
+/// [`recover_partition_dir`] with the truncate-cow sweep gated
+/// (#515: a same-process second open sharing a live writer's lock
+/// must not sweep cow temps the live writer may still publish).
+pub(crate) fn recover_partition_dir_with_sweep(
+    path: &Path,
+    schema: &[ColumnDef],
+    sweep_cow_temps: bool,
+) -> Result<RecoveryReport> {
+    recover_partition_dir_inner(path, schema, true, None, sweep_cow_temps)
 }
 
 fn recover_partition_dir_inner(
@@ -1057,6 +1076,7 @@ fn recover_partition_dir_inner(
     // form applying the manifest boot cut, and only for manifests
     // covering the floor); `None` = runtime legacy recovery.
     replay_floor: Option<u64>,
+    sweep_cow_temps: bool,
 ) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::empty(path.to_path_buf());
     if !path.is_dir() {
@@ -1082,12 +1102,16 @@ fn recover_partition_dir_inner(
     let mut storage = resolve_storage_dir(path);
     // #397 Step 1c: sweep crash leftovers of boot-cut COW temps in the
     // live generation (an interrupted cut never published: the live
-    // file is intact and the redo below re-cuts it).
-    if let Ok(rd) = fs::read_dir(&storage) {
-        for entry in rd.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(is_truncate_cow_name) {
-                let _ = fs::remove_file(entry.path());
+    // file is intact and the redo below re-cuts it). #515: skipped
+    // when the caller is a same-process second open sharing a live
+    // writer's lock — the temp may be that writer's in-flight cut.
+    if sweep_cow_temps {
+        if let Ok(rd) = fs::read_dir(&storage) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(is_truncate_cow_name) {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -1200,7 +1224,13 @@ fn recover_partition_dir_inner(
             // passes cleanup_gens=false.
             let adopted = cleanup_partition_generations(path, Some(schema))?;
             if adopted {
-                return recover_partition_dir_inner(path, schema, false, replay_floor);
+                return recover_partition_dir_inner(
+                    path,
+                    schema,
+                    false,
+                    replay_floor,
+                    sweep_cow_temps,
+                );
             }
         }
         report.row_count = plan.rows_usize();

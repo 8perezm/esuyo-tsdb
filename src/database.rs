@@ -31,8 +31,9 @@ use crate::error::{Error, Result};
 use crate::partition::{
     cleanup_orphan_partition_skeletons, cleanup_partition_generations, cleanup_tx_staging,
     recover_copy_journals_with_roots, recover_delete_journals, recover_deleted_pointers,
-    recover_partition_dir, recover_partition_dir_deferred_cleanup, recover_partition_dir_for_boot,
-    recover_update_journals, recover_updated_pointers, RecoveryReport,
+    recover_partition_dir_deferred_cleanup, recover_partition_dir_for_boot,
+    recover_partition_dir_with_sweep, recover_update_journals, recover_updated_pointers,
+    RecoveryReport,
 };
 use crate::symbol::SymbolDictionary;
 use crate::table::Table;
@@ -97,7 +98,7 @@ impl RootLockState {
 /// the `<root>/.lock` currently at the path (see [`lock_file_id`]);
 /// after a snapshot-install swap the entry is replaced by a fresh
 /// lock on the new root's file.
-type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize)>;
+type RootLockRegistry = HashMap<PathBuf, (Arc<RootLockState>, usize, PathBuf)>;
 
 fn root_lock_registry() -> &'static Mutex<RootLockRegistry> {
     static REGISTRY: OnceLock<Mutex<RootLockRegistry>> = OnceLock::new();
@@ -173,17 +174,33 @@ fn root_lock_key(root: &Path) -> PathBuf {
 pub struct RootLockGuard {
     key: PathBuf,
     state: Option<Arc<RootLockState>>,
+    /// True only for the acquisition that took the OS lock itself
+    /// (not a same-process share of an earlier open's lock, and not
+    /// a read-only guard). #515: open-time cleanup sweeps may run
+    /// only under a fresh guard — a shared second open in the same
+    /// process must not clean up under the first open's live writer.
+    fresh: bool,
 }
 
 impl RootLockGuard {
     /// A guard that holds no lock (read-only open path).
     fn read_only(key: PathBuf) -> Self {
-        RootLockGuard { key, state: None }
+        RootLockGuard {
+            key,
+            state: None,
+            fresh: false,
+        }
     }
 
     /// Whether this guard holds the exclusive writer lock.
     pub fn is_exclusive(&self) -> bool {
         self.state.is_some()
+    }
+
+    /// Whether this acquisition took the OS lock fresh (vs sharing
+    /// a live earlier open's lock in this process).
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.fresh
     }
 }
 
@@ -199,7 +216,7 @@ impl Drop for RootLockGuard {
             // been replaced by a fresh lock on the new root's `.lock`
             // while stale guards of the old generation are still alive.
             let last = match registry.get_mut(&self.key) {
-                Some((entry_state, count)) if Arc::ptr_eq(entry_state, &state) => {
+                Some((entry_state, count, _owner)) if Arc::ptr_eq(entry_state, &state) => {
                     *count = count.saturating_sub(1);
                     *count == 0
                 }
@@ -223,7 +240,7 @@ impl Drop for RootLockGuard {
                 // removed by a guard that does not own it).
                 let ours = matches!(
                     registry.get(&self.key),
-                    Some((entry_state, _)) if Arc::ptr_eq(entry_state, &state)
+                    Some((entry_state, _, _)) if Arc::ptr_eq(entry_state, &state)
                 );
                 if ours {
                     registry.remove(&self.key);
@@ -244,19 +261,139 @@ impl Drop for RootLockGuard {
     }
 }
 
+/// Clear refusal for a root-ownership conflict (#514): the message
+/// always names the contested root and why it cannot be opened.
+fn owner_refusal(msg: String) -> Error {
+    Error::Repl(format!("tiering: {msg}"))
+}
+
+/// Whether two canonical root keys strictly overlap (one inside the
+/// other, either way; equality is not strict overlap).
+fn roots_strictly_overlap(a: &Path, b: &Path) -> bool {
+    a != b && (a.starts_with(b) || b.starts_with(a))
+}
+
+/// Refuse when a live root in this process strictly overlaps
+/// `candidate` (#514, same-process half): a root nested inside or
+/// wrapping another live server's root in the same process. Equal
+/// keys are not refused here — the hot root equal case shares the
+/// writer lock by design, and an equal tier root is judged by its
+/// recorded owner in `acquire_root_lock_owned`.
+fn check_registry_strict_overlap(candidate: &Path, display: &Path) -> Result<()> {
+    let live: Vec<PathBuf> = {
+        let registry = crate::lock(root_lock_registry());
+        registry
+            .iter()
+            .filter(|(_, (state, count, _))| *count > 0 && state.file_is_open())
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+    for other in live {
+        if roots_strictly_overlap(candidate, &other) {
+            return Err(owner_refusal(format!(
+                "root {} overlaps the live server root {} in this process \
+                 (a data/tier root has one owner; roots must be disjoint trees)",
+                display.display(),
+                other.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Probe `<lock_path>` without creating it: true when another lock
+/// holder (any process, including this one via a different fd)
+/// currently holds it. A stale `.lock` file left by a crashed owner
+/// probes free — flock state dies with the process, so a restart of
+/// the same server is never blocked by its own leftover file.
+fn lock_probe_held(lock_path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Refuse when any strict ancestor of `canon` is a live root in
+/// another process (#514): this root is nested inside that server's
+/// data/tier tree. Only ancestors that actually carry a `.lock`
+/// file are probed (no files are created in ancestors).
+fn check_no_live_ancestor(canon: &Path, display: &Path) -> Result<()> {
+    for anc in canon.ancestors().skip(1) {
+        let lock_path = anc.join(".lock");
+        if fs::symlink_metadata(&lock_path).is_ok() && lock_probe_held(&lock_path) {
+            return Err(owner_refusal(format!(
+                "root {} is nested inside the live server root {} \
+                 (a data/tier root has one owner); stop the other server or \
+                 move this root outside it",
+                display.display(),
+                anc.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse when a live root sits strictly inside `canon` (#514,
+/// cross-process half): some descendant directory carries a held
+/// `.lock`. Bounded walk (depth 6, symlinks not followed) over the
+/// root being opened — the same bound the open-time orphan sweep
+/// already walks. Stale (unlocked) `.lock` files do not refuse.
+fn check_no_live_descendant(canon: &Path, display: &Path) -> Result<()> {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canon.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_file() && entry.file_name() == ".lock" && dir != canon {
+                if lock_probe_held(&path) {
+                    return Err(owner_refusal(format!(
+                        "root {} contains the live server root {} \
+                         ({} is held by another live server; a data/tier root \
+                         has one owner)",
+                        display.display(),
+                        dir.display(),
+                        path.display()
+                    )));
+                }
+            } else if ft.is_dir() && depth < 6 {
+                // `wal/` holds segments, never roots; don't descend.
+                if depth == 0 && entry.file_name() == "wal" {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Try to take the exclusive writer lock on `<root>/.lock`.
 ///
 /// Same-process re-opens of an already-locked root share the held
 /// lock (refcount++). `Ok((guard, false))` = writer mode;
 /// `Ok((guard, true))` = another process holds the lock and the
 /// caller is read-only; `Err(ReadOnly)` when `must_exclusive`
-/// (offline converter) cannot take it.
+/// (offline converter) cannot take it. The owner's server identity
+/// is its hot-root key (`owner`); a `must_exclusive` acquisition
+/// whose root is already held in this process by a *different*
+/// server is refused instead of shared (#514).
 fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard, bool)> {
+    acquire_root_lock_owned(root, must_exclusive, &root_lock_key(root))
+}
+
+fn acquire_root_lock_owned(
+    root: &Path,
+    must_exclusive: bool,
+    owner: &Path,
+) -> Result<(RootLockGuard, bool)> {
     let key = root_lock_key(root);
     let lock_path = root.join(".lock");
     let mut registry = crate::lock(root_lock_registry());
     let mut dead_entry = false;
-    if let Some((state, count)) = registry.get_mut(&key) {
+    if let Some((state, count, entry_owner)) = registry.get_mut(&key) {
         // Share only if the registered lock still identifies the
         // file currently at `<root>/.lock`. After a snapshot-install
         // root swap the path names a new tree: the registered state
@@ -272,11 +409,24 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
         let dead = *count == 0 || !state.file_is_open();
         let aliased = state.id.is_some() && state.id != lock_file_id(&lock_path);
         if !dead && !aliased {
+            // #514: a must-exclusive (tier-root / offline-tool)
+            // acquisition must not share a lock held by a different
+            // server in this process. The hot-root acquire passes
+            // owner == its own key, so this never fires for it.
+            if must_exclusive && entry_owner.as_path() != owner {
+                return Err(Error::ReadOnly(format!(
+                    "root {} is locked by another live server in this process \
+                     (owner root {}); a data/tier root has one owner",
+                    root.display(),
+                    entry_owner.display()
+                )));
+            }
             *count += 1;
             return Ok((
                 RootLockGuard {
                     key,
                     state: Some(Arc::clone(state)),
+                    fresh: false,
                 },
                 false,
             ));
@@ -299,11 +449,12 @@ fn acquire_root_lock(root: &Path, must_exclusive: bool) -> Result<(RootLockGuard
                 file: Mutex::new(Some(file)),
                 id,
             });
-            registry.insert(key.clone(), (Arc::clone(&state), 1));
+            registry.insert(key.clone(), (Arc::clone(&state), 1, owner.to_path_buf()));
             Ok((
                 RootLockGuard {
                     key,
                     state: Some(state),
+                    fresh: true,
                 },
                 false,
             ))
@@ -444,6 +595,12 @@ pub struct Database {
     /// snapshot-install root swap). `None` only transiently during
     /// that swap.
     lock_guard: Mutex<Option<RootLockGuard>>,
+    /// #514: one owner lock per non-hot tier root, held for this
+    /// database's life and released on drop. Deliberately NOT
+    /// released by the snapshot-install hot-root swap: tier roots
+    /// are not renamed by an install, so these guards (and their OS
+    /// locks) survive it untouched — no loss, no deadlock.
+    tier_lock_guards: Vec<RootLockGuard>,
 }
 
 /// F-03 startup reconciliation for snapshot-install root swaps.
@@ -1365,6 +1522,12 @@ impl Database {
         // `reconcile_snapshot_root`).
         reconcile_snapshot_root(&root)?;
         create_root_synced(&root)?;
+        // #514 (same-process half): refuse a hot root strictly
+        // nested inside or wrapping a root already live in this
+        // process, before taking any lock. Equality is the existing
+        // same-process share below, not a refusal.
+        let hot_key = root_lock_key(&root);
+        check_registry_strict_overlap(&hot_key, &root)?;
         // Inter-process exclusion FIRST: recovery truncates files on
         // open, so it may only run under the exclusive writer lock
         // (`<root>/.lock`, std `File::try_lock`). If another process
@@ -1374,6 +1537,7 @@ impl Database {
         // open in the *same* process shares the held lock (see the
         // registry) and stays a writer.
         let (guard, read_only) = acquire_root_lock(&root, false)?;
+        let hot_fresh = guard.is_fresh();
         let dictionary = if read_only {
             SymbolDictionary::open_read_only(&root)?
         } else {
@@ -1383,6 +1547,56 @@ impl Database {
         // recorded roots refuse the open in both modes) and before
         // recovery (journal roll-forward settles placements first).
         let tiers = crate::tiering::TierRegistry::load(&root, configured_tiers, !read_only)?;
+        // #514: one owner per tier root. A writer open takes an
+        // exclusive `<tier-root>/.lock` per non-hot tier (held for
+        // this Database's life, released on drop, untouched by a
+        // snapshot-install hot-root swap) and first refuses a tier
+        // root shared with, nested inside, or wrapping another live
+        // server's root — in this process (registry + recorded
+        // owner) or in another (ancestor/descendant `.lock` probes).
+        // A read-only open takes none of this: it owns nothing,
+        // recovers nothing and cleans up nothing.
+        let mut tier_lock_guards: Vec<RootLockGuard> = Vec::new();
+        if !read_only {
+            let mut tier_roots: Vec<(String, PathBuf, PathBuf)> = tiers
+                .tiers()
+                .into_iter()
+                .filter(|(n, _)| n != "hot")
+                .map(|(n, r)| {
+                    let canon = root_lock_key(&r);
+                    (n, r, canon)
+                })
+                .collect();
+            tier_roots.sort_by(|a, b| a.2.cmp(&b.2));
+            let mut own_roots: Vec<(PathBuf, PathBuf)> = vec![(root.clone(), hot_key.clone())];
+            for (_name, r, canon) in &tier_roots {
+                own_roots.push((r.clone(), canon.clone()));
+            }
+            for (orig, canon) in &own_roots {
+                check_registry_strict_overlap(canon, orig)?;
+                check_no_live_ancestor(canon, orig)?;
+            }
+            for (orig, canon) in &own_roots {
+                check_no_live_descendant(canon, orig)?;
+            }
+            for (name, r, canon) in &tier_roots {
+                check_registry_strict_overlap(canon, r)?;
+                let (g, tier_read_only) =
+                    acquire_root_lock_owned(r, true, &hot_key).map_err(|e| match e {
+                        Error::ReadOnly(inner) => owner_refusal(format!(
+                            "tier {name:?} root {} is locked by another live \
+                             server ({}); a tier root has one owner — stop the \
+                             other server first",
+                            r.display(),
+                            inner
+                        )),
+                        other => other,
+                    })?;
+                debug_assert!(!tier_read_only, "must_exclusive never degrades");
+                let _ = canon;
+                tier_lock_guards.push(g);
+            }
+        }
         let db = Database {
             root: root.clone(),
             tiers,
@@ -1393,9 +1607,14 @@ impl Database {
             schema_versions: Mutex::new(None),
             _drop_trash_reaper_guard: DropTrashReaperGuard::new(&root),
             lock_guard: Mutex::new(Some(guard)),
+            tier_lock_guards,
         };
         if !read_only {
-            db.tiers.recover_moves()?;
+            // #515: move recovery (journal roll-forward, `.tmp-tier`
+            // and `.tier-staging` sweeps) runs only for roots whose
+            // guard this open took fresh.
+            let fresh_roots = db.fresh_lock_roots(hot_fresh);
+            db.tiers.recover_moves(hot_fresh, &fresh_roots)?;
             // The manifest boot cut/restore is destructive without
             // a following WAL replay, so it runs here only when
             // the caller guaranteed replay (`allow_boot_cut`:
@@ -1427,6 +1646,44 @@ impl Database {
     /// skipped; writes fail with [`Error::ReadOnly`]).
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::SeqCst)
+    }
+
+    /// Whether the hot-root guard this open holds was taken fresh
+    /// (this open took the OS lock) vs shared from a live earlier
+    /// same-process open (#515 cleanup gate).
+    pub(crate) fn root_lock_fresh(&self) -> bool {
+        crate::lock(&self.lock_guard)
+            .as_ref()
+            .is_some_and(|g| g.is_fresh())
+    }
+
+    /// Canonical keys of every root whose owner guard this open
+    /// took fresh (hot per `hot_fresh`, tiers per their guards).
+    fn fresh_lock_roots(&self, hot_fresh: bool) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if hot_fresh {
+            roots.push(root_lock_key(&self.root));
+        }
+        for g in &self.tier_lock_guards {
+            if g.is_fresh() && !roots.contains(&g.key) {
+                roots.push(g.key.clone());
+            }
+        }
+        roots
+    }
+
+    /// #515: may open-time cleanup run under `root` (a tier/hot
+    /// root of this database)? Only when this open took that
+    /// root's owner lock fresh; a shared same-process second open
+    /// must not sweep under the first open's live writer.
+    fn cleanup_fresh_for_root(&self, root: &Path) -> bool {
+        let canon = root_lock_key(root);
+        if canon == root_lock_key(&self.root) {
+            return self.root_lock_fresh();
+        }
+        self.tier_lock_guards
+            .iter()
+            .any(|g| g.key == canon && g.is_fresh())
     }
 
     /// Whether recovery skipped at least one partition as damaged
@@ -2012,15 +2269,23 @@ impl Database {
                 skipped_error: None,
             });
         };
+        // #515: the truncate-cow sweep inside recovery runs only
+        // when this open took the partition's root lock fresh; a
+        // shared same-process second open leaves a live writer's
+        // in-flight cow temps alone.
+        let sweep_cow = match self.tiers.tier_root_of_date(date) {
+            Ok(root) => self.cleanup_fresh_for_root(&root),
+            Err(_) => self.root_lock_fresh(),
+        };
         let result = if let Some(floor) = boot_floor {
             // #397 Step 1c: startup recovery is the only form that
             // applies the manifest boot cut (runtime recovery would
             // cut rows acked after the certification).
-            recover_partition_dir_for_boot(&path, &schema, cleanup_gens, floor)
+            recover_partition_dir_for_boot(&path, &schema, cleanup_gens, floor, sweep_cow)
         } else if cleanup_gens {
-            recover_partition_dir(&path, &schema)
+            recover_partition_dir_with_sweep(&path, &schema, sweep_cow)
         } else {
-            recover_partition_dir_deferred_cleanup(&path, &schema)
+            recover_partition_dir_deferred_cleanup(&path, &schema, sweep_cow)
         };
         // #468: record/clear the damaged-partition verdict recovery
         // just produced for this path.
