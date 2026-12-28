@@ -574,14 +574,19 @@ impl StartupHandler for EnumStartupHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        // #165: PostgreSQL refuses connections whose startup packet
-        // tries to set the read-only `is_superuser` GUC — via
-        // `options=-c is_superuser=...` (any value, any case) or as
-        // a direct startup parameter — with FATAL 55P02
-        // `parameter "is_superuser" cannot be changed`, and the
-        // spaced `-c is_superuser = on` form with 42601
-        // `-c is_superuser requires a value` (measured on PG 16.16
-        // and 18.7). Checked before any slot reservation/auth.
+        // #165 + #512: PostgreSQL refuses connections whose startup
+        // packet is malformed — a read-only `is_superuser` /
+        // `server_version` attempt (55P02, via `options=-c …` any
+        // value, any case, or a direct parameter), a structurally
+        // malformed `options` string (42601, including the spaced
+        // bare `-c name = value` form and quoted names, which PG
+        // does not unquote), an unknown parameter name (42704), or
+        // a bad integer-ms timeout / esuyo-limit value (22023, the
+        // SET shapes) — all measured on PG 16.16/18.7. One shared
+        // validator (`classify::startup_pair_refusal` /
+        // `parse_startup_options`) judges direct parameters and
+        // `-c` pairs identically here and at the gateway greeting.
+        // Checked before any slot reservation/auth.
         if let PgWireFrontendMessage::Startup(startup) = &message {
             let refused = |code: &str, text: &str| {
                 Err(PgWireError::UserError(Box::new(err_info(
@@ -589,74 +594,23 @@ impl StartupHandler for EnumStartupHandler {
                     text.to_string(),
                 ))))
             };
-            if startup
-                .parameters
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("is_superuser"))
-            {
-                return refused("55P02", "parameter \"is_superuser\" cannot be changed");
-            }
-            if let Some(options) = startup.parameters.get("options") {
-                if options_have_bare_is_superuser(options) {
-                    return refused("42601", "-c is_superuser requires a value");
-                }
-                if parse_options_param(options)
-                    .iter()
-                    .any(|(name, _)| name == "is_superuser")
-                {
-                    return refused("55P02", "parameter \"is_superuser\" cannot be changed");
-                }
-            }
-            // Round 2 (F1): PostgreSQL refuses the connection when a
-            // startup packet carries a bad integer-ms timeout value
-            // (`options=-c statement_timeout=5sec`, a direct
-            // `statement_timeout` parameter, ...) with FATAL 22023
-            // and the SET error shape — measured on PG 16.16/18.7 —
-            // and the spaced bare form (`-c statement_timeout = 5s`)
-            // with 42601. The esuyo limit GUCs get the same refusal
-            // instead of being seeded and then ignored by resolvers.
-            fn esuyo_limit_bad(name: &str, value: &str) -> bool {
-                match name {
-                    "esuyo_query_memory_limit" | "esuyo_result_memory_limit" => {
-                        crate::sql::mem_budget::parse_limit(value).is_none()
-                    }
-                    "esuyo_timestamp_precision" => {
-                        !matches!(value.trim().trim_matches('\''), "6" | "9")
-                    }
-                    _ => false,
-                }
-            }
             for (key, value) in &startup.parameters {
-                let name = key.to_ascii_lowercase();
-                if crate::sql::session_guc::is_timeout_guc(&name) {
-                    if let Err(e) =
-                        crate::sql::session_guc::canonical_timeout_guc_value(&name, value)
-                    {
-                        return refused("22023", &e.message(&name, value));
-                    }
-                } else if esuyo_limit_bad(&name, value) {
-                    return refused(
-                        "22023",
-                        &format!("invalid value for parameter \"{name}\": \"{value}\""),
-                    );
+                if key.eq_ignore_ascii_case("options") {
+                    continue;
+                }
+                if let Some((code, msg)) = startup_pair_refusal(key, value, true) {
+                    return refused(&code, &msg);
                 }
             }
             if let Some(options) = startup.parameters.get("options") {
-                if let Some(bare) = options_bare_timeout_guc(options) {
-                    return refused("42601", &format!("-c {bare} requires a value"));
-                }
-                for (name, value) in parse_options_param(options) {
-                    if crate::sql::session_guc::is_timeout_guc(&name) {
-                        if let Err(e) =
-                            crate::sql::session_guc::canonical_timeout_guc_value(&name, &value)
-                        {
-                            return refused("22023", &e.message(&name, &value));
+                match parse_startup_options(options) {
+                    Err((code, msg)) => return refused(&code, &msg),
+                    Ok(pairs) => {
+                        for (name, value) in &pairs {
+                            if let Some((code, msg)) = startup_pair_refusal(name, value, false) {
+                                return refused(&code, &msg);
+                            }
                         }
-                    } else if esuyo_limit_bad(&name, &value) {
-                        return refused(
-                            "22023",
-                            &format!("invalid value for parameter \"{name}\": \"{value}\""),
-                        );
                     }
                 }
             }

@@ -3681,6 +3681,56 @@ async fn gateway_greeting_is_superuser_param() {
         );
     }
 
+    // #512: the same malformed-startup refusals at the gateway
+    // greeting PostgreSQL (and the direct server) give — 42601 for
+    // structurally malformed `options`, 42704 for quoted/unknown
+    // parameter names (quotes are not stripped, so the quoted
+    // is_superuser attempt is an unknown name, not 55P02).
+    for (label, extra, code, needle) in [
+        (
+            "bare -c",
+            &[("options", "-c")][..],
+            "42601",
+            "invalid command-line argument for server process: -c",
+        ),
+        (
+            "bare -c name",
+            &[("options", "-c search_path")][..],
+            "42601",
+            "-c search_path requires a value",
+        ),
+        (
+            "quoted is_superuser",
+            &[("options", "-c 'is_superuser=on'")][..],
+            "42704",
+            "unrecognized configuration parameter \"'is_superuser\"",
+        ),
+        (
+            "unknown -c guc",
+            &[("options", "-c nosuchguc518=1")][..],
+            "42704",
+            "unrecognized configuration parameter \"nosuchguc518\"",
+        ),
+        (
+            "unknown direct param",
+            &[("nosuchguc518", "1")][..],
+            "42704",
+            "unrecognized configuration parameter \"nosuchguc518\"",
+        ),
+    ] {
+        let payload = startup_refused_payload(addr, "esuyo", extra).await;
+        assert!(
+            payload.windows(5).any(|w| w == code.as_bytes()),
+            "{label}: expected FATAL {code} payload, got {payload:?}"
+        );
+        assert!(
+            payload
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes()),
+            "{label}: expected {needle:?}, got {payload:?}"
+        );
+    }
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }

@@ -549,10 +549,24 @@ pub(super) fn validate_safety_limit_sets(
 
 /// Drop stored session overrides that would raise/disable a safety
 /// limit for a non-superuser session. Covers values seeded from the
-/// startup packet (`options=-c ...`) and values stored while the
-/// session identity was still a superuser (e.g. a gateway backend
-/// connection later re-authenticated to a plain role). The resolve
-/// functions below clamp as a backstop.
+/// startup packet (`options=-c ...`), installed by
+/// `set_config('esuyo_result_memory_limit', …)` (which, unlike the
+/// query-limit twin, has no SET-time ceiling check), and values
+/// stored while the session identity was still a superuser (e.g. a
+/// gateway backend connection later re-authenticated to a plain
+/// role). The resolve functions below clamp as a backstop.
+///
+/// #518: a scrubbed raising value falls back to the session login
+/// owner's stored role value (its boot value, as RESET/`TO DEFAULT`
+/// restore) when one exists, else to the operator default — never
+/// straight to the operator ceiling. Before this, a direct login
+/// fell back to the role value only because login seeding had
+/// copied it into wire `params`, while a gateway backend session
+/// (login = backend user, role value seeded into the GUC store
+/// only, by the FLOOR rebase) fell back to the operator ceiling:
+/// `set_config(…,'999999999',false)` then SHOWed the operator
+/// 200000 through the gateway but the role's 60000 directly, so a
+/// role could exceed its own limit through the gateway.
 pub(super) fn scrub_safety_limit_params(
     inner: &ServerInner,
     session: &Arc<std::sync::Mutex<SessionState>>,
@@ -579,6 +593,9 @@ pub(super) fn scrub_safety_limit_params(
     if inner.engine.session_is_superuser(sid) {
         return;
     }
+    // The login owner whose stored value is this session's boot
+    // value (rebased to the client role by a gateway FLOOR).
+    let owner = inner.engine.identity_for_session(sid).login_user;
     let mut guard = lock_session(session);
     for name in ["esuyo_query_memory_limit", "esuyo_result_memory_limit"] {
         let Some(operator) = safety_limit_operator(inner, name) else {
@@ -588,17 +605,23 @@ pub(super) fn scrub_safety_limit_params(
             .params
             .get(name)
             .is_some_and(|v| safety_limit_raises(operator, v));
-        if raises {
-            guard.params.remove(name);
-        }
         // Keep the store mirror in step so SHOW/current_setting do
         // not keep advertising a scrubbed raising value.
         let store_raises = inner
             .engine
             .session_guc_get(sid, name)
             .is_some_and(|v| safety_limit_raises(operator, &v));
-        if store_raises {
-            inner.engine.session_guc_reset(sid, Some(name));
+        if raises || store_raises {
+            match inner.engine.role_guc_get(&owner, name) {
+                Some(boot) => {
+                    guard.params.insert(name.to_string(), boot.clone());
+                    inner.engine.session_guc_set(sid, name, &boot, false);
+                }
+                None => {
+                    guard.params.remove(name);
+                    inner.engine.session_guc_reset(sid, Some(name));
+                }
+            }
         }
     }
 }

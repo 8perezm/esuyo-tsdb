@@ -1773,3 +1773,111 @@ pub(crate) fn write_generation_checksums_best_effort(partition_root: &Path, gene
     };
     let _ = write_partition_checksums(&storage, &schema);
 }
+
+/// Stamp a staging generation's `.checksums` for a publisher
+/// that built the generation's bytes itself (ALTER, #308): files
+/// whose bytes are unchanged hardlinks of the basis generation
+/// (`reuse`: final name → basis name, only offered by the caller
+/// when no delta appends landed) reuse the basis sidecar's
+/// certified `(len, crc)` when the length still matches — the
+/// bytes are the same inode, so the CRC carries over without a
+/// re-read. Every other file is CRC'd from disk. Strict (errors
+/// propagate): the caller stamps before its flip, so a failure
+/// aborts the publish before any reader sees the generation.
+/// The stamp file is fsynced before its rename, but the rename
+/// itself is NOT dir-synced here (#402): the staging dir was
+/// already dir-synced at build end and by the completion
+/// marker, and a third tmp-dir sync per partition re-pays a
+/// journal commit for one entry. The caller journals the
+/// `.checksums` rename by syncing the generation directory
+/// once after the staging rename (same inode), before the flip.
+pub(crate) fn stamp_generation_checksums(
+    storage: &Path,
+    schema: &[ColumnDef],
+    reuse: &HashMap<String, String>,
+    basis_entries: &HashMap<String, (u64, u32)>,
+) -> Result<()> {
+    use std::io::Write as _;
+    if !storage.is_dir() {
+        return Ok(());
+    }
+    let mut content = String::from(CHECKSUMS_HEADER);
+    content.push('\n');
+    for name in column_sidecar_files(schema) {
+        let path = storage.join(&name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let crc = match reuse
+            .get(&name)
+            .and_then(|old| basis_entries.get(old))
+            .filter(|(len, _)| *len == meta.len())
+        {
+            Some((_, crc)) => *crc,
+            None => crc32c_full_and_prefix(&path, meta.len(), None)?.1,
+        };
+        content.push_str(&format!("{name} {} {crc:08x}\n", meta.len()));
+    }
+    let trailer = crc32c_fast(content.as_bytes());
+    content.push_str(&format!("#end {trailer:08x}\n"));
+    let tmp = checksums_staging_path(storage);
+    {
+        let mut f = File::create(&tmp).map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| crate::error::io_path(e, &tmp))?;
+        f.sync_all().map_err(|e| crate::error::io_path(e, &tmp))?;
+    }
+    fs::rename(&tmp, storage.join(CHECKSUMS_FILE))
+        .map_err(|e| crate::error::io_path(e, &storage.join(CHECKSUMS_FILE)))?;
+    Ok(())
+}
+
+/// True iff `storage`'s existing `.checksums` (valid trailer)
+/// already certifies, BY NAME, exactly the column files
+/// `schema` requires present on disk. Name coverage is the
+/// #308 invariant: the pre-flip stamp (or a flip-time writer
+/// whose schema names match the final ones) has certified the
+/// final file list; length/CRC freshness beyond that is the
+/// checkpoint's job (prefix-verified there, #388) exactly as
+/// on a main-built generation — and skipping the rewrite also
+/// avoids blessing bytes changed since (corruption or plain
+/// appends) with a fresh trusted CRC. Any doubt — missing or
+/// corrupt sidecar, duplicate entry, missing/extra name — is
+/// false, so callers fall back to the full trusted rewrite
+/// (batch-56 round 2: ALTER replay used that rewrite
+/// unconditionally, paying a full CRC re-read + temp write +
+/// file fsync + rename + dir fsync per partition on every
+/// replayed publish even when the stamp had already landed;
+/// under load those fsyncs measured 0.5-2.0 s each and pushed
+/// branch boots past the crashtest 30 s boot-refusal timeout).
+pub(crate) fn partition_checksums_cover_final_columns(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> bool {
+    if !storage.is_dir() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(storage.join(CHECKSUMS_FILE)) else {
+        return false;
+    };
+    let Ok(entries) = parse_checksums(&bytes) else {
+        return false;
+    };
+    let mut recorded: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(entries.len());
+    for (name, _, _) in entries {
+        if !recorded.insert(name) {
+            return false;
+        }
+    }
+    let mut present = 0usize;
+    for name in column_sidecar_files(schema) {
+        if storage.join(&name).is_file() {
+            present += 1;
+            if !recorded.contains(&name) {
+                return false;
+            }
+        }
+    }
+    present == recorded.len()
+}
