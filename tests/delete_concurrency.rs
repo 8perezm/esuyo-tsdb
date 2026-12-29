@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig};
 use esuyo_tsdb::repl::state::Role;
 use esuyo_tsdb::{
-    arm_delete_pause_for, delete_pause_reached, release_delete_pause, Database, Engine,
-    EngineOptions, QueryResult, ReplConfig, ReplState,
+    arm_delete_pause_for, arm_update_pause_for, delete_pause_reached, release_delete_pause,
+    release_update_pause, update_pause_reached, Database, Engine, EngineOptions, QueryResult,
+    ReplConfig, ReplState,
 };
 use futures::SinkExt;
 
@@ -146,41 +147,33 @@ async fn inserts_and_copy_flow_during_delete_scan() {
             "INSERT INTO {TABLE} VALUES ('2026-12-11 11:00:00', 'A', 500.0)"
         ))
         .expect("insert during scan");
-    // COPY streams its chunks during the pause, but its COMMIT takes
-    // the delete guard (global lock order), so awaiting the copy here
-    // would stall until the pause's own 60 s timeout — and then prove
-    // nothing about flowing during the scan. Run it as a task, wait
-    // until its segment files appear (chunks landed under the pause),
-    // then release the DELETE; the copy commit serializes after it.
-    let copy_task = tokio::spawn(copy(
+    // COPY must COMPLETE (chunks landed and committed) while the
+    // scan is paused. Awaiting completion is stricter than the old
+    // segment-file poll: that proxy assumed landed `.seg-*` staging
+    // persists until release, which held only while a DELETE took
+    // the delete guard for its whole scan (the COPY commit then
+    // serialized behind it). The #382 deferred guard is taken only
+    // in the bounded commit closure, so the COPY commit lands
+    // inside the pause and consumes its segment files almost
+    // immediately — a visibility poll races the merge. If the flow
+    // regresses (COPY stalls behind the scan), the bounded await
+    // fails here, before release.
+    let mut copy_task = tokio::spawn(copy(
         Arc::clone(&engine),
         Arc::clone(&state),
         TABLE,
         "2026-12-11 12:00:00\tA\t1\n2026-12-11 12:00:01\tA\t2\n2026-12-11 12:00:02\tA\t3\n",
     ));
-    let seg_deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let mut landed = false;
-        for entry in std::fs::read_dir(dir.path()).expect("data dir entries") {
-            let part = entry.expect("entry").path().join(TABLE);
-            if let Ok(files) = std::fs::read_dir(&part) {
-                landed |= files
-                    .flatten()
-                    .any(|f| f.file_name().to_string_lossy().contains(".seg-"));
-            }
+    match tokio::time::timeout(Duration::from_secs(15), &mut copy_task).await {
+        Ok(joined) => joined.expect("copy task"),
+        Err(_) => {
+            release_delete_pause();
+            let _ = delete_thread.join();
+            panic!("COPY did not complete while the DELETE scan was paused");
         }
-        if landed {
-            break;
-        }
-        assert!(
-            Instant::now() < seg_deadline,
-            "COPY chunks never landed while the DELETE scan was paused"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     release_delete_pause();
-    copy_task.await.expect("copy task");
     match delete_thread.join().expect("delete thread") {
         Ok(QueryResult::Command { tag, rows_affected }) => {
             assert_eq!(tag, "DELETE");
@@ -199,6 +192,118 @@ async fn inserts_and_copy_flow_during_delete_scan() {
         count(&engine, TABLE, Some("A")),
         4,
         "a post-snapshot row was deleted"
+    );
+}
+
+/// UPDATE twin of `inserts_and_copy_flow_during_delete_scan`: the
+/// after-snapshot pause parks the UPDATE scan; INSERT and COPY
+/// (chunks landed and committed) must complete inside the pause,
+/// and the UPDATE must then touch exactly its snapshot rows —
+/// rows committed after the snapshot keep their written values.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_and_insert_flow_during_update_scan() {
+    // Unique table name (see inserts_and_copy_flow_during_delete_scan).
+    const TABLE: &str = "upd_pause_t";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (engine, state) = open(dir.path());
+    engine
+        .execute(&format!(
+            "CREATE TABLE {TABLE} (ts TIMESTAMP, sym SYMBOL, px DOUBLE)"
+        ))
+        .expect("create");
+    for i in 0..8 {
+        engine
+            .execute(&format!(
+                "INSERT INTO {TABLE} VALUES ('2026-12-11 10:{:02}:00', '{}', {})",
+                i,
+                if i < 4 { "A" } else { "B" },
+                100.0 + i as f64
+            ))
+            .expect("insert");
+    }
+    assert_eq!(count(&engine, TABLE, None), 8);
+    assert_eq!(count(&engine, TABLE, Some("A")), 4);
+
+    arm_update_pause_for(TABLE);
+    let eng = Arc::clone(&engine);
+    let update_thread = std::thread::spawn(move || {
+        eng.execute(&format!("UPDATE {TABLE} SET px = 999 WHERE sym = 'A'"))
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !update_pause_reached() {
+        assert!(
+            Instant::now() < deadline,
+            "UPDATE never reached its pause point"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Both writers must complete while the scan is paused. Their
+    // rows match the UPDATE predicate too, so a scan that
+    // mistakenly included them would rewrite rows it must leave
+    // alone (asserted by value below).
+    engine
+        .execute(&format!(
+            "INSERT INTO {TABLE} VALUES ('2026-12-11 11:00:00', 'A', 500.0)"
+        ))
+        .expect("insert during scan");
+    let mut copy_task = tokio::spawn(copy(
+        Arc::clone(&engine),
+        Arc::clone(&state),
+        TABLE,
+        "2026-12-11 12:00:00\tA\t1\n2026-12-11 12:00:01\tA\t2\n2026-12-11 12:00:02\tA\t3\n",
+    ));
+    match tokio::time::timeout(Duration::from_secs(15), &mut copy_task).await {
+        Ok(joined) => joined.expect("copy task"),
+        Err(_) => {
+            release_update_pause();
+            let _ = update_thread.join();
+            panic!("COPY did not complete while the UPDATE scan was paused");
+        }
+    }
+
+    release_update_pause();
+    match update_thread.join().expect("update thread") {
+        Ok(QueryResult::Command { tag, rows_affected }) => {
+            assert_eq!(tag, "UPDATE");
+            assert_eq!(
+                rows_affected, 4,
+                "UPDATE touched rows inserted after its snapshot"
+            );
+        }
+        other => panic!("unexpected UPDATE result: {other:?}"),
+    }
+
+    assert_eq!(count(&engine, TABLE, None), 12);
+    assert_eq!(
+        count(&engine, TABLE, Some("A")),
+        8,
+        "an 'A' row written during the scan was lost"
+    );
+    assert_eq!(count(&engine, TABLE, Some("B")), 4);
+    // Snapshot 'A' rows carry the new value; every row written
+    // during the scan keeps exactly the value it was written with.
+    let px_a: Vec<f64> = match engine
+        .execute(&format!(
+            "SELECT px FROM {TABLE} WHERE sym = 'A' ORDER BY px"
+        ))
+        .expect("select A px")
+    {
+        QueryResult::Rows(rs) => rs
+            .rows()
+            .iter()
+            .map(|r| match r.first() {
+                Some(esuyo_tsdb::Value::Float(v)) => *v,
+                other => panic!("unexpected px {other:?}"),
+            })
+            .collect(),
+        other => panic!("unexpected SELECT result: {other:?}"),
+    };
+    assert_eq!(
+        px_a,
+        vec![1.0, 2.0, 3.0, 500.0, 999.0, 999.0, 999.0, 999.0],
+        "UPDATE rewrote a post-snapshot row (or missed a snapshot row)"
     );
 }
 
