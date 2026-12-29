@@ -184,15 +184,20 @@ pub(super) fn infer_text_value(text: &str) -> Value {
         "f" | "false" => return Value::Bool(false),
         _ => {}
     }
-    if let Ok(ns) = crate::sql::value::parse_timestamp_ns(text) {
-        // An explicit offset/`Z` designator makes it a
-        // timestamptz (what drivers send for aware datetimes);
-        // an offset-less text stays a plain timestamp.
-        return if crate::sql::value::text_has_zone_offset(text) {
-            Value::TimestampTz(ns)
-        } else {
-            Value::Timestamp(ns)
-        };
+    // An explicit offset/`Z` designator makes it a timestamptz
+    // (what drivers send for aware datetimes), read through the
+    // timestamptz parser so the offset converts to UTC; an
+    // offset-less text stays a plain timestamp. (The plain parser
+    // ignores zone designators per PostgreSQL #603, so it must not
+    // supply the timestamptz instant.)
+    if crate::sql::value::text_has_zone_offset(text) {
+        if let Ok(ns) =
+            crate::sql::value::parse_timestamptz_ns(text, crate::sql::tz::current_zone())
+        {
+            return Value::TimestampTz(ns);
+        }
+    } else if let Ok(ns) = crate::sql::value::parse_timestamp_ns(text) {
+        return Value::Timestamp(ns);
     }
     Value::Text(text.to_string())
 }

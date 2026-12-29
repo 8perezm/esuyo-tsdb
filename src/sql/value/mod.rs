@@ -101,6 +101,8 @@ pub(crate) use self::temporal::parse_time_ns;
 use self::temporal::parse_timestamp_fast;
 pub(crate) use self::temporal::parse_timestamp_ns;
 #[cfg(test)]
+pub(crate) use self::temporal::parse_timestamp_ns_applying_offset;
+#[cfg(test)]
 use self::temporal::parse_timestamptz_fast;
 pub(crate) use self::temporal::parse_timestamptz_ns;
 pub(crate) use self::temporal::split_ns_pub;

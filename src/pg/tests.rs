@@ -1754,12 +1754,25 @@ fn text_param_inference() {
         infer_text_value("2024-01-15T12:00:00Z"),
         Value::TimestampTz(_)
     ));
+    // #603: the aware instant is the wall clock minus the offset
+    // (06:30 UTC), computed independently of either parser.
     assert_eq!(
         infer_text_value("2024-01-15 12:00:00+05:30"),
         Value::TimestampTz(
-            crate::sql::value::parse_timestamp_ns("2024-01-15 12:00:00+05:30")
-                .expect("aware text parses")
+            crate::sql::value::parse_timestamp_ns("2024-01-15 12:00:00").expect("wall")
+                - (5 * 3600 + 1800) * 1_000_000_000
         )
+    );
+    // Typed text params: OID 1114 (timestamp) ignores the offset
+    // per PostgreSQL; OID 1184 (timestamptz) applies it.
+    let wall = crate::sql::value::parse_timestamp_ns("2024-01-15 12:00:00").expect("wall");
+    assert_eq!(
+        decode_text(Some(1114), "2024-01-15 12:00:00+05:30").ok(),
+        Some(Value::Timestamp(wall))
+    );
+    assert_eq!(
+        decode_text(Some(1184), "2024-01-15 12:00:00+05:30").ok(),
+        Some(Value::TimestampTz(wall - (5 * 3600 + 1800) * 1_000_000_000))
     );
     assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
     assert!(decode_text(Some(23), "nope").is_err());
