@@ -767,10 +767,18 @@ fn is_superuser_guc_tracks_current_user_and_freezes_on_alter() {
     );
     e.execute("ALTER ROLE su1 SUPERUSER").unwrap();
     // The GUC cannot be assigned: SET, RESET and set_config all fail.
+    // #559: quoted and mixed-case spellings of start-only names
+    // (embedded path) refuse the same way.
     for sql in [
         "SET is_superuser = off",
         "RESET is_superuser",
         "SELECT set_config('is_superuser', 'off', false)",
+        "SET \"port\" = '9999'",
+        "SET \"PORT\" = '9999'",
+        "RESET \"port\"",
+        "RESET \"MAX_INDEX_KEYS\"",
+        "SET \"max_index_keys\" = '9'",
+        "SELECT set_config('PORT', '9999', false)",
     ] {
         let err = e.execute(sql).unwrap_err();
         assert!(
@@ -778,6 +786,29 @@ fn is_superuser_guc_tracks_current_user_and_freezes_on_alter() {
             "{sql}: {err:?}"
         );
     }
+    // #582 (embedded): comment-separated start-only spellings
+    // refuse the same way.
+    for sql in [
+        "SET /* c */ port = '9999'",
+        "SET -- c\n \"PORT\" = '9999'",
+        "RESET /* c */ port",
+        "SET SESSION /* c */ max_index_keys = '9'",
+    ] {
+        let err = e.execute(sql).unwrap_err();
+        assert!(
+            matches!(err, Error::ParameterCannotBeChanged(_)),
+            "{sql}: {err:?}"
+        );
+    }
+    // #584 (embedded set_config): a padded lookalike is an
+    // unknown parameter (42704), not a start-only refusal.
+    let err = e
+        .execute("SELECT set_config(' port ', '9999', false)")
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::UndefinedObject(_)),
+        "padded set_config port: {err:?}"
+    );
     // No pg_settings row, matching PostgreSQL.
     assert!(rows_text(
         &e.execute("SELECT setting FROM pg_settings WHERE name = 'is_superuser'")

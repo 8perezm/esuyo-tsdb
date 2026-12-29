@@ -114,17 +114,20 @@ impl Engine {
             }))
         };
         if word.eq_ignore_ascii_case("set") {
-            let (w, after) = first(rest);
+            // Comments between tokens are whitespace (#582).
+            let (w, after) = first(session_guc::skip_ws_and_comments(rest));
             let mut is_local = false;
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
                 is_local = w.eq_ignore_ascii_case("local");
                 rest = after;
             }
-            let (w1, after1) = first(rest);
-            if w1.eq_ignore_ascii_case("is_superuser") {
-                return Err(crate::error::Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            let (w1, after1) = first(session_guc::skip_ws_and_comments(rest));
+            // Quoted identifier spellings fold to the same name
+            // (#559): `SET "port"` tokenizes here as `"port"`.
+            let w1_name = session_guc::guc_name_token(w1).0;
+            if let Some(msg) = session_guc::immutable_setting_message(&w1_name) {
+                // Embedded SET of a start-only GUC (55P02, #550).
+                return Err(crate::error::Error::ParameterCannotBeChanged(msg));
             }
             // Round 2 (F1): embedded `SET` of an integer-ms timeout
             // GUC validates/canonicalises with the shared PG grammar
@@ -211,15 +214,17 @@ impl Engine {
             return tag("SET");
         }
         if word.eq_ignore_ascii_case("reset") {
-            let (w, after) = first(rest);
+            let (w, after) = first(session_guc::skip_ws_and_comments(rest));
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
                 rest = after;
             }
-            let (w1, after1) = first(rest);
-            if w1.eq_ignore_ascii_case("is_superuser") {
-                return Err(crate::error::Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            let (w1, after1) = first(session_guc::skip_ws_and_comments(rest));
+            let w1_name = session_guc::guc_name_token(w1).0;
+            if let Some(msg) = session_guc::immutable_setting_message(&w1_name) {
+                // Embedded single-name RESET of a start-only GUC
+                // refuses like SET (55P02); RESET ALL below is
+                // unaffected (`all` is not an immutable name).
+                return Err(crate::error::Error::ParameterCannotBeChanged(msg));
             }
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
