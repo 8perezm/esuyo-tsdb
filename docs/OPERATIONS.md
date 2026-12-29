@@ -265,7 +265,14 @@ copied whole, and append-only column files are copied truncated to
 exactly their published visible row counts. Writers keep running
 during the copy phase; the result is the state at exactly the
 recorded `wal_seq`/term in the manifest — never a torn mix. The
-statement returns one row `(dest, wal_seq, term, files, bytes,
+shipped data tree carries the root catalogs with it — `.roles`
+(roles, memberships, grants, standalone-sequence definitions,
+object owners/default privileges and per-role GUC defaults),
+`.views/`, `.functions/`, `.indexes/`, `.matviews/` and `.seq`
+(serial/sequence high-waters) — so a restored tree reopens with
+the same users, grants and objects and needs no WAL replay for
+them; replication snapshots and snapshot installs carry the same
+files the same way. The statement returns one row `(dest, wal_seq, term, files, bytes,
 source_corrupt, manifest_sha256)`: `source_corrupt` is empty for a
 clean source and carries a visible `source_corrupt:<count>:<files>`
 marker on an `ALLOW CORRUPT` backup (the `admin backup --online`

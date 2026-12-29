@@ -851,3 +851,133 @@ async fn committed_copy_snapshot_matches_wal_history() {
     assert_eq!(rows(&follower), rows(&oracle));
     pg.shutdown().await;
 }
+
+/// Issue #601: a snapshot installed on a fresh follower must carry
+/// the leader's role catalog (roles, memberships, grants), the
+/// standalone-sequence definitions in it, and the sibling root
+/// catalogs (views, functions). The snapshot ships no WAL, and the
+/// install resets the follower WAL to the snapshot seq, so anything
+/// the leader only ever had in memory (or only in compacted-away
+/// WAL records) would be silently lost.
+#[test]
+fn snapshot_install_carries_roles_grants_sequence_view_function_601() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (leader, lstate) = repl_engine(
+        &tmp.path().join("leader"),
+        ReplMode::Manual,
+        Role::Leader,
+        "lead601",
+    );
+    ok(&leader, "CREATE TABLE rt (ts TIMESTAMP, a INT)");
+    ok(
+        &leader,
+        "INSERT INTO rt VALUES ('2026-12-11 10:00:00', 1), \
+         ('2026-12-11 11:00:00', 2)",
+    );
+    ok(&leader, "CREATE ROLE analyst601 NOLOGIN");
+    ok(
+        &leader,
+        "CREATE ROLE alice601 LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    );
+    ok(&leader, "GRANT analyst601 TO alice601");
+    ok(&leader, "GRANT SELECT ON rt TO analyst601");
+    ok(&leader, "ALTER ROLE alice601 SET statement_timeout = '5s'");
+    ok(&leader, "CREATE SEQUENCE seq601 START WITH 10");
+    ok(&leader, "SELECT nextval('seq601')");
+    ok(&leader, "CREATE VIEW v601 AS SELECT a FROM rt");
+    ok(
+        &leader,
+        "CREATE FUNCTION f601(x LONG) RETURNS LONG AS $$ x * 2 $$",
+    );
+
+    let (follower, fstate) = repl_engine(
+        &tmp.path().join("follower"),
+        ReplMode::Manual,
+        Role::Replica,
+        "follower601",
+    );
+    let snap_dir = tmp.path().join("snap601");
+    let manifest = create_snapshot(&leader, &lstate, &snap_dir).expect("snapshot");
+    install_snapshot(&follower, &fstate, &snap_dir, &manifest, false).expect("install");
+
+    let names: Vec<String> = match follower
+        .execute("SELECT rolname FROM pg_roles ORDER BY rolname")
+        .expect("pg_roles on follower")
+    {
+        QueryResult::Rows(rs) => rs
+            .to_text_rows()
+            .iter()
+            .filter_map(|r| r.first().cloned().flatten())
+            .collect(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    for want in ["alice601", "analyst601"] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "follower pg_roles missing {want} after snapshot install: {names:?}"
+        );
+    }
+    let r = follower
+        .execute_as_user(
+            "SELECT has_table_privilege('rt', 'SELECT')",
+            9601,
+            "alice601",
+        )
+        .expect("has_table_privilege as alice601 on follower");
+    match r {
+        QueryResult::Rows(rs) => assert_eq!(
+            rs.to_text_rows()[0][0].as_deref(),
+            Some("t"),
+            "alice601 must hold SELECT on rt via analyst601 on the follower"
+        ),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    let follower_root = follower.root().expect("disk engine root");
+    let roles_text = fs::read_to_string(follower_root.join(".roles"))
+        .expect(".roles readable at follower root after install");
+    assert!(
+        roles_text.contains("ROLEGUC\talice601\tstatement_timeout\t5s"),
+        "per-role GUC missing from installed .roles:\n{roles_text}"
+    );
+    assert_eq!(
+        match follower
+            .execute("SELECT COUNT(*) FROM v601")
+            .expect("view on follower")
+        {
+            QueryResult::Rows(rs) => rs.to_text_rows()[0][0].clone(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        .as_deref(),
+        Some("2"),
+        "view v601 must survive snapshot install"
+    );
+    assert_eq!(
+        match follower
+            .execute("SELECT f601(21)")
+            .expect("function on follower")
+        {
+            QueryResult::Rows(rs) => rs.to_text_rows()[0][0].clone(),
+            other => panic!("expected rows, got {other:?}"),
+        }
+        .as_deref(),
+        Some("42"),
+        "function f601 must survive snapshot install"
+    );
+    // The sequence definition + high-water survived too: after
+    // promotion the follower can hand out the next value (never a
+    // restart at the leader's first value, 10). (nextval before
+    // promotion is a write and the replica rightly rejects it.)
+    let _ = fstate.set_role(Role::Leader);
+    let next = match follower
+        .execute("SELECT nextval('seq601')")
+        .expect("nextval on promoted follower")
+    {
+        QueryResult::Rows(rs) => rs.to_text_rows()[0][0].clone().expect("value"),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert!(
+        next.parse::<i64>().expect("numeric") > 10,
+        "seq601 restarted on follower (nextval={next})"
+    );
+    eprintln!("snapshot-install-601 cases examined: N=1 create+install+carry-oracle");
+}
