@@ -1143,6 +1143,63 @@ fn row_count_persistent_mismatch_errors() {
     );
 }
 
+/// Regression (mg70, #382 follow-up 10): a metadata row count whose
+/// handle resolved the pre-publish generation must not read 0 after a
+/// background seal publish flips `CURRENT` and deletes the superseded
+/// generation's files. Positional replication apply probes the live
+/// physical count on every Append; a stale-generation probe read
+/// `rows=0` and fail-stopped a valid replay with a spurious
+/// `start_row ahead of current rows=0` LogGap.
+#[test]
+fn row_count_reresolves_generation_after_publish_deletes_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    // 3 rows in the legacy (generation-0) root files.
+    write_file(&root, "ts", 3 * 8);
+    write_file(&root, "sym", 3 * 4);
+    write_file(&root, "px", 3 * 8);
+
+    // Handle resolved BEFORE the publish: storage_dir == root.
+    let part = Partition::new(
+        root.clone(),
+        Date::new(2026, 12, 11).expect("date"),
+        "trades".to_string(),
+        schema(),
+    );
+    assert_eq!(part.storage_dir(), root.as_path());
+    assert_eq!(part.row_count().expect("pre-publish count"), 3);
+
+    // Background publish: complete gen-000001 with the same rows,
+    // flip CURRENT, delete the superseded root column files.
+    let gen = root.join("gen-000001");
+    fs::create_dir_all(&gen).expect("gen dir");
+    write_file(&gen, "ts", 3 * 8);
+    write_file(&gen, "sym", 3 * 4);
+    write_file(&gen, "px", 3 * 8);
+    fs::write(root.join(CURRENT_FILE), "gen-000001\n").expect("flip CURRENT");
+    for def in schema() {
+        fs::remove_file(root.join(&def.name)).expect("delete superseded column file");
+    }
+
+    // The stale-resolved handle must count the LIVE generation, not
+    // the deleted one (all-missing would read as a never-written 0).
+    assert_eq!(
+        part.row_count().expect("post-publish count"),
+        3,
+        "row_count must re-resolve CURRENT after a publish superseded its generation"
+    );
+
+    // Edge: a genuinely never-written partition still counts 0.
+    let empty = tempfile::tempdir().expect("tempdir");
+    let empty_part = Partition::new(
+        empty.path().to_path_buf(),
+        Date::new(2026, 12, 11).expect("date"),
+        "trades".to_string(),
+        schema(),
+    );
+    assert_eq!(empty_part.row_count().expect("empty count"), 0);
+}
+
 // --- Standalone COPY journal recovery (design §2.4 step 3) ---
 
 fn journal_root(dir: &std::path::Path, date: Date, rows: usize) -> PathBuf {

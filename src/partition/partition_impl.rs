@@ -821,8 +821,35 @@ impl Partition {
         // mid-flush for tens of milliseconds.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         loop {
+            // Generation fence (mg70, #382 follow-up 10): a
+            // background publish (seal/vacuum/compress) flips
+            // `CURRENT` and deletes the superseded generation's
+            // files. A count that resolved the old generation and
+            // stats after the deletion observes every file missing —
+            // indistinguishable by length alone from a never-written
+            // partition (0), but wrong: positional apply then
+            // fail-stops a valid replay with a spurious
+            // `start_row ahead of current rows=0` LogGap.
+            // Re-resolve after the stat pass; if `CURRENT` moved
+            // underneath us, recount on the live generation instead
+            // of trusting the dead one.
+            let generation_before = resolve_storage_dir(&self.path);
             match self.metadata_row_count_once() {
-                Ok(n) => return Ok(n),
+                Ok(n) => {
+                    if resolve_storage_dir(&self.path) == generation_before {
+                        return Ok(n);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Error::CorruptColumnFile(format!(
+                            "partition {} generation changed repeatedly during row count \
+                             (resolved {}, now {}); refusing to guess",
+                            self.path.display(),
+                            generation_before.display(),
+                            resolve_storage_dir(&self.path).display()
+                        )));
+                    }
+                    std::thread::yield_now();
+                }
                 Err(Error::CorruptColumnFile(_)) if std::time::Instant::now() < deadline => {
                     std::thread::yield_now();
                 }
@@ -832,10 +859,24 @@ impl Partition {
     }
 
     fn metadata_row_count_once(&self) -> Result<usize> {
-        if let Some(e) = self.compression.error() {
+        // Re-resolve the live generation for this probe (see
+        // `metadata_row_count`): this handle may have been opened
+        // against a generation a publish has since superseded and
+        // deleted. When the resolved generation is the one this
+        // handle opened against, reuse its loaded compression
+        // state; otherwise load the live generation's state fresh.
+        let storage = resolve_storage_dir(&self.path);
+        let loaded;
+        let compression: &CompressionState = if storage == self.storage_dir {
+            &self.compression
+        } else {
+            loaded = CompressionState::load(&storage, &self.schema);
+            &loaded
+        };
+        if let Some(e) = compression.error() {
             return Err(e);
         }
-        if let Some(plan) = &self.compression.plan {
+        if let Some(plan) = &compression.plan {
             // R1: manifest rows, cross-checked against the RAW columns
             // of a mixed generation (encoded columns have no raw file
             // to measure). A mismatch is corruption, not a torn append.
@@ -844,7 +885,7 @@ impl Partition {
                 if plan.is_encoded(idx) {
                     continue;
                 }
-                let path = self.storage_dir.join(&column.name);
+                let path = storage.join(&column.name);
                 let olen = match fs::metadata(&path) {
                     Ok(m) => m.len(),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -879,7 +920,7 @@ impl Partition {
         }
         let mut rows: Option<usize> = None;
         for column in &self.schema {
-            let path = self.storage_dir.join(&column.name);
+            let path = storage.join(&column.name);
             // A missing column file counts as 0 rows (same invariant
             // as recovery): all-missing/all-empty is a never-written
             // partition (0 rows), but a missing file beside nonempty
