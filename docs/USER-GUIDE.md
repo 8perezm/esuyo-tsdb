@@ -1673,6 +1673,19 @@ STDOUT (`FORMAT`, `DELIMITER`, `NULL`, `QUOTE`, `ESCAPE`, `HEADER`,
 existing target is refused (`42501`); with `WITH (OVERWRITE)` the file is
 replaced atomically. `SUBSCRIBE` remains STDOUT-only.
 
+A server-side file is not table data: on top of the table privilege,
+`COPY FROM '<path>'` and `COPY TO '<path>'` require a **superuser**
+session (the session's current role, so a superuser who has run
+`SET ROLE analyst` is refused too) and fail with `42501`
+(`must be superuser to copy from/to a server file`) for any other
+role — including one with `INSERT`/`SELECT` on the table. This
+matches PostgreSQL, where server-file COPY needs superuser (or
+membership in `pg_read_server_files` / `pg_write_server_files`;
+those predefined roles do not exist in this catalog, so here it is
+superuser only — creating a role with that name grants nothing).
+`COPY FROM STDIN` and `COPY TO STDOUT` are unaffected: they need
+only the table privilege, as before.
+
 Security properties (all enforced at open time, not by a separate check):
 
 * paths are resolved one component at a time with `openat(O_NOFOLLOW)`;
@@ -1700,9 +1713,9 @@ Security properties (all enforced at open time, not by a separate check):
   are never followed and nothing else in the copy dir is touched. Do not
   share one copy dir between two servers;
 * the same cancellation and all-or-nothing transaction semantics as
-  `COPY FROM STDIN` apply; statement privileges are unchanged (the
-  server currently has a single authenticated user, treated as
-  superuser; writes are additionally gated by leader/standalone role);
+  `COPY FROM STDIN` apply; the table privilege is unchanged, and on
+  top of it the session's current role must be a superuser (see
+  above; writes are additionally gated by leader/standalone role);
 * `COPY FROM` is refused inside an explicit transaction block, and `COPY TO`
   is refused with `0A000` while the session has staged rows (commit first)
   — neither form silently reads or omits uncommitted writes;
@@ -1712,11 +1725,13 @@ Security properties (all enforced at open time, not by a separate check):
   statements as ordinary leader-bound writes and passes them through; the
   client sends no CopyData and receives no CopyOutResponse.
 
-Operator note: the server has one authenticated user, so any client that
-can connect can use the copy dir. With `--auth trust` (loopback only) any
-local process can connect without a password; avoid a world-writable copy
-dir, and avoid `--copy-dir /` on `:memory:` engines, which would expose any
-regular file the server OS user can read (bounded by the size limit).
+Operator note: only superuser sessions can use the copy dir — a role
+with table privileges alone cannot read or overwrite server files.
+With `--auth trust` (loopback only) any local process can connect
+without a password, including as the bootstrap superuser; avoid a
+world-writable copy dir, and avoid `--copy-dir /` on `:memory:`
+engines, which would expose any regular file the server OS user can
+read (bounded by the size limit) to a superuser client.
 
 Files are streamed with large buffered reads/writes, so memory stays
 bounded and there are no per-row syscalls. INSERT performance is
@@ -3375,7 +3390,10 @@ Privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`
 (`ALL [PRIVILEGES]` = all five) on tables and views; `WITH GRANT
 OPTION` is recorded and honoured (granting otherwise requires
 ownership or superuser). `COPY FROM` requires `INSERT`, `COPY TO`
-requires `SELECT` (including `COPY (SELECT ...)`). The creator of a
+requires `SELECT` (including `COPY (SELECT ...)`); the server-file
+forms (`COPY ... FROM/TO '<path>'`) additionally require a superuser
+session — see [Server-side COPY files](#server-side-copy-files).
+The creator of a
 table, view or function owns it and implicitly holds every privilege
 on it; DDL on an existing object (`DROP`/`ALTER`/`RENAME TABLE`,
 `SEAL`, `VACUUM`, `CREATE INDEX` on it, ...) requires ownership or

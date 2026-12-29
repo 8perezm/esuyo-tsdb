@@ -213,7 +213,8 @@ SQL
   `SYMBOL` rejecting NUL bytes, the minimum-BIGINT NULL sentinel, type
   inference swallowing a bad row, float drift in `DOUBLE` aggregates,
   and `FILL` bucket ranges interacting with `WHERE`. Server-side
-  `COPY` file paths work only behind `--copy-dir`; otherwise stream
+  `COPY` file paths work only behind `--copy-dir` and only from
+  superuser sessions; otherwise stream
   from the client. See [LOADING-CSV.md](LOADING-CSV.md) for the
   details and the loader mitigations. Note that transaction, online-backup
   and timestamp-type behaviour is as described in §1 of this guide.
@@ -242,7 +243,7 @@ The following known limitations touch data safety:
 | Guarded division errors on discarded rows; window `EXCLUDE` boundary differences | Open (M) | Verify window `EXCLUDE` results against your current system on boundary shapes. (A *computed* `NaN` in a standard or moving-aggregate window result stays `NaN`; the extension windows `prds`, `differ` and `mmed` keep their documented NaN rules, and a `NaN` stored in a table column reads back as NULL — see USER-GUIDE.) |
 | Backup limits: client disconnect does not cancel a running backup; orphan `.checksums-*.tmp` files; plain `verify` trusts CRC32C | Open (L/M) | Let backups finish; use `admin verify --deep`; run `admin verify-data` on every restored tree. |
 | Per-session `SET esuyo_query_memory_limit` | Bounded | Non-superuser sessions can only lower an operator-set limit (or reset it to the operator value); raising it or setting `0` requires a superuser session (`42501`). Treat superuser SQL clients as fully trusted. |
-| Server-side `COPY` needs `--copy-dir` | By design | Either run the server with `--copy-dir` pointing at the directory holding your files, or stream via client-side `COPY` (`cur.copy()`). Timestamps with a space (`2026-12-11 09:30:00`) are accepted in CSV where the format allows them; validate a sample load first. |
+| Server-side `COPY` needs `--copy-dir` and a superuser session | By design | Either run the server with `--copy-dir` pointing at the directory holding your files and connect as superuser (table privileges alone never reach a server file; `42501` otherwise), or stream via client-side `COPY` (`cur.copy()`). Timestamps with a space (`2026-12-11 09:30:00`) are accepted in CSV where the format allows them; validate a sample load first. |
 
 Additionally, materialized views and tiering are not part of this
 build. Do not build your workflow around them. Constraints are

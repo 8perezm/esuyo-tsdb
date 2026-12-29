@@ -21,9 +21,11 @@ backup behaviour see [SAFE-USE.md](SAFE-USE.md) and
   index or column context. Validate the file first (the loader does, with
   physical line numbers) and never start a COPY if any row is bad.
 - **Server-side COPY file paths are off by default.** `COPY t FROM '/path/file.csv'`
-  is refused with `42501` unless the server is started with `--copy-dir`;
-  stream the file from the client (`\copy` or `cur.copy()`), in bounded
-  chunks, or enable the copy dir (see the user guide's COPY section).
+  is refused with `42501` unless the server is started with `--copy-dir`
+  and the session is a superuser (an `INSERT`/`SELECT` grant alone never
+  reaches a server file); stream the file from the client (`\copy` or
+  `cur.copy()`), in bounded chunks, or enable the copy dir (see the user
+  guide's COPY section).
 - **`HEADER match` needs an explicit column list.** Without one, header
   names are compared positionally and the error is
   `column name mismatch in header line field N`.

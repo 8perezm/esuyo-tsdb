@@ -300,7 +300,8 @@ with a `DOUBLE` price schema on the generated dataset, so §5's ten
 queries no longer describe the tiny-CSV results above.
 
 `COPY ... FROM STDIN` streams from the client; server-side file paths are
-refused (`42501`) unless the server is started with `--copy-dir`. psycopg's
+refused (`42501`) unless the server is started with `--copy-dir` and the
+session is a superuser (table privileges alone never suffice). psycopg's
 `cur.copy()` is the reliable path. `examples/load_ticks.py` is a complete,
 verified loader that recreates the tables and streams in 1 MiB blocks:
 
@@ -432,7 +433,7 @@ and [CLUSTERING.md](CLUSTERING.md). Optional HTTP health/metrics:
 | Linux only | No Windows/macOS v1 build | Use a Linux host or container. |
 | No `TIMESTAMPTZ` | Offsets normalised to UTC, naïve stored verbatim | Pick one convention; convert in the client. |
 | `FILL(...)` on a filtered query | Emits buckets across a wider range than the filter suggests | Verify row counts; compute gaps in SQL if needed. |
-| Server-side `COPY ... FROM '/path'` | Rejected `42501` by default | Stream via `cur.copy()` / `\copy`, or start with `--copy-dir`. |
+| Server-side `COPY ... FROM '/path'` | Rejected `42501` by default, and for non-superuser sessions even with `--copy-dir` | Stream via `cur.copy()` / `\copy`, or start with `--copy-dir` and connect as superuser. |
 | Transactions | `ROLLBACK` is advisory; savepoints are no-ops | Use `autocommit=True` and rely on atomic COPY. |
 | `MERGE`, recursive CTEs, unsupported correlated shapes | `0A000` refused | Rewrite as supported joins/CTEs. |
 | `last(px) OVER (...)` | Unsupported window aggregate | `LATEST ON` or `WINDOW JOIN ... LAST(q.px)`. |
