@@ -420,10 +420,31 @@ impl Engine {
         // right after its own boot-form recover_all). Plain opens
         // get legacy recovery so no-replay callers (backup staging
         // stats) never lose overlays/rows to a cut nothing re-lands.
+        // #450 F2: when this open will replay the WAL under
+        // `<root>/wal`, let `Database::open` perform the boot's
+        // one `Wal::open` (writer branch) and reuse its tip for
+        // the boot cut; the same `Arc<Wal>` is attached to repl
+        // state below so `init_replication` does not rescan. An
+        // already-open WAL on the state supplies the tip directly.
+        // Custom/external wal dirs keep the predicate fallback at
+        // open time (`init_replication` still records its tip
+        // before its own boot-form `recover_all`).
+        let (boot_wal_config, boot_wal_tip) = match &options.replication {
+            Some(state) => match state.wal() {
+                Some(w) => (None, Some(w.last_seq())),
+                None if state.wal_dir() == root_buf.join("wal") => {
+                    (Some(state.config().wal_config()), None)
+                }
+                None => (None, None),
+            },
+            None => (None, None),
+        };
         let db = Database::open_with_tiers_boot_cut(
             &root_buf,
             &options.tiers,
             options.replication.is_some(),
+            boot_wal_config,
+            boot_wal_tip,
             // #509 review: thread the REAL WAL location (the
             // replication state's configured dir) into recovery;
             // tier-resident partitions defer missing overlay
@@ -431,6 +452,9 @@ impl Engine {
             // per-partition-path guess.
             options.replication.as_ref().map(|s| s.wal_dir()),
         )?;
+        if let (Some(state), Some(wal)) = (&options.replication, db.boot_wal()) {
+            state.attach_wal(wal);
+        }
         // DELETE design §8.4.3 rule 1: in replicated mode a node never
         // changes its layout on its own. The leader logs SealPartition
         // records that every node applies at the same log position;
