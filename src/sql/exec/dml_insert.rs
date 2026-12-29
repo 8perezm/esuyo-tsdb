@@ -648,14 +648,14 @@ fn raft_append_partitioned(
     // report success (or release the reservation as reusable) until
     // the leader SM has applied this entry.
     let prof_applied = crate::repl::raft::RaftProfileTimer::new();
-    let applied_ok = state.wait_for_seq(log_idx + 1, std::time::Duration::from_secs(65));
+    // #526: shared post-commit apply wait (prompt core-stopped error
+    // instead of the full 65 s deadline). Any failure here still
+    // poisons the pipeline reservation below.
+    let applied_res = rt.wait_applied_after_commit_cancellable(state, log_idx, &|| Ok(()));
     prof_applied.record(crate::repl::raft::RAFT_PROFILE_ENGINE_WAIT_APPLIED);
-    if !applied_ok {
+    if let Err(e) = applied_res {
         rt.pipeline_complete(&keys, false);
-        return Err(Error::OutcomeUnknown(format!(
-            "raft entry {log_idx} committed but not yet applied on this leader; \
-             outcome unknown — re-read the linearizable count before retrying"
-        )));
+        return Err(e);
     }
     rt.pipeline_complete(&keys, true);
     Ok(total)

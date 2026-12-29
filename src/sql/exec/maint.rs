@@ -164,7 +164,7 @@ pub(super) fn repl_seal(
                     check_token(cancel)?;
                     sealed = Some(partitions_with_rows(engine, table, &dates)?);
                     let idx = rt.propose_blocking(seal_entries_from_captures(&tname, &captures))?;
-                    wait_applied_after_propose(&state, idx, cancel)?;
+                    rt.wait_applied_after_commit_cancellable(&state, idx, &|| check_token(cancel))?;
                 }
             }
             if let Some(sealed) = sealed {
@@ -504,11 +504,12 @@ fn raft_seal_targets_now(
     let captures = capture_seal_entries(&fresh, &targets)?;
     let idx = rt.propose_blocking(seal_entries_from_captures(fresh.name(), &captures))?;
     // #522: caller holds gate+barrier; do not release them before
-    // the SM applies the seal records (see `wait_applied_after_propose`).
+    // the SM applies the seal records (see
+    // `RaftRuntime::wait_applied_after_commit_cancellable`).
     let state = engine
         .replication()
         .ok_or_else(|| Error::Repl("replication not configured".into()))?;
-    wait_applied_after_propose(&state, idx, cancel)?;
+    rt.wait_applied_after_commit_cancellable(&state, idx, &|| check_token(cancel))?;
     Ok((true, targets))
 }
 
@@ -727,41 +728,11 @@ pub(super) fn wait_vacuum_before_reserve(
     crate::bg_vacuum::wait_pending_vacuum_cancellable(root, &targets, &|| check_token(cancel))
 }
 
-/// #522: wait (still under the caller's write gate + pipeline
-/// barrier) until this leader's SM has APPLIED the just-proposed
-/// Raft entry at `raft_index`. The `propose_blocking` reply fires
-/// at Raft commit, which can lead SM apply: without this wait the
-/// barrier drops while the layout record is committed-but-unapplied,
-/// and a queued INSERT then reseeds its `start_row` from the
-/// pre-publish physical count (its seed waits only see bg jobs
-/// already scheduled by applied records) — the Append applies
-/// after the publish and LogGaps on every node. Waiting here makes
-/// the submit-lock handoff itself carry the ordering: when the
-/// barrier drops, the layout record has applied and scheduled its
-/// bg job, which the reserver's seed wait then observes. SM apply
-/// needs none of the gate/barrier/submit locks held here.
-#[cfg(feature = "server")]
-fn wait_applied_after_propose(
-    state: &crate::repl::state::ReplState,
-    raft_index: u64,
-    cancel: Option<&CancelToken>,
-) -> Result<()> {
-    let seq = raft_index.saturating_add(1);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(65);
-    loop {
-        check_token(cancel)?;
-        if state.wait_for_seq(seq, std::time::Duration::from_millis(200)) {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(Error::OutcomeUnknown(format!(
-                "raft entry {raft_index} committed but not yet applied on this leader \
-                 (applied_seq={}); outcome unknown — retry after re-reading",
-                state.applied_seq()
-            )));
-        }
-    }
-}
+// #522/#526: the post-propose apply wait the maintenance callers
+// above run under the write gate + pipeline barrier lives on
+// `RaftRuntime::wait_applied_after_commit_cancellable`, so the
+// core-stopped check between 200 ms slices is shared with every
+// other post-commit apply wait instead of being re-derived here.
 
 /// Standalone (no WAL) `SEAL TABLE`: schedule the build in the background
 /// and wait for its short publish (no INSERT-path lock held).
@@ -1181,7 +1152,9 @@ pub(super) fn repl_compress(
                             // #522: same applied-before-barrier-release
                             // ordering as vacuum/seal (the inline close
                             // publish lands inside apply).
-                            wait_applied_after_propose(&state, idx, cancel)?;
+                            rt.wait_applied_after_commit_cancellable(&state, idx, &|| {
+                                check_token(cancel)
+                            })?;
                             // The close must actually have landed before we record
                             // descriptors: a deferred/skipped close would otherwise
                             // let the CompressPartition fence on `require_closed`.
@@ -1671,7 +1644,7 @@ pub(super) fn repl_vacuum(
                 {
                     check_token(cancel)?;
                     let idx = rt.propose_blocking(vacuum_entries_from_captures(&captures))?;
-                    wait_applied_after_propose(&state, idx, cancel)?;
+                    rt.wait_applied_after_commit_cancellable(&state, idx, &|| check_token(cancel))?;
                     logged = true;
                 }
             }

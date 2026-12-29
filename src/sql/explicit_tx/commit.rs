@@ -689,12 +689,9 @@ impl crate::Engine {
                     drop(_delete_guards);
                     drop(_barrier);
                     drop(_gate);
-                    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
-                        return Err(Error::OutcomeUnknown(format!(
-                            "raft entry {idx} committed but not yet applied on this leader; \
-                             outcome unknown — re-read the row count before retrying"
-                        )));
-                    }
+                    // #526: shared post-commit apply wait (prompt
+                    // core-stopped error).
+                    rt.wait_applied_after_commit_cancellable(&state, idx, &|| Ok(()))?;
                     Ok(rows)
                 }
                 #[cfg(not(feature = "server"))]

@@ -918,12 +918,8 @@ impl CopyTxState {
                 }])?
             };
             let log_idx = rt.await_pipeline_reply(rx)?;
-            if !state.wait_for_seq(log_idx + 1, std::time::Duration::from_secs(65)) {
-                return Err(Error::OutcomeUnknown(format!(
-                    "raft entry {log_idx} committed but not yet applied on this leader; \
-                     COPY outcome unknown — re-read the row count before retrying"
-                )));
-            }
+            // #526: shared post-commit apply wait (prompt core-stopped error).
+            rt.wait_applied_after_commit_cancellable(&state, log_idx, &|| Ok(()))?;
             self.apply_landed(&slice_rows);
             Ok(slice_rows.iter().map(|(_, n)| *n).sum())
         }
@@ -1800,12 +1796,8 @@ impl CopyTxState {
             // then wait off-lock.
             drop(_barrier);
             drop(_gate);
-            if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
-                return Err(Error::OutcomeUnknown(format!(
-                    "raft entry {idx} committed but not yet applied on this leader; \
-                     outcome unknown — re-read the row count before retrying"
-                )));
-            }
+            // #526: shared post-commit apply wait (prompt core-stopped error).
+            rt.wait_applied_after_commit_cancellable(&state, idx, &|| Ok(()))?;
             if timing {
                 crate::log_line!(
                     "[commit-timing] raft tx {} proposal+apply {:?}",
