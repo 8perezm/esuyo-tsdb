@@ -369,6 +369,18 @@ struct Inner {
     /// barrier cross-check; distinct from the durable `synced_seq`
     /// watermark above, which this machinery never touches).
     pipeline_last_submitted_seq: u64,
+    /// #561 lifecycle fence: set by [`ReplState::close_persist`]
+    /// when the owning engine shuts down, under the same inner
+    /// mutex `persist_locked` is called with — so closing waits
+    /// for any in-flight persist to finish, and every later
+    /// persist on this instance fails with an error instead of
+    /// writing. Detached threads of a dropped engine holding
+    /// `Arc<ReplState>` therefore cannot rename stale state over
+    /// a successor's `.repl_state` after the data-dir lock is
+    /// released and the root reopened. No global registry: a
+    /// fresh instance is never closed, and constructing one has
+    /// no effect on any other instance (#606/#607/#608).
+    closed: bool,
 }
 
 impl std::fmt::Debug for ReplState {
@@ -384,86 +396,10 @@ impl std::fmt::Debug for ReplState {
     }
 }
 
-/// #587 per-root persist ownership: exactly one `ReplState`
-/// instance per root may rename onto `.repl_state` — the newest
-/// one constructed in this process. The generation counter lives
-/// behind the same mutex that `persist_locked` holds across its
-/// check + write + rename, so claiming ownership in
-/// [`ReplState::new`] cannot interleave with an older instance's
-/// rename. Older instances' persists become quiet no-ops (see
-/// `persist_locked`): their detached threads (checkpoint/bg
-/// workers holding `Arc<ReplState>` across a drop+reopen) can no
-/// longer move floors/role/term backwards over the successor's
-/// state. Persisted fields may legitimately move DOWN on the
-/// owning instance (snapshot install resets floors/lineage —
-/// `force_set_applied_for_snapshot_install`, `forget_synced`;
-/// `needs_snapshot_seq` clearing; role transitions such as
-/// unfence), which is why the fence is ownership-based rather
-/// than a field-wise max. Two *processes* on one root are
-/// already excluded by the data-dir lock (`acquire_root_lock`
-/// in `database.rs`: exclusive flock on `<root>/.lock`, second
-/// process refused); same-process re-opens share that lock by
-/// design, hence this in-process generation.
-struct RootPersistOwner {
-    generation: Mutex<u64>,
-}
-
-fn root_persist_owners() -> &'static Mutex<std::collections::HashMap<PathBuf, Arc<RootPersistOwner>>>
-{
-    static OWNERS: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<PathBuf, Arc<RootPersistOwner>>>,
-    > = std::sync::OnceLock::new();
-    OWNERS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Claim persist ownership for `root`: bump the root's generation
-/// (superseding every earlier instance in this process) and sweep
-/// crash-leftover `.repl_state.tmp.*` files (#588) while holding
-/// the owner lock, so no older instance can be mid-rename.
-fn claim_persist_ownership(root: &Path) -> (Arc<RootPersistOwner>, u64) {
-    let key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let owner = {
-        let mut map = root_persist_owners()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        map.entry(key)
-            .or_insert_with(|| {
-                Arc::new(RootPersistOwner {
-                    generation: Mutex::new(0),
-                })
-            })
-            .clone()
-    };
-    let mut gen = owner.generation.lock().unwrap_or_else(|p| p.into_inner());
-    *gen += 1;
-    let mine = *gen;
-    if let Ok(rd) = fs::read_dir(root) {
-        for entry in rd.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".repl_state.tmp")
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
-    drop(gen);
-    (owner, mine)
-}
-
 pub struct ReplState {
     root: PathBuf, // empty for in-memory
     config: ReplConfig,
     inner: Mutex<Inner>,
-    /// #587: this instance's persist-ownership claim for `root`
-    /// (`None` for an empty in-memory root, which never touches
-    /// disk). Only the claim holding the current generation may
-    /// persist; see [`RootPersistOwner`].
-    persist_owner: Option<Arc<RootPersistOwner>>,
-    persist_generation: u64,
-    /// One-time log when a stale persist is skipped (#587).
-    persist_stale_logged: std::sync::atomic::AtomicBool,
     raft_info: RwLock<RaftStatusInfo>,
     changed: Condvar,
     /// Pipeline apply-turn condvar, split from `changed`: turn
@@ -736,26 +672,15 @@ impl ReplState {
             pipeline_entries: BTreeMap::new(),
             pipeline_in_flight: 0,
             pipeline_last_submitted_seq: 0,
+            closed: false,
         };
         if !config.node_id.trim().is_empty() {
             inner.node_id = config.node_id.clone();
         }
-        // #587: claim persist ownership before anything can persist
-        // (including the initial-role `set_role` below); this
-        // supersedes any earlier instance on this root in-process.
-        let (persist_owner, persist_generation) = if root.as_os_str().is_empty() {
-            (None, 0)
-        } else {
-            let (owner, gen) = claim_persist_ownership(&root);
-            (Some(owner), gen)
-        };
         let state = Arc::new(ReplState {
             root: root.clone(),
             config: config.clone(),
             inner: Mutex::new(inner),
-            persist_owner,
-            persist_generation,
-            persist_stale_logged: Default::default(),
             raft_info: RwLock::new(RaftStatusInfo::default()),
             changed: Condvar::new(),
             turn_changed: Condvar::new(),
@@ -1126,6 +1051,23 @@ impl ReplState {
     // retires the pair from certification entirely in Step 1c.)
 
     fn persist_locked(&self, g: &Inner) -> Result<()> {
+        // #561/#606 lifecycle fence: a closed instance (its engine
+        // was dropped — see `close_persist`) must never write
+        // `.repl_state` again, and the failure is an error, never
+        // a silent Ok: callers that treat Ok as durable (promote,
+        // set_role/bump_term, mark_synced_to, acked-floor persist)
+        // must see the refusal. The check rides the caller's
+        // inner-lock guard, so it is atomic against `close_persist`
+        // setting the flag under the same mutex. Every in-process
+        // writer of `.repl_state` funnels through here; the only
+        // direct writers outside are offline seeding of a
+        // non-live restore tree under `<dest>/.lock`
+        // (`ops::backup::write_seeded_repl_state`).
+        if g.closed {
+            return Err(Error::Repl(
+                "replication state is closed (engine dropped); persist refused".into(),
+            ));
+        }
         let durable_applied = Self::durable(g);
         let persisted_synced = g.synced_seq;
         let persisted_seal = g.seal_synced_seq;
@@ -1140,43 +1082,6 @@ impl ReplState {
                 .store(persisted_seal, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
-        // #587 ownership fence: only the newest instance constructed
-        // for this root in this process may persist. A stale
-        // instance (detached checkpoint/bg thread of a dropped
-        // predecessor) skips quietly — `Ok`, no write, mirrors
-        // untouched — so it can never rename older floors/role/
-        // term over the successor's `.repl_state`, whatever order
-        // the two persists land in. The owner lock is held across
-        // the write+rename below, and `claim_persist_ownership`
-        // bumps the generation under the same lock, so the check
-        // and the rename are atomic against a successor's claim.
-        // Every in-process writer of `.repl_state` funnels through
-        // here; the only direct writers outside are offline
-        // seeding of a non-live restore tree
-        // (`ops::backup::write_seeded_repl_state`, whose
-        // scaffolding state was dropped first).
-        let _persist_guard = match &self.persist_owner {
-            Some(owner) => {
-                let gen = owner.generation.lock().unwrap_or_else(|p| p.into_inner());
-                if *gen != self.persist_generation {
-                    if !self
-                        .persist_stale_logged
-                        .swap(true, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        crate::log_line!(
-                            "[repl] stale ReplState persist skipped for {} \
-                             (generation {} < {}; successor owns .repl_state, #587)",
-                            self.root.display(),
-                            self.persist_generation,
-                            *gen
-                        );
-                    }
-                    return Ok(());
-                }
-                Some(gen)
-            }
-            None => None,
-        };
         fs::create_dir_all(&self.root)?;
         // #561: a unique tmp name per persist. Two `ReplState`
         // instances on one root can persist concurrently — a
@@ -2479,6 +2384,20 @@ impl ReplState {
     pub(crate) fn serves_replicas(&self) -> bool {
         self.serves_replicas
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Close this instance's persist path (#561 lifecycle): after
+    /// this call every persist fails with an error (never a
+    /// silent Ok). Called by `Engine`'s `Drop` BEFORE the engine's
+    /// fields drop (which releases `<root>/.lock`), so a successor
+    /// opening the root afterwards can never race a detached
+    /// thread of the dropped engine persisting stale state.
+    /// Taking the inner mutex waits for any in-flight persist
+    /// (callers hold it across the file write) to finish first.
+    /// Idempotent. Standalone `ReplState`s with no engine are
+    /// never closed by construction and persist normally.
+    pub(crate) fn close_persist(&self) {
+        self.lock_inner().closed = true;
     }
 
     /// Fsync the current in-memory state to `.repl_state`.
@@ -4023,20 +3942,23 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// #587: a stale (superseded) instance's persist must be a
-    /// quiet no-op — it cannot move term/role/floors backwards
-    /// over the successor's persisted state, in any call order.
-    /// Reviewer probe shape (PROBE_ROLE): B bumps term to 2 and
-    /// fences; A's detached persist landing last must not unfence
-    /// the node or drop the term.
+    /// #561/#606 lifecycle: an instance closed by its engine's
+    /// drop (`close_persist`, as `Engine::drop` calls it) fails
+    /// every later persist with an error — never a silent Ok —
+    /// and cannot move term/role/floors backwards over a
+    /// successor's persisted state. Reviewer probe shape
+    /// (PROBE_ROLE): B bumps term to 2 and fences; closed A's
+    /// persist landing last must refuse, leaving B's state exact.
     #[test]
-    fn stale_instance_persist_never_regresses_successor_state() {
+    fn closed_instance_persist_fails_and_never_regresses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
         a.set_role(Role::Leader).expect("a leader");
-        // Successor B is constructed on the same root (in-process
-        // reopen): B now owns every persist for this root.
+        // Engine A dropped: its Drop closes A's persist path
+        // before the data-dir lock is released.
+        a.close_persist();
+        // Successor B opens the same root and advances state.
         let b = ReplState::new(root.clone(), ReplConfig::default()).expect("state b");
         let t2 = b.bump_term().expect("bump term");
         b.set_role(Role::Fenced).expect("b fenced");
@@ -4054,25 +3976,33 @@ mod tests {
             1094,
             "B applied persisted: {want}"
         );
-        // A's detached thread finishes its persist last — quiet
-        // no-op, and the file is byte-identical afterwards.
-        a.persist_state().expect("stale persist is a quiet no-op");
+        // A's detached threads finish late: every persist class
+        // refuses loudly (error, not Ok) and the file is untouched.
+        assert!(a.persist_state().is_err(), "closed persist_state must Err");
+        assert!(
+            a.set_role(Role::Leader).is_err(),
+            "closed set_role must Err"
+        );
+        assert!(a.bump_term().is_err(), "closed bump_term must Err");
         let after = state_file_text(&root);
-        assert_eq!(after, want, "stale persist must not touch .repl_state");
+        assert_eq!(after, want, "closed persist must not touch .repl_state");
         drop(b);
         let c = ReplState::new(root.clone(), ReplConfig::default()).expect("reopen");
         assert_eq!(c.term(), t2, "term must not regress on reopen");
         assert_eq!(c.role(), Role::Fenced, "fence must survive reopen");
         assert_eq!(c.persisted_applied_seq(), 1094);
-        eprintln!("stale_instance_persist cases examined: N=3 (role+term, applied floor, reopen)");
+        eprintln!(
+            "closed_instance_persist cases examined: \
+             N=4 (persist_state/set_role/bump_term refuse, reopen exact)"
+        );
     }
 
-    /// #587: the fence is ownership-based, not field-max: the
-    /// owning (newest) instance may legitimately persist DOWN
-    /// moves — snapshot-install floor resets, snapshot-base
-    /// identity, role transitions (unfence). Each case asserts
-    /// the file really moved down, proving the fence does not
-    /// block legitimate rewinds on the owner.
+    /// #561 lifecycle: the fence is closed-vs-open, not field-max:
+    /// a live instance may legitimately persist DOWN moves —
+    /// snapshot-install floor resets, snapshot-base identity,
+    /// role transitions (unfence) — while a closed instance may
+    /// not persist at all. Each case asserts the file really
+    /// moved down on the live instance.
     #[test]
     fn newest_instance_legit_down_persists_are_allowed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4125,16 +4055,18 @@ mod tests {
         );
     }
 
-    /// #588: constructing a state sweeps SIGKILL-leftover
-    /// `.repl_state.tmp.*` files (under the persist-owner lock, so
-    /// no live persist is mid-rename), leaving `.repl_state`
-    /// itself untouched.
+    /// #588/#609: SIGKILL-leftover `.repl_state.tmp.*` files are
+    /// swept by the fresh `<root>/.lock` holder at engine open —
+    /// never by `ReplState::new` (which runs before the lock in
+    /// server startup and must delete nothing) — leaving
+    /// `.repl_state` itself untouched.
     #[test]
-    fn startup_sweeps_persist_tmp_leftovers() {
+    fn fresh_engine_open_sweeps_persist_tmp_leftovers() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let first = ReplState::new(root.clone(), ReplConfig::default()).expect("state 1");
         first.set_role(Role::Leader).expect("leader");
+        first.close_persist();
         let want = state_file_text(&root);
         drop(first);
         for i in 0..3 {
@@ -4144,7 +4076,18 @@ mod tests {
             )
             .expect("leftover tmp");
         }
-        let _second = ReplState::new(root.clone(), ReplConfig::default()).expect("state 2");
+        // Constructing a bare state must NOT sweep (#609).
+        let _bare = ReplState::new(root.clone(), ReplConfig::default()).expect("bare state");
+        let still: Vec<String> = std::fs::read_dir(&root)
+            .expect("read root")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".repl_state.tmp"))
+            .collect();
+        assert_eq!(still.len(), 3, "bare ReplState::new must sweep nothing");
+        drop(_bare);
+        // Engine open takes the fresh writer lock and sweeps.
+        let _engine = crate::Engine::open(&root).expect("engine open sweeps");
         let leftovers: Vec<String> = std::fs::read_dir(&root)
             .expect("read root")
             .filter_map(|e| e.ok())

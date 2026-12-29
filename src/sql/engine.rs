@@ -346,6 +346,22 @@ pub struct Engine {
     pub(crate) row_locks: Arc<locks::LockManager>,
 }
 
+impl Drop for Engine {
+    /// #561 lifecycle: close the replication state's persist path
+    /// before any field drops. Field drop order then releases
+    /// `<root>/.lock` (via `Database`), and only after that can a
+    /// successor open the root — by which point detached threads
+    /// of this engine still holding `Arc<ReplState>` fail their
+    /// persists with an error instead of renaming stale state
+    /// over the successor's `.repl_state`. `close_persist` takes
+    /// the state's inner mutex, waiting out any in-flight persist.
+    fn drop(&mut self) {
+        if let Some(state) = &self.options.replication {
+            state.close_persist();
+        }
+    }
+}
+
 impl Engine {
     /// An engine holding tables in memory only.
     pub fn in_memory() -> Self {
