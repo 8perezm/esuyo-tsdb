@@ -720,12 +720,18 @@ impl<'a> ExprPlanner<'a> {
     ) -> Result<Expr> {
         // FILTER is folded into the value argument of the aggregate
         // window functions (sum/avg/min/max/count and the moving
-        // aggregates) by `wrap_filter_arg`; every other window
-        // function has no aggregate input to filter.
+        // aggregates) by `wrap_filter_arg`; `first`/`last` keep a
+        // genuine NULL extremal value (#293), so their FILTER is
+        // instead carried as the def's second operand (a row flag)
+        // and only passing rows compete for the frame edge (#598).
+        // Every other window function has no aggregate input to
+        // filter.
         if filter.is_some()
             && !matches!(
                 name,
-                "sum"
+                "first"
+                    | "last"
+                    | "sum"
                     | "avg"
                     | "min"
                     | "max"
@@ -1205,6 +1211,10 @@ impl<'a> ExprPlanner<'a> {
                     } else {
                         WindowFunc::LastValue
                     };
+                    // FILTER rides on `arg2` (unused by first/last
+                    // value): only rows whose flag is TRUE compete
+                    // for the frame edge.
+                    arg2 = filter;
                     (func, Some(a), false, 0, None, ty)
                 } else if matches!(
                     agg,

@@ -155,12 +155,33 @@ fn pivot_column(value_column: &[AstExpr]) -> Result<String> {
     }
 }
 
+/// Whether an aggregate keeps genuine NULL inputs as competing
+/// rows, so folding the pivot condition into its argument with
+/// `CASE WHEN ... THEN arg END` would be wrong: a filtered-out row
+/// would arrive as a NULL value and could win (issues #293/#598).
+/// These aggregates must instead take the pivot condition as a
+/// `FILTER (WHERE ...)` clause, which the planner carries as a
+/// row-rejecting flag operand exactly for them.
+fn filter_sensitive(fname: &str) -> bool {
+    let base = fname.rsplit('.').next().unwrap_or(fname);
+    matches!(
+        base,
+        "first" | "last" | "array_agg" | "json_agg" | "jsonb_agg"
+    )
+}
+
 /// One aggregate's rendered SQL template and output-name suffix.
 struct AggTemplate {
     sql: String,
     /// The aggregate's single argument expression, rendered as SQL.
     arg_sql: String,
     suffix: String,
+    /// Function name as written (lowercased), for FILTER rendering.
+    fname: String,
+    /// `DISTINCT ` or empty, for FILTER rendering.
+    distinct: String,
+    /// True when the pivot condition must use FILTER, not CASE.
+    sensitive: bool,
 }
 
 fn aggregate_template(agg: &sast::ExprWithAlias) -> Result<AggTemplate> {
@@ -205,7 +226,14 @@ fn aggregate_template(agg: &sast::ExprWithAlias) -> Result<AggTemplate> {
     } else {
         ""
     };
-    // The argument is wrapped in CASE per pivot value below.
+    // The argument is wrapped in CASE per pivot value below (or the
+    // condition becomes a FILTER clause for filter-sensitive
+    // aggregates; see `filter_sensitive`).
+    if f.over.is_some() {
+        return Err(Error::Unsupported(
+            "PIVOT aggregate OVER (window function) is not supported".into(),
+        ));
+    }
     let order = if !list.clauses.is_empty() || !f.within_group.is_empty() {
         return Err(Error::Unsupported(
             "PIVOT aggregate ORDER BY / WITHIN GROUP is not supported".into(),
@@ -213,10 +241,14 @@ fn aggregate_template(agg: &sast::ExprWithAlias) -> Result<AggTemplate> {
     } else {
         String::new()
     };
+    let sensitive = filter_sensitive(&fname);
     Ok(AggTemplate {
         sql: format!("{fname}({distinct}{{}}{order})"),
         arg_sql: first.to_string(),
         suffix,
+        fname,
+        distinct: distinct.to_string(),
+        sensitive,
     })
 }
 
@@ -303,7 +335,20 @@ pub fn pivot_sql(
                 format!("{} = {}", qi(&pcol), value_literal)
             };
             let case = format!("CASE WHEN {cond} THEN {} END", tpl.arg_sql);
-            let mut expr = tpl.sql.replacen("{}", &case, 1);
+            // Filter-sensitive aggregates (first/last/array_agg/
+            // json_agg/jsonb_agg) keep genuine NULLs, so a CASE
+            // argument would let other pivot values' rows compete
+            // as NULLs and win the edge (issue #598). FILTER rejects
+            // those rows outright, exactly like the equivalent
+            // hand-written FILTER query.
+            let mut expr = if tpl.sensitive {
+                format!(
+                    "{}({}{}) FILTER (WHERE {cond})",
+                    tpl.fname, tpl.distinct, tpl.arg_sql
+                )
+            } else {
+                tpl.sql.replacen("{}", &case, 1)
+            };
             if let Some(default) = default_on_null {
                 expr = format!("COALESCE({expr}, {})", default);
             }
@@ -568,6 +613,11 @@ fn wrap_agg_text(agg: &str, cond: &str) -> Result<String> {
         return Err(Error::Unsupported(
             "PIVOT aggregate needs a single column argument".into(),
         ));
+    }
+    // Filter-sensitive aggregates take FILTER, not CASE (see
+    // `filter_sensitive` and issue #598).
+    if filter_sensitive(&name.trim().to_ascii_lowercase()) {
+        return Ok(format!("{}({}) FILTER (WHERE {})", name, arg, cond));
     }
     Ok(format!("{}(CASE WHEN {} THEN {} END)", name, cond, arg))
 }

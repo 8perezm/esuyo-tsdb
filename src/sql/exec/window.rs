@@ -974,6 +974,7 @@ fn window_exclude_direct(
     exclude: WindowExclude,
     sorted: &[usize],
     arg_vals: &[Value],
+    flag_vals: &[Value],
     result: &mut [Value],
     frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
     peer_start: &[usize],
@@ -1057,14 +1058,19 @@ fn window_exclude_direct(
             result[row] = finalize_agg(&st, a, dict)?;
             continue;
         }
+        // FILTER flag on first/last value (see the regular kernel):
+        // excluded and filter-rejected rows never compete.
+        let passes = |p: usize| -> bool {
+            def.arg2.is_none() || matches!(flag_vals[sorted[p]], Value::Bool(true))
+        };
         result[row] = match def.func {
             WindowFunc::FirstValue => (l..=r)
-                .find(|&p| !is_excluded(p))
+                .find(|&p| !is_excluded(p) && passes(p))
                 .map(|p| arg_vals[sorted[p]].clone())
                 .unwrap_or(Value::Null),
             WindowFunc::LastValue => (l..=r)
                 .rev()
-                .find(|&p| !is_excluded(p))
+                .find(|&p| !is_excluded(p) && passes(p))
                 .map(|p| arg_vals[sorted[p]].clone())
                 .unwrap_or(Value::Null),
             WindowFunc::NthValue => {
@@ -1415,6 +1421,7 @@ fn compute_window_columns_generic(
                     exclude_mode,
                     &sorted,
                     &arg_vals,
+                    &arg2_vals,
                     &mut result,
                     &frame_range,
                     &peer_start,
@@ -1546,23 +1553,38 @@ fn compute_window_columns_generic(
                         }
                     }
                     WindowFunc::FirstValue => {
+                        // FILTER (rides on `arg2`): only passing
+                        // rows compete for the frame edge (#598).
+                        let passes = |p: usize| -> bool {
+                            def.arg2.is_none() || matches!(arg2_vals[sorted[p]], Value::Bool(true))
+                        };
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
                                 check_token(cancel)?;
                             }
                             result[row] = match frame_range(pos) {
-                                Some((l, _)) => arg_vals[sorted[l]].clone(),
+                                Some((l, r)) => (l..=r)
+                                    .find(|&p| passes(p))
+                                    .map(|p| arg_vals[sorted[p]].clone())
+                                    .unwrap_or(Value::Null),
                                 None => Value::Null,
                             };
                         }
                     }
                     WindowFunc::LastValue => {
+                        let passes = |p: usize| -> bool {
+                            def.arg2.is_none() || matches!(arg2_vals[sorted[p]], Value::Bool(true))
+                        };
                         for (pos, &row) in sorted.iter().enumerate() {
                             if pos & (CHUNK_ROWS - 1) == 0 {
                                 check_token(cancel)?;
                             }
                             result[row] = match frame_range(pos) {
-                                Some((_, r)) => arg_vals[sorted[r]].clone(),
+                                Some((l, r)) => (l..=r)
+                                    .rev()
+                                    .find(|&p| passes(p))
+                                    .map(|p| arg_vals[sorted[p]].clone())
+                                    .unwrap_or(Value::Null),
                                 None => Value::Null,
                             };
                         }

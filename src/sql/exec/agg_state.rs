@@ -1711,9 +1711,10 @@ pub(super) fn kern_count_star(
     Ok(())
 }
 
-pub(super) fn kern_count_first_last<F: Fn(usize) -> bool>(
+pub(super) fn kern_count_first_last<F: Fn(usize) -> bool, G: Fn(usize) -> bool>(
     func: AggFunc,
     is_null: F,
+    flag_ok: G,
     accs: &mut [Acc],
     di: usize,
     stride: usize,
@@ -1725,7 +1726,10 @@ pub(super) fn kern_count_first_last<F: Fn(usize) -> bool>(
     for i in 0..len {
         // COUNT skips NULL arguments; first()/last() do not: the
         // extremal row wins even when its value is NULL (#293).
-        if !kept(mask, i) || (func == AggFunc::Count && is_null(i)) {
+        // A row rejected by a FILTER flag never competes at all
+        // (#598): `flag_ok` is the constant-true predicate for
+        // unfiltered aggregates.
+        if !kept(mask, i) || !flag_ok(i) || (func == AggFunc::Count && is_null(i)) {
             continue;
         }
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
