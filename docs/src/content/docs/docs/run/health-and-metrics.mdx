@@ -1,0 +1,81 @@
+---
+title: Health and metrics
+description: Health and readiness checks and Prometheus metrics.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+The server and the gateway can serve health checks and Prometheus metrics over
+HTTP. This is off by default.
+
+## Turn it on
+
+```sh
+esuyo-server --data-dir ./db --password-file ./db.password \
+    --metrics-listen 127.0.0.1:9187
+```
+
+```sh
+curl http://127.0.0.1:9187/health
+curl http://127.0.0.1:9187/ready
+```
+
+```text
+ok
+ready
+```
+
+| Path | 200 means | Otherwise |
+|---|---|---|
+| `/health` | The process is up and the data folder is writable | 503 |
+| `/ready` | The node accepts queries. A gateway knows a leader | 503 `not ready` |
+| `/metrics` | Metrics in Prometheus text format | |
+
+To listen on another address than loopback, add `--metrics-allow-non-loopback`. Do
+that on a private monitoring network.
+The metrics contain no queries, table names or addresses.
+
+## Metrics to watch
+
+```text
+esuyo_up 1
+esuyo_ready 1
+esuyo_data_dir_writable 1
+esuyo_connections_current 0
+esuyo_statements_total{kind="insert",result="success"} 1
+esuyo_statements_total{kind="insert",result="error"} 0
+esuyo_rows_ingested_total 3
+esuyo_wal_bytes 334
+esuyo_partitions_total 2
+esuyo_replication_applied_seq 2
+esuyo_replication_lag_records 0
+```
+
+| Metric | Watch for |
+|---|---|
+| `esuyo_ready`, `esuyo_data_dir_writable` | 0 |
+| `esuyo_statements_total{result="error"}` | A rising rate |
+| `esuyo_statement_latency_seconds` | A histogram of statement times |
+| `esuyo_connections_current` | Getting close to `--max-connections` |
+| `esuyo_wal_bytes` | Growth of the write-ahead log on disk |
+| `esuyo_replication_lag_records` | A replica falling behind |
+| `esuyo_raft_leader_id`, `esuyo_raft_elections_total` | Leader changes in a cluster |
+| `esuyo_gateway_leader_known`, `esuyo_gateway_healthy_nodes_total` | Gateway view of the cluster |
+
+Scrape every 15 seconds or slower. Also monitor free disk space with your usual
+tools. After large deletes, free their space with
+[`VACUUM`](/tsdb/docs/write/update-and-delete/).
+
+<Aside type="tip">
+For an end-to-end check, also run a small write on a schedule and alert if it
+fails.
+</Aside>
+
+## Logs
+
+Logs go to standard error, one line each, starting with a UTC timestamp. Under
+systemd read them with `journalctl -u esuyo-server`. Add `--log-queries` to log
+every query, which includes the data in the query text.
+
+To check the files of a data folder for damage, run
+`esuyo-server admin verify-data <data-dir>`. It only reads, and exits with an
+error if it finds a problem.

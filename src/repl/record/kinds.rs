@@ -101,7 +101,7 @@ pub const KIND_DELETE_COMMIT_MARKER: u8 = 25;
 pub const KIND_DELETE_ABORT: u8 = 26;
 /// Keyed tables / views (sql-keyed): a view's defining query as SQL text.
 /// Payload `[name][query]`. Older binaries reject this kind as
-/// `CorruptLog` and fence cleanly — see docs/USER-GUIDE.md
+/// `CorruptLog` and fence cleanly — see <https://esuyo.com/tsdb/docs/run/upgrading/>
 /// ("Upgrading a replicated cluster").
 pub const KIND_CREATE_VIEW: u8 = 27;
 /// Drop a view by name. Payload `[name]`. Same older-binary behaviour
@@ -124,12 +124,12 @@ pub const KIND_DROP_FUNCTION: u8 = 30;
 /// replica, Raft follower, restart replay — byte-identical without a
 /// per-operation record family. Payload `[text]`. Older binaries
 /// reject this kind as `CorruptLog` and fence cleanly — see
-/// docs/USER-GUIDE.md ("Upgrading a replicated cluster").
+/// <https://esuyo.com/tsdb/docs/run/upgrading/> ("Upgrading a replicated cluster").
 pub const KIND_ROLE_CATALOG: u8 = 33;
 /// CREATE INDEX (kind 31): payload `[name][definition]` where
 /// `definition` is the canonical `CREATE [UNIQUE] INDEX ...`
 /// statement text. Older binaries reject this kind as
-/// `CorruptLog` and fence cleanly — see docs/USER-GUIDE.md
+/// `CorruptLog` and fence cleanly — see <https://esuyo.com/tsdb/docs/run/upgrading/>
 /// ("Indexes").
 pub const KIND_CREATE_INDEX: u8 = 31;
 /// DROP INDEX (kind 32): payload `[name]`. Same older-binary
@@ -201,7 +201,7 @@ pub enum RecordKind {
         /// logs. Older binaries decode a keyed payload's leading
         /// fields, then fail the exact-consumption `finish()` check
         /// on the trailing bytes and fence with `CorruptLog` —
-        /// never a silent ignore. See docs/USER-GUIDE.md.
+        /// never a silent ignore. See <https://esuyo.com/tsdb/docs/run/upgrading/>.
         primary_key: Vec<u32>,
     },
     DropTable {

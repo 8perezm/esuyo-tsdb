@@ -1,0 +1,192 @@
+---
+title: Window functions
+description: Rankings, previous and next values, running totals, moving averages and other row-by-row calculations.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+A window function computes a value for each row from related rows, without
+grouping them away. `PARTITION BY` splits the rows into series and `ORDER BY`
+sets the order inside each one.
+
+```sql
+CREATE TABLE ticks (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG);
+INSERT INTO ticks VALUES
+  ('2026-12-11 09:30:00', 'ACME', 100.0, 10),
+  ('2026-12-11 09:31:00', 'ACME', 102.0, 20),
+  ('2026-12-11 09:32:00', 'ACME', NULL, 5),
+  ('2026-12-11 09:33:00', 'ACME', 101.0, 30),
+  ('2026-12-11 09:34:00', 'ACME', 105.0, 10),
+  ('2026-12-11 09:30:00', 'ZETA', 50.0, 100),
+  ('2026-12-11 09:31:00', 'ZETA', 55.0, 100);
+```
+
+## Previous and next rows
+
+`lag` reads an earlier row, `lead` a later one, and `row_number` numbers the rows.
+
+```sql
+SELECT ts, sym, price,
+       lag(price) OVER w AS previous,
+       lead(price) OVER w AS next,
+       row_number() OVER w AS n
+FROM ticks
+WINDOW w AS (PARTITION BY sym ORDER BY ts)
+ORDER BY sym, ts;
+```
+
+```text title="Result"
+         ts          | sym  | price | previous | next | n
+---------------------+------+-------+----------+------+---
+ 2026-12-11 09:30:00 | ACME |   100 |          |  102 | 1
+ 2026-12-11 09:31:00 | ACME |   102 |      100 |      | 2
+ 2026-12-11 09:32:00 | ACME |       |      102 |  101 | 3
+ 2026-12-11 09:33:00 | ACME |   101 |          |  105 | 4
+ 2026-12-11 09:34:00 | ACME |   105 |      101 |      | 5
+ 2026-12-11 09:30:00 | ZETA |    50 |          |   55 | 1
+ 2026-12-11 09:31:00 | ZETA |    55 |       50 |      | 2
+(7 rows)
+```
+
+`rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `first_value`,
+`last_value` and `nth_value` work as in PostgreSQL.
+
+## Running totals and frames
+
+An aggregate with `OVER (... ORDER BY ...)` runs from the start of the series to
+the current row. A frame narrows that, by row count or by time.
+
+```sql
+SELECT ts, qty,
+       sum(qty) OVER (ORDER BY ts) AS running,
+       sum(qty) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS last_2_rows,
+       sum(qty) OVER (ORDER BY ts
+                      RANGE BETWEEN INTERVAL '2 minutes' PRECEDING AND CURRENT ROW) AS last_2_min
+FROM ticks WHERE sym = 'ACME'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | qty | running | last_2_rows | last_2_min
+---------------------+-----+---------+-------------+------------
+ 2026-12-11 09:30:00 |  10 |      10 |          10 |         10
+ 2026-12-11 09:31:00 |  20 |      30 |          30 |         30
+ 2026-12-11 09:32:00 |   5 |      35 |          25 |         35
+ 2026-12-11 09:33:00 |  30 |      65 |          35 |         55
+ 2026-12-11 09:34:00 |  10 |      75 |          40 |         45
+(5 rows)
+```
+
+## Moving functions
+
+The moving functions take a row count instead of a frame. The window is the
+current row and the ones before it, so it is shorter at the start of a series.
+
+```sql
+SELECT ts, price,
+       mavg(price, 3) OVER w AS avg3,
+       msum(qty, 3) OVER w AS qty3,
+       mmax(price, 3) OVER w AS max3,
+       ema(price, 3) OVER w AS ema3
+FROM ticks WHERE sym = 'ACME'
+WINDOW w AS (ORDER BY ts)
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | price | avg3  | qty3 | max3 | ema3
+---------------------+-------+-------+------+------+------
+ 2026-12-11 09:30:00 |   100 |   100 |   10 |  100 |  100
+ 2026-12-11 09:31:00 |   102 |   101 |   30 |  102 |  101
+ 2026-12-11 09:32:00 |       |   101 |   35 |  102 |  101
+ 2026-12-11 09:33:00 |   101 | 101.5 |   55 |  102 |  101
+ 2026-12-11 09:34:00 |   105 |   103 |   45 |  105 |  103
+(5 rows)
+```
+
+| Function | Value |
+| --- | --- |
+| `mavg(x, n)`, `msum(x, n)` | average and sum of the last `n` rows |
+| `mmin(x, n)`, `mmax(x, n)` | smallest and largest |
+| `mcount(x, n)` | count of non-`NULL` values |
+| `mdev(x, n)` | sample standard deviation |
+| `mmed(x, n)` | median |
+| `ema(x, n)` | exponential moving average over all earlier rows, weight `2/(n+1)` |
+
+`NULL` values are skipped.
+
+## Row-to-row functions
+
+These compare each row with the one before it.
+
+```sql
+SELECT ts, price,
+       deltas(price) OVER w AS change,
+       ratios(price) OVER w AS ratio,
+       fills(price) OVER w AS filled,
+       differ(price) OVER w AS changed,
+       prds(qty) OVER w AS product
+FROM ticks WHERE sym = 'ACME'
+WINDOW w AS (ORDER BY ts)
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | price | change |       ratio        | filled | changed | product
+---------------------+-------+--------+--------------------+--------+---------+---------
+ 2026-12-11 09:30:00 |   100 |        |                    |    100 | t       |      10
+ 2026-12-11 09:31:00 |   102 |      2 |               1.02 |    102 | t       |     200
+ 2026-12-11 09:32:00 |       |        |                    |    102 | t       |    1000
+ 2026-12-11 09:33:00 |   101 |        |                    |    101 | t       |   30000
+ 2026-12-11 09:34:00 |   105 |      4 | 1.0396039603960396 |    105 | t       |  300000
+(5 rows)
+```
+
+`fills` repeats the last value that is not `NULL`. `prds` is a running product,
+here of `qty`.
+
+## Keep only some rows
+
+`QUALIFY` filters on a window function. This keeps the highest price per symbol.
+
+```sql
+SELECT sym, ts, price,
+       row_number() OVER (PARTITION BY sym ORDER BY price DESC NULLS LAST) AS rn
+FROM ticks
+QUALIFY rn = 1
+ORDER BY sym;
+```
+
+```text title="Result"
+ sym  |         ts          | price | rn
+------+---------------------+-------+----
+ ACME | 2026-12-11 09:34:00 |   105 |  1
+ ZETA | 2026-12-11 09:31:00 |    55 |  1
+(2 rows)
+```
+
+## Window functions with grouping
+
+A window function runs in its own `SELECT`, apart from `GROUP BY` and outside an
+aggregate. Compute one of them first, in a subquery.
+
+```sql
+SELECT sym, round(max(change)::numeric, 2) AS biggest_rise FROM (
+  SELECT sym, price - lag(price) OVER (PARTITION BY sym ORDER BY ts) AS change
+  FROM ticks
+) AS d
+GROUP BY sym ORDER BY sym;
+```
+
+```text title="Result"
+ sym  | biggest_rise
+------+--------------
+ ACME |         4.00
+ ZETA |         5.00
+(2 rows)
+```
+
+<Aside title="How it behaves">
+With the default frame, rows that tie on the `ORDER BY` value get the same running
+total. Order by a column that is unique inside each partition, or use a `ROWS`
+frame, when you need one step per row.
+</Aside>

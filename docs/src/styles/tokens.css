@@ -1,0 +1,12 @@
+/* Shared by the product page and the documentation. */
+:root {
+  --bg: #FBF9F5; --surface: #FFFFFF; --subtle: #F3EFE7; --text: #1A1816; --muted: #625C54;
+  --line: #E6E0D5; --accent: #F2A30F; --link: #8F5A00;
+  --font-head: 'Space Grotesk Variable', system-ui, sans-serif;
+  --font-text: 'Inter Variable', system-ui, sans-serif;
+  --font-code: 'JetBrains Mono Variable', ui-monospace, monospace;
+}
+:root[data-theme='dark'] {
+  --bg: #151311; --surface: #1D1A17; --subtle: #24201C; --text: #F2EEE7; --muted: #ACA498;
+  --line: #332E28; --link: #F5B544;
+}

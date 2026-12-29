@@ -1,7 +1,7 @@
 # Runnable "own tick data" example
 
 This directory is the executable companion to
-[`docs/GETTING-STARTED.md`](../docs/GETTING-STARTED.md). It generates a
+the [quick start](https://esuyo.com/tsdb/docs/quick-start/). It generates a
 deterministic synthetic trades/quotes dataset, loads it with psycopg COPY, and
 runs ten time-series queries and prints timings for them.
 
@@ -13,12 +13,12 @@ runs ten time-series queries and prints timings for them.
 | `load_ticks.py` | Recreate `trades`/`quotes` tables and stream both CSVs with one COPY each. |
 | `own_data_queries.sql` | The same ten queries as SQL, with expected shapes. |
 | `run_queries.py` | Run those ten queries over psycopg and print row counts and timings. |
-| `_lifecycle_probe.py`, `_doc_probe.py`, `_psql_copy_check.sql` | Small helpers used to verify the maintenance, UTC and psql `\copy` steps in `docs/GETTING-STARTED.md`; not needed for the dataset example. |
+| `_lifecycle_probe.py`, `_doc_probe.py`, `_psql_copy_check.sql` | Small helpers used to verify the maintenance, UTC and psql `\copy` steps in the documentation; not needed for the dataset example. |
 
 ## Run it
 
 ```sh
-# 1. Start a server (see docs/GETTING-STARTED.md §2)
+# 1. Start a server (see https://esuyo.com/tsdb/docs/quick-start/)
 # 2. Generate data (small first, then full size)
 python3 examples/gen_ticks.py --out-dir ./tickdata --trades 1000000 --quotes 200000
 python3 examples/gen_ticks.py --out-dir ./tickdata-10m        # default 10M / 2M
@@ -54,5 +54,5 @@ Query 10 returns five rows, newest first. Exact numbers depend on
 `--trades`/`--quotes`/`--seed`.
 
 Prices are `DOUBLE` here, so query 7 returns the last price. See
-[`docs/LOADING-CSV.md`](../docs/LOADING-CSV.md) for CSV loading
+[COPY and CSV files](https://esuyo.com/tsdb/docs/write/copy/) for CSV loading
 traps, including type inference for price columns.

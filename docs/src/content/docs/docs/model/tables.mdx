@@ -1,0 +1,114 @@
+---
+title: Tables
+description: Create tables, choose the time column, and change or remove tables later.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+A table holds your rows. Most tables in esuyo tsdb have a time column, which
+keeps the data ordered in time and grouped by day.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES
+  ('2026-12-11 10:00:00', 'boiler', 71.5),
+  ('2026-12-12 09:00:00', 'boiler', 72.0);
+SELECT * FROM readings ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | sensor | temperature
+---------------------+--------+-------------
+ 2026-12-11 10:00:00 | boiler |        71.5
+ 2026-12-12 09:00:00 | boiler |          72
+(2 rows)
+```
+
+See [Data types](/tsdb/docs/model/data-types/) for the column types.
+
+## The time column
+
+The first `TIMESTAMP` or `TIMESTAMPTZ` column is the table's time column. You do
+not declare it separately.
+
+- Rows are stored by UTC day, one partition for each day. Queries that filter on
+  the time column only read the days they need.
+- Every row has a value in this column. To change a row's time, delete the row and
+  insert it again.
+- Rows may arrive in any order, including rows for earlier days.
+
+```sql
+-- expect-error
+INSERT INTO readings (sensor, temperature) VALUES ('boiler', 73.0);
+```
+
+A table with no timestamp column is also fine, for example a list of sensors:
+
+```sql
+CREATE TABLE sensors (sensor SYMBOL, room TEXT);
+INSERT INTO sensors VALUES ('boiler', 'basement');
+```
+
+## Create from a query
+
+`CREATE TABLE ... AS` makes a new table from the result of a query.
+
+```sql
+CREATE TABLE warm AS SELECT * FROM readings WHERE temperature > 71.8;
+SELECT * FROM warm;
+```
+
+```text title="Result"
+         ts          | sensor | temperature
+---------------------+--------+-------------
+ 2026-12-12 09:00:00 | boiler |          72
+(1 row)
+```
+
+`CREATE TABLE IF NOT EXISTS` does nothing when the table is already there.
+`CREATE OR REPLACE TABLE` replaces it, and its rows are gone.
+
+## Change a table
+
+`ALTER TABLE` can add, drop and rename columns, change a column's type, default
+and `NOT NULL` setting, add and drop constraints, and rename the table.
+
+```sql
+ALTER TABLE readings ADD COLUMN unit SYMBOL DEFAULT 'C';
+ALTER TABLE readings RENAME COLUMN temperature TO value;
+SELECT * FROM readings ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | sensor | value | unit
+---------------------+--------+-------+------
+ 2026-12-11 10:00:00 | boiler |  71.5 | C
+ 2026-12-12 09:00:00 | boiler |    72 | C
+(2 rows)
+```
+
+<Aside type="tip">
+After an `UPDATE` on a column, run `VACUUM TABLE` before you rename the column or
+change its type.
+</Aside>
+
+## Empty or remove a table
+
+`TRUNCATE` removes all rows and keeps the table. `DROP TABLE` removes the table.
+
+```sql
+TRUNCATE TABLE warm;
+DROP TABLE warm;
+DROP TABLE IF EXISTS warm;
+```
+
+`DROP TABLE ... CASCADE` also drops the [views](/tsdb/docs/model/views/) that read
+the table.
+
+## Look at your tables
+
+In `psql`, `\dt` lists tables and `\d readings` shows the columns of one. All
+tables are in the `public` schema.
+
+Related: [Keys and constraints](/tsdb/docs/model/keys-and-constraints/),
+[Indexes](/tsdb/docs/model/indexes/),
+[Clustered partitions](/tsdb/docs/model/clustered-partitions/).

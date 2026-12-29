@@ -8,7 +8,7 @@
 //! the session consistency mode (`leader` / `eventual` /
 //! `read_your_writes` / `seq:<n>`), transaction pinning, prepared
 //! statement replay across backends, and portal-suspension pinning.
-//! See `docs/GATEWAY.md` for the full design and failure semantics.
+//! See <https://esuyo.com/tsdb/docs/run/gateway/> for the full design and failure semantics.
 
 pub mod classify;
 pub mod proto;

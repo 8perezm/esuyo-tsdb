@@ -1,0 +1,153 @@
+---
+title: As-of joins
+description: Match each row with the latest row of another table at or before its time, with ASOF, LT and SPLICE joins.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+Two series rarely share exact timestamps. An as-of join matches each row on the
+left with the newest row on the right that is not later than it. The classic case
+is finding the quote that was in force when a trade happened.
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG);
+INSERT INTO trades VALUES
+  ('2026-12-11 09:30:05', 'ACME', 100.4, 10),
+  ('2026-12-11 09:31:00', 'ACME', 101.0, 20),
+  ('2026-12-11 09:31:30', 'ZETA', 50.2, 5),
+  ('2026-12-11 09:35:00', 'ACME', 102.5, 30);
+
+CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE, ask DOUBLE);
+INSERT INTO quotes VALUES
+  ('2026-12-11 09:30:00', 'ACME', 100.0, 100.5),
+  ('2026-12-11 09:31:00', 'ACME', 100.8, 101.2),
+  ('2026-12-11 09:31:20', 'ZETA', 50.0, 50.3),
+  ('2026-12-11 09:33:00', 'ACME', 102.0, 102.6);
+```
+
+## ASOF JOIN
+
+`ON` names the columns that must be equal. You do not write the time condition:
+the join uses the timestamp column of each table.
+
+```sql
+SELECT t.ts, t.sym, t.price, q.ts AS quote_ts, q.bid, q.ask
+FROM trades t
+ASOF JOIN quotes q ON (t.sym = q.sym)
+ORDER BY t.ts;
+```
+
+```text title="Result"
+         ts          | sym  | price |      quote_ts       |  bid  |  ask
+---------------------+------+-------+---------------------+-------+-------
+ 2026-12-11 09:30:05 | ACME | 100.4 | 2026-12-11 09:30:00 |   100 | 100.5
+ 2026-12-11 09:31:00 | ACME |   101 | 2026-12-11 09:31:00 | 100.8 | 101.2
+ 2026-12-11 09:31:30 | ZETA |  50.2 | 2026-12-11 09:31:20 |    50 |  50.3
+ 2026-12-11 09:35:00 | ACME | 102.5 | 2026-12-11 09:33:00 |   102 | 102.6
+(4 rows)
+```
+
+`ON (sym)` is a short form of `ON (t.sym = q.sym)`. Every left row is kept. If
+there is no earlier match, the right columns are `NULL`.
+
+## LT JOIN
+
+`LT JOIN` takes only rows strictly earlier than the left row. The 09:31:00 trade
+now gets the 09:30:00 quote, not the one with the same time.
+
+```sql
+SELECT t.ts, t.sym, q.ts AS quote_ts, q.bid
+FROM trades t
+LT JOIN quotes q ON (sym)
+ORDER BY t.ts;
+```
+
+```text title="Result"
+         ts          | sym  |      quote_ts       | bid
+---------------------+------+---------------------+-----
+ 2026-12-11 09:30:05 | ACME | 2026-12-11 09:30:00 | 100
+ 2026-12-11 09:31:00 | ACME | 2026-12-11 09:30:00 | 100
+ 2026-12-11 09:31:30 | ZETA | 2026-12-11 09:31:20 |  50
+ 2026-12-11 09:35:00 | ACME | 2026-12-11 09:33:00 | 102
+(4 rows)
+```
+
+## TOLERANCE
+
+`TOLERANCE` ignores matches older than a limit, so a stale quote is not used.
+
+```sql
+SELECT t.ts, t.sym, q.ts AS quote_ts, q.bid
+FROM trades t
+ASOF JOIN quotes q ON (sym) TOLERANCE 1m
+ORDER BY t.ts;
+```
+
+```text title="Result"
+         ts          | sym  |      quote_ts       |  bid
+---------------------+------+---------------------+-------
+ 2026-12-11 09:30:05 | ACME | 2026-12-11 09:30:00 |   100
+ 2026-12-11 09:31:00 | ACME | 2026-12-11 09:31:00 | 100.8
+ 2026-12-11 09:31:30 | ZETA | 2026-12-11 09:31:20 |    50
+ 2026-12-11 09:35:00 | ACME |                     |
+(4 rows)
+```
+
+The last trade's quote is 2 minutes old, so it is dropped. A match exactly at the
+limit is kept.
+
+<Aside title="How it behaves">
+A trade whose match is dropped is still a row. `count(*)` counts it; use
+`count(q.bid)` to count only trades that found a quote.
+</Aside>
+
+## Calculate with the match
+
+The joined columns work like any others. Here is the distance of each trade from
+the middle of the quote, averaged per symbol.
+
+```sql
+SELECT t.sym,
+       count(q.bid) AS matched,
+       round(avg(t.price - (q.bid + q.ask) / 2)::numeric, 3) AS vs_mid
+FROM trades t
+ASOF JOIN quotes q ON (sym)
+GROUP BY t.sym
+ORDER BY t.sym;
+```
+
+```text title="Result"
+ sym  | matched | vs_mid
+------+---------+--------
+ ACME |       3 |  0.117
+ ZETA |       1 |  0.050
+(2 rows)
+```
+
+## SPLICE JOIN
+
+`SPLICE JOIN` keeps the rows of **both** tables and matches each with the latest
+row of the other. You get one merged timeline: trades with the quote in force,
+and quotes with the last trade. `greatest` gives the time of each pair.
+
+```sql
+SELECT greatest(t.ts, q.ts) AS time, t.ts AS trade_ts, t.price,
+       q.ts AS quote_ts, q.bid
+FROM trades t
+SPLICE JOIN quotes q ON (sym)
+WHERE coalesce(t.sym, q.sym) = 'ACME'
+ORDER BY time, q.ts;
+```
+
+```text title="Result"
+        time         |      trade_ts       | price |      quote_ts       |  bid
+---------------------+---------------------+-------+---------------------+-------
+ 2026-12-11 09:30:00 |                     |       | 2026-12-11 09:30:00 |   100
+ 2026-12-11 09:30:05 | 2026-12-11 09:30:05 | 100.4 | 2026-12-11 09:30:00 |   100
+ 2026-12-11 09:31:00 | 2026-12-11 09:31:00 |   101 | 2026-12-11 09:31:00 | 100.8
+ 2026-12-11 09:33:00 | 2026-12-11 09:31:00 |   101 | 2026-12-11 09:33:00 |   102
+ 2026-12-11 09:35:00 | 2026-12-11 09:35:00 | 102.5 | 2026-12-11 09:33:00 |   102
+(5 rows)
+```
+
+For all the quotes near each trade, not just one, use a
+[window join](/tsdb/docs/query/window-joins/).

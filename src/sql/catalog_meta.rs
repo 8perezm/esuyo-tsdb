@@ -14,7 +14,7 @@
 //! with the constraints it parses from `CREATE TABLE ... PRIMARY KEY ...`;
 //! every view in [`super::pg_compat`] is generated from
 //! [`TableHandle::constraints`](crate::sql::catalog::TableHandle::constraints)
-//! and picks the rows up with no further change. See `docs/USER-GUIDE.md`.
+//! and picks the rows up with no further change. See <https://esuyo.com/tsdb/docs/reference/catalog-views/>.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

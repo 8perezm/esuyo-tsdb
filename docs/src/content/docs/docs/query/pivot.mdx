@@ -1,0 +1,138 @@
+---
+title: Pivot and unpivot
+description: Turn row values into columns with PIVOT, and columns back into rows with UNPIVOT.
+---
+
+Data usually arrives one row per measurement. Reports often want one column per
+symbol or sensor instead. `PIVOT` does that, and `UNPIVOT` reverses it.
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG);
+INSERT INTO trades VALUES
+  ('2026-12-11 09:30:00', 'ACME', 100, 10),
+  ('2026-12-11 09:30:00', 'ZETA', 50, 5),
+  ('2026-12-11 09:31:00', 'ACME', 101, 20),
+  ('2026-12-11 09:32:00', 'ACME', 102, 15),
+  ('2026-12-11 09:32:00', 'ZETA', 51, 30);
+```
+
+## PIVOT
+
+Name an aggregate, the column to spread out, and the values that become columns.
+
+```sql
+SELECT * FROM (SELECT ts, sym, price FROM trades)
+  PIVOT (max(price) FOR sym IN ('ACME' AS acme, 'ZETA' AS zeta))
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | acme | zeta
+---------------------+------+------
+ 2026-12-11 09:30:00 |  100 |   50
+ 2026-12-11 09:31:00 |  101 |
+ 2026-12-11 09:32:00 |  102 |   51
+(3 rows)
+```
+
+Every column you select that is neither the spread column nor inside the
+aggregate becomes a grouping key. Here that is only `ts`. Select just what you
+need in the subquery, or each extra column splits the rows further.
+
+## Several aggregates
+
+With more than one aggregate, each output column is named after the value and the
+aggregate.
+
+```sql
+SELECT * FROM (SELECT sym, qty FROM trades)
+  PIVOT (sum(qty) AS total, count(qty) AS n FOR sym IN ('ACME' AS acme, 'ZETA' AS zeta));
+```
+
+```text title="Result"
+ acme_total | acme_n | zeta_total | zeta_n
+------------+--------+------------+--------
+         45 |      3 |         35 |      2
+(1 row)
+```
+
+## Pivot time buckets
+
+Group into buckets first, then pivot the result.
+
+```sql
+WITH bars AS (
+  SELECT ts, sym, last(price) AS close FROM trades SAMPLE BY 2m
+)
+SELECT * FROM bars
+  PIVOT (max(close) FOR sym IN ('ACME' AS acme, 'ZETA' AS zeta))
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | acme | zeta
+---------------------+------+------
+ 2026-12-11 09:30:00 |  101 |   50
+ 2026-12-11 09:32:00 |  102 |   51
+(2 rows)
+```
+
+## Short form
+
+This form needs an explicit `GROUP BY`.
+
+```sql
+PIVOT trades ON sym IN ('ACME', 'ZETA') USING sum(qty) GROUP BY ts;
+```
+
+```text title="Result"
+         ts          | ACME | ZETA
+---------------------+------+------
+ 2026-12-11 09:30:00 |   10 |    5
+ 2026-12-11 09:31:00 |   20 |
+ 2026-12-11 09:32:00 |   15 |   30
+(3 rows)
+```
+
+List the values that become columns in `IN`. A cell with no matching rows is `NULL`
+for `sum` and 0 for `count`. To pivot the first or last value, calculate it in a
+`SAMPLE BY` query first, as in [Pivot time buckets](#pivot-time-buckets).
+
+## UNPIVOT
+
+`UNPIVOT` turns a set of columns into name and value rows.
+
+```sql
+CREATE TABLE rooms (ts TIMESTAMP, kitchen DOUBLE, garage DOUBLE);
+INSERT INTO rooms VALUES
+  ('2026-12-11 10:00:00', 21.5, 12),
+  ('2026-12-11 11:00:00', 22, NULL);
+SELECT * FROM rooms UNPIVOT (temperature FOR room IN (kitchen, garage))
+ORDER BY ts, room;
+```
+
+```text title="Result"
+         ts          | temperature |  room
+---------------------+-------------+---------
+ 2026-12-11 10:00:00 |          12 | garage
+ 2026-12-11 10:00:00 |        21.5 | kitchen
+ 2026-12-11 11:00:00 |          22 | kitchen
+(3 rows)
+```
+
+`NULL` values are left out. Add `INCLUDE NULLS` to keep them.
+
+```sql
+SELECT * FROM rooms UNPIVOT INCLUDE NULLS (temperature FOR room IN (kitchen, garage))
+ORDER BY ts, room;
+```
+
+```text title="Result"
+         ts          | temperature |  room
+---------------------+-------------+---------
+ 2026-12-11 10:00:00 |          12 | garage
+ 2026-12-11 10:00:00 |        21.5 | kitchen
+ 2026-12-11 11:00:00 |             | garage
+ 2026-12-11 11:00:00 |          22 | kitchen
+(4 rows)
+```

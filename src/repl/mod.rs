@@ -1,5 +1,5 @@
 //! Phase 5a replication: write-ahead log, ordered apply, snapshots and
-//! the follower/leader transport. See `docs/REPLICATION.md`.
+//! the follower/leader transport. See <https://esuyo.com/tsdb/docs/run/replication/>.
 
 pub mod apply;
 pub mod boot_seed;

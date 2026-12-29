@@ -1,0 +1,89 @@
+---
+title: Gateway
+description: One address for a replicated database, routing to the current leader.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`esuyo-gateway` sits in front of a [cluster](/tsdb/docs/run/automatic-failover/)
+or a [leader with replicas](/tsdb/docs/run/replication/). Applications connect to
+it like to a single server. It sends writes to the current leader, can send
+reads to replicas, and follows a failover.
+
+## Start it
+
+For each node give `--node sql-address@cluster-address`. For a leader with
+replicas, the second address is the replication address.
+
+```sh
+esuyo-gateway --listen 127.0.0.1:6432 \
+    --node 127.0.0.1:5432@127.0.0.1:5433 \
+    --node 127.0.0.1:5442@127.0.0.1:5443 \
+    --node 127.0.0.1:5452@127.0.0.1:5453 \
+    --cluster-secret-file ./cluster.secret \
+    --password-file ./db.password --backend-password-file ./db.password
+```
+
+```sh
+psql -h 127.0.0.1 -p 6432 -U esuyo -d esuyo
+```
+
+`--password-file` is the password clients use. `--backend-password-file` is the
+one the gateway uses to log in to the nodes (`--backend-user`, default `esuyo`).
+Roles you create with SQL can also connect, with their own passwords and
+privileges. A role without write privileges is read-only.
+
+Keep the gateway on loopback or a private network, as for the
+[server](/tsdb/docs/run/configuration/).
+
+## See the cluster
+
+```text
+SELECT * FROM esuyo_gateway_nodes;
+              node               |  role   | healthy | applied_seq | lag_records | reads | writes
+---------------------------------+---------+---------+-------------+-------------+-------+--------
+ 127.0.0.1:5432@127.0.0.1:5433   | leader  | t       |           2 |           0 |     1 |      2
+ 127.0.0.1:5442@127.0.0.1:5443   | replica | t       |           2 |           0 |     0 |      0
+ 127.0.0.1:5452@127.0.0.1:5453   | replica | t       |           2 |           0 |     0 |      0
+(3 rows)
+```
+
+## Choose how fresh reads are
+
+```text
+SET esuyo.consistency = 'leader';
+```
+
+| Value | Reads |
+|---|---|
+| `read_your_writes` (default) | See everything this session has written |
+| `leader` | Always from the leader |
+| `eventual` | From any healthy replica, which may be slightly behind |
+
+Reads go to replicas that are at most `--max-lag-records` (default 1000) behind.
+
+## What your application should do
+
+During a failover the gateway waits for the new leader and sends waiting
+statements there. In a test where the leader
+was killed, the next `INSERT` through the gateway succeeded after about
+2 seconds without any retry in the client.
+
+Handle errors as with any database:
+
+| Error | What to do |
+|---|---|
+| A dropped connection or `08006` on a `SELECT` | Run the read again |
+| `57P03` no leader available | Wait, then retry |
+| `08006`, `25006`, `40001` or a timeout on a write | Check whether the write is there, or repeat it with `ON CONFLICT` |
+| Constraint, type or syntax errors | Fix the statement |
+
+A transaction or a `COPY` stays on one node. If it is interrupted, check whether it
+committed, then start it again.
+
+<Aside type="tip">
+Run two gateways and give clients both addresses. With manual replication, the
+gateway follows the leader you `promote`.
+</Aside>
+
+The gateway has its own [`/health`, `/ready` and
+`/metrics`](/tsdb/docs/run/health-and-metrics/) with `--metrics-listen`.

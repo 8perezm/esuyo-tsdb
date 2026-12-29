@@ -215,7 +215,7 @@ pub enum Error {
     /// over PostgreSQL as SQLSTATE `57014`. A write cancelled before
     /// it was logged/proposed applied nothing; once a write is past
     /// that point it is no longer cancellable and completes instead
-    /// (see `docs/PROTOCOL.md`).
+    /// (see <https://esuyo.com/tsdb/docs/reference/error-codes/>).
     #[error("canceling statement due to {0}")]
     Cancelled(&'static str),
 

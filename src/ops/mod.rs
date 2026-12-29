@@ -1,4 +1,4 @@
-//! Operability surface (see `docs/OPERATIONS.md`):
+//! Operability surface (see <https://esuyo.com/tsdb/docs/run/health-and-metrics/>):
 //!
 //! * [`MetricsRegistry`] — lock-free counters (connections, statements
 //!   by kind/result, a latency histogram, rows ingested) recorded by

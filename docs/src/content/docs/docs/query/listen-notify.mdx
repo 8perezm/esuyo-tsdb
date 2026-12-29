@@ -1,0 +1,132 @@
+---
+title: Listen and notify
+description: Send messages between database sessions with LISTEN and NOTIFY.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`LISTEN` and `NOTIFY` let one client signal others through the database, so they
+do not have to poll. For example, a writer can announce that new readings are in.
+
+## Try it in two terminals
+
+In the first psql session, subscribe to a channel. A channel is any name you
+choose.
+
+```text title="Session 1"
+esuyo=# LISTEN alerts;
+LISTEN
+```
+
+In the second session, send a message.
+
+```text title="Session 2"
+esuyo=# NOTIFY alerts, 'boiler over 90';
+NOTIFY
+```
+
+psql shows notifications after it runs a command, so run anything in the first
+session.
+
+```text title="Session 1"
+esuyo=# SELECT 1 AS ok;
+ ok
+----
+  1
+(1 row)
+
+Asynchronous notification "alerts" with payload "boiler over 90" received from server process with PID 100001.
+```
+
+The process ID in your output will differ.
+
+## The statements
+
+```sql
+LISTEN alerts;
+LISTEN jobs;
+SELECT * FROM pg_listening_channels() AS t(channel) ORDER BY channel;
+```
+
+```text title="Result"
+ channel
+---------
+ alerts
+ jobs
+(2 rows)
+```
+
+`pg_notify` is the function form of `NOTIFY`. Use it when the channel or message
+comes from a parameter or a query.
+
+```sql
+SELECT pg_notify('alerts', 'sensor ' || 'boiler' || ' is high');
+UNLISTEN alerts;
+UNLISTEN *;
+SELECT count(*) FROM pg_listening_channels();
+```
+
+```text title="Result"
+ count
+-------
+     0
+(1 row)
+```
+
+The message is optional and can be up to 8000 bytes. Unquoted channel names are
+folded to lower case, like table names.
+
+## Transactions
+
+A notification is sent when the sending transaction commits. After `ROLLBACK`
+nothing is sent. Identical messages on the same channel in one transaction are
+delivered once.
+
+```text title="Session 2"
+esuyo=# BEGIN;
+BEGIN
+esuyo=*# INSERT INTO readings VALUES ('2026-12-11 10:00:00', 'boiler', 95);
+INSERT 0 1
+esuyo=*# NOTIFY alerts, 'new reading';
+NOTIFY
+esuyo=*# COMMIT;
+COMMIT
+```
+
+Listeners get `new reading` only after the `COMMIT`, when the row is visible to
+them.
+
+## Listen from a program
+
+A program can wait for messages without running queries. With psycopg, keep one
+connection in autocommit mode for listening.
+
+```python
+import psycopg
+
+with psycopg.connect("host=127.0.0.1 port=5432 user=esuyo dbname=esuyo "
+                     "password=Change-this-1!", autocommit=True) as conn:
+    conn.execute("LISTEN alerts")
+    for note in conn.notifies():
+        print(note.channel, note.payload)
+        if note.payload == "done":
+            break
+```
+
+Run it, then send two messages from another session.
+
+```sql
+NOTIFY alerts, 'boiler over 90';
+NOTIFY alerts, 'done';
+```
+
+The program prints:
+
+```text
+alerts boiler over 90
+alerts done
+```
+
+<Aside type="tip">
+Messages go to the clients that are connected to the same server at that moment.
+After you reconnect, read the tables to catch up.
+</Aside>
