@@ -6,7 +6,7 @@
 //! and window functions must match a reference implementation on sample
 //! tick data.  The references below are deliberately simple plain loops
 //! over `Vec<Tick>`; they follow the documented semantics in
-//! <https://esuyo.com/tsdb/docs/query/bars/> (epoch-aligned buckets, ties resolved by the
+//! <https://tsdb.esuyo.com/docs/query/bars/> (epoch-aligned buckets, ties resolved by the
 //! later-stored row, SQL NULL equality, documented FILL modes and ROWS
 //! frames).  Every query is run on in-memory, on-disk partitioned and
 //! CLUSTER BY tables, and again after DELETE and ALTER TABLE ADD COLUMN.
@@ -280,7 +280,7 @@ fn ref_sample(
         .filter(|t| min_qty.is_none_or(|q| t.qty > q))
         .collect();
     // Epoch alignment unless ALIGN TO FIRST OBSERVATION: the anchor is
-    // that key's first (minimum) timestamp, per <https://esuyo.com/tsdb/docs/query/bars/>.
+    // that key's first (minimum) timestamp, per <https://tsdb.esuyo.com/docs/query/bars/>.
     let anchor = |sym: &Option<String>| -> i64 {
         if align_first {
             filtered

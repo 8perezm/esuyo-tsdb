@@ -4,8 +4,8 @@ description: One address for a replicated database, routing to the current leade
 ---
 import { Aside } from '@astrojs/starlight/components';
 
-`esuyo-gateway` sits in front of a [cluster](/tsdb/docs/run/automatic-failover/)
-or a [leader with replicas](/tsdb/docs/run/replication/). Applications connect to
+`esuyo-gateway` sits in front of a [cluster](/docs/run/automatic-failover/)
+or a [leader with replicas](/docs/run/replication/). Applications connect to
 it like to a single server. It sends writes to the current leader, can send
 reads to replicas, and follows a failover.
 
@@ -33,7 +33,7 @@ Roles you create with SQL can also connect, with their own passwords and
 privileges. A role without write privileges is read-only.
 
 Keep the gateway on loopback or a private network, as for the
-[server](/tsdb/docs/run/configuration/).
+[server](/docs/run/configuration/).
 
 ## See the cluster
 
@@ -86,4 +86,4 @@ gateway follows the leader you `promote`.
 </Aside>
 
 The gateway has its own [`/health`, `/ready` and
-`/metrics`](/tsdb/docs/run/health-and-metrics/) with `--metrics-listen`.
+`/metrics`](/docs/run/health-and-metrics/) with `--metrics-listen`.

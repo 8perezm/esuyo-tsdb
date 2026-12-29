@@ -86,7 +86,7 @@ impl Table {
     /// Seal the partition for `date` clustered by the configured
     /// `CLUSTER BY` column (or the column persisted in its `.attrs`
     /// by an earlier/offline seal): rewrites the body sorted by
-    /// `(sym, ts)` with a parted index (see <https://esuyo.com/tsdb/docs/model/clustered-partitions/>).
+    /// `(sym, ts)` with a parted index (see <https://tsdb.esuyo.com/docs/model/clustered-partitions/>).
     ///
     /// The partition stays open for appends afterwards — later rows
     /// form the tail segment. Errors if the table has no cluster

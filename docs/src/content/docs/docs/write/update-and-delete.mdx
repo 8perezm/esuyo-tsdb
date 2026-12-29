@@ -32,7 +32,7 @@ RETURNING ts, temperature;
 ```
 
 You can update any column except the
-[time column](/tsdb/docs/model/tables/#the-time-column) and the columns of a
+[time column](/docs/model/tables/#the-time-column) and the columns of a
 primary key. To change those, delete the row and insert it again.
 
 ## Delete rows
@@ -96,12 +96,12 @@ VACUUM TABLE readings;
 ```
 
 To remove old days on a schedule, see
-[Storage tiers](/tsdb/docs/run/storage-tiers/).
+[Storage tiers](/docs/run/storage-tiers/).
 
 <Aside title="How it behaves">
 - One `UPDATE` or `DELETE` changes all of its rows or none.
 - It applies to the rows that existed when it started.
 - Two updates or deletes on the same table run one after the other. Inside a
-  [transaction](/tsdb/docs/write/transactions/), the second waits until the first
+  [transaction](/docs/write/transactions/), the second waits until the first
   transaction ends.
 </Aside>

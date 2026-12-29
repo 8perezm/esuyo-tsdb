@@ -2,7 +2,7 @@
 //! esuyo-tsdb cluster (1 leader + N replicas). Client authentication
 //! terminates here; statements are routed by class and session
 //! consistency mode to the leader or an eligible replica. See
-//! <https://esuyo.com/tsdb/docs/run/gateway/>.
+//! <https://tsdb.esuyo.com/docs/run/gateway/>.
 //!
 //! Usage:
 //!   esuyo-gateway --listen 127.0.0.1:6543

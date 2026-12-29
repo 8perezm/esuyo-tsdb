@@ -130,15 +130,15 @@ INSERT INTO stock VALUES ('2026-12-11', -1);
 
 | Code | Cause | What to do |
 |---|---|---|
-| `25006` | write sent to a replica or a node that is not the leader | send it to the leader or use the [gateway](/tsdb/docs/run/gateway/) |
+| `25006` | write sent to a replica or a node that is not the leader | send it to the leader or use the [gateway](/docs/run/gateway/) |
 | `57014` | statement cancelled or timed out; also sent to a terminated connection | retry, or raise `statement_timeout` |
 | `53100` | disk full or quota reached | free space |
-| `53200` | memory limit reached | narrow the query, or see [Memory limits](/tsdb/docs/run/memory-limits/) |
+| `53200` | memory limit reached | narrow the query, or see [Memory limits](/docs/run/memory-limits/) |
 | `53400` | primary key index limit reached | reduce the number of keys |
 | `55000` | not ready for this: unrefreshed materialized view, closed partition, `currval` before `nextval` | follow the message |
 | `58000` | file error in server-side `COPY` | check the path and permissions |
 | `58030` | a storage tier is missing or unreadable | restore the disk or folder |
 | `XX000` | other server error | read the message and the server log |
-| `XX001`, `XX002` | damaged data file or log | stop writing and [restore from a backup](/tsdb/docs/run/backup-and-restore/) |
+| `XX001`, `XX002` | damaged data file or log | stop writing and [restore from a backup](/docs/run/backup-and-restore/) |
 
 `01000` is a notice about a statement that succeeded.
