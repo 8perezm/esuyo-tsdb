@@ -1059,10 +1059,12 @@ fn window_exclude_direct(
             continue;
         }
         // FILTER flag on first/last value (see the regular kernel):
-        // excluded and filter-rejected rows never compete.
-        let passes = |p: usize| -> bool {
-            def.arg2.is_none() || matches!(flag_vals[sorted[p]], Value::Bool(true))
-        };
+        // excluded and filter-rejected rows never compete. The
+        // flag presence is decided once, outside the row loop
+        // (#626).
+        let has_flag = def.arg2.is_some();
+        let passes =
+            |p: usize| -> bool { !has_flag || matches!(flag_vals[sorted[p]], Value::Bool(true)) };
         result[row] = match def.func {
             WindowFunc::FirstValue => (l..=r)
                 .find(|&p| !is_excluded(p) && passes(p))
@@ -1555,38 +1557,63 @@ fn compute_window_columns_generic(
                     WindowFunc::FirstValue => {
                         // FILTER (rides on `arg2`): only passing
                         // rows compete for the frame edge (#598).
-                        let passes = |p: usize| -> bool {
-                            def.arg2.is_none() || matches!(arg2_vals[sorted[p]], Value::Bool(true))
-                        };
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                        // The unfiltered case keeps the O(1) edge
+                        // read: branching on `arg2` once, outside
+                        // the row loop, costs nothing (#626).
+                        if def.arg2.is_none() {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, _)) => arg_vals[sorted[l]].clone(),
+                                    None => Value::Null,
+                                };
                             }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => (l..=r)
-                                    .find(|&p| passes(p))
-                                    .map(|p| arg_vals[sorted[p]].clone())
-                                    .unwrap_or(Value::Null),
-                                None => Value::Null,
-                            };
+                        } else {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => (l..=r)
+                                        .find(|&p| {
+                                            matches!(arg2_vals[sorted[p]], Value::Bool(true))
+                                        })
+                                        .map(|p| arg_vals[sorted[p]].clone())
+                                        .unwrap_or(Value::Null),
+                                    None => Value::Null,
+                                };
+                            }
                         }
                     }
                     WindowFunc::LastValue => {
-                        let passes = |p: usize| -> bool {
-                            def.arg2.is_none() || matches!(arg2_vals[sorted[p]], Value::Bool(true))
-                        };
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                        if def.arg2.is_none() {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((_, r)) => arg_vals[sorted[r]].clone(),
+                                    None => Value::Null,
+                                };
                             }
-                            result[row] = match frame_range(pos) {
-                                Some((l, r)) => (l..=r)
-                                    .rev()
-                                    .find(|&p| passes(p))
-                                    .map(|p| arg_vals[sorted[p]].clone())
-                                    .unwrap_or(Value::Null),
-                                None => Value::Null,
-                            };
+                        } else {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, r)) => (l..=r)
+                                        .rev()
+                                        .find(|&p| {
+                                            matches!(arg2_vals[sorted[p]], Value::Bool(true))
+                                        })
+                                        .map(|p| arg_vals[sorted[p]].clone())
+                                        .unwrap_or(Value::Null),
+                                    None => Value::Null,
+                                };
+                            }
                         }
                     }
                     WindowFunc::Agg(func) => match func {

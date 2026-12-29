@@ -481,6 +481,60 @@ fn windowed_first_last_filter_honoured() {
 }
 
 #[test]
+fn first_last_filter_where_null_returns_nulls() {
+    // Issue #621: a constant-NULL (or constant-FALSE) FILTER flag
+    // rejects every row; it must not error. The flag vector for
+    // `WHERE NULL` is a constant NULL that the typed kernel's
+    // arg dispatch reads as an integer column, not a boolean.
+    both(|e| {
+        seed_pv(e);
+        let got = rows(
+            e,
+            "SELECT k, first(v) FILTER (WHERE NULL) AS f, \
+             last(v) FILTER (WHERE NULL) AS l FROM pv GROUP BY k ORDER BY k",
+        );
+        assert_eq!(
+            got,
+            vec![vec![s("1"), None, None], vec![s("2"), None, None]],
+            "grouped FILTER (WHERE NULL): {got:?}"
+        );
+        let got = rows(
+            e,
+            "SELECT first(v) FILTER (WHERE NULL) AS f, \
+             last(v) FILTER (WHERE NULL) AS l FROM pv",
+        );
+        assert_eq!(got, vec![vec![None, None]], "ungrouped: {got:?}");
+        let got = rows(
+            e,
+            "SELECT k, first(v) FILTER (WHERE FALSE) AS f, \
+             last(v) FILTER (WHERE FALSE) AS l, count(v) FILTER (WHERE NULL) AS c \
+             FROM pv GROUP BY k ORDER BY k",
+        );
+        assert_eq!(
+            got,
+            vec![
+                vec![s("1"), None, None, s("0")],
+                vec![s("2"), None, None, s("0")]
+            ],
+            "FILTER (WHERE FALSE/NULL): {got:?}"
+        );
+        // Windowed spelling: no passing row in any frame.
+        let got = rows(
+            e,
+            "SELECT k, first(v) FILTER (WHERE NULL) OVER \
+             (PARTITION BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS f, \
+             last(v) FILTER (WHERE NULL) OVER \
+             (PARTITION BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS l \
+             FROM pv ORDER BY k, v",
+        );
+        assert!(
+            got.iter().all(|r| r[1].is_none() && r[2].is_none()),
+            "windowed FILTER (WHERE NULL) all NULL: {got:?}"
+        );
+    });
+}
+
+#[test]
 fn window_join_and_join_aggregates_filter_first_last() {
     let e = Engine::in_memory();
     ok(

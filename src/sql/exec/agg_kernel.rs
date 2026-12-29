@@ -584,11 +584,10 @@ pub(super) fn apply_kernel(
             // p)` as a trailing boolean): a row whose flag is not
             // TRUE never competes, unlike a genuine NULL value
             // (#293/#598). No flag operand means every row competes.
-            if let Some(e) = extra {
-                if !matches!(e, ArgCol::B(_) | ArgCol::Any(_)) {
-                    return Err(internal_err("first/last FILTER flag has no typed view"));
-                }
-            }
+            // A constant-NULL flag arrives as `ArgCol::I` (arg_col
+            // tries i64_col before bool_col, and i64_col claims
+            // `Vector::Const(Value::Null)`); like every other
+            // non-boolean flag shape it never reads TRUE (#621).
             let flag_ok = |i: usize| -> bool {
                 match extra {
                     None => true,
