@@ -454,7 +454,7 @@ fn failed_close_partition_neither_logs_nor_bricks() {
     assert_eq!(count(&engine2, "plain"), 1);
 }
 
-/// `esuyo_wait_for_seq` contract (docs/REPLICATION.md): BOOLEAN
+/// `esuyo_wait_for_seq` contract (<https://esuyo.com/tsdb/docs/run/replication/>): BOOLEAN
 /// true/false (not a seq, not NULL), the sole-projection form only
 /// (mixed select lists are rejected, never silently swallowed), and
 /// string literals mentioning the name are left alone.

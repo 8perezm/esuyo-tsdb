@@ -1,0 +1,141 @@
+---
+title: Latest values
+description: Return the newest row for each device, symbol or user with LATEST ON.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`LATEST ON` returns the newest row for each value of one or more columns: the
+current state of every sensor, the last price of every symbol, the last login of
+every user.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, site SYMBOL, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES
+  ('2026-12-11 10:00:00', 'north', 'boiler', 71.5),
+  ('2026-12-11 10:05:00', 'north', 'freezer', -18.0),
+  ('2026-12-11 10:10:00', 'south', 'boiler', 68.0),
+  ('2026-12-11 10:20:00', 'north', 'boiler', 73.5),
+  ('2026-12-11 10:40:00', 'north', 'freezer', -19.5),
+  ('2026-12-11 11:00:00', 'south', 'boiler', 69.0);
+```
+
+## One row per key
+
+Name the time column after `LATEST ON` and the grouping columns after
+`PARTITION BY`.
+
+```sql
+SELECT sensor, ts, temperature FROM readings
+LATEST ON ts PARTITION BY sensor
+ORDER BY sensor;
+```
+
+```text title="Result"
+ sensor  |         ts          | temperature
+---------+---------------------+-------------
+ boiler  | 2026-12-11 11:00:00 |          69
+ freezer | 2026-12-11 10:40:00 |       -19.5
+(2 rows)
+```
+
+Several columns make one row for each combination.
+
+```sql
+SELECT site, sensor, ts, temperature FROM readings
+LATEST ON ts PARTITION BY site, sensor
+ORDER BY site, sensor;
+```
+
+```text title="Result"
+ site  | sensor  |         ts          | temperature
+-------+---------+---------------------+-------------
+ north | boiler  | 2026-12-11 10:20:00 |        73.5
+ north | freezer | 2026-12-11 10:40:00 |       -19.5
+ south | boiler  | 2026-12-11 11:00:00 |          69
+(3 rows)
+```
+
+Without `PARTITION BY` you get the single newest row of the table.
+
+```sql
+SELECT ts, site, sensor, temperature FROM readings LATEST ON ts;
+```
+
+```text title="Result"
+         ts          | site  | sensor | temperature
+---------------------+-------+--------+-------------
+ 2026-12-11 11:00:00 | south | boiler |          69
+(1 row)
+```
+
+## State as of a time
+
+A `WHERE` clause goes **after** `LATEST ON`. It is applied first, so the query
+returns the newest row among those that pass. This shows the state at 10:15.
+
+```sql
+SELECT site, sensor, ts, temperature FROM readings
+LATEST ON ts PARTITION BY site, sensor
+WHERE ts <= '2026-12-11 10:15:00'
+ORDER BY site, sensor;
+```
+
+```text title="Result"
+ site  | sensor  |         ts          | temperature
+-------+---------+---------------------+-------------
+ north | boiler  | 2026-12-11 10:00:00 |        71.5
+ north | freezer | 2026-12-11 10:05:00 |         -18
+ south | boiler  | 2026-12-11 10:10:00 |          68
+(3 rows)
+```
+
+<Aside title="How it behaves">
+Because `WHERE` is applied before picking the newest row, `WHERE temperature > 70`
+returns each key's newest reading above 70, which may be an old one. If you mean
+"the newest reading, only if it is above 70", filter in an outer query, as below.
+</Aside>
+
+## Filter the latest rows
+
+Put the query in parentheses to filter, join or aggregate what it returns.
+
+```sql
+SELECT site, sensor, temperature FROM (
+  SELECT site, sensor, ts, temperature FROM readings
+  LATEST ON ts PARTITION BY site, sensor
+) AS now_state
+WHERE temperature > 0
+ORDER BY site, sensor;
+```
+
+```text title="Result"
+ site  | sensor | temperature
+-------+--------+-------------
+ north | boiler |        73.5
+ south | boiler |          69
+(2 rows)
+```
+
+## Aggregate the latest rows
+
+The same form gives you a summary of the current state.
+
+```sql
+SELECT sensor, count(*) AS sites, avg(temperature) FROM (
+  SELECT site, sensor, ts, temperature FROM readings
+  LATEST ON ts PARTITION BY site, sensor
+) AS now_state
+GROUP BY sensor
+ORDER BY sensor;
+```
+
+```text title="Result"
+ sensor  | sites |  avg
+---------+-------+-------
+ boiler  |     2 | 71.25
+ freezer |     1 | -19.5
+(2 rows)
+```
+
+For the newest matching row at the time of each event, use an
+[as-of join](/tsdb/docs/query/as-of-joins/).

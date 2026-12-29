@@ -1,0 +1,251 @@
+---
+title: Joins, subqueries and set operations
+description: Inner and outer joins, subqueries, common table expressions, UNION and EXCEPT, DISTINCT ON, QUALIFY and ROLLUP.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+Besides the time-series joins, you have the joins, subqueries and set operations
+you know from PostgreSQL.
+
+```sql
+CREATE TABLE devices (id LONG, name SYMBOL, site SYMBOL);
+INSERT INTO devices VALUES (1, 'boiler', 'north'), (2, 'freezer', 'north'), (3, 'pump', 'south');
+
+CREATE TABLE alerts (ts TIMESTAMP, device_id LONG, level SYMBOL, value DOUBLE);
+INSERT INTO alerts VALUES
+  ('2026-12-11 10:00:00', 1, 'warn', 80),
+  ('2026-12-11 10:05:00', 1, 'crit', 95),
+  ('2026-12-11 10:10:00', 2, 'warn', -10),
+  ('2026-12-11 10:20:00', 9, 'warn', 1);
+```
+
+## Joins
+
+```sql
+SELECT a.ts, d.name, a.level
+FROM alerts a
+JOIN devices d ON a.device_id = d.id
+ORDER BY a.ts;
+```
+
+```text title="Result"
+         ts          |  name   | level
+---------------------+---------+-------
+ 2026-12-11 10:00:00 | boiler  | warn
+ 2026-12-11 10:05:00 | boiler  | crit
+ 2026-12-11 10:10:00 | freezer | warn
+(3 rows)
+```
+
+`LEFT`, `RIGHT` and `FULL` joins keep rows without a match. `CROSS`, `NATURAL`
+and `USING` work too.
+
+```sql
+SELECT d.name, a.ts, a.device_id
+FROM devices d
+FULL JOIN alerts a ON a.device_id = d.id
+ORDER BY d.name, a.ts;
+```
+
+```text title="Result"
+  name   |         ts          | device_id
+---------+---------------------+-----------
+ boiler  | 2026-12-11 10:00:00 |         1
+ boiler  | 2026-12-11 10:05:00 |         1
+ freezer | 2026-12-11 10:10:00 |         2
+ pump    |                     |
+         | 2026-12-11 10:20:00 |         9
+(5 rows)
+```
+
+To join on time, see [as-of joins](/tsdb/docs/query/as-of-joins/) and
+[window joins](/tsdb/docs/query/window-joins/).
+
+## Subqueries
+
+```sql
+SELECT name FROM devices d
+WHERE EXISTS (SELECT 1 FROM alerts a WHERE a.device_id = d.id AND a.level = 'crit');
+```
+
+```text title="Result"
+  name
+--------
+ boiler
+(1 row)
+```
+
+```sql
+SELECT name,
+       (SELECT max(a.value) FROM alerts a WHERE a.device_id = d.id) AS highest
+FROM devices d ORDER BY name;
+```
+
+```text title="Result"
+  name   | highest
+---------+---------
+ boiler  |      95
+ freezer |     -10
+ pump    |
+(3 rows)
+```
+
+`IN`, `NOT IN`, `ANY` and `ALL` work, as do subqueries in `FROM` and `LATERAL`.
+
+## Common table expressions
+
+`WITH` names a query so you can use it below. `WITH RECURSIVE` can walk trees and
+sequences.
+
+```sql
+WITH counts AS (
+  SELECT device_id, count(*) AS n FROM alerts GROUP BY device_id
+)
+SELECT d.name, coalesce(c.n, 0) AS alerts
+FROM devices d LEFT JOIN counts c ON c.device_id = d.id
+ORDER BY d.name;
+```
+
+```text title="Result"
+  name   | alerts
+---------+--------
+ boiler  |      2
+ freezer |      1
+ pump    |      0
+(3 rows)
+```
+
+```sql
+WITH RECURSIVE steps(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n + 1 FROM steps WHERE n < 3
+)
+SELECT n FROM steps ORDER BY n;
+```
+
+```text title="Result"
+ n
+---
+ 1
+ 2
+ 3
+(3 rows)
+```
+
+## UNION, INTERSECT and EXCEPT
+
+These combine two results with the same number of columns. Each removes
+duplicates unless you add `ALL`.
+
+```sql
+SELECT id FROM devices
+EXCEPT
+SELECT device_id FROM alerts
+ORDER BY id;
+```
+
+```text title="Result"
+ id
+----
+  3
+(1 row)
+```
+
+```sql
+SELECT device_id FROM alerts WHERE level = 'warn'
+INTERSECT
+SELECT device_id FROM alerts WHERE level = 'crit';
+```
+
+```text title="Result"
+ device_id
+-----------
+         1
+(1 row)
+```
+
+## First row per group
+
+`DISTINCT ON` keeps the first row of each group in `ORDER BY` order.
+
+```sql
+SELECT DISTINCT ON (device_id) device_id, ts, value
+FROM alerts
+ORDER BY device_id, value DESC;
+```
+
+```text title="Result"
+ device_id |         ts          | value
+-----------+---------------------+-------
+         1 | 2026-12-11 10:05:00 |    95
+         2 | 2026-12-11 10:10:00 |   -10
+         9 | 2026-12-11 10:20:00 |     1
+(3 rows)
+```
+
+`QUALIFY` filters on a window function and can keep the first two, three or more.
+
+```sql
+SELECT device_id, ts, value,
+       row_number() OVER (PARTITION BY device_id ORDER BY ts DESC) AS rn
+FROM alerts
+QUALIFY rn <= 1
+ORDER BY device_id;
+```
+
+```text title="Result"
+ device_id |         ts          | value | rn
+-----------+---------------------+-------+----
+         1 | 2026-12-11 10:05:00 |    95 |  1
+         2 | 2026-12-11 10:10:00 |   -10 |  1
+         9 | 2026-12-11 10:20:00 |     1 |  1
+(3 rows)
+```
+
+For the newest row per key, [`LATEST ON`](/tsdb/docs/query/latest-values/) is
+shorter.
+
+## Subtotals
+
+`ROLLUP` adds subtotals and a grand total. `GROUPING` returns 1 on a row where
+that column is summed up.
+
+```sql
+SELECT d.site, a.level, grouping(a.level) AS subtotal, count(*)
+FROM alerts a JOIN devices d ON a.device_id = d.id
+GROUP BY ROLLUP (d.site, a.level)
+ORDER BY d.site, a.level;
+```
+
+```text title="Result"
+ site  | level | subtotal | count
+-------+-------+----------+-------
+ north | crit  |        0 |     1
+ north | warn  |        0 |     2
+ north |       |        1 |     3
+       |       |        1 |     3
+(4 rows)
+```
+
+`CUBE` gives every combination, and `GROUPING SETS` lets you list them.
+
+```sql
+SELECT d.site, a.level, count(*)
+FROM alerts a JOIN devices d ON a.device_id = d.id
+GROUP BY GROUPING SETS ((d.site), (a.level))
+ORDER BY d.site, a.level;
+```
+
+```text title="Result"
+ site  | level | count
+-------+-------+-------
+ north |       |     3
+       | crit  |     1
+       | warn  |     2
+(3 rows)
+```
+
+<Aside type="tip">
+Write the condition that links a subquery to the outer query with `=`.
+</Aside>

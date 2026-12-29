@@ -1,0 +1,50 @@
+---
+title: Install
+description: Build the esuyo tsdb server from source on Linux, start it and connect for the first time.
+---
+import { Steps } from '@astrojs/starlight/components';
+
+esuyo tsdb runs on Linux (x86_64). These steps were written for Ubuntu 24.04.
+
+## Build from source
+
+<Steps>
+
+1. Install the build tools and Rust:
+
+   ```sh
+   sudo apt-get update
+   sudo apt-get install -y build-essential curl git ca-certificates
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   . "$HOME/.cargo/env"
+   ```
+
+2. Get the source:
+
+   ```sh
+   git clone https://github.com/OWNER/esuyo-tsdb.git
+   cd esuyo-tsdb
+   ```
+
+3. Build the server:
+
+   ```sh
+   cargo build --release --locked --bin esuyo-server
+   ```
+
+</Steps>
+
+The server is a single program, `./target/release/esuyo-server`. The first build
+also downloads the Rust version the project uses.
+
+## Install a PostgreSQL client
+
+The quick start uses `psql`, the PostgreSQL command line client:
+
+```sh
+sudo apt-get install -y postgresql-client
+```
+
+## Next step
+
+Continue with the [quick start](/tsdb/docs/quick-start/).

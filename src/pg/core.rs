@@ -1208,7 +1208,7 @@ pub(super) fn file_error_response(e: copy_file::FileError) -> Response {
 /// EXPLAIN, SET ROLE, tier statements, …): inside an *implicit*
 /// segment they commit the segment first and then run in autocommit
 /// exactly as before this change (a documented deviation from
-/// PostgreSQL's transactional DDL — see `docs/PROTOCOL.md`); inside
+/// PostgreSQL's transactional DDL — see <https://esuyo.com/tsdb/docs/write/transactions/>); inside
 /// an *explicit* block they keep today's publish-first behaviour
 /// and no boundary is applied. Every other piece — including ones
 /// whose first word is not recognized at all — is `Normal` and runs

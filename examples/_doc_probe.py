@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification helper for small steps in docs/GETTING-STARTED.md.
+"""Verification helper for small steps in the documentation.
 
 Usage: python3 _doc_probe.py {tz|drop|fresh}
   tz    - show that an offset-bearing literal is normalised to UTC

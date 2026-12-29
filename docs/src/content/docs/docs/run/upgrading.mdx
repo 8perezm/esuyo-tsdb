@@ -1,0 +1,70 @@
+---
+title: Upgrading
+description: Move a server or a cluster to a new build safely, with a backup to go back to.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+Upgrade by stopping everything, replacing the binaries and starting again, so that
+all nodes and the gateway run the same build.
+
+<Aside type="tip">
+Try the new build on a restored copy first, and keep the old binaries and a backup
+until you are satisfied.
+</Aside>
+
+## Before you start
+
+Note the version, row counts and a few query results:
+
+```sh
+esuyo-server --version
+```
+
+Save your `CREATE ROLE` and `GRANT` statements and your table definitions.
+
+## Upgrade
+
+1. Stop your applications, then the gateway, then every node.
+2. Back up each data folder with the **old** build. An offline backup keeps
+   roles and grants:
+
+   ```sh
+   esuyo-server admin backup /var/lib/esuyo/db /backups/before-upgrade
+   ```
+
+3. Install the new binaries everywhere.
+4. Start the nodes with the same flags, then the gateway. With manual
+   replication start the leader first.
+5. Read the log and check that every table was loaded. If the log names a table
+   with a different on-disk format, go back to the old build and follow
+   [When the format changed](#when-the-format-changed).
+6. Check the files and compare your row counts and results:
+
+   ```sh
+   esuyo-server admin verify-data /var/lib/esuyo/db
+   ```
+
+7. Start your applications, then take and verify a new
+   [backup](/tsdb/docs/run/backup-and-restore/).
+
+To go back, stop the new build and use the old binaries with the backup you took
+in step 2.
+
+## When the format changed
+
+Move the data through CSV files. With the old build running, export each table
+in `psql`:
+
+```text
+\copy trades TO 'trades.csv' WITH (FORMAT csv, HEADER)
+```
+
+Start the new build on an **empty** data folder, create the tables, then load:
+
+```text
+\copy trades FROM 'trades.csv' WITH (FORMAT csv, HEADER)
+```
+
+Then create views, indexes, roles and grants again, and set the next value of
+any auto-numbered column with `setval`. Compare row counts and totals before you
+delete the old folder. See [Copy](/tsdb/docs/write/copy/).

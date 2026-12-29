@@ -1,0 +1,62 @@
+---
+title: Clustered partitions
+description: Keep each day's rows grouped by a symbol, and compress older days.
+---
+
+A table stores one partition for each day, ordered by time. If most queries ask
+for one sensor or one stock at a time, cluster the table by that column: older
+days are then grouped by it, and such a query reads only that group.
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, symbol SYMBOL, price DOUBLE, quantity BIGINT)
+  CLUSTER BY (symbol);
+INSERT INTO trades VALUES
+  ('2026-12-10 10:00:00', 'BOLT', 12.5, 100),
+  ('2026-12-10 10:00:01', 'ACME', 40.0, 50),
+  ('2026-12-11 09:30:00', 'ACME', 41.0, 10);
+```
+
+`CLUSTER BY` takes one column of type `SYMBOL`. You choose it when you create the
+table. Your queries and their results do not change.
+
+```sql
+SELECT ts, price FROM trades WHERE symbol = 'ACME' ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | price
+---------------------+-------
+ 2026-12-10 10:00:01 |    40
+ 2026-12-11 09:30:00 |    41
+(2 rows)
+```
+
+## Sealing
+
+Grouping a day is called sealing it. It happens by itself when the first row of a
+newer day arrives. You can also ask for it:
+
+```sql
+SEAL TABLE trades FOR DATE '2026-12-10';
+SEAL TABLE trades;
+```
+
+A sealed day still accepts rows. They are grouped at the next seal.
+
+## Compressing older days
+
+`COMPRESS TABLE` rewrites older days in a compressed form. Queries read them as
+before. It works on any table, clustered or not.
+
+```sql
+COMPRESS TABLE trades FOR DATE '2026-12-10';
+```
+
+Without `FOR DATE`, every day except the newest is compressed. Run
+`VACUUM TABLE` first if you have deleted rows from the day.
+
+Compress a day once all of its rows have arrived. You can still query, `UPDATE`
+and `DELETE` its rows afterwards.
+
+To move old days to other storage, see
+[Storage tiers](/tsdb/docs/run/storage-tiers/).

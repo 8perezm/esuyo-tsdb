@@ -8,7 +8,7 @@ the exact version the tables were generated from -- see the blob
 header version (tzdata 2026f when generated on Ubuntu's tzdata
 2026f-0ubuntu0.24.04.1). To update: install the new tzdata, re-run
 this script, commit the regenerated blob, and update the version
-note in docs/USER-GUIDE.md.
+note in <https://esuyo.com/tsdb/docs/query/time-filters/>.
 
 Per zone the blob stores: the TZif types (utc offset, dst flag,
 abbreviation), the explicit transitions, the pre-first-transition

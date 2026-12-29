@@ -1,0 +1,110 @@
+---
+title: Grafana
+description: Build Grafana dashboards on esuyo tsdb with the PostgreSQL data source.
+---
+
+Query esuyo tsdb with Grafana's built-in PostgreSQL data source.
+
+## Create a read-only user
+
+Give dashboards their own user with access to only the tables they show. This
+example uses a small table:
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES
+  ('2026-12-11 10:00:00', 'boiler', 71.5),
+  ('2026-12-11 10:20:00', 'boiler', 73.5),
+  ('2026-12-11 10:40:00', 'freezer', -18.0),
+  ('2026-12-11 11:10:00', 'boiler', 74.0),
+  ('2026-12-11 11:30:00', 'freezer', -19.0);
+CREATE ROLE dashboard LOGIN PASSWORD 'Read-only-pass-1!';
+GRANT SELECT ON readings TO dashboard;
+```
+
+See [users and privileges](/tsdb/docs/run/users-and-privileges/).
+
+## Add the data source
+
+In Grafana, add a data source of type **PostgreSQL**:
+
+| Field         | Value                |
+| ------------- | -------------------- |
+| Host URL      | `127.0.0.1:5432`, as seen from the Grafana server |
+| Database name | `esuyo`              |
+| Username      | `dashboard`          |
+| Password      | the user's password  |
+| TLS/SSL Mode  | `disable`            |
+| Version       | 16, if asked         |
+
+Choose **Save & test**.
+
+Run Grafana on the same host or on a private network.
+
+## Query a panel
+
+In the query editor, switch to code mode and select the time series format.
+`$__timeFilter` limits the query to the dashboard's time range, and `SAMPLE BY`
+makes one point per bucket for each sensor:
+
+```text title="Grafana query"
+SELECT ts AS "time", sensor, avg(temperature) AS temperature
+FROM readings
+WHERE $__timeFilter(ts)
+SAMPLE BY 1h
+ORDER BY 1, 2
+```
+
+For a range from 10:00 to 12:00, Grafana sends a query like this:
+
+```sql
+SELECT ts AS "time", sensor, avg(temperature) AS temperature
+FROM readings
+WHERE ts BETWEEN '2026-12-11T10:00:00Z' AND '2026-12-11T12:00:00Z'
+SAMPLE BY 1h
+ORDER BY 1, 2;
+```
+
+```text title="Result"
+        time         | sensor  | temperature
+---------------------+---------+-------------
+ 2026-12-11 10:00:00 | boiler  |        72.5
+ 2026-12-11 10:00:00 | freezer |         -18
+ 2026-12-11 11:00:00 | boiler  |          74
+ 2026-12-11 11:00:00 | freezer |         -19
+(4 rows)
+```
+
+See [bars](/tsdb/docs/query/bars/) for more about `SAMPLE BY`.
+
+Grafana's own grouping macros work too:
+
+```text title="Grafana query"
+SELECT $__timeGroupAlias(ts, '1h'), sensor, avg(temperature) AS temperature
+FROM readings
+WHERE $__timeFilter(ts)
+GROUP BY 1, 2
+ORDER BY 1, 2
+```
+
+## Dashboard variables
+
+A variable that lists the sensors uses this query:
+
+```sql
+SELECT DISTINCT sensor FROM readings ORDER BY sensor;
+```
+
+```text title="Result"
+ sensor
+---------
+ boiler
+ freezer
+(2 rows)
+```
+
+With a multi-value variable named `sensor`, filter with
+`WHERE $__timeFilter(ts) AND sensor IN ($sensor)`.
+
+Timestamps are stored in UTC, which is what Grafana expects. It shows them in
+the time zone set for the dashboard.

@@ -1,0 +1,32 @@
+---
+title: Introduction
+description: What esuyo tsdb is, what you can do with it, and where to start reading.
+---
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+esuyo tsdb is a time-series database. You store timestamped data, such as sensor
+readings, application events or market prices, and query it in SQL. It speaks the
+PostgreSQL wire protocol, so your application connects with a PostgreSQL client.
+
+## What you can do
+
+<CardGrid>
+  <Card title="Query over time">
+    Group rows into time buckets, fetch the latest value for each key, and join
+    each row to the most recent row of another table.
+  </Card>
+  <Card title="Load your data">
+    Insert rows from your application, or load files with `COPY`.
+  </Card>
+  <Card title="Stay available">
+    Replicate to other servers, or run a cluster that elects a new leader.
+  </Card>
+  <Card title="Protect your data">
+    Back up a running server and recover to a point in time.
+  </Card>
+</CardGrid>
+
+## Where to start
+
+<LinkCard title="Install" description="Build the server on Linux." href="/tsdb/docs/install/" />
+<LinkCard title="Quick start" description="Create a table and run your first time-series query." href="/tsdb/docs/quick-start/" />

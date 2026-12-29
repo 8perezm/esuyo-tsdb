@@ -1616,7 +1616,7 @@ async fn execute_admin(engine: &crate::Engine, state: &ReplState, op: &str, arg:
             // is ahead: a replica acked beyond our applied seq
             // means client-acked writes exist that this node does
             // not hold, and promoting here truncates them away
-            // when that replica rejoins. See docs/REPLICATION.md
+            // when that replica rejoins. See <https://esuyo.com/tsdb/docs/run/replication/>
             // "Manual failover durability".
             // The cross-term acked floor covers acks this node sent
             // as a follower in earlier terms (the in-memory replica
@@ -1894,7 +1894,7 @@ fn ack_payload(node_id: &str, acked: u64, term: u64) -> Vec<u8> {
 
 /// Turn an undecodable replication record into a loud, durable refusal.
 ///
-/// Replication is a stop-all upgrade (see docs/OPERATIONS.md): a leader
+/// Replication is a stop-all upgrade (see <https://esuyo.com/tsdb/docs/run/upgrading/>): a leader
 /// running a newer build writes WAL kinds/payloads an older follower
 /// cannot decode. Skipping such a record would silently diverge the
 /// follower while it keeps ACKing progress. Instead poison this node

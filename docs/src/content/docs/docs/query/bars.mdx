@@ -1,0 +1,216 @@
+---
+title: Bars
+description: Group rows into time buckets with SAMPLE BY, build open/high/low/close bars, fill gaps and align buckets.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`SAMPLE BY` groups rows into time buckets and aggregates each bucket. Use it for
+price bars, hourly averages and any chart over time.
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG);
+INSERT INTO trades VALUES
+  ('2026-12-11 09:30:05', 'ACME', 100.0, 10),
+  ('2026-12-11 09:30:40', 'ACME', 102.0, 20),
+  ('2026-12-11 09:30:50', 'ZETA', 50.0, 100),
+  ('2026-12-11 09:31:10', 'ACME', 99.0, 30),
+  ('2026-12-11 09:31:30', 'ZETA', 51.0, 200),
+  ('2026-12-11 09:34:20', 'ACME', 103.0, 40);
+```
+
+## Open, high, low, close
+
+`first` and `last` return the value at the earliest and latest time in the
+bucket. The timestamp column in the select list is the start of the bucket. Other
+plain columns, here `sym`, split each bucket into one row per value.
+
+```sql
+SELECT ts, sym,
+       first(price) AS open, max(price) AS high,
+       min(price) AS low, last(price) AS close,
+       sum(qty) AS volume, vwap(price, qty) AS vwap
+FROM trades
+SAMPLE BY 1m
+ORDER BY ts, sym;
+```
+
+```text title="Result"
+         ts          | sym  | open | high | low | close | volume |        vwap
+---------------------+------+------+------+-----+-------+--------+--------------------
+ 2026-12-11 09:30:00 | ACME |  100 |  102 | 100 |   102 |     30 | 101.33333333333333
+ 2026-12-11 09:30:00 | ZETA |   50 |   50 |  50 |    50 |    100 |                 50
+ 2026-12-11 09:31:00 | ACME |   99 |   99 |  99 |    99 |     30 |                 99
+ 2026-12-11 09:31:00 | ZETA |   51 |   51 |  51 |    51 |    200 |                 51
+ 2026-12-11 09:34:00 | ACME |  103 |  103 | 103 |   103 |     40 |                103
+(5 rows)
+```
+
+The unit can be `us`, `ms`, `s`, `m`, `h`, `d`, `w`, `M` (month) or `y` (year),
+with any count: `30s`, `5m`, `3M`. There is no `GROUP BY`, and `WHERE` goes
+before `SAMPLE BY`.
+
+## Fill empty buckets
+
+A minute with no trades has no row. `FILL` adds rows for the empty buckets
+between the first and last bucket of each symbol.
+
+```sql
+SELECT ts, count(*) AS n, sum(qty) AS volume, last(price) AS close
+FROM trades WHERE sym = 'ACME'
+SAMPLE BY 1m FILL(NULL)
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | n | volume | close
+---------------------+---+--------+-------
+ 2026-12-11 09:30:00 | 2 |     30 |   102
+ 2026-12-11 09:31:00 | 1 |     30 |    99
+ 2026-12-11 09:32:00 | 0 |        |
+ 2026-12-11 09:33:00 | 0 |        |
+ 2026-12-11 09:34:00 | 1 |     40 |   103
+(5 rows)
+```
+
+`FILL(PREV)` repeats the previous bucket.
+
+```sql
+SELECT ts, avg(price) FROM trades WHERE sym = 'ACME'
+SAMPLE BY 1m FILL(PREV)
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | avg
+---------------------+-----
+ 2026-12-11 09:30:00 | 101
+ 2026-12-11 09:31:00 |  99
+ 2026-12-11 09:32:00 |  99
+ 2026-12-11 09:33:00 |  99
+ 2026-12-11 09:34:00 | 103
+(5 rows)
+```
+
+`FILL(LINEAR)` draws a straight line between the neighbouring buckets.
+
+```sql
+SELECT ts, avg(price) FROM trades WHERE sym = 'ACME'
+SAMPLE BY 1m FILL(LINEAR)
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          |        avg
+---------------------+--------------------
+ 2026-12-11 09:30:00 |                101
+ 2026-12-11 09:31:00 |                 99
+ 2026-12-11 09:32:00 | 100.33333333333333
+ 2026-12-11 09:33:00 | 101.66666666666667
+ 2026-12-11 09:34:00 |                103
+(5 rows)
+```
+
+The other choices are `FILL(NONE)`, the default, and a constant such as
+`FILL(0)`.
+
+<Aside title="How it behaves">
+`FILL(PREV)` repeats every aggregate, counts and volumes included, so a quiet
+minute looks as busy as the one before. Use `FILL(NULL)` when you need to tell
+them apart. `FILL(LINEAR)` cuts interpolated integers toward zero.
+</Aside>
+
+## A fixed range
+
+`FROM ... TO ...` starts the buckets at `FROM` and stops before `TO`. With
+`FILL` you get every bucket in the range, even where there is no data.
+
+```sql
+SELECT ts, count(*) AS n FROM trades WHERE sym = 'ZETA'
+SAMPLE BY 1m FROM '2026-12-11 09:29:00' TO '2026-12-11 09:33:00' FILL(NULL)
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | n
+---------------------+---
+ 2026-12-11 09:29:00 | 0
+ 2026-12-11 09:30:00 | 1
+ 2026-12-11 09:31:00 | 1
+ 2026-12-11 09:32:00 | 0
+(4 rows)
+```
+
+## Where buckets start
+
+By default buckets line up with the clock: 5-minute buckets start at `09:30`,
+`09:35` and so on. `ALIGN TO FIRST OBSERVATION` starts them at the first row of
+each symbol instead.
+
+```sql
+SELECT ts, count(*) AS n FROM trades WHERE sym = 'ACME'
+SAMPLE BY 2m ALIGN TO FIRST OBSERVATION
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | n
+---------------------+---
+ 2026-12-11 09:30:05 | 3
+ 2026-12-11 09:34:05 | 1
+(2 rows)
+```
+
+`WITH OFFSET` shifts clock-aligned buckets. This makes days that start at 09:31.
+
+```sql
+SELECT ts, count(*) AS n FROM trades
+SAMPLE BY 1d ALIGN TO CALENDAR WITH OFFSET '09:31'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | n
+---------------------+---
+ 2026-12-10 09:31:00 | 3
+ 2026-12-11 09:31:00 | 3
+(2 rows)
+```
+
+## Local days
+
+`TIME ZONE` cuts buckets on a local clock. The bucket label is still the UTC
+start time, so a New York day starts at `05:00` in winter.
+
+```sql
+SELECT ts, count(*) AS n, sum(qty) AS volume FROM trades
+SAMPLE BY 1d TIME ZONE 'America/New_York'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | n | volume
+---------------------+---+--------
+ 2026-12-11 05:00:00 | 6 |    400
+(1 row)
+```
+
+The clauses come in this order: interval, `FROM ... TO`, `FILL`, then
+`ALIGN ...` or `TIME ZONE`.
+
+## Group without time order
+
+For buckets as ordinary grouping keys, use `time_bucket` with `GROUP BY`.
+
+```sql
+SELECT time_bucket('2 minutes', ts) AS slot, max(price)
+FROM trades WHERE sym = 'ACME'
+GROUP BY slot ORDER BY slot;
+```
+
+```text title="Result"
+        slot         | max
+---------------------+-----
+ 2026-12-11 09:30:00 | 102
+ 2026-12-11 09:34:00 | 103
+(2 rows)
+```

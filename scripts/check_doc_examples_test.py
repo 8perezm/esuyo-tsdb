@@ -71,6 +71,14 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(len(stmts), 1)
 
 
+class SetupTests(unittest.TestCase):
+    def test_hidden_setup_becomes_a_block_and_keeps_line_numbers(self) -> None:
+        text = "a\n<!-- setup-sql\nCREATE TABLE t (x INT);\n-->\n```sql\nSELECT 1;\n```\n"
+        shown = cde.expose_setup(text)
+        self.assertEqual(shown.count("\n"), text.count("\n"))
+        self.assertEqual(len(cde.extract_sql_blocks(shown)), 2)
+
+
 class LinkTests(unittest.TestCase):
     def test_links_ok_and_broken(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -34,7 +34,7 @@ creation, warm = median of 7 repeats. OS page cache was warm.
 
 - The integer index's first all-partitions query pays a 26.3 s cold build
   (encode + sort 50M entries, held in memory). A background-thread builder
-  would move this off the query path; see "Indexes" in `docs/USER-GUIDE.md`.
+  would move this off the query path; see "Indexes" in <https://esuyo.com/tsdb/docs/model/indexes/>.
 - Baseline full scans are fast on this host (warm page cache, columnar
   predicate evaluation): 50M-row equality scan ≈ 19 ms warm. The index win
   is 17× warm, not orders of magnitude, on this dataset/machine.

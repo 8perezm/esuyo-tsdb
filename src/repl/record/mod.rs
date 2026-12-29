@@ -1,6 +1,6 @@
 //! Logical WAL records and their payload encoding.
 //!
-//! Payloads are hand-rolled little-endian (see `docs/REPLICATION.md`):
+//! Payloads are hand-rolled little-endian (see <https://esuyo.com/tsdb/docs/run/replication/>):
 //! strings are `u32` length-prefixed UTF-8, counts are `u32`, and an
 //! `Append` carries `u32` row count followed by one typed vector per
 //! schema column. Symbol columns travel as strings, never dictionary

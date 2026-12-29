@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run the SQL examples from README.md and docs/*.md against a live
+"""Run the SQL examples from README.md (or --file) against a live
 esuyo-server and fail on any error the docs do not announce.
 
-Extracts every ```sql fenced block from README.md and docs/*.md (in
+Extracts every ```sql fenced block from the checked files (in
 order), splits each block into statements, and executes them over
 psycopg 3 (autocommit, one session, like the guides assume: each
 example may build on tables created by earlier examples in the same
@@ -37,6 +37,8 @@ so a reader copying an example sees them too):
   SQLSTATE and (case-insensitively) that text in the error message;
   ``-- expect-error: some text`` requires that text. A statement that
   unexpectedly succeeds, or fails differently, fails the run.
+- A hidden ``<!-- setup-sql`` comment, closed by ``-->`` on its own line,
+  holds SQL to run at that point without showing it to the reader.
 - ``-- setup: <sql>;`` lines before a statement: prerequisite SQL the
   checker runs first (not counted as example statements), for tables
   or roles the example assumes but does not itself create. Each
@@ -58,7 +60,7 @@ files (``[text](path)`` and ``[text](path#anchor)``) and that every
 Usage:
   python3 scripts/check_doc_examples.py [--host H] [--port P]
       [--user U] [--password PW] [--dbname DB]
-      [--file PATH ...]   (repeatable; default README.md + docs/*.md)
+      [--file PATH ...]   (repeatable; default README.md)
       [--readme PATH --guide PATH]  (legacy: check just those two files)
 
 Exit code 0 iff every extracted statement ran (or was skipped /
@@ -409,9 +411,16 @@ def _copy_stdin_payload(code: str, code_upper: str) -> str:
 
 
 def default_files(root: Path) -> list[Path]:
-    files = [root / "README.md"]
-    files.extend(sorted((root / "docs").glob("*.md")))
-    return files
+    """The pages of the documentation site are checked by check_site_examples.py."""
+    return [root / "README.md"]
+
+
+SETUP_RE = re.compile(r"^<!-- setup-sql$(.*?)^-->$", re.S | re.M)
+
+
+def expose_setup(text: str) -> str:
+    """Turn a hidden ``<!-- setup-sql ... -->`` comment into a SQL block (same line numbers)."""
+    return SETUP_RE.sub(lambda m: "```sql" + m.group(1) + "```", text)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -422,7 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--password", default="")
     ap.add_argument("--dbname", default="esuyo")
     ap.add_argument("--file", action="append", default=[],
-                    help="markdown file to check (repeatable); default: README.md + docs/*.md")
+                    help="markdown file to check (repeatable); default: README.md")
     ap.add_argument("--readme", default=None, help="legacy: check only this file and --guide")
     ap.add_argument("--guide", default=None, help="legacy: check only this file and --readme")
     ap.add_argument("--no-link-check", action="store_true", help="skip relative-link checks")
@@ -436,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(__file__).resolve().parent.parent
     if args.readme or args.guide:
-        raw = [args.readme or "README.md", args.guide or "docs/USER-GUIDE.md"]
+        raw = [args.readme or "README.md", args.guide or "README.md"]
         files = [Path(p) if Path(p).is_absolute() or Path(p).exists() else root / p for p in raw]
     elif args.file:
         files = [Path(p) if Path(p).is_absolute() or Path(p).exists() else root / p for p in args.file]
@@ -446,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     docs: list[tuple[Path, list[tuple[str, int]]]] = []
     for path in files:
         try:
-            docs.append((path, extract_sql_blocks(path.read_text(encoding="utf-8"))))
+            docs.append((path, extract_sql_blocks(expose_setup(path.read_text(encoding="utf-8")))))
         except OSError as e:
             print(f"error: cannot read {path}: {e}", file=sys.stderr)
             return 2

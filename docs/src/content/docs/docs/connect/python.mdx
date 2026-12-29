@@ -1,0 +1,127 @@
+---
+title: Python
+description: "Use esuyo tsdb from Python with psycopg 3: connect, query, load in bulk and pool connections."
+---
+import { Aside, Code } from '@astrojs/starlight/components';
+import program from '../../../../../examples/python/quickstart.py?raw';
+
+Use psycopg 3, the PostgreSQL driver for Python, with its default settings.
+
+## Install
+
+```sh
+pip install "psycopg[binary]"
+```
+
+## A complete program
+
+<Code code={program} lang="python" title="quickstart.py" />
+
+Run it with the server password in `ESUYO_PASSWORD`. `ESUYO_HOST` and
+`ESUYO_PORT` are optional.
+
+```sh
+export ESUYO_PASSWORD='Change-this-1!'
+python3 quickstart.py
+```
+
+```text title="Output"
+inserted 5 rows
+hourly average:
+  2026-12-11 10:00:00 boiler 72.5
+  2026-12-11 10:00:00 freezer -18.0
+  2026-12-11 11:00:00 boiler 74.0
+  2026-12-11 11:00:00 freezer -19.0
+boiler since 10:15:
+  2026-12-11 10:20:00 73.5
+  2026-12-11 11:10:00 74.0
+expected error 42P01 table not found: "missing_table"
+```
+
+## Types and time zones
+
+| Column type   | Python value              |
+| ------------- | ------------------------- |
+| `TIMESTAMP`   | `datetime` without a zone, in UTC |
+| `TIMESTAMPTZ` | `datetime` with a zone    |
+| `SYMBOL`, `VARCHAR` | `str`               |
+| `DOUBLE`      | `float`                   |
+| `LONG`, `INT` | `int`                     |
+| `DECIMAL`     | `Decimal`                 |
+| `BOOLEAN`     | `bool`                    |
+
+`sum` and `avg` of a `LONG` column return `Decimal`.
+
+The session time zone is `UTC`. If you run `SET TIME ZONE 'Europe/Madrid'`,
+`TIMESTAMPTZ` values come back in that zone.
+
+<Aside title="How it behaves">
+A `datetime` with a zone that you write to a `TIMESTAMP` column is converted to
+the session time zone, which is `UTC` by default. A `datetime` without a zone is
+stored as it is. Values have microsecond precision.
+</Aside>
+
+## Transactions
+
+With `autocommit=True`, as above, each statement commits by itself. Group
+statements with `conn.transaction()`. An exception inside the block rolls it
+back.
+
+```python
+with conn.transaction():
+    cur.execute("INSERT INTO readings VALUES (%s, %s, %s)",
+                (datetime(2026, 12, 11, 12, 0), "boiler", 75.0))
+    cur.execute("INSERT INTO readings VALUES (%s, %s, %s)",
+                (datetime(2026, 12, 11, 12, 0), "freezer", -20.0))
+```
+
+See [transactions](/tsdb/docs/write/transactions/) for how they work.
+
+## Bulk loading
+
+`COPY` is much less chatty than one `INSERT` per row. Write rows from Python:
+
+```python
+with cur.copy("COPY readings (ts, sensor, temperature) FROM STDIN") as copy:
+    start = datetime(2026, 12, 12)
+    for i in range(100_000):
+        copy.write_row((start + timedelta(seconds=i), "boiler", 70.0))
+print(cur.rowcount)  # 100000
+```
+
+Or stream a CSV file:
+
+```python
+with open("readings.csv", "rb") as f, cur.copy(
+    "COPY readings FROM STDIN WITH (FORMAT csv, HEADER true)"
+) as copy:
+    while data := f.read(65536):
+        copy.write(data)
+```
+
+A `COPY` loads all of its rows or none. Binary format
+(`FORMAT BINARY`) works too. See [COPY](/tsdb/docs/write/copy/).
+
+## Connection pooling
+
+Install the pool package, then share one pool across your threads:
+
+```sh
+pip install psycopg_pool
+```
+
+```python
+import os
+from psycopg_pool import ConnectionPool
+
+info = f"host=127.0.0.1 port=5432 dbname=esuyo user=esuyo password={os.environ['ESUYO_PASSWORD']}"
+
+with ConnectionPool(info, min_size=1, max_size=4, kwargs={"autocommit": True}) as pool:
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT count(*) FROM readings WHERE sensor = %s", ("freezer",)
+        ).fetchone()
+```
+
+The server accepts 100 connections by default; `--max-connections` changes
+that.

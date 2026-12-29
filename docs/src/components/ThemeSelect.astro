@@ -1,0 +1,30 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+---
+<theme-toggle>
+  <button type="button" aria-label="Switch between light and dark theme" title="Switch between light and dark theme">
+    <Icon name="moon" class="moon" />
+    <Icon name="sun" class="sun" />
+  </button>
+</theme-toggle>
+<style>
+  button {
+    display: grid; place-items: center; width: 34px; height: 34px; cursor: pointer;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text);
+  }
+  :global([data-theme='light']) button :global(.sun),
+  :global([data-theme='dark']) button :global(.moon) { display: none; }
+</style>
+<script>
+  // Defined once; the header and the mobile menu each hold one button.
+  customElements.define('theme-toggle', class extends HTMLElement {
+    connectedCallback() {
+      this.querySelector('button')!.onclick = () => {
+        const root = document.documentElement;
+        const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+        root.dataset.theme = next;
+        try { localStorage.setItem('starlight-theme', next); } catch (e) {}
+      };
+    }
+  });
+</script>

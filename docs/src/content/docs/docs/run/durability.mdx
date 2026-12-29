@@ -1,0 +1,84 @@
+---
+title: Durability
+description: What is guaranteed when a commit returns, and what to do when the outcome is unknown.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+With the default settings, when a write or `COMMIT` returns successfully, it has
+been written to the write-ahead log and flushed to disk. It is still there after
+the server process is killed or the machine loses power, as long as the disk
+survives and honors flushes.
+
+## Disk flushing
+
+| `--wal-sync` | When a commit returns | After a power cut |
+|---|---|---|
+| `batch` (default) | Flushed to disk. Commits that arrive together share one flush | Kept |
+| `always` | Flushed to disk, one flush for each append | Kept |
+| `none` | Handed to the operating system | Depends on the operating system; for data you can load again |
+
+`batch` and `always` give the same guarantee.
+
+## More than one machine
+
+To have a second copy when the commit returns:
+
+| Setup | A successful commit is on | Survives |
+|---|---|---|
+| One server | that disk | crash and power loss |
+| [Replication](/tsdb/docs/run/replication/) with `--ack-mode local` (default) | the leader | crash and power loss. Replicas receive it shortly after |
+| Replication with `--ack-mode replicas=1` | the leader and at least one replica | loss of one of them |
+| [Three-node cluster](/tsdb/docs/run/automatic-failover/) | at least two nodes | loss of one node |
+
+Keep the default `--wal-sync` on every node, and take
+[backups](/tsdb/docs/run/backup-and-restore/) as well.
+
+## Transactions
+
+Statements outside a transaction commit one at a time. A `COPY` is all or
+nothing. Everything between `BEGIN` and `COMMIT` becomes durable
+together, when `COMMIT` returns.
+
+```sql
+CREATE TABLE payments (ts TIMESTAMP, id LONG, amount DOUBLE, PRIMARY KEY (id));
+BEGIN;
+INSERT INTO payments VALUES ('2026-12-11 10:00:00', 1, 25);
+ROLLBACK;
+SELECT count(*) FROM payments;
+```
+
+```text title="Result"
+ count
+-------
+     0
+(1 row)
+```
+
+<Aside type="tip">
+Run schema changes such as `CREATE` and `ALTER` on their own, outside data
+transactions. They take effect immediately and commit what came before them.
+</Aside>
+
+## Safe retries
+
+If a connection drops or a write times out, the write may already be stored. Give
+each row an id and use `ON CONFLICT`, so that you can send it again and it is stored
+once:
+
+```sql
+INSERT INTO payments VALUES ('2026-12-11 10:00:00', 1, 25) ON CONFLICT (id) DO NOTHING;
+INSERT INTO payments VALUES ('2026-12-11 10:00:00', 1, 25) ON CONFLICT (id) DO NOTHING;
+SELECT count(*) FROM payments;
+```
+
+```text title="Result"
+ count
+-------
+     1
+(1 row)
+```
+
+## Restarting
+
+Start the server again with the same flags. It replays the log by itself. To
+check the files, run `esuyo-server admin verify-data <data-dir>`.

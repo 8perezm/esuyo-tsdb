@@ -1,0 +1,86 @@
+---
+title: Quick start
+description: Start the server, create a table and run your first time-series queries.
+---
+
+This page takes you from a built server to your first time-series queries. Run
+the commands from the source folder you used to [install](/tsdb/docs/install/).
+
+## Start the server
+
+Choose a password of at least 12 characters, with a letter, a digit and a
+symbol. Save it in a file that only you can read, then start the
+server:
+
+```sh
+(umask 077; printf '%s\n' 'Change-this-1!' > db.password)
+./target/release/esuyo-server --data-dir ./db --listen 127.0.0.1:5432 \
+    --password-file ./db.password
+```
+
+Your data is stored in `./db`, and is there again the next time you start the
+server with the same folder. Press `Ctrl-C` to stop it.
+
+## Connect
+
+In a second terminal, connect with the user `esuyo` and your password:
+
+```sh
+psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
+```
+
+## Create a table
+
+The first `TIMESTAMP` column orders your data in time. `SYMBOL` is a text type for
+values that repeat, such as the name of a sensor.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+```
+
+## Insert some rows
+
+```sql
+INSERT INTO readings VALUES
+  ('2026-12-11 10:00:00', 'boiler', 71.5),
+  ('2026-12-11 10:20:00', 'boiler', 73.5),
+  ('2026-12-11 10:40:00', 'freezer', -18.0),
+  ('2026-12-11 11:10:00', 'boiler', 74.0),
+  ('2026-12-11 11:30:00', 'freezer', -19.0);
+```
+
+## Average by hour
+
+`SAMPLE BY` groups rows into time buckets, with one row for each sensor in each
+bucket.
+
+```sql
+SELECT ts, sensor, avg(temperature) FROM readings SAMPLE BY 1h ORDER BY ts, sensor;
+```
+
+```text title="Result"
+         ts          | sensor  | avg
+---------------------+---------+------
+ 2026-12-11 10:00:00 | boiler  | 72.5
+ 2026-12-11 10:00:00 | freezer |  -18
+ 2026-12-11 11:00:00 | boiler  |   74
+ 2026-12-11 11:00:00 | freezer |  -19
+(4 rows)
+```
+
+## Latest value for each sensor
+
+`LATEST ON` returns the newest row for each value of a column.
+
+```sql
+SELECT sensor, ts, temperature FROM readings
+LATEST ON ts PARTITION BY sensor ORDER BY sensor;
+```
+
+```text title="Result"
+ sensor  |         ts          | temperature
+---------+---------------------+-------------
+ boiler  | 2026-12-11 11:10:00 |          74
+ freezer | 2026-12-11 11:30:00 |         -19
+(2 rows)
+```

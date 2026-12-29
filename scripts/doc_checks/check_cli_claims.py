@@ -9,7 +9,9 @@ What it examines (all deterministic, no server needed):
    appear in that binary's ``--help`` output.
 2. Every ``ESUYO_*`` environment variable named in the docs must
    appear in the binaries' ``--help`` text or somewhere under ``src/``.
-3. Every SQLSTATE-shaped code the docs attribute to a failure must
+3. The flag tables of the Command line page and the flags in ``--help``
+   must be the same.
+4. Every SQLSTATE-shaped code the docs attribute to a failure must
    appear as a literal somewhere under ``src/`` (codes the engine
    never emits anywhere are stale documentation).
 
@@ -101,7 +103,11 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     src_blob = "\n".join(src_text_parts)
 
-    md_files = [root / "README.md"] + sorted((root / "docs").glob("*.md"))
+    pages = sorted((root / "docs" / "src" / "content").rglob("*.mdx"))
+    if not pages:
+        print("error: no documentation pages found under docs/src/content", file=sys.stderr)
+        return 2
+    md_files = [root / "README.md"] + pages
     failures: list[str] = []
     flag_cases = 0
     env_vars: set[str] = set()
@@ -120,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
             binary = m.group(1)
             if "cargo" in line[:m.start()]:
                 continue  # `cargo build --bin esuyo-server`: flags are cargo's
+            if "systemctl" in line[:m.start()]:
+                continue  # `systemctl enable --now esuyo-server`: flags are systemctl's
             for flag in FLAG_RE.findall(line):
                 if flag == "--flag":
                     continue  # generic placeholder in prose (`--flag value`)
@@ -127,10 +135,25 @@ def main(argv: list[str] | None = None) -> int:
                 if flag not in known[binary]:
                     failures.append(f"{path.name}: {flag} not in `{binary} --help` :: {line.strip()[:100]}")
         env_vars.update(ENV_RE.findall(text))
+        if path.name == "command-line.mdx":
+            # The flag tables do not name the binary on each line.
+            both = known["esuyo-server"] | known["esuyo-gateway"]
+            on_page = {f for line in text.splitlines() if line.startswith("|") for f in FLAG_RE.findall(line)}
+            flag_cases += len(on_page)
+            for flag in sorted(on_page - both):
+                failures.append(f"{path.name}: {flag} is in neither binary")
+            for flag in sorted((help_flags(server_help) | help_flags(gateway_help)) - set(FLAG_RE.findall(text))):
+                failures.append(f"{path.name}: {flag} is in --help but not on the page")
+        if path.name == "functions.mdx":
+            continue  # its tables show five-digit results, not SQLSTATEs
         for code in SQLSTATE_RE.findall(text):
             sqlstates.setdefault(code, []).append(path.name)
 
-    env_failures = [v for v in sorted(env_vars) if v not in help_blob and v not in src_blob]
+    # The example programs read variables of their own (ESUYO_HOST).
+    examples = root / "docs" / "examples"
+    example_blob = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in examples.rglob("*")
+                             if p.is_file() and "node_modules" not in p.parts) if examples.is_dir() else ""
+    env_failures = [v for v in sorted(env_vars) if v not in help_blob and v not in src_blob and v not in example_blob]
     for v in env_failures:
         failures.append(f"env var {v} named in docs but absent from --help and src/")
 
