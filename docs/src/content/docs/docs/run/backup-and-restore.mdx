@@ -8,9 +8,10 @@ You can back up a running server without stopping writes. A backup is a folder
 on the **server's** disk. Copy it to another machine, or point it at a mounted
 disk, so that it survives the loss of the server.
 
-<Aside type="tip" title="Keep a script of your users">
-Keep your `CREATE ROLE` and `GRANT` statements in a script, and run it after you
-restore an online backup. An offline backup includes them.
+<Aside type="tip" title="Backups include your users">
+An online or offline backup includes your roles and grants, and a restored
+server starts with the same users. Keep your `CREATE ROLE` and `GRANT`
+statements in a script as your record of who should have what.
 </Aside>
 
 Use these commands to copy a running server's data, not `cp` or `rsync`.
@@ -109,6 +110,16 @@ esuyo-server --data-dir /var/lib/esuyo/db --password-file ./db.password \
 ```
 
 The log is copied to the archive once a second. Put the archive on another disk.
+
+How far back you can replay depends on the log you still hold. Replay reads
+every position after the backup's position, so each of those files must still
+be in the archive, or in the live log folder you point `--wal-dir` at. By
+default the live log keeps the newest 256 MiB of sealed log files
+(`--wal-retain-bytes`); set a larger value, or `0` for no cap, to keep more
+live log. With `--archive-wal`, a sealed file stays in the live log until its
+archive copy is complete, and the archive keeps its copies for as long as you
+keep the folder. Take a new full backup regularly, and replay from the newest
+backup that your archive reaches.
 
 A moment is named by its **log position**, not by a time. Read it before a risky
 change:

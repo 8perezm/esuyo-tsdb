@@ -5,7 +5,8 @@ description: Every flag of esuyo-server and esuyo-gateway, the admin commands an
 
 There are two programs. `esuyo-server` is the database. `esuyo-gateway` sits in
 front of several servers and routes clients to them. Both accept `-h, --help`
-and `-v, --version`. A flag takes its value as the next word.
+and `-v, --version`. A flag takes its value as the next word, or with `=` as
+in `--listen=127.0.0.1:5432`.
 
 ```sh
 (umask 077; printf '%s\n' 'Change-this-1!' > db.password)
@@ -71,9 +72,12 @@ See [Durability](/docs/run/durability/).
 | `--wal-sync <always\|batch\|none>` | `batch` | when the log is flushed to disk |
 | `--wal-dir <path>` | `<data-dir>/wal` | log folder |
 | `--wal-segment-bytes <n>` | `67108864` | size of one log file |
-| `--wal-retain-bytes <n>` | `0` (no cap) | cap on closed log files |
+| `--wal-retain-bytes <n>` | `268435456` (256 MiB); `0` is unlimited | cap on sealed log files |
 | `--wal-retain-segments <n>` | `0` (no minimum) | log files always kept |
-| `--archive-wal <dir>` | off | copy log files to a folder, for point-in-time restore |
+| `--archive-wal <dir>` | off | copy log files to a folder, for point-in-time restore; retention keeps a sealed file until its archive copy is complete |
+
+The byte cap applies in standalone and manual replication mode. In Raft mode
+the log is trimmed only up to what a snapshot covers.
 
 ### Replication
 
@@ -83,8 +87,8 @@ See [Replication](/docs/run/replication/).
 |---|---|---|
 | `--role <leader\|replica\|standalone>` | `standalone` | this node's role, remembered in the data folder |
 | `--repl-listen <addr\|off>` | `127.0.0.1:5433` for leader and replica | address for replicas |
-| `--follow <addr>` | | follow the leader at this replication address |
-| `--cluster-secret-file <path>` | | shared secret between nodes; required for replication |
+| `--follow <addr>` | | follow the leader at this replication address (implies replica) |
+| `--cluster-secret-file <path>` | | shared secret between nodes; required for replication, unless `--repl-insecure-loopback` is given |
 | `--repl-insecure-loopback` | off | run replication without a secret, loopback only |
 | `--node-id <id>` | generated | node name |
 | `--ack-mode <local\|replicas=N>` | `local` | how many replicas must confirm a write |
@@ -99,7 +103,7 @@ These turn on Raft mode. See
 |---|---|---|
 | `--raft-id <n>` | | this node's number; turns Raft mode on |
 | `--raft-peer <id>=<pg>@<raft>` | | a cluster member, repeated; the `<pg>@` part is optional |
-| `--raft-listen <addr>` | this node's peer address | address for cluster traffic |
+| `--raft-listen <addr>` | `--repl-listen` if given, else this node's peer address, else `127.0.0.1:5433` | address for cluster traffic |
 | `--raft-election-timeout-ms <min>-<max>` | `500-1000` | time without a leader before an election |
 | `--raft-heartbeat-ms <n>` | `150` | leader heartbeat interval |
 | `--raft-read-mode <readindex\|lease\|none>` | `readindex` | how the leader checks a read is current |
@@ -141,7 +145,7 @@ Commands that change the cluster need the secret.
 | `status` | role, term, progress and lag |
 | `promote` | make this node the leader (manual replication) |
 | `demote [leader-addr]` | make it a replica (manual replication) |
-| `compact` | compact old log files |
+| `compact` | compact old log files (manual mode); in Raft mode, trigger a snapshot |
 | `snapshot` | take a snapshot (Raft) |
 | `add-node <id>=<addr>`, `remove-node <id>` | change the members (Raft) |
 
@@ -150,9 +154,9 @@ These work on folders. See
 
 | Command | Meaning |
 |---|---|
-| `backup <data-dir> <dest>` | copy a stopped server's data |
-| `backup --online <dest>` | back up a running server; takes `--addr`, `--user`, `--password-file`, `--incremental-from`, `--rate-limit-mb-s`, `--prefer-follower` |
-| `restore <backup> <data-dir> [--until <seq> --wal-dir <dir>]` | restore into an empty folder |
+| `backup <data-dir> <dest> [--allow-corrupt]` | copy a stopped server's data |
+| `backup --online <dest>` | back up a running server; takes `--addr`, `--user`, `--password-file`, `--incremental-from`, `--rate-limit-mb-s`, `--prefer-follower`, `--allow-corrupt` |
+| `restore <backup> <data-dir> [--until <seq> --wal-dir <dir>] [--allow-corrupt]` | restore into an empty folder |
 | `verify <backup> [--deep]` | check a backup |
 | `verify-data <data-dir>` | check a stopped server's files |
 | `cluster <data-dir> --table <name> [--column <col>]` | rewrite a stopped server's table into clustered layout |
