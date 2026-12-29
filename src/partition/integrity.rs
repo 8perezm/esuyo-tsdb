@@ -1148,7 +1148,7 @@ fn write_partition_checksums_inner(
     }
     if let Err(e) = fs::rename(&tmp, storage.join(CHECKSUMS_FILE)) {
         // Only a superseded generation may skip: the discriminator
-        // is the storage directory's `(dev, ino)` identity, sampled
+        // is the storage directory's identity (incl. birth time, #562), sampled
         // BEFORE the staging file is removed. Never gate on
         // `!tmp.exists()` after `remove_file(&tmp)` — that is always
         // true and would swallow every real rename IO error

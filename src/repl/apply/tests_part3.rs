@@ -477,7 +477,7 @@ fn forget_synced_clears_checkpoint_stamps() {
     let mut stamps: crate::repl::state::CheckpointStamps = std::collections::HashMap::new();
     stamps.insert(
         root.join("2026.12.11").join("t1").join("id"),
-        (0, 0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0),
     );
     state.store_checkpoint_stamps(stamps);
     state.forget_synced();
