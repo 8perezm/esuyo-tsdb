@@ -249,7 +249,7 @@ fn find_partition_dirs(root: &Path) -> OpsResult<Vec<PathBuf>> {
 pub(super) fn schema_column_files(schema: &[crate::types::ColumnDef]) -> Vec<String> {
     let mut out = Vec::with_capacity(schema.len());
     for def in schema {
-        out.push(crate::types::column_file_name(&def.name));
+        out.push(crate::types::column_file_name(&def.name).into_string());
         if def.is_var_blob_storage() {
             out.push(crate::types::var_blob_file_name(
                 &crate::types::column_file_name(&def.name),

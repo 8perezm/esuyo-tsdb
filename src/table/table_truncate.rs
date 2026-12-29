@@ -261,9 +261,7 @@ impl Table {
             if definition.is_var_blob_storage() {
                 // Offset pairs: keep `keep_rows + 1` offset entries and
                 // truncate the blob to `offsets[keep_rows]` (design §5.4).
-                let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                    &file_path.to_string_lossy(),
-                ));
+                let blob_path = crate::types::var_blob_path(&file_path);
                 let desired_offsets = (keep_rows + 1).saturating_mul(8);
                 if meta.len() == 0 && keep_rows == 0 {
                     cuts.push(Cut {

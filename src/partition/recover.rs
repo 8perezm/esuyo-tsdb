@@ -817,7 +817,9 @@ pub fn cleanup_partition_generations(
         if let Ok(Some(plan)) = CompressionPlan::load(dir, schema) {
             for (idx, def) in schema.iter().enumerate() {
                 if plan.is_encoded(idx) {
-                    let cz = dir.join(crate::compress::cz_file_name(&def.name));
+                    let cz = dir.join(crate::compress::cz_file_name(
+                        &crate::types::column_file_name(&def.name),
+                    ));
                     if !cz.is_file() {
                         return None;
                     }
@@ -1473,11 +1475,9 @@ fn recover_partition_dir_inner(
                 report.quarantined_files.push(q);
                 // The blob's live prefix ends at offsets[min_rows].
                 if column.is_var_blob_storage() {
-                    let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                        &storage
-                            .join(crate::types::column_file_name(&column.name))
-                            .to_string_lossy(),
-                    ));
+                    let blob_path = crate::types::var_blob_path(
+                        &storage.join(crate::types::column_file_name(&column.name)),
+                    );
                     if let Ok(blob_len) = var_blob_len_at(
                         &storage.join(crate::types::column_file_name(&column.name)),
                         &blob_path,
@@ -1507,9 +1507,7 @@ fn recover_partition_dir_inner(
         if column.is_var_blob_storage() {
             // After the offsets are aligned, trim the blob to the
             // surviving prefix (`offsets[min_rows]`, design §5.4).
-            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                &file_path.to_string_lossy(),
-            ));
+            let blob_path = crate::types::var_blob_path(&file_path);
             if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, min_rows as u64) {
                 if let Ok(bmeta) = fs::metadata(&blob_path) {
                     if bmeta.len() > blob_len {

@@ -1317,9 +1317,9 @@ impl Partition {
             .schema
             .get(idx)
             .ok_or_else(|| Error::UnknownColumn(format!("#{idx}")))?;
-        let cz_path = self
-            .storage_dir
-            .join(crate::compress::cz_file_name(&column.name));
+        let cz_path = self.storage_dir.join(crate::compress::cz_file_name(
+            &crate::types::column_file_name(&column.name),
+        ));
         let file = File::open(&cz_path).map_err(|e| {
             Error::CorruptColumnFile(format!(
                 "encoded column {} unreadable: {e}",
@@ -1377,9 +1377,9 @@ impl Partition {
                 Error::CorruptColumnFile("compression manifest missing column line".into())
             })?
             .clone();
-        let cz_path = self
-            .storage_dir
-            .join(crate::compress::cz_file_name(&column.name));
+        let cz_path = self.storage_dir.join(crate::compress::cz_file_name(
+            &crate::types::column_file_name(&column.name),
+        ));
         let key = format!(
             "{}:{}:{:08x}:{}:{}",
             cz_path.display(),
@@ -1764,9 +1764,7 @@ impl Partition {
         let offsets_path = self
             .storage_dir
             .join(crate::types::column_file_name(&column.name));
-        let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-            &offsets_path.to_string_lossy(),
-        ));
+        let blob_path = crate::types::var_blob_path(&offsets_path);
         // #458: pin both mappings immediately after mapping them,
         // before any validation byte is read through them; a pin
         // conflict (in-place cut in flight below the mapped
@@ -1975,9 +1973,7 @@ impl Partition {
         let offsets_path = self
             .storage_dir
             .join(crate::types::column_file_name(&column.name));
-        let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-            &offsets_path.to_string_lossy(),
-        ));
+        let blob_path = crate::types::var_blob_path(&offsets_path);
         let olen = fs::metadata(&offsets_path).map_or(u64::MAX, |m| m.len());
         let blen = fs::metadata(&blob_path).map_or(0, |m| m.len());
         olen == pair.offsets_len && blen == pair.blob_len

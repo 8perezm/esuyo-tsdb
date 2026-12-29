@@ -197,7 +197,7 @@ pub use tiering::{
 pub use types::{
     column_file_name, disk_format_marker_line, format_schema, format_schema_with_header,
     parse_schema_file_text, parse_schema_text, Batch, ColumnData, ColumnDef, ColumnDefault,
-    ColumnSlice, ColumnType, Date, ParsedSchema, Schema, DISK_FORMAT_MARKER_PREFIX,
+    ColumnSlice, ColumnType, Date, FileStem, ParsedSchema, Schema, DISK_FORMAT_MARKER_PREFIX,
     DISK_FORMAT_VERSION, FLOAT_NULL, INT_NULL, LONG_NULL, REAL_NULL, REAL_NULL_BITS, SHORT_NULL,
     SYMBOL_NULL, TEXT_DICT_THRESHOLD, TIMESTAMP_NULL,
 };

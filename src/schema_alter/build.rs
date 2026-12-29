@@ -787,12 +787,8 @@ pub(super) fn build_partition(
                             .join(crate::types::column_file_name(&basis_schema[*old_idx].name));
                         if src.exists() {
                             link_or_copy(&src, &dst)?;
-                            let src_blob = PathBuf::from(crate::types::var_blob_file_name(
-                                &src.to_string_lossy(),
-                            ));
-                            let dst_blob = PathBuf::from(crate::types::var_blob_file_name(
-                                &dst.to_string_lossy(),
-                            ));
+                            let src_blob = crate::types::var_blob_path(&src);
+                            let dst_blob = crate::types::var_blob_path(&dst);
                             if src_blob.exists() {
                                 link_or_copy(&src_blob, &dst_blob)?;
                             }
@@ -832,10 +828,8 @@ pub(super) fn build_partition(
                         live_dir.join(crate::types::column_file_name(&basis_schema[*old_idx].name));
                     if src.exists() {
                         link_or_copy(&src, &dst)?;
-                        let src_blob =
-                            PathBuf::from(crate::types::var_blob_file_name(&src.to_string_lossy()));
-                        let dst_blob =
-                            PathBuf::from(crate::types::var_blob_file_name(&dst.to_string_lossy()));
+                        let src_blob = crate::types::var_blob_path(&src);
+                        let dst_blob = crate::types::var_blob_path(&dst);
                         if src_blob.exists() {
                             link_or_copy(&src_blob, &dst_blob)?;
                         }
@@ -1519,9 +1513,7 @@ pub(super) fn publish_partition(
                         if !skip_linked_syncs {
                             entries.push(path.clone());
                         }
-                        let blob = PathBuf::from(crate::types::var_blob_file_name(
-                            &path.to_string_lossy(),
-                        ));
+                        let blob = crate::types::var_blob_path(&path);
                         if blob.exists() {
                             entries.push(blob);
                         }
@@ -1565,7 +1557,7 @@ pub(super) fn publish_partition(
     // its rename is journaled by the generation-dir sync after
     // the rename below (#402: no third tmp-dir sync).
     {
-        let mut reuse: HashMap<String, String> = HashMap::new();
+        let mut reuse: HashMap<crate::types::FileStem, crate::types::FileStem> = HashMap::new();
         if delta_empty {
             for (i, (fdef, action)) in spec.final_schema.iter().zip(actions.iter()).enumerate() {
                 if !built.linked[i] {
@@ -1573,13 +1565,22 @@ pub(super) fn publish_partition(
                 }
                 if let ColAction::Link { old_idx } = action {
                     let old = &basis[*old_idx];
-                    reuse.insert(fdef.name.clone(), old.name.clone());
+                    reuse.insert(
+                        crate::types::column_file_name(&fdef.name),
+                        crate::types::column_file_name(&old.name),
+                    );
                     if fdef.is_var_blob_storage() && old.is_var_blob_storage() {
                         reuse.insert(
-                            crate::types::var_blob_file_name(&crate::types::column_file_name(
-                                &fdef.name,
-                            )),
-                            crate::types::var_blob_file_name(&old.name),
+                            crate::types::FileStem::from_encoded(
+                                &crate::types::var_blob_file_name(&crate::types::column_file_name(
+                                    &fdef.name,
+                                )),
+                            ),
+                            crate::types::FileStem::from_encoded(
+                                &crate::types::var_blob_file_name(&crate::types::column_file_name(
+                                    &old.name,
+                                )),
+                            ),
                         );
                     }
                 }

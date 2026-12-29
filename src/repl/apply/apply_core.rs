@@ -1858,7 +1858,9 @@ impl crate::Engine {
                                     // never a legitimate raw rebuild.
                                     if schema.iter().any(|def| {
                                         storage
-                                            .join(crate::compress::cz_file_name(&def.name))
+                                            .join(crate::compress::cz_file_name(
+                                                &crate::types::column_file_name(&def.name),
+                                            ))
                                             .exists()
                                     }) {
                                         return false;

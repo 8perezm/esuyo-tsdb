@@ -1516,7 +1516,12 @@ mod tests {
                 typmod: crate::types::SYMBOL_TEXT_TYPMOD,
             },
         ];
-        let seg_name = |col: &str| part_root.join(crate::partition::seg_file_name(77, col));
+        let seg_name = |col: &str| {
+            part_root.join(crate::partition::seg_file_name(
+                77,
+                &crate::types::column_file_name(col),
+            ))
+        };
         // Segment: rid [10, 20], label literals ["aa", "bb"].
         let mut seg_rid = Vec::new();
         for v in [10i64, 20] {
@@ -1529,13 +1534,8 @@ mod tests {
             seg_off.extend_from_slice(&v.to_le_bytes());
         }
         std::fs::write(seg_name("label"), &seg_off).expect("seg label offsets");
-        std::fs::write(
-            part_root.join(crate::types::var_blob_file_name(
-                &seg_name("label").to_string_lossy(),
-            )),
-            &seg_blob,
-        )
-        .expect("seg label blob");
+        std::fs::write(crate::types::var_blob_path(&seg_name("label")), &seg_blob)
+            .expect("seg label blob");
         // Live: rid [30, 20, 10] (reordered), label rows are
         // dictionary references to literals "bb"@0, "aa"@3, "cc"@6.
         let mut live_rid = Vec::new();
@@ -1575,7 +1575,9 @@ mod tests {
         }
         std::fs::write(storage.join("label"), &off_bytes).expect("live label offsets");
         std::fs::write(
-            storage.join(crate::types::var_blob_file_name("label")),
+            storage.join(crate::types::var_blob_file_name(
+                &crate::types::column_file_name("label"),
+            )),
             &live_blob,
         )
         .expect("live label blob");

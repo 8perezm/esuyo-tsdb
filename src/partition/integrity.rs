@@ -234,9 +234,7 @@ pub(crate) fn body_content_crc(
             let seg_len = entry_bytes.saturating_add(blob_len);
             stream.update(&seg_len.to_le_bytes());
             hash_prefix(&mut stream, &offsets_path, entry_bytes)?;
-            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                &offsets_path.to_string_lossy(),
-            ));
+            let blob_path = crate::types::var_blob_path(&offsets_path);
             hash_prefix(&mut stream, &blob_path, blob_len)?;
         } else {
             let width = def.width() as u64;
@@ -1798,7 +1796,7 @@ pub(crate) fn write_generation_checksums_best_effort(partition_root: &Path, gene
 pub(crate) fn stamp_generation_checksums(
     storage: &Path,
     schema: &[ColumnDef],
-    reuse: &HashMap<String, String>,
+    reuse: &HashMap<crate::types::FileStem, crate::types::FileStem>,
     basis_entries: &HashMap<String, (u64, u32)>,
 ) -> Result<()> {
     use std::io::Write as _;
@@ -1813,8 +1811,8 @@ pub(crate) fn stamp_generation_checksums(
             continue;
         };
         let crc = match reuse
-            .get(&name)
-            .and_then(|old| basis_entries.get(old))
+            .get(&crate::types::FileStem::from_encoded(&name))
+            .and_then(|old| basis_entries.get(old.as_str()))
             .filter(|(len, _)| *len == meta.len())
         {
             Some((_, crc)) => *crc,
@@ -1884,4 +1882,38 @@ pub(crate) fn partition_checksums_cover_final_columns(
         }
     }
     present == recorded.len()
+}
+
+#[cfg(test)]
+mod stamp_reuse_tests_574 {
+    use super::*;
+    use crate::types::{ColumnDef, ColumnType};
+    use std::collections::HashMap;
+
+    /// #574 mechanism: a linked file's stamped CRC must come from the
+    /// basis sidecar entry named by the reuse map (same inode bytes),
+    /// keyed by encoded file name — the map construction in
+    /// schema_alter/build.rs is typed to match after the FileStem
+    /// conversion.
+    #[test]
+    fn stamp_reuses_basis_crc_for_linked_encoded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("gen-000001");
+        std::fs::create_dir_all(&storage).unwrap();
+        let schema = vec![ColumnDef::new("col.tid", ColumnType::Long).unwrap()];
+        std::fs::write(storage.join("col%2Etid"), vec![7u8; 8]).unwrap();
+        let mut reuse: HashMap<crate::types::FileStem, crate::types::FileStem> = HashMap::new();
+        reuse.insert(
+            crate::types::column_file_name("col.tid"),
+            crate::types::column_file_name("col.tid"),
+        );
+        let mut basis: HashMap<String, (u64, u32)> = HashMap::new();
+        basis.insert("col%2Etid".to_string(), (8, 0x1111_1111));
+        stamp_generation_checksums(&storage, &schema, &reuse, &basis).unwrap();
+        let text = std::fs::read_to_string(storage.join(CHECKSUMS_FILE)).unwrap();
+        assert!(
+            text.contains("col%2Etid 8 11111111"),
+            "linked file must reuse the basis CRC, sidecar was: {text}"
+        );
+    }
 }

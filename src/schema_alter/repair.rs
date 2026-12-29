@@ -327,6 +327,21 @@ pub(crate) fn repair_partitions_fs(
         if filled_any || schema_lags {
             write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
         }
+        // #570: a filled file's bytes (schema defaults) differ from
+        // what a sealed generation's `.checksums` certifies, so the
+        // stale sidecar would flag the repaired generation forever.
+        // Restamp in place when a sidecar exists (sealed generations);
+        // an absent sidecar stays absent (open generations certify at
+        // seal/flip time as before).
+        if filled_any && storage.join(crate::partition::CHECKSUMS_FILE).is_file() {
+            crate::partition::stamp_generation_checksums(
+                &storage,
+                catalog_schema,
+                &std::collections::HashMap::new(),
+                &std::collections::HashMap::new(),
+            )?;
+            sync_dir_best_effort(&storage);
+        }
     }
     Ok(())
 }

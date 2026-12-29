@@ -158,9 +158,7 @@ fn truncate_partition_tail_inner(
     for def in schema {
         let file_path = storage.join(crate::types::column_file_name(&def.name));
         if def.is_var_blob_storage() {
-            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                &file_path.to_string_lossy(),
-            ));
+            let blob_path = crate::types::var_blob_path(&file_path);
             let desired = keep_rows.saturating_add(1).saturating_mul(8);
             if let Ok(meta) = fs::metadata(&file_path) {
                 if meta.len() > desired {
@@ -212,10 +210,11 @@ fn truncate_partition_tail_inner(
     Ok(keep)
 }
 
-/// File name of one segment file (`.seg-<txid>--<column>`, design
-/// §2.1) inside a partition root.
-pub(crate) fn seg_file_name(txid: u64, column: &str) -> String {
-    format!(".seg-{txid}--{column}")
+/// File name of one segment file (`.seg-<txid>--<stem>`, design
+/// §2.1) inside a partition root. The column part is the encoded
+/// stem, so dotted names cannot forge another column's segment name.
+pub(crate) fn seg_file_name(txid: u64, stem: &crate::types::FileStem) -> String {
+    format!(".seg-{txid}--{stem}")
 }
 
 /// File name of a segment transaction's allocated-start meta file
@@ -453,7 +452,10 @@ fn merged_ts_sorted(
             .and_then(|f| f.get(&def.name).copied())
             .or(Some(true));
     }
-    let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+    let seg_path = partition_root.join(seg_file_name(
+        txid,
+        &crate::types::column_file_name(&def.name),
+    ));
     let (seg_sorted, seg_first, _) = scan_ts_sorted_prefix(&seg_path, row_count);
     if !seg_sorted {
         return Some(false);
@@ -554,14 +556,13 @@ fn merge_var_segment_in_place(
     sync_live: bool,
 ) -> Result<()> {
     use std::io::Write;
-    let seg_path = partition_root.join(seg_file_name(txid, &def.name));
-    let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
-        &seg_path.to_string_lossy(),
+    let seg_path = partition_root.join(seg_file_name(
+        txid,
+        &crate::types::column_file_name(&def.name),
     ));
+    let seg_blob = crate::types::var_blob_path(&seg_path);
     let live_path = storage.join(crate::types::column_file_name(&def.name));
-    let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-        &live_path.to_string_lossy(),
-    ));
+    let live_blob = crate::types::var_blob_path(&live_path);
 
     let want_seg = column_segment_len(def, row_count);
     let seg_len = fs::metadata(&seg_path).map(|m| m.len()).unwrap_or(0);
@@ -729,10 +730,11 @@ fn merge_var_segment_in_place(
 
     // Write a fresh pair beside the partition, then flip blob first
     // (the offsets become visible only once the blob exists).
-    let tmp_offsets = partition_root.join(format!(".varmerge-{txid}--{}", def.name));
-    let tmp_blob = PathBuf::from(crate::types::var_blob_file_name(
-        &tmp_offsets.to_string_lossy(),
+    let tmp_offsets = partition_root.join(format!(
+        ".varmerge-{txid}--{}",
+        crate::types::column_file_name(&def.name)
     ));
+    let tmp_blob = crate::types::var_blob_path(&tmp_offsets);
     let write_u64s = |path: &Path, vals: &[u64]| -> Result<()> {
         let mut f = OpenOptions::new()
             .create(true)
@@ -841,13 +843,15 @@ pub(crate) fn merge_segment_into_live(
         let mut zero_ok = true;
         for def in schema {
             let want = column_segment_len(def, row_count);
-            let seg = partition_root.join(seg_file_name(txid, &def.name));
+            let seg = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
+            ));
             let mut seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
             if seg_full && def.is_var_blob_storage() {
                 // The companion blob must hold exactly the bytes the
                 // segment's final offset claims.
-                let seg_blob =
-                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+                let seg_blob = crate::types::var_blob_path(&seg);
                 let blob_len = fs::metadata(&seg_blob).map(|m| m.len()).unwrap_or(0);
                 seg_full =
                     var_blob_len_at(&seg, &seg_blob, row_count).is_ok_and(|off| off == blob_len);
@@ -866,16 +870,16 @@ pub(crate) fn merge_segment_into_live(
         if zero_ok {
             create_dir_all_synced(&storage)?;
             for def in schema {
-                let seg = partition_root.join(seg_file_name(txid, &def.name));
+                let seg = partition_root.join(seg_file_name(
+                    txid,
+                    &crate::types::column_file_name(&def.name),
+                ));
                 if seg.exists() {
                     if def.is_var_blob_storage() {
-                        let seg_blob =
-                            PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
-                        let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                            &storage
-                                .join(crate::types::column_file_name(&def.name))
-                                .to_string_lossy(),
-                        ));
+                        let seg_blob = crate::types::var_blob_path(&seg);
+                        let live_blob = crate::types::var_blob_path(
+                            &storage.join(crate::types::column_file_name(&def.name)),
+                        );
                         // Round 2 (#226): the zero-copy rename must
                         // not publish the staged literals verbatim —
                         // transform the segment pair in place first
@@ -935,7 +939,10 @@ pub(crate) fn merge_segment_into_live(
         }
     }
     for def in schema {
-        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        let seg = partition_root.join(seg_file_name(
+            txid,
+            &crate::types::column_file_name(&def.name),
+        ));
         let want = column_segment_len(def, row_count);
         match fs::metadata(&seg) {
             Ok(meta) if meta.len() == want => {}
@@ -961,7 +968,10 @@ pub(crate) fn merge_segment_into_live(
     create_dir_all_synced(&storage)?;
     let mut buf = vec![0u8; 1024 * 1024];
     for def in schema {
-        let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+        let seg_path = partition_root.join(seg_file_name(
+            txid,
+            &crate::types::column_file_name(&def.name),
+        ));
         let live_path = storage.join(crate::types::column_file_name(&def.name));
         if def.is_var_blob_storage() {
             merge_var_segment_in_place(

@@ -431,7 +431,7 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
                     crc: 0,
                 },
                 file: off_path,
-                sidecar_name: Some(crate::types::column_file_name(&def.name)),
+                sidecar_name: Some(crate::types::column_file_name(&def.name).into_string()),
             });
             let blob_name =
                 crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
@@ -448,13 +448,15 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
                 sidecar_name: Some(blob_name),
             });
         } else {
-            let cz_path = storage.join(crate::compress::cz_file_name(&def.name));
+            let cz_path = storage.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             let (file, sidecar_name) = if compressed && cz_path.is_file() {
                 (cz_path, None)
             } else {
                 (
                     storage.join(crate::types::column_file_name(&def.name)),
-                    Some(crate::types::column_file_name(&def.name)),
+                    Some(crate::types::column_file_name(&def.name).into_string()),
                 )
             };
             columns.push(CapturedColumn {

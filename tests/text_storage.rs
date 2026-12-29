@@ -1739,3 +1739,213 @@ fn dotted_columns_survive_rewrite_paths_566() {
         "restored tree must verify clean: {reports:?}"
     );
 }
+
+#[test]
+fn snapshot_with_dotted_columns_succeeds_572() {
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    use esuyo_tsdb::repl::state::{ReplConfig, Role};
+    use esuyo_tsdb::ReplState;
+    use std::sync::Arc;
+
+    fn repl_engine(
+        root: &std::path::Path,
+        role: Role,
+        node: &str,
+    ) -> (Arc<Engine>, Arc<ReplState>) {
+        std::fs::create_dir_all(root).expect("root dir");
+        let cfg = ReplConfig {
+            node_id: node.to_string(),
+            initial_role: Some(role),
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+        let _ = state.set_role(role);
+        let engine = Engine::open_with_options(
+            root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("open repl engine");
+        (Arc::new(engine), state)
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("leader");
+    let (leader, lstate) = repl_engine(&root, Role::Leader, "l572");
+    leader
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"col.tid\" LONG)")
+        .expect("create dotted");
+    leader
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 11), \
+             ('2026-12-11 10:00:01', 'S1', 22)",
+        )
+        .expect("insert dotted");
+    let snap = dir.path().join("snap-t");
+    let manifest =
+        create_snapshot(&leader, &lstate, &snap).expect("snapshot of dotted table must succeed");
+    let froot = dir.path().join("follower");
+    let (follower, fstate) = repl_engine(&froot, Role::Replica, "f572");
+    install_snapshot(&follower, &fstate, &snap, &manifest, false).expect("dotted install");
+    let rows = text_rows(&follower, "SELECT \"col.tid\" FROM t ORDER BY \"col.tid\"");
+    assert_eq!(
+        rows,
+        vec![vec![Some("11".to_string())], vec![Some("22".to_string())]],
+        "dotted snapshot install must reproduce exact rows"
+    );
+}
+
+#[test]
+fn repair_sealed_generation_restamps_checksums_570() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"sym.gidx\" LONG DEFAULT 9) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42), \
+             ('2026-12-11 10:00:01', 'S1', 43)",
+        )
+        .expect("insert");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal");
+    let file = find_file(&root, "sym%2Egidx").expect("encoded column file");
+    std::fs::remove_file(&file).expect("delete encoded column file");
+    engine
+        .execute("ALTER TABLE t REPAIR PARTITIONS")
+        .expect("repair");
+    let repaired = find_file(&root, "sym%2Egidx").expect("repair recreated file");
+    assert_eq!(
+        std::fs::metadata(&repaired).unwrap().len(),
+        16,
+        "repair filled 2 default LONGs"
+    );
+    let rows = text_rows(&engine, "SELECT \"sym.gidx\" FROM t ORDER BY ts");
+    assert_eq!(
+        rows,
+        vec![vec![Some("9".to_string())], vec![Some("9".to_string())]],
+        "repaired values are the column defaults"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "sealed REPAIR must leave .checksums certifying the filled file: {reports:?}"
+    );
+}
+
+#[test]
+fn escaped_name_too_long_is_a_clear_sql_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    // 250 chars with 50 dots: escaped stem is 350 bytes > NAME_MAX 255.
+    let mut dotted = String::new();
+    for i in 0..50 {
+        dotted.push_str(&format!("{}a.", i % 10));
+    }
+    dotted.push_str(&"x".repeat(100));
+    assert_eq!(dotted.len(), 250);
+    let create_err = engine
+        .execute(&format!(
+            "CREATE TABLE over_t (ts TIMESTAMP, \"{dotted}\" LONG)"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        create_err.contains("too long") && !create_err.contains("os error"),
+        "CREATE with over-limit escaped name must fail with a clear name-length error, got: {create_err}"
+    );
+    engine
+        .execute("CREATE TABLE control (ts TIMESTAMP, v LONG)")
+        .expect("create control");
+    let alter_err = engine
+        .execute(&format!(
+            "ALTER TABLE control ADD COLUMN \"{dotted}\" LONG DEFAULT 3"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        alter_err.contains("too long") && !alter_err.contains("os error"),
+        "ALTER ADD with over-limit escaped name must fail clearly, got: {alter_err}"
+    );
+    // A 250-char undotted name fits (stem 250 <= 255) and keeps working.
+    let plain = "a".repeat(250);
+    engine
+        .execute(&format!(
+            "CREATE TABLE plain_t (ts TIMESTAMP, \"{plain}\" LONG)"
+        ))
+        .expect("250-byte undotted name still works");
+    assert!(
+        find_file(&root, &plain).is_some(),
+        "plain column file exists"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "tree must verify clean after rejected DDL: {reports:?}"
+    );
+}
+
+#[test]
+fn alter_linked_dotted_columns_checksums_exact_574() {
+    // Guard for #574: ALTER with hardlinked (linked) dotted columns must
+    // stamp .checksums with encoded names certifying exact bytes.
+    // (The reuse-map keying itself is perf-only; its typed conversion is
+    // covered by the stamp unit test in integrity.rs.)
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"col.tid\" LONG, v REAL) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 11, 1.5), \
+             ('2026-12-11 10:00:01', 'S1', 22, 2.5)",
+        )
+        .expect("insert");
+    engine
+        .execute("ALTER TABLE t ADD COLUMN extra LONG DEFAULT 5")
+        .expect("alter add");
+    let rows = text_rows(
+        &engine,
+        "SELECT \"col.tid\", v, extra FROM t ORDER BY \"col.tid\"",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("11".to_string()),
+                Some("1.5".to_string()),
+                Some("5".to_string())
+            ],
+            vec![
+                Some("22".to_string()),
+                Some("2.5".to_string()),
+                Some("5".to_string())
+            ]
+        ]
+    );
+    let checksums = find_file(&root, ".checksums").expect("checksums sidecar");
+    let text = std::fs::read_to_string(&checksums).expect("read checksums");
+    assert!(
+        text.contains("col%2Etid "),
+        ".checksums entries must be encoded file names: {text}"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "tree must verify clean after ALTER: {reports:?}"
+    );
+}

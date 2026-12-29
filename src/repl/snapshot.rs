@@ -880,7 +880,10 @@ pub fn create_snapshot_opts(
                     continue;
                 }
                 for def in handle.schema() {
-                    let offsets_rel = format!("{storage_rel_s}/{}", def.name);
+                    let offsets_rel = format!(
+                        "{storage_rel_s}/{}",
+                        crate::types::column_file_name(&def.name)
+                    );
                     if def.is_var_blob_storage() {
                         // A variable tier file pair: offsets hold
                         // `rows + 1` entries (not `rows × width`), and
@@ -897,10 +900,8 @@ pub fn create_snapshot_opts(
                         // Tier-aware absolute paths (`storage` may sit in a
                         // warm/cold root); canonical rels stay hot-shaped.
                         let offsets_abs = storage.join(crate::types::column_file_name(&def.name));
-                        let blob_abs = std::path::PathBuf::from(crate::types::var_blob_file_name(
-                            &offsets_abs.to_string_lossy(),
-                        ));
-                        let blob_rel = crate::types::var_blob_file_name(&offsets_rel);
+                        let blob_abs = crate::types::var_blob_path(&offsets_abs);
+                        let blob_rel = format!("{offsets_rel}{}", crate::types::VAR_BLOB_SUFFIX);
                         let blob_limit = if visible == 0 && !offsets_abs.exists() {
                             0
                         } else {

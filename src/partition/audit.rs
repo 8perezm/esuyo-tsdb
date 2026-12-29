@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
     let mut out = Vec::with_capacity(schema.len());
     for def in schema {
-        out.push(crate::types::column_file_name(&def.name));
+        out.push(crate::types::column_file_name(&def.name).into_string());
         if def.is_var_blob_storage() {
             out.push(crate::types::var_blob_file_name(
                 &crate::types::column_file_name(&def.name),
@@ -303,7 +303,9 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
             continue;
         };
         if plan.is_encoded(idx) {
-            let path = storage.join(crate::compress::cz_file_name(&def.name));
+            let path = storage.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             match fs::metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     issues.push(format!(
@@ -1704,14 +1706,13 @@ pub(crate) fn segment_window_matches(
     ) -> Result<bool> {
         let end = start_row.saturating_add(row_count);
         if def.is_var_blob_storage() {
-            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
-            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &seg_path.to_string_lossy(),
+            let seg_path = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
             ));
+            let seg_blob = crate::types::var_blob_path(&seg_path);
             let live_path = storage.join(crate::types::column_file_name(&def.name));
-            let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &live_path.to_string_lossy(),
-            ));
+            let live_blob = crate::types::var_blob_path(&live_path);
             let seg_offsets = read_var_offsets(&seg_path)?;
             if seg_offsets.len() as u64 != row_count.saturating_add(1) {
                 return Ok(false);
@@ -1751,7 +1752,10 @@ pub(crate) fn segment_window_matches(
         } else {
             let width = def.require_fixed_width()? as u64;
             let want = row_count.saturating_mul(width);
-            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+            let seg_path = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
+            ));
             let seg_bytes = fs::read(&seg_path)?;
             if seg_bytes.len() as u64 != want {
                 return Ok(false);
@@ -1902,15 +1906,14 @@ pub(crate) fn segment_rows_present(
             std::collections::HashMap::new();
         let mut live_keys: Vec<Vec<u8>> = vec![Vec::new(); live_total as usize];
         for def in schema {
-            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
-            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &seg_path.to_string_lossy(),
+            let seg_path = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
             ));
+            let seg_blob = crate::types::var_blob_path(&seg_path);
             let seg_cells = column_cells(def, &seg_path, &seg_blob, row_count)?;
             let live_path = storage.join(crate::types::column_file_name(&def.name));
-            let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &live_path.to_string_lossy(),
-            ));
+            let live_blob = crate::types::var_blob_path(&live_path);
             let live_cells = column_cells(def, &live_path, &live_blob, live_total)?;
             for (i, cell) in seg_cells.iter().enumerate() {
                 seg_keys[i].extend_from_slice(cell);

@@ -137,22 +137,29 @@ fn attrs_ok(part_root: &Path) -> bool {
 
 /// Live column files of a raw generation, in schema order (mirrors
 /// `capture`): variable-blob columns contribute offset+blob pairs.
+/// Each entry carries both names the certifiers key on: the manifest
+/// name (logical for Fixed/VarOffset, the encoded blob name for
+/// VarBlob) and the encoded sidecar file stem (`.checksums` entries
+/// are encoded file names, #573) — keeping them in distinct typed
+/// slots makes a logical-vs-encoded mix-up a compile error.
 #[cfg(unix)]
-fn live_column_files(storage: &Path, schema: &[crate::types::ColumnDef]) -> Vec<(String, PathBuf)> {
+fn live_column_files(
+    storage: &Path,
+    schema: &[crate::types::ColumnDef],
+) -> Vec<(String, crate::types::FileStem, PathBuf)> {
     let mut out = Vec::new();
     for def in schema {
+        let stem = crate::types::column_file_name(&def.name);
         if def.is_var_blob_storage() {
+            out.push((def.name.clone(), stem.clone(), storage.join(&stem)));
+            let blob = crate::types::var_blob_file_name(&stem);
             out.push((
-                def.name.clone(),
-                storage.join(crate::types::column_file_name(&def.name)),
+                blob.clone(),
+                crate::types::FileStem::from_encoded(&blob),
+                storage.join(&blob),
             ));
-            let blob = crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
-            out.push((blob.clone(), storage.join(&blob)));
         } else {
-            out.push((
-                def.name.clone(),
-                storage.join(crate::types::column_file_name(&def.name)),
-            ));
+            out.push((def.name.clone(), stem.clone(), storage.join(&stem)));
         }
     }
     out
@@ -161,12 +168,12 @@ fn live_column_files(storage: &Path, schema: &[crate::types::ColumnDef]) -> Vec<
 #[cfg(unix)]
 fn manifest_columns_match(
     manifest: &crate::manifest::PartitionManifest,
-    live: &[(String, PathBuf)],
+    live: &[(String, crate::types::FileStem, PathBuf)],
 ) -> bool {
     if manifest.columns.len() != live.len() {
         return false;
     }
-    live.iter().all(|(name, path)| {
+    live.iter().all(|(name, _stem, path)| {
         manifest
             .columns
             .iter()
@@ -176,7 +183,10 @@ fn manifest_columns_match(
 }
 
 #[cfg(unix)]
-fn sidecar_columns_match(storage: &Path, live: &[(String, PathBuf)]) -> bool {
+fn sidecar_columns_match(
+    storage: &Path,
+    live: &[(String, crate::types::FileStem, PathBuf)],
+) -> bool {
     let Ok(bytes) = std::fs::read(storage.join(crate::partition::CHECKSUMS_FILE)) else {
         return false;
     };
@@ -186,10 +196,10 @@ fn sidecar_columns_match(storage: &Path, live: &[(String, PathBuf)]) -> bool {
     if entries.len() != live.len() {
         return false;
     }
-    live.iter().all(|(name, path)| {
+    live.iter().all(|(_name, stem, path)| {
         entries
             .iter()
-            .find(|(n, _, _)| n == name)
+            .find(|(n, _, _)| n == stem.as_str())
             .is_some_and(|(_, len, _)| std::fs::metadata(path).is_ok_and(|m| m.len() == *len))
     })
 }
@@ -572,4 +582,38 @@ impl crate::Engine {
     /// re-verifies the whole tree there).
     #[cfg(not(unix))]
     pub(crate) fn seed_checkpoint_stamps_at_open(&self, _state: &crate::repl::ReplState) {}
+}
+
+#[cfg(all(test, unix))]
+mod tests_572 {
+    use super::*;
+    use crate::types::{ColumnDef, ColumnType};
+
+    /// #573: `.checksums` entries are encoded file names (v12); the
+    /// sidecar match must compare them against encoded stems, not
+    /// logical column names, or every dotted column fails to match.
+    #[test]
+    fn sidecar_match_dotted_column_573() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("gen-000001");
+        std::fs::create_dir_all(&storage).unwrap();
+        let schema = vec![
+            ColumnDef::new("ts", ColumnType::Timestamp).unwrap(),
+            ColumnDef::new("col.tid", ColumnType::Long).unwrap(),
+        ];
+        let enc = crate::types::column_file_name("col.tid");
+        assert_eq!(enc.as_str(), "col%2Etid");
+        std::fs::write(storage.join("ts"), vec![0u8; 8]).unwrap();
+        std::fs::write(storage.join(&enc), vec![0u8; 8]).unwrap();
+        let mut body = format!("{}\n", crate::partition::CHECKSUMS_HEADER);
+        body.push_str(&format!("ts 8 00000000\n{enc} 8 00000000\n"));
+        let trailer = crate::partition::crc32c_fast(body.as_bytes());
+        body.push_str(&format!("#end {trailer:08x}\n"));
+        std::fs::write(storage.join(crate::partition::CHECKSUMS_FILE), body).unwrap();
+        let live = live_column_files(&storage, &schema);
+        assert!(
+            sidecar_columns_match(&storage, &live),
+            "encoded .checksums entries must match the live encoded column files"
+        );
+    }
 }

@@ -2014,7 +2014,9 @@ fn compressed_generation_fences_append_truncate_and_writer_creation() {
     let storage = resolve_storage_dir(&part_path);
     for def in &table.schema {
         if storage
-            .join(crate::compress::cz_file_name(&def.name))
+            .join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ))
             .is_file()
         {
             assert!(

@@ -900,7 +900,13 @@ fn write_var_pair(dir: &std::path::Path, name: &str, values: &[Option<i64>]) {
         offsets.extend_from_slice(&(blob.len() as u64).to_le_bytes());
     }
     fs::write(dir.join(name), &offsets).expect("write offsets");
-    fs::write(dir.join(crate::types::var_blob_file_name(name)), &blob).expect("write blob");
+    fs::write(
+        dir.join(crate::types::var_blob_file_name(
+            &crate::types::column_file_name(name),
+        )),
+        &blob,
+    )
+    .expect("write blob");
 }
 
 /// A torn blob tail (bytes past the final committed offset) must
@@ -911,7 +917,7 @@ fn numeric_var_recovery_trims_torn_blob_and_reads() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_file(dir.path(), "ts", 2 * 8);
     write_var_pair(dir.path(), "n", &[Some(7), None]);
-    let blob_name = crate::types::var_blob_file_name("n");
+    let blob_name = crate::types::var_blob_file_name(&crate::types::column_file_name("n"));
     let mut blob = fs::read(dir.path().join(&blob_name)).expect("read blob");
     blob.extend_from_slice(&crate::Decimal::from_i64(999).to_var_blob());
     fs::write(dir.path().join(&blob_name), &blob).expect("write torn blob");
@@ -957,7 +963,13 @@ fn numeric_var_read_rejects_out_of_range_offset() {
     offs.extend_from_slice(&100u64.to_le_bytes());
     offs.extend_from_slice(&100u64.to_le_bytes());
     fs::write(dir.path().join("n"), &offs).expect("offsets");
-    fs::write(dir.path().join(crate::types::var_blob_file_name("n")), b"").expect("empty blob");
+    fs::write(
+        dir.path().join(crate::types::var_blob_file_name(
+            &crate::types::column_file_name("n"),
+        )),
+        b"",
+    )
+    .expect("empty blob");
     let part = Partition::new(
         dir.path().to_path_buf(),
         Date::new(2026, 12, 11).expect("date"),
@@ -984,7 +996,9 @@ fn numeric_var_corrupt_record_must_not_read_as_null() {
     offs.extend_from_slice(&12u64.to_le_bytes());
     fs::write(dir.path().join("n"), &offs).expect("offsets");
     fs::write(
-        dir.path().join(crate::types::var_blob_file_name("n")),
+        dir.path().join(crate::types::var_blob_file_name(
+            &crate::types::column_file_name("n"),
+        )),
         [0u8; 12],
     )
     .expect("blob");
@@ -1019,7 +1033,9 @@ fn numeric_var_read_rejects_descending_and_huge_offsets() {
         }
         fs::write(dir.path().join("n"), &raw).expect("offsets");
         fs::write(
-            dir.path().join(crate::types::var_blob_file_name("n")),
+            dir.path().join(crate::types::var_blob_file_name(
+                &crate::types::column_file_name("n"),
+            )),
             vec![1u8; 20],
         )
         .expect("blob");
@@ -1042,7 +1058,9 @@ fn numeric_var_read_rejects_descending_and_huge_offsets() {
 fn var_blob_len_at_rejects_missing_offset_entry() {
     let dir = tempfile::tempdir().expect("tempdir");
     let offsets = dir.path().join("n");
-    let blob = dir.path().join(crate::types::var_blob_file_name("n"));
+    let blob = dir.path().join(crate::types::var_blob_file_name(
+        &crate::types::column_file_name("n"),
+    ));
     fs::write(&offsets, 0u64.to_le_bytes()).expect("offsets");
     fs::write(&blob, b"").expect("blob");
     assert!(
@@ -1344,7 +1362,7 @@ fn journal_begin_only_truncates_tail_and_removes_staging() {
     let date = Date::new(2026, 12, 11).expect("date");
     // 5 live rows = 2 committed + 3 invisible in-place tail bytes.
     let part = journal_root(dir.path(), date, 5);
-    let seg = part.join(seg_file_name(7, "ts"));
+    let seg = part.join(seg_file_name(7, &crate::types::column_file_name("ts")));
     fs::write(&seg, vec![0u8; 16]).expect("seg file");
     let journal = write_journal(
         dir.path(),
@@ -1456,7 +1474,10 @@ fn journal_commit_newpartition_and_segment_rollforward() {
     let part_seg = journal_root(dir.path(), date, 2);
     for def in schema() {
         fs::write(
-            part_seg.join(seg_file_name(12, &def.name)),
+            part_seg.join(seg_file_name(
+                12,
+                &crate::types::column_file_name(&def.name),
+            )),
             vec![0u8; 2 * def.width()],
         )
         .expect("segment file");
@@ -1486,7 +1507,8 @@ fn journal_commit_newpartition_and_segment_rollforward() {
     assert!(!staging.exists(), "staging renamed away");
     assert_eq!(col_rows(&part_seg, "ts", 8), 4, "segment merged at start");
     assert!(
-        fs::metadata(part_seg.join(seg_file_name(12, "ts"))).is_err(),
+        fs::metadata(part_seg.join(seg_file_name(12, &crate::types::column_file_name("ts"))))
+            .is_err(),
         "segment files deleted after merge"
     );
 }
@@ -1508,7 +1530,10 @@ fn group_fixture(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     let part_seg = journal_root(dir, date, 2);
     for def in schema() {
         fs::write(
-            part_seg.join(seg_file_name(12, &def.name)),
+            part_seg.join(seg_file_name(
+                12,
+                &crate::types::column_file_name(&def.name),
+            )),
             vec![0u8; 2 * def.width()],
         )
         .expect("segment file");
@@ -1581,8 +1606,8 @@ fn cleanup_tx_staging_keeps_live_txids_only() {
     let dir = tempfile::tempdir().expect("tempdir");
     let date = Date::new(2026, 12, 11).expect("date");
     let part = journal_root(dir.path(), date, 1);
-    let dead = part.join(seg_file_name(20, "ts"));
-    let live = part.join(seg_file_name(21, "ts"));
+    let dead = part.join(seg_file_name(20, &crate::types::column_file_name("ts")));
+    let live = part.join(seg_file_name(21, &crate::types::column_file_name("ts")));
     fs::write(&dead, vec![0u8; 8]).expect("dead seg");
     fs::write(&live, vec![0u8; 8]).expect("live seg");
     let keep: std::collections::HashSet<u64> = [21].into_iter().collect();
@@ -1625,7 +1650,11 @@ fn orphan_skeleton_removed_on_staging_delete_never_live_partition() {
         fs::remove_file(part_a.join(&def.name)).expect("drop live placeholder");
     }
     zero_sidecar(&part_a);
-    fs::write(part_a.join(seg_file_name(30, "ts")), vec![0u8; 16]).expect("seg");
+    fs::write(
+        part_a.join(seg_file_name(30, &crate::types::column_file_name("ts"))),
+        vec![0u8; 16],
+    )
+    .expect("seg");
     delete_tx_staging_in_partition(&part_a, 30);
     n += 1;
     assert!(!part_a.exists(), "case A: orphan skeleton removed");
@@ -1635,7 +1664,11 @@ fn orphan_skeleton_removed_on_staging_delete_never_live_partition() {
     let date_b = Date::new(2024, 1, 2).expect("date");
     let part_b = journal_root(root, date_b, 2);
     let live_ts = fs::read(part_b.join("ts")).expect("live ts");
-    fs::write(part_b.join(seg_file_name(31, "ts")), vec![0u8; 16]).expect("seg");
+    fs::write(
+        part_b.join(seg_file_name(31, &crate::types::column_file_name("ts"))),
+        vec![0u8; 16],
+    )
+    .expect("seg");
     delete_tx_staging_in_partition(&part_b, 31);
     n += 1;
     assert!(part_b.is_dir(), "case B: committed partition kept");
@@ -1645,7 +1678,11 @@ fn orphan_skeleton_removed_on_staging_delete_never_live_partition() {
     // column files exist, so this is a real empty partition.
     let date_c = Date::new(2024, 1, 3).expect("date");
     let part_c = journal_root(root, date_c, 0);
-    fs::write(part_c.join(seg_file_name(32, "ts")), vec![0u8; 16]).expect("seg");
+    fs::write(
+        part_c.join(seg_file_name(32, &crate::types::column_file_name("ts"))),
+        vec![0u8; 16],
+    )
+    .expect("seg");
     delete_tx_staging_in_partition(&part_c, 32);
     n += 1;
     assert!(
@@ -1667,7 +1704,11 @@ fn orphan_skeleton_removed_on_staging_delete_never_live_partition() {
         let text = format!("{body}#end {:08x}\n", crc32c_fast(body.as_bytes()));
         fs::write(part_d.join(CHECKSUMS_FILE), text).expect("nonzero sidecar");
     }
-    fs::write(part_d.join(seg_file_name(33, "ts")), vec![0u8; 16]).expect("seg");
+    fs::write(
+        part_d.join(seg_file_name(33, &crate::types::column_file_name("ts"))),
+        vec![0u8; 16],
+    )
+    .expect("seg");
     delete_tx_staging_in_partition(&part_d, 33);
     n += 1;
     assert!(

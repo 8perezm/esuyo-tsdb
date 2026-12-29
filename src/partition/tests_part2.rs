@@ -524,7 +524,7 @@ fn compressed_pin_is_lazy_and_decode_is_per_column() {
     // column still succeed; touching the corrupt one errors.
     let victim = encoded[1];
     let storage = resolve_storage_dir(&root);
-    let cz = storage.join(crate::compress::cz_file_name(&schema[victim].name));
+    let cz = storage.join(crate::compress::cz_file_name(&crate::types::column_file_name(&schema[victim].name)));
     let mut payload = fs::read(&cz).expect("read victim cz");
     let mid = payload.len() / 2;
     payload[mid] ^= 0xff;

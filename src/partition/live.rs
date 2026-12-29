@@ -266,7 +266,7 @@ fn segment_file_is_complete(path: &Path, def: &ColumnDef) -> bool {
             return false;
         }
         let rows = meta.len() / 8 - 1;
-        let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+        let blob_path = crate::types::var_blob_path(path);
         let Ok(blob_meta) = fs::metadata(&blob_path) else {
             return false;
         };
@@ -363,7 +363,10 @@ pub(crate) fn missing_columns_have_complete_segments_proof(
         if !is_missing {
             continue;
         }
-        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        let seg = partition_root.join(seg_file_name(
+            txid,
+            &crate::types::column_file_name(&def.name),
+        ));
         if !segment_file_is_complete(&seg, def) {
             return false;
         }
@@ -507,7 +510,10 @@ pub(crate) fn rollback_segment_rename(
     let _writer_guard_lock = writer_guard.mutex.lock();
     let mut renamed_any = false;
     for def in schema {
-        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        let seg = partition_root.join(seg_file_name(
+            txid,
+            &crate::types::column_file_name(&def.name),
+        ));
         let live = storage.join(crate::types::column_file_name(&def.name));
         if seg.exists() {
             continue;
@@ -516,10 +522,8 @@ pub(crate) fn rollback_segment_rename(
         let live_len = fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
         if live_len == want && want > 0 {
             if def.is_var_blob_storage() {
-                let seg_blob =
-                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
-                let live_blob =
-                    PathBuf::from(crate::types::var_blob_file_name(&live.to_string_lossy()));
+                let seg_blob = crate::types::var_blob_path(&seg);
+                let live_blob = crate::types::var_blob_path(&live);
                 if live_blob.exists() {
                     rename_replace(&live_blob, &seg_blob)?;
                 }
@@ -530,8 +534,7 @@ pub(crate) fn rollback_segment_rename(
             if def.is_var_blob_storage() {
                 let mut f = OpenOptions::new().create(true).append(true).open(&live)?;
                 f.write_all(&0u64.to_le_bytes())?;
-                let blob_path =
-                    PathBuf::from(crate::types::var_blob_file_name(&live.to_string_lossy()));
+                let blob_path = crate::types::var_blob_path(&live);
                 let _ = OpenOptions::new()
                     .create(true)
                     .append(true)

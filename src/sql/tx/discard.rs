@@ -34,8 +34,7 @@ impl crate::Engine {
                     return Ok(false);
                 }
                 if def.is_var_blob_storage() {
-                    let blob =
-                        PathBuf::from(crate::types::var_blob_file_name(&file.to_string_lossy()));
+                    let blob = crate::types::var_blob_path(&file);
                     if !blob.exists() {
                         return Ok(false);
                     }

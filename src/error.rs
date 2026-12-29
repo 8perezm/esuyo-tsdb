@@ -17,6 +17,13 @@ pub enum Error {
     #[error("invalid table or column name: {0:?}")]
     InvalidName(String),
 
+    /// A table or column name whose escaped on-disk file stem exceeds the filesystem NAME_MAX (255 bytes).
+    #[error(
+        "table or column name too long: {0:?} (escaped file name exceeds 255 bytes; \
+         shorten the name or remove dots)"
+    )]
+    NameTooLong(String),
+
     /// A date string or (year, month, day) triple is not a valid calendar date.
     #[error("invalid date: {0:?}")]
     InvalidDate(String),

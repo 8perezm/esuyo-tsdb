@@ -1059,7 +1059,9 @@ impl CompressionPlan {
             if line.codec == crate::compress::CodecId::Raw {
                 continue;
             }
-            let path = storage_dir.join(crate::compress::cz_file_name(&def.name));
+            let path = storage_dir.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             let bytes = fs::read(&path).map_err(|e| {
                 Error::CorruptColumnFile(format!(
                     "encoded column {} unreadable: {e}",
@@ -1099,7 +1101,9 @@ impl CompressionPlan {
             if line.codec == crate::compress::CodecId::Raw {
                 continue;
             }
-            let path = storage_dir.join(crate::compress::cz_file_name(&def.name));
+            let path = storage_dir.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             let bytes = fs::read(&path).map_err(|e| {
                 Error::CorruptColumnFile(format!(
                     "encoded column {} unreadable: {e}",

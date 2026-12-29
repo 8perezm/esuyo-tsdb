@@ -51,7 +51,10 @@ impl crate::Engine {
             && row_count > 0
             && handle.schema().iter().all(|def| {
                 let want = row_count.saturating_mul(def.width() as u64);
-                let seg = part_root.join(partition::seg_file_name(txid, &def.name));
+                let seg = part_root.join(partition::seg_file_name(
+                    txid,
+                    &crate::types::column_file_name(&def.name),
+                ));
                 let seg_full = std::fs::metadata(&seg).is_ok_and(|m| m.len() == want);
                 let storage = partition::resolve_storage_dir(part_root);
                 let live_len =
@@ -522,10 +525,7 @@ impl crate::Engine {
                                         std::fs::metadata(&file).is_ok_and(|m| m.len() == want);
                                     len_ok
                                         && (!def.is_var_blob_storage()
-                                            || PathBuf::from(crate::types::var_blob_file_name(
-                                                &file.to_string_lossy(),
-                                            ))
-                                            .exists())
+                                            || crate::types::var_blob_path(&file).exists())
                                 });
                                 let torn_replay_ok = replaying
                                     && visible <= part.row_count
@@ -558,7 +558,10 @@ impl crate::Engine {
                                 Error::Repl("tx commit on a disk table without a root".into())
                             })?;
                         for def in handle.schema() {
-                            let seg = part_root.join(partition::seg_file_name(txid, &def.name));
+                            let seg = part_root.join(partition::seg_file_name(
+                                txid,
+                                &crate::types::column_file_name(&def.name),
+                            ));
                             let want = if def.is_var_blob_storage() {
                                 part.row_count.saturating_add(1).saturating_mul(8)
                             } else {
@@ -568,9 +571,7 @@ impl crate::Engine {
                             match std::fs::metadata(&seg) {
                                 Ok(m) if m.len() == want => {
                                     if def.is_var_blob_storage() {
-                                        let blob = PathBuf::from(crate::types::var_blob_file_name(
-                                            &seg.to_string_lossy(),
-                                        ));
+                                        let blob = crate::types::var_blob_path(&seg);
                                         if !blob.exists() {
                                             return Err(Error::CorruptColumnFile(format!(
                                                 "TxCommit tx {txid} segment {} missing var blob",
