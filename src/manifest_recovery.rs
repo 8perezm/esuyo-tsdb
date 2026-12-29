@@ -695,13 +695,19 @@ fn verify_manifest_columns(
     schema: &[ColumnDef],
     path: &Path,
 ) -> Result<()> {
-    let mut expected: Vec<(String, ManifestColumnKind)> = Vec::new();
+    // Expected lines are the schema's on-disk file names (#576):
+    // manifest `col=` names are file stems for every kind.
+    let mut expected: Vec<(crate::types::ColumnFile, ManifestColumnKind)> = Vec::new();
     for def in schema {
-        if def.is_var_blob_storage() {
-            expected.push((def.name.clone(), ManifestColumnKind::VarOffset));
-            expected.push((var_blob_file_name(&def.name), ManifestColumnKind::VarBlob));
-        } else {
-            expected.push((def.name.clone(), ManifestColumnKind::Fixed));
+        for cf in crate::types::column_files(std::slice::from_ref(def)) {
+            let kind = if cf.blob {
+                ManifestColumnKind::VarBlob
+            } else if def.is_var_blob_storage() {
+                ManifestColumnKind::VarOffset
+            } else {
+                ManifestColumnKind::Fixed
+            };
+            expected.push((cf, kind));
         }
     }
     if manifest.columns.len() != expected.len() {
@@ -713,13 +719,13 @@ fn verify_manifest_columns(
             path.display()
         )));
     }
-    for (col, (want_name, want_kind)) in manifest.columns.iter().zip(expected.iter()) {
-        if &col.name != want_name || col.kind != *want_kind {
+    for (col, (want_file, want_kind)) in manifest.columns.iter().zip(expected.iter()) {
+        if col.name != want_file.file || col.kind != *want_kind {
             return Err(refuse(format!(
                 "manifest column {:?}/{:?} != schema {:?}/{:?} at {}",
                 col.name,
                 col.kind,
-                want_name,
+                want_file.file,
                 want_kind,
                 path.display()
             )));
@@ -728,7 +734,7 @@ fn verify_manifest_columns(
             ManifestColumnKind::Fixed => {
                 let def = schema
                     .iter()
-                    .find(|d| !d.is_var_blob_storage() && d.name == col.name)
+                    .find(|d| d.name == want_file.logical)
                     .expect("matched above");
                 let width = def.require_fixed_width().map_err(|_| {
                     refuse(format!(
@@ -768,6 +774,8 @@ pub(crate) fn verify_boot_cut_prefix(
     debug_assert!(cut.strict);
     let manifest = &cut.manifest;
     for col in &manifest.columns {
+        // `col.name` is already the on-disk file name (#576): join it
+        // directly — re-escaping double-escapes VarBlob names.
         let file_path = storage.join(&col.name);
         let meta = match std::fs::metadata(&file_path) {
             Ok(m) => m,
@@ -798,11 +806,13 @@ pub(crate) fn verify_boot_cut_prefix(
     }
     // Var-blob recorded lengths must match the offsets-implied prefix.
     for def in schema.iter().filter(|d| d.is_var_blob_storage()) {
-        let blob_name = var_blob_file_name(&def.name);
+        let blob_name = crate::types::FileStem::from_encoded(&var_blob_file_name(
+            &crate::types::column_file_name(&def.name),
+        ));
         let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
             continue;
         };
-        let offsets_path = storage.join(&def.name);
+        let offsets_path = storage.join(crate::types::column_file_name(&def.name));
         let blob_path = storage.join(&blob_name);
         if let Ok(want) =
             crate::partition::var_blob_len_at(&offsets_path, &blob_path, manifest.rows)
@@ -1513,7 +1523,12 @@ mod tests {
                 typmod: crate::types::SYMBOL_TEXT_TYPMOD,
             },
         ];
-        let seg_name = |col: &str| part_root.join(crate::partition::seg_file_name(77, col));
+        let seg_name = |col: &str| {
+            part_root.join(crate::partition::seg_file_name(
+                77,
+                &crate::types::column_file_name(col),
+            ))
+        };
         // Segment: rid [10, 20], label literals ["aa", "bb"].
         let mut seg_rid = Vec::new();
         for v in [10i64, 20] {
@@ -1526,13 +1541,8 @@ mod tests {
             seg_off.extend_from_slice(&v.to_le_bytes());
         }
         std::fs::write(seg_name("label"), &seg_off).expect("seg label offsets");
-        std::fs::write(
-            part_root.join(crate::types::var_blob_file_name(
-                &seg_name("label").to_string_lossy(),
-            )),
-            &seg_blob,
-        )
-        .expect("seg label blob");
+        std::fs::write(crate::types::var_blob_path(&seg_name("label")), &seg_blob)
+            .expect("seg label blob");
         // Live: rid [30, 20, 10] (reordered), label rows are
         // dictionary references to literals "bb"@0, "aa"@3, "cc"@6.
         let mut live_rid = Vec::new();
@@ -1572,7 +1582,9 @@ mod tests {
         }
         std::fs::write(storage.join("label"), &off_bytes).expect("live label offsets");
         std::fs::write(
-            storage.join(crate::types::var_blob_file_name("label")),
+            storage.join(crate::types::var_blob_file_name(
+                &crate::types::column_file_name("label"),
+            )),
             &live_blob,
         )
         .expect("live label blob");

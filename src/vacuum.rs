@@ -285,13 +285,13 @@ pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, 
     let storage = resolve_storage_dir(root);
     let mut total: u64 = 0;
     for def in schema {
-        if let Ok(m) = fs::metadata(storage.join(&def.name)) {
+        if let Ok(m) = fs::metadata(storage.join(crate::types::column_file_name(&def.name))) {
             total += m.len();
         }
         if def.is_var_blob_storage() {
-            let blob = PathBuf::from(crate::types::var_blob_file_name(
-                &storage.join(&def.name).to_string_lossy(),
-            ));
+            let blob = crate::types::var_blob_path(
+                &storage.join(crate::types::column_file_name(&def.name)),
+            );
             if let Ok(m) = fs::metadata(blob) {
                 total += m.len();
             }
@@ -302,8 +302,9 @@ pub(crate) fn vacuum_waste(root: &Path, schema: &[ColumnDef]) -> Result<(usize, 
     if total == 0 {
         if let Ok(Some(_plan)) = CompressionPlan::load(&storage, schema) {
             for def in schema {
-                if let Ok(m) = fs::metadata(storage.join(crate::compress::cz_file_name(&def.name)))
-                {
+                if let Ok(m) = fs::metadata(storage.join(crate::compress::cz_file_name(
+                    &crate::types::column_file_name(&def.name),
+                ))) {
                     total += m.len();
                 }
             }
@@ -530,7 +531,7 @@ fn build_vacuum_generation_inner(
                 &read_dir,
                 def,
                 &perm,
-                &tmp_dir.join(&def.name),
+                &tmp_dir.join(crate::types::column_file_name(&def.name)),
                 &mut body_crc_stream,
                 patch,
                 body_survivors,
@@ -550,7 +551,7 @@ fn build_vacuum_generation_inner(
                 &read_dir,
                 def,
                 &perm,
-                &tmp_dir.join(&def.name),
+                &tmp_dir.join(crate::types::column_file_name(&def.name)),
                 &mut body_crc_stream,
                 patch,
                 body_survivors,
@@ -765,10 +766,10 @@ pub(crate) fn publish_built_vacuum(
 fn legacy_cleanup_paths(root: &Path, schema: &[ColumnDef]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for def in schema {
-        paths.push(root.join(&def.name));
-        paths.push(PathBuf::from(crate::types::var_blob_file_name(
-            &root.join(&def.name).to_string_lossy(),
-        )));
+        paths.push(root.join(crate::types::column_file_name(&def.name)));
+        paths.push(crate::types::var_blob_path(
+            &root.join(crate::types::column_file_name(&def.name)),
+        ));
         paths.push(crate::attributes::GroupIndex::file_path(root, &def.name));
     }
     if let Some(col) = crate::attributes::read_cluster(root) {

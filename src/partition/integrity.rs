@@ -214,7 +214,7 @@ pub(crate) fn body_content_crc(
     let mut stream = Crc32cStream::new();
     for def in schema {
         if def.is_var_blob_storage() {
-            let offsets_path = storage.join(&def.name);
+            let offsets_path = storage.join(crate::types::column_file_name(&def.name));
             let entry_bytes = (body_rows.saturating_add(1)).saturating_mul(8);
             // Blob prefix length = offsets[body_rows] (0 when the
             // offsets file is missing/short).
@@ -234,15 +234,17 @@ pub(crate) fn body_content_crc(
             let seg_len = entry_bytes.saturating_add(blob_len);
             stream.update(&seg_len.to_le_bytes());
             hash_prefix(&mut stream, &offsets_path, entry_bytes)?;
-            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                &offsets_path.to_string_lossy(),
-            ));
+            let blob_path = crate::types::var_blob_path(&offsets_path);
             hash_prefix(&mut stream, &blob_path, blob_len)?;
         } else {
             let width = def.width() as u64;
             let seg_len = body_rows.saturating_mul(width);
             stream.update(&seg_len.to_le_bytes());
-            hash_prefix(&mut stream, &storage.join(&def.name), seg_len)?;
+            hash_prefix(
+                &mut stream,
+                &storage.join(crate::types::column_file_name(&def.name)),
+                seg_len,
+            )?;
         }
     }
     Ok(stream.finish())
@@ -376,7 +378,7 @@ pub enum ChecksumsSidecarState {
 pub struct PartitionChecksumReport {
     pub storage: PathBuf,
     pub sidecar: ChecksumsSidecarState,
-    pub columns: Vec<(String, ColumnChecksumStatus)>,
+    pub columns: Vec<(crate::types::FileStem, ColumnChecksumStatus)>,
     /// Offline-only findings (only populated by [`verify_data_dir`]):
     /// column files whose lengths do not describe the same number of
     /// complete rows (whole-row or partial-row truncation, a variable
@@ -524,7 +526,7 @@ pub(crate) fn crc32c_of_prefix(path: &Path, len: u64) -> Result<u32> {
 /// Err(String) describes the malformation.
 pub(crate) fn parse_checksums(
     bytes: &[u8],
-) -> std::result::Result<Vec<(String, u64, u32)>, String> {
+) -> std::result::Result<Vec<(crate::types::FileStem, u64, u32)>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not utf-8: {e}"))?;
     let (body, trailer) = text
         .rsplit_once("#end ")
@@ -564,7 +566,7 @@ pub(crate) fn parse_checksums(
             .map_err(|_| format!("unparseable length in entry {line:?}"))?;
         let crc = u32::from_str_radix(crc, 16)
             .map_err(|_| format!("unparseable crc in entry {line:?}"))?;
-        entries.push((name.to_string(), len, crc));
+        entries.push((crate::types::FileStem::from_encoded(name), len, crc));
     }
     Ok(entries)
 }
@@ -592,23 +594,24 @@ pub fn verify_partition_checksums_report(
     // schema column file.
     let raw_generation = !crate::compression::generation_is_compressed(storage);
     report.compressed = !raw_generation;
-    let entries: HashMap<String, (u64, u32)> = match fs::read(storage.join(CHECKSUMS_FILE)) {
-        Ok(bytes) => match parse_checksums(&bytes) {
-            Ok(entries) => {
-                report.sidecar = ChecksumsSidecarState::Present;
-                entries
-                    .into_iter()
-                    .map(|(name, len, crc)| (name, (len, crc)))
-                    .collect()
-            }
-            Err(detail) => {
-                report.sidecar = ChecksumsSidecarState::Corrupt(detail);
-                HashMap::new()
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-        Err(e) => return Err(Error::Io(e)),
-    };
+    let entries: HashMap<crate::types::FileStem, (u64, u32)> =
+        match fs::read(storage.join(CHECKSUMS_FILE)) {
+            Ok(bytes) => match parse_checksums(&bytes) {
+                Ok(entries) => {
+                    report.sidecar = ChecksumsSidecarState::Present;
+                    entries
+                        .into_iter()
+                        .map(|(name, len, crc)| (name, (len, crc)))
+                        .collect()
+                }
+                Err(detail) => {
+                    report.sidecar = ChecksumsSidecarState::Corrupt(detail);
+                    HashMap::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(Error::Io(e)),
+        };
     for name in column_sidecar_files(schema) {
         let status = verify_sidecar_file(storage, &name, entries.get(&name), raw_generation)?;
         report.columns.push((name, status));
@@ -623,7 +626,7 @@ pub fn verify_partition_checksums_report(
 /// Per-file sidecar verdict (see [`ColumnChecksumStatus`]).
 fn verify_sidecar_file(
     storage: &Path,
-    name: &str,
+    name: &crate::types::FileStem,
     entry: Option<&(u64, u32)>,
     raw_generation: bool,
 ) -> Result<ColumnChecksumStatus> {
@@ -957,7 +960,7 @@ fn write_partition_checksums_inner(
     // A malformed existing sidecar is itself corruption: refuse
     // rather than overwrite it with a fresh certification over
     // whatever bytes are on disk now.
-    let recorded: HashMap<String, (u64, u32)> = if trusted {
+    let recorded: HashMap<crate::types::FileStem, (u64, u32)> = if trusted {
         HashMap::new()
     } else {
         match fs::read(storage.join(CHECKSUMS_FILE)) {
@@ -1794,8 +1797,8 @@ pub(crate) fn write_generation_checksums_best_effort(partition_root: &Path, gene
 pub(crate) fn stamp_generation_checksums(
     storage: &Path,
     schema: &[ColumnDef],
-    reuse: &HashMap<String, String>,
-    basis_entries: &HashMap<String, (u64, u32)>,
+    reuse: &HashMap<crate::types::FileStem, crate::types::FileStem>,
+    basis_entries: &HashMap<crate::types::FileStem, (u64, u32)>,
 ) -> Result<()> {
     use std::io::Write as _;
     if !storage.is_dir() {
@@ -1863,7 +1866,7 @@ pub(crate) fn partition_checksums_cover_final_columns(
     let Ok(entries) = parse_checksums(&bytes) else {
         return false;
     };
-    let mut recorded: std::collections::HashSet<String> =
+    let mut recorded: std::collections::HashSet<crate::types::FileStem> =
         std::collections::HashSet::with_capacity(entries.len());
     for (name, _, _) in entries {
         if !recorded.insert(name) {
@@ -1880,4 +1883,38 @@ pub(crate) fn partition_checksums_cover_final_columns(
         }
     }
     present == recorded.len()
+}
+
+#[cfg(test)]
+mod stamp_reuse_tests_574 {
+    use super::*;
+    use crate::types::{ColumnDef, ColumnType};
+    use std::collections::HashMap;
+
+    /// #574 mechanism: a linked file's stamped CRC must come from the
+    /// basis sidecar entry named by the reuse map (same inode bytes),
+    /// keyed by encoded file name — the map construction in
+    /// schema_alter/build.rs is typed to match after the FileStem
+    /// conversion.
+    #[test]
+    fn stamp_reuses_basis_crc_for_linked_encoded_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("gen-000001");
+        std::fs::create_dir_all(&storage).unwrap();
+        let schema = vec![ColumnDef::new("col.tid", ColumnType::Long).unwrap()];
+        std::fs::write(storage.join("col%2Etid"), vec![7u8; 8]).unwrap();
+        let mut reuse: HashMap<crate::types::FileStem, crate::types::FileStem> = HashMap::new();
+        reuse.insert(
+            crate::types::column_file_name("col.tid"),
+            crate::types::column_file_name("col.tid"),
+        );
+        let mut basis: HashMap<crate::types::FileStem, (u64, u32)> = HashMap::new();
+        basis.insert(crate::types::column_file_name("col.tid"), (8, 0x1111_1111));
+        stamp_generation_checksums(&storage, &schema, &reuse, &basis).unwrap();
+        let text = std::fs::read_to_string(storage.join(CHECKSUMS_FILE)).unwrap();
+        assert!(
+            text.contains("col%2Etid 8 11111111"),
+            "linked file must reuse the basis CRC, sidecar was: {text}"
+        );
+    }
 }

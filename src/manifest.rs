@@ -121,10 +121,14 @@ impl ManifestColumnKind {
 
 /// One `col=` line: a column file's certified length and CRC-32C, in
 /// schema order (variable-blob pairs are separate lines, §4.1).
+/// `name` is the on-disk FILE name (encoded stem; for a compressed
+/// column the `.cz` container name) for every kind — never the
+/// logical column name (#576/#577) — so manifest and `.checksums`
+/// lookups key on the same typed domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestColumn {
-    /// Column (or var-blob pair) name.
-    pub name: String,
+    /// On-disk file name of this column file (encoded).
+    pub name: crate::types::FileStem,
     /// Storage kind of the file.
     pub kind: ManifestColumnKind,
     /// Certified byte length of the column file at cut length (for a
@@ -653,11 +657,11 @@ impl PartitionManifest {
         let raw_generation = self.layout.codec_crc == 0;
         let mut seen: Vec<&str> = Vec::with_capacity(self.columns.len());
         for col in &self.columns {
-            check_name(&col.name, "column")?;
+            check_name(col.name.as_str(), "column")?;
             if seen.contains(&col.name.as_str()) {
                 return Err(corrupt(format!("duplicate column line {:?}", col.name)));
             }
-            seen.push(&col.name);
+            seen.push(col.name.as_str());
             if raw_generation && col.kind == ManifestColumnKind::VarOffset {
                 let expected = (self.rows.checked_add(1).and_then(|r| r.checked_mul(8)))
                     .ok_or_else(|| corrupt("varoff length overflow".to_string()))?;
@@ -690,7 +694,7 @@ impl PartitionManifest {
         ] {
             for name in flags.keys() {
                 check_name(name, what)?;
-                if !seen.contains(&name.as_str()) {
+                if !seen.contains(&crate::types::column_file_name(name).as_str()) {
                     return Err(corrupt(format!(
                         "{what} flag names {:?}, which is not a manifest column",
                         name
@@ -805,7 +809,7 @@ impl PartitionManifest {
         for col in &self.columns {
             out.push_str(&format!(
                 "col={} kind={} len={} crc={:08x}\n",
-                hex_encode(col.name.as_bytes()),
+                hex_encode(col.name.as_str().as_bytes()),
                 col.kind.as_str(),
                 col.len,
                 col.crc
@@ -977,7 +981,7 @@ impl PartitionManifest {
             let crc = parse_crc(f.take("crc")?, "column")?;
             f.finish()?;
             columns.push(ManifestColumn {
-                name,
+                name: crate::types::FileStem::from_encoded(&name),
                 kind,
                 len,
                 crc,
@@ -1046,7 +1050,7 @@ impl PartitionManifest {
 impl TableDurableRecord {
     /// File name of the table's durable record in the data root.
     pub fn file_name_for_table(table: &str) -> String {
-        format!("{table}.durable")
+        format!("{}.durable", crate::types::column_file_name(table))
     }
 
     /// Validate cross-field invariants (called on both write and read).

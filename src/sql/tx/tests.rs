@@ -799,9 +799,7 @@ fn tx_abort_truncates_numeric_var_pair() {
     let part_root = root.join(date.to_string()).join("trades");
     let storage = crate::partition::resolve_storage_dir(&part_root);
     let offsets_path = storage.join("n");
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-        &offsets_path.to_string_lossy(),
-    ));
+    let blob_path = crate::types::var_blob_path(&offsets_path);
     let committed_offsets = std::fs::read(&offsets_path).expect("committed offsets");
     let committed_blob = std::fs::read(&blob_path).expect("committed blob");
 

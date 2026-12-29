@@ -42,7 +42,10 @@ use super::value::{QueryResult, SqlType, Value};
 
 /// Path of a table's PRIMARY KEY config file (`<root>/<table>.primarykey`).
 pub(crate) fn primary_key_path(root: &Path, table: &str) -> std::path::PathBuf {
-    root.join(format!("{table}.primarykey"))
+    root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(table)
+    ))
 }
 
 /// Persist `ids` (stable column ids, key order) atomically: temp file

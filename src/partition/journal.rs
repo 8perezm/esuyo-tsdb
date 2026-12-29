@@ -693,9 +693,14 @@ pub(crate) fn recover_copy_journals_with_roots(root: &Path, all_roots: &[PathBuf
                         // finished), re-merge in place: overwrites
                         // `[start, end)` idempotently, preserves any
                         // INSERT tail beyond `end`, and syncs.
-                        let segments_remain = schema
-                            .iter()
-                            .any(|def| part_root.join(seg_file_name(txid, &def.name)).exists());
+                        let segments_remain = schema.iter().any(|def| {
+                            part_root
+                                .join(seg_file_name(
+                                    txid,
+                                    &crate::types::column_file_name(&def.name),
+                                ))
+                                .exists()
+                        });
                         if phys != start_row.saturating_add(*row_count) || segments_remain {
                             // Segment landing writes no `.schema`
                             // (#303); the commit roll-forward is the

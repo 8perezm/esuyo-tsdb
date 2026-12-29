@@ -524,7 +524,7 @@ fn compressed_pin_is_lazy_and_decode_is_per_column() {
     // column still succeed; touching the corrupt one errors.
     let victim = encoded[1];
     let storage = resolve_storage_dir(&root);
-    let cz = storage.join(crate::compress::cz_file_name(&schema[victim].name));
+    let cz = storage.join(crate::compress::cz_file_name(&crate::types::column_file_name(&schema[victim].name)));
     let mut payload = fs::read(&cz).expect("read victim cz");
     let mid = payload.len() / 2;
     payload[mid] ^= 0xff;
@@ -672,7 +672,7 @@ fn column_status<'a>(report: &'a PartitionChecksumReport, name: &str) -> &'a Col
     &report
         .columns
         .iter()
-        .find(|(n, _)| n == name)
+        .find(|(n, _)| n.as_str() == name)
         .expect("column in report")
         .1
 }
@@ -3405,4 +3405,171 @@ fn verify_data_dir_warns_stale_layout_pair_after_drop_column() {
     assert!(!r.is_clean(), "damaged tree must not be clean");
     eprintln!("verify_data_dir stale-layout-pair cases examined: N={n}");
     assert!(n >= 2, "expected at least 2 cases, got {n}");
+}
+
+/// Issue #290: the TEXT sidecar audit flags an uncertified or
+/// incomplete `.tid`/`.tdict`/`.tgi` triple, and accepts a triple
+/// that `.checksums` certifies with matching length+CRC (the shape
+/// a writer publishes in the same atomic publish). N = 4 cases
+/// (absent, certified, uncertified, certified-but-damaged).
+#[test]
+fn text_sidecar_audit_certified_vs_uncertified_290() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.01.02").join("t");
+    fs::create_dir_all(&part).expect("mkdir");
+    let schema = vec![ColumnDef {
+        name: "col".to_string(),
+        ty: ColumnType::Symbol,
+        id: 0,
+        default: None,
+        typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+    }];
+    let sidecar_issues = |storage: &Path| -> Vec<String> {
+        let (issues, _warns) = metadata_issues(storage, storage, &schema, None, None, &[]);
+        issues
+            .into_iter()
+            .filter(|i| i.contains("sidecar"))
+            .collect()
+    };
+    let mut n = 0usize;
+
+    // Absent triple: never flagged.
+    n += 1;
+    assert!(
+        sidecar_issues(&part).is_empty(),
+        "absent triple must not flag"
+    );
+
+    // Plant a triple and certify it in `.checksums`: clean.
+    let files: [(&str, Vec<u8>); 3] = [
+        ("col.tid", vec![7u8; 16]),
+        ("col.tdict", b"a\nb\n".to_vec()),
+        ("col.tgi", vec![9u8; 8]),
+    ];
+    for (name, bytes) in &files {
+        fs::write(part.join(name), bytes).expect("plant sidecar");
+    }
+    let mut content = String::from("# esuyo-checksums v1\n");
+    for (name, bytes) in &files {
+        content.push_str(&format!(
+            "{name} {} {:08x}\n",
+            bytes.len(),
+            crc32c_fast(bytes)
+        ));
+    }
+    let trailer = crc32c_fast(content.as_bytes());
+    content.push_str(&format!("#end {trailer:08x}\n"));
+    fs::write(part.join(CHECKSUMS_FILE), &content).expect("checksums");
+    n += 1;
+    assert!(
+        sidecar_issues(&part).is_empty(),
+        "certified triple must audit clean: {:?}",
+        sidecar_issues(&part)
+    );
+
+    // Same triple, `.checksums` removed: uncertified, flagged.
+    fs::remove_file(part.join(CHECKSUMS_FILE)).expect("remove checksums");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("col.tid")),
+        "uncertified triple must flag col.tid: {flagged:?}"
+    );
+
+    // Certified listing but a flipped byte in `.tid`: flagged.
+    fs::write(part.join(CHECKSUMS_FILE), &content).expect("restore checksums");
+    let mut damaged = files[0].1.clone();
+    damaged[0] ^= 0xFF;
+    fs::write(part.join("col.tid"), &damaged).expect("damage tid");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("col.tid")),
+        "damaged certified triple must flag col.tid: {flagged:?}"
+    );
+
+    eprintln!("text sidecar audit cases examined: N={n}");
+    assert_eq!(n, 4);
+}
+
+/// Issue #565: a derived sidecar name that is itself a schema
+/// column file (legal quoted dotted column `"col.tid"` next to
+/// `col TEXT`) must not be audited as a sidecar; the remaining
+/// derived names (`.tdict`/`.tgi`) are still audited. N = 3 cases
+/// (real column only, real column + planted `.tdict`, planted
+/// `.tdict`+`.tgi` pair uncertified).
+#[test]
+fn text_sidecar_audit_skips_real_dotted_columns_565() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.01.02").join("t");
+    fs::create_dir_all(&part).expect("mkdir");
+    let schema = vec![
+        ColumnDef {
+            name: "col".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+        ColumnDef {
+            name: "col.tid".to_string(),
+            ty: ColumnType::Long,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+    ];
+    let sidecar_issues = |storage: &Path| -> Vec<String> {
+        let (issues, _warns) = metadata_issues(storage, storage, &schema, None, None, &[]);
+        issues
+            .into_iter()
+            .filter(|i| i.contains("sidecar"))
+            .collect()
+    };
+    let mut n = 0usize;
+
+    // The real `col.tid` column file alone: clean. Its on-disk name
+    // is the escaped stem (#566), never the derived-looking name.
+    fs::write(
+        part.join(crate::types::column_file_name("col.tid")),
+        1i64.to_le_bytes(),
+    )
+    .expect("real column file");
+    n += 1;
+    assert!(
+        sidecar_issues(&part).is_empty(),
+        "real dotted column must not flag: {:?}",
+        sidecar_issues(&part)
+    );
+
+    // A planted derived `.tdict` (not a column) beside it: the
+    // remaining derived pair is incomplete, so it flags.
+    fs::write(part.join("col.tdict"), b"planted\n").expect("planted tdict");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("incomplete") && i.contains("col.tgi missing")),
+        "planted .tdict must flag as incomplete derived pair: {flagged:?}"
+    );
+    // (No negative name assertion here: the incomplete-triple
+    // message lists missing derived names, which legitimately
+    // includes the derived `col.tid` for column `col`; the real
+    // dotted column's protection is case 1 above + the SQL-level
+    // tests.)
+
+    // Completing the derived triple (verbatim derived names,
+    // distinct from the encoded real column file) without
+    // `.checksums` flags every derived file.
+    fs::write(part.join("col.tgi"), vec![9u8; 8]).expect("planted tgi");
+    fs::write(part.join("col.tid"), vec![7u8; 16]).expect("planted derived tid");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("col.tdict"))
+            && flagged.iter().any(|i| i.contains("col.tgi")),
+        "uncertified derived pair must flag: {flagged:?}"
+    );
+
+    eprintln!("text sidecar dotted-column cases examined: N={n}");
+    assert_eq!(n, 3);
 }

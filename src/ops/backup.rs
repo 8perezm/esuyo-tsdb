@@ -945,7 +945,7 @@ pub fn backup_data_dir_allow_corrupt(
             ));
         }
         for (name, len, crc) in &meta.entries {
-            let rel_file = join_rel(&meta.rel_dir, name);
+            let rel_file = join_rel(&meta.rel_dir, name.as_str());
             expect.insert(rel_file.clone(), (*len, *crc));
             if !file_set.contains(rel_file.as_str()) && !meta.compressed && *len > 0 {
                 pre_corrupt.push(format!(
@@ -968,7 +968,7 @@ pub fn backup_data_dir_allow_corrupt(
         let entry_lengths: Vec<(String, u64)> = meta
             .entries
             .iter()
-            .map(|(n, l, _)| (n.clone(), *l))
+            .map(|(n, l, _)| (n.as_str().to_string(), *l))
             .collect();
         let mut evidence_lengths = entry_lengths.clone();
         evidence_lengths.extend(meta.schema_files.iter().filter_map(|name| {

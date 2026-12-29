@@ -49,9 +49,10 @@ pub const MANIFEST_FILE_NAME: &str = ".compression";
 /// Suffix of an encoded column file (design §4.1).
 pub const CONTAINER_SUFFIX: &str = ".cz";
 
-/// Manifest file name for a column's encoded container.
-pub fn cz_file_name(column: &str) -> String {
-    format!("{column}{CONTAINER_SUFFIX}")
+/// Manifest file name for a column's encoded container (escaped
+/// stem, see `crate::types::column_file_name`, #565/#566).
+pub fn cz_file_name(stem: &crate::types::FileStem) -> String {
+    stem.with_suffix(CONTAINER_SUFFIX)
 }
 
 /// Stable codec identifiers from design §4.4. The numeric values are part of

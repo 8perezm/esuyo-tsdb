@@ -371,7 +371,7 @@ fn container_file_io_and_on_disk_corruption() {
     let words: Vec<u128> = (0..100).map(|i| i as u128).collect();
     let raw = words_to_raw(&words, 8);
     let bytes = container::build(CodecId::DeltaBitPack, 64, 100, 8, &raw, None).unwrap();
-    let path = dir.join(cz_file_name("px"));
+    let path = dir.join(cz_file_name(&crate::types::column_file_name("px")));
     container::write_file(&path, &bytes).unwrap();
     let read = container::read_file(&path).unwrap();
     assert_eq!(read, bytes);

@@ -89,10 +89,238 @@ pub fn bool_to_stored(v: Option<bool>) -> u8 {
 /// column file can collide with a generated blob name (design §5.4).
 pub const VAR_BLOB_SUFFIX: &str = "~var";
 
-/// Name of the blob file for a variable numeric column. The offsets
-/// file is named by the column itself; the blob adds this suffix.
-pub fn var_blob_file_name(column: &str) -> String {
-    format!("{column}{VAR_BLOB_SUFFIX}")
+/// Maximum byte length of an encoded file stem: the filesystem
+/// NAME_MAX (255). Names whose escaped stem exceeds this are
+/// rejected at DDL time ([`validate_name`]) with a clear SQL error
+/// instead of an IO failure at first write.
+pub const MAX_FILE_STEM_LEN: usize = 255;
+
+/// An encoded on-disk file stem for a SQL identifier (column, index,
+/// or table descriptor stem), and the on-disk *file name* type used
+/// by the manifest and `.checksums` records: typed APIs (path
+/// building, sidecar/manifest lookups keyed by `FileStem`) reject a
+/// raw logical `String` at compile time, so a logical-vs-encoded
+/// mix-up cannot silently address the wrong file (issues
+/// #565/#566/#569–#577). There is deliberately no `Deref<str>` and
+/// no `PartialEq<str/String>`: crossing to text requires the
+/// explicit `as_str()`/`into_string()`/`Display` seams.
+///
+/// Encoding ([`FileStem::from_identifier`]): `.`→`%2E`, `%`→`%25`,
+/// `/`→`%2F`, `\`→`%5C`. Validated names allow only
+/// `[A-Za-z0-9_.-]`, so the escape introducer `%` can never appear
+/// unescaped, the mapping is injective, and an encoded stem NEVER
+/// contains `.`. Derived files append a dotted suffix to the stem
+/// (`.gidx`, `.parted`, `.sidx`, `.tid`, `.tdict`, `.tgi`, `.cz`,
+/// `~var` blobs, `.tmp` staging), so a derived name can never equal
+/// a column file name. Names without `.`/`%` map to themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FileStem(String);
+
+impl FileStem {
+    /// Encode a logical identifier (column/index/table name) into
+    /// its on-disk file stem.
+    pub fn from_identifier(name: &str) -> Self {
+        // Fast path: undotted names (the overwhelming common case)
+        // need no escaping — one scan, one allocation.
+        if !name
+            .bytes()
+            .any(|b| matches!(b, b'%' | b'.' | b'/' | b'\\'))
+        {
+            return FileStem(name.to_string());
+        }
+        let mut out = String::with_capacity(name.len() + 8);
+        for ch in name.chars() {
+            match ch {
+                '%' => out.push_str("%25"),
+                '.' => out.push_str("%2E"),
+                '/' => out.push_str("%2F"),
+                '\\' => out.push_str("%5C"),
+                _ => out.push(ch),
+            }
+        }
+        FileStem(out)
+    }
+
+    /// Wrap a file name read back from disk or a manifest, which is
+    /// already an encoded stem (or an encoded derived name such as a
+    /// `~var` blob). The caller asserts prior encoding; this is the
+    /// only unchecked constructor, crate-private so external callers
+    /// cannot forge a stem from a logical name.
+    pub(crate) fn from_encoded(name: &str) -> Self {
+        FileStem(name.to_string())
+    }
+
+    /// The encoded stem text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Byte length of the encoded stem text.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the encoded stem text is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consume into the encoded stem text.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+
+    /// `dir/<stem>` — the one sanctioned join for identifier files.
+    pub fn path_in(&self, dir: &Path) -> PathBuf {
+        dir.join(&self.0)
+    }
+
+    /// Encoded stem plus a derived suffix (`.tid`, `.cz`, `~var`, …).
+    pub fn with_suffix(&self, suffix: &str) -> String {
+        let mut out = String::with_capacity(self.0.len() + suffix.len());
+        out.push_str(&self.0);
+        out.push_str(suffix);
+        out
+    }
+
+    /// The `~var` blob file name for this stem.
+    pub fn var_blob_name(&self) -> String {
+        self.with_suffix(VAR_BLOB_SUFFIX)
+    }
+}
+
+impl AsRef<str> for FileStem {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for FileStem {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl fmt::Display for FileStem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<FileStem> for String {
+    fn from(stem: FileStem) -> String {
+        stem.0
+    }
+}
+
+impl From<&FileStem> for String {
+    fn from(stem: &FileStem) -> String {
+        stem.0.clone()
+    }
+}
+
+/// The encoded file stem for an identifier (column, index, or table
+/// descriptor stem such as `<table>.cluster`): the single mapping
+/// from a SQL identifier to its on-disk stem, used by every path
+/// that turns an identifier into a file name. See [`FileStem`].
+pub fn column_file_name(column: &str) -> FileStem {
+    FileStem::from_identifier(column)
+}
+
+/// Name of the blob file for a variable numeric column stem. The
+/// offsets file is named by [`column_file_name`]; the blob adds
+/// [`VAR_BLOB_SUFFIX`] to that encoded stem. Callers holding a full
+/// path use [`var_blob_path`] instead.
+pub fn var_blob_file_name(stem: &FileStem) -> String {
+    stem.var_blob_name()
+}
+
+/// The blob path for a full offsets-file path (appends
+/// [`VAR_BLOB_SUFFIX`] to the path text).
+pub fn var_blob_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(VAR_BLOB_SUFFIX);
+    PathBuf::from(os)
+}
+
+/// One on-disk column file of a schema: its logical column name, its
+/// encoded file name, and whether it is the `~var` blob half of a
+/// variable-numeric pair. This is the single "files of a schema"
+/// enumeration every consumer (sidecar lists, manifest capture and
+/// verification, boot-seed, backup evidence, repair) derives from,
+/// so the logical↔encoded mapping exists in exactly one place
+/// (#576/#577).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnFile {
+    /// Logical column name (schema-facing identity).
+    pub logical: String,
+    /// On-disk file name (encoded stem, or encoded stem + `~var`).
+    pub file: FileStem,
+    /// True only for the `~var` blob half of a variable pair.
+    pub blob: bool,
+}
+
+/// Every column file of `schema`, in schema order: one entry per
+/// column, plus a second (`blob`) entry immediately after the
+/// offsets entry of each variable-numeric column.
+pub fn column_files(schema: &[ColumnDef]) -> Vec<ColumnFile> {
+    let mut out = Vec::with_capacity(schema.len());
+    for def in schema {
+        let stem = column_file_name(&def.name);
+        if def.is_var_blob_storage() {
+            out.push(ColumnFile {
+                logical: def.name.clone(),
+                file: stem.clone(),
+                blob: false,
+            });
+            out.push(ColumnFile {
+                logical: def.name.clone(),
+                file: FileStem::from_encoded(&stem.var_blob_name()),
+                blob: true,
+            });
+        } else {
+            out.push(ColumnFile {
+                logical: def.name.clone(),
+                file: stem,
+                blob: false,
+            });
+        }
+    }
+    out
+}
+
+/// Inverse of the [`FileStem::from_identifier`] escaping: decode an
+/// encoded stem back to the logical identifier (`%2E`→`.`, `%25`→`%`,
+/// `%2F`→`/`, `%5C`→`\`). Unknown `%` sequences pass through
+/// verbatim. Used where an on-disk name must be matched against
+/// logical names (orphan descriptor discovery, #577-adjacent).
+pub(crate) fn decode_file_stem(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    let mut chars = stem.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hi = chars.next();
+            let lo = chars.next();
+            match (hi, lo) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('2'), Some('E')) => out.push('.'),
+                (Some('2'), Some('F')) => out.push('/'),
+                (Some('5'), Some('C')) => out.push('\\'),
+                (h, l) => {
+                    out.push('%');
+                    if let Some(h) = h {
+                        out.push(h);
+                    }
+                    if let Some(l) = l {
+                        out.push(l);
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 /// Canonical NaN bit pattern written for `Real` NULLs.
 pub const REAL_NULL_BITS: u32 = 0x7fc0_0000;
@@ -726,6 +954,12 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     let invalid = || Error::InvalidName(name.to_string());
     if name.is_empty() || name.starts_with('.') || name.ends_with('.') {
         return Err(invalid());
+    }
+    // The escaped file stem must fit the filesystem NAME_MAX;
+    // reject here (clear SQL error at CREATE/ALTER) rather than
+    // failing with an OS io error at first write.
+    if FileStem::from_identifier(name).as_str().len() > MAX_FILE_STEM_LEN {
+        return Err(Error::NameTooLong(name.to_string()));
     }
     if !name
         .chars()
@@ -1521,7 +1755,12 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// loudly on the trailing bytes, and no other on-disk structure
 /// changes — so the disk format stays v11 and only the wire
 /// protocol bumps, see `PROTO_VERSION`.)
-pub const DISK_FORMAT_VERSION: u32 = 11;
+/// v12 (issues #565/#566): column file names are the escaped stems
+/// from [`column_file_name`] instead of verbatim column names, so
+/// no column file can collide with a derived file name. A
+/// v11-or-older marked directory is refused loudly (exact-version
+/// rule above); no migration.
+pub const DISK_FORMAT_VERSION: u32 = 12;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -2700,7 +2939,7 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 11);
+        assert_eq!(DISK_FORMAT_VERSION, 12);
         assert!(disk_format_marker_line().contains(&format!("FORMAT-{DISK_FORMAT_VERSION}")));
     }
 
@@ -3225,6 +3464,28 @@ mod tests {
         for good in ["trades", "px", "col_1", "a-b", "a.b"] {
             assert!(validate_name(good).is_ok(), "{good:?} should be accepted");
         }
+    }
+
+    #[test]
+    fn validate_name_rejects_names_too_long_after_escaping() {
+        // 250 chars with 50 dots escapes to 350 bytes > NAME_MAX (255):
+        // must be a clear name error at validation time, not an IO
+        // "file name too long" at first write.
+        let mut dotted = String::new();
+        for i in 0..50 {
+            dotted.push_str(&format!("{}a.", i % 10));
+        }
+        dotted.push_str(&"x".repeat(100));
+        assert_eq!(dotted.len(), 250);
+        let err = validate_name(&dotted).unwrap_err().to_string();
+        assert!(
+            err.contains("too long"),
+            "over-limit escaped name must produce a clear length error, got: {err}"
+        );
+        // 250 undotted chars fit (stem 250 <= 255) and stay legal.
+        assert!(validate_name(&"a".repeat(250)).is_ok());
+        // 256 undotted chars exceed NAME_MAX even without escaping.
+        assert!(validate_name(&"a".repeat(256)).is_err());
     }
 
     #[test]

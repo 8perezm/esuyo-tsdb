@@ -107,6 +107,45 @@ pub(crate) fn is_matview_staging(name: &str) -> bool {
     name.starts_with(MATVIEW_STAGING_PREFIX)
 }
 
+/// Descriptor file names a physical-table publish writes at the data
+/// root for `name`, in cleanup order. Built from the encoded stem
+/// (#569): descriptor writers (`<stem>.cluster` /
+/// `<stem>.primarykey`) use `column_file_name`, so cleanup must
+/// address the same encoded names even for a dotted physical name.
+pub(crate) fn physical_table_descriptors(name: &str) -> [String; 3] {
+    let stem = crate::types::column_file_name(name);
+    [
+        stem.with_suffix(".cluster"),
+        stem.with_suffix(".primarykey"),
+        stem.with_suffix(".primarykey.tmp"),
+    ]
+}
+
+#[cfg(test)]
+mod physical_descriptor_tests_569 {
+    use super::physical_table_descriptors;
+
+    #[test]
+    fn descriptors_use_encoded_stem_569() {
+        assert_eq!(
+            physical_table_descriptors("mv.x"),
+            [
+                "mv%2Ex.cluster".to_string(),
+                "mv%2Ex.primarykey".to_string(),
+                "mv%2Ex.primarykey.tmp".to_string()
+            ]
+        );
+        assert_eq!(
+            physical_table_descriptors("plain"),
+            [
+                "plain.cluster".to_string(),
+                "plain.primarykey".to_string(),
+                "plain.primarykey.tmp".to_string()
+            ]
+        );
+    }
+}
+
 /// Minimum delay before retrying a failed AUTO_REFRESH of the same view.
 pub(crate) const AUTO_REFRESH_FAILURE_BACKOFF_MS: u64 = 5_000;
 
@@ -864,9 +903,17 @@ impl crate::Engine {
                     );
                 }
                 let _ = std::fs::remove_dir_all(&sub_path);
-                let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
-                let _ = std::fs::remove_file(root.join(format!("{name}.primarykey")));
-                let _ = std::fs::remove_file(root.join(format!("{name}.primarykey.tmp")));
+                let _ = std::fs::remove_file(
+                    root.join(format!("{}.cluster", crate::types::column_file_name(&name))),
+                );
+                let _ = std::fs::remove_file(root.join(format!(
+                    "{}.primarykey",
+                    crate::types::column_file_name(&name)
+                )));
+                let _ = std::fs::remove_file(root.join(format!(
+                    "{}.primarykey.tmp",
+                    crate::types::column_file_name(&name)
+                )));
             }
         }
         if !removed.is_empty() {
@@ -946,9 +993,9 @@ impl crate::Engine {
         if let Some(root) = self.backend().root() {
             let root = root.to_path_buf();
             let _ = handle.remove_disk_partitions(&root);
-            let _ = std::fs::remove_file(root.join(format!("{}.cluster", handle.name())));
-            let _ = std::fs::remove_file(root.join(format!("{}.primarykey", handle.name())));
-            let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", handle.name())));
+            for descriptor in physical_table_descriptors(handle.name()) {
+                let _ = std::fs::remove_file(root.join(&descriptor));
+            }
             crate::partition::sync_dir_best_effort(&root);
         }
     }

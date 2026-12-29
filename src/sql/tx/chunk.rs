@@ -421,8 +421,7 @@ impl crate::Engine {
                 // `path` holds u64 offsets, `path~var` the blob. Read
                 // the committed blob length from the offsets file's
                 // entry at `prior_rows` before redo-truncating both.
-                let blob_path =
-                    PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+                let blob_path = crate::types::var_blob_path(path);
                 let prior_blob_len = match std::fs::read(path) {
                     Ok(offsets) => {
                         let at = (prior_rows as usize).saturating_mul(8);
@@ -487,8 +486,7 @@ impl crate::Engine {
                 // TEXT/VARCHAR columns reach here uninterned; they
                 // stage as a tagged offsets+blob pair, mirroring
                 // the numeric-var arm above.
-                let blob_path =
-                    PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+                let blob_path = crate::types::var_blob_path(path);
                 let prior_blob_len = if prior_rows == 0 {
                     0
                 } else {
@@ -695,7 +693,7 @@ impl crate::Engine {
                         None => &part.columns[idx],
                     };
                     Self::append_typed_file(
-                        &staging.join(&def.name),
+                        &staging.join(crate::types::column_file_name(&def.name)),
                         def.fixed_width().unwrap_or(0),
                         prior_rows,
                         col,
@@ -730,7 +728,10 @@ impl crate::Engine {
                         None => &part.columns[idx],
                     };
                     Self::append_typed_file(
-                        &part_root.join(partition::seg_file_name(txid, &def.name)),
+                        &part_root.join(partition::seg_file_name(
+                            txid,
+                            &crate::types::column_file_name(&def.name),
+                        )),
                         def.fixed_width().unwrap_or(0),
                         prior_rows,
                         col,

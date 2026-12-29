@@ -1259,3 +1259,1625 @@ fn order_by_and_group_by_merge_across_partitions_by_string() {
         assert_eq!(row[1].as_deref(), Some(n.to_string().as_str()));
     }
 }
+
+#[test]
+fn planted_text_sidecars_without_checksums_never_serve_wrong_rows_290() {
+    // Issue #290: cold TEXT sidecars (`.tid`/`.tdict`/`.tgi`) must
+    // never return wrong rows when stale or damaged. On this tree
+    // the live reader derives TEXT ids from the offsets+blob pair
+    // and ignores those files, so answers stay exact; the offline
+    // audit must still flag an uncertified or incomplete sidecar
+    // triple (a stray sidecar must not silently travel through
+    // verify-data/backup into a build that trusts it). `.checksums`
+    // is removed in both attack cases, matching the issue's
+    // reproduced setup. N = 3 scenarios (foreign triple, lone
+    // damaged `.tid`, clean control).
+    fn build(root: &std::path::Path) {
+        let engine = Engine::open(root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE tt (ts TIMESTAMP, col TEXT, sym SYMBOL, n LONG) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..600i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            let v = if i % 20 == 0 {
+                "swapped".to_string()
+            } else {
+                format!("v{:02}", i % 20)
+            };
+            tuples.push_str(&format!(
+                "('2026-12-11 10:00:{:02}', '{v}', 'S{}', {i})",
+                i % 60,
+                i % 3
+            ));
+        }
+        engine
+            .execute(&format!("INSERT INTO tt VALUES {tuples}"))
+            .expect("insert");
+        engine
+            .execute("SEAL TABLE tt FOR DATE '2026-12-11'")
+            .expect("seal");
+        drop(engine);
+    }
+
+    fn storage_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut dirs: Vec<std::path::PathBuf> = find_files(root, "col~var")
+            .iter()
+            .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        assert!(!dirs.is_empty(), "sealed col blob exists under {root:?}");
+        dirs
+    }
+
+    fn strip_checksums(root: &std::path::Path) {
+        for cs in find_files(root, ".checksums") {
+            std::fs::remove_file(&cs).expect("remove .checksums");
+        }
+    }
+
+    fn assert_exact(root: &std::path::Path, where_: &str) {
+        let engine = Engine::open(root).expect("reopen engine");
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM tt WHERE col = 'swapped'").as_deref(),
+            Some("30"),
+            "{where_}: swapped count"
+        );
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM tt WHERE col = 'v01'").as_deref(),
+            Some("30"),
+            "{where_}: v01 count"
+        );
+        assert_eq!(
+            one(&engine, "SELECT COUNT(DISTINCT col) FROM tt").as_deref(),
+            Some("20"),
+            "{where_}: distinct count"
+        );
+        let grouped = text_rows(
+            &engine,
+            "SELECT col, COUNT(*) FROM tt GROUP BY col ORDER BY col",
+        );
+        assert_eq!(grouped.len(), 20, "{where_}: group count {grouped:?}");
+        assert!(
+            grouped
+                .iter()
+                .any(|r| r[0].as_deref() == Some("swapped") && r[1].as_deref() == Some("30")),
+            "{where_}: swapped group present {grouped:?}"
+        );
+        drop(engine);
+    }
+
+    let mut cases = 0usize;
+
+    // Foreign-generation triple: same row count, different mapping
+    // (every id points at entry 7), no `.checksums`, no `text_dict`
+    // record in `.attrs`.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        strip_checksums(&root);
+        let mut tid = Vec::with_capacity(600 * 4);
+        for _ in 0..600 {
+            tid.extend_from_slice(&7u32.to_le_bytes());
+        }
+        for d in storage_dirs(&root) {
+            std::fs::write(d.join("col.tid"), &tid).expect("plant foreign .tid");
+            std::fs::write(d.join("col.tdict"), b"foreign-0\nforeign-1\nforeign-7\n")
+                .expect("plant foreign .tdict");
+            std::fs::write(d.join("col.tgi"), vec![0xABu8; 64]).expect("plant foreign .tgi");
+        }
+        assert_exact(&root, "foreign triple");
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        let flagged = reports.iter().any(|(_, r)| {
+            r.meta_issues
+                .iter()
+                .any(|m| m.contains(".tid") && m.contains("sidecar"))
+        });
+        assert!(
+            flagged,
+            "foreign triple: verify-data must flag uncertified TEXT sidecars: {reports:?}"
+        );
+    }
+
+    // Lone damaged `.tid` (incomplete triple, byte-flipped content).
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        strip_checksums(&root);
+        for d in storage_dirs(&root) {
+            std::fs::write(d.join("col.tid"), vec![0xFFu8; 2400]).expect("plant damaged .tid");
+        }
+        assert_exact(&root, "lone damaged .tid");
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        let flagged = reports.iter().any(|(_, r)| {
+            r.meta_issues
+                .iter()
+                .any(|m| m.contains(".tid") && m.contains("sidecar"))
+        });
+        assert!(
+            flagged,
+            "lone .tid: verify-data must flag incomplete/uncertified TEXT sidecar: {reports:?}"
+        );
+    }
+
+    // Clean control: no sidecars at all (and no `.checksums`) must
+    // verify clean and answer exactly — never used to flag a
+    // healthy tree.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        strip_checksums(&root);
+        assert_exact(&root, "clean control");
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "clean control must verify clean: {reports:?}"
+        );
+    }
+    eprintln!("text sidecar scenarios examined: N={cases}");
+    assert_eq!(cases, 3);
+}
+
+#[test]
+fn dotted_column_names_are_not_text_sidecars_565() {
+    // Issue #565 (review of #290): legal quoted dotted column names
+    // (`"col.tid"` etc. next to `col TEXT`) are real column files,
+    // not derived TEXT sidecars, and must verify clean. N = 2 cases
+    // (all three dotted names checksumless; one dotted name sealed
+    // with `.checksums`).
+    let mut cases = 0usize;
+
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, col TEXT, \"col.tid\" LONG, \"col.tdict\" LONG, \"col.tgi\" LONG)",
+            )
+            .expect("create dotted");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'legal', 1, 2, 3)")
+            .expect("insert dotted");
+        drop(engine);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "dotted columns (checksumless) must verify clean: {reports:?}"
+        );
+        let engine = Engine::open(&root).expect("reopen engine");
+        assert_eq!(
+            one(&engine, "SELECT \"col.tid\" FROM t").as_deref(),
+            Some("1"),
+            "dotted column answers exact"
+        );
+        drop(engine);
+    }
+
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, col TEXT, \"col.tid\" LONG, sym SYMBOL) CLUSTER BY (sym)",
+            )
+            .expect("create dotted single");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'legal', 1, 'S1')")
+            .expect("insert dotted single");
+        engine
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("seal dotted single");
+        drop(engine);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "dotted column (sealed) must verify clean: {reports:?}"
+        );
+    }
+    eprintln!("dotted column collision scenarios examined: N={cases}");
+    assert_eq!(cases, 2);
+}
+
+#[test]
+fn dotted_gidx_column_survives_reopen_and_grouped_queries_565() {
+    // Issue #565, writer side: a real column named "sym.gidx" next
+    // to `sym SYMBOL` must survive recovery (which discards stale
+    // `<col>.gidx` files) and grouped-index use (which persists
+    // `<col>.gidx`) with its values intact.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"sym.gidx\" LONG) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 10), \
+                 ('2026-12-11 10:00:01', 'MSFT', 20), \
+                 ('2026-12-11 10:00:02', 'AAPL', 30), \
+                 ('2026-12-11 10:00:03', 'AAPL', 40)",
+            )
+            .expect("insert");
+        engine
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("seal");
+        drop(engine);
+    }
+    let engine = Engine::open(&root).expect("reopen engine");
+    let rows = text_rows(&engine, "SELECT \"sym.gidx\" FROM t ORDER BY ts");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("10".to_string())],
+            vec![Some("20".to_string())],
+            vec![Some("30".to_string())],
+            vec![Some("40".to_string())],
+        ],
+        "dotted .gidx column values must survive reopen: {rows:?}"
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE sym = 'AAPL'").as_deref(),
+        Some("3"),
+        "grouped SYMBOL query exact"
+    );
+    drop(engine);
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "dotted .gidx column tree must verify clean: {reports:?}"
+    );
+}
+
+#[test]
+fn dotted_columns_survive_rewrite_paths_566() {
+    // Issue #566/#565 source fix: column file names are escaped
+    // stems, so dotted columns colliding with derived names
+    // (`.tid`, `.gidx`, `.parted`) keep their data through recovery
+    // (reopen), ALTER ADD/DROP/RENAME, VACUUM, COMPRESS, tiering
+    // MOVE, and backup/restore — and verify clean throughout.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let warm = dir.path().join("warm");
+    let open = |warm: &std::path::Path| {
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.to_path_buf())],
+                ..Default::default()
+            },
+        )
+        .expect("open engine")
+    };
+    let check = |engine: &Engine, where_: &str| {
+        let rows = text_rows(
+            engine,
+            "SELECT col, \"col.tid\", \"sym.gidx2\", \"col.tdict\" FROM t ORDER BY \"col.tid\"",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Some("a0".into()),
+                    Some("100".into()),
+                    Some("1000".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("patched".into()),
+                    Some("102".into()),
+                    Some("1002".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("b0".into()),
+                    Some("200".into()),
+                    Some("2000".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("b1".into()),
+                    Some("201".into()),
+                    Some("2001".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("b2".into()),
+                    Some("202".into()),
+                    Some("2002".into()),
+                    Some("99".into())
+                ],
+            ],
+            "{where_}: dotted column answers exact"
+        );
+    };
+    let verify_clean = |where_: &str| {
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "{where_}: must verify clean: {reports:?}"
+        );
+    };
+
+    let engine = open(&warm);
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, col TEXT, sym SYMBOL, \
+             \"col.tid\" LONG, \"sym.gidx\" LONG, \"sym.parted\" LONG) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-10 10:00:00', 'a0', 'S0', 100, 1000, 10000), \
+             ('2026-12-10 10:00:01', 'a1', 'S1', 101, 1001, 10001), \
+             ('2026-12-10 10:00:02', 'a2', 'S0', 102, 1002, 10002), \
+             ('2026-12-11 10:00:00', 'b0', 'S1', 200, 2000, 20000), \
+             ('2026-12-11 10:00:01', 'b1', 'S0', 201, 2001, 20001)",
+        )
+        .expect("insert");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-10'")
+        .expect("seal 10");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal 11");
+    // ALTER ADD a colliding dotted column, then write to it.
+    engine
+        .execute("ALTER TABLE t ADD COLUMN \"col.tdict\" LONG DEFAULT 7")
+        .expect("alter add dotted");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:02', 'b2', 'S1', 202, 2002, 20002, 99)",
+        )
+        .expect("insert after add");
+    // ALTER RENAME a dotted column.
+    engine
+        .execute("ALTER TABLE t RENAME COLUMN \"sym.gidx\" TO \"sym.gidx2\"")
+        .expect("alter rename dotted");
+    // UPDATE overlay + DELETE, then VACUUM (compaction rewrite).
+    engine
+        .execute("UPDATE t SET col = 'patched' WHERE \"col.tid\" = 102")
+        .expect("update");
+    engine
+        .execute("DELETE FROM t WHERE \"col.tid\" = 101")
+        .expect("delete");
+    engine
+        .execute("VACUUM TABLE t FOR DATE '2026-12-10'")
+        .expect("vacuum");
+    // COMPRESS + tier MOVE warm and back (older sealed date).
+    engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-10'")
+        .expect("compress");
+    engine
+        .execute("MOVE PARTITION '2026-12-10' TO TIER warm")
+        .expect("tier warm");
+    check(&engine, "in warm tier");
+    engine
+        .execute("MOVE PARTITION '2026-12-10' TO TIER hot")
+        .expect("tier hot");
+    // ALTER DROP a dotted column.
+    engine
+        .execute("ALTER TABLE t DROP COLUMN \"sym.parted\"")
+        .expect("alter drop dotted");
+    check(&engine, "after rewrites");
+    drop(engine);
+    verify_clean("after rewrites");
+
+    // Recovery: reopen must keep every dotted value.
+    let engine = open(&warm);
+    check(&engine, "after reopen (recovery)");
+    drop(engine);
+    verify_clean("after reopen");
+
+    // Backup/restore round-trip (offline backup of the stopped dir).
+    let engine = open(&warm);
+    check(&engine, "before backup");
+    drop(engine);
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match esuyo_tsdb::Database::lock_data_dir(&root) {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "data dir stayed locked"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let backup = dir.path().join("backup");
+    esuyo_tsdb::ops::backup_data_dir(&root, &backup).expect("offline backup");
+    let restored = dir.path().join("restored");
+    esuyo_tsdb::ops::restore_backup(&backup, &restored).expect("restore");
+    let engine = Engine::open(&restored).expect("open restored");
+    let rows = text_rows(
+        &engine,
+        "SELECT col, \"col.tid\", \"sym.gidx2\", \"col.tdict\" FROM t ORDER BY \"col.tid\"",
+    );
+    assert_eq!(rows.len(), 5, "restored row count: {rows:?}");
+    assert_eq!(
+        rows[4],
+        vec![
+            Some("b2".to_string()),
+            Some("202".to_string()),
+            Some("2002".to_string()),
+            Some("99".to_string())
+        ],
+        "restored dotted answers exact"
+    );
+    drop(engine);
+    let reports = esuyo_tsdb::verify_data_dir(&restored).expect("verify restored");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "restored tree must verify clean: {reports:?}"
+    );
+}
+
+#[test]
+fn snapshot_with_dotted_columns_succeeds_572() {
+    use esuyo_tsdb::repl::snapshot::{create_snapshot, install_snapshot};
+    use esuyo_tsdb::repl::state::{ReplConfig, Role};
+    use esuyo_tsdb::ReplState;
+    use std::sync::Arc;
+
+    fn repl_engine(
+        root: &std::path::Path,
+        role: Role,
+        node: &str,
+    ) -> (Arc<Engine>, Arc<ReplState>) {
+        std::fs::create_dir_all(root).expect("root dir");
+        let cfg = ReplConfig {
+            node_id: node.to_string(),
+            initial_role: Some(role),
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+        let _ = state.set_role(role);
+        let engine = Engine::open_with_options(
+            root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("open repl engine");
+        (Arc::new(engine), state)
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("leader");
+    let (leader, lstate) = repl_engine(&root, Role::Leader, "l572");
+    leader
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"col.tid\" LONG)")
+        .expect("create dotted");
+    leader
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 11), \
+             ('2026-12-11 10:00:01', 'S1', 22)",
+        )
+        .expect("insert dotted");
+    let snap = dir.path().join("snap-t");
+    let manifest =
+        create_snapshot(&leader, &lstate, &snap).expect("snapshot of dotted table must succeed");
+    let froot = dir.path().join("follower");
+    let (follower, fstate) = repl_engine(&froot, Role::Replica, "f572");
+    install_snapshot(&follower, &fstate, &snap, &manifest, false).expect("dotted install");
+    let rows = text_rows(&follower, "SELECT \"col.tid\" FROM t ORDER BY \"col.tid\"");
+    assert_eq!(
+        rows,
+        vec![vec![Some("11".to_string())], vec![Some("22".to_string())]],
+        "dotted snapshot install must reproduce exact rows"
+    );
+}
+
+#[test]
+fn repair_sealed_generation_restamps_checksums_570() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"sym.gidx\" LONG DEFAULT 9) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42), \
+             ('2026-12-11 10:00:01', 'S1', 43)",
+        )
+        .expect("insert");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal");
+    let file = find_file(&root, "sym%2Egidx").expect("encoded column file");
+    std::fs::remove_file(&file).expect("delete encoded column file");
+    engine
+        .execute("ALTER TABLE t REPAIR PARTITIONS")
+        .expect("repair");
+    let repaired = find_file(&root, "sym%2Egidx").expect("repair recreated file");
+    assert_eq!(
+        std::fs::metadata(&repaired).unwrap().len(),
+        16,
+        "repair filled 2 default LONGs"
+    );
+    let rows = text_rows(&engine, "SELECT \"sym.gidx\" FROM t ORDER BY ts");
+    assert_eq!(
+        rows,
+        vec![vec![Some("9".to_string())], vec![Some("9".to_string())]],
+        "repaired values are the column defaults"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "sealed REPAIR must leave .checksums certifying the filled file: {reports:?}"
+    );
+}
+
+#[test]
+fn escaped_name_too_long_is_a_clear_sql_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    // 250 chars with 50 dots: escaped stem is 350 bytes > NAME_MAX 255.
+    let mut dotted = String::new();
+    for i in 0..50 {
+        dotted.push_str(&format!("{}a.", i % 10));
+    }
+    dotted.push_str(&"x".repeat(100));
+    assert_eq!(dotted.len(), 250);
+    let create_err = engine
+        .execute(&format!(
+            "CREATE TABLE over_t (ts TIMESTAMP, \"{dotted}\" LONG)"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        create_err.contains("too long") && !create_err.contains("os error"),
+        "CREATE with over-limit escaped name must fail with a clear name-length error, got: {create_err}"
+    );
+    engine
+        .execute("CREATE TABLE control (ts TIMESTAMP, v LONG)")
+        .expect("create control");
+    let alter_err = engine
+        .execute(&format!(
+            "ALTER TABLE control ADD COLUMN \"{dotted}\" LONG DEFAULT 3"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        alter_err.contains("too long") && !alter_err.contains("os error"),
+        "ALTER ADD with over-limit escaped name must fail clearly, got: {alter_err}"
+    );
+    // A 250-char undotted name fits (stem 250 <= 255) and keeps working.
+    let plain = "a".repeat(250);
+    engine
+        .execute(&format!(
+            "CREATE TABLE plain_t (ts TIMESTAMP, \"{plain}\" LONG)"
+        ))
+        .expect("250-byte undotted name still works");
+    assert!(
+        find_file(&root, &plain).is_some(),
+        "plain column file exists"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "tree must verify clean after rejected DDL: {reports:?}"
+    );
+}
+
+#[test]
+fn alter_linked_dotted_columns_checksums_exact_574() {
+    // Guard for #574: ALTER with hardlinked (linked) dotted columns must
+    // stamp .checksums with encoded names certifying exact bytes.
+    // (The reuse-map keying itself is perf-only; its typed conversion is
+    // covered by the stamp unit test in integrity.rs.)
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"col.tid\" LONG, v REAL) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 11, 1.5), \
+             ('2026-12-11 10:00:01', 'S1', 22, 2.5)",
+        )
+        .expect("insert");
+    engine
+        .execute("ALTER TABLE t ADD COLUMN extra LONG DEFAULT 5")
+        .expect("alter add");
+    let rows = text_rows(
+        &engine,
+        "SELECT \"col.tid\", v, extra FROM t ORDER BY \"col.tid\"",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Some("11".to_string()),
+                Some("1.5".to_string()),
+                Some("5".to_string())
+            ],
+            vec![
+                Some("22".to_string()),
+                Some("2.5".to_string()),
+                Some("5".to_string())
+            ]
+        ]
+    );
+    let checksums = find_file(&root, ".checksums").expect("checksums sidecar");
+    let text = std::fs::read_to_string(&checksums).expect("read checksums");
+    assert!(
+        text.contains("col%2Etid "),
+        ".checksums entries must be encoded file names: {text}"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "tree must verify clean after ALTER: {reports:?}"
+    );
+}
+
+fn repl_engine_r6(
+    root: &std::path::Path,
+    role: esuyo_tsdb::repl::state::Role,
+    node: &str,
+) -> (
+    std::sync::Arc<Engine>,
+    std::sync::Arc<esuyo_tsdb::ReplState>,
+) {
+    use esuyo_tsdb::repl::state::ReplConfig;
+    std::fs::create_dir_all(root).expect("root dir");
+    let cfg = ReplConfig {
+        node_id: node.to_string(),
+        initial_role: Some(role),
+        ..Default::default()
+    };
+    let state = esuyo_tsdb::ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+    let _ = state.set_role(role);
+    let engine = Engine::open_with_options(
+        root,
+        EngineOptions {
+            replication: Some(std::sync::Arc::clone(&state)),
+            ..Default::default()
+        },
+    )
+    .expect("open repl engine");
+    (std::sync::Arc::new(engine), state)
+}
+
+fn exec_ok_r6(engine: &Engine, sql: &str) {
+    match engine.execute(sql) {
+        Ok(QueryResult::Command { .. }) | Ok(QueryResult::Rows(_)) => {}
+        other => panic!("statement {sql:?} failed: {other:?}"),
+    }
+}
+
+fn find_all_files(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, name: &str, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).ok().into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, name, out);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, &mut out);
+    out
+}
+
+/// #576: strict manifest verification must not double-escape the
+/// already-encoded VarBlob manifest name. Dotted NUMERIC (VarBlob)
+/// and dotted LONG (Fixed) strict manifests must both verify clean
+/// after reopen; undotted controls behave identically.
+#[test]
+fn strict_manifest_dotted_columns_clean_576() {
+    use esuyo_tsdb::repl::state::Role;
+    for (label, col_type) in [("NUMERIC", "NUMERIC"), ("LONG", "LONG")] {
+        for dotted in [true, false] {
+            let col = if dotted { "n.d" } else { "nd" };
+            let node = format!("r6-576-{label}-{dotted}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("db");
+            let (engine, _state) = repl_engine_r6(&root, Role::Leader, &node);
+            exec_ok_r6(
+                &engine,
+                &format!(
+                    "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{col}\" {col_type}) CLUSTER BY (sym)"
+                ),
+            );
+            if col_type == "NUMERIC" {
+                exec_ok_r6(
+                    &engine,
+                    "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 12.34), \
+                     ('2026-12-11 10:00:01', 'S1', 56.78)",
+                );
+            } else {
+                exec_ok_r6(
+                    &engine,
+                    "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 1234), \
+                     ('2026-12-11 10:00:01', 'S1', 5678)",
+                );
+            }
+            exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+            drop(engine);
+            drop(_state);
+            let (engine2, _state2) = repl_engine_r6(&root, Role::Leader, &node);
+            // Startup WAL replay certifies a strict .manifest; poll
+            // briefly for it to land on the sealed generation.
+            let mut manifest_found = false;
+            for _ in 0..50 {
+                if find_all_files(&root, ".manifest")
+                    .iter()
+                    .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("gen-000001")))
+                {
+                    manifest_found = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(
+                manifest_found,
+                "{label} dotted={dotted}: strict manifest must exist"
+            );
+            let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+            assert!(
+                reports.iter().all(|r| r.1.is_clean()),
+                "{label} dotted={dotted}: strict manifest must verify clean: {reports:?}"
+            );
+            drop(engine2);
+        }
+    }
+}
+
+/// #575 twin: REPAIR on a sealed generation must refuse (naming the
+/// file) when a surviving column's bytes no longer match the sealed
+/// `.checksums`, instead of re-certifying the damage. Dotted and
+/// undotted twins must refuse identically.
+#[test]
+fn repair_refuses_damaged_sealed_twin_575() {
+    for (gidx_col, gidx_file) in [("sym.gidx", "sym%2Egidx"), ("sgidx", "sgidx")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open");
+        exec_ok_r6(
+            &engine,
+            &format!(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{gidx_col}\" LONG DEFAULT 9, \
+                 v LONG DEFAULT 7) CLUSTER BY (sym)"
+            ),
+        );
+        exec_ok_r6(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42, 100), \
+             ('2026-12-11 10:00:01', 'S1', 43, 200)",
+        );
+        exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        let gidx = find_file(&root, gidx_file).expect("sealed column file");
+        let mut bytes = std::fs::read(&gidx).expect("read");
+        bytes[0] ^= 0x5A;
+        std::fs::write(&gidx, &bytes).expect("flip byte");
+        let damaged = esuyo_tsdb::verify_data_dir(&root).expect("verify damaged");
+        assert!(
+            damaged.iter().any(|(_, r)| !r.is_clean()),
+            "{gidx_col}: verify must flag the flipped sealed byte (negative control)"
+        );
+        let v = find_file(&root, "v").expect("v file");
+        std::fs::remove_file(&v).expect("delete v");
+        let err = engine
+            .execute("ALTER TABLE t REPAIR PARTITIONS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(gidx_file),
+            "{gidx_col}: REPAIR must refuse naming the damaged file, got: {err}"
+        );
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify after refused repair");
+        assert!(
+            after.iter().any(|(_, r)| !r.is_clean()),
+            "{gidx_col}: damage must stay flagged after refused REPAIR"
+        );
+    }
+}
+
+/// Advisor finding A twin: with only a `.checksums` sidecar recorded
+/// (no applying manifest), a flipped sealed byte must make certify
+/// refuse — for dotted names exactly as for undotted. (Pre-fix the
+/// sidecar lookup by logical name misses for dotted Fixed columns,
+/// so the damaged bytes get re-certified.)
+#[test]
+fn certify_refuses_flipped_dotted_sidecar_only_a() {
+    use esuyo_tsdb::repl::state::Role;
+    for (col, file) in [("a.b", "a%2Eb"), ("ab", "ab")] {
+        let node = format!("r6-a-{col}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, &node);
+        exec_ok_r6(
+            &engine,
+            &format!("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{col}\" LONG) CLUSTER BY (sym)"),
+        );
+        exec_ok_r6(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42), \
+             ('2026-12-11 10:00:01', 'S1', 43)",
+        );
+        exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        drop(engine);
+        drop(state);
+        // Damage one sealed byte; remove any strict manifest so the
+        // .checksums sidecar is the only recorded certification.
+        let fpath = find_file(&root, file).expect("sealed column file");
+        let mut bytes = std::fs::read(&fpath).expect("read");
+        bytes[0] ^= 0x5A;
+        std::fs::write(&fpath, &bytes).expect("flip byte");
+        for m in find_all_files(&root, ".manifest") {
+            std::fs::remove_file(&m).expect("remove manifest");
+        }
+        let damaged = esuyo_tsdb::verify_data_dir(&root).expect("verify damaged");
+        assert!(
+            damaged.iter().any(|(_, r)| !r.is_clean()),
+            "{col}: verify must flag the flip before reopen (negative control)"
+        );
+        // Reopen: startup replay checkpoint certifies. It must refuse
+        // over the flipped byte and leave the sidecar untouched.
+        let sidecar_before =
+            std::fs::read(find_file(&root, ".checksums").expect("sidecar")).expect("read sidecar");
+        let (engine2, _state2) = repl_engine_r6(&root, Role::Leader, &node);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify after reopen");
+        assert!(
+            after.iter().any(|(_, r)| !r.is_clean()),
+            "{col}: flipped sealed byte must stay flagged after certify (no re-certification)"
+        );
+        let sidecar_after =
+            std::fs::read(find_file(&root, ".checksums").expect("sidecar")).expect("read sidecar");
+        assert_eq!(
+            sidecar_before, sidecar_after,
+            "{col}: refused certify must leave .checksums untouched"
+        );
+        drop(engine2);
+    }
+}
+
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).expect("dst dir");
+    for entry in std::fs::read_dir(src).expect("read src").flatten() {
+        let p = entry.path();
+        let d = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_tree(&p, &d);
+        } else {
+            std::fs::copy(&p, &d).expect("copy file");
+        }
+    }
+}
+
+/// Twin fault injection (#575/#576 class): for every sealed column
+/// file (and the sidecar), flip / truncate / delete it in a copy of
+/// the tree, then run REPAIR + verify. Dotted and undotted twins
+/// must reach the identical outcome classification, and a flipped
+/// byte must never end up clean with changed values.
+#[test]
+fn fault_twin_dotted_undotted_577() {
+    // (logical col name, [file names in wal order]) per twin.
+    let twins: Vec<(&str, &str, &str)> = vec![
+        // (numeric col, numeric offsets file, numeric blob file)
+        ("n.d", "n%2Ed", "n%2Ed~var"),
+        ("nd", "nd", "nd~var"),
+    ];
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Fault {
+        Flip,
+        Truncate,
+        Delete,
+    }
+    // One base tree per twin, built once and copied per fault.
+    let mut bases: Vec<(tempfile::TempDir, std::path::PathBuf, Vec<String>)> = Vec::new();
+    for (num_col, _off, _blob) in &twins {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open base");
+        exec_ok_r6(
+            &engine,
+            &format!(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG DEFAULT 7, \"{num_col}\" NUMERIC) \
+                 CLUSTER BY (sym)"
+            ),
+        );
+        exec_ok_r6(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42, 12.34), \
+             ('2026-12-11 10:00:01', 'S1', 43, 56.78)",
+        );
+        exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        drop(engine);
+        bases.push((dir, root.clone(), Vec::new()));
+    }
+    // Files under test per twin: map by role, not by literal name.
+    let roles_for = |num_off: &str, num_blob: &str| -> Vec<(&'static str, String)> {
+        vec![
+            ("ts", "ts".to_string()),
+            ("sym", "sym".to_string()),
+            ("v", "v".to_string()),
+            ("numoff", num_off.to_string()),
+            ("numblob", num_blob.to_string()),
+            ("sidecar", ".checksums".to_string()),
+        ]
+    };
+    let run_case = |base_root: &std::path::Path,
+                    file_name: &str,
+                    fault: Fault,
+                    secondary_delete: Option<&str>|
+     -> (bool, bool, Option<Vec<Vec<Option<String>>>>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        copy_tree(base_root, &root);
+        // Open BEFORE faulting (the rv3 shape): recovery-at-open
+        // skips damaged partitions, which would mask the repair leg.
+        let engine = match Engine::open(&root) {
+            Ok(e) => e,
+            Err(_) => return (false, false, None),
+        };
+        // Faults land in the sealed generation directory (the one
+        // holding .checksums) — a bare name search can hit unrelated
+        // empty files elsewhere in the tree.
+        let storage = find_file(&root, ".checksums")
+            .expect("sealed generation sidecar")
+            .parent()
+            .expect("storage dir")
+            .to_path_buf();
+        let target = Some(storage.join(file_name));
+        assert!(
+            target.as_ref().unwrap().exists(),
+            "fault target {file_name} must exist in sealed generation"
+        );
+        match fault {
+            Fault::Delete => {
+                if let Some(p) = &target {
+                    std::fs::remove_file(p).expect("delete fault file");
+                }
+            }
+            Fault::Flip => {
+                if let Some(p) = &target {
+                    let mut b = std::fs::read(p).expect("read fault file");
+                    if !b.is_empty() {
+                        b[0] ^= 0xFF;
+                        std::fs::write(p, &b).expect("flip fault file");
+                    }
+                }
+            }
+            Fault::Truncate => {
+                if let Some(p) = &target {
+                    let len = std::fs::metadata(p).expect("meta").len();
+                    if len > 1 {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(p)
+                            .expect("open truncate")
+                            .set_len(len / 2)
+                            .expect("truncate");
+                    }
+                }
+            }
+        }
+        // Flip/truncate alone never reaches the repair restamp (no
+        // missing file to fill); deleting a second column forces the
+        // fill+restamp path, the rv3/#575 shape.
+        if let Some(sec) = secondary_delete {
+            let p = storage.join(sec);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let repair_ok = engine.execute("ALTER TABLE t REPAIR PARTITIONS").is_ok();
+        let clean = esuyo_tsdb::verify_data_dir(&root)
+            .map(|rs| rs.iter().all(|(_, r)| r.is_clean()))
+            .unwrap_or(false);
+        let rows = match engine.execute("SELECT v FROM t ORDER BY ts") {
+            Ok(QueryResult::Rows(rs)) => Some(rs.to_text_rows()),
+            _ => None,
+        };
+        (repair_ok, clean, rows)
+    };
+    let orig_values: Vec<Vec<Option<String>>> =
+        vec![vec![Some("42".to_string())], vec![Some("43".to_string())]];
+    for (role_idx, role) in ["ts", "sym", "v", "numoff", "numblob", "sidecar"]
+        .iter()
+        .enumerate()
+    {
+        for fault in [Fault::Flip, Fault::Truncate, Fault::Delete] {
+            let f0 = roles_for(twins[0].1, twins[0].2)[role_idx].1.clone();
+            let f1 = roles_for(twins[1].1, twins[1].2)[role_idx].1.clone();
+            // Secondary delete forces the fill+restamp branch on
+            // flip/truncate faults (see run_case).
+            let sec0 = if *role == "v" { twins[0].1 } else { "v" };
+            let sec1 = if *role == "v" { twins[1].1 } else { "v" };
+            let sec0 = if fault == Fault::Delete {
+                None
+            } else {
+                Some(sec0)
+            };
+            let sec1 = if fault == Fault::Delete {
+                None
+            } else {
+                Some(sec1)
+            };
+            let (rok0, clean0, rows0) = run_case(&bases[0].1, &f0, fault, sec0);
+            let (rok1, clean1, _rows1) = run_case(&bases[1].1, &f1, fault, sec1);
+            assert_eq!(
+                (rok0, clean0),
+                (rok1, clean1),
+                "twin mismatch role={role} fault={fault:?}: dotted=({rok0},{clean0}) undotted=({rok1},{clean1})"
+            );
+            if fault == Fault::Flip && clean0 {
+                assert_eq!(
+                    rows0.as_deref(),
+                    Some(orig_values.as_slice()),
+                    "role={role}: flipped bytes must never verify clean with changed values"
+                );
+            }
+        }
+    }
+}
+
+/// Sealed replicated generation with a strict `.manifest` (produced by
+/// startup WAL replay certification, as in production). Returns the
+/// live engine plus the manifest path and its bytes.
+fn sealed_setup_583(
+    root: &std::path::Path,
+    col: &str,
+    node: &str,
+) -> (
+    std::sync::Arc<Engine>,
+    std::sync::Arc<esuyo_tsdb::ReplState>,
+    std::path::PathBuf,
+    Vec<u8>,
+) {
+    use esuyo_tsdb::repl::state::Role;
+    let (engine, state) = repl_engine_r6(root, Role::Leader, node);
+    exec_ok_r6(
+        &engine,
+        &format!(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{col}\" LONG DEFAULT 9, \
+             v LONG DEFAULT 7) CLUSTER BY (sym)"
+        ),
+    );
+    exec_ok_r6(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42, 100), \
+         ('2026-12-11 10:00:01', 'S1', 43, 200)",
+    );
+    exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+    drop(engine);
+    drop(state);
+    let (engine, state) = repl_engine_r6(root, Role::Leader, node);
+    let mut manifest = None;
+    for _ in 0..50 {
+        if let Some(p) = find_file(root, ".manifest") {
+            if std::fs::read_to_string(&p)
+                .map(|t| t.contains("gen-000001"))
+                .unwrap_or(false)
+            {
+                manifest = Some(p);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let manifest = manifest.expect("strict manifest on gen-000001 must be produced");
+    let old_manifest = std::fs::read(&manifest).expect("read manifest");
+    let reports = esuyo_tsdb::verify_data_dir(root).expect("verify setup");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "sealed setup must start clean: {reports:?}"
+    );
+    (engine, state, manifest, old_manifest)
+}
+
+fn rows_583(engine: &Engine, col: &str) -> Vec<Vec<Option<String>>> {
+    text_rows(engine, &format!("SELECT \"{col}\", v FROM t ORDER BY ts"))
+}
+
+fn expected_rows_583() -> Vec<Vec<Option<String>>> {
+    vec![
+        vec![Some("42".to_string()), Some("7".to_string())],
+        vec![Some("43".to_string()), Some("7".to_string())],
+    ]
+}
+
+/// #583: every crash point of REPAIR's publish sequence (fill tmps →
+/// `.checksums` splice → fill renames → manifest retirement → schema
+/// rewrite) must be recoverable by a REPAIR retry, without weakening
+/// the #575 refusal of damaged sealed bytes. Intermediate states are
+/// reconstructed exactly (bytes snapshotted from a completed REPAIR,
+/// restored subset-wise after dropping the engine); the engine is
+/// reopened after every external mutation.
+#[test]
+fn repair_crash_states_recover_583() {
+    use esuyo_tsdb::repl::state::Role;
+
+    // ---- Crash after renames, before manifest retirement (#583 core),
+    //      dotted + undotted twins; the retry must heal by retiring the
+    //      stale manifest, then reopen clean with exact rows.
+    for (col, _stem, node) in [
+        ("sym.gidx", "sym%2Egidx", "r7b-dotted"),
+        ("sym_gidx", "sym_gidx", "r7b-undotted"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, col, node);
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        std::fs::remove_file(&v_path).expect("delete v");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        let repaired_v = std::fs::read(&v_path).expect("read repaired v");
+        drop(engine);
+        drop(state);
+        // Consume the WAL replay of the repair record (the next open
+        // replays it and checkpoint-certifies a fresh manifest);
+        // only opens after that see the reconstructed stale manifest.
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        drop(engine);
+        drop(state);
+        // Reconstruct crash-B: fills + spliced sidecar in place, stale
+        // strict manifest restored.
+        std::fs::write(&v_path, &repaired_v).expect("restore filled v");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+        // The durable intent marker a real crash in this window
+        // leaves behind (written before the splice, removed last).
+        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=1\n",
+        )
+        .expect("restore intent marker");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        let mid = esuyo_tsdb::verify_data_dir(&root).expect("verify wedged");
+        assert!(
+            mid.iter().any(|(_, r)| !r.is_clean()),
+            "{col}: NEGATIVE CONTROL stale manifest must be flagged: {mid:?}"
+        );
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        assert!(
+            !manifest.exists(),
+            "{col}: retry must retire the stale strict manifest (#583)"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify healed");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "{col}: healed tree must verify clean: {after:?}"
+        );
+        assert_eq!(rows_583(&engine, col), expected_rows_583(), "{col} rows");
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Crash after the splice, before the renames: boot must not
+    //      truncate healthy columns, and the retry completes the fills.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7a");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        std::fs::remove_file(&v_path).expect("delete v");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7a");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        drop(engine);
+        drop(state);
+        std::fs::remove_file(&v_path).expect("unfill v (crash A)");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore manifest");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7a");
+        assert_eq!(
+            std::fs::metadata(&gidx_path).expect("gidx meta").len(),
+            16,
+            "boot over crash-A state must not truncate healthy columns"
+        );
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify crash A healed");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "crash-A retry must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7a");
+        assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Partial renames (multi-fill crash): first fill in place,
+    //      second still missing, manifest live, sidecar spliced.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7p");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        std::fs::remove_file(&v_path).expect("delete v");
+        std::fs::remove_file(&gidx_path).expect("delete gidx");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7p");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        let filled_gidx = std::fs::read(&gidx_path).expect("read filled gidx");
+        drop(engine);
+        drop(state);
+        std::fs::write(&gidx_path, &filled_gidx).expect("restore first fill only");
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=2\n",
+        )
+        .expect("restore intent marker");
+        std::fs::remove_file(&v_path).expect("second fill still missing");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore manifest");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7p");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify partial healed");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "partial-rename retry must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7p");
+        // gidx was itself REPAIR-filled (default 9), so it serves the
+        // default; v filled on the retry (default 7).
+        assert_eq!(
+            rows_583(&engine, "sym.gidx"),
+            vec![
+                vec![Some("9".to_string()), Some("7".to_string())],
+                vec![Some("9".to_string()), Some("7".to_string())],
+            ]
+        );
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Heal must refuse damaged data (#575 preserved in the heal
+    //      path): crash-B state + a flipped sealed byte. REPAIR
+    //      refuses naming the file, manifest stays; restoring the
+    //      byte lets the heal proceed.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7h");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        let gidx_orig = std::fs::read(&gidx_path).expect("read gidx");
+        std::fs::remove_file(&v_path).expect("delete v");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        let repaired_v = std::fs::read(&v_path).expect("read repaired v");
+        drop(engine);
+        drop(state);
+        // Consume the WAL replay of the repair record (see crash-B).
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        drop(engine);
+        drop(state);
+        std::fs::write(&v_path, &repaired_v).expect("restore filled v");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=1\n",
+        )
+        .expect("restore intent marker");
+        let mut bad = gidx_orig.clone();
+        bad[0] ^= 0x5A;
+        std::fs::write(&gidx_path, &bad).expect("flip sealed byte");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        let err = engine
+            .execute("ALTER TABLE t REPAIR PARTITIONS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sym%2Egidx"),
+            "heal must refuse naming the damaged file: {err}"
+        );
+        assert!(
+            manifest.exists(),
+            "refused heal must leave the strict manifest in place"
+        );
+        drop(engine);
+        drop(state);
+        std::fs::write(&gidx_path, &gidx_orig).expect("restore byte");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        // Recovery after restore may come from the heal retiring the
+        // stale manifest or from replay re-certifying a fresh one;
+        // either way the tree ends clean with exact rows (the
+        // marker-licensed retirement itself is asserted in the
+        // crash-B twin and the no-marker test).
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify heal-refusal");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "restored tree must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Staging leftovers (crash during tmp staging): garbage fill
+    //      tmps and a torn sidecar staging file must not block retry.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, _manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r7t");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+        std::fs::remove_file(&v_path).expect("delete v");
+        std::fs::write(gen_dir.join(".repair-v.tmp"), b"garbage-partial")
+            .expect("plant torn fill tmp");
+        std::fs::write(gen_dir.join(".checksums-stale.tmp"), b"torn-staging")
+            .expect("plant torn sidecar staging");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7t");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify tmp-leftover");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "retry over staging leftovers must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7t");
+        assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- No-op guard: REPAIR on an intact strict-manifest tree must
+    //      leave the (agreeing) manifest in place.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r7n");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        assert!(
+            manifest.exists(),
+            "no-op REPAIR must not retire an agreeing strict manifest"
+        );
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify no-op");
+        assert!(after.iter().all(|(_, r)| r.is_clean()), "no-op stays clean");
+        drop(engine);
+        drop(state);
+    }
+}
+
+/// #583 (advisor item 7): a diverged strict manifest WITHOUT the
+/// durable intent marker must NOT be retired on retry — divergence
+/// alone is not evidence of an interrupted REPAIR. Writing the
+/// marker (as a crashed REPAIR would have) licenses the heal.
+#[test]
+fn repair_crash_b_without_intent_marker_583() {
+    use esuyo_tsdb::repl::state::Role;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7m");
+    let gen_dir = find_file(&root, ".checksums")
+        .expect("checksums")
+        .parent()
+        .expect("gen dir")
+        .to_path_buf();
+    let v_path = gen_dir.join("v");
+    std::fs::remove_file(&v_path).expect("delete v");
+    drop(engine);
+    drop(state);
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    let spliced =
+        std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar")).expect("read");
+    let repaired_v = std::fs::read(&v_path).expect("read repaired v");
+    drop(engine);
+    drop(state);
+    // Consume the WAL replay of the repair record (see the crash-B
+    // twin in `repair_crash_states_recover_583`).
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    drop(engine);
+    drop(state);
+    // Crash-B state WITHOUT the marker.
+    std::fs::write(&v_path, &repaired_v).expect("restore filled v");
+    std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+        .expect("restore spliced checksums");
+    std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    assert!(
+        manifest.exists(),
+        "without the intent marker the diverged manifest must stay"
+    );
+    let mid = esuyo_tsdb::verify_data_dir(&root).expect("verify still wedged");
+    assert!(
+        mid.iter().any(|(_, r)| !r.is_clean()),
+        "tree must still flag the stale manifest: {mid:?}"
+    );
+    // Marker present (the crashed REPAIR's durable intent): heal on
+    // the SAME engine — reopening would replay the repair record
+    // and checkpoint-certify a fresh agreeing manifest over the
+    // stale one, masking the heal this case isolates.
+    let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+    std::fs::write(
+        gen_dir.join(".repair-intent"),
+        b"repair-intent v1 fills=1\n",
+    )
+    .expect("write intent marker");
+    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    assert!(
+        !manifest.exists(),
+        "marker-licensed heal must retire manifest"
+    );
+    let after = esuyo_tsdb::verify_data_dir(&root).expect("verify marker heal");
+    assert!(
+        after.iter().all(|(_, r)| r.is_clean()),
+        "healed tree must verify clean: {after:?}"
+    );
+    // Reopen: the live handle still carries the partition skipped at
+    // open (before the heal); a fresh open reads the healed tree.
+    drop(engine);
+    drop(state);
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+    drop(engine);
+    drop(state);
+}
+
+/// #583 (advisor SUSPECTED, confirmed): filling a lost variable
+/// pair must write coeff bytes into the blob and `rows + 1`
+/// cumulative offsets — the old fill repeated coeff bytes as
+/// pseudo-offsets, one row short, serving garbage.
+#[test]
+fn repair_fills_var_blob_pair_583() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"n.d\" NUMERIC DEFAULT 1.5, \
+             v LONG DEFAULT 7) CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 12.34, 100), \
+             ('2026-12-11 10:00:01', 'S1', 56.78, 200)",
+        )
+        .expect("insert");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal");
+    let offsets_path = find_file(&root, "n%2Ed").expect("var offsets file");
+    let blob_path = find_file(&root, "n%2Ed~var").expect("var blob file");
+    assert_eq!(
+        std::fs::metadata(&blob_path).expect("blob meta").len(),
+        32,
+        "precondition: two coeff values in the blob (bare NUMERIC is F16)"
+    );
+    std::fs::remove_file(&offsets_path).expect("delete offsets");
+    std::fs::remove_file(&blob_path).expect("delete blob");
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen after external delete");
+    engine
+        .execute("ALTER TABLE t REPAIR PARTITIONS")
+        .expect("repair var pair");
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen after var repair");
+    let rows = text_rows(&engine, "SELECT \"n.d\", v FROM t ORDER BY ts");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1.5".to_string()), Some("100".to_string())],
+            vec![Some("1.5".to_string()), Some("200".to_string())],
+        ],
+        "filled var pair must serve the default; untouched v keeps its values"
+    );
+    assert_eq!(
+        std::fs::metadata(&offsets_path)
+            .expect("offsets meta")
+            .len(),
+        24,
+        "offsets must hold rows+1 entries"
+    );
+    assert_eq!(
+        std::fs::metadata(&blob_path).expect("blob meta").len(),
+        32,
+        "blob must hold one coeff per row"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify var fill");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "var fill must verify clean: {reports:?}"
+    );
+}

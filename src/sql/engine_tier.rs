@@ -586,7 +586,7 @@ impl Engine {
             for (column, status) in &report.columns {
                 rows.push(vec![
                     Value::Text(partition.clone()),
-                    Value::Text(column.clone()),
+                    Value::Text(column.as_str().to_string()),
                     Value::Text(status.label().to_string()),
                 ]);
             }

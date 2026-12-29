@@ -295,7 +295,7 @@ struct CapturedColumn {
     file: PathBuf,
     /// Live-generation file name (for the sidecar cache; `.cz`
     /// containers are excluded there, mirroring the old writer).
-    sidecar_name: Option<String>,
+    sidecar_name: Option<crate::types::FileStem>,
     identity: Option<FileIdentity>,
 }
 
@@ -349,7 +349,11 @@ type IdentityKey = (
 );
 
 /// Per-column identity compared by the re-verification.
-type ColumnKey = (String, ManifestColumnKind, Option<FileIdentity>);
+type ColumnKey = (
+    crate::types::FileStem,
+    ManifestColumnKind,
+    Option<FileIdentity>,
+);
 
 impl Captured {
     fn identity_key(&self) -> IdentityKey {
@@ -443,43 +447,49 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
     let compressed = layout.codec_crc != 0;
     let mut columns = Vec::new();
     for def in schema {
+        let stem = crate::types::column_file_name(&def.name);
         if def.is_var_blob_storage() {
-            let off_path = storage.join(&def.name);
+            let off_path = storage.join(&stem);
             columns.push(CapturedColumn {
                 identity: file_identity(&off_path),
                 col: ManifestColumn {
-                    name: def.name.clone(),
+                    name: stem.clone(),
                     kind: ManifestColumnKind::VarOffset,
                     len: fs::metadata(&off_path).map(|m| m.len()).unwrap_or(0),
                     crc: 0,
                 },
                 file: off_path,
-                sidecar_name: Some(def.name.clone()),
+                sidecar_name: Some(stem.clone()),
             });
-            let blob_name = crate::types::var_blob_file_name(&def.name);
+            let blob_name = crate::types::var_blob_file_name(&stem);
             let blob_path = storage.join(&blob_name);
             columns.push(CapturedColumn {
                 identity: file_identity(&blob_path),
                 col: ManifestColumn {
-                    name: blob_name.clone(),
+                    name: crate::types::FileStem::from_encoded(&blob_name),
                     kind: ManifestColumnKind::VarBlob,
                     len: fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0),
                     crc: 0,
                 },
                 file: blob_path,
-                sidecar_name: Some(blob_name),
+                sidecar_name: Some(crate::types::FileStem::from_encoded(&blob_name)),
             });
         } else {
-            let cz_path = storage.join(crate::compress::cz_file_name(&def.name));
-            let (file, sidecar_name) = if compressed && cz_path.is_file() {
-                (cz_path, None)
+            let cz_name = crate::compress::cz_file_name(&stem);
+            let cz_path = storage.join(&cz_name);
+            let (file, col_name, sidecar_name) = if compressed && cz_path.is_file() {
+                (
+                    cz_path,
+                    crate::types::FileStem::from_encoded(&cz_name),
+                    None,
+                )
             } else {
-                (storage.join(&def.name), Some(def.name.clone()))
+                (storage.join(&stem), stem.clone(), Some(stem.clone()))
             };
             columns.push(CapturedColumn {
                 identity: file_identity(&file),
                 col: ManifestColumn {
-                    name: def.name.clone(),
+                    name: col_name,
                     kind: ManifestColumnKind::Fixed,
                     len: fs::metadata(&file).map(|m| m.len()).unwrap_or(0),
                     crc: 0,
@@ -671,7 +681,10 @@ fn run_sidecar_pause_hook(storage: &Path) {
 /// Returns the sidecar path (`None` when the storage generation was
 /// superseded mid-write — the publisher owns the new generation's
 /// sidecar). A no-change sidecar is left untouched.
-fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Option<PathBuf>> {
+fn ensure_sidecar(
+    storage: &Path,
+    entries: &[(crate::types::FileStem, u64, u32)],
+) -> Result<Option<PathBuf>> {
     let mut content = String::from(CHECKSUMS_HEADER);
     content.push('\n');
     for (name, len, crc) in entries {
@@ -888,7 +901,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
                 };
             }
         };
-        let sidecar: std::collections::HashMap<String, (u64, u32)> = match fs::read(
+        let sidecar: std::collections::HashMap<crate::types::FileStem, (u64, u32)> = match fs::read(
             cap.storage.join(CHECKSUMS_FILE),
         ) {
             Ok(bytes) => match parse_checksums(&bytes) {
@@ -976,7 +989,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
     }
 
     // ---- Phase 2 (off-lock): per-column CRCs with prefix verify.
-    let prev_cols: std::collections::HashMap<String, (u64, u32)> = prev
+    let prev_cols: std::collections::HashMap<crate::types::FileStem, (u64, u32)> = prev
         .map(|p| {
             p.columns
                 .iter()
@@ -985,7 +998,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
         })
         .unwrap_or_default();
     let mut manifest_columns: Vec<ManifestColumn> = Vec::new();
-    let mut sidecar_entries: Vec<(String, u64, u32)> = Vec::new();
+    let mut sidecar_entries: Vec<(crate::types::FileStem, u64, u32)> = Vec::new();
     for col in cap.columns.iter_mut() {
         let name = col.col.name.clone();
         let recorded_manifest = prev_cols.get(&name).copied();
@@ -1660,21 +1673,22 @@ fn verify_partition_once(
             && p.schema_crc == cap.schema_crc
             && p.layout == cap.layout
     });
-    let prev_cols: std::collections::HashMap<String, (u64, u32)> = if manifest_applies {
-        prev_manifest
-            .as_ref()
-            .map(|p| {
-                p.columns
-                    .iter()
-                    .map(|c| (c.name.clone(), (c.len, c.crc)))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
+    let prev_cols: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
+        if manifest_applies {
+            prev_manifest
+                .as_ref()
+                .map(|p| {
+                    p.columns
+                        .iter()
+                        .map(|c| (c.name.clone(), (c.len, c.crc)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
     let sidecar_path = cap.storage.join(CHECKSUMS_FILE);
-    let sidecar_recorded: std::collections::HashMap<String, (u64, u32)> =
+    let sidecar_recorded: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
         match fs::read(&sidecar_path) {
             Ok(bytes) => parse_checksums(&bytes)
                 .map(|entries| {
@@ -1873,7 +1887,8 @@ mod tests {
     /// publisher owns the new generation's sidecar.
     #[test]
     fn ensure_sidecar_skips_storage_superseded_mid_write() {
-        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let entries: Vec<(crate::types::FileStem, u64, u32)> =
+            vec![(crate::types::column_file_name("px"), 8, 0x1234_5678)];
 
         // Case 1: storage removed between staging write and rename.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1942,7 +1957,8 @@ mod tests {
     /// publishes).
     #[test]
     fn ensure_sidecar_rename_io_error_propagates_on_live_storage() {
-        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let entries: Vec<(crate::types::FileStem, u64, u32)> =
+            vec![(crate::types::column_file_name("px"), 8, 0x1234_5678)];
         for case in 0..3 {
             let dir = tempfile::tempdir().expect("tempdir");
             let storage = dir.path().join("gen-000001");
@@ -1976,7 +1992,8 @@ mod tests {
     #[test]
     fn ensure_sidecar_create_io_error_propagates_on_live_storage() {
         use std::os::unix::fs::PermissionsExt as _;
-        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let entries: Vec<(crate::types::FileStem, u64, u32)> =
+            vec![(crate::types::column_file_name("px"), 8, 0x1234_5678)];
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = dir.path().join("gen-000001");
         fs::create_dir_all(&storage).expect("storage dir");
@@ -2022,7 +2039,10 @@ mod tests {
         );
         write_partition_checksums(&storage, &[]).expect("integrity sidecar");
         set_sidecar_pause_hook(storage.clone(), observe(&seen, storage.clone()));
-        let _ = ensure_sidecar(&storage, &[("px".to_string(), 8, 0x1234_5678)]);
+        let _ = ensure_sidecar(
+            &storage,
+            &[(crate::types::column_file_name("px"), 8, 0x1234_5678)],
+        );
         let names = seen.lock().expect("lock").clone();
         eprintln!("both_checksums_writers_use_distinct_staging_names: N=2 names={names:?}");
         assert_eq!(

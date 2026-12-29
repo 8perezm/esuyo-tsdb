@@ -938,10 +938,22 @@ impl TableHandle {
                 // CREATE resolution retries them; they never fail here.
                 let mut configs_ok = true;
                 for path in [
-                    root.join(format!("{}.cluster", self.name)),
-                    root.join(format!("{}.cluster.tmp", self.name)),
-                    root.join(format!("{}.primarykey", self.name)),
-                    root.join(format!("{}.primarykey.tmp", self.name)),
+                    root.join(format!(
+                        "{}.cluster",
+                        crate::types::column_file_name(&self.name)
+                    )),
+                    root.join(format!(
+                        "{}.cluster.tmp",
+                        crate::types::column_file_name(&self.name)
+                    )),
+                    root.join(format!(
+                        "{}.primarykey",
+                        crate::types::column_file_name(&self.name)
+                    )),
+                    root.join(format!(
+                        "{}.primarykey.tmp",
+                        crate::types::column_file_name(&self.name)
+                    )),
                 ] {
                     match std::fs::remove_file(&path) {
                         Ok(()) => {}
