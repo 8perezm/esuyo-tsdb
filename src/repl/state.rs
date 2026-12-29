@@ -1050,7 +1050,22 @@ impl ReplState {
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
-        let tmp = self.root.join(".repl_state.tmp");
+        // #561: a unique tmp name per persist. Two `ReplState`
+        // instances on one root can persist concurrently — a
+        // dropped predecessor's detached checkpoint/bg threads
+        // hold `Arc<ReplState>` and finish their persist while the
+        // successor's `set_role` runs (in-process reopen). The old
+        // shared `.repl_state.tmp` let the first rename consume
+        // the other's tmp file (`rename` → ENOENT at the second
+        // persist) and could interleave the two writes. The
+        // pid+counter suffix keeps every persist's rename source
+        // private; the rename onto `.repl_state` stays atomic.
+        static PERSIST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = self.root.join(format!(
+            ".repl_state.tmp.{}.{}",
+            std::process::id(),
+            PERSIST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let mut epochs = String::new();
         for (name, (seq, id)) in &g.name_epoch {
             epochs.push_str(&format!(
@@ -1097,7 +1112,10 @@ impl ReplState {
             lineage_line,
             epochs
         );
-        {
+        // #561: the tmp name is unique to this persist (above), so
+        // a failed write/sync must remove it here instead of
+        // leaving it for the next persist to overwrite.
+        let written: Result<()> = (|| {
             let mut opts = OpenOptions::new();
             opts.create(true).write(true).truncate(true);
             #[cfg(unix)]
@@ -1121,6 +1139,11 @@ impl ReplState {
             );
             f.write_all(with_trailer.as_bytes())?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         fs::rename(&tmp, self.state_path())?;
         // F-04: journal the rename before reporting the marker
@@ -3808,5 +3831,55 @@ mod tests {
         state3
             .wait_pipeline_turn(5)
             .expect("turn granted when predecessor applied");
+    }
+
+    /// #561: two `ReplState` instances on one root persist
+    /// concurrently all the time in-process — a dropped
+    /// predecessor's detached checkpoint/bg threads hold their
+    /// `Arc<ReplState>` and finish a persist while the successor's
+    /// `set_role` runs (the `checkpoint_manifest_397` r4 ENOENT at
+    /// `rename(".repl_state.tmp")`). Every persist from either
+    /// instance must succeed: the tmp name is private per persist,
+    /// so no rename can consume another persist's tmp file.
+    /// Pre-fix this fails with `Io(NotFound)` from the rename
+    /// (measured 5/12 whole-file runs on dev-02, disk TMPDIR).
+    #[test]
+    fn concurrent_persists_two_states_one_root_never_enoent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
+        let b = ReplState::new(root.clone(), ReplConfig::default()).expect("state b");
+        const PER_THREAD: usize = 300;
+        let mut handles = Vec::new();
+        for state in [&a, &a, &b, &b] {
+            let state = std::sync::Arc::clone(state);
+            handles.push(std::thread::spawn(move || {
+                let mut errors = Vec::new();
+                for _ in 0..PER_THREAD {
+                    if let Err(e) = state.persist_state() {
+                        errors.push(format!("{e:?}"));
+                    }
+                }
+                errors
+            }));
+        }
+        let mut total_errors = 0usize;
+        for h in handles {
+            let errors = h.join().expect("persist thread panicked");
+            total_errors += errors.len();
+            assert!(
+                errors.is_empty(),
+                "concurrent persists on one root must not fail (#561): {} of \
+                 {PER_THREAD} failed, first: {:?}",
+                errors.len(),
+                errors.first()
+            );
+        }
+        eprintln!(
+            "concurrent_persists_two_states_one_root cases examined: \
+             N={} persists (2 states x 2 threads x {PER_THREAD}), errors=0",
+            4 * PER_THREAD
+        );
+        assert_eq!(total_errors, 0);
     }
 }
