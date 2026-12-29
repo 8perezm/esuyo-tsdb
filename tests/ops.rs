@@ -101,6 +101,14 @@ fn wait_listening_port(log: &Path, needle: &str, timeout: Duration) -> u16 {
     loop {
         let text = fs::read_to_string(log).unwrap_or_default();
         if let Some(port) = port_after(&text, needle) {
+            // Port 0 is the *requested* port, never a bound one: a
+            // child logging it has echoed its configuration instead
+            // of its listener (#529), and accepting it would let the
+            // caller "test" a port nothing is listening on.
+            assert!(
+                port != 0,
+                "child logged port 0 after {needle:?}; log={text}"
+            );
             return port;
         }
         assert!(
@@ -109,6 +117,29 @@ fn wait_listening_port(log: &Path, needle: &str, timeout: Duration) -> u16 {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// #529: the helper must reject a logged port 0 (the requested,
+/// unbound port) instead of returning it, and must still return a
+/// real bound port.
+#[test]
+fn wait_listening_port_rejects_zero_and_returns_bound_port() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("child.log");
+
+    fs::write(&log, "esuyo-server listening on 127.0.0.1:0 (user esuyo)\n").unwrap();
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_listening_port(&log, "listening on 127.0.0.1:", Duration::from_secs(5))
+    }));
+    assert!(rejected.is_err(), "a logged port 0 must be rejected");
+
+    fs::write(
+        &log,
+        "esuyo-server listening on 127.0.0.1:36129 (user esuyo)\n",
+    )
+    .unwrap();
+    let port = wait_listening_port(&log, "listening on 127.0.0.1:", Duration::from_secs(5));
+    assert_eq!(port, 36129);
 }
 
 fn wait_http(port: u16, path: &str, timeout: Duration) -> (u16, String) {

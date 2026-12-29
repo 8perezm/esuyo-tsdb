@@ -32,15 +32,20 @@ impl ServerHandle {
 
 /// Start the server on `config.listen` (port 0 picks a free port) and
 /// return a handle. The accept loop runs on a spawned task.
-pub async fn start(engine: Arc<Engine>, config: PgConfig) -> std::io::Result<ServerHandle> {
+pub async fn start(engine: Arc<Engine>, mut config: PgConfig) -> std::io::Result<ServerHandle> {
+    // Bind before building the inner state so every report of the
+    // listen address — the startup ParameterStatus, `SHOW port` and
+    // `SHOW ALL` — names the *bound* port: with port 0 the kernel
+    // assigns it, and echoing the configured 0 was #529.
+    let listener = TcpListener::bind(config.listen).await?;
+    let addr = listener.local_addr()?;
+    config.listen = addr;
     let inner = ServerInner::new(engine, config)?;
     let in_recovery = inner
         .replication_state()
         .map(|s| matches!(s.role(), crate::repl::Role::Replica))
         .unwrap_or(false);
     crate::sql::pg_funcs::mark_started(in_recovery);
-    let listener = TcpListener::bind(inner.config.listen).await?;
-    let addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let semaphore = Arc::new(Semaphore::new(inner.config.max_connections.max(1)));
     let task = tokio::spawn(async move {
