@@ -72,7 +72,7 @@ impl AckMode {
 /// (Phases 5a/5b leader/replica over the ordered WAL log) or Raft
 /// (Phase 6, Openraft consensus). The modes are never mixed on one
 /// data dir: startup refuses a dir persisted in the other mode with
-/// data in it (see <https://esuyo.com/tsdb/docs/run/automatic-failover/>).
+/// data in it (see <https://tsdb.esuyo.com/docs/run/automatic-failover/>).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReplMode {
     #[default]
@@ -112,16 +112,49 @@ pub struct RaftStatusInfo {
     pub read_mode: String,
 }
 
+/// Default WAL retention budget (#591): with the default 64 MiB
+/// segment this keeps roughly the four newest sealed segments.
+/// Retention never deletes a record below the floors in
+/// `retention_floor_cap` (persisted applied/synced/seal watermarks,
+/// open transactions, pending seal publishes, the damaged-skip
+/// fence), and the on-disk purge is crash-ordered (fsynced BASE
+/// header before any unlink), so bounding by default cannot lose
+/// a record recovery still needs. Operators who need the full log
+/// (e.g. long PITR archive gaps served from the live WAL dir, or a
+/// manual follower that must catch up purely from the stream for
+/// weeks) set `--wal-retain-bytes 0` explicitly; a follower that
+/// falls behind the retained head resyncs from a snapshot instead.
+pub const DEFAULT_WAL_RETAIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Minimum interval between whole-tree data syncs performed by
+/// the retention sweep to unfreeze its floor (#591): the sync
+/// verifies and fsyncs the entire tree on the writer thread, so
+/// it runs at most once per interval regardless of sweep cadence.
+/// 10 s bounds the WAL overshoot past the retention budget to
+/// roughly ten seconds of writes while keeping steady-state
+/// insert cost flat (the detached checkpoint worker certifies
+/// off-thread in between).
+const RETENTION_SYNC_INTERVAL_MS: u64 = 10_000;
+
 #[derive(Debug, Clone)]
 pub struct ReplConfig {
     /// Manual vs Raft discipline for this node (default Manual).
     pub mode: ReplMode,
     pub wal_sync: WalSync,
     pub wal_segment_bytes: u64,
-    /// Retain at most this many bytes of sealed WAL segments (0 = unlimited).
+    /// Retain at most this many bytes of sealed WAL segments
+    /// (0 = unlimited, explicit opt-out only; default
+    /// [`DEFAULT_WAL_RETAIN_BYTES`], #591).
     pub wal_retain_bytes: u64,
     /// Retain at least this many sealed segments (0 = no minimum).
     pub wal_retain_segments: usize,
+    /// Continuous WAL archive directory (`--archive-wal`, #591):
+    /// while set, retention never purges a sealed segment whose
+    /// archived copy is not yet complete in this directory (file
+    /// length equals the segment's valid length), so PITR can
+    /// never lose a segment to the purge before the archiver
+    /// copied it. `None` disables archiving and the floor.
+    pub wal_archive_dir: Option<PathBuf>,
     pub ack_mode: AckMode,
     pub ack_timeout_ms: u64,
     pub node_id: String,
@@ -141,8 +174,9 @@ impl Default for ReplConfig {
             mode: ReplMode::Manual,
             wal_sync: WalSync::Batch,
             wal_segment_bytes: 64 * 1024 * 1024,
-            wal_retain_bytes: 0,
+            wal_retain_bytes: DEFAULT_WAL_RETAIN_BYTES,
             wal_retain_segments: 0,
+            wal_archive_dir: None,
             ack_mode: AckMode::Local,
             ack_timeout_ms: 5_000,
             node_id: default_node_id(),
@@ -220,6 +254,16 @@ struct Inner {
     /// is the engine's `.damaged-skip-fence` marker, re-applied at
     /// boot (see `sql::Engine::init_replication_inner`).
     damaged_skip_floor: u64,
+    /// Set by the engine at init for in-memory engines (#591):
+    /// their WAL is the ONLY store (every restart replays from
+    /// seq 1 via `force_set_applied_persisted(0)`), so the
+    /// automatic retention sweep and the manual-mode retention
+    /// cap must never purge anything — a purged `CreateTable`
+    /// segment would silently vanish on restart. In memory only;
+    /// re-set by every mem-engine init. Raft mode ignores it (its
+    /// purge is snapshot-driven and snapshot install resets the
+    /// WAL wholesale).
+    mem_replay_from_first: bool,
     /// Every record up to here is known to be on disk (see
     /// [`ReplState::mark_synced`]). Unlike the persisted
     /// `applied_seq`, an open transaction does not hold it back.
@@ -484,6 +528,16 @@ pub struct ReplState {
     /// Last wall-clock ms a retention sweep ran (throttle for
     /// `maybe_apply_retention` on the leader write path).
     last_retention_ms: std::sync::atomic::AtomicU64,
+    /// Last wall-clock ms a retention sweep synced the data tree
+    /// to unfreeze its floor (#591 throttle): that sync verifies
+    /// and fsyncs the whole tree on the writer thread, so at most
+    /// one runs per `RETENTION_SYNC_INTERVAL_MS` no matter how
+    /// often the 1/s sweep finds the sync floor binding. Between
+    /// syncs the sweep still deletes everything below the last
+    /// certified floor (the detached checkpoint worker keeps
+    /// advancing it off-thread), so the WAL overshoots its budget
+    /// by at most roughly one interval of writes.
+    last_retention_sync_ms: std::sync::atomic::AtomicU64,
     /// Extra filesystem roots a checkpoint must fsync before it may
     /// certify `synced_seq` (#392 S5): tier roots outside the engine
     /// root. Column files for tier-resident partitions live under
@@ -634,6 +688,7 @@ impl ReplState {
             last_write_seq: 0,
             blocked_before_seq: 0,
             damaged_skip_floor: 0,
+            mem_replay_from_first: false,
             synced_seq: 0,
             replay_floor: 0,
             seal_synced_seq: 0,
@@ -686,6 +741,7 @@ impl ReplState {
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
             last_retention_ms: std::sync::atomic::AtomicU64::new(0),
+            last_retention_sync_ms: std::sync::atomic::AtomicU64::new(0),
             sync_roots: RwLock::new(Vec::new()),
             tier_registry: RwLock::new(None),
         });
@@ -1403,7 +1459,11 @@ impl ReplState {
     /// restart must still replay), the open-transaction blocked
     /// seq, and the lowest pending seal publish seq. Retention,
     /// manual `compact` and the Raft purge all clamp through
-    /// here so no deletion path can outrun the data sync.
+    /// here so no deletion path can outrun the data sync. Two
+    /// #591 floors join them: the in-memory-engine pin (cap 1 —
+    /// the WAL is that engine's only store) and, while continuous
+    /// archiving is configured, the first sealed segment not yet
+    /// completely archived (PITR must never gap).
     pub fn retention_floor_cap(&self) -> u64 {
         // #397 Step 2a remainder (§5.2 step 6): the data-sync and
         // seal-sync components also accept the startup-derived
@@ -1440,7 +1500,49 @@ impl ReplState {
         if let Some(p) = self.lowest_pending_seal_seq() {
             cap = cap.min(p);
         }
+        // #591: an in-memory engine's WAL is its only store and
+        // every restart replays from seq 1, so manual-mode
+        // retention must never purge (cap pinned at 1). Raft mode
+        // ignores the pin: its purge is snapshot-driven and a
+        // snapshot install resets the WAL wholesale.
+        if self.lock_inner().mem_replay_from_first && !self.is_raft_mode() {
+            cap = cap.min(1);
+        }
+        // #591: while continuous WAL archiving is configured, never
+        // purge at or past the first sealed segment whose archived
+        // copy is not yet complete — PITR replays from the archive
+        // (`base_seq+1..=until`), and a segment purged before the
+        // archiver copied it would leave a gap the restore can only
+        // refuse. "Complete" is the archiver's own predicate: the
+        // archived file's length equals the segment's valid length
+        // (`segment_infos` file_len). The active segment counts
+        // too (its archive copy lags its growth); it is never
+        // unlinked regardless, and capping at its first seq still
+        // frees every archived sealed segment before it. Every
+        // deletion path that clamps through here (retention sweep,
+        // admin compact, Raft purge) inherits the floor.
+        if let Some(archive_dir) = &self.config.wal_archive_dir {
+            if let Some(wal) = self.wal() {
+                for (first, _last, len) in wal.segment_infos() {
+                    let archived = std::fs::metadata(archive_dir.join(format!("{first:020}.seg")))
+                        .ok()
+                        .map(|m| m.len());
+                    if archived != Some(len) {
+                        cap = cap.min(first);
+                    }
+                }
+            }
+        }
         cap
+    }
+
+    /// Mark this state as backing an in-memory engine (#591): its
+    /// WAL is the only store and restarts replay from seq 1, so
+    /// manual-mode retention must never purge (see
+    /// `retention_floor_cap` and `apply_retention`). Called by the
+    /// engine's mem-engine init branch.
+    pub(crate) fn note_mem_replay_from_first(&self) {
+        self.lock_inner().mem_replay_from_first = true;
     }
 
     /// Sync the data tree and certify records up to `upto` as
@@ -3030,6 +3132,16 @@ impl ReplState {
             Some(w) => w,
             None => return Ok(()),
         };
+        // #591: an in-memory engine's WAL is its only store and
+        // restarts replay from seq 1 — purging here would silently
+        // drop early records (up to whole tables) across a restart.
+        // Skip the sweep entirely (also avoids a whole-tree sync
+        // attempt per sweep); `retention_floor_cap` pins the same
+        // floor for the admin-compact path. Raft mode ignores the
+        // pin (snapshot-driven purge, wholesale WAL reset).
+        if self.lock_inner().mem_replay_from_first && !self.is_raft_mode() {
+            return Ok(());
+        }
         let retain_bytes = self.config.wal_retain_bytes;
         // #213: the startup tx scan resumes at *persisted*
         // `applied_seq + 1`, but the persisted value advances only
@@ -3100,24 +3212,67 @@ impl ReplState {
         Ok(())
     }
 
+    /// Claim the next retention data-sync slot (#591): at most one
+    /// whole-tree sync per `RETENTION_SYNC_INTERVAL_MS`, whoever
+    /// asks. The 1/s write-path sweep otherwise re-verifies and
+    /// fsyncs the entire data tree every second while over budget
+    /// (the applied seq races the synced floor between sweeps),
+    /// stalling writers — measured 7x insert slowdown in the #591
+    /// harness steady state over the default budget. Between
+    /// claimed syncs the sweep still deletes below the last
+    /// certified floor, and the detached checkpoint worker keeps
+    /// certifying off-thread, so progress continues at a bounded
+    /// overshoot of roughly one interval of writes past the
+    /// budget. A failed sync still consumes the slot (retry next
+    /// interval), matching the checkpoint worker's drop-and-retry.
+    fn claim_retention_sync(&self) -> bool {
+        let now = now_ms() as u64;
+        loop {
+            let last = self
+                .last_retention_sync_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) < RETENTION_SYNC_INTERVAL_MS {
+                return false;
+            }
+            if self
+                .last_retention_sync_ms
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
     /// Delete WAL strictly below `before`, clamped to
     /// `retention_floor_cap` (issue #234). When the persisted
     /// data-sync (or seal-sync) floor is what binds below
     /// `before`, sync the data tree first and re-read the cap, so
-    /// retention stays bounded by roughly one sweep interval of
-    /// writes past the budget instead of stalling at the last
-    /// periodic checkpoint. A failed sync keeps the old clamp —
-    /// deletion then makes partial (or no) progress this sweep
-    /// and the next sweep retries. When an open transaction or a
-    /// pending seal publish binds strictly below the sync floor,
-    /// no sync is attempted (it could not raise the cap).
+    /// retention stays bounded past the budget instead of
+    /// stalling at the last periodic checkpoint — but at most one
+    /// such sync per `RETENTION_SYNC_INTERVAL_MS` (#591: the sync
+    /// runs on the writer thread). A failed or throttled sync
+    /// keeps the old clamp — deletion then makes partial (or no)
+    /// progress this sweep and a later sweep retries. When an
+    /// open transaction or a pending seal publish binds strictly
+    /// below the sync floor, no sync is attempted (it could not
+    /// raise the cap).
     fn retention_compact(&self, wal: &Wal, before: u64) -> Result<()> {
         let mut cap = self.retention_floor_cap();
         let sync_floor = self
             .persisted_synced_seq()
             .saturating_add(1)
             .min(self.persisted_seal_synced_seq().saturating_add(1));
-        if before > cap && sync_floor <= cap && self.sync_data_for_retention() {
+        if before > cap
+            && sync_floor <= cap
+            && self.claim_retention_sync()
+            && self.sync_data_for_retention()
+        {
             cap = self.retention_floor_cap();
         }
         wal.compact_before(before.min(cap))

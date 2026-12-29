@@ -4,10 +4,9 @@ import starlight from '@astrojs/starlight';
 import codeTheme from './src/styles/code-theme.mjs';
 import { GITHUB_URL } from './src/site.mjs';
 
-// The product page is served at /tsdb and the documentation at /tsdb/docs.
+// The product page is served at / and the documentation at /docs.
 export default defineConfig({
-  site: 'https://esuyo.com',
-  base: '/tsdb',
+  site: 'https://tsdb.esuyo.com',
   trailingSlash: 'always',
   integrations: [
     starlight({

@@ -49,7 +49,7 @@ psql -h 127.0.0.1 -U esuyo -d esuyo \
 ```
 
 Drivers use `COPY ... FROM STDIN` through their own copy functions. See the
-[client guides](/tsdb/docs/connect/).
+[client guides](/docs/connect/).
 
 ## Options
 
@@ -78,7 +78,7 @@ Constraints apply too: a `NOT NULL`, `CHECK` or unique violation rejects the
 whole load.
 
 <Aside type="tip">
-- Load tables that have a [primary key](/tsdb/docs/model/keys-and-constraints/) with
+- Load tables that have a [primary key](/docs/model/keys-and-constraints/) with
   `INSERT ... ON CONFLICT`.
 - Keep CSV data in its own file and load it with `\copy`.
 - Add a unique index if the same file could be loaded twice.
@@ -141,8 +141,8 @@ COPY stock TO 'stock.csv' WITH (FORMAT csv, HEADER, OVERWRITE);
 ```
 
 Run a server-side `COPY ... FROM` outside a
-[transaction](/tsdb/docs/write/transactions/) block. For files larger than 1 GiB,
+[transaction](/docs/write/transactions/) block. For files larger than 1 GiB,
 raise `--copy-file-max-bytes`.
 
 Everyone who can use `COPY` shares this folder. Use it for files that all your
-[users](/tsdb/docs/run/users-and-privileges/) may read and replace.
+[users](/docs/run/users-and-privileges/) may read and replace.

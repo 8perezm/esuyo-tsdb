@@ -387,7 +387,8 @@ pub(crate) fn tx_staging_txid(name: &str) -> Option<u64> {
     let rest = name
         .strip_prefix(".seg-")
         .or_else(|| name.strip_prefix(".copy-tmp-"))
-        .or_else(|| name.strip_prefix(".alter-tmp-"))?;
+        .or_else(|| name.strip_prefix(".alter-tmp-"))
+        .or_else(|| name.strip_prefix(".varmerge-"))?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         return None;
@@ -395,7 +396,7 @@ pub(crate) fn tx_staging_txid(name: &str) -> Option<u64> {
     // Segment names continue with `--`; copy-tmp/alter-tmp names end
     // at the txid. Anything else is not ours.
     let tail = &rest[digits.len()..];
-    if name.starts_with(".seg-") && !tail.starts_with("--") {
+    if (name.starts_with(".seg-") || name.starts_with(".varmerge-")) && !tail.starts_with("--") {
         return None;
     }
     if (name.starts_with(".copy-tmp-") || name.starts_with(".alter-tmp-")) && !tail.is_empty() {
@@ -1058,10 +1059,11 @@ pub(crate) fn delete_tx_staging_in_partition(partition_root: &Path, txid: u64) {
         return;
     };
     let seg_prefix = format!(".seg-{txid}--");
+    let varmerge_prefix = format!(".varmerge-{txid}--");
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(&seg_prefix) {
+        if name.starts_with(&seg_prefix) || name.starts_with(&varmerge_prefix) {
             let _ = fs::remove_file(entry.path());
         }
     }

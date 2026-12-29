@@ -1739,7 +1739,7 @@ pub(crate) fn apply_extra(
     now_ns: i64,
 ) -> Result<Option<Value>> {
     // Report-style PostgreSQL functions live in their own module so the
-    // shared dispatchers stay small (see <https://esuyo.com/tsdb/docs/reference/functions/>).
+    // shared dispatchers stay small (see <https://tsdb.esuyo.com/docs/reference/functions/>).
     match name {
         "to_hex" => return super::report_funcs::to_hex(args).map(Some),
         "md5" => return super::report_funcs::md5(args, dict).map(Some),

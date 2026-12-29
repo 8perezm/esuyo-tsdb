@@ -64,3 +64,15 @@ creates the tables it uses.
 
   <Code code={program} lang="python" title="quickstart.py" />
   ```
+
+## Build and publish
+
+`npm ci`, then `npm run dev` shows the site while you write. `npm run build` and
+`npm run check` test the finished pages: titles, descriptions, links and anchors.
+
+`docs/Dockerfile` builds the site and serves it with nginx on port 8080:
+
+```sh
+docker build -t esuyo-tsdb-site docs
+docker run -d --restart unless-stopped -p 8080:8080 esuyo-tsdb-site
+```
