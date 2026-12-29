@@ -202,7 +202,8 @@ fn parse_set(rest: &str) -> Vec<(String, String)> {
             break;
         }
     }
-    let (name, after_name) = next_token(s);
+    // Quoted names tokenize by their contents (#559), then fold.
+    let (name, after_name) = crate::sql::session_guc::guc_name_token(s);
     if name.is_empty() {
         return Vec::new();
     }
@@ -426,7 +427,7 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
                     break;
                 }
             }
-            let (name, after_name) = next_token(r);
+            let (name, after_name) = crate::sql::session_guc::guc_name_token(r);
             if name.eq_ignore_ascii_case("TIME") {
                 let (w2, _) = next_token(after_name);
                 if w2.eq_ignore_ascii_case("ZONE") {
@@ -445,7 +446,7 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
             }
         }
         "SHOW" => {
-            let (name, _) = next_token(rest);
+            let (name, _) = crate::sql::session_guc::guc_name_token(rest);
             // H3: `SHOW TIERS` is an engine-level tiering statement,
             // not an unknown GUC.
             if name.eq_ignore_ascii_case("TIERS") {

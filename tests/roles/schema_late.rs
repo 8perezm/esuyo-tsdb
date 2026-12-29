@@ -767,10 +767,18 @@ fn is_superuser_guc_tracks_current_user_and_freezes_on_alter() {
     );
     e.execute("ALTER ROLE su1 SUPERUSER").unwrap();
     // The GUC cannot be assigned: SET, RESET and set_config all fail.
+    // #559: quoted and mixed-case spellings of start-only names
+    // (embedded path) refuse the same way.
     for sql in [
         "SET is_superuser = off",
         "RESET is_superuser",
         "SELECT set_config('is_superuser', 'off', false)",
+        "SET \"port\" = '9999'",
+        "SET \"PORT\" = '9999'",
+        "RESET \"port\"",
+        "RESET \"MAX_INDEX_KEYS\"",
+        "SET \"max_index_keys\" = '9'",
+        "SELECT set_config('PORT', '9999', false)",
     ] {
         let err = e.execute(sql).unwrap_err();
         assert!(

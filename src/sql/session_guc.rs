@@ -527,6 +527,47 @@ pub(crate) fn immutable_setting_message(name: &str) -> Option<String> {
     }
 }
 
+/// Tokenize a GUC name at the head of `s`: a double-quoted SQL
+/// identifier (contents returned with `""` unescaped to `"`, and
+/// the remainder after the closing quote) or an unquoted run of
+/// identifier characters (alphanumerics, `_`, `.` for custom
+/// classes). This is the one name tokenizer for SET-family paths
+/// whose input is SQL text (#559): without it a quoted name
+/// tokenizes as empty, so `SET "port" = '9'` classified as a
+/// zero-pair SET acked as a no-op and `RESET "port"` degraded to
+/// RESET ALL. Callers fold the returned name to lowercase, as
+/// PostgreSQL folds GUC names however they were written.
+pub(crate) fn guc_name_token(s: &str) -> (String, &str) {
+    let t = s.trim_start();
+    if let Some(quoted) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '"' {
+                if quoted[i + 1..].starts_with('"') {
+                    out.push('"');
+                    let _ = chars.next();
+                } else {
+                    return (out, &quoted[(i + 1).min(quoted.len())..]);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        (out, "")
+    } else {
+        let mut end = 0usize;
+        for (i, ch) in t.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                end = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (t[..end].to_string(), &t[end..])
+    }
+}
+
 /// The integer-millisecond timeout GUCs (round 2, F1): every entry
 /// path (wire `SET`/`SET LOCAL`, `set_config`, `ALTER ROLE ... SET`,
 /// startup packet) validates and canonicalises these values exactly

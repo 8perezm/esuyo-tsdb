@@ -773,6 +773,177 @@ fn immutable_gucs_refuse_set_and_startup_with_pg_messages() {
     assert!(startup_pair_refusal("search_path", "public", false).is_none());
 }
 
+/// #559: quoted and mixed-case spellings of start-only GUC names
+/// (`SET "port"`, `SET "PORT"`, `RESET "PoRt"`) must refuse with
+/// the same 55P02 as the unquoted forms, and quoted ordinary GUC
+/// names classify to their real (folded) name.
+#[test]
+fn quoted_and_mixed_case_start_only_names_refuse() {
+    let cases: [(&str, &str); 8] = [
+        (
+            "port",
+            "parameter \"port\" cannot be changed without restarting the server",
+        ),
+        (
+            "max_index_keys",
+            "parameter \"max_index_keys\" cannot be changed",
+        ),
+        (
+            "server_version",
+            "parameter \"server_version\" cannot be changed",
+        ),
+        (
+            "server_version_num",
+            "parameter \"server_version_num\" cannot be changed",
+        ),
+        (
+            "server_encoding",
+            "parameter \"server_encoding\" cannot be changed",
+        ),
+        (
+            "integer_datetimes",
+            "parameter \"integer_datetimes\" cannot be changed",
+        ),
+        (
+            "in_hot_standby",
+            "parameter \"in_hot_standby\" cannot be changed",
+        ),
+        (
+            "is_superuser",
+            "parameter \"is_superuser\" cannot be changed",
+        ),
+    ];
+    let mixed = |name: &str| -> String {
+        name.chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    };
+    for (name, msg) in cases {
+        for spelling in [
+            format!("\"{name}\""),
+            format!("\"{}\"", name.to_ascii_uppercase()),
+            format!("\"{}\"", mixed(name)),
+            name.to_ascii_uppercase(),
+        ] {
+            let sql = format!("SET {spelling} = '9'");
+            match classify(&sql) {
+                SessionCmd::Set(pairs) => {
+                    assert_eq!(pairs.len(), 1, "{sql} must parse one pair");
+                    assert_eq!(pairs[0].0, name, "{sql} must fold to {name}");
+                    let err =
+                        validate_set_names(&pairs).expect_err("start-only GUC SET must refuse");
+                    assert_eq!(err.code, "55P02", "{sql}: {err:?}");
+                    assert_eq!(err.message, msg, "{sql}: {err:?}");
+                }
+                other => panic!("{sql} must classify as Set, got {other:?}"),
+            }
+            let sql = format!("RESET {spelling}");
+            assert_eq!(
+                classify(&sql),
+                SessionCmd::Reset(Some(name.to_string())),
+                "{sql} must classify as Reset(Some({name}))"
+            );
+            assert_eq!(
+                crate::sql::session_guc::immutable_setting_message(name).as_deref(),
+                Some(msg),
+                "RESET {name} refusal message"
+            );
+        }
+        assert_eq!(
+            classify(&format!("SHOW \"{}\"", name.to_ascii_uppercase())),
+            SessionCmd::Show(name.to_string()),
+            "SHOW quoted {name} must report the setting by its folded name"
+        );
+    }
+    // Controls: quoted ordinary and custom-dotted names still set.
+    assert_eq!(
+        classify("SET \"search_path\" = 'public'"),
+        SessionCmd::Set(vec![("search_path".to_string(), "public".to_string())])
+    );
+    assert!(validate_set_names(&[("search_path".to_string(), "public".to_string())]).is_ok());
+    assert_eq!(
+        classify("SET \"myapp.x\" = '1'"),
+        SessionCmd::Set(vec![("myapp.x".to_string(), "1".to_string())])
+    );
+}
+
+/// #559 (wire): quoted/mixed SET and RESET of start-only GUCs
+/// refuse end-to-end with PG's 55P02 messages; the bound port is
+/// reported afterwards.
+#[tokio::test]
+async fn quoted_start_only_set_reset_refuse_like_unquoted() {
+    let engine = Arc::new(Engine::in_memory());
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..PgConfig::default()
+    };
+    let server = start(engine, cfg).await.expect("start pg server");
+    let bound = server.local_addr().port().to_string();
+    let mut stream = TcpStream::connect(server.local_addr())
+        .await
+        .expect("connect");
+    let mut startup = Vec::new();
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    body.extend_from_slice(b"user\0esuyo\0database\0esuyo\0\0");
+    startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    startup.extend_from_slice(&body);
+    stream.write_all(&startup).await.expect("write startup");
+    let _ = read_frames_until_ready(&mut stream, "startup").await;
+
+    let restart_msg = "parameter \"port\" cannot be changed without restarting the server";
+    for (sql, msg) in [
+        ("SET \"port\" = '9999'", restart_msg),
+        ("SET \"PORT\" = '9999'", restart_msg),
+        ("SET \"PoRt\" = '9999'", restart_msg),
+        ("RESET \"port\"", restart_msg),
+        ("RESET \"PORT\"", restart_msg),
+        (
+            "SET \"max_index_keys\" = '9'",
+            "parameter \"max_index_keys\" cannot be changed",
+        ),
+        (
+            "SET \"MAX_INDEX_KEYS\" = '9'",
+            "parameter \"max_index_keys\" cannot be changed",
+        ),
+    ] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        assert_eq!(
+            error_code_message(&frames),
+            Some(("55P02".to_string(), msg.to_string())),
+            "{sql} must be refused with 55P02, got rows={:?}",
+            rows_of(&frames)
+        );
+    }
+    let _ = simple_query_frames(&mut stream, "BEGIN").await;
+    let frames = simple_query_frames(&mut stream, "SET LOCAL \"port\" = '9999'").await;
+    assert_eq!(
+        error_code_message(&frames),
+        Some(("55P02".to_string(), restart_msg.to_string())),
+        "SET LOCAL quoted port must be refused with 55P02"
+    );
+    let _ = simple_query_frames(&mut stream, "ROLLBACK").await;
+
+    for sql in ["SHOW port", "SELECT current_setting('port')"] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        let rows = rows_of(&frames);
+        assert_eq!(
+            rows.first().and_then(|r| r.first()).map(String::as_str),
+            Some(bound.as_str()),
+            "{sql} after quoted refusals must report the bound port, got {rows:?}"
+        );
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn oversized_bulk_frame_before_auth_is_rejected() {
     // A raw client that has only sent Startup (no password / SASL
