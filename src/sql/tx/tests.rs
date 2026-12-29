@@ -495,8 +495,11 @@ fn segment_land_writes_no_schema_until_commit_and_abort_leaves_no_skeleton() {
         2,
         "committed rows survive a rolled-back same-day COPY"
     );
+    // #556: the start-0 commit publishes by CURRENT flip, so live
+    // columns sit in the resolved generation dir, not the root.
+    let live_storage = crate::partition::resolve_storage_dir(&part_root);
     assert_eq!(
-        std::fs::metadata(part_root.join("ts"))
+        std::fs::metadata(live_storage.join("ts"))
             .expect("live ts")
             .len(),
         16,
