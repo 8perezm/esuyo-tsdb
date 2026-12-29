@@ -326,6 +326,41 @@ fn interval_in_refusals_and_untouched_lists() {
 }
 
 #[test]
+fn interval_in_compound_fixed_overflow_is_too_large() {
+    // #528: a compound duration whose fixed part overflows i128 must be
+    // a clean "too large" range error, never a panic (debug builds) or a
+    // wrapped range (release builds). One max-value week part is
+    // ~5.6e33 ns, so ~31k repetitions overflow i128::MAX.
+    let big = "9223372036854775807w".repeat(40_000);
+    let lit = format!("2026-12-11;{big}");
+    match parse_interval_literal(&lit) {
+        Err(Error::Overflow(msg)) => assert!(msg.contains("too large"), "{msg}"),
+        other => panic!("expected a too-large range error, got {other:?}"),
+    }
+    // The same bound applies to a negative compound (sign applies to the
+    // whole duration, so the magnitude is what overflows).
+    let lit = format!("2026-12-11;-{big}");
+    match parse_interval_literal(&lit) {
+        Err(Error::Overflow(msg)) => assert!(msg.contains("too large"), "{msg}"),
+        other => panic!("expected a too-large range error, got {other:?}"),
+    }
+    // A single huge-but-i128-fitting part keeps the existing
+    // clamp-the-range-end-to-the-i64-timestamp-range semantics.
+    let (lo, hi) = parse_interval_literal("2026-12-11;1000000000000w").expect("clamped range");
+    assert_eq!(hi, i64::MAX);
+    assert!(lo < hi);
+    // Huge calendar parts saturate the range end instead of wrapping
+    // the year arithmetic in `add_calendar_ns`.
+    let (_, hi) = parse_interval_literal("2026-12-11;9223372036854775807y").expect("clamped range");
+    assert_eq!(hi, i64::MAX);
+    let (_, hi) =
+        parse_interval_literal("2026-12-11;-9223372036854775807y").expect("clamped range");
+    assert_eq!(hi, i64::MIN);
+    let (_, hi) = parse_interval_literal("2026-12-11;9223372036854775807M").expect("clamped range");
+    assert_eq!(hi, i64::MAX);
+}
+
+#[test]
 fn asof_bare_column_on_captured() {
     let p = preparse("SELECT * FROM trades t ASOF JOIN quotes q ON (sym)").expect("preparse");
     assert_eq!(

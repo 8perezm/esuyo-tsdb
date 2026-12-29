@@ -294,6 +294,16 @@ fn add_calendar_ns(ns: i64, years: i64, months: i64) -> i128 {
     let total: i128 =
         i128::from(y) * 12 + i128::from(mo) - 1 + i128::from(years) * 12 + i128::from(months);
     let ny = total.div_euclid(12);
+    // #528: a calendar part near i64::MAX would wrap the `as i64` cast
+    // below (and overflow inside `days_from_civil`). The true result is
+    // far outside the i64-ns timestamp range, so saturate here and let
+    // the call site clamp it, exactly as out-of-range results already do.
+    if ny > 1_000_000_000 {
+        return i128::MAX;
+    }
+    if ny < -1_000_000_000 {
+        return i128::MIN;
+    }
     let nmo = total.rem_euclid(12) + 1;
     let nd = i64::from(d).min(interval_in_days_in_month(ny as i64, nmo as i64));
     let days = days_from_civil(ny as i64, nmo as i64, nd);
@@ -391,7 +401,9 @@ struct IntervalDuration {
 /// unit in `s m h d w M y` (case-sensitive; `M` is a calendar
 /// month, `y` a calendar year), no spaces. Compound forms such as
 /// `1h30m` are accepted. An optional leading sign negates the
-/// whole duration.
+/// whole duration. A magnitude that overflows is `Error::Overflow`
+/// (#528), so the wire code is a range error (22008) as in
+/// PostgreSQL, never a panic or a wrapped duration.
 fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<IntervalDuration, Error> {
     let mut rest = s;
     let mut neg = false;
@@ -430,7 +442,7 @@ fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<Interval
         }
         let n: i64 = rest[num_start..i]
             .parse()
-            .map_err(|_| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+            .map_err(|_| Error::Overflow(format!("interval literal {whole:?} is too large")))?;
         if i >= bytes.len() {
             return Err(bad_format());
         }
@@ -446,14 +458,14 @@ fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<Interval
                 dur.months = dur
                     .months
                     .checked_add(n)
-                    .ok_or_else(|| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+                    .ok_or_else(|| Error::Overflow(format!("interval literal {whole:?} is too large")))?;
                 continue;
             }
             'y' => {
                 dur.years = dur
                     .years
                     .checked_add(n)
-                    .ok_or_else(|| Error::Parse(format!("interval literal {whole:?} is too large")))?;
+                    .ok_or_else(|| Error::Overflow(format!("interval literal {whole:?} is too large")))?;
                 continue;
             }
             other => {
@@ -462,7 +474,17 @@ fn parse_interval_duration(s: &str, whole: &str) -> std::result::Result<Interval
                 )))
             }
         };
-        dur.fixed_ns += i128::from(n) * mult;
+        // #528: a compound duration can repeat a near-i64::MAX part
+        // enough times to overflow i128; refuse it cleanly (as the
+        // count and calendar parts above already do) instead of
+        // panicking in debug builds or wrapping in release builds.
+        let part = i128::from(n)
+            .checked_mul(mult)
+            .ok_or_else(|| Error::Overflow(format!("interval literal {whole:?} is too large")))?;
+        dur.fixed_ns = dur
+            .fixed_ns
+            .checked_add(part)
+            .ok_or_else(|| Error::Overflow(format!("interval literal {whole:?} is too large")))?;
     }
     Ok(dur)
 }
@@ -538,7 +560,11 @@ pub(crate) fn parse_interval_literal(lit: &str) -> Result<(i64, i64)> {
                 // the calendar part can be re-added on its i64 form.
                 let base_i64 = base.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
                 let cal = add_calendar_ns(base_i64, sign * dur.years, sign * dur.months);
-                cal + if dur.neg { -dur.fixed_ns } else { dur.fixed_ns }
+                // Saturating, never wrapping: both parts can be near
+                // i128 bounds (the calendar part saturates above), and
+                // the clamp to the i64 timestamp range below decides
+                // the final end.
+                cal.saturating_add(if dur.neg { -dur.fixed_ns } else { dur.fixed_ns })
             }
         }
     };

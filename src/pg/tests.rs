@@ -794,6 +794,14 @@ fn engine_error_sqlstate_mapping() {
         )),
         "22003"
     );
+    // #528: a too-large interval-in duration literal is a range
+    // error (22008) like PostgreSQL's "interval out of range".
+    assert_eq!(
+        code_of(&EngineError::Overflow(
+            "interval literal \"2026-12-11;999999999999999999999w\" is too large".to_string()
+        )),
+        "22008"
+    );
     assert_eq!(code_of(&EngineError::DivisionByZero), "22012");
     assert_eq!(
         code_of(&EngineError::Io(std::io::Error::from(
