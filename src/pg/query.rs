@@ -801,6 +801,8 @@ where
                 let sid = guard.seq_session_id;
                 guard.tx_params_snapshot = Some(guard.params.clone());
                 guard.savepoint_params.clear();
+                guard.savepoint_journal.clear();
+                guard.tx_journal.clear();
                 guard.tx_local_params.clear();
                 guard.tx_local_saved.clear();
                 drop(guard);
@@ -815,6 +817,21 @@ where
             // publish starts none. PostgreSQL refuses the chained
             // form outside a block (25P01, handled below).
             let chained = stmt_and_chain(sql);
+            // #623: END takes no AND CHAIN suffix in PostgreSQL.
+            if stmt_end_and_chain(sql) {
+                let sid0 = lock_session(&session).seq_session_id;
+                if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid0)
+                {
+                    return Response::Error(Box::new(err_info(
+                        "25P01",
+                        "COMMIT AND CHAIN can only be used in transaction blocks".to_string(),
+                    )));
+                }
+                return Response::Error(Box::new(err_info(
+                    "42601",
+                    "syntax error at or near \"AND\"".to_string(),
+                )));
+            }
             drop_cursors_at_commit(&session);
             let sid = lock_session(&session).seq_session_id;
             // In a multi-statement simple Query the wire status is
@@ -865,6 +882,10 @@ where
                     )
                     .await;
                 }
+                // #622: portals and in-block statements die with
+                // the discarded block, before any chained block
+                // starts a fresh journal.
+                cleanup_after_tx_end(client, &session, false, true);
                 if chained {
                     // PostgreSQL: `COMMIT AND CHAIN` of an aborted
                     // block starts a fresh block (tag ROLLBACK).
@@ -903,6 +924,10 @@ where
                     if rows > 0 || had_staged_writes {
                         feed_last_write_seq(inner, client).await;
                     }
+                    // #622: portals die at COMMIT (hold cursors
+                    // survive); in-block statements survive a
+                    // successful COMMIT and run fresh on re-Bind.
+                    cleanup_after_tx_end(client, &session, true, false);
                     if chained {
                         implicit_tx_begin(inner, &session);
                         Response::TransactionStart(Tag::new("COMMIT"))
@@ -926,11 +951,15 @@ where
                     // immediately usable — never aborted.
                     drop_all_cursors(&session);
                     end_tx_params(&session, true);
+                    // #622: no portal or in-block statement may
+                    // outlive the discarded transaction.
+                    cleanup_after_tx_end(client, &session, false, true);
                     Response::Error(Box::new(map_engine_error(&e)))
                 }
                 Err(_) => {
                     drop_all_cursors(&session);
                     end_tx_params(&session, true);
+                    cleanup_after_tx_end(client, &session, false, true);
                     Response::Error(Box::new(err_info(
                         "XX000",
                         "internal error during COMMIT".to_string(),
@@ -974,6 +1003,12 @@ where
                 )
                 .await;
             }
+            // #622: a block that existed dies with its portals
+            // and in-block statements (a no-tx ROLLBACK ends no
+            // block, so it touches neither).
+            if was_active || tx_status == TransactionStatus::Error {
+                cleanup_after_tx_end(client, &session, false, true);
+            }
             if chained {
                 implicit_tx_begin(inner, &session);
                 return Response::TransactionStart(Tag::new("ROLLBACK"));
@@ -995,11 +1030,20 @@ where
             return match inner.engine.explicit_tx_savepoint(sid, &name) {
                 Ok(()) => {
                     let mut guard = lock_session(&session);
-                    guard
+                    // Replacing same-name savepoints keeps the
+                    // journal-length vec parallel (#622).
+                    while let Some(pos) = guard
                         .savepoint_params
-                        .retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+                        .iter()
+                        .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
+                    {
+                        guard.savepoint_params.remove(pos);
+                        guard.savepoint_journal.remove(pos);
+                    }
                     let snap = guard.params.clone();
+                    let journal_len = guard.tx_journal.len();
                     guard.savepoint_params.push((name, snap));
+                    guard.savepoint_journal.push(journal_len);
                     Response::Execution(Tag::new("SAVEPOINT"))
                 }
                 Err(e) => Response::Error(Box::new(map_engine_error(&e))),
@@ -1022,6 +1066,7 @@ where
                         .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
                     {
                         guard.savepoint_params.truncate(pos);
+                        guard.savepoint_journal.truncate(pos);
                     }
                     Response::Execution(Tag::new("RELEASE"))
                 }
@@ -1040,15 +1085,38 @@ where
             return match inner.engine.explicit_tx_rollback_to_savepoint(sid, &name) {
                 Ok(()) => {
                     // Transactional SETs after the savepoint revert too.
-                    let mut guard = lock_session(&session);
-                    if let Some(pos) = guard
-                        .savepoint_params
-                        .iter()
-                        .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
-                    {
-                        let snap = guard.savepoint_params[pos].1.clone();
-                        guard.params = snap;
-                        guard.savepoint_params.truncate(pos + 1);
+                    // #622: portals/statements created after the
+                    // savepoint die with the subtransaction.
+                    let drained: Vec<(bool, String)> = {
+                        let mut guard = lock_session(&session);
+                        let mut drained = Vec::new();
+                        if let Some(pos) = guard
+                            .savepoint_params
+                            .iter()
+                            .rposition(|(n, _)| n.eq_ignore_ascii_case(&name))
+                        {
+                            let snap = guard.savepoint_params[pos].1.clone();
+                            guard.params = snap;
+                            guard.savepoint_params.truncate(pos + 1);
+                            let keep_len = guard.savepoint_journal.get(pos).copied().unwrap_or(0);
+                            guard.savepoint_journal.truncate(pos + 1);
+                            drained = guard.tx_journal.drain(keep_len..).collect();
+                            for (is_statement, pname) in &drained {
+                                if *is_statement {
+                                    guard.prepared_names.remove(pname);
+                                } else {
+                                    guard.portal_names.retain(|n| n != pname);
+                                }
+                            }
+                        }
+                        drained
+                    };
+                    for (is_statement, pname) in &drained {
+                        if *is_statement {
+                            client.portal_store().rm_statement(pname);
+                        } else {
+                            client.portal_store().rm_portal(pname);
+                        }
                     }
                     if was_error {
                         // As in PostgreSQL, rolling back to a
@@ -1111,6 +1179,9 @@ where
                 guard.params.clear();
                 guard.tx_params_snapshot = None;
                 guard.savepoint_params.clear();
+                guard.savepoint_journal.clear();
+                guard.tx_journal.clear();
+                guard.portal_names.clear();
                 guard.tx_local_params.clear();
                 guard.tx_local_saved.clear();
                 guard.wrote_in_tx = false;
@@ -1219,6 +1290,8 @@ where
                     // statement was removed).
                     let prepared_names = {
                         let mut guard = lock_session(&session);
+                        guard.tx_journal.retain(|(is_stmt, _)| !*is_stmt);
+                        guard.portal_names.clear();
                         std::mem::take(&mut guard.prepared_names)
                     };
                     if let Some(mem) = mem {
@@ -1243,7 +1316,13 @@ where
                     if let Some(mem) = mem {
                         mem.rm_statement(&n);
                     }
-                    lock_session(&session).prepared_names.remove(&n);
+                    {
+                        let mut guard = lock_session(&session);
+                        guard.prepared_names.remove(&n);
+                        guard
+                            .tx_journal
+                            .retain(|(is_stmt, jn)| !*is_stmt || jn != &n);
+                    }
                 }
             }
             let tag = if deallocate_all {
@@ -1706,6 +1785,20 @@ impl SimpleQueryHandler for Backend {
                 // early-error exits; ending twice is idempotent.
                 // Extended Sync already ends its cycle before Z.)
                 cancel_cycle_end(client);
+                // #622: a simple Query is a sync point — when no
+                // block is open afterwards, its implicit
+                // transaction ended and leftover portals die
+                // with it (hold cursors survive, as at COMMIT).
+                {
+                    let session = session_state(client, &self.inner.engine);
+                    let (sid, has_portals) = {
+                        let guard = lock_session(&session);
+                        (guard.seq_session_id, !guard.portal_names.is_empty())
+                    };
+                    if has_portals && !self.inner.engine.explicit_tx_is_active(sid) {
+                        cleanup_after_tx_end(client, &session, true, false);
+                    }
+                }
                 client.set_state(pgwire::api::PgWireConnectionState::ReadyForQuery);
                 client.set_transaction_status(transaction_status);
                 pgwire::api::query::send_ready_for_query(client, transaction_status).await?;

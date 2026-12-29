@@ -784,3 +784,510 @@ async fn pipelined_after_tx_end_error_skips_until_sync_596() {
 
     handle.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// #622: after ANY transaction end, no portal or in-transaction
+// prepared statement may still read or write the ended
+// transaction's data. PostgreSQL destroys portals at every
+// transaction end and rolls back statements prepared inside a
+// discarded block; statements prepared outside (or carried by a
+// successful COMMIT) survive and run fresh on a new Bind.
+// ---------------------------------------------------------------------------
+
+async fn ext_execute_only(stream: &mut TcpStream, portal: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut wire = execute_msg(portal, 0);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write execute-only");
+    read_until_ready(stream).await
+}
+
+async fn ext_describe_stmt(stream: &mut TcpStream, stmt: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut wire = describe_msg(b'S', stmt);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write describe");
+    read_until_ready(stream).await
+}
+
+async fn ext_parse_named(stream: &mut TcpStream, stmt: &str, sql: &str) {
+    let mut wire = parse_msg(stmt, sql, &[]);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write parse");
+    let msgs = read_until_ready(stream).await;
+    assert!(error_code(&msgs).is_none(), "parse {stmt}: {msgs:?}");
+}
+
+async fn ext_bind_only(stream: &mut TcpStream, portal: &str, stmt: &str) {
+    let mut wire = bind_msg(portal, stmt, &[], &[], &[]);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write bind");
+    let msgs = read_until_ready(stream).await;
+    assert!(error_code(&msgs).is_none(), "bind {portal}: {msgs:?}");
+}
+
+async fn ext_bind_execute_named(
+    stream: &mut TcpStream,
+    portal: &str,
+    stmt: &str,
+) -> Vec<(u8, Vec<u8>)> {
+    let mut wire = bind_msg(portal, stmt, &[], &[], &[]);
+    wire.extend(execute_msg(portal, 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write bind-execute");
+    read_until_ready(stream).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_end_kills_portals_and_intx_statements_622() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+
+    // Common setup: BEGIN, staged INSERT into o, named statement
+    // s2 (INSERT into t) parsed and bound to portal p2 inside the
+    // transaction, never executed.
+    async fn setup(
+        addr: std::net::SocketAddr,
+        observer: &mut Client,
+        idx: usize,
+    ) -> (TcpStream, String, String) {
+        let t = format!("t622_{idx}");
+        let o = format!("o622_{idx}");
+        observer_exec(
+            observer,
+            &format!("CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        observer_exec(observer, &format!("CREATE TABLE {o} (id LONG)")).await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, &format!("INSERT INTO {o} VALUES (1)")).await),
+            tx_ok(b'T', "INSERT 0 1")
+        );
+        ext_parse_named(
+            &mut stream,
+            "s2",
+            &format!("INSERT INTO {t} VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)"),
+        )
+        .await;
+        ext_bind_only(&mut stream, "p2", "s2").await;
+        (stream, t, o)
+    }
+
+    // (a) Failed COMMIT publish (40001): portal and in-block
+    // statement are destroyed; executing the portal publishes
+    // nothing.
+    {
+        let (mut stream, t, o) = setup(addr, &mut observer, 0).await;
+        observer_alter(&mut observer, &o).await;
+        let out = tx_outcome(&ext_cycle(&mut stream, "COMMIT").await);
+        assert_eq!(out, tx_err("40001", b'I'), "failed COMMIT");
+        let msgs = ext_execute_only(&mut stream, "p2").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "leftover portal after failed COMMIT: {msgs:?}"
+        );
+        assert_eq!(ready_status(&msgs), Some(b'I'));
+        let msgs = ext_describe_stmt(&mut stream, "s2").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("26000"),
+            "in-tx statement after failed COMMIT: {msgs:?}"
+        );
+        assert_eq!(
+            observer_count(&mut observer, &t).await,
+            0,
+            "row 2 published"
+        );
+        assert_eq!(
+            observer_count(&mut observer, &o).await,
+            0,
+            "staged o row leaked"
+        );
+    }
+
+    // (b) Failed COMMIT pipelined with Close(P)/Close(S) before
+    // Sync: Close answers CloseComplete (PG shape) and the
+    // portal/statement are gone afterwards.
+    {
+        let (mut stream, t, o) = setup(addr, &mut observer, 1).await;
+        observer_alter(&mut observer, &o).await;
+        let mut wire = parse_msg("", "COMMIT", &[]);
+        wire.extend(bind_msg("", "", &[], &[], &[]));
+        wire.extend(execute_msg("", 0));
+        wire.extend(frame(b'C', &[b'P', b'p', b'2', 0]));
+        wire.extend(frame(b'C', &[b'S', b's', b'2', 0]));
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write pipeline close");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("40001"), "{msgs:?}");
+        assert_eq!(count_kind(&msgs, b'3'), 2, "CloseComplete x2: {msgs:?}");
+        assert_eq!(ready_status(&msgs), Some(b'I'));
+        let msgs = ext_execute_only(&mut stream, "p2").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+        assert_eq!(observer_count(&mut observer, &t).await, 0);
+    }
+
+    // (c) Plain ROLLBACK: same destruction.
+    {
+        let (mut stream, t, _o) = setup(addr, &mut observer, 2).await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        let msgs = ext_execute_only(&mut stream, "p2").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+        let msgs = ext_describe_stmt(&mut stream, "s2").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+        assert_eq!(observer_count(&mut observer, &t).await, 0);
+    }
+
+    // (d) Successful COMMIT: the portal still dies, but the
+    // in-block statement survives and runs fresh on a new Bind.
+    {
+        let (mut stream, t, _o) = setup(addr, &mut observer, 3).await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "COMMIT").await),
+            tx_ok(b'I', "COMMIT")
+        );
+        let msgs = ext_execute_only(&mut stream, "p2").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "portal must die at COMMIT too: {msgs:?}"
+        );
+        assert_eq!(
+            observer_count(&mut observer, &t).await,
+            0,
+            "portal executed at COMMIT"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "s2").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "statement survives COMMIT: {msgs:?}"
+        );
+        let msgs = ext_bind_execute_named(&mut stream, "p3", "s2").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "fresh Bind after COMMIT: {msgs:?}"
+        );
+        assert_eq!(observer_count(&mut observer, &t).await, 1);
+    }
+
+    // (e) Statement prepared OUTSIDE a transaction survives its
+    // ROLLBACK and runs fresh; a portal bound in autocommit dies
+    // at that cycle's Sync (implicit transaction end).
+    {
+        let t = "t622_4".to_string();
+        observer_exec(
+            &mut observer,
+            &format!("CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        ext_parse_named(
+            &mut stream,
+            "s_out",
+            &format!("INSERT INTO {t} VALUES (9, '2026-12-09 01:00:00', 'C', 9.5)"),
+        )
+        .await;
+        ext_bind_only(&mut stream, "p_out", "s_out").await;
+        let msgs = ext_execute_only(&mut stream, "p_out").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "autocommit portal must die at Sync: {msgs:?}"
+        );
+        assert_eq!(observer_count(&mut observer, &t).await, 0);
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        let msgs = ext_bind_execute_named(&mut stream, "p_new", "s_out").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "outside-tx statement runs fresh: {msgs:?}"
+        );
+        assert_eq!(observer_count(&mut observer, &t).await, 1);
+    }
+
+    // (f) Savepoint: portal/statement created after the savepoint
+    // die at ROLLBACK TO; a portal bound before it survives.
+    {
+        let t = "t622_5".to_string();
+        observer_exec(
+            &mut observer,
+            &format!("CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        ext_parse_named(
+            &mut stream,
+            "s_pre",
+            &format!("INSERT INTO {t} VALUES (7, '2026-12-07 01:00:00', 'D', 7.5)"),
+        )
+        .await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_bind_only(&mut stream, "p_pre", "s_pre").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        ext_parse_named(
+            &mut stream,
+            "s_sp",
+            &format!("INSERT INTO {t} VALUES (8, '2026-12-08 01:00:00', 'E', 8.5)"),
+        )
+        .await;
+        ext_bind_only(&mut stream, "p_sp", "s_sp").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        // Probe order matters: the first error aborts the block.
+        // The pre-savepoint portal still executes (row 7 stages);
+        // the post-savepoint statement is already gone (26000,
+        // which aborts the block, so the COMMIT answering
+        // ROLLBACK discards row 7 again).
+        let msgs = ext_execute_only(&mut stream, "p_pre").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "pre-savepoint portal survives: {msgs:?}"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "s_sp").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "COMMIT").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        assert_eq!(observer_count(&mut observer, &t).await, 0);
+    }
+
+    // (f2) The post-savepoint portal itself is gone (34000 as
+    // the first post-rollback-to probe).
+    {
+        let t = "t622_7".to_string();
+        observer_exec(
+            &mut observer,
+            &format!("CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        ext_parse_named(
+            &mut stream,
+            "s_sp",
+            &format!("INSERT INTO {t} VALUES (8, '2026-12-08 01:00:00', 'E', 8.5)"),
+        )
+        .await;
+        ext_bind_only(&mut stream, "p_sp", "s_sp").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        let msgs = ext_execute_only(&mut stream, "p_sp").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "post-savepoint portal: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        assert_eq!(observer_count(&mut observer, &t).await, 0);
+    }
+
+    // (g) Implicit segment (simple multi-statement string) rolled
+    // back on error: a portal bound (Flush, no Sync) before the
+    // string dies with the segment.
+    {
+        let t = "t622_6".to_string();
+        let o = "o622_6".to_string();
+        observer_exec(
+            &mut observer,
+            &format!("CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        observer_exec(&mut observer, &format!("CREATE TABLE {o} (id LONG)")).await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        ext_parse_named(
+            &mut stream,
+            "s_imp",
+            &format!("INSERT INTO {t} VALUES (5, '2026-12-05 01:00:00', 'F', 5.5)"),
+        )
+        .await;
+        let mut wire = bind_msg("p_imp", "s_imp", &[], &[], &[]);
+        wire.extend(flush_msg());
+        stream.write_all(&wire).await.expect("write bind+flush");
+        let (kind, _) = read_backend_msg(&mut stream).await.expect("bind complete");
+        assert_eq!(kind, b'2');
+        let msgs = raw_simple(
+            &mut stream,
+            &format!("INSERT INTO {o} VALUES (1); INSERT INTO {o}_nope VALUES (1)"),
+        )
+        .await;
+        assert!(
+            error_code(&msgs).is_some(),
+            "implicit segment must fail: {msgs:?}"
+        );
+        assert_eq!(ready_status(&msgs), Some(b'I'));
+        let msgs = ext_execute_only(&mut stream, "p_imp").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "portal must die with implicit segment: {msgs:?}"
+        );
+        assert_eq!(observer_count(&mut observer, &t).await, 0);
+        assert_eq!(observer_count(&mut observer, &o).await, 0);
+    }
+
+    // (h) A suspended portal fetched while the transaction is
+    // aborted streams nothing (25P02), even though pgwire's
+    // fetch path never reaches do_query's gate.
+    {
+        let t = "t622_8".to_string();
+        observer_exec(
+            &mut observer,
+            &format!("CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        observer_exec(
+            &mut observer,
+            &format!(
+                "INSERT INTO {t} VALUES (1, '2026-12-01 01:00:00', 'A', 1.5), (2, '2026-12-02 01:00:00', 'B', 2.5)"
+            ),
+        )
+        .await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(
+            &mut stream,
+            "s_sel",
+            &format!("SELECT id FROM {t} ORDER BY id"),
+        )
+        .await;
+        let mut wire = bind_msg("p_sel", "s_sel", &[], &[], &[]);
+        wire.extend(execute_msg("p_sel", 1));
+        wire.extend(flush_msg());
+        stream
+            .write_all(&wire)
+            .await
+            .expect("write suspended execute");
+        // Read until PortalSuspended ('s'): deferred BindComplete,
+        // one DataRow, then suspended.
+        let mut suspended = false;
+        let mut rows = 0usize;
+        for _ in 0..10 {
+            let (kind, _) = read_backend_msg(&mut stream).await.expect("backend msg");
+            if kind == b'D' {
+                rows += 1;
+            }
+            if kind == b's' {
+                suspended = true;
+                break;
+            }
+        }
+        assert!(suspended && rows == 1, "portal must suspend after 1 row");
+        let out = tx_outcome(&ext_cycle(&mut stream, "INSERT INTO t622_nope VALUES (1)").await);
+        assert_eq!(out.ready, Some(b'E'), "{out:?}");
+        let msgs = ext_execute_only(&mut stream, "p_sel").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "suspended fetch in aborted tx: {msgs:?}"
+        );
+        assert_eq!(count_kind(&msgs, b'D'), 0, "no rows streamed: {msgs:?}");
+        assert_eq!(ready_status(&msgs), Some(b'E'));
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    handle.shutdown().await;
+}
+
+/// #623/#624: END AND CHAIN is an error (25P01 outside a block,
+/// 42601 inside one, both protocols), and Describe in an aborted
+/// transaction is 25P02.
+#[tokio::test(flavor = "multi_thread")]
+async fn end_and_chain_and_describe_aborted_623_624() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(&mut observer, "CREATE TABLE t623 (id LONG)").await;
+
+    for proto in [TxProto::Simple, TxProto::Extended] {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        let out = proto_exec(proto, &mut stream, "END AND CHAIN").await;
+        assert_eq!(
+            out,
+            tx_err("25P01", b'I'),
+            "END AND CHAIN outside via {proto:?}"
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "BEGIN").await,
+            tx_ok(b'T', "BEGIN")
+        );
+        let out = proto_exec(proto, &mut stream, "END AND CHAIN").await;
+        assert_eq!(
+            out,
+            tx_err("42601", b'E'),
+            "END AND CHAIN inside via {proto:?}"
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "ROLLBACK").await,
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // #624: Describe(statement) in an aborted transaction.
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+    ext_parse_named(&mut stream, "keep", "SELECT 1").await;
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    let out = tx_outcome(&ext_cycle(&mut stream, "SELECT * FROM t623_nope").await);
+    assert_eq!(out.ready, Some(b'E'), "{out:?}");
+    let msgs = ext_describe_stmt(&mut stream, "keep").await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("25P02"),
+        "Describe in aborted tx: {msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), Some(b'E'));
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+        tx_ok(b'I', "ROLLBACK")
+    );
+    // The statement itself survives the rollback (prepared
+    // outside the block) and describes cleanly again.
+    let msgs = ext_describe_stmt(&mut stream, "keep").await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "Describe after rollback: {msgs:?}"
+    );
+
+    handle.shutdown().await;
+}

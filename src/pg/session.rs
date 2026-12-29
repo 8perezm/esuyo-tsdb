@@ -189,6 +189,24 @@ pub(super) struct SessionState {
     /// from this set (#167). Entries for statements since replaced,
     /// Closed or Deallocated are harmless stale names.
     pub(super) prepared_names: std::collections::HashSet<String>,
+    /// Names of every portal currently live in the portal store
+    /// (named, unnamed/default and DECLARE cursor portals), in
+    /// creation order (#622). The store exposes no listing, so
+    /// transaction-end cleanup removes portals by tracked name.
+    pub(super) portal_names: Vec<String>,
+    /// Journal of statements/portals first created while an
+    /// explicit (or implicit-segment) transaction block was open
+    /// for this session: `(is_statement, name)` in creation order
+    /// (#622). A block ending in rollback (including a failed
+    /// COMMIT publish and COMMIT of an aborted block) destroys
+    /// the journal's statements, as PostgreSQL rolls back their
+    /// creation; a successful COMMIT keeps them. Savepoints
+    /// record journal lengths so ROLLBACK TO destroys only what
+    /// was created after the savepoint.
+    pub(super) tx_journal: Vec<(bool, String)>,
+    /// Per-savepoint `tx_journal` lengths, parallel to
+    /// `savepoint_params` (#622).
+    pub(super) savepoint_journal: Vec<usize>,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -346,6 +364,7 @@ pub(super) fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: b
         guard.tx_params_snapshot = None;
     }
     guard.savepoint_params.clear();
+    guard.savepoint_journal.clear();
 }
 
 impl Drop for SessionState {

@@ -543,8 +543,11 @@ impl ExtendedQueryHandler for Backend {
                 return Err(e);
             }
             // Remember the name so DISCARD ALL / DEALLOCATE ALL can
-            // remove it from the portal store (#167).
-            lock_session(&session).prepared_names.insert(
+            // remove it from the portal store (#167), and journal
+            // it when parsed inside a block (#622).
+            note_statement_parsed(
+                &session,
+                &self.inner.engine,
                 message
                     .name
                     .clone()
@@ -574,8 +577,11 @@ impl ExtendedQueryHandler for Backend {
             });
         }
         // Remember the name so DISCARD ALL / DEALLOCATE ALL can
-        // remove it from the portal store (#167).
-        lock_session(&session).prepared_names.insert(
+        // remove it from the portal store (#167), and journal
+        // it when parsed inside a block (#622).
+        note_statement_parsed(
+            &session,
+            &self.inner.engine,
             message
                 .name
                 .clone()
@@ -700,10 +706,12 @@ impl ExtendedQueryHandler for Backend {
                         inner,
                         portal.statement.parameter_types.clone(),
                     ));
+                    note_portal_created(&session, &self.inner.engine, name);
                     client
                         .portal_store()
                         .put_portal(Arc::new(Portal::new_cursor(name.clone(), stored)));
                 }
+                note_portal_created(&session, &self.inner.engine, portal_name);
                 client.portal_store().put_portal(Arc::new(portal));
             }
             Some(Entry::Empty) => {
@@ -721,6 +729,7 @@ impl ExtendedQueryHandler for Backend {
                         ),
                     ))));
                 }
+                note_portal_created(&session, &self.inner.engine, portal_name);
                 client.portal_store().put_empty_portal(portal_name);
             }
             None => {
@@ -894,6 +903,44 @@ impl ExtendedQueryHandler for Backend {
             return Ok(());
         }
         lock_session(&session).deferred_binds_credit = 0;
+        // #622: executing a portal that does not (or no longer)
+        // exists is PostgreSQL's 34000 invalid_cursor_name, not
+        // pgwire's 26000 PortalNotFound. This is also the wire
+        // answer for a portal destroyed at transaction end.
+        {
+            let execute_name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+            if client.portal_store().get_portal(execute_name).is_none() {
+                let sent_name = message.name.as_deref().unwrap_or("");
+                mark_extended_error(client, &self.inner);
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "34000".to_owned(),
+                    format!("portal \"{sent_name}\" does not exist"),
+                ))));
+            }
+        }
+        // #622 class: a suspended/finished portal fetched while
+        // the transaction is aborted must not stream its rows —
+        // pgwire's fetch path bypasses `do_query`'s 25P02 gate,
+        // so enforce it here (an Initial portal still goes
+        // through do_query, whose gate and ROLLBACK TO handling
+        // decide; the pre-clear below runs after this check for
+        // those).
+        if client.transaction_status() == TransactionStatus::Error {
+            let execute_name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+            if let Some(Entry::Value(p)) = client.portal_store().get_portal(execute_name) {
+                let state_arc = p.state();
+                let st = state_arc.lock().await;
+                if !matches!(&*st, pgwire::api::portal::PortalExecutionState::Initial) {
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        SEVERITY_ERROR.to_owned(),
+                        "25P02".to_owned(),
+                        "current transaction is aborted, commands ignored until end of transaction block"
+                            .to_string(),
+                    ))));
+                }
+            }
+        }
         // Clear the aborted state before pgwire snapshots it (see
         // `clear_aborted_for_rollback_to`).
         {
@@ -948,6 +995,18 @@ impl ExtendedQueryHandler for Backend {
             let session = session_state(client, &self.inner.engine);
             pump_notifications_at_ext_start(client, &self.inner, &session).await?;
         }
+        // #624: Describe is rejected in the aborted state, as
+        // PostgreSQL rejects it with 25P02 (the pipeline-skip
+        // check above already consumed Describe after an error
+        // in the same cycle, silently).
+        if client.transaction_status() == TransactionStatus::Error {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                SEVERITY_ERROR.to_owned(),
+                "25P02".to_owned(),
+                "current transaction is aborted, commands ignored until end of transaction block"
+                    .to_string(),
+            ))));
+        }
         // Deferred Describe(portal) (Phase 7d, Bug #16): the
         // canonical pipelined shape is Bind -> Describe -> Execute
         // per row against the unnamed portal. When this bind was
@@ -984,10 +1043,13 @@ impl ExtendedQueryHandler for Backend {
         self._on_describe(client, message).await
     }
 
-    /// Close is a pipelined message like the others: after an
-    /// error the rest of the cycle until Sync is consumed
-    /// silently (#596), so a skipped Close neither answers nor
-    /// removes the statement/portal.
+    /// Close always runs, even in an error-skipped pipeline:
+    /// PostgreSQL answers CloseComplete for pipelined Close
+    /// messages after an error, and #622 showed skipping them
+    /// left the portal alive to publish rows from the discarded
+    /// transaction. (Transaction-end cleanup in the COMMIT/
+    /// ROLLBACK arms is the primary defence; this keeps Close
+    /// itself honest.) Tracking is dropped with the entry.
     async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -996,10 +1058,25 @@ impl ExtendedQueryHandler for Backend {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let session = session_state(client, &self.inner.engine);
-        if lock_session(&session).skip_until_sync {
-            return Ok(());
-        }
         let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        {
+            let mut guard = lock_session(&session);
+            match message.target_type {
+                b'S' => {
+                    guard.prepared_names.remove(name);
+                    guard
+                        .tx_journal
+                        .retain(|(is_stmt, n)| !*is_stmt || n != name);
+                }
+                b'P' => {
+                    guard.portal_names.retain(|n| n != name);
+                    guard
+                        .tx_journal
+                        .retain(|(is_stmt, n)| *is_stmt || n != name);
+                }
+                _ => {}
+            }
+        }
         match message.target_type {
             b'S' => {
                 client.portal_store().rm_statement(name);
@@ -1046,7 +1123,7 @@ impl ExtendedQueryHandler for Backend {
         let flush_result = flush_deferred(&self.inner, client).await;
         cancel_cycle_end(client);
         flush_result?;
-        {
+        let (sid, has_portals) = {
             let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
             g.skip_until_sync = false;
@@ -1055,8 +1132,22 @@ impl ExtendedQueryHandler for Backend {
             g.deferred_no_data.clear();
             g.deferred_parse_complete_after.clear();
             g.ext_notify_pumped = false;
-        }
+            (g.seq_session_id, !g.portal_names.is_empty())
+        };
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        // #622: this Sync ends the cycle's implicit transaction
+        // when no block is open (an autocommit cycle, or one
+        // whose COMMIT/ROLLBACK already ended the block) —
+        // leftover portals die here, hold cursors excepted.
+        // Inside an open block portals survive Sync, as in
+        // PostgreSQL (suspended portals fetch in later cycles).
+        if has_portals && !self.inner.engine.explicit_tx_is_active(sid) {
+            let session = session_state(client, &self.inner.engine);
+            lock_session(&session)
+                .portal_names
+                .retain(|n| n != pgwire::api::DEFAULT_NAME);
+            cleanup_after_tx_end(client, &session, true, false);
+        }
         // #596: if this cycle errored, the ReadyForQuery byte
         // must reflect whether the engine block still exists (a
         // failed COMMIT ended it: 'I', session usable; a failed

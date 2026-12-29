@@ -1194,6 +1194,109 @@ pub(super) fn drop_all_cursors(session: &std::sync::Mutex<SessionState>) {
     lock_session(session).cursors.clear();
 }
 
+/// #622: record a freshly parsed statement name. Returns the
+/// journal entry effect: a statement first parsed while this
+/// session's transaction block is open is journalled so a
+/// rollback ending can destroy it (PostgreSQL rolls back
+/// in-transaction preparations); one parsed outside a block is
+/// session-level and survives every ending.
+pub(super) fn note_statement_parsed(
+    session: &std::sync::Mutex<SessionState>,
+    engine: &Engine,
+    name: String,
+) {
+    let mut guard = lock_session(session);
+    let fresh = guard.prepared_names.insert(name.clone());
+    if fresh && engine.explicit_tx_is_active(guard.seq_session_id) {
+        guard.tx_journal.push((true, name));
+    }
+}
+
+/// #622: record a freshly bound portal name (also journalled
+/// when bound inside an open block, for savepoint rollback).
+pub(super) fn note_portal_created(
+    session: &std::sync::Mutex<SessionState>,
+    engine: &Engine,
+    name: &str,
+) {
+    let mut guard = lock_session(session);
+    if !guard.portal_names.iter().any(|n| n == name) {
+        guard.portal_names.push(name.to_string());
+    }
+    if engine.explicit_tx_is_active(guard.seq_session_id)
+        && !guard
+            .tx_journal
+            .iter()
+            .any(|(is_stmt, n)| !*is_stmt && n == name)
+    {
+        guard.tx_journal.push((false, name.to_string()));
+    }
+}
+
+/// #622: transaction-end cleanup of wire-layer cached state.
+/// PostgreSQL destroys every portal when a transaction ends,
+/// however it ends; statements created inside a block that
+/// rolled back (plain ROLLBACK, COMMIT of an aborted block, a
+/// failed COMMIT publish, an implicit-segment rollback) are
+/// destroyed with it, while statements parsed outside the block
+/// and statements carried by a successful COMMIT survive and
+/// run fresh (a new Bind makes a new portal). WITH HOLD cursor
+/// portals survive a successful COMMIT (and an idle Sync) —
+/// `keep_hold_cursors` — and die with every rollback ending,
+/// exactly like the cursors themselves (callers drop cursors
+/// first, so the hold set read here is the surviving set).
+pub(super) fn cleanup_after_tx_end<C>(
+    client: &mut C,
+    session: &std::sync::Mutex<SessionState>,
+    keep_hold_cursors: bool,
+    drop_journal_statements: bool,
+) where
+    C: ClientInfo + ClientPortalStore,
+    C::PortalStore: PortalStore,
+{
+    let (portal_names, journal) = {
+        let mut guard = lock_session(session);
+        let hold_names: Vec<String> = if keep_hold_cursors {
+            guard
+                .cursors
+                .iter()
+                .filter(|(_, c)| c.hold)
+                .map(|(n, _)| n.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let portal_names: Vec<String> = guard
+            .portal_names
+            .iter()
+            .filter(|n| !hold_names.contains(n))
+            .cloned()
+            .collect();
+        guard.portal_names.retain(|n| hold_names.contains(n));
+        let journal = std::mem::take(&mut guard.tx_journal);
+        guard.savepoint_journal.clear();
+        (portal_names, journal)
+    };
+    let store = client.portal_store();
+    for name in &portal_names {
+        store.rm_portal(name);
+    }
+    if drop_journal_statements {
+        let mut dropped: Vec<String> = Vec::new();
+        for (is_statement, name) in &journal {
+            if *is_statement && !dropped.contains(name) {
+                dropped.push(name.clone());
+                store.rm_statement(name);
+            }
+        }
+        if !dropped.is_empty() {
+            lock_session(session)
+                .prepared_names
+                .retain(|n| !dropped.contains(n));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Server-side COPY FROM / TO a file (COPY-FILE)
 // ---------------------------------------------------------------------------
@@ -1317,6 +1420,8 @@ pub(super) fn implicit_tx_begin(
         let mut guard = lock_session(session);
         guard.tx_params_snapshot = Some(guard.params.clone());
         guard.savepoint_params.clear();
+        guard.savepoint_journal.clear();
+        guard.tx_journal.clear();
         guard.tx_local_params.clear();
         guard.tx_local_saved.clear();
         guard.wrote_in_tx = false;
@@ -1409,16 +1514,21 @@ where
                 feed_last_write_seq(inner, client).await;
             }
             end_tx_params(session, false);
+            // #622: the segment's portals die with it (hold
+            // cursors survive, as at COMMIT).
+            cleanup_after_tx_end(client, session, true, false);
             Ok(())
         }
         Ok(Err(e)) => {
             drop_all_cursors(session);
             end_tx_params(session, true);
+            cleanup_after_tx_end(client, session, false, true);
             Err(map_engine_error(&e))
         }
         Err(_) => {
             drop_all_cursors(session);
             end_tx_params(session, true);
+            cleanup_after_tx_end(client, session, false, true);
             Err(err_info(
                 "XX000",
                 "internal error during COMMIT".to_string(),
@@ -1438,7 +1548,8 @@ pub(super) async fn implicit_tx_rollback<C>(
     session: &Arc<std::sync::Mutex<SessionState>>,
     client: &mut C,
 ) where
-    C: Sink<PgWireBackendMessage> + Unpin,
+    C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin,
+    C::PortalStore: PortalStore,
     C::Error: Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
@@ -1447,6 +1558,9 @@ pub(super) async fn implicit_tx_rollback<C>(
     let effects = inner.engine.explicit_tx_rollback(sid);
     lock_session(session).wrote_in_tx = false;
     end_tx_params(session, true);
+    // #622: portals (and any in-segment statements) die with the
+    // segment, exactly as at an explicit ROLLBACK.
+    cleanup_after_tx_end(client, session, false, true);
     if !effects.is_empty() {
         send_notice(
             client,
