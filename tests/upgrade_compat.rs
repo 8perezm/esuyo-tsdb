@@ -217,7 +217,7 @@ fn current_disk_format_marker_roundtrips() {
     // binary refuses a directory written by this build (see the fence
     // test below), and this build refuses older marked dirs (v7 and
     // v8 alike — `older_disk_format_markers_are_refused`).
-    assert_eq!(DISK_FORMAT_VERSION, 11);
+    assert_eq!(DISK_FORMAT_VERSION, 12);
 }
 
 #[test]

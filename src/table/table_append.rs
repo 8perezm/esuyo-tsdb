@@ -218,7 +218,7 @@ impl Table {
         let Some(ts_name) = ts_col.clone() else {
             return (None, true, None);
         };
-        let ts_path = storage.join(&ts_name);
+        let ts_path = storage.join(crate::types::column_file_name(&ts_name));
         // `.attrs` lives at the partition root (generation-independent).
         let flags = crate::attributes::read_attrs(root);
         let recorded = flags.as_ref().and_then(|f| f.get(&ts_name).copied());

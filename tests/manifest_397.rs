@@ -63,25 +63,27 @@ fn sample_manifest() -> PartitionManifest {
         grouped_attrs: BTreeMap::from([("sym".to_string(), true)]),
         columns: vec![
             ManifestColumn {
-                name: "ts".to_string(),
+                name: esuyo_tsdb::column_file_name("ts"),
                 kind: ManifestColumnKind::Fixed,
                 len: 7200,
                 crc: 0x1111_2222,
             },
             ManifestColumn {
-                name: "sym".to_string(),
+                name: esuyo_tsdb::column_file_name("sym"),
                 kind: ManifestColumnKind::Fixed,
                 len: 3600,
                 crc: 0x5555_6666,
             },
             ManifestColumn {
-                name: "tag".to_string(),
+                name: esuyo_tsdb::column_file_name("tag"),
                 kind: ManifestColumnKind::VarOffset,
                 len: 7208,
                 crc: 0x3333_4444,
             },
             ManifestColumn {
-                name: "tag~var".to_string(),
+                // `tag~var` contains no escapable characters, so its
+                // file stem is itself.
+                name: esuyo_tsdb::column_file_name("tag~var"),
                 kind: ManifestColumnKind::VarBlob,
                 len: 123,
                 crc: 0x7777_8888,

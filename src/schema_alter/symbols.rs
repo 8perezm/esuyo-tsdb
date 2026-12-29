@@ -405,7 +405,7 @@ pub(super) fn read_symbol_values(path: &Path, rows: usize) -> Result<Vec<u32>> {
 /// Atomically (temp+rename+fsync) write `<root>/<table>.cluster`
 /// for `cluster`, or remove it when `None` (design §4.3 step 5).
 pub(super) fn write_cluster_config(root: &Path, table: &str, cluster: Option<&str>) -> Result<()> {
-    let path = root.join(format!("{table}.cluster"));
+    let path = root.join(format!("{}.cluster", crate::types::column_file_name(table)));
     match cluster {
         None => {
             let _ = fs::remove_file(&path);
@@ -415,7 +415,10 @@ pub(super) fn write_cluster_config(root: &Path, table: &str, cluster: Option<&st
             Ok(())
         }
         Some(col) => {
-            let tmp = root.join(format!("{table}.cluster.alter-tmp"));
+            let tmp = root.join(format!(
+                "{}.cluster.alter-tmp",
+                crate::types::column_file_name(table)
+            ));
             {
                 let mut f = File::create(&tmp)?;
                 f.write_all(format!("{col}\n").as_bytes())?;

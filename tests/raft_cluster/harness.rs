@@ -833,22 +833,23 @@ pub(super) fn assert_sidecar_coverage(cluster: &Cluster) {
             .and_then(|text| esuyo_tsdb::parse_schema_text(&text).ok())
             .unwrap_or_default();
 
-        let mut cols: Vec<&String> = Vec::new();
+        let mut cols: Vec<String> = Vec::new();
         for (_, r) in entries {
             for (name, _) in &r.columns {
+                let name = name.as_str().to_string();
                 if !cols.contains(&name) {
                     cols.push(name);
                 }
             }
         }
-        for col in cols {
+        for col in &cols {
             let mut any_covered = false;
             let mut any_unverified = false;
             for (idx, r) in entries {
                 let status = r
                     .columns
                     .iter()
-                    .find(|(n, _)| n == col)
+                    .find(|(n, _)| n.as_str() == col.as_str())
                     .map(|(_, s)| s.clone())
                     .unwrap_or(ColumnChecksumStatus::Unverified);
                 let recorded_len = match &status {

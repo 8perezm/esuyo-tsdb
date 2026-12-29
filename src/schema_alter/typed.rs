@@ -310,7 +310,7 @@ pub(super) fn read_typed_range(
 /// `read_typed_range`); a malformed record is a hard error so a
 /// retype can never silently turn corrupt data into NULL.
 fn read_var_range(path: &Path, start: usize, count: usize) -> Result<TypedChunk> {
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob_path = crate::types::var_blob_path(path);
     let offsets = match fs::read(path) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -376,7 +376,7 @@ fn read_var_range(path: &Path, start: usize, count: usize) -> Result<TypedChunk>
 /// `read_var_range`: short/torn pairs pad with NULLs; a malformed
 /// record (bad tag / invalid UTF-8) is a hard error.
 fn read_text_var_range(path: &Path, start: usize, count: usize) -> Result<TypedChunk> {
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob_path = crate::types::var_blob_path(path);
     let offsets = match fs::read(path) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -477,7 +477,7 @@ pub(super) fn append_text_var_pair(
     start: usize,
     values: &[Option<String>],
 ) -> Result<()> {
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob_path = crate::types::var_blob_path(path);
     let offsets = fs::read(path)?;
     let at = start
         .checked_mul(8)
@@ -513,7 +513,7 @@ pub(super) fn write_filled_text_var_pair(
     rows: usize,
     value: Option<&str>,
 ) -> Result<()> {
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob_path = crate::types::var_blob_path(path);
     let mut offsets: Vec<u8> = Vec::with_capacity((rows + 1) * 8);
     let mut blob_bytes: Vec<u8> = Vec::new();
     offsets.extend_from_slice(&0u64.to_le_bytes());
@@ -548,7 +548,7 @@ pub(super) fn decimal_for_var_target(def: &ColumnDef, d: Decimal) -> Result<Deci
 /// blob) holding exactly `values`. NULL rows produce zero-length
 /// spans (design §5.4).
 pub(super) fn write_var_pair(path: &Path, values: &[Option<Decimal>]) -> Result<()> {
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob_path = crate::types::var_blob_path(path);
     let mut off = File::create(path)?;
     let mut blob = File::create(&blob_path)?;
     let mut len = 0u64;
@@ -570,7 +570,7 @@ pub(super) fn write_var_pair(path: &Path, values: &[Option<Decimal>]) -> Result<
 /// the number of rows already encoded (offsets has `start + 1`
 /// entries); the blob prefix length is read from that last offset.
 pub(super) fn append_var_pair(path: &Path, start: usize, values: &[Option<Decimal>]) -> Result<()> {
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob_path = crate::types::var_blob_path(path);
     let offsets = fs::read(path)?;
     let at = start
         .checked_mul(8)
@@ -1191,7 +1191,7 @@ pub(super) fn write_empty_var_pair(path: &Path, rows: usize) -> Result<()> {
     let offsets = vec![0u8; (rows.saturating_add(1)).saturating_mul(8)];
     f.write_all(&offsets)?;
     f.sync_all()?;
-    let blob = PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+    let blob = crate::types::var_blob_path(path);
     File::create(&blob)?.sync_all()?;
     Ok(())
 }
@@ -1273,6 +1273,28 @@ pub(super) fn default_row_bytes(
             ));
         }
     })
+}
+
+/// Blob record bytes of one variable-numeric default value: the
+/// payload a REPAIR var-pair fill repeats per row (empty for a
+/// NULL default — NULL rows are zero-length spans). Var-tier
+/// values are `to_var_blob` records, NOT fixed-tier coeffs, and
+/// var columns have no materialisable fixed width.
+pub(super) fn var_default_record(
+    def: &ColumnDef,
+    default: &Option<ColumnDefault>,
+) -> Result<Vec<u8>> {
+    match default {
+        None => Ok(Vec::new()),
+        Some(ColumnDefault::Numeric(d)) => {
+            Ok(decimal_for_var_target(def, d.clone())?.to_var_blob())
+        }
+        Some(other) => Err(type_err(format!(
+            "default for variable column {:?} has type {}, expected NUMERIC",
+            def.name,
+            other.ty().as_str()
+        ))),
+    }
 }
 
 pub(super) fn write_repeated(file: &mut File, row: &[u8], count: usize) -> Result<()> {

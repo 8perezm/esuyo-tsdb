@@ -886,13 +886,15 @@ pub(super) fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsRe
             continue; // compressed generation: raw files legitimately absent
         }
         let schema_files = schema_column_files(&schema);
-        let entries: Vec<(String, u64, u32)> = by_rel
+        let entries: Vec<(crate::types::FileStem, u64, u32)> = by_rel
             .get(&join_rel(&storage_rel, crate::partition::CHECKSUMS_FILE))
             .and_then(|(_, p)| fs::read(p).ok())
             .and_then(|b| crate::partition::parse_checksums(&b).ok())
             .unwrap_or_default();
-        let entry_lengths: Vec<(String, u64)> =
-            entries.iter().map(|(n, l, _)| (n.clone(), *l)).collect();
+        let entry_lengths: Vec<(String, u64)> = entries
+            .iter()
+            .map(|(n, l, _)| (n.as_str().to_string(), *l))
+            .collect();
         let mut evidence_lengths = entry_lengths.clone();
         evidence_lengths.extend(schema_files.iter().filter_map(|name| {
             by_rel
@@ -919,7 +921,7 @@ pub(super) fn scan_effective_missing_columns(resolved: &ResolvedBackup) -> OpsRe
                 // 0-byte column files beside a sidecar recording 0.
                 Some((0, _))
                     if !name.ends_with(crate::types::VAR_BLOB_SUFFIX)
-                        && match entries.iter().find(|(n, _, _)| n == name) {
+                        && match entries.iter().find(|(n, _, _)| n.as_str() == name) {
                             Some((_, recorded, _)) => *recorded > 0,
                             None => has_evidence,
                         } =>

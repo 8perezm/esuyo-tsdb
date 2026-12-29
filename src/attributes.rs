@@ -649,8 +649,10 @@ impl GroupIndex {
     }
 
     /// Path of the `.gidx` file for `col` inside partition `dir`.
+    /// The stem is the escaped column file name (#565/#566), so it
+    /// can never equal a real dotted column's file.
     pub fn file_path(dir: &Path, col: &str) -> PathBuf {
-        dir.join(format!("{col}.gidx"))
+        dir.join(format!("{}.gidx", crate::types::column_file_name(col)))
     }
 
     /// Persist to `<dir>/<col>.gidx` atomically (temp + rename).
@@ -670,7 +672,7 @@ impl GroupIndex {
         for &p in self.positions.as_slice() {
             bytes.extend_from_slice(&p.to_le_bytes());
         }
-        let tmp = dir.join(format!("{col}.gidx.tmp"));
+        let tmp = dir.join(format!("{}.gidx.tmp", crate::types::column_file_name(col)));
         {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;
@@ -893,9 +895,10 @@ impl PartedIndex {
         symbols.iter().map(|&s| self.slice(s)).collect()
     }
 
-    /// Path of the `.parted` file for `col` inside partition `dir`.
+    /// Path of the `.parted` file for `col` inside partition `dir`
+    /// (escaped stem, see `GroupIndex::file_path`).
     pub fn file_path(dir: &Path, col: &str) -> PathBuf {
-        dir.join(format!("{col}.parted"))
+        dir.join(format!("{}.parted", crate::types::column_file_name(col)))
     }
 
     /// Persist deterministically (temp + fsync + rename).
@@ -911,7 +914,10 @@ impl PartedIndex {
         for &o in &self.offsets {
             bytes.extend_from_slice(&o.to_le_bytes());
         }
-        let tmp = dir.join(format!("{col}.parted.tmp"));
+        let tmp = dir.join(format!(
+            "{}.parted.tmp",
+            crate::types::column_file_name(col)
+        ));
         {
             use std::io::Write;
             let mut f = std::fs::File::create(&tmp)?;

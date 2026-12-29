@@ -2428,7 +2428,7 @@ fn wal_seal_body_pin_inner(
 ) -> Option<bool> {
     let body_rows = live.body_rows as usize;
     let read_fixed = |name: &str, width: usize| -> Option<Vec<u8>> {
-        let bytes = std::fs::read(decoded.join(name)).ok()?;
+        let bytes = std::fs::read(decoded.join(crate::types::column_file_name(name))).ok()?;
         if bytes.len() < body_rows.saturating_mul(width) {
             return None;
         }
@@ -2569,15 +2569,27 @@ fn wal_seal_body_pin_inner(
                 if surviving {
                     let fin = fin.expect("surviving column");
                     if def.is_var_blob_storage() {
-                        std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
-                        let blob = crate::types::var_blob_file_name(&fin.name);
-                        let blob_dst = crate::types::var_blob_file_name(&def.name);
+                        std::fs::copy(
+                            decoded.join(crate::types::column_file_name(&fin.name)),
+                            hybrid.join(crate::types::column_file_name(&def.name)),
+                        )
+                        .ok()?;
+                        let blob = crate::types::var_blob_file_name(
+                            &crate::types::column_file_name(&fin.name),
+                        );
+                        let blob_dst = crate::types::var_blob_file_name(
+                            &crate::types::column_file_name(&def.name),
+                        );
                         let src_blob = decoded.join(&blob);
                         if src_blob.exists() {
                             std::fs::copy(&src_blob, hybrid.join(&blob_dst)).ok()?;
                         }
                     } else {
-                        std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
+                        std::fs::copy(
+                            decoded.join(crate::types::column_file_name(&fin.name)),
+                            hybrid.join(crate::types::column_file_name(&def.name)),
+                        )
+                        .ok()?;
                     }
                 } else {
                     if def.is_var_blob_storage() {
@@ -2608,7 +2620,8 @@ fn wal_seal_body_pin_inner(
                         let hi = lo.saturating_add(def.width());
                         buf.extend_from_slice(segbytes.get(lo..hi)?);
                     }
-                    std::fs::write(hybrid.join(&def.name), buf).ok()?;
+                    std::fs::write(hybrid.join(crate::types::column_file_name(&def.name)), buf)
+                        .ok()?;
                 }
             }
             crate::partition::body_content_crc(&hybrid, seal_schema, live.body_rows).ok()
@@ -3203,5 +3216,98 @@ mod apply_barrier_target_tests {
             entries: vec![seal_b, ddl],
         });
         assert!(!ok, "one root-wide entry must make the batch root-wide");
+    }
+}
+
+#[cfg(test)]
+mod wal_pin_dotted_tests_571 {
+    use super::*;
+    use crate::repl::log::{Wal, WalConfig};
+    use crate::types::{ColumnDef, ColumnType};
+
+    /// #571: the WAL seal body pin must read the *encoded* live files.
+    /// With a seal record in the WAL and a deliberately wrong recorded
+    /// body CRC, a working pin computes the body CRC and returns
+    /// `Some(false)`; reading raw logical names fails the first copy
+    /// and returns `None` (fail-closed) for dotted columns only.
+    fn pin_case(ts: &str, sym: &str) -> Option<bool> {
+        let wal_dir = tempfile::tempdir().unwrap().path().join("wal");
+        let wal = Wal::open(&wal_dir, WalConfig::default()).unwrap();
+        let schema = vec![
+            ColumnDef::with_id(ts, ColumnType::Timestamp, 1).unwrap(),
+            ColumnDef::with_id(sym, ColumnType::Symbol, 2).unwrap(),
+        ];
+        let date = Date::new(2026, 12, 11).unwrap();
+        wal.append(
+            RecordKind::CreateTable {
+                name: "t".to_string(),
+                schema: schema.clone(),
+                cluster_by: Some(sym.to_string()),
+                primary_key: Vec::new(),
+            },
+            1,
+        )
+        .unwrap();
+        wal.append(
+            RecordKind::SealPartition {
+                table: "t".to_string(),
+                date,
+                target_rows: Some(1),
+                expected_epoch: Some(0),
+            },
+            1,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("gen-000001");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(
+            storage.join(crate::types::column_file_name(ts).as_str()),
+            1_700_000_000_000_000_000i64.to_le_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            storage.join(crate::types::column_file_name(sym).as_str()),
+            0u32.to_le_bytes(),
+        )
+        .unwrap();
+        let live = crate::partition::LayoutDesc {
+            body_rows: 1,
+            epoch: 1,
+            body_crc: 0xDEAD_BEEF,
+            ..Default::default()
+        };
+        let mut dict_index: HashMap<String, u32> = HashMap::new();
+        dict_index.insert("S0".to_string(), 0);
+        wal_seal_body_pin_inner(
+            &wal,
+            "t",
+            date,
+            &storage,
+            &schema,
+            &live,
+            100,
+            &storage,
+            ts,
+            sym,
+            1,
+            2,
+            vec!["S0".to_string()],
+            dict_index,
+        )
+    }
+
+    #[test]
+    fn wal_seal_body_pin_dotted_columns_571() {
+        assert_eq!(
+            pin_case("ts", "sym"),
+            Some(false),
+            "control: pin computes the CRC and mismatches the recorded one"
+        );
+        assert_eq!(
+            pin_case("ts.a", "sym.b"),
+            Some(false),
+            "dotted: pin must read encoded live files, not fail closed on raw names"
+        );
     }
 }

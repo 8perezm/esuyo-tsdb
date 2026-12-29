@@ -1059,7 +1059,9 @@ impl CompressionPlan {
             if line.codec == crate::compress::CodecId::Raw {
                 continue;
             }
-            let path = storage_dir.join(crate::compress::cz_file_name(&def.name));
+            let path = storage_dir.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             let bytes = fs::read(&path).map_err(|e| {
                 Error::CorruptColumnFile(format!(
                     "encoded column {} unreadable: {e}",
@@ -1099,7 +1101,9 @@ impl CompressionPlan {
             if line.codec == crate::compress::CodecId::Raw {
                 continue;
             }
-            let path = storage_dir.join(crate::compress::cz_file_name(&def.name));
+            let path = storage_dir.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             let bytes = fs::read(&path).map_err(|e| {
                 Error::CorruptColumnFile(format!(
                     "encoded column {} unreadable: {e}",
@@ -1431,9 +1435,11 @@ pub(super) fn column_file_snapshot(
 ) -> Vec<(Option<u64>, Option<std::time::SystemTime>)> {
     schema
         .iter()
-        .map(|column| match fs::metadata(storage.join(&column.name)) {
-            Ok(meta) => (Some(meta.len()), meta.modified().ok()),
-            Err(_) => (None, None),
+        .map(|column| {
+            match fs::metadata(storage.join(crate::types::column_file_name(&column.name))) {
+                Ok(meta) => (Some(meta.len()), meta.modified().ok()),
+                Err(_) => (None, None),
+            }
         })
         .collect()
 }
