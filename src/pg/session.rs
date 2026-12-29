@@ -151,10 +151,12 @@ where
     let (pid, _) = client.pid_and_secret_key();
     let addr = client.socket_addr();
     let metadata = client.metadata();
+    // Display only (pg_stat_activity): an absent identity stays
+    // absent (#631) instead of impersonating the bootstrap user.
     let user = metadata
         .get(pgwire::api::METADATA_USER)
         .cloned()
-        .unwrap_or_else(|| "esuyo".to_string());
+        .unwrap_or_default();
     let app = metadata
         .get("application_name")
         .cloned()
@@ -465,11 +467,19 @@ where
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
+        // #631: absent identity never defaults to the bootstrap
+        // superuser. A connection that reaches statement handling
+        // without a startup user (refused at startup by
+        // EnumStartupHandler; this is the defence-in-depth second
+        // layer for any other route) registers as the empty,
+        // unprivileged identity "" — not a catalog role and not
+        // the bootstrap user, so identity_for_session yields
+        // superuser=false and server-path authority is refused.
         let user = client
             .metadata()
             .get(pgwire::api::METADATA_USER)
             .cloned()
-            .unwrap_or_else(|| engine.bootstrap_user());
+            .unwrap_or_default();
         state.auth_user = user.clone();
         engine.register_role_session(state.seq_session_id, &user);
         // Startup timezone/styles: seed from the

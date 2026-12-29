@@ -110,6 +110,20 @@ mkdir import
 The directory must already exist and be separate from the data directory. Paths
 are relative to it, and nothing outside it can be reached.
 
+Only a superuser can use these server files; table privileges on their own are
+not enough. It is your session's current role that counts, after any
+`SET ROLE`. After `SET ROLE` to a role that is not a superuser, server-side
+`COPY` is refused until you `RESET ROLE`, even when that role holds the table
+privileges. A grant on its own is enough for the client forms:
+`COPY ... FROM STDIN` needs `INSERT`, and `COPY ... TO STDOUT`, `\copy` and the
+driver copy functions follow their table privileges, with no superuser needed.
+Server files are the exception: a table grant never reaches a file on the
+server, and creating a role named `pg_read_server_files` or
+`pg_write_server_files` grants nothing. See
+[Users and privileges](/docs/run/users-and-privileges/).
+Through the [gateway](/docs/run/gateway/), the same rule follows your login,
+not the gateway's backend login.
+
 ```sql
 CREATE TABLE stock (ts TIMESTAMP, item SYMBOL, quantity BIGINT);
 INSERT INTO stock VALUES
@@ -144,5 +158,6 @@ Run a server-side `COPY ... FROM` outside a
 [transaction](/docs/write/transactions/) block. For files larger than 1 GiB,
 raise `--copy-file-max-bytes`.
 
-Everyone who can use `COPY` shares this folder. Use it for files that all your
-[users](/docs/run/users-and-privileges/) may read and replace.
+Superusers share this folder with each other. Use it for files that your
+superusers may read and replace, and keep other files for your applications
+on your own machines, moved with `\copy` or a driver copy function.
