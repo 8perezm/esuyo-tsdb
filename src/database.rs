@@ -1999,7 +1999,11 @@ impl Database {
         // Tier configuration loads after the lock decision (missing
         // recorded roots refuse the open in both modes) and before
         // recovery (journal roll-forward settles placements first).
-        let tiers = crate::tiering::TierRegistry::load(&root, configured_tiers, !read_only)?;
+        // #524: deferred persistence — `.tiers` is written only
+        // after the tier owner locks below succeed, so a refused
+        // tier add leaves no durable configuration behind.
+        let tiers =
+            crate::tiering::TierRegistry::load_deferred(&root, configured_tiers, !read_only)?;
         // #514: one owner per tier root. A writer open takes, per
         // non-hot tier root, the exclusive `<tier-root>/.lock` plus
         // the directory intention locks (shared on ancestors,
@@ -2047,6 +2051,11 @@ impl Database {
             // No post-lock probe (round 4): the directory locks
             // taken in step 1 (and for the hot root above) are the
             // whole nesting proof, in either start order.
+            // #524: every tier-add refusal check has now passed
+            // (validation in `load_deferred`, owner + directory
+            // locks here) — only now persist `.tiers`, so a refused
+            // add cannot block a later legitimate plain restart.
+            tiers.persist_tiers()?;
         }
         let db = Database {
             root: root.clone(),

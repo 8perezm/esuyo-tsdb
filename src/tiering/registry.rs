@@ -194,7 +194,8 @@ impl std::fmt::Debug for TierRegistry {
 }
 
 impl TierRegistry {
-    /// Load (or create) the registry for a database at `hot_root`.
+    /// Load (or create) the registry for a database at `hot_root`,
+    /// persisting the merged tier configuration at the end.
     ///
     /// `configured` tiers come from the command line / engine options:
     /// a configured root that does not exist yet is created; a root
@@ -202,7 +203,28 @@ impl TierRegistry {
     /// that is missing REFUSES the open — booting without it would
     /// silently hide every partition placed there. Configured tiers
     /// override persisted ones by name and are persisted back.
+    ///
+    /// Production opens go through [`Self::load_deferred`] instead
+    /// (#524): a refused open (e.g. a tier root owned by another
+    /// live server) must leave nothing persisted, so the caller
+    /// persists only after every refusal check has passed.
     pub fn load(
+        hot_root: &Path,
+        configured: &[(String, PathBuf)],
+        writable: bool,
+    ) -> Result<Arc<Self>> {
+        let registry = Self::load_deferred(hot_root, configured, writable)?;
+        registry.persist_tiers()?;
+        Ok(registry)
+    }
+
+    /// Like [`Self::load`] but WITHOUT persisting `.tiers`: every
+    /// validation runs and any missing explicitly-configured tier
+    /// directory is created, yet the merged configuration is written
+    /// only when the caller later invokes [`Self::persist_tiers`] —
+    /// `Database` does so after the tier owner locks are taken, so a
+    /// refused tier add leaves no durable configuration behind (#524).
+    pub(crate) fn load_deferred(
         hot_root: &Path,
         configured: &[(String, PathBuf)],
         writable: bool,
@@ -253,6 +275,22 @@ impl TierRegistry {
             tiers.insert(name.clone(), resolved);
             explicitly_configured.insert(name);
         }
+        // #524: validate EVERY root (and the persisted placements)
+        // before creating any directory: a refused tier add must
+        // leave nothing persisted — no `.tiers` write (deferred to
+        // `persist_tiers`) and no tier directory created for an
+        // earlier, valid tier of the same refused add.
+        let locations = load_persisted_locations(hot_root);
+        for (date, tier) in &locations {
+            if !tiers.contains_key(tier) {
+                return Err(tier_unavailable(format!(
+                    "partition {date} is placed in tier {tier:?} but that tier is not \
+                     configured in {} (refusing to hide it); configure --tier {tier}=<root> \
+                     or restore the tier configuration",
+                    hot_root.join(TIERS_FILE).display()
+                )));
+            }
+        }
         // Validate every non-hot root.
         let hot_canon = canonical_or_absolute(hot_root);
         let mut seen_roots: Vec<(PathBuf, String)> = Vec::new();
@@ -282,51 +320,47 @@ impl TierRegistry {
                 )));
             }
             seen_roots.push((canon.clone(), name.clone()));
-            if !root.is_dir() {
-                if explicitly_configured.contains(name) {
-                    if let Some(parent) = root.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent)?;
-                        }
-                    }
-                    fs::create_dir_all(root)?;
-                    // M2: re-check after creation (a symlink could have
-                    // appeared / the resolved path could have changed).
-                    let re = absolute_tier_root(root)?;
-                    if re != canon || overlaps_hot(&re) {
-                        return Err(tier_error(format!(
-                            "tier {name:?} root {} changed or overlaps the hot root during \
-                             creation (refusing symlinked/nested tier roots)",
-                            root.display()
-                        )));
-                    }
-                    if let Some(parent) = root.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            crate::partition::sync_dir(parent).ok();
-                        }
-                    }
-                    crate::partition::sync_dir(root).ok();
-                } else {
-                    return Err(tier_unavailable(format!(
-                        "tier {name:?} root {} is missing (recorded in {}); refusing to open: \
-                         partitions placed in this tier would be invisible. Restore the \
-                         directory or remove the tier from {} and move its partitions back first",
-                        root.display(),
-                        hot_root.join(TIERS_FILE).display(),
-                        hot_root.join(TIERS_FILE).display()
-                    )));
-                }
-            }
-        }
-        let locations = load_persisted_locations(hot_root);
-        for (date, tier) in &locations {
-            if !tiers.contains_key(tier) {
+            if !root.is_dir() && !explicitly_configured.contains(name) {
                 return Err(tier_unavailable(format!(
-                    "partition {date} is placed in tier {tier:?} but that tier is not \
-                     configured in {} (refusing to hide it); configure --tier {tier}=<root> \
-                     or restore the tier configuration",
+                    "tier {name:?} root {} is missing (recorded in {}); refusing to open: \
+                     partitions placed in this tier would be invisible. Restore the \
+                     directory or remove the tier from {} and move its partitions back first",
+                    root.display(),
+                    hot_root.join(TIERS_FILE).display(),
                     hot_root.join(TIERS_FILE).display()
                 )));
+            }
+        }
+        // All validations passed: create any missing explicitly
+        // configured tier root (the only mutation of a load).
+        for (name, root) in tiers.iter().filter(|(n, _)| n.as_str() != HOT_TIER) {
+            if !root.is_dir() {
+                let canon = absolute_tier_root(root)?;
+                if let Some(parent) = root.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::create_dir_all(root)?;
+                // M2: re-check after creation (a symlink could have
+                // appeared / the resolved path could have changed).
+                let re = absolute_tier_root(root)?;
+                if re != canon || overlaps_hot(&re) {
+                    // #524: drop the directory just created (only
+                    // succeeds while it is still empty).
+                    let _ = fs::remove_dir(root);
+                    return Err(tier_error(format!(
+                        "tier {name:?} root {} changed or overlaps the hot root during \
+                         creation (refusing symlinked/nested tier roots)",
+                        root.display()
+                    )));
+                }
+                if let Some(parent) = root.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        crate::partition::sync_dir(parent).ok();
+                    }
+                }
+                crate::partition::sync_dir(root).ok();
             }
         }
         let policy = load_persisted_policy(hot_root);
@@ -352,20 +386,28 @@ impl TierRegistry {
             move_seq: AtomicU64::new(0),
             poison_check: std::sync::RwLock::new(None),
         });
-        if writable {
-            // Persist the merged non-hot configuration (rewrites the
-            // file when CLI flags extended it; identical content is a
-            // cheap no-op rewrite at open only when it changed).
-            let merged: BTreeMap<String, PathBuf> = registry
-                .tiers()
-                .into_iter()
-                .filter(|(n, _)| n != HOT_TIER)
-                .collect();
-            if !merged.is_empty() || hot_root.join(TIERS_FILE).exists() {
-                registry.persist_tiers_file(&merged)?;
-            }
-        }
         Ok(registry)
+    }
+
+    /// Persist the merged non-hot tier configuration to `.tiers`
+    /// (rewrites the file when CLI flags extended it; identical
+    /// content is a cheap no-op rewrite at open only when it
+    /// changed). No-op for a read-only registry. Callers opening a
+    /// database invoke this only after every tier-add refusal check
+    /// has passed (#524), so a refused add persists nothing.
+    pub(crate) fn persist_tiers(&self) -> Result<()> {
+        if !self.is_writable() {
+            return Ok(());
+        }
+        let merged: BTreeMap<String, PathBuf> = self
+            .tiers()
+            .into_iter()
+            .filter(|(n, _)| n != HOT_TIER)
+            .collect();
+        if !merged.is_empty() || self.hot_root.join(TIERS_FILE).exists() {
+            self.persist_tiers_file(&merged)?;
+        }
+        Ok(())
     }
 
     fn persist_tiers_file(&self, tiers: &BTreeMap<String, PathBuf>) -> Result<()> {

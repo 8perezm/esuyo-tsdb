@@ -834,6 +834,188 @@ fn continuous_writers_do_not_starve_finalization() {
     assert!(acquisitions.load(Ordering::SeqCst) > 0);
 }
 
+/// #524: a refused tier add (tier root owned by another live
+/// server in this process) must leave nothing persisted in the
+/// adding hot root: no `.tiers` record, so a later restart of the
+/// same hot root WITHOUT `--tier` opens normally even after the
+/// other server's root is removed.
+#[test]
+fn refused_tier_add_persists_nothing_524() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let live_root = tmp.path().join("live");
+    let hot = tmp.path().join("outer");
+    fs::create_dir_all(&live_root).expect("live root");
+    // Server A lives on `live_root`.
+    let a = crate::Database::open(&live_root).expect("A open");
+    // B tries to add A's live root as its warm tier: refused.
+    let refused =
+        crate::Database::open_with_tiers(&hot, &[("warm".to_string(), live_root.clone())]);
+    let err = match refused {
+        Ok(_) => panic!("tier add of a root owned by a live server must refuse"),
+        Err(e) => e,
+    };
+    eprintln!("524 refused add error: {err}");
+    assert!(
+        !hot.join(TIERS_FILE).exists(),
+        "#524: refused tier add must not persist {} (found: {:?})",
+        TIERS_FILE,
+        fs::read_to_string(hot.join(TIERS_FILE))
+    );
+    drop(a);
+    // Remove the other server's root entirely; B's hot root must
+    // still open plainly (the pre-fix `.tiers` made this refuse
+    // with "tier warm root ... is missing").
+    fs::remove_dir_all(&live_root).expect("remove live root");
+    let b = crate::Database::open(&hot).expect("B plain reopen after refused add");
+    drop(b);
+    eprintln!("524 CASES N=1 refused_add_no_persist=true reopen_ok=true");
+}
+
+/// #524 (happy path control): a successful tier add DOES persist
+/// `.tiers`, and a later plain open reloads the tier.
+#[test]
+fn successful_tier_add_persists_tiers_524() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    fs::create_dir_all(&warm).expect("warm");
+    let db = crate::Database::open_with_tiers(&hot, &[("warm".to_string(), warm.clone())])
+        .expect("open with tier");
+    let persisted = fs::read_to_string(hot.join(TIERS_FILE)).expect(".tiers persisted");
+    assert!(
+        persisted.contains("warm\t"),
+        ".tiers content: {persisted:?}"
+    );
+    drop(db);
+    let db2 = crate::Database::open(&hot).expect("plain reopen reloads tier");
+    assert!(db2.tiers().tier_root("warm").is_some());
+    drop(db2);
+}
+
+/// #524: a tier-add validation refusal (second tier overlaps the
+/// hot root) must create NOTHING for the first, valid tier either:
+/// all roots are validated before any directory is created.
+#[test]
+fn refused_tier_add_creates_no_tier_dirs_524() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("hot");
+    let aaa = tmp.path().join("aaa");
+    let inside_hot = hot.join("nested");
+    fs::create_dir_all(&hot).expect("hot");
+    let loaded = TierRegistry::load(
+        &hot,
+        &[
+            ("aaa".to_string(), aaa.clone()),
+            ("zzz".to_string(), inside_hot),
+        ],
+        true,
+    );
+    assert!(loaded.is_err(), "overlapping tier must refuse");
+    assert!(
+        !aaa.exists(),
+        "#524: refused add must not create the valid tier's dir"
+    );
+    assert!(
+        !hot.join(TIERS_FILE).exists(),
+        "#524: refused add must not persist .tiers"
+    );
+}
+
+/// #524: refused moves leave nothing persisted: unknown tier,
+/// destination-exists and inside-fence authorization denial all
+/// refuse before (or clean up after) any journal/location write.
+#[test]
+fn refused_moves_persist_nothing_524() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let registry = registry_with_warm(tmp.path());
+    let hot = tmp.path().join("hot");
+    let warm = tmp.path().join("warm");
+    let date = Date::new(2026, 12, 11).expect("date");
+    let src_dir = hot.join(date.to_string());
+    fs::create_dir_all(src_dir.join("t")).expect("src date dir");
+    fs::write(src_dir.join("t").join("f"), b"data").expect("src file");
+
+    let no_journal = |reg_hot: &Path| -> bool {
+        fs::read_dir(reg_hot)
+            .expect("hot dir")
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".tier-move-"))
+    };
+    let locations = || load_persisted_locations(&hot);
+
+    // Unknown target tier.
+    let err = registry
+        .move_date(date, "bogus", MoveOptions::default())
+        .expect_err("unknown tier must refuse");
+    assert!(err.to_string().contains("unknown tier"), "{err}");
+    assert!(no_journal(&hot), "unknown-tier move wrote a journal");
+    assert!(
+        locations().is_empty(),
+        "unknown-tier move persisted a location"
+    );
+    assert!(
+        src_dir.join("t").join("f").exists(),
+        "source must stay intact"
+    );
+
+    // Destination already exists.
+    let dst_dir = warm.join(date.to_string());
+    fs::create_dir_all(dst_dir.join("t")).expect("dst date dir");
+    fs::write(dst_dir.join("t").join("other"), b"other").expect("dst file");
+    let err = registry
+        .move_date(date, "warm", MoveOptions::default())
+        .expect_err("existing destination must refuse");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(no_journal(&hot), "dst-exists move wrote a journal");
+    assert!(
+        locations().is_empty(),
+        "dst-exists move persisted a location"
+    );
+    assert!(
+        src_dir.join("t").join("f").exists() && dst_dir.join("t").join("other").exists(),
+        "both copies must stay intact"
+    );
+    fs::remove_dir_all(&dst_dir).expect("remove dst");
+
+    // Authorization denied inside the finalization fence: the
+    // copy happened, but staging + journal must be cleaned up and
+    // no location switch persisted.
+    let deny = |_d: Date| -> Result<()> { Err(Error::Repl("denied-524".to_string())) };
+    let opts = MoveOptions {
+        finalize_check: Some(&deny),
+        ..MoveOptions::default()
+    };
+    let err = registry
+        .move_date(date, "warm", opts)
+        .expect_err("fence denial must refuse the move");
+    assert!(err.to_string().contains("denied-524"), "{err}");
+    assert!(no_journal(&hot), "denied move left a journal");
+    assert!(locations().is_empty(), "denied move persisted a location");
+    assert!(!warm.join(STAGING_DIR).exists(), "denied move left staging");
+    assert!(!dst_dir.exists(), "denied move published a destination");
+    assert!(
+        src_dir.join("t").join("f").exists(),
+        "source must stay intact"
+    );
+
+    // Refused policy (unknown tier) leaves `.tier-policy` untouched.
+    registry
+        .set_policy(vec![("warm".to_string(), 30)])
+        .expect("valid policy");
+    let before = fs::read_to_string(hot.join(POLICY_FILE)).expect("policy file");
+    let err = registry
+        .set_policy(vec![("bogus".to_string(), 7)])
+        .expect_err("unknown-tier policy must refuse");
+    assert!(err.to_string().contains("unknown tier"), "{err}");
+    assert_eq!(
+        fs::read_to_string(hot.join(POLICY_FILE)).expect("policy file after refusal"),
+        before,
+        "refused policy must not rewrite .tier-policy"
+    );
+    assert_eq!(registry.policy(), vec![("warm".to_string(), 30)]);
+    eprintln!("524 MOVE CASES N=4 refusals_clean=true");
+}
+
 #[test]
 fn today_date_local_matches_session_zone_conversion() {
     let zone = crate::sql::tz::current_zone();
