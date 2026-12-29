@@ -111,7 +111,28 @@ starting at 1 and a `term`. Frame format (all little-endian):
   in a sealed segment is a hard `Error::CorruptLog`.
 - Retention (`--wal-retain-bytes`, `--wal-retain-segments`) compacts
   whole sealed segments only; `compact_before(seq)`/`truncate_after(seq)`
-  support snapshot bases and divergence repair.
+  support snapshot bases and divergence repair. The byte budget is
+  **bounded by default** (256 MiB; `--wal-retain-bytes 0` is an
+  explicit unlimited opt-out), so a standalone/manual node's WAL
+  stays near the budget plus the active segment instead of growing
+  forever. The sweep runs on the leader write path (throttled to
+  1/s) and at startup, and never deletes a record recovery still
+  needs: deletion clamps below the persisted applied, data-synced
+  and seal-synced watermarks (syncing the data tree first when
+  that floor binds), any open transaction, any unpublished
+  seal/vacuum record, and the damaged-partition fence; the purge
+  itself writes the fsynced `BASE` header before unlinking any
+  segment, so a crash at any point reopens consistently. While
+  `--archive-wal` is configured the sweep additionally never
+  purges a sealed segment before the archiver has copied it
+  completely (point-in-time recovery reads the archive, never the
+  live dir). Two consequences to know: a manual follower that
+  falls behind the retained head resyncs from a full snapshot
+  instead of streaming, and a `SUBSCRIBE` resume cursor older
+  than the retained head is refused loudly rather than silently
+  rebased. Raft mode does not use this budget — its purge follows
+  snapshot coverage — and an in-memory engine never purges (its
+  WAL is the only store and restarts replay it from seq 1).
 
 Record kinds (`src/repl/record.rs`): `Noop` (1), `TermStart{term}` (2),
 `CreateTable{name,schema,cluster_by}` (3), `DropTable{name}` (4),
@@ -618,7 +639,7 @@ unknown admin operation). In Raft mode `compact` instead maps to the
 --wal-sync <always|batch|none>       (default batch)
 --wal-dir <path>                     (default <data-dir>/wal)
 --wal-segment-bytes <n>              (default 67108864)
---wal-retain-bytes <n>               (0 = unlimited)
+--wal-retain-bytes <n>               (default 268435456; 0 = unlimited)
 --wal-retain-segments <n>            (0 = no minimum)
 --ack-mode <local|replicas=N>        (default local)
 --ack-timeout-ms <n>                 (default 5000)

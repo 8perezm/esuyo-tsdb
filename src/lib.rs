@@ -139,6 +139,7 @@ pub use repl::apply::{set_checkpoint_sync_delay_ms, set_epoch_marker_fault};
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
     ReplState, Role, UpdateColumnPatch, UpdatePartitionCommit, Wal, WalConfig, WalSync,
+    DEFAULT_WAL_RETAIN_BYTES,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use schema_alter::set_alter_fault;

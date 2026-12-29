@@ -3566,7 +3566,11 @@ so the outcome is unknown: do not blindly replay an `INSERT`/`COPY`,
 which writes a new record and can duplicate rows. Re-read the effect
 (count or key lookup) first, or use a keyed
 `INSERT … ON CONFLICT … DO NOTHING`). WAL defaults: `--wal-sync batch`,
-`--wal-segment-bytes 67108864` — see
+`--wal-segment-bytes 67108864`, and a bounded retention budget
+`--wal-retain-bytes 268435456` (256 MiB of sealed segments; the
+purge never deletes a record recovery or a configured WAL archive
+still needs, and `--wal-retain-bytes 0` restores unlimited
+retention) — see
 [`docs/REPLICATION.md`](REPLICATION.md#cli-flags).
 
 Check and drive the cluster over the replication listener (template,

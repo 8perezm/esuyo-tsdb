@@ -419,7 +419,12 @@ WAL segments (sealed segments are immutable; the active segment's
 *valid frame prefix* is re-copied on every cycle as it grows — the
 active segment file is preallocated, so its physical length never
 changes while it grows; each archived copy is length- and
-CRC-checked and published tmp+rename). The archiver records the
+CRC-checked and published tmp+rename). Live-WAL retention
+(default 256 MiB, `--wal-retain-bytes`) never purges a sealed
+segment before the archiver has copied it completely, so the
+archive cannot gap from underneath a PITR restore; if archiving
+stalls (e.g. the archive disk is full), the live WAL grows until
+archiving resumes rather than losing the records PITR needs. The archiver records the
 source timeline's lineage id in the archive
 (`.esuyo-wal-lineage`). PITR **refuses a foreign timeline**: if the
 archive's lineage id differs from the base backup's, or the archived
