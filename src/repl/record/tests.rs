@@ -770,6 +770,7 @@ fn vacuum_partition_record_roundtrips_overlay_identities() {
             updated_crc32c: 0x0fed_cba9_8765_4321,
             post_body_rows: 60,
             post_parted_crc: 0xcafe_f00d,
+            deleted_min_pos: Some(2),
         };
         assert_eq!(kind_byte_of(&kind), KIND_VACUUM_PARTITION);
         assert_eq!(KIND_VACUUM_PARTITION, 21);

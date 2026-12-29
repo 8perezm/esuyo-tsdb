@@ -461,6 +461,7 @@ fn heal_manifest_cut_restores_certified_deleted_pointer_468() {
                 updated_crc32c: 0,
                 post_body_rows: 0,
                 post_parted_crc: 0,
+                deleted_min_pos: None,
             },
             1,
         )
@@ -620,6 +621,7 @@ fn startup_heal_truncates_rows_beyond_log_proven_end() {
                     updated_crc32c: 0,
                     post_body_rows: 0,
                     post_parted_crc: 0,
+                    deleted_min_pos: None,
                 },
                 1,
             )
@@ -979,6 +981,7 @@ fn startup_heal_manifest_cut_poisoned_fold_partition_397() {
             updated_crc32c: 0,
             post_body_rows: 0,
             post_parted_crc: 0,
+            deleted_min_pos: None,
         },
         1,
     )
@@ -1485,6 +1488,7 @@ fn fold_proven_rows_absolute_ends_poison_and_reestablish() {
             updated_crc32c: 0,
             post_body_rows: 4,
             post_parted_crc: 0x1234,
+            deleted_min_pos: Some(0),
         },
         4,
         FLOOR,
@@ -3053,6 +3057,83 @@ fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
         .expect("checkpoint completes");
 }
 
+/// #523 audit: the scoped synchronous checkpoint must never hold
+/// `seal_publish_guard` while waiting for the repl write lock.
+/// Snapshot capture takes the locks in the order repl-write ->
+/// seal-publish, so a checkpoint that takes seal-publish first and
+/// then blocks on the repl write lock inside `certify_partition`
+/// forms an AB-BA cycle with any concurrent capture. Apply-time
+/// checkpoints were safe only by accident (their callers already
+/// held the reentrant repl write lock); unlocked callers (tier
+/// MOVE's pre-move certification) deadlock. Choreography: this
+/// thread holds the repl write lock exactly as a capture does,
+/// a checkpoint runs unlocked on its own thread, and a publisher
+/// probe must acquire the seal-publish guard while the checkpoint
+/// is parked. Pre-fix the checkpoint holds the guard and the
+/// probe times out; post-fix the checkpoint waits for the repl
+/// lock before touching the guard and the probe succeeds at once.
+#[test]
+fn checkpoint_never_holds_seal_publish_while_waiting_for_repl_write_523() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = ReplState::new(
+        dir.path().to_path_buf(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "ckpt-seal-order-523".to_string(),
+            initial_role: Some(Role::Leader),
+            ack_mode: crate::AckMode::Local,
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            dir.path(),
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'AAA', 1.5)")
+        .expect("seed");
+
+    // Hold the repl write lock exactly as snapshot capture does
+    // while it waits for the seal-publish guard.
+    let _repl = engine.repl_write_lock().lock();
+    let eng = Arc::clone(&engine);
+    let checkpoint = std::thread::spawn(move || eng.checkpoint_applied());
+    // Let the checkpoint reach its repl-write wait (the tree is
+    // tiny; the scoped walk is metadata-only).
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let (tx, rx) = mpsc::channel::<()>();
+    let publisher = std::thread::spawn(move || {
+        let _guard = crate::cluster::seal_publish_guard();
+        let _ = tx.send(());
+    });
+    let acquired = rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        acquired.is_ok(),
+        "seal_publish_guard must stay free while an unlocked checkpoint \
+         waits for the repl write lock (lock order repl-write -> \
+         seal-publish, #523)"
+    );
+    drop(_repl);
+    publisher.join().expect("publisher thread");
+    checkpoint
+        .join()
+        .expect("checkpoint thread")
+        .expect("checkpoint completes");
+}
+
 /// #483/#484 round 5: the worker-side certification predicates
 /// (the live successors of the deleted apply-time `publish_barrier`):
 /// `seal_rewrite_risk` must fire for a plain seal of an unsealed
@@ -3600,18 +3681,28 @@ fn tier_move_during_certify_keeps_update_overlay_446() {
         .collect();
     assert_eq!(payloads.len(), 1, "warm copy payloads: {payloads:?}");
 
-    // Genuine loss (payload gone, pointer unchanged, no move)
-    // must still refuse certification — the fix must not mask
-    // corruption by skipping every missing payload.
+    // Genuine loss (payload gone, pointer unchanged, no move).
+    // #509 review semantics: this TIER partition now defers
+    // exactly like a hot one — the verdict comes from the real
+    // hot-root WAL (`state.wal_dir()`), not a tier-local `wal/`
+    // guess (which refused here pre-fix and reintroduced #509
+    // on tiered trees). The scoped certify SKIPS the partition
+    // (nothing certifies the missing payload; it stays dirty
+    // for the next round / boot replay repair), and the
+    // whole-tree verify gate still refuses to advance the
+    // synced floor over it.
     std::fs::remove_file(&payloads[0]).expect("delete warm payload");
-    let err = engine
+    engine
         .checkpoint_applied()
-        .expect_err("missing payload under a live pointer must refuse");
+        .expect("certify defers missing tier payload to hot-WAL replay repair (#509 review)");
+    let verified =
+        crate::manifest_writer::verify_partition_prefixes(&warm_part, Some(&tiers), true);
+    let err = verified.expect_err("verify gate must refuse the missing payload");
     assert!(
         err.to_string().contains("overlay payload"),
         "expected overlay-payload refusal, got: {err}"
     );
-    eprintln!("446 cases examined: N=2 (move-during-certify race preserved, genuine payload loss refused)");
+    eprintln!("446 cases examined: N=2 (move-during-certify race preserved, genuine tier payload loss deferred-not-certified, verify gate refuses)");
 }
 
 // ---- #399: checkpoint_applied must verify-before-certify

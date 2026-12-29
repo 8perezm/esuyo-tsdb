@@ -300,6 +300,15 @@ pub enum RecordKind {
         /// both 0 when no parted index survives the vacuum.
         post_body_rows: u64,
         post_parted_crc: u32,
+        /// Lowest tombstoned physical position in the fenced bitmap
+        /// (`None` when `deleted_count == 0`, and on legacy frames
+        /// predating this trailing field). Computed at log time
+        /// from the same loaded tombstone state the CRC fence pins,
+        /// so every node derives it identically. The #485 replay
+        /// proof compares it against an UpdateCommit's patched
+        /// positions: a vacuum whose lowest removed position lies
+        /// above every patched position cannot have shifted them.
+        deleted_min_pos: Option<u64>,
     },
     /// A whole statement (e.g. a multi-partition INSERT) as one atomic
     /// log record. Entries are applied entry-by-entry, idempotently,

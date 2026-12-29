@@ -391,23 +391,31 @@ pub(crate) fn publish_staged_deleted_bitmap(
     let staging = partition_root.join(deleted_bitmap_staging_name(txid));
     let target = partition_root.join(deleted_bitmap_file_name(txid));
     match fs::rename(&staging, &target) {
-        Ok(()) => Ok(()),
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if target.is_file() {
-                Ok(())
-            } else {
+            if !target.is_file() {
                 stage_deleted_bitmap(partition_root, txid, bytes)?;
                 fs::rename(&staging, &target)?;
-                Ok(())
             }
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
     }
-    // No directory sync here: the caller flips the pointer next
-    // (`write_atomic` ends with a same-directory sync), which makes
-    // this rename durable in the same batch; a crash before that
-    // sync leaves the staged name (durable since staging synced
-    // the directory) for roll-forward to rename.
+    // #509 (recovery-repair design): deliberately NO directory sync
+    // here. A power loss can persist the following pointer rename
+    // while losing this payload rename (unsynced directory entries
+    // are lost independently), leaving a live pointer whose bitmap
+    // is missing. Boot recovery repairs that state from the WAL
+    // record that produced the bitmap (replay re-applies it and
+    // rebuilds the payload), renaming the staged `.tmp` when it
+    // survived (see `recover_deleted_pointers`). The WAL record
+    // cannot be retired before that repair is possible: retention
+    // is clamped by the data-synced floor, which only advances
+    // after a whole-tree sync (files, then directories) or a scoped
+    // checkpoint sync of the dirty files and their ancestor dirs —
+    // either persists this rename before the range is compacted.
+    // A per-statement directory sync here cost DELETE +7.6% /
+    // UPDATE +5.1% (limit +2%) for protection that recovery holds.
+    Ok(())
 }
 
 /// Read a whole bitmap file (task 3 recovery/seeding validates it
@@ -1061,6 +1069,40 @@ pub(crate) fn stage_updated_patch_file(
     txid: u64,
     bytes: &[u8],
 ) -> Result<PathBuf> {
+    stage_updated_patch_file_inner(partition_root, txid, bytes, true)
+}
+
+/// Replicated-apply twin of [`stage_updated_patch_file`] (#509): same
+/// write + file fsync, but NO partition-directory fsync afterwards.
+/// Sound only where the patch bytes are reconstructible from a durable
+/// record — replicated apply (the `UpdateCommit` / `TxCommit` WAL
+/// record carries the patches; a crash before the pointer flip
+/// replays the record and re-stages from those bytes, and a lost
+/// staging *name* is recreatable by
+/// [`publish_staged_updated_patch_file`] from the same bytes). The
+/// standalone journal path must keep [`stage_updated_patch_file`]:
+/// its journal names the patch but does not carry its bytes, so the
+/// staged name itself has to survive a crash for roll-forward.
+/// Per-statement directory syncs for the payload rename would buy
+/// nothing over boot repair (#509): recovery renames the staged
+/// `.tmp` when it survived and otherwise defers the live pointer to
+/// WAL replay, which rebuilds the patch from the record bytes; the
+/// record itself stays retained until a whole-tree data sync has
+/// also persisted the rename.
+pub(crate) fn stage_updated_patch_file_replicated(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    stage_updated_patch_file_inner(partition_root, txid, bytes, false)
+}
+
+fn stage_updated_patch_file_inner(
+    partition_root: &Path,
+    txid: u64,
+    bytes: &[u8],
+    sync_partition_dir: bool,
+) -> Result<PathBuf> {
     use std::io::Write;
     let staging = partition_root.join(updated_patch_staging_name(txid));
     {
@@ -1068,7 +1110,9 @@ pub(crate) fn stage_updated_patch_file(
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    sync_dir(partition_root)?;
+    if sync_partition_dir {
+        sync_dir(partition_root)?;
+    }
     Ok(staging)
 }
 
@@ -1093,19 +1137,24 @@ pub(crate) fn publish_staged_updated_patch_file(
     let staging = partition_root.join(updated_patch_staging_name(txid));
     let target = partition_root.join(updated_patch_file_name(txid));
     match fs::rename(&staging, &target) {
-        Ok(()) => Ok(()),
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if target.is_file() {
-                Ok(())
-            } else {
+            if !target.is_file() {
                 stage_updated_patch_file(partition_root, txid, bytes)?;
                 fs::rename(&staging, &target)?;
-                Ok(())
             }
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
     }
-    // No directory sync here (see `publish_staged_deleted_bitmap`).
+    // #509 (recovery-repair design): deliberately NO directory sync
+    // here — see `publish_staged_deleted_bitmap`. A crash can
+    // persist the `.updated` pointer rename while losing this patch
+    // rename; boot renames the staged `.tmp` when it survived and
+    // otherwise defers the live pointer to WAL replay, which
+    // rebuilds the patch from the `UpdateCommit`/`TxCommit` record
+    // bytes (the record is retained until a whole-tree data sync
+    // has persisted the rename).
+    Ok(())
 }
 
 /// Encode successor patches into the `.upd-<txid>.bin` image:
@@ -1824,18 +1873,29 @@ pub(super) fn alter_keeps_deleted(partition_root: &Path) -> bool {
 }
 
 /// Whether a live tombstone pointer's validation should defer to
-/// WAL replay (see [`recover_deleted_pointers`]): a WAL sits beside
-/// the root and the pointer's `snapshot_end` exceeds the recovered
-/// physical rows. Used by handle seeding at engine discovery, which
+/// WAL replay (see [`recover_deleted_pointers`]): the caller
+/// passes `wal_present` for the engine's REAL WAL location (hot
+/// root / `ReplState::wal_dir()`, never guessed from the
+/// partition path — tier roots have no WAL beside them), and
+/// either the pointer's `snapshot_end` exceeds the recovered
+/// physical rows, or (#509) its bitmap payload is missing
+/// — a power loss persisted the pointer rename while losing the
+/// payload rename, and replay re-applies the record that produced
+/// the bitmap. Used by handle seeding at engine discovery, which
 /// runs after recovery and would otherwise re-raise the deferred
 /// error and brick the boot the deferral just saved; skipping the
 /// seed leaves the lazy access-time load to fence loudly if replay
 /// never resolves the pointer.
-pub(crate) fn deleted_pointer_deferred(partition_root: &Path, physical_rows: u64) -> bool {
-    wal_present(partition_root)
+pub(crate) fn deleted_pointer_deferred(
+    partition_root: &Path,
+    physical_rows: u64,
+    wal_present: bool,
+) -> bool {
+    wal_present
         && matches!(
             DeletedPointer::read_from(partition_root),
             Ok(Some(ptr)) if ptr.snapshot_end > physical_rows
+                || (ptr.bitmap_len > 0 && !ptr.bitmap_path(partition_root).exists())
         )
 }
 

@@ -471,6 +471,7 @@ fn vacuum_replicates_kind21_and_follower_converges() {
                 updated_crc32c,
                 post_body_rows,
                 post_parted_crc,
+                deleted_min_pos,
                 ..
             } => RecordKind::VacuumPartition {
                 table: table.clone(),
@@ -483,6 +484,7 @@ fn vacuum_replicates_kind21_and_follower_converges() {
                 updated_crc32c: *updated_crc32c,
                 post_body_rows: *post_body_rows,
                 post_parted_crc: *post_parted_crc,
+                deleted_min_pos: *deleted_min_pos,
             },
             other => panic!("unexpected record {other:?}"),
         };

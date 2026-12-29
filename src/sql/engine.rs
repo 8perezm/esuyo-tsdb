@@ -445,6 +445,12 @@ impl Engine {
             options.replication.is_some(),
             boot_wal_config,
             boot_wal_tip,
+            // #509 review: thread the REAL WAL location (the
+            // replication state's configured dir) into recovery;
+            // tier-resident partitions defer missing overlay
+            // payloads against this hot-root WAL, never a
+            // per-partition-path guess.
+            options.replication.as_ref().map(|s| s.wal_dir()),
         )?;
         if let (Some(state), Some(wal)) = (&options.replication, db.boot_wal()) {
             state.attach_wal(wal);
@@ -459,7 +465,10 @@ impl Engine {
         // Orphan `.checksums` staging sweep (STEP 4): the root lock
         // is held here (Database::open took it) and a read-only open
         // shares another process's lock, so only sweep as the writer.
-        if !db.is_read_only() {
+        // #515: a same-process second open sharing the first open's
+        // lock (`root_lock_fresh() == false`) must not sweep under
+        // the live first writer either.
+        if !db.is_read_only() && db.root_lock_fresh() {
             crate::partition::sweep_orphan_checksums_temps(&root_buf);
         }
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
@@ -789,6 +798,16 @@ impl Engine {
             db.release_root_lock();
         }
         Ok(())
+    }
+
+    /// Hand a directory lock pre-taken on a snapshot install's
+    /// incoming tree to the database, for `reacquire_root_lock`
+    /// to consume as the new hot root's own-directory lock
+    /// (#514 round 4). No-op for non-disk engines.
+    pub(crate) fn stash_snapshot_dir_lock(&self, lock: crate::database::PreparedDirLock) {
+        if let Backend::Disk { db } = self.backend() {
+            db.stash_pending_dir_lock(lock);
+        }
     }
 
     pub(crate) fn reopen_after_snapshot_swap(&self) -> Result<()> {

@@ -793,6 +793,47 @@ fn parted_sample_direct_ok(
     true
 }
 
+/// Partition-prefix early stop for the parted SAMPLE BY kernel
+/// (#436 residual): with `ORDER BY <bucket ts> ASC, <key> ASC
+/// LIMIT k` (NULL buckets last), no HAVING/DISTINCT/FILL, the answer
+/// is fully determined once the earliest day partitions have emitted
+/// `k` non-NULL-bucket groups: every later partition's buckets are
+/// strictly greater (buckets divide the day and partitions are
+/// day-disjoint), so no later group can rank inside the first `k`,
+/// and NULL-bucket groups rank after every non-NULL group wherever
+/// they live. Returns the group count that must be reached, or
+/// `None` when the shape is not provably prefix-safe.
+fn sampleby_prefix_stop_k(plan: &SelectPlan, sample: &SamplePlan) -> Option<usize> {
+    if plan.having.is_some() || plan.distinct {
+        return None;
+    }
+    let limit = plan.limit?;
+    if limit == 0 {
+        return None;
+    }
+    let k = plan.offset.saturating_add(limit);
+    if k == 0 || k > TOPK_K_CAP {
+        return None;
+    }
+    if plan.order_by.len() != 2 {
+        return None;
+    }
+    let (ts_item, key_item) = (&plan.order_by[0], &plan.order_by[1]);
+    if ts_item.desc || key_item.desc {
+        return None;
+    }
+    if ts_item.nulls_first.unwrap_or(false) || key_item.nulls_first.unwrap_or(false) {
+        return None;
+    }
+    let on_ts = matches!(&ts_item.expr, Expr::Column { idx, .. } if *idx == sample.ts_idx);
+    let on_key = sample.key_cols.len() == 1
+        && matches!(&key_item.expr, Expr::Column { idx, .. } if *idx == sample.key_cols[0]);
+    if !on_ts || !on_key {
+        return None;
+    }
+    Some(k)
+}
+
 /// Parted SAMPLE BY (Phase 7a): every scanned partition is
 /// symbol-clustered with an empty tail and the key is the cluster
 /// column, so each symbol slice is ts-ascending and bucket runs are
@@ -937,13 +978,27 @@ fn try_sample_by_parted(
     // cannot use the slice kernel; they are computed by the generic
     // path and merged with the sealed partitions' rows below.
     let mut plain_dates: Vec<Date> = Vec::new();
+    // Per scanned-date source index (`Some`) or plain/generic date
+    // (`None`), aligned with `scanned_dates` (ascending). The
+    // prefix-stop path walks this in order.
+    let mut date_source: Vec<Option<usize>> = vec![None; scanned_dates.len()];
+    // Row count for plain (generic-path) dates, aligned with
+    // `scanned_dates`. Zero-row plain dates (empty epoch partitions
+    // from `list_dates`) contribute no rows or groups, so the
+    // prefix-stop path can skip their generic recompute entirely
+    // instead of paying a full generic execution per empty date.
+    let mut plain_rows: Vec<usize> = vec![0; scanned_dates.len()];
     let key_name = schema[key_idx].name.clone();
     if handle.is_in_memory() {
         mem_guard = handle.mem_guard();
         let guard = mem_guard.as_ref()?;
-        for date in &scanned_dates {
+        for (di, date) in scanned_dates.iter().enumerate() {
             let Some(pi) = handle.parted_index_for(*date).ok().flatten() else {
                 plain_dates.push(*date);
+                plain_rows[di] = guard
+                    .get(date)
+                    .and_then(|c| c.first())
+                    .map_or(0, super::super::catalog::MemColumn::len);
                 continue;
             };
             if let Some(columns) = guard.get(date) {
@@ -952,17 +1007,20 @@ fn try_sample_by_parted(
                     .map_or(0, super::super::catalog::MemColumn::len);
                 if pi.body_rows() != row_count {
                     plain_dates.push(*date);
+                    plain_rows[di] = row_count;
                     continue;
                 }
+                date_source[di] = Some(sources.len());
                 sources.push(PartitionSource::Mem { columns, row_count });
                 parteds.push(pi);
             }
         }
     } else {
         mem_guard = None;
-        for (date, snap) in scanned_dates
+        for (di, (date, snap)) in scanned_dates
             .iter()
             .zip(handle.disk_snapshots_grouped(&scanned_dates))
+            .enumerate()
         {
             let snap = match snap {
                 Ok(s) => s,
@@ -972,9 +1030,11 @@ fn try_sample_by_parted(
                 Ok(Some(pi)) if pi.body_rows() == snap.row_count => pi,
                 _ => {
                     plain_dates.push(*date);
+                    plain_rows[di] = snap.row_count;
                     continue;
                 }
             };
+            date_source[di] = Some(parteds.len());
             snap_rows.push(snap.row_count);
             snapshots.push(Arc::clone(&snap.partition));
             parteds.push(pi);
@@ -1003,7 +1063,9 @@ fn try_sample_by_parted(
         return None;
     }
     stats.partitions_total += all_dates.len();
-    stats.partitions_scanned += sources.len();
+    // `partitions_scanned` is charged where the slices actually run
+    // below (all sources, or only the prefix dates the early stop
+    // reaches).
 
     // Symbol eq/in conjunct on the key column restricts which
     // slices are processed at all (e.g. Q9one's `sym = 'S0042'`
@@ -1043,6 +1105,7 @@ fn try_sample_by_parted(
 
     // Slice work items: (source idx, sym slot (dict id or num_symbols
     // for NULL), ts-windowed range).
+    #[derive(Clone)]
     struct SliceWork {
         source: usize,
         sym_slot: usize,
@@ -1050,7 +1113,12 @@ fn try_sample_by_parted(
     }
     let mut work: Vec<SliceWork> = Vec::new();
     let mut scanned_rows: u64 = 0;
+    // Per-source (work slice range, rows) so the prefix-stop path can
+    // run and charge one partition at a time.
+    let mut work_spans: Vec<(std::ops::Range<usize>, u64)> = Vec::with_capacity(sources.len());
     for (si, (source, pi)) in sources.iter().zip(parteds.iter()).enumerate() {
+        let span_start = work.len();
+        let span_rows_start = scanned_rows;
         let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
             Ok(ColumnSlice::Timestamp(v)) => v,
             _ => {
@@ -1079,143 +1147,140 @@ fn try_sample_by_parted(
                 });
             }
         }
+        work_spans.push((span_start..work.len(), scanned_rows - span_rows_start));
     }
-    stats.rows_scanned += scanned_rows;
 
     let interval = sample.interval_ns;
     let null_slot = |pi: &crate::attributes::PartedIndex| pi.num_symbols();
     let cancel_token = stats.cancel_token.clone();
     let stmt_ctx = super::super::stmt_context::StmtContext::capture();
-    let per_slice: Vec<Vec<Value>> = match work
-        .par_iter()
-        .map(|w| -> Result<Vec<Vec<Value>>> {
-            let _ctx_guard = stmt_ctx.enter();
-            check_token(cancel_token.as_deref())?;
-            let source = &sources[w.source];
-            let pi = &parteds[w.source];
-            let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
-                Ok(ColumnSlice::Timestamp(v)) => v,
-                _ => return Err(internal_err("sample ts unavailable")),
-            };
-            let key_value = if w.sym_slot == null_slot(pi) {
-                Value::Null
-            } else {
-                match dict_ref.get_str(w.sym_slot as u32) {
-                    Some(s) => Value::Text(s.to_string()),
-                    None => Value::Null,
-                }
-            };
-            if direct_ok {
-                return parted_sample_direct_rows(
-                    plan,
-                    &schema,
-                    source,
-                    ts_all,
-                    w.range.clone(),
-                    &key_value,
-                    interval,
-                );
-            }
-            let mut out_rows: Vec<Vec<Value>> = Vec::new();
-            let mut cur_bucket: Option<i64> = None;
-            let mut accs: Vec<Acc> = plan.aggregates.iter().map(fresh_acc).collect();
-            let flush = |out_rows: &mut Vec<Vec<Value>>,
-                         accs: &mut Vec<Acc>,
-                         bucket: i64,
-                         key_value: &Value|
-             -> Result<()> {
-                let mut row: Vec<Value> = Vec::with_capacity(2 + accs.len());
-                row.push(if bucket == i64::MIN {
+    let run_slices = |items: &[SliceWork]| -> Result<Vec<Vec<Value>>> {
+        let per_partition: Vec<Vec<Vec<Value>>> = items
+            .par_iter()
+            .map(|w| -> Result<Vec<Vec<Value>>> {
+                let _ctx_guard = stmt_ctx.enter();
+                check_token(cancel_token.as_deref())?;
+                let source = &sources[w.source];
+                let pi = &parteds[w.source];
+                let ts_all: &[i64] = match source.column_slice(&schema, sample.ts_idx) {
+                    Ok(ColumnSlice::Timestamp(v)) => v,
+                    _ => return Err(internal_err("sample ts unavailable")),
+                };
+                let key_value = if w.sym_slot == null_slot(pi) {
                     Value::Null
                 } else {
-                    Value::Timestamp(bucket)
-                });
-                row.push(key_value.clone());
-                for (acc, def) in accs.iter().zip(plan.aggregates.iter()) {
-                    row.push(finalize_acc(acc, def)?);
-                }
-                out_rows.push(row);
-                for (slot, def) in accs.iter_mut().zip(plan.aggregates.iter()) {
-                    *slot = fresh_acc(def);
-                }
-                Ok(())
-            };
-            let mut start = w.range.start;
-            while start < w.range.end {
-                check_token(cancel_token.as_deref())?;
-                let end = (start + CHUNK_ROWS).min(w.range.end);
-                let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
-                // No-WHERE slices skip mask allocation entirely.
-                let mask: Option<Vec<bool>> = match &plan.where_expr {
-                    None => None,
-                    Some(w) => Some(where_mask(Some(w), &chunk)?),
+                    match dict_ref.get_str(w.sym_slot as u32) {
+                        Some(s) => Value::Text(s.to_string()),
+                        None => Value::Null,
+                    }
                 };
-                let mut arg_vecs: Vec<Option<Vector<'_>>> =
-                    Vec::with_capacity(plan.aggregates.len());
-                for def in &plan.aggregates {
-                    match &def.arg {
-                        Some(a) => arg_vecs.push(Some(eval_expr_for_rows(a, &chunk, &|i| {
-                            mask.as_ref()
-                                .is_none_or(|m| m.get(i).copied().unwrap_or(false))
-                        })?)),
-                        None => arg_vecs.push(None),
-                    }
+                if direct_ok {
+                    return parted_sample_direct_rows(
+                        plan,
+                        &schema,
+                        source,
+                        ts_all,
+                        w.range.clone(),
+                        &key_value,
+                        interval,
+                    );
                 }
-                let argcols: Vec<Option<ArgCol<'_>>> =
-                    arg_vecs.iter().map(|o| o.as_ref().map(arg_col)).collect();
-                if !fused_agg_eligible(plan, &argcols, &[]) {
-                    return Err(internal_err("parted SAMPLE BY arg shape changed"));
-                }
-                for i in 0..chunk.len {
-                    let keep = mask
-                        .as_ref()
-                        .is_none_or(|m| m.get(i).copied().unwrap_or(false));
-                    if !keep {
-                        continue;
-                    }
-                    let ts = ts_all.get(start + i).copied().unwrap_or(i64::MIN);
-                    let bucket = if ts == i64::MIN {
-                        i64::MIN
+                let mut out_rows: Vec<Vec<Value>> = Vec::new();
+                let mut cur_bucket: Option<i64> = None;
+                let mut accs: Vec<Acc> = plan.aggregates.iter().map(fresh_acc).collect();
+                let flush = |out_rows: &mut Vec<Vec<Value>>,
+                             accs: &mut Vec<Acc>,
+                             bucket: i64,
+                             key_value: &Value|
+                 -> Result<()> {
+                    let mut row: Vec<Value> = Vec::with_capacity(2 + accs.len());
+                    row.push(if bucket == i64::MIN {
+                        Value::Null
                     } else {
-                        bucket_start_ns(ts, interval, 0)
+                        Value::Timestamp(bucket)
+                    });
+                    row.push(key_value.clone());
+                    for (acc, def) in accs.iter().zip(plan.aggregates.iter()) {
+                        row.push(finalize_acc(acc, def)?);
+                    }
+                    out_rows.push(row);
+                    for (slot, def) in accs.iter_mut().zip(plan.aggregates.iter()) {
+                        *slot = fresh_acc(def);
+                    }
+                    Ok(())
+                };
+                let mut start = w.range.start;
+                while start < w.range.end {
+                    check_token(cancel_token.as_deref())?;
+                    let end = (start + CHUNK_ROWS).min(w.range.end);
+                    let chunk = make_chunk(plan, source, start..end, dict_ref, now_ns)?;
+                    // No-WHERE slices skip mask allocation entirely.
+                    let mask: Option<Vec<bool>> = match &plan.where_expr {
+                        None => None,
+                        Some(w) => Some(where_mask(Some(w), &chunk)?),
                     };
-                    match cur_bucket {
-                        None => cur_bucket = Some(bucket),
-                        Some(cb) if cb == bucket => {}
-                        Some(cb) => {
-                            flush(&mut out_rows, &mut accs, cb, &key_value)?;
-                            cur_bucket = Some(bucket);
+                    let mut arg_vecs: Vec<Option<Vector<'_>>> =
+                        Vec::with_capacity(plan.aggregates.len());
+                    for def in &plan.aggregates {
+                        match &def.arg {
+                            Some(a) => arg_vecs.push(Some(eval_expr_for_rows(a, &chunk, &|i| {
+                                mask.as_ref()
+                                    .is_none_or(|m| m.get(i).copied().unwrap_or(false))
+                            })?)),
+                            None => arg_vecs.push(None),
                         }
                     }
-                    for (di, def) in plan.aggregates.iter().enumerate() {
-                        if let Some(acc) = accs.get_mut(di) {
-                            fused_acc_update(
-                                acc,
-                                def,
-                                argcols.get(di).and_then(|o| o.as_ref()),
-                                i,
-                            )?;
+                    let argcols: Vec<Option<ArgCol<'_>>> =
+                        arg_vecs.iter().map(|o| o.as_ref().map(arg_col)).collect();
+                    if !fused_agg_eligible(plan, &argcols, &[]) {
+                        return Err(internal_err("parted SAMPLE BY arg shape changed"));
+                    }
+                    for i in 0..chunk.len {
+                        let keep = mask
+                            .as_ref()
+                            .is_none_or(|m| m.get(i).copied().unwrap_or(false));
+                        if !keep {
+                            continue;
+                        }
+                        let ts = ts_all.get(start + i).copied().unwrap_or(i64::MIN);
+                        let bucket = if ts == i64::MIN {
+                            i64::MIN
+                        } else {
+                            bucket_start_ns(ts, interval, 0)
+                        };
+                        match cur_bucket {
+                            None => cur_bucket = Some(bucket),
+                            Some(cb) if cb == bucket => {}
+                            Some(cb) => {
+                                flush(&mut out_rows, &mut accs, cb, &key_value)?;
+                                cur_bucket = Some(bucket);
+                            }
+                        }
+                        for (di, def) in plan.aggregates.iter().enumerate() {
+                            if let Some(acc) = accs.get_mut(di) {
+                                fused_acc_update(
+                                    acc,
+                                    def,
+                                    argcols.get(di).and_then(|o| o.as_ref()),
+                                    i,
+                                )?;
+                            }
                         }
                     }
+                    start = end;
                 }
-                start = end;
-            }
-            if let Some(cb) = cur_bucket {
-                flush(&mut out_rows, &mut accs, cb, &key_value)?;
-            }
-            Ok(out_rows)
-        })
-        .collect::<Result<Vec<Vec<Vec<Value>>>>>()
-    {
-        Ok(per_partition) => per_partition.into_iter().flatten().collect(),
-        Err(e) => return Some(Err(e)),
+                if let Some(cb) = cur_bucket {
+                    flush(&mut out_rows, &mut accs, cb, &key_value)?;
+                }
+                Ok(out_rows)
+            })
+            .collect::<Result<Vec<Vec<Vec<Value>>>>>()?;
+        Ok(per_partition.into_iter().flatten().collect())
     };
-    let mut rows_out: Vec<Vec<Value>> = per_slice;
-    if !plain_dates.is_empty() {
-        // Recompute the unsealed tail through the generic SAMPLE BY
-        // path with a date-scoped WHERE, then merge. Allowed bucket
-        // widths divide a day, so a bucket never spans two partitions
-        // and the two row sets are disjoint.
+    // Unsealed-tail recompute through the generic SAMPLE BY path with
+    // a date-scoped WHERE. Allowed bucket widths divide a day, so a
+    // bucket never spans two partitions and the row sets are disjoint.
+    let tail_rows_for = |dates: &[Date], stats: &mut ExecStats| -> Result<Vec<Vec<Value>>> {
         let mut tail_plan = plan.clone();
         let ts_expr = Expr::Column {
             idx: sample.ts_idx,
@@ -1223,7 +1288,7 @@ fn try_sample_by_parted(
             ty: SqlType::Timestamp,
         };
         let mut scoped: Option<Expr> = None;
-        for date in &plain_dates {
+        for date in dates {
             let lo = day_start_ns(*date);
             let range_pred = Expr::Binary {
                 op: BinaryOp::And,
@@ -1264,9 +1329,113 @@ fn try_sample_by_parted(
                 },
             });
         }
-        match sample_by_materialized_rows(engine, &tail_plan, sample, dict, now_ns, stats) {
-            Ok((tail_rows, _, _)) => rows_out.extend(tail_rows),
-            Err(e) => return Some(Err(e)),
+        let (tail_rows, _, _) =
+            sample_by_materialized_rows(engine, &tail_plan, sample, dict, now_ns, stats)?;
+        Ok(tail_rows)
+    };
+
+    let nonnull_groups = |rows: &[Vec<Value>]| {
+        rows.iter()
+            .filter(|r| r.first().is_some_and(|v| !matches!(v, Value::Null)))
+            .count()
+    };
+    let mut rows_out: Vec<Vec<Value>> = Vec::new();
+    match sampleby_prefix_stop_k(plan, sample) {
+        None => {
+            stats.partitions_scanned += sources.len();
+            stats.rows_scanned += scanned_rows;
+            rows_out = match run_slices(&work) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            if !plain_dates.is_empty() {
+                match tail_rows_for(&plain_dates, stats) {
+                    Ok(r) => rows_out.extend(r),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        Some(stop_k) => {
+            // Walk partitions in ascending date order and stop once
+            // `stop_k` non-NULL-bucket groups exist (see
+            // `sampleby_prefix_stop_k`); later partitions cannot
+            // contribute to the first `stop_k` ordered groups.
+            // Dates run in waves (enough slice tasks to saturate the
+            // pool) so the prefix scan keeps the parted kernel's
+            // parallelism; a wave may overshoot the needed prefix by
+            // less than one wave, never by a later partition's groups
+            // ranking inside the answer.
+            // Cap the wave so the prefix overshoot stays bounded on
+            // many-thread hosts: 64 slice tasks already saturate
+            // typical pools (4+ tasks per thread) without walking
+            // far past the needed groups.
+            let wave_target_slices = std::thread::available_parallelism()
+                .map(|n| n.get().saturating_mul(4))
+                .unwrap_or(32)
+                .clamp(16, 64);
+            let mut tail_rows: Vec<Vec<Value>> = Vec::new();
+            let mut groups = 0usize;
+            let mut processed = 0usize;
+            let mut di = 0usize;
+            while di < scanned_dates.len() && groups < stop_k {
+                let mut wave_slices: Vec<SliceWork> = Vec::new();
+                let mut wave_plain: Vec<usize> = Vec::new();
+                while di < scanned_dates.len() {
+                    match date_source[di] {
+                        Some(si) => {
+                            let (wrange, wrows) = &work_spans[si];
+                            stats.rows_scanned += *wrows;
+                            wave_slices.extend(work[wrange.clone()].iter().cloned());
+                            processed += 1;
+                        }
+                        None => wave_plain.push(di),
+                    }
+                    di += 1;
+                    // Round 3: plain-only stretches must also form
+                    // waves. With no slice work the slice target is
+                    // never reached, so the collector previously ran
+                    // to the last date and the stop never applied on
+                    // the generic path (20 per-date generic
+                    // executions over the whole table where main
+                    // pays one bulk execution: +2.1% on
+                    // sampleby_tail). Mini-waves of 4 plain dates
+                    // bound the per-execution fixed overhead while
+                    // stopping within one wave of the needed prefix.
+                    if wave_slices.len() >= wave_target_slices || wave_plain.len() >= 4 {
+                        break;
+                    }
+                }
+                let slice_rows = match run_slices(&wave_slices) {
+                    Ok(r) => r,
+                    Err(e) => return Some(Err(e)),
+                };
+                groups += nonnull_groups(&slice_rows);
+                rows_out.extend(slice_rows);
+                // Per-date generic recomputes (date-scoped so the
+                // generic scan trims to that date; one bulk OR-scoped
+                // call would scan the whole table). Zero-row plain
+                // dates are skipped: they cannot contribute rows or
+                // groups, and each generic execution's fixed overhead
+                // (plan clone, partition opens) otherwise costs more
+                // than the prefix saves on small/sealed tables.
+                for pdi in &wave_plain {
+                    processed += 1;
+                    if plain_rows[*pdi] == 0 {
+                        continue;
+                    }
+                    let rows = match tail_rows_for(&[scanned_dates[*pdi]], stats) {
+                        Ok(r) => r,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    groups += nonnull_groups(&rows);
+                    tail_rows.extend(rows);
+                    if groups >= stop_k {
+                        break;
+                    }
+                }
+            }
+            stats.partitions_scanned += processed;
+            rows_out.extend(tail_rows);
         }
     }
     if handle.is_in_memory() {

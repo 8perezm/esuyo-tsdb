@@ -107,6 +107,11 @@ pub(crate) struct VacuumRecordFence {
     /// unclustered compressed, or a cluster-column bake).
     pub post_body_rows: u64,
     pub post_parted_crc: u32,
+    /// Lowest tombstoned physical position below `snapshot_end`
+    /// (`None` when there is no tombstone state to remove). One
+    /// word-window pass over the already-loaded bitmap, same
+    /// discipline as the post-state derivation below.
+    pub deleted_min_pos: Option<u64>,
 }
 
 /// Tombstoned rows in `[lo, hi)` by 64-row word windows — one pass
@@ -187,6 +192,23 @@ pub(crate) fn vacuum_record_fence(
             }
         }
     };
+    // Lowest tombstoned position (#485): first set bit of the
+    // loaded bitmap below `snapshot_end` (whole mode: position 0).
+    // `deleted_word` masks bits at/beyond `snapshot_end` to zero.
+    let deleted_min_pos = deleted.as_ref().and_then(|d| {
+        if d.deleted_count == 0 {
+            return None;
+        }
+        let mut start = 0usize;
+        while start < d.snapshot_end {
+            let word = d.deleted_word(start);
+            if word != 0 {
+                return Some((start + word.trailing_zeros() as usize) as u64);
+            }
+            start += 64;
+        }
+        None
+    });
     Ok(Some(VacuumRecordFence {
         source_desc,
         deleted_txid: deleted.as_ref().map(|d| d.txid),
@@ -196,6 +218,7 @@ pub(crate) fn vacuum_record_fence(
         updated_crc32c,
         post_body_rows,
         post_parted_crc,
+        deleted_min_pos,
     }))
 }
 

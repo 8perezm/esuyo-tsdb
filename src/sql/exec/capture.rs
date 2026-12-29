@@ -280,6 +280,7 @@ pub(super) fn vacuum_entries_from_captures(
             updated_crc32c: c.fence.updated_crc32c,
             post_body_rows: c.fence.post_body_rows,
             post_parted_crc: c.fence.post_parted_crc,
+            deleted_min_pos: c.fence.deleted_min_pos,
         })
         .collect()
 }

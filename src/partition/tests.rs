@@ -2430,7 +2430,7 @@ fn recover_deleted_pointers_gcs_inert_and_orphans_keeps_live() {
     fs::write(dir.path().join(".del-31.bm.tmp"), b"partial").expect("tmp");
     fs::write(dir.path().join(".deleted.tmp"), b"v1 junk\n").expect("ptr tmp");
     fs::write(dir.path().join(".del-999.bm"), b"orphan").expect("orphan");
-    recover_deleted_pointers(dir.path(), &schema()).expect("recover");
+    recover_deleted_pointers(dir.path(), &schema(), false).expect("recover");
     assert!(dir.path().join(DELETED_POINTER_FILE).exists());
     assert!(dir.path().join(deleted_bitmap_file_name(31)).exists());
     assert!(!dir.path().join(".del-31.bm.tmp").exists());
@@ -2452,7 +2452,7 @@ fn recover_deleted_pointers_gcs_inert_and_orphans_keeps_live() {
     DeletedPointer::from_bitmap(32, "gen-000001".into(), LayoutDesc::default(), &bm)
         .write_atomic(dir.path())
         .expect("pointer");
-    recover_deleted_pointers(dir.path(), &schema()).expect("recover inert");
+    recover_deleted_pointers(dir.path(), &schema(), false).expect("recover inert");
     assert!(!dir.path().join(DELETED_POINTER_FILE).exists());
     assert!(!dir.path().join(deleted_bitmap_file_name(32)).exists());
 
@@ -2465,7 +2465,7 @@ fn recover_deleted_pointers_gcs_inert_and_orphans_keeps_live() {
     bytes[0] ^= 0b100;
     fs::write(&bm_path, &bytes).expect("corrupt");
     assert!(matches!(
-        recover_deleted_pointers(dir.path(), &schema()),
+        recover_deleted_pointers(dir.path(), &schema(), false),
         Err(Error::CorruptColumnFile(_))
     ));
     assert!(dir.path().join(DELETED_POINTER_FILE).exists());
@@ -2486,23 +2486,24 @@ fn recover_deleted_pointers_defers_snapshot_overrun_to_wal_replay() {
     fs::create_dir_all(&part).expect("part dir");
     write_partition_rows(&part, 3);
     write_tombstone(&part, 77, 10, &[1]);
-    assert!(!deleted_pointer_deferred(&part, 3));
+    assert!(!deleted_pointer_deferred(&part, 3, false));
     assert!(matches!(
-        recover_deleted_pointers(&part, &schema()),
+        recover_deleted_pointers(&part, &schema(), false),
         Err(Error::CorruptColumnFile(_))
     ));
 
-    // WAL present: deferred, pointer + bitmap kept byte-intact.
+    // WAL present (caller-supplied verdict for the hot-root WAL):
+    // deferred, pointer + bitmap kept byte-intact.
     let dir = tempfile::tempdir().expect("tempdir");
     let part = dir.path().join("2026.12.11").join("t");
     fs::create_dir_all(&part).expect("part dir");
     fs::create_dir_all(dir.path().join("wal")).expect("wal dir");
     write_partition_rows(&part, 3);
     write_tombstone(&part, 77, 10, &[1]);
-    assert!(deleted_pointer_deferred(&part, 3));
+    assert!(deleted_pointer_deferred(&part, 3, true));
     // Healthy bounds never defer.
-    assert!(!deleted_pointer_deferred(&part, 10));
-    recover_deleted_pointers(&part, &schema()).expect("deferred to replay");
+    assert!(!deleted_pointer_deferred(&part, 10, true));
+    recover_deleted_pointers(&part, &schema(), true).expect("deferred to replay");
     assert!(part.join(DELETED_POINTER_FILE).exists());
     assert!(part.join(deleted_bitmap_file_name(77)).exists());
 }

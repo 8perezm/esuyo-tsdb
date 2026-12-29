@@ -159,6 +159,10 @@ fn truncate_slice(slice: ColumnSlice<'_>, n: usize) -> ColumnSlice<'_> {
 
 /// Engine backend: in-memory-only or on-disk (wrapping a Phase 1
 /// [`Database`]). An engine never mixes the two.
+// #514+#450: `Database` (directory-lock fields + boot-WAL reuse)
+// sits just over clippy's `large_enum_variant` threshold; boxing
+// it would churn every `Backend::Disk` site for no behavior gain.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Backend {
     /// In-memory tables plus their symbol dictionary.
     Mem {
