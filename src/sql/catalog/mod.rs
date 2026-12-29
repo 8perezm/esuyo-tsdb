@@ -13,7 +13,7 @@
 //! lock (a `Mutex` for on-disk writers, an `RwLock` for in-memory data),
 //! so a long scan of one table never blocks work on another table.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use std::path::Path;
 

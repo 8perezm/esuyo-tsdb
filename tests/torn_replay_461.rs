@@ -200,26 +200,98 @@ fn long(engine: &Engine, sql: &str) -> i64 {
     }
 }
 
-fn assert_exact(engine: &Engine, want_count: i64, want_sum: i64, case: &str) {
+/// #531: the exact-set oracle. Compares the full ordered row set
+/// (`ts`, `sym`, `px`, `rid` for every row), not COUNT/SUM/MIN/MAX —
+/// the aggregate form passes the compensating multiset
+/// `[0,2,2,2,4]` for want `[0,1,2,3,4]` (same count 5, sum 10,
+/// min 0, max 4) while losing rids 1 and 3 and triplicating rid 2.
+/// Returns the first mismatch instead of panicking so the planted
+/// case below can assert on it (N = rows examined).
+fn check_exact_rows(
+    got: &[(i64, String, f64, i64)],
+    want: &[(i64, String, f64, i64)],
+    case: &str,
+) -> Result<(), String> {
+    if got.len() != want.len() {
+        return Err(format!(
+            "{case}: row count {} != want {} (exact set, N={} rows examined)",
+            got.len(),
+            want.len(),
+            got.len().min(want.len())
+        ));
+    }
+    for (idx, (g, w)) in got.iter().zip(want.iter()).enumerate() {
+        if g != w {
+            return Err(format!(
+                "{case}: row {idx} mismatch: got (ts={}, sym={}, px={}, rid={}), \
+                 want (ts={}, sym={}, px={}, rid={}) (exact set, N={} rows examined)",
+                g.0,
+                g.1,
+                g.2,
+                g.3,
+                w.0,
+                w.1,
+                w.2,
+                w.3,
+                want.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn expected_rows(n: i64) -> Vec<(i64, String, f64, i64)> {
+    rows(0..n)
+        .into_iter()
+        .map(|(t, s, p, r)| (t, s.to_string(), p, r))
+        .collect()
+}
+
+fn queried_rows(engine: &Engine, case: &str) -> Vec<(i64, String, f64, i64)> {
+    let res = engine
+        .execute("SELECT ts, sym, px, rid FROM trades ORDER BY rid ASC")
+        .unwrap_or_else(|e| panic!("{case}: exact-set query failed: {e}"));
+    let rs = res
+        .as_rows()
+        .unwrap_or_else(|| panic!("{case}: row result expected for exact-set query"));
+    rs.rows()
+        .iter()
+        .map(|r| {
+            let cell_ts = match &r[0] {
+                Value::Timestamp(v) => *v,
+                other => panic!("{case}: ts cell must be Timestamp, got {other:?}"),
+            };
+            let cell_sym = match &r[1] {
+                Value::Text(s) => s.clone(),
+                other => panic!("{case}: sym cell must be Text, got {other:?}"),
+            };
+            let cell_px = match &r[2] {
+                Value::Float(v) => *v,
+                Value::Long(v) => *v as f64,
+                other => panic!("{case}: px cell must be Float, got {other:?}"),
+            };
+            let cell_rid = match &r[3] {
+                Value::Long(v) => *v,
+                other => panic!("{case}: rid cell must be Long, got {other:?}"),
+            };
+            (cell_ts, cell_sym, cell_px, cell_rid)
+        })
+        .collect()
+}
+
+fn assert_exact(engine: &Engine, want_count: i64, case: &str) {
+    let got = queried_rows(engine, case);
+    let want = expected_rows(want_count);
+    if let Err(msg) = check_exact_rows(&got, &want, case) {
+        panic!("{msg}");
+    }
+    // Distinct-rid guard, stated explicitly (#531): the full-row
+    // compare above already implies it, but naming it keeps the
+    // duplicate+loss failure mode readable in a failure message.
+    let distinct = long(engine, "SELECT COUNT(DISTINCT rid) FROM trades");
     assert_eq!(
-        long(engine, "SELECT COUNT(*) FROM trades"),
-        want_count,
-        "{case}: count"
-    );
-    assert_eq!(
-        long(engine, "SELECT SUM(rid) FROM trades"),
-        want_sum,
-        "{case}: sum rid (exact set)"
-    );
-    assert_eq!(
-        long(engine, "SELECT MIN(rid) FROM trades"),
-        0,
-        "{case}: min"
-    );
-    assert_eq!(
-        long(engine, "SELECT MAX(rid) FROM trades"),
-        want_count - 1,
-        "{case}: max"
+        distinct, want_count,
+        "{case}: COUNT(DISTINCT rid) must equal COUNT(*) (exact set)"
     );
 }
 
@@ -362,7 +434,7 @@ fn torn_inplace_and_newpartition_replay_recovers_exactly_acked_rows() {
         8,
         1,
     );
-    assert_exact(&e, 3, 3, "inplace-start0 px-1row");
+    assert_exact(&e, 3, "inplace-start0 px-1row");
     drop(e);
 
     // B: InPlace start=2 (seed append), tear 2 rows into the tx window
@@ -380,7 +452,7 @@ fn torn_inplace_and_newpartition_replay_recovers_exactly_acked_rows() {
         16,
         2,
     );
-    assert_exact(&e, 5, 10, "inplace-seeded px-2rows");
+    assert_exact(&e, 5, "inplace-seeded px-2rows");
     drop(e);
 
     // C: NewPartition on a fresh date, tear last row of the flipped
@@ -397,7 +469,7 @@ fn torn_inplace_and_newpartition_replay_recovers_exactly_acked_rows() {
         8,
         1,
     );
-    assert_exact(&e, 3, 3, "newpart px-1row");
+    assert_exact(&e, 3, "newpart px-1row");
     drop(e);
 
     // D: NewPartition + later WAL append into the same date; tear
@@ -416,7 +488,7 @@ fn torn_inplace_and_newpartition_replay_recovers_exactly_acked_rows() {
         16,
         1,
     );
-    assert_exact(&e, 4, 6, "newpart-later-append px-2rows");
+    assert_exact(&e, 4, "newpart-later-append px-2rows");
 
     eprintln!("torn replay cases examined: N=4 (InPlace x2, NewPartition x2, exact acked rows)");
 }
@@ -440,7 +512,7 @@ fn torn_replay_without_chunk_source_still_refuses() {
         engine
             .apply_log_record(&commit(5, 104, d11(), TxPlacement::InPlace, 2, 3))
             .expect("in-memory commit");
-        assert_exact(&engine, 5, 10, "pre-tear inplace");
+        assert_exact(&engine, 5, "pre-tear inplace");
         // WAL holds create/seed/begin/commit(seq 4) — no chunk frame.
         log_and_apply(
             &engine,
@@ -475,7 +547,7 @@ fn torn_replay_without_chunk_source_still_refuses() {
         engine
             .apply_log_record(&commit(4, 105, d12(), TxPlacement::NewPartition, 0, 3))
             .expect("in-memory commit");
-        assert_exact(&engine, 3, 3, "pre-tear newpart");
+        assert_exact(&engine, 3, "pre-tear newpart");
         log_and_apply(
             &engine,
             &state,
@@ -529,4 +601,59 @@ fn newpartition_live_stream_concurrent_writer_still_refuses() {
         "live row intact"
     );
     eprintln!("live-stream guard cases examined: N=1 (NewPartition concurrent-writer refusal)");
+}
+
+/// #531 negative control: the planted compensating multiset
+/// `[0,2,2,2,4]` must FAIL the exact-set oracle. The old
+/// COUNT/SUM/MIN/MAX oracle passed it (count 5, sum 10, min 0,
+/// max 4 — identical to want `[0,1,2,3,4]`), which is exactly the
+/// duplicate+loss hole #531 names. This test first asserts the
+/// four old aggregates really do match on the planted rows (so
+/// the control is honest: N=1 planted multiset, distinct rids
+/// 3 of 5), then asserts the new full-row checker rejects them,
+/// and that it accepts the true want set.
+#[test]
+fn exact_oracle_rejects_planted_compensating_duplicate_and_loss_531() {
+    let want = expected_rows(5);
+    let base = expected_rows(5);
+    // Planted: rid 2 triplicated, rids 1 and 3 lost, order by rid.
+    let planted: Vec<(i64, String, f64, i64)> = vec![
+        base[0].clone(),
+        base[2].clone(),
+        base[2].clone(),
+        base[2].clone(),
+        base[4].clone(),
+    ];
+    let rids: Vec<i64> = planted.iter().map(|r| r.3).collect();
+    assert_eq!(
+        rids,
+        vec![0, 2, 2, 2, 4],
+        "planted multiset shape (N=1 case)"
+    );
+    // Old oracle aggregates: all four match the want set.
+    let count = planted.len() as i64;
+    let sum: i64 = planted.iter().map(|r| r.3).sum();
+    let min = planted.iter().map(|r| r.3).min().expect("min");
+    let max = planted.iter().map(|r| r.3).max().expect("max");
+    assert_eq!(
+        (count, sum, min, max),
+        (5, 10, 0, 4),
+        "old aggregates pass the plant"
+    );
+    let distinct: std::collections::BTreeSet<i64> = planted.iter().map(|r| r.3).collect();
+    assert_eq!(distinct.len(), 3, "planted distinct rids are 3 of 5");
+    // New oracle: must reject, naming the first mismatching row.
+    let err = check_exact_rows(&planted, &want, "planted-531")
+        .expect_err("exact-set oracle must reject [0,2,2,2,4] for want [0,1,2,3,4]");
+    assert!(
+        err.contains("row 1 mismatch"),
+        "rejection must name the first bad row, got: {err}"
+    );
+    // And it must accept the true set (no vacuous always-fail check).
+    check_exact_rows(&want.clone(), &want, "planted-531-control")
+        .expect("exact-set oracle must accept the true want set");
+    eprintln!(
+        "531 planted case examined: N=1 multiset [0,2,2,2,4], distinct=3 of 5, \
+         old aggregates (5,10,0,4) all pass, exact oracle rejects: {err}"
+    );
 }

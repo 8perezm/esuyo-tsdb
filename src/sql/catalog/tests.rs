@@ -898,9 +898,13 @@ fn read_only_deleted_refresh_sees_external_flip() {
     let table = db
         .create_table_with_options("trades", schema, None)
         .expect("table");
+    let auto_seal_holds = table.auto_seal_holds_state();
+    let delete_holds = table.delete_holds_state();
     let disk = DiskTable {
         tiers: None,
         table: Mutex::new(table),
+        auto_seal_holds,
+        delete_holds,
         cache: Mutex::new(PartitionCacheState::default()),
         capacity: 1024,
         visible: Mutex::new(HashMap::new()),
@@ -934,6 +938,114 @@ fn read_only_deleted_refresh_sees_external_flip() {
         .expect("state");
     assert_eq!(flipped.txid, 75);
     assert!(flipped.is_deleted(4));
+}
+
+/// #553: the bg-vacuum publish rechecks the COPY auto-seal hold while
+/// holding the writers lock (`with_writers_for_seal`). That recheck
+/// must never take the `Mutex<Table>`: appends hold the table mutex
+/// across `Table::append`, which then waits on the writers lock
+/// (table -> writers). Publish went writers -> table, so the two
+/// sides deadlocked forever (commit guard held, no apply progress).
+/// Force the interleaving deterministically: thread A (append side)
+/// holds the table mutex, then waits for the writers lock; thread B
+/// (publish side) takes writers first, then rechecks the hold.
+/// Pre-fix neither completes; post-fix B's recheck reads the shared
+/// hold set directly and both finish.
+#[test]
+fn vacuum_publish_hold_check_never_takes_table_mutex_553() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let date = seed_trades_table(&root);
+    let engine = Engine::open(&root).expect("reopen");
+    let handle = engine.lookup_table("trades").expect("lookup");
+    let table = handle.disk_table_clone().expect("disk table");
+
+    // Hold semantics must agree across the handle and a cloned
+    // `Table` (the fix shares one hold set, it must not fork it):
+    // set through the handle, observe/clear through the clone, and
+    // vice versa.
+    assert!(!handle.auto_seal_hold(date));
+    handle.set_auto_seal_hold(date, true);
+    assert!(handle.auto_seal_hold(date));
+    // The cloned `Table` shares the very same hold set (this is
+    // what lets the check skip the table mutex): a hold set
+    // through the handle is visible through the Table's own Arc,
+    // and clearing it there clears the handle's view.
+    let table_holds = table.auto_seal_holds_state();
+    assert!(
+        crate::lock(&table_holds).contains(&date),
+        "handle-set hold must be visible in the Table clone's hold set"
+    );
+    crate::lock(&table_holds).remove(&date);
+    assert!(
+        !handle.auto_seal_hold(date),
+        "clone-cleared hold must be visible on the handle"
+    );
+    // Refcounted delete holds: two holders, one release keeps the
+    // hold, the second release clears it (observed through the
+    // Table clone's shared map).
+    let table_delete_holds = table.delete_holds_state();
+    handle.set_delete_hold(date, true);
+    handle.set_delete_hold(date, true);
+    handle.set_delete_hold(date, false);
+    assert!(
+        crate::lock(&table_delete_holds).contains_key(&date),
+        "one delete-hold release must not clear a twice-held date"
+    );
+    handle.set_delete_hold(date, false);
+    assert!(
+        !crate::lock(&table_delete_holds).contains_key(&date),
+        "second delete-hold release must clear the date"
+    );
+
+    let disk = match &handle.kind {
+        TableKind::Disk(d) => Arc::clone(d),
+        TableKind::Mem(_) => panic!("disk table expected"),
+    };
+    let writers = table.writers_state();
+
+    let (a_locked_tx, a_locked_rx) = std::sync::mpsc::channel::<()>();
+    let (a_locked_b_tx, a_locked_b_rx) = std::sync::mpsc::channel::<()>();
+    let (b_inside_tx, b_inside_rx) = std::sync::mpsc::channel::<()>();
+    let (b_done_tx, b_done_rx) = std::sync::mpsc::channel::<bool>();
+
+    // Thread A: append side — table mutex first, then writers
+    // (the `append_columns_data` -> `Table::append` order).
+    let a_writers = Arc::clone(&writers);
+    let a_thread = std::thread::spawn(move || {
+        let _table = disk.lock();
+        let _ = a_locked_tx.send(());
+        let _ = a_locked_b_tx.send(());
+        let _ = b_inside_rx.recv();
+        let _writers = crate::lock(&a_writers);
+    });
+
+    // Thread B: publish side — writers first, then the publish-time
+    // auto-seal-hold recheck inside the closure (bg_vacuum::publish).
+    let b_handle = Arc::clone(&handle);
+    let b_table = table.clone();
+    let b_thread = std::thread::spawn(move || {
+        let _ = a_locked_b_rx.recv();
+        let held = b_table.with_writers_for_seal(date, || {
+            let _ = b_inside_tx.send(());
+            Ok::<bool, std::convert::Infallible>(b_handle.auto_seal_hold(date))
+        });
+        let _ = b_done_tx.send(matches!(held, Ok(true)));
+    });
+
+    a_locked_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("append thread must take the table mutex");
+    let held = b_done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect(
+            "#553 deadlock: publish-side hold recheck blocked on the table \
+         mutex while holding writers, against an append holding the \
+         table mutex and waiting on writers",
+        );
+    assert!(!held, "no auto-seal hold was set");
+    a_thread.join().expect("append thread");
+    b_thread.join().expect("publish thread");
 }
 
 #[test]

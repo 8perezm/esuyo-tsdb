@@ -184,6 +184,7 @@ use self::snapshot::snapshot_chunk_bytes;
 #[cfg(test)]
 use self::snapshot::snapshot_last_log_id_for;
 use self::snapshot::sweep_snapshot_packages;
+use self::snapshot::sweep_superseded_snapshot_packages;
 use self::snapshot::validate_package_file;
 pub use self::snapshot::FileSnapshotData;
 use self::snapshot::SnapshotBuildFlight;
