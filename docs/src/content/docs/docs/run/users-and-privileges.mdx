@@ -89,9 +89,9 @@ In `psql`, `\du` lists roles and `\dp` lists privileges.
 
 <Aside type="tip" title="Keep a script of your users and grants">
 Keep your `CREATE ROLE` and `GRANT` statements in a file. Run it after you restore
-an [online backup](/tsdb/docs/run/backup-and-restore/), add a replica, or remove old
+an [online backup](/docs/run/backup-and-restore/), add a replica, or remove old
 write-ahead log.
 </Aside>
 
-Through the [gateway](/tsdb/docs/run/gateway/), roles log in with their own
+Through the [gateway](/docs/run/gateway/), roles log in with their own
 passwords and keep their privileges.

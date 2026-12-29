@@ -400,7 +400,7 @@ async fn psql16_describe_table_columns() {
 /// knowledge, NOT captured fixtures): each must either return rows
 /// via the empty catalog stubs or fail informatively — never panic,
 /// and the connection must stay usable. Verified-against-real-psql
-/// coverage is only the fixture test above; see <https://esuyo.com/tsdb/docs/reference/postgresql-compatibility/>.
+/// coverage is only the fixture test above; see <https://tsdb.esuyo.com/docs/reference/postgresql-compatibility/>.
 #[tokio::test(flavor = "multi_thread")]
 async fn psql16_broader_describe_shapes() {
     let (client, server) = connect().await;

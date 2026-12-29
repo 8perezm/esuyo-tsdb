@@ -209,7 +209,7 @@ impl Table {
 
     /// Configure (or clear) the `CLUSTER BY` symbol column: sealed
     /// partitions are rewritten sorted by `(cluster_col, ts)` (see
-    /// <https://esuyo.com/tsdb/docs/model/clustered-partitions/>). Validates the column exists and is a
+    /// <https://tsdb.esuyo.com/docs/model/clustered-partitions/>). Validates the column exists and is a
     /// Symbol column.
     pub fn set_cluster_by(&mut self, column: Option<String>) -> Result<()> {
         if let Some(col) = &column {

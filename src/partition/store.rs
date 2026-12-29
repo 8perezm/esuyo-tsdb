@@ -157,9 +157,72 @@ pub fn set_slow_fsync_ms(ms: u64) {
 #[cfg(any(test, feature = "fault-inject"))]
 pub(crate) fn slow_fsync_hook() {
     let ms = SLOW_FSYNC_MS.with(|c| c.get());
+    let recording = SYNC_INTERVAL_RECORDING.with(|c| c.get());
+    if ms == 0 && !recording {
+        return;
+    }
+    let started = std::time::Instant::now();
     if ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    if recording {
+        SYNC_INTERVALS.with(|v| v.borrow_mut().push((started, std::time::Instant::now())));
+    }
+}
+
+/// Arm/disarm sync-entry interval recording on the calling thread
+/// (#564): while armed, every `slow_fsync_hook` entry records its
+/// [start, end] window. Tests assert these windows OVERLAP (event
+/// evidence that syncs ran side by side) instead of asserting a
+/// wall-clock bound that a loaded host cannot meet. Carried onto
+/// fan-out threads through [`SyncFaults`], like the slow-fsync hook.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_sync_interval_recording(on: bool) {
+    SYNC_INTERVAL_RECORDING.with(|c| c.set(on));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(super) fn sync_interval_recording() -> bool {
+    SYNC_INTERVAL_RECORDING.with(|c| c.get())
+}
+
+/// Drain the calling thread's recorded sync-entry intervals.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn take_sync_intervals() -> Vec<(std::time::Instant, std::time::Instant)> {
+    SYNC_INTERVALS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+/// Append intervals recorded on fan-out workers to the calling
+/// thread's log (the fan-out merge step; cf. synced-file recording).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn record_sync_intervals(intervals: Vec<(std::time::Instant, std::time::Instant)>) {
+    if !intervals.is_empty() {
+        SYNC_INTERVALS.with(|v| v.borrow_mut().extend(intervals));
+    }
+}
+
+/// Maximum number of recorded sync-entry windows alive at one
+/// instant (sweep line; an end at the same instant as a start does
+/// not overlap it). Serial syncs give 1; side-by-side syncs give
+/// the fan-out width actually achieved, independent of how long
+/// the host took overall.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn max_concurrent_sync_intervals(
+    intervals: &[(std::time::Instant, std::time::Instant)],
+) -> usize {
+    let mut events: Vec<(std::time::Instant, i64)> = Vec::with_capacity(intervals.len() * 2);
+    for &(start, end) in intervals {
+        events.push((start, 1));
+        events.push((end, -1));
+    }
+    // Ends (-1) before starts (+1) at the same instant.
+    events.sort_by_key(|&(t, d)| (t, d));
+    let (mut cur, mut max) = (0i64, 0usize);
+    for &(_, d) in &events {
+        cur += d;
+        max = max.max(cur as usize);
+    }
+    max
 }
 
 /// Arm/disarm a failure of every partition-writer file fsync
@@ -200,6 +263,7 @@ pub(super) struct SyncFaults {
     slow_fsync_ms: u64,
     writer_sync_fault: bool,
     recording: bool,
+    interval_recording: bool,
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
@@ -215,6 +279,7 @@ impl SyncFaults {
             slow_fsync_ms: SLOW_FSYNC_MS.with(|c| c.get()),
             writer_sync_fault: WRITER_SYNC_FAULT.with(|c| c.get()),
             recording: crate::table::sync_recording(),
+            interval_recording: sync_interval_recording(),
         }
     }
 
@@ -228,6 +293,7 @@ impl SyncFaults {
         SLOW_FSYNC_MS.with(|c| c.set(self.slow_fsync_ms));
         WRITER_SYNC_FAULT.with(|c| c.set(self.writer_sync_fault));
         crate::table::set_sync_recording(self.recording);
+        set_sync_interval_recording(self.interval_recording);
     }
 }
 

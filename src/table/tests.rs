@@ -889,6 +889,11 @@ fn flush_retry_after_cached_sync_failure_still_syncs_evicted_382() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// Serializes the tests that arm the process-global sync pause
+/// (one table slot): parallel tests would overwrite each other's
+/// armed table name and un-park the wrong flush.
+static SYNC_PAUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// #382 round 13 (review lock-order risk): standalone COPY commit
 /// holds `TierWriteGuard`s on the calling thread across
 /// `flush_disk()`. `Table::flush`'s by-path fan-out used to run
@@ -934,14 +939,14 @@ fn flush_by_path_sync_keeps_nested_tier_bypass_when_caller_holds_guards_382() {
             "no writer may stay cached in this scenario"
         );
     }
-    let target = *dates.last().expect("dates");
     let (acq_tx, acq_rx) = mpsc::channel::<()>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<(std::time::Duration, bool)>();
     let t2 = table.clone();
     let reg2 = Arc::clone(&registry);
+    let thread_dates = dates.clone();
     let flush_thread = std::thread::spawn(move || {
-        let _guards: Vec<_> = dates
+        let _guards: Vec<_> = thread_dates
             .iter()
             .map(|d| reg2.begin_write(*d).expect("hold tier guard"))
             .collect();
@@ -956,19 +961,33 @@ fn flush_by_path_sync_keeps_nested_tier_bypass_when_caller_holds_guards_382() {
     acq_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("flush thread must hold the tier guards");
-    registry.force_move_wanted_for_test(target);
+    // #564: EVENT evidence instead of a wall-clock bound: the
+    // flush must COMPLETE while `move_wanted` is still set on
+    // every date (cleared only after completion arrives). That
+    // ordering is the nested bypass; no duration is asserted.
+    // Why-line: before = done within 5 s and elapsed < 2 s;
+    // after = completion-before-clear event with a 120 s
+    // anti-hang safety bound only. A loaded host stretches the
+    // 16 real fsyncs past 5 s (the recorded Timeout); it cannot
+    // make a bypassing flush wait for the clear, and a
+    // lost-bypass flush (workers queued on the fence) never
+    // completes before the clear at all. (A sync-pause event
+    // cannot discriminate here: fan_out's inline probe runs the
+    // first date on this guard-holding thread either way.)
+    for d in &dates {
+        registry.force_move_wanted_for_test(*d);
+    }
     go_tx.send(()).expect("go signal");
-    let received = done_rx.recv_timeout(std::time::Duration::from_secs(5));
-    registry.clear_move_wanted_for_test(target);
+    let received = done_rx.recv_timeout(std::time::Duration::from_secs(120));
+    for d in &dates {
+        registry.clear_move_wanted_for_test(*d);
+    }
     let (elapsed, ok) = received.expect(
-        "flush must not wait behind the move fence while the caller holds \
-         the tier guards (#382 round 13: fan-out workers lost the nested bypass)",
+        "flush must complete while move_wanted is set, via the \
+         caller's nested tier bypass (#382 round 13)",
     );
     assert!(ok, "flush must succeed");
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "flush {elapsed:?} must pass the fence via the caller's nested guard"
-    );
+    eprintln!("flush_by_path_sync_keeps_nested_tier_bypass_382 elapsed={elapsed:?}");
     flush_thread.join().expect("flush thread");
     let _ = fs::remove_dir_all(&root);
 }
@@ -2051,6 +2070,7 @@ fn ensure_partition_writer_creates_and_reuses() {
 /// a clear retryable tier error.
 #[test]
 fn dirty_sync_raced_by_source_deletion_never_raw_enoent() {
+    let _pause_serial = crate::lock(&SYNC_PAUSE_TEST_LOCK);
     let n = TEST_SEQ.fetch_add(1, AtomicOrdering::SeqCst);
     let root = std::env::temp_dir().join(format!("esuyo-syncrace-test-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

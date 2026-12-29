@@ -1,5 +1,5 @@
 //! `esuyo-server`: serve the esuyo-tsdb engine over the PostgreSQL wire
-//! protocol. See <https://esuyo.com/tsdb/docs/reference/postgresql-compatibility/> for the supported surface and
+//! protocol. See <https://tsdb.esuyo.com/docs/reference/postgresql-compatibility/> for the supported surface and
 //! deviations from a real PostgreSQL backend.
 //!
 //! Usage:
@@ -60,7 +60,7 @@ Options:
   --wal-sync <always|batch|none>  WAL fsync policy (default batch)
   --wal-dir <path>         WAL directory override (default <data-dir>/wal)
   --wal-segment-bytes <n>  WAL segment rotation size (default 67108864)
-  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; 0 = unlimited
+  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; default 268435456 (256 MiB); 0 = unlimited (explicit opt-out; with --archive-wal the purge still never deletes a segment before it is archived)
   --wal-retain-segments <n> Retain at least n WAL segments; 0 = no minimum
   --archive-wal <dir>      Continuously archive WAL segments into <dir> (for point-in-time recovery with admin restore --until)
   --ack-mode <local|replicas=N>  Leader ack mode (default local; raft mode requires local)
@@ -90,14 +90,14 @@ Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snap
         backup/restore/verify/verify-data/cluster are offline commands, detailed below)
 
 Offline clustering converter (Phase 7a; no running node needed — stop the
-server first; see https://esuyo.com/tsdb/docs/model/clustered-partitions/):
+server first; see https://tsdb.esuyo.com/docs/model/clustered-partitions/):
   esuyo-server admin cluster <data-dir> --table <name> [--column <sym-col>]
        Rewrites every partition of the table into symbol-clustered
        (parted) layout. --column defaults to the table's persisted
        CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
        Crash-safe and idempotent; prints per-partition throughput.
 
-Backup/restore (see https://esuyo.com/tsdb/docs/run/backup-and-restore/):
+Backup/restore (see https://tsdb.esuyo.com/docs/run/backup-and-restore/):
   esuyo-server admin backup <data-dir> <dest>   Offline backup (server stopped;
        enforced via the data-dir lock). dest must not exist or be empty.
   esuyo-server admin backup --online <dest> [--addr host:port] [--user name]
@@ -876,7 +876,7 @@ fn read_password(args: &Args) -> Result<Option<String>, String> {
 /// Offline clustering converter: `esuyo-server admin cluster <data-dir>
 /// --table <name> [--column <sym-col>]`. Runs directly on the data
 /// directory (the server must be stopped — single-writer assumption,
-/// see <https://esuyo.com/tsdb/docs/model/clustered-partitions/>) and seals every partition of the table via
+/// see <https://tsdb.esuyo.com/docs/model/clustered-partitions/>) and seals every partition of the table via
 /// `esuyo_tsdb::cluster::seal_table_dir` (crash-safe, idempotent).
 fn run_offline_cluster(argv: &[String]) -> ExitCode {
     let mut data_dir: Option<String> = None;
@@ -1163,7 +1163,7 @@ async fn run_online_backup_cli(
 /// <backup-dir> <data-dir> [--until <seq> --wal-dir <archive>]`,
 /// `admin verify <backup-dir> [--deep]`. Offline backup/restore
 /// take the data-dir lock and refuse while a server holds it,
-/// while verify is a pure read (see <https://esuyo.com/tsdb/docs/run/backup-and-restore/>).
+/// while verify is a pure read (see <https://tsdb.esuyo.com/docs/run/backup-and-restore/>).
 async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     let op = argv.get(2).map(|s| s.as_str()).unwrap_or("");
     let mut positional: Vec<String> = Vec::new();
@@ -2045,6 +2045,10 @@ async fn run() -> ExitCode {
         }
         rcfg.leader_addr = if raft_mode { None } else { args.follow.clone() };
         rcfg.wal_dir = args.wal_dir.as_ref().map(std::path::PathBuf::from);
+        // #591: continuous archiving floors WAL retention at the
+        // first not-yet-archived sealed segment, so the bounded
+        // default purge can never gap a PITR restore.
+        rcfg.wal_archive_dir = args.archive_wal.as_ref().map(std::path::PathBuf::from);
         rcfg.initial_role = if raft_mode {
             rcfg.initial_role
         } else {
@@ -2185,6 +2189,10 @@ async fn run() -> ExitCode {
         // HIGH-6: record this timeline's lineage id in the archive
         // so PITR can refuse a foreign timeline's WAL.
         let archive_lineage = repl_state.as_ref().map(|s| s.lineage_id());
+        esuyo_tsdb::log_line!(
+            "[esuyo-archive] WAL retention will not purge a sealed segment before it is archived in {}",
+            archive_path.display()
+        );
         std::thread::spawn(move || loop {
             match esuyo_tsdb::ops::archive_wal_segments_with_lineage(
                 &wal_path,

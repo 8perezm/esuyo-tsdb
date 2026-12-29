@@ -1,5 +1,5 @@
 //! Phase 6 Raft consensus (Openraft 0.9.26) over the existing WAL and
-//! TCP transport. See <https://esuyo.com/tsdb/docs/run/automatic-failover/> for the design.
+//! TCP transport. See <https://tsdb.esuyo.com/docs/run/automatic-failover/> for the design.
 //!
 //! Mapping maintained throughout this module:
 //! - Raft log index + 1 == WAL `seq` (Openraft indexes start at 0, WAL
@@ -134,6 +134,8 @@ use self::log_store::TEST_PERSIST_GATE;
 #[cfg(test)]
 #[cfg(test)]
 use self::log_store::TEST_SAVE_COMMITTED_BLOCKING_SPAWNS;
+#[cfg(test)]
+use self::log_store::{test_persist_waves_for, test_persist_waves_reset};
 #[cfg(test)]
 use self::network::append_entries_too_large_hint;
 pub use self::network::RaftNetworkFactoryImpl;

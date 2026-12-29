@@ -114,7 +114,7 @@ and `date - date`.
 ## Aggregates
 
 Use these with `GROUP BY`, `SAMPLE BY` or over a whole table. They skip NULL and
-accept `FILTER (WHERE ...)`. See [Aggregates](/tsdb/docs/query/aggregates/).
+accept `FILTER (WHERE ...)`. See [Aggregates](/docs/query/aggregates/).
 The examples use this table:
 
 ```sql
@@ -173,7 +173,7 @@ SELECT vwap(px, qty), twap(ts, px), count_if(px > 11),
 ## Window functions
 
 Call these with `OVER (PARTITION BY ... ORDER BY ...)`. Frames use `ROWS`,
-`RANGE` or `GROUPS`. See [Window functions](/tsdb/docs/query/window-functions/).
+`RANGE` or `GROUPS`. See [Window functions](/docs/query/window-functions/).
 
 | Function | Meaning |
 |---|---|
@@ -299,15 +299,15 @@ Call `nextval` and `setval` in a `SELECT` of their own.
 | `pg_typeof(x)` | type name |
 | `pg_backend_pid()` | this connection's process id |
 | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` | stop a statement or connection |
-| `pg_notify(channel, payload)`, `pg_listening_channels()`, `pg_notification_queue_usage()` | [notifications](/tsdb/docs/query/listen-notify/) |
+| `pg_notify(channel, payload)`, `pg_listening_channels()`, `pg_notification_queue_usage()` | [notifications](/docs/query/listen-notify/) |
 | `txid_current()`, `pg_current_xact_id()` | transaction id |
 | `pg_postmaster_start_time()`, `pg_is_in_recovery()` | server start time, replica flag |
 | `esuyo_wait_for_seq(seq, timeout_ms)` | wait until a write has arrived on this node |
 
 For catalog helpers such as `pg_get_indexdef`, see
-[Catalog views](/tsdb/docs/reference/catalog-views/).
+[Catalog views](/docs/reference/catalog-views/).
 
 You can add your own with `CREATE FUNCTION ... LANGUAGE SQL`. See
-[SQL statements](/tsdb/docs/reference/sql-statements/#functions-and-sequences).
+[SQL statements](/docs/reference/sql-statements/#functions-and-sequences).
 
 `SHOW name` reads a session setting.

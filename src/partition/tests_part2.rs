@@ -3407,6 +3407,709 @@ fn verify_data_dir_warns_stale_layout_pair_after_drop_column() {
     assert!(n >= 2, "expected at least 2 cases, got {n}");
 }
 
+// -----------------------------------------------------------------
+// #556 atomic publish: kill states of the start-0 flip publish must
+// redo to the exact rows. Each case builds one on-disk crash state
+// by hand, runs the product merge, and asserts the live generation
+// through the strict partition open (row_count errors on any
+// column-length disagreement — the boot-refusal oracle).
+
+fn atomicpub_seg_bytes() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    (
+        [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [10u32, 11, 12].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        [1.5f64, 2.5, 3.5].iter().flat_map(|v| v.to_le_bytes()).collect(),
+    )
+}
+
+fn atomicpub_write_segs(root: &Path, txid: u64) {
+    let (ts, sym, px) = atomicpub_seg_bytes();
+    std::fs::write(root.join(format!(".seg-{txid}--ts")), ts).expect("seg ts");
+    std::fs::write(root.join(format!(".seg-{txid}--sym")), sym).expect("seg sym");
+    std::fs::write(root.join(format!(".seg-{txid}--px")), px).expect("seg px");
+}
+
+fn atomicpub_assert_exact(root: &Path, schema: &[ColumnDef]) {
+    let part = Partition::new(
+        root.to_path_buf(),
+        Date::new(2026, 12, 11).expect("date"),
+        "t".to_string(),
+        schema.to_vec(),
+    );
+    assert_eq!(
+        part.row_count().expect("strict row count after redo"),
+        3,
+        "exactly the committed 3 rows"
+    );
+    let (ts, sym, px) = atomicpub_seg_bytes();
+    let storage = resolve_storage_dir(root);
+    assert_eq!(std::fs::read(storage.join("ts")).expect("live ts"), ts);
+    assert_eq!(std::fs::read(storage.join("sym")).expect("live sym"), sym);
+    assert_eq!(std::fs::read(storage.join("px")).expect("live px"), px);
+    // Boot-form recovery must not truncate the published generation.
+    let report = recover_partition_dir(root, schema).expect("recover");
+    assert_eq!(report.row_count, 3, "recovery keeps all rows: {report:?}");
+    assert_eq!(report.rows_dropped, 0, "recovery drops nothing: {report:?}");
+}
+
+#[test]
+fn atomicpub_start0_crash_states_redo_exact() {
+    let schema = schema();
+    let (ts, sym, px) = atomicpub_seg_bytes();
+    let mut cases = 0usize;
+
+    // A: kill during staging build (partial .copy-tmp, no marker),
+    // live generation empty (legacy root, no column files).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(root.join(".copy-tmp-9")).expect("staging");
+        std::fs::write(root.join(".copy-tmp-9").join("ts"), &ts[..8]).expect("partial ts");
+        atomicpub_write_segs(&root, 9);
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge A");
+        atomicpub_assert_exact(&root, &schema);
+        assert!(root.join(CURRENT_FILE).is_file(), "A: CURRENT flipped");
+        assert!(
+            !root.join(".seg-9--ts").exists(),
+            "A: segment names unlinked after publish"
+        );
+        cases += 1;
+    }
+
+    // B: kill after staging complete (marker) before rename/flip.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        let staging = root.join(".copy-tmp-9");
+        std::fs::create_dir_all(&staging).expect("staging");
+        std::fs::write(staging.join("ts"), &ts).expect("ts");
+        std::fs::write(staging.join("sym"), &sym).expect("sym");
+        std::fs::write(staging.join("px"), &px).expect("px");
+        std::fs::write(staging.join(".copy-published-9"), b"9 3\n").expect("marker");
+        atomicpub_write_segs(&root, 9);
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge B");
+        atomicpub_assert_exact(&root, &schema);
+        assert!(!staging.exists(), "B: staging renamed away");
+        cases += 1;
+    }
+
+    // C: kill after flip, before segment cleanup (segs still present).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        let gen = root.join("gen-000001");
+        std::fs::create_dir_all(&gen).expect("gen");
+        std::fs::write(gen.join("ts"), &ts).expect("ts");
+        std::fs::write(gen.join("sym"), &sym).expect("sym");
+        std::fs::write(gen.join("px"), &px).expect("px");
+        std::fs::write(gen.join(".copy-published-9"), b"9 3\n").expect("marker");
+        std::fs::write(root.join(CURRENT_FILE), b"gen-000001\n").expect("CURRENT");
+        atomicpub_write_segs(&root, 9);
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge C");
+        atomicpub_assert_exact(&root, &schema);
+        assert!(
+            !root.join(".seg-9--ts").exists(),
+            "C: redo completes segment cleanup"
+        );
+        cases += 1;
+    }
+
+    // D: kill after flip + segment cleanup (no segs left).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        let gen = root.join("gen-000001");
+        std::fs::create_dir_all(&gen).expect("gen");
+        std::fs::write(gen.join("ts"), &ts).expect("ts");
+        std::fs::write(gen.join("sym"), &sym).expect("sym");
+        std::fs::write(gen.join("px"), &px).expect("px");
+        std::fs::write(gen.join(".copy-published-9"), b"9 3\n").expect("marker");
+        std::fs::write(root.join(CURRENT_FILE), b"gen-000001\n").expect("CURRENT");
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge D");
+        atomicpub_assert_exact(&root, &schema);
+        cases += 1;
+    }
+
+    // E: kill after rename to gen-N, before CURRENT flip (stray gen).
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        let gen = root.join("gen-000007");
+        std::fs::create_dir_all(&gen).expect("gen");
+        std::fs::write(gen.join("ts"), &ts).expect("ts");
+        std::fs::write(gen.join("sym"), &sym).expect("sym");
+        std::fs::write(gen.join("px"), &px).expect("px");
+        std::fs::write(gen.join(".copy-published-9"), b"9 3\n").expect("marker");
+        atomicpub_write_segs(&root, 9);
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge E");
+        atomicpub_assert_exact(&root, &schema);
+        assert_eq!(
+            std::fs::read_to_string(root.join(CURRENT_FILE))
+                .expect("CURRENT")
+                .trim(),
+            "gen-000007",
+            "E: stray marked generation flipped"
+        );
+        cases += 1;
+    }
+
+    // F: rollback-truncated marked generation (kill after flip,
+    // commit then failed and rolled the gen back to 0 rows; segs
+    // intact): redo rebuilds beside and flips a fresh generation.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        let gen = root.join("gen-000001");
+        std::fs::create_dir_all(&gen).expect("gen");
+        for name in ["ts", "sym", "px"] {
+            std::fs::write(gen.join(name), b"").expect("empty col");
+        }
+        std::fs::write(gen.join(".copy-published-9"), b"9 3\n").expect("marker");
+        std::fs::write(root.join(CURRENT_FILE), b"gen-000001\n").expect("CURRENT");
+        atomicpub_write_segs(&root, 9);
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge F");
+        atomicpub_assert_exact(&root, &schema);
+        assert_ne!(
+            std::fs::read_to_string(root.join(CURRENT_FILE))
+                .expect("CURRENT")
+                .trim(),
+            "gen-000001",
+            "F: rebuilt generation flipped"
+        );
+        cases += 1;
+    }
+
+    // G: old-code torn shape (first fixed column renamed full, the
+    // rest missing) with complete segments: the in-place fallthrough
+    // overwrites positionally to the exact rows.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("ts"), &ts).expect("live ts full");
+        atomicpub_write_segs(&root, 9);
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge G");
+        atomicpub_assert_exact(&root, &schema);
+        cases += 1;
+    }
+
+    eprintln!("atomicpub_start0_crash_states_redo_exact: N={cases} cases exact");
+    assert_eq!(cases, 7);
+}
+
+/// #556 var-kept-tail window: a kill after the blob rename but
+/// before the offsets rename of `merge_var_segment_in_place` must
+/// redo through the marker to the exact tail bytes. The no-marker
+/// redo is the negative control: it garbles the tail (the pre-fix
+/// behavior), proving the marker is what carries the redo.
+#[test]
+fn atomicpub_var_overwrite_blob_only_redo_exact() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    assert!(schema[1].is_text_var_column());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("t");
+    std::fs::create_dir_all(&root).expect("root");
+
+    fn write_text_seg(root: &Path, txid: u64, ts: &[i64], vals: &[&str]) {
+        let tsb: Vec<u8> = ts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--ts")), tsb).expect("seg ts");
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in vals {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        let offb: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--txt")), offb).expect("seg offsets");
+        std::fs::write(root.join(format!(".seg-{txid}--txt~var")), blob).expect("seg blob");
+    }
+    fn read_u64s(path: &Path) -> Vec<u64> {
+        let raw = std::fs::read(path).expect("read u64s");
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect()
+    }
+
+    // Live: 4 rows via a start-0 segment publish (txid 1).
+    write_text_seg(&root, 1, &[10, 20, 30, 40], &["head", "aa", "bb", "tail"]);
+    let mut noop = || Ok(());
+    merge_segment_into_live(&root, &schema, 1, 0, 4, true, &mut noop).expect("seed merge");
+    let storage = resolve_storage_dir(&root);
+    let old_offsets = std::fs::read(storage.join("txt")).expect("old offsets");
+    let old_blob = std::fs::read(storage.join("txt~var")).expect("old blob");
+    let old_ts = std::fs::read(storage.join("ts")).expect("old ts");
+    let old_off = read_u64s(&storage.join("txt"));
+
+    // Overwrite window [1,3) with different-length values (txid 2):
+    // row 3 ("tail") is the kept tail the blob-rename window endangers.
+    write_text_seg(&root, 2, &[21, 31], &["longer-value", "z"]);
+    merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("overwrite merge");
+    let want_offsets = std::fs::read(storage.join("txt")).expect("want offsets");
+    let want_blob = std::fs::read(storage.join("txt~var")).expect("want blob");
+    let want_ts = std::fs::read(storage.join("ts")).expect("want ts");
+    let new_off = read_u64s(&storage.join("txt"));
+    assert_eq!(
+        new_off.len(),
+        5,
+        "overwrite keeps 4 rows (5 offsets): {new_off:?}"
+    );
+    assert_eq!(
+        new_off.last().copied(),
+        Some(want_blob.len() as u64),
+        "tail offsets must land exactly at the blob end: {new_off:?}"
+    );
+
+    // Rebuild the blob-only kill state: new blob live, old offsets
+    // restored, old ts restored, redo marker present.
+    let marker_path = root.join(".varmerge-2--txt.redo");
+    let base = old_off[1];
+    let seg_eff = new_off[3] - base;
+    let old_span = old_off[3] - base;
+    let paint_blob_only = |with_marker: bool| {
+        std::fs::write(storage.join("txt"), &old_offsets).expect("restore old offsets");
+        // blob stays at the new bytes (already written by the merge)
+        std::fs::write(storage.join("ts"), &old_ts).expect("restore old ts");
+        if with_marker {
+            std::fs::write(
+                &marker_path,
+                format!(
+                    "1 2 {base} {seg_eff} {old_span} {} {}\n",
+                    old_blob.len(),
+                    want_blob.len()
+                ),
+            )
+            .expect("marker");
+        } else {
+            let _ = std::fs::remove_file(&marker_path);
+        }
+    };
+
+    // Positive: marker redo reconstructs exactly.
+    paint_blob_only(true);
+    merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("marker redo");
+    assert_eq!(
+        std::fs::read(storage.join("txt")).expect("redo offsets"),
+        want_offsets,
+        "marker redo offsets exact"
+    );
+    assert_eq!(
+        std::fs::read(storage.join("txt~var")).expect("redo blob"),
+        want_blob,
+        "marker redo blob exact (tail preserved)"
+    );
+    assert_eq!(
+        std::fs::read(storage.join("ts")).expect("redo ts"),
+        want_ts,
+        "marker redo ts exact"
+    );
+    assert!(!marker_path.exists(), "marker spent after redo");
+
+    // Negative control: without the marker the same redo garbles the
+    // tail (pre-fix behavior) — the oracle can fail.
+    paint_blob_only(false);
+    merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("nomarker redo");
+    let garbled = std::fs::read(storage.join("txt~var")).expect("nomarker blob");
+    assert_ne!(
+        garbled, want_blob,
+        "no-marker redo must garble the kept tail (negative control)"
+    );
+    eprintln!(
+        "atomicpub_var_overwrite_blob_only_redo_exact: N=2 (marker exact, no-marker garbled)"
+    );
+
+    // Same-total-length overwrite: per-row spans differ but the
+    // window end offset coincides — the strengthened window check
+    // must not skip the merge (the old length-only check would).
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let root2 = dir2.path().join("t");
+    std::fs::create_dir_all(&root2).expect("root2");
+    write_text_seg(&root2, 1, &[10, 20, 30, 40], &["h", "aaa", "bbb", "t"]);
+    merge_segment_into_live(&root2, &schema, 1, 0, 4, true, &mut noop).expect("seed2");
+    let storage2 = resolve_storage_dir(&root2);
+    write_text_seg(&root2, 2, &[21, 31], &["a", "bbbbb"]);
+    merge_segment_into_live(&root2, &schema, 2, 1, 2, true, &mut noop).expect("same-len merge");
+    let off2 = read_u64s(&storage2.join("txt"));
+    assert_eq!(
+        off2,
+        vec![0, 2, 4, 10, 12],
+        "same-total overwrite must apply new per-row spans: {off2:?}"
+    );
+}
+
+/// #568 regression through the boot-recovery (user) path: a
+/// standalone COPY journal COMMIT rolls forward at boot by
+/// re-merging its segment at the recorded `[start, end)` window.
+/// When INSERTs acked after the COPY appended a tail beyond `end`
+/// (phys > end, journal still present), the redo must overwrite
+/// only `[2, 4)` and preserve the kept tail row exactly. On base
+/// the kept-tail TEXT offsets shifted by the full segment length
+/// instead of the window delta, pointing the tail row past the
+/// blob end.
+#[test]
+fn journal_rollforward_segment_kept_tail_text_exact_568() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    assert!(schema[1].is_text_var_column());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let date = Date::new(2026, 12, 11).expect("date");
+    let part = dir.path().join(date.to_string()).join("trades");
+    fs::create_dir_all(&part).expect("partition dir");
+    crate::types::write_schema_file(&part.join(".schema"), &schema).expect("schema");
+
+    fn text_pair(vals: &[&str]) -> (Vec<u8>, Vec<u8>) {
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in vals {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        (
+            offsets.iter().flat_map(|o| o.to_le_bytes()).collect(),
+            blob,
+        )
+    }
+    fn ts_bytes(ts: &[i64]) -> Vec<u8> {
+        ts.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    // Live: 5 rows — 2 head, the [2,4) window the segment will
+    // overwrite, and 1 post-publish INSERT tail row.
+    fs::write(part.join("ts"), ts_bytes(&[10, 20, 30, 40, 50])).expect("live ts");
+    let (live_off, live_blob) = text_pair(&["h1", "h2", "old-aa", "old-b", "tailx"]);
+    fs::write(part.join("txt"), live_off).expect("live offsets");
+    fs::write(part.join("txt~var"), live_blob).expect("live blob");
+
+    // Segment tx 12: replacement rows for [2, 4), different lengths.
+    let seg = part.join(seg_file_name(12, &crate::types::column_file_name("ts")));
+    fs::write(&seg, ts_bytes(&[200, 300])).expect("seg ts");
+    let (seg_off, seg_blob) = text_pair(&["longer-value", "z"]);
+    let seg_txt = part.join(seg_file_name(
+        12,
+        &crate::types::column_file_name("txt"),
+    ));
+    fs::write(&seg_txt, seg_off).expect("seg offsets");
+    fs::write(crate::types::var_blob_path(&seg_txt), seg_blob).expect("seg blob");
+
+    write_journal(
+        dir.path(),
+        12,
+        &[
+            journal_encode_begin(12, "trades", 1),
+            journal_encode_commit(12, "trades", 1, &[(date, 2, 2, 2)]),
+        ],
+    );
+    recover_copy_journals(dir.path()).expect("journal roll-forward");
+
+    let storage = resolve_storage_dir(&part);
+    assert_eq!(
+        fs::read(storage.join("ts")).expect("merged ts"),
+        ts_bytes(&[10, 20, 200, 300, 50]),
+        "window replaced, head and INSERT tail ts preserved"
+    );
+    let raw_off = fs::read(storage.join("txt")).expect("merged offsets");
+    let offsets: Vec<u64> = raw_off
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let blob = fs::read(storage.join("txt~var")).expect("merged blob");
+    assert_eq!(offsets.len(), 6, "5 rows kept: {offsets:?}");
+    assert_eq!(
+        offsets.last().copied(),
+        Some(blob.len() as u64),
+        "tail offsets must land exactly at the blob end (#568): {offsets:?} blob={}",
+        blob.len()
+    );
+    let decoded: Vec<Option<String>> = offsets
+        .windows(2)
+        .map(|w| {
+            crate::types::text_var_decode_at(
+                &blob[w[0] as usize..w[1] as usize],
+                &blob,
+            )
+            .expect("decode row")
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        vec![
+            Some("h1".to_string()),
+            Some("h2".to_string()),
+            Some("longer-value".to_string()),
+            Some("z".to_string()),
+            Some("tailx".to_string()),
+        ],
+        "kept tail row must survive the roll-forward exactly (#568)"
+    );
+    assert!(
+        fs::metadata(part.join(seg_file_name(
+            12,
+            &crate::types::column_file_name("ts")
+        )))
+        .is_err(),
+        "segment staging spent after roll-forward"
+    );
+    eprintln!("journal_rollforward_segment_kept_tail_text_exact_568: N=5 rows exact");
+}
+
+/// mg78 regression: a rewound raft follower re-applies a start-0
+/// COPY commit over the generation that same tx already flipped,
+/// after later INSERTs appended a tail row. The in-generation
+/// `.copy-published-<txid>` marker is the redo authority: the
+/// reapply must finish in place (no second generation, tail
+/// intact) so all nodes end with identical file sets. Pre-fix
+/// the marker check required exact `row_count` completeness, so
+/// the 4-row live generation fell through to a re-flip.
+#[test]
+fn atomicpub_marker_reapply_with_tail_no_second_generation() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("t");
+    fs::create_dir_all(&root).expect("root");
+    let mut blob: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u64> = vec![0];
+    for v in ["a", "b", "c"] {
+        crate::types::text_var_encode(Some(v), &mut blob);
+        offsets.push(blob.len() as u64);
+    }
+    fs::write(
+        root.join(".seg-1--ts"),
+        [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg ts");
+    fs::write(
+        root.join(".seg-1--txt"),
+        offsets.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg offsets");
+    fs::write(root.join(".seg-1--txt~var"), &blob).expect("seg blob");
+    let mut noop = || Ok(());
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop).expect("seed publish");
+    let storage = resolve_storage_dir(&root);
+    assert!(
+        storage.join(".copy-published-1").is_file(),
+        "seed publish flipped a marked generation"
+    );
+
+    // Post-publish INSERT tail: append row 4 straight into the
+    // live generation files, as an INSERT writer would.
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(storage.join("ts"))
+            .expect("open ts");
+        f.write_all(&4i64.to_le_bytes()).expect("append ts");
+        let mut tail: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("d"), &mut tail);
+        let mut bf = fs::OpenOptions::new()
+            .append(true)
+            .open(storage.join("txt~var"))
+            .expect("open blob");
+        bf.write_all(&tail).expect("append blob");
+        let new_end = blob.len() as u64 + tail.len() as u64;
+        let mut of = fs::OpenOptions::new()
+            .append(true)
+            .open(storage.join("txt"))
+            .expect("open offsets");
+        of.write_all(&new_end.to_le_bytes()).expect("append offset");
+    }
+
+    // Reapply the same commit (rewound follower): marker must
+    // short-circuit — no gen-000002, no error, tail intact.
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop)
+        .expect("marker reapply with tail");
+    let storage2 = resolve_storage_dir(&root);
+    assert_eq!(storage2, storage, "reapply must not flip a new generation");
+    assert!(
+        !root.join("gen-000002").exists(),
+        "no second generation minted by the reapply"
+    );
+    assert!(
+        live_generation_has_copy_marker(&storage2, 1),
+        "marker still the redo authority"
+    );
+    let ts_raw = fs::read(storage2.join("ts")).expect("ts after reapply");
+    let ts: Vec<i64> = ts_raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
+        .collect();
+    assert_eq!(ts, vec![1, 2, 3, 4], "published window + INSERT tail intact");
+    eprintln!("atomicpub_marker_reapply_with_tail_no_second_generation: N=4 rows exact, 1 generation");
+}
+
+/// mg78/#578 follow-through: startup heal must not leave an
+/// emptied husk for a published COPY generation. Heal removes
+/// the marked generation outright (`remove_live_marked_generation`)
+/// instead of truncating its files in place; the replayed COPY
+/// then flips a FRESH `gen-000001` — publishes always mint a
+/// fresh name (same-name reuse is the non-atomic window in
+/// #578) — landing on exactly the file set peers that never
+/// rewound hold. An unmarked generation is untouched.
+#[test]
+fn atomicpub_heal_clears_marked_husk_reflip_fresh_generation() {
+    let schema = atomicpub_test_schema();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("t");
+    fs::create_dir_all(&root).expect("root");
+    write_atomicpub_seg(&root, 1, &[1, 2, 3], &["a", "b", "c"]);
+    let mut noop = || Ok(());
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop).expect("seed publish");
+    let storage = resolve_storage_dir(&root);
+    assert!(
+        storage.file_name().expect("gen dir").to_string_lossy() == "gen-000001",
+        "seed flipped into gen-000001"
+    );
+
+    // Negative control: an unmarked generation is never cleared.
+    let plain = root.join("plain");
+    let plain_gen = plain.join("gen-000003");
+    fs::create_dir_all(&plain_gen).expect("plain gen");
+    fs::write(plain.join(CURRENT_FILE), b"gen-000003\n").expect("CURRENT plain");
+    fs::write(plain_gen.join("ts"), b"12345678").expect("plain ts");
+    assert!(
+        !remove_live_marked_generation(&plain).expect("plain clear check"),
+        "unmarked generation must be left alone"
+    );
+    assert!(plain_gen.join("ts").exists(), "unmarked generation intact");
+    assert!(plain.join(CURRENT_FILE).is_file(), "plain CURRENT intact");
+
+    // Heal after a rewound applied position: marked husk removed
+    // (dir + CURRENT), so no emptied generation remains behind.
+    assert!(
+        remove_live_marked_generation(&root).expect("heal clears marked husk"),
+        "marked generation cleared by heal"
+    );
+    assert!(!storage.exists(), "husk generation dir removed");
+    assert!(!root.join(CURRENT_FILE).exists(), "CURRENT removed with husk");
+    assert_eq!(resolve_storage_dir(&root), root, "legacy root resolves empty");
+
+    // Raft replays the chunk records (segments re-land), then the
+    // commit re-merges at start 0: fresh gen-000001, exact rows.
+    write_atomicpub_seg(&root, 1, &[1, 2, 3], &["a", "b", "c"]);
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop)
+        .expect("reflip after heal");
+    let storage2 = resolve_storage_dir(&root);
+    assert_eq!(
+        storage2
+            .file_name()
+            .expect("gen dir")
+            .to_string_lossy(),
+        "gen-000001",
+        "re-flip mints a fresh gen-000001 like peers that never rewound"
+    );
+    assert!(
+        !root.join("gen-000002").exists(),
+        "no gen-000002 minted over a husk"
+    );
+    let ts_raw = fs::read(storage2.join("ts")).expect("ts after reflip");
+    let ts: Vec<i64> = ts_raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
+        .collect();
+    assert_eq!(ts, vec![1, 2, 3], "published rows restored by the re-flip");
+    eprintln!(
+        "atomicpub_heal_clears_marked_husk_reflip_fresh_generation: N=3 rows, fresh gen-000001"
+    );
+}
+
+fn atomicpub_test_schema() -> Vec<ColumnDef> {
+    vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ]
+}
+
+fn write_atomicpub_seg(root: &Path, txid: u64, ts: &[i64], vals: &[&str]) {
+    fs::write(
+        root.join(format!(".seg-{txid}--ts")),
+        ts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg ts");
+    let mut blob: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u64> = vec![0];
+    for v in vals {
+        crate::types::text_var_encode(Some(v), &mut blob);
+        offsets.push(blob.len() as u64);
+    }
+    fs::write(
+        root.join(format!(".seg-{txid}--txt")),
+        offsets.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg offsets");
+    fs::write(root.join(format!(".seg-{txid}--txt~var")), blob).expect("seg blob");
+}
+
 /// Issue #290: the TEXT sidecar audit flags an uncertified or
 /// incomplete `.tid`/`.tdict`/`.tgi` triple, and accepts a triple
 /// that `.checksums` certifies with matching length+CRC (the shape
@@ -3572,4 +4275,55 @@ fn text_sidecar_audit_skips_real_dotted_columns_565() {
 
     eprintln!("text sidecar dotted-column cases examined: N={n}");
     assert_eq!(n, 3);
+}
+
+/// #556 × #565/#569: the start-0 flip publish must address column
+/// files by their encoded `FileStem`, so a dotted column name
+/// (`"a.b"`) lands as `a%2Eb` — never as the raw `a.b`, which the
+/// v12 format reserves for derived files. Exercises the branch's
+/// staging build, generation completeness checks and recovery with
+/// the escaped stem end to end.
+#[test]
+fn atomicpub_start0_dotted_column_lands_under_encoded_stem() {
+    let schema = vec![ColumnDef {
+        name: "a.b".to_string(),
+        ty: ColumnType::Long,
+        id: 0,
+        default: None,
+        typmod: -1,
+    }];
+    let bytes: Vec<u8> = [1i64, 2, 3]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("t");
+    fs::create_dir_all(&root).expect("root");
+    let seg_name = seg_file_name(9, &crate::types::column_file_name("a.b"));
+    assert_eq!(seg_name, ".seg-9--a%2Eb");
+    fs::write(root.join(&seg_name), &bytes).expect("seg");
+    let mut noop = || Ok(());
+    merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("merge");
+    let part = Partition::new(
+        root.clone(),
+        Date::new(2026, 12, 11).expect("date"),
+        "t".to_string(),
+        schema.clone(),
+    );
+    assert_eq!(part.row_count().expect("strict row count"), 3);
+    let storage = resolve_storage_dir(&root);
+    assert_eq!(
+        fs::read(storage.join(crate::types::column_file_name("a.b"))).expect("live encoded"),
+        bytes
+    );
+    assert!(
+        !storage.join("a.b").exists(),
+        "raw dotted name must not be a column file"
+    );
+    let report = recover_partition_dir(&root, &schema).expect("recover");
+    assert_eq!(
+        (report.row_count, report.rows_dropped),
+        (3, 0),
+        "recovery exact: {report:?}"
+    );
 }
