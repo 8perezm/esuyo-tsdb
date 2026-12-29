@@ -3,7 +3,8 @@
 #   docker run -d --restart unless-stopped -p 8080:8080 esuyo-tsdb-site
 # It serves plain HTTP on port 8080. Put your HTTPS proxy in front of it.
 
-FROM node:26-alpine AS build
+# Built once on the build machine: the pages are the same for every processor.
+FROM --platform=$BUILDPLATFORM node:26-alpine AS build
 WORKDIR /site
 ENV ASTRO_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
