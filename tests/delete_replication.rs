@@ -161,6 +161,9 @@ async fn follower_matches_after_delete_restart_and_catchup() {
     // Restart the follower from its own data directory: WAL replay must
     // reproduce the delete with no help from the leader.
     fnode.shutdown();
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
     let (follower2, fstate2) = repl_engine(rdir.path(), Role::Replica, "replica");
@@ -178,6 +181,9 @@ async fn follower_matches_after_delete_restart_and_catchup() {
     // another DELETE on the leader, then let it reconnect. Its live set
     // must converge to the leader's.
     fnode2.shutdown();
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    follower2.abandon_replication();
     drop(follower2);
     drop(fstate2);
     leader
@@ -412,6 +418,9 @@ async fn clustered_layout_divergence_fences_resyncs_and_restarts() {
     // The fenced replica must restart from its own directory: replay
     // must not wedge on the record whose layout did not match.
     fnode.shutdown();
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
     let (follower2, fstate2) = repl_engine(rdir.path(), Role::Replica, "replica");

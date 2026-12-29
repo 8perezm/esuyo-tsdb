@@ -785,6 +785,9 @@ fn surfaced_record_failure_latches_until_restart() {
     );
 
     // Restart: replay redoes the record, then the later ones apply.
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    replica.abandon_replication();
     drop(replica);
     drop(rstate);
     let (replica, rstate) = repl_engine(&rroot, Role::Replica, "replica");
