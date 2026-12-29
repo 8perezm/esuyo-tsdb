@@ -401,6 +401,11 @@ impl PosStorage {
 /// allocation that aborts the process.
 pub(crate) const MAX_DENSE_SYMBOLS: usize = 1 << 24;
 
+/// Row block size for the blocked-sequential
+/// [`GroupIndex::validate_against`] scan (256 KiB of symbol ids —
+/// cache-resident per block).
+const GROUP_VALIDATE_BLOCK_ROWS: usize = 1 << 16;
+
 /// Checked conversion of a row position to the `u32` position
 /// format (audit F-13): positions at or beyond 2^32 cannot be
 /// represented and must error at build time instead of wrapping
@@ -772,10 +777,149 @@ impl GroupIndex {
     /// built index is valid by construction but the check is cheap
     /// relative to the build that produced it.
     pub fn validate_positions(&self) -> bool {
+        self.validate_inner(None)
+    }
+
+    /// Full validation against the column slice this index claims to
+    /// describe (issue #560): everything [`Self::validate_positions`]
+    /// checks, plus every position must name a row whose symbol value
+    /// belongs to that position's group (symbol `group`, or the NULL
+    /// group for null / out-of-span ids, mirroring [`Self::build`]'s
+    /// slot rule). A `.gidx` copied from another generation with the
+    /// same row count passes the permutation walk but fails here, so
+    /// callers rebuild instead of serving foreign rows. `symbols`
+    /// must be exactly the indexed column (`len == row_count`).
+    pub fn validate_against(&self, symbols: &[u32]) -> bool {
+        if symbols.len() != self.row_count {
+            return false;
+        }
+        self.validate_against_blocked(symbols, GROUP_VALIDATE_BLOCK_ROWS)
+    }
+
+    /// Blocked-sequential form of [`Self::validate_against`]: the
+    /// permutation walk runs once over the positions (recording, per
+    /// group, where each block's positions start), then the slice is
+    /// scanned block by block in order, so the symbol column is read
+    /// sequentially instead of once per group in row-random order
+    /// (at 20M rows the random form measured +204% on a cold
+    /// per-process point query; the blocked form keeps the slice
+    /// access streaming). Falls back to the direct walk when the
+    /// block-boundary table would be too large (very wide symbol
+    /// spans) — same verdict, different access order. Every position
+    /// is checked exactly once either way (the boundary table
+    /// partitions each group's index range by construction).
+    fn validate_against_blocked(&self, symbols: &[u32], block_rows: usize) -> bool {
+        if symbols.len() != self.row_count {
+            return false;
+        }
+        let groups = self.offsets.len().saturating_sub(1);
+        let nb = self.row_count.div_ceil(block_rows.max(1));
+        let entries = groups.checked_mul(nb);
+        let use_blocked = self.row_count > 0
+            && self.row_count <= u32::MAX as usize
+            && entries.is_some_and(|e| e <= (1 << 24));
+        if !use_blocked {
+            return self.validate_inner(Some(symbols));
+        }
         let positions = self.positions.as_slice();
         if positions.len() != self.row_count {
             return false;
         }
+        let null_id = crate::types::SYMBOL_NULL;
+        // Pass 1: permutation/ascending walk (as validate_positions)
+        // fused with block-boundary recording.
+        let mut starts = vec![0u32; groups * nb];
+        let mut seen = vec![0u64; self.row_count.div_ceil(64)];
+        for group in 0..groups {
+            let lo = self.offsets[group] as usize;
+            let hi = self.offsets[group + 1] as usize;
+            let base = group * nb;
+            // Blocks after this group's last position start at its
+            // end (empty ranges), never at 0.
+            starts[base..base + nb].fill(hi as u32);
+            starts[base] = lo as u32;
+            let mut prev: Option<u32> = None;
+            let mut cur_block = 0usize;
+            for idx in lo..hi {
+                let Some(&pos) = positions.get(idx) else {
+                    return false;
+                };
+                if (pos as usize) >= self.row_count {
+                    return false;
+                }
+                if prev.is_some_and(|p| pos <= p) {
+                    return false;
+                }
+                prev = Some(pos);
+                let word = &mut seen[(pos as usize) / 64];
+                let bit = 1u64 << ((pos as usize) % 64);
+                if *word & bit != 0 {
+                    return false;
+                }
+                *word |= bit;
+                let b = (pos as usize) / block_rows;
+                while cur_block < b {
+                    cur_block += 1;
+                    starts[base + cur_block] = idx as u32;
+                }
+            }
+        }
+        // Pass 2: slice in block order; each position checked once.
+        let mut max_sym: i64 = -1;
+        let mut visited = 0usize;
+        for b in 0..nb {
+            for group in 0..groups {
+                let base = group * nb;
+                let lo = starts[base + b] as usize;
+                let hi = if b + 1 < nb {
+                    starts[base + b + 1] as usize
+                } else {
+                    self.offsets[group + 1] as usize
+                };
+                for idx in lo..hi {
+                    let Some(&pos) = positions.get(idx) else {
+                        return false;
+                    };
+                    let id = symbols[pos as usize];
+                    if id != null_id && (id as i64) > max_sym {
+                        max_sym = id as i64;
+                    }
+                    let belongs = if group < self.num_symbols {
+                        id == group as u32
+                    } else {
+                        id == null_id || (id as usize) >= self.num_symbols
+                    };
+                    if !belongs {
+                        return false;
+                    }
+                    visited += 1;
+                }
+            }
+        }
+        if visited != self.row_count {
+            return false;
+        }
+        let expected_num = if max_sym < 0 {
+            0
+        } else {
+            ((max_sym as usize) + 1).min(MAX_DENSE_SYMBOLS)
+        };
+        expected_num == self.num_symbols
+    }
+
+    fn validate_inner(&self, symbols: Option<&[u32]>) -> bool {
+        let positions = self.positions.as_slice();
+        if positions.len() != self.row_count {
+            return false;
+        }
+        let null_id = crate::types::SYMBOL_NULL;
+        // Span tracking (only when checking against a slice): a
+        // correct build sets `num_symbols = min(max_id + 1,
+        // MAX_DENSE_SYMBOLS)` over the exact slice. Positions cover
+        // every row, so the max tracked here is the slice max; a
+        // foreign narrower-span index would otherwise absorb wider
+        // ids into its NULL group (the slot clamp) and miss them.
+        let mut max_sym: i64 = -1;
         let mut seen = vec![0u64; self.row_count.div_ceil(64)];
         for group in 0..self.offsets.len().saturating_sub(1) {
             let lo = self.offsets[group] as usize;
@@ -798,6 +942,30 @@ impl GroupIndex {
                     return false;
                 }
                 *word |= bit;
+                if let Some(symbols) = symbols {
+                    let id = symbols[pos as usize];
+                    if id != null_id && (id as i64) > max_sym {
+                        max_sym = id as i64;
+                    }
+                    let belongs = if group < self.num_symbols {
+                        id == group as u32
+                    } else {
+                        id == null_id || (id as usize) >= self.num_symbols
+                    };
+                    if !belongs {
+                        return false;
+                    }
+                }
+            }
+        }
+        if symbols.is_some() {
+            let expected_num = if max_sym < 0 {
+                0
+            } else {
+                ((max_sym as usize) + 1).min(MAX_DENSE_SYMBOLS)
+            };
+            if expected_num != self.num_symbols {
+                return false;
             }
         }
         true
@@ -893,6 +1061,97 @@ impl PartedIndex {
     /// symbols yield empty ranges kept for positional pairing).
     pub fn slices_for(&self, symbols: &[u32]) -> Vec<Range<usize>> {
         symbols.iter().map(|&s| self.slice(s)).collect()
+    }
+
+    /// Whether this index's slices describe `symbols` (issue #560,
+    /// the `.parted` analogue of [`GroupIndex::validate_against`]):
+    /// every body row must carry the id of the slice it falls in —
+    /// symbol `slot` for `slot < num_symbols`, a null / out-of-span
+    /// id in the last (NULL) slice, mirroring the cluster builder's
+    /// slot rule. A structurally valid `.parted` copied from another
+    /// generation (same body rows, shifted boundaries) fails here.
+    pub fn matches_slice(&self, symbols: &[u32]) -> bool {
+        if self.body_rows > symbols.len() {
+            return false;
+        }
+        let null_id = crate::types::SYMBOL_NULL;
+        // Span equality over the body prefix is checked at the end
+        // from the max tracked in the same pass (the seal builder
+        // sets `num_symbols = min(max_body_id + 1,
+        // MAX_DENSE_SYMBOLS)`); a narrower-span foreign index would
+        // absorb wider body ids into its NULL slice and miss them.
+        let mut max_sym: i64 = -1;
+        let mut slot = 0usize;
+        for (row, &id) in symbols[..self.body_rows].iter().enumerate() {
+            if id != null_id && (id as i64) > max_sym {
+                max_sym = id as i64;
+            }
+            while slot + 1 < self.offsets.len() && self.offsets[slot + 1] <= row as u64 {
+                slot += 1;
+            }
+            let belongs = if slot < self.num_symbols {
+                id == slot as u32
+            } else {
+                id == null_id || (id as usize) >= self.num_symbols
+            };
+            if !belongs {
+                return false;
+            }
+        }
+        let expected_num = if max_sym < 0 {
+            0
+        } else {
+            ((max_sym as usize) + 1).min(MAX_DENSE_SYMBOLS)
+        };
+        expected_num == self.num_symbols
+    }
+
+    /// Rebuild the offsets a clustered body of `body_rows` rows over
+    /// `symbols` *would* carry, when the body prefix really is in
+    /// clustered order (slots non-decreasing, same slot rule as the
+    /// seal builder). `None` when the prefix is not clustered-ordered
+    /// (a foreign `body_rows` reaching into an unordered tail, or
+    /// data that was never clustered body at all) — callers then
+    /// ignore the persisted index and fall back to scans.
+    pub fn derive_from_slice(symbols: &[u32], body_rows: usize) -> Option<PartedIndex> {
+        let body = symbols.get(..body_rows)?;
+        let null_id = crate::types::SYMBOL_NULL;
+        let mut max_sym: i64 = -1;
+        for &s in body {
+            if s != null_id && (s as i64) > max_sym {
+                max_sym = s as i64;
+            }
+        }
+        let num_symbols = if max_sym < 0 {
+            0
+        } else {
+            ((max_sym as usize) + 1).min(MAX_DENSE_SYMBOLS)
+        };
+        let slot_of = |s: u32| {
+            if s == null_id || (s as usize) >= num_symbols {
+                num_symbols
+            } else {
+                s as usize
+            }
+        };
+        let mut counts = vec![0u64; num_symbols + 1];
+        let mut prev_slot = 0usize;
+        for &s in body {
+            let slot = slot_of(s);
+            if slot < prev_slot {
+                return None;
+            }
+            prev_slot = slot;
+            counts[slot] += 1;
+        }
+        let mut offsets = Vec::with_capacity(num_symbols + 2);
+        let mut running: u64 = 0;
+        for &c in &counts {
+            offsets.push(running);
+            running += c;
+        }
+        offsets.push(running);
+        PartedIndex::new(offsets, body_rows, num_symbols)
     }
 
     /// Path of the `.parted` file for `col` inside partition `dir`
@@ -1248,6 +1507,96 @@ mod tests {
             !loaded.validate_positions(),
             "non-ascending/duplicated position must invalidate the index"
         );
+    }
+
+    /// Issue #560: a foreign `.gidx` with the same row count and a
+    /// valid position permutation — but a different row-to-symbol
+    /// mapping — passes `validate_positions` yet must fail
+    /// `validate_against` the true column slice. N=4 mappings checked.
+    #[test]
+    fn group_index_validate_against_rejects_foreign_mapping() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A: pos0=[0,2] pos1=[1,3]; B: pos0=[0,1] pos1=[2,3] (ids 0/1).
+        let a = GroupIndex::build(&[0, 1, 0, 1]).expect("build A");
+        let b = GroupIndex::build(&[0, 0, 1, 1]).expect("build B");
+        a.save(dir.path(), "sym").expect("save A");
+        let loaded = GroupIndex::load(dir.path(), "sym", 4).expect("load A");
+        assert!(loaded.validate_positions(), "A is a valid permutation");
+        assert!(loaded.validate_against(&[0, 1, 0, 1]), "A matches A");
+        assert!(
+            !loaded.validate_against(&[0, 0, 1, 1]),
+            "A's index must not validate against B's column"
+        );
+        // NULL-group discipline: a null row placed in a symbol group
+        // (and a symbol row in the null group) fails against.
+        let with_null = GroupIndex::build(&[0, crate::types::SYMBOL_NULL, 1, 0]).expect("build");
+        assert!(with_null.validate_against(&[0, crate::types::SYMBOL_NULL, 1, 0]));
+        assert!(!with_null.validate_against(&[0, 2, 1, 0]));
+        assert!(!loaded.validate_against(&[0, 1, 0]), "length mismatch");
+        let _ = b;
+        // Blocked-sequential form must agree with the direct walk on
+        // every mapping, including multi-block layouts (block_rows=2
+        // forces several blocks over 5 rows) and empty groups.
+        let cases: &[&[u32]] = &[
+            &[0, 1, 0, 1, 0],
+            &[0, 0, 1, 1, 1],
+            &[1, 1, 1, 1, 1],
+            &[0, 0, 0, 0, 0],
+            &[
+                0,
+                crate::types::SYMBOL_NULL,
+                1,
+                0,
+                crate::types::SYMBOL_NULL,
+            ],
+        ];
+        for slice in cases {
+            let gi = GroupIndex::build(slice).expect("build case");
+            assert!(
+                gi.validate_against_blocked(slice, 2),
+                "blocked self-check must pass for {slice:?}"
+            );
+            assert_eq!(
+                gi.validate_against_blocked(&[0, 0, 0, 0, 0], 2),
+                gi.validate_against(&[0, 0, 0, 0, 0]),
+                "blocked/direct verdict mismatch for index over {slice:?}"
+            );
+            assert_eq!(
+                gi.validate_against_blocked(&[1, 0, 1, 0, 1], 3),
+                gi.validate_against(&[1, 0, 1, 0, 1]),
+                "blocked/direct verdict mismatch (block_rows=3) for {slice:?}"
+            );
+        }
+        // Empty index: span must be 0.
+        let empty = GroupIndex::build(&[]).expect("build empty");
+        assert!(empty.validate_against_blocked(&[], 2));
+        assert!(!empty.validate_against_blocked(&[0], 2));
+    }
+
+    /// Issue #560 (`.parted` analogue): shifted boundaries fail
+    /// `matches_slice`; `derive_from_slice` rebuilds the true offsets
+    /// for a clustered body and refuses an unclustered prefix.
+    #[test]
+    fn parted_matches_and_derive_reject_foreign_boundaries() {
+        let symbols = [0u32, 0, 1, 1];
+        let good = PartedIndex::new(vec![0, 2, 4, 4], 4, 2).expect("good");
+        assert!(good.matches_slice(&symbols));
+        let shifted = PartedIndex::new(vec![0, 1, 4, 4], 4, 2).expect("shifted");
+        assert!(!shifted.matches_slice(&symbols));
+        assert!(!good.matches_slice(&[0, 1, 0, 1]));
+        assert!(!good.matches_slice(&[0, 0, 1]), "short slice");
+        let derived = PartedIndex::derive_from_slice(&symbols, 4).expect("derive");
+        assert_eq!(derived, good);
+        // Not clustered-ordered -> no derivation (caller ignores).
+        assert!(PartedIndex::derive_from_slice(&[0, 1, 0, 1], 4).is_none());
+        // A clustered prefix of an otherwise unclustered column derives
+        // offsets for that prefix only.
+        let prefix = PartedIndex::derive_from_slice(&[0, 0, 1, 0], 3).expect("derive prefix");
+        assert_eq!(
+            prefix,
+            PartedIndex::new(vec![0, 2, 3, 3], 3, 2).expect("prefix expected")
+        );
+        assert!(PartedIndex::derive_from_slice(&symbols, 5).is_none());
     }
 
     #[test]

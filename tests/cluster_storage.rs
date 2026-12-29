@@ -274,7 +274,11 @@ fn offline_converter_seals_existing_table() {
 }
 
 #[test]
-fn corrupt_parted_is_error_not_panic() {
+fn corrupt_parted_is_ignored_not_error_or_panic() {
+    // Issue #560 contract change (was: corrupt `.parted` must error):
+    // a damaged derived index is ignored (scan fallback) so a healthy
+    // partition stays readable; offline verify-data still flags the
+    // file. Before: `Err(CorruptColumnFile)`. After: `Ok(None)`.
     let dir = tempfile::tempdir().expect("tempdir");
     let (_db, mut table) = clustered_table(dir.path());
     let date = Date::new(2026, 1, 1).expect("date");
@@ -287,8 +291,14 @@ fn corrupt_parted_is_error_not_panic() {
     std::fs::write(&parted_path, &bytes).expect("corrupt");
 
     let fresh = table.partition(date).expect("partition");
-    let err = fresh
+    let served = fresh
         .parted_index("sym")
-        .expect_err("corrupt .parted must error");
-    assert!(matches!(err, esuyo_tsdb::Error::CorruptColumnFile(_)));
+        .expect("corrupt .parted must be ignored, not error");
+    assert!(served.is_none(), "damaged .parted must not be served");
+    // Data remains readable through the partition.
+    assert_eq!(
+        fresh.timestamp_column("ts").expect("ts col"),
+        &[100],
+        "healthy data must stay readable with a damaged .parted"
+    );
 }

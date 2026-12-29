@@ -1141,6 +1141,73 @@ pub(crate) fn recover_partition_dir_with_sweep(
     recover_partition_dir_inner(path, schema, true, None, sweep_cow_temps)
 }
 
+/// Streaming `.parted` verification against the raw column file
+/// (issue #560): recovery derives `.attrs` cluster/sorted state
+/// from a live `.parted`, so a structurally valid but foreign file
+/// (shifted boundaries) must not be trusted here either. Returns
+/// `true` when the raw column file is absent (compressed `.cz`
+/// generation — the manifest pin owns those) or unreadable mid-body
+/// (other recovery checks own that verdict), and the slice-content
+/// verdict otherwise. Mirrors the audit walk in
+/// `parted_and_coverage_issues`.
+fn parted_matches_raw_column(storage: &Path, column: &str, pi: &PartedIndex) -> bool {
+    use std::io::Read as _;
+    let col_path = storage.join(crate::types::column_file_name(column));
+    let Ok(file) = File::open(&col_path) else {
+        return true;
+    };
+    let null_id = crate::types::SYMBOL_NULL;
+    let offsets = pi.offsets();
+    let num_symbols = pi.num_symbols();
+    let body_rows = pi.body_rows() as u64;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut buf = [0u8; 64 * 1024];
+    let mut row: u64 = 0;
+    let mut slot: usize = 0;
+    let mut max_sym: i64 = -1;
+    'read: loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return true,
+        };
+        for chunk in buf[..n].as_chunks::<4>().0 {
+            if row >= body_rows {
+                break 'read;
+            }
+            let id = u32::from_le_bytes(*chunk);
+            if id != null_id && (id as i64) > max_sym {
+                max_sym = id as i64;
+            }
+            while slot + 1 < offsets.len() && offsets[slot + 1] <= row {
+                slot += 1;
+            }
+            let belongs = if slot < num_symbols {
+                id == slot as u32
+            } else {
+                id == null_id || (id as usize) >= num_symbols
+            };
+            if !belongs {
+                return false;
+            }
+            row += 1;
+        }
+        if n < buf.len() {
+            break;
+        }
+    }
+    if row < body_rows {
+        return false;
+    }
+    // Span equality over the body (see `PartedIndex::matches_slice`).
+    let expected_num = if max_sym < 0 {
+        0
+    } else {
+        ((max_sym as usize) + 1).min(crate::attributes::MAX_DENSE_SYMBOLS)
+    };
+    expected_num == num_symbols
+}
+
 fn recover_partition_dir_inner(
     path: &Path,
     schema: &[ColumnDef],
@@ -1606,7 +1673,14 @@ fn recover_partition_dir_inner(
         .iter()
         .filter(|c| c.ty == ColumnType::Symbol)
         .find_map(|column| match PartedIndex::load(&storage, &column.name) {
-            Ok(Some(pi)) if pi.body_rows() <= min_rows => Some((column.name.clone(), pi)),
+            // Issue #560: a foreign `.parted` (shifted boundaries)
+            // must not derive cluster/sorted attrs state either.
+            Ok(Some(pi))
+                if pi.body_rows() <= min_rows
+                    && parted_matches_raw_column(&storage, &column.name, &pi) =>
+            {
+                Some((column.name.clone(), pi))
+            }
             _ => None,
         });
     let live_cluster = live_cluster_pi.as_ref().map(|(name, _)| name.clone());
@@ -1627,6 +1701,7 @@ fn recover_partition_dir_inner(
                         && matches!(
                             PartedIndex::load(&storage, name),
                             Ok(Some(pi)) if pi.body_rows() <= min_rows
+                                && parted_matches_raw_column(&storage, name, &pi)
                         )
                 }),
             };
@@ -1708,8 +1783,16 @@ fn recover_partition_dir_inner(
         }
         let parted_path = PartedIndex::file_path(&storage, &column.name);
         if parted_path.exists() {
+            // Issue #560: also discard a structurally valid `.parted`
+            // whose boundaries do not match the column (foreign
+            // generation); the serving path would ignore/rebuild it,
+            // discarding here keeps recovery's derived `.attrs` state
+            // and the on-disk file in agreement.
             let invalid = match PartedIndex::load(&storage, &column.name) {
-                Ok(Some(pi)) => pi.body_rows() > min_rows,
+                Ok(Some(pi)) => {
+                    pi.body_rows() > min_rows
+                        || !parted_matches_raw_column(&storage, &column.name, &pi)
+                }
                 _ => true,
             };
             if invalid {

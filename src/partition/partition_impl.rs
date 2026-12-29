@@ -237,9 +237,19 @@ impl Partition {
 
     /// Parted index for `column` when this partition's live
     /// generation carries `<column>.parted`; `None` otherwise.
-    /// Corrupt `.parted` files and indexes whose body exceeds the
-    /// live row count are [`Error::CorruptColumnFile`] — never a
-    /// panic, never silently wrong slices.
+    ///
+    /// Issue #560 (the `.gidx` class, on `.parted`): the persisted
+    /// index is verified against the live column slice before it may
+    /// decide slices — every body row must carry the symbol of the
+    /// slice it falls in. A damaged `.parted`, one whose body
+    /// exceeds the live row count, or a foreign-generation file with
+    /// shifted boundaries is *ignored* (`Ok(None)`, scan fallback) or,
+    /// when the body prefix is genuinely clustered-ordered,
+    /// *rebuilt* from the slice — never served as-is and never a
+    /// refusal to read a healthy partition. (Offline `verify-data`
+    /// still flags these files; sealed-manifest boot checks still
+    /// refuse a certified generation whose `.parted` disagrees with
+    /// its manifest pin.)
     pub fn parted_index(&self, column: &str) -> Result<Option<Arc<PartedIndex>>> {
         // UPDATE design §4.3: the persisted parted index slices the
         // RAW symbol column; a live overlay patching it would serve
@@ -258,16 +268,37 @@ impl Partition {
                 return Ok(Some(Arc::clone(pi)));
             }
         }
-        let loaded = PartedIndex::load(&self.storage_dir, column)?;
+        // A structurally damaged `.parted` is ignored (scan fallback),
+        // not an error: the column data is healthy and the index is
+        // derived state (issue #560).
+        let loaded = match PartedIndex::load(&self.storage_dir, column) {
+            Ok(loaded) => loaded,
+            Err(_) => return Ok(None),
+        };
         let Some(pi) = loaded else {
             return Ok(None);
         };
         if pi.body_rows() > self.metadata_row_count()? {
-            return Err(Error::CorruptColumnFile(format!(
-                "parted index for {column:?}: body_rows {} exceeds partition rows",
-                pi.body_rows()
-            )));
+            return Ok(None);
         }
+        // Verify against the live slice before serving (issue #560).
+        // An index that cannot be read back (no such symbol column,
+        // undecodable column) cannot be verified, so it is ignored
+        // rather than trusted; the scan fallback surfaces any real
+        // column error itself. A mismatching-but-clustered body is
+        // rebuilt from the slice; a mismatching unclustered body is
+        // ignored.
+        let Ok(slice) = self.symbol_column(column) else {
+            return Ok(None);
+        };
+        let pi = if pi.matches_slice(slice) {
+            pi
+        } else {
+            match PartedIndex::derive_from_slice(slice, pi.body_rows()) {
+                Some(rebuilt) => rebuilt,
+                None => return Ok(None),
+            }
+        };
         let arc = Arc::new(pi);
         let mut cache = crate::lock(&self.parted_cache);
         if let Some(existing) = cache.get(column) {
@@ -620,11 +651,20 @@ impl Partition {
         let closed = self.is_closed();
         let loaded = if closed {
             // Structural load is O(header + offsets); the O(rows)
-            // position walk happens here, at first use (once per
-            // cached index), not at open/recovery. A position-corrupt
-            // file rebuilds (and re-persists) below instead of being
-            // trusted as row indexes.
-            GroupIndex::load(&self.storage_dir, column, rows).filter(|gi| gi.validate_positions())
+            // validation walk happens here, at first use (once per
+            // cached index), not at open/recovery. The walk checks
+            // the permutation AND that every position names a row
+            // carrying its group's symbol (`validate_against`, issue
+            // #560): a foreign-generation `.gidx` with the same row
+            // count and a valid permutation must never decide which
+            // rows are returned. Anything failing validation (or
+            // unverifiable because the slice cannot be read) rebuilds
+            // (and re-persists) below instead of being trusted.
+            GroupIndex::load(&self.storage_dir, column, rows).and_then(|gi| {
+                let slice = self.symbol_column(column).ok()?;
+                let slice = &slice[..rows.min(slice.len())];
+                gi.validate_against(slice).then_some(gi)
+            })
         } else {
             None
         };

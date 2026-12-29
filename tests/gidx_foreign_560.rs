@@ -1,0 +1,364 @@
+//! Issue #560: a foreign-generation `<col>.gidx` (same row count, valid
+//! position permutation, different row-to-symbol mapping) copied beside
+//! a closed partition's data must never decide which rows a grouped
+//! query returns. The persisted index must be verified against the
+//! column slice and rebuilt (or ignored) when it does not belong to
+//! the data; a damaged/foreign index must not refuse the open.
+use esuyo_tsdb::{Batch, ColumnData, ColumnDef, ColumnType, Database, Date};
+
+fn schema() -> Vec<ColumnDef> {
+    vec![
+        ColumnDef::new("ts", ColumnType::Timestamp).expect("col"),
+        ColumnDef::new("sym", ColumnType::Symbol).expect("col"),
+        ColumnDef::new("px", ColumnType::Float).expect("col"),
+    ]
+}
+
+fn append_syms(table: &mut esuyo_tsdb::Table, date: Date, syms: &[&str]) {
+    let n = syms.len();
+    let batch = Batch::new(vec![
+        ColumnData::Timestamp((0..n as i64).collect()),
+        ColumnData::SymbolStr(syms.iter().map(|s| Some(s.to_string())).collect()),
+        ColumnData::Float((0..n).map(|i| i as f64).collect()),
+    ]);
+    table.append(date, batch).expect("append");
+}
+
+/// Build two closed partitions with the same row count and symbol ids
+/// but different groupings, then plant partition A's `.gidx` into
+/// partition B (dropping B's `.checksums`, as in the #560 probe).
+/// Returns (dir, date_b, aaa_id, bbb_id) with the planted file in place
+/// and every handle dropped.
+fn planted_foreign_gidx() -> (tempfile::TempDir, Date, u32, u32) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let date_a = Date::new(2026, 1, 1).expect("date");
+    let date_b = Date::new(2026, 1, 2).expect("date");
+    let aaa;
+    let bbb;
+    let gidx_a;
+    let storage_b;
+    {
+        let db = Database::open(dir.path()).expect("open db");
+        let mut table = db.create_table("t", schema()).expect("create table");
+        // A: AAA BBB AAA BBB  -> pos(AAA)=[0,2], pos(BBB)=[1,3]
+        append_syms(&mut table, date_a, &["AAA", "BBB", "AAA", "BBB"]);
+        // B: AAA AAA BBB BBB  -> pos(AAA)=[0,1], pos(BBB)=[2,3]
+        append_syms(&mut table, date_b, &["AAA", "AAA", "BBB", "BBB"]);
+        aaa = table.intern_symbol("AAA").expect("intern AAA");
+        bbb = table.intern_symbol("BBB").expect("intern BBB");
+        table.close_partition(date_a).expect("close A");
+        table.close_partition(date_b).expect("close B");
+        // Persist each partition's own `.gidx` (closed partitions write
+        // it on first `group_index` use).
+        let pa = table.partition(date_a).expect("partition A");
+        let ga = pa.group_index("sym").expect("group_index A");
+        assert_eq!(ga.positions(aaa), &[0, 2], "setup A AAA");
+        assert_eq!(ga.positions(bbb), &[1, 3], "setup A BBB");
+        let pb = table.partition(date_b).expect("partition B");
+        let gb = pb.group_index("sym").expect("group_index B");
+        assert_eq!(gb.positions(aaa), &[0, 1], "setup B AAA");
+        assert_eq!(gb.positions(bbb), &[2, 3], "setup B BBB");
+        gidx_a = std::fs::read(esuyo_tsdb::GroupIndex::file_path(pa.storage_dir(), "sym"))
+            .expect("read A gidx");
+        storage_b = pb.storage_dir().to_path_buf();
+        drop(gb);
+        drop(pb);
+        drop(ga);
+        drop(pa);
+    }
+    // Plant A's index beside B's data; remove B's `.checksums` so no
+    // certification sidecar can vouch for anything (the #560 shape).
+    std::fs::write(
+        esuyo_tsdb::GroupIndex::file_path(&storage_b, "sym"),
+        &gidx_a,
+    )
+    .expect("plant foreign gidx");
+    let _ = std::fs::remove_file(storage_b.join(".checksums"));
+    (dir, date_b, aaa, bbb)
+}
+
+#[test]
+fn foreign_gidx_is_rebuilt_not_served() {
+    let (dir, date_b, aaa, bbb) = planted_foreign_gidx();
+    // Reopen must succeed: a foreign derived index is rebuildable.
+    let db = Database::open(dir.path()).expect("reopen with foreign gidx");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date_b).expect("partition B");
+    let slice = part.symbol_column("sym").expect("sym slice");
+    assert_eq!(slice, &[aaa, aaa, bbb, bbb], "B true slice");
+    let gi = part.group_index("sym").expect("group_index B");
+    let builds = part.group_index_build_count();
+    eprintln!(
+        "PROBE560 foreign_gidx builds={builds} pos_aaa={:?} pos_bbb={:?} expected_if_correct pos_aaa=[0, 1] pos_bbb=[2, 3]",
+        gi.positions(aaa),
+        gi.positions(bbb)
+    );
+    assert_eq!(gi.positions(aaa), &[0, 1], "foreign gidx served AAA rows");
+    assert_eq!(gi.positions(bbb), &[2, 3], "foreign gidx served BBB rows");
+    assert!(
+        builds >= 1,
+        "foreign gidx must be rebuilt, not trusted (builds={builds})"
+    );
+    // Every served position must name a row carrying that symbol.
+    for &p in gi.positions(aaa) {
+        assert_eq!(slice[p as usize], aaa);
+    }
+    for &p in gi.positions(bbb) {
+        assert_eq!(slice[p as usize], bbb);
+    }
+}
+
+#[test]
+fn healthy_gidx_with_nulls_is_reused_without_rebuild() {
+    // Guard against over-rejection: a persisted index that *does*
+    // belong to the column (NULL-symbol rows included) must load
+    // without a rebuild.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let date = Date::new(2026, 1, 1).expect("date");
+    let aaa;
+    let bbb;
+    {
+        let db = Database::open(dir.path()).expect("open db");
+        let mut table = db.create_table("t", schema()).expect("create table");
+        let batch = Batch::new(vec![
+            ColumnData::Timestamp(vec![0, 1, 2, 3]),
+            ColumnData::SymbolStr(vec![
+                Some("AAA".to_string()),
+                None,
+                Some("BBB".to_string()),
+                Some("AAA".to_string()),
+            ]),
+            ColumnData::Float(vec![0.0, 1.0, 2.0, 3.0]),
+        ]);
+        table.append(date, batch).expect("append");
+        aaa = table.intern_symbol("AAA").expect("intern AAA");
+        bbb = table.intern_symbol("BBB").expect("intern BBB");
+        table.close_partition(date).expect("close");
+        let part = table.partition(date).expect("partition");
+        let gi = part.group_index("sym").expect("group_index");
+        assert_eq!(gi.positions(aaa), &[0, 3]);
+        assert_eq!(gi.positions(bbb), &[2]);
+        assert_eq!(gi.null_positions(), &[1]);
+    }
+    let db = Database::open(dir.path()).expect("reopen");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date).expect("partition");
+    let gi = part.group_index("sym").expect("group_index after reopen");
+    assert_eq!(gi.positions(aaa), &[0, 3]);
+    assert_eq!(gi.null_positions(), &[1]);
+    assert_eq!(
+        part.group_index_build_count(),
+        0,
+        "healthy persisted gidx must be reused, not rebuilt"
+    );
+}
+
+/// Craft a `.parted` file (format in `src/attributes.rs`) with the
+/// given offsets/body/num_symbols.
+fn write_parted(path: &std::path::Path, offsets: &[u64], body_rows: u64, num_symbols: u64) {
+    let mut bytes = Vec::new();
+    let mut header = [0u8; 64];
+    header[0..8].copy_from_slice(b"ESUYOPD1");
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[12..16].copy_from_slice(&64u32.to_le_bytes());
+    header[16..24].copy_from_slice(&body_rows.to_le_bytes());
+    header[24..32].copy_from_slice(&num_symbols.to_le_bytes());
+    bytes.extend_from_slice(&header);
+    for &o in offsets {
+        bytes.extend_from_slice(&o.to_le_bytes());
+    }
+    std::fs::write(path, bytes).expect("write parted");
+}
+
+#[test]
+fn foreign_parted_never_serves_wrong_slices() {
+    // Same class as .gidx: a structurally valid `.parted` whose
+    // boundaries do not match the column must not decide rows.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open db");
+    let mut table = db
+        .create_table_with_options("trades", schema(), Some("sym".to_string()))
+        .expect("create clustered");
+    let date = Date::new(2026, 1, 1).expect("date");
+    append_syms(&mut table, date, &["AAA", "AAA", "BBB", "BBB"]);
+    let aaa = table.intern_symbol("AAA").expect("intern AAA");
+    let bbb = table.intern_symbol("BBB").expect("intern BBB");
+    table.seal_partition(date).expect("seal");
+    let part = table.partition(date).expect("partition");
+    let pi = part
+        .parted_index("sym")
+        .expect("parted load")
+        .expect("parted present");
+    assert_eq!(pi.slice(aaa), 0..2, "setup AAA slice");
+    assert_eq!(pi.slice(bbb), 2..4, "setup BBB slice");
+    let parted_path = part.storage_dir().join("sym.parted");
+    drop(pi);
+    drop(part);
+    // Plant a shifted boundary: AAA 0..1, BBB 1..4 (row 1 is AAA).
+    write_parted(&parted_path, &[0, 1, 4, 4], 4, 2);
+    let fresh = table.partition(date).expect("fresh partition");
+    let served = fresh.parted_index("sym").expect("parted after plant");
+    eprintln!(
+        "PROBE560 foreign_parted served={:?}",
+        served.as_ref().map(|p| (p.slice(aaa), p.slice(bbb)))
+    );
+    match served {
+        Some(pi) => {
+            assert_eq!(pi.slice(aaa), 0..2, "foreign parted AAA slice");
+            assert_eq!(pi.slice(bbb), 2..4, "foreign parted BBB slice");
+        }
+        None => {
+            // Ignoring the foreign index (scan fallback) is also safe.
+        }
+    }
+    // The symbol slice itself pins the truth every slice must satisfy.
+    let slice = fresh.symbol_column("sym").expect("sym slice");
+    assert_eq!(slice, &[aaa, aaa, bbb, bbb]);
+}
+
+#[test]
+fn damaged_parted_is_ignored_not_an_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open db");
+    let mut table = db
+        .create_table_with_options("trades", schema(), Some("sym".to_string()))
+        .expect("create clustered");
+    let date = Date::new(2026, 1, 1).expect("date");
+    append_syms(&mut table, date, &["AAA", "BBB"]);
+    table.seal_partition(date).expect("seal");
+    let part = table.partition(date).expect("partition");
+    let parted_path = part.storage_dir().join("sym.parted");
+    let mut bytes = std::fs::read(&parted_path).expect("read parted");
+    bytes.truncate(bytes.len() - 3);
+    std::fs::write(&parted_path, &bytes).expect("corrupt parted");
+    drop(part);
+    let fresh = table.partition(date).expect("fresh partition");
+    let served = fresh
+        .parted_index("sym")
+        .expect("damaged parted must be ignored, not refuse");
+    assert!(served.is_none(), "damaged parted must not be served");
+}
+
+#[test]
+fn damaged_gidx_rebuilds_and_open_succeeds() {
+    let (dir, date_b, aaa, bbb) = planted_foreign_gidx();
+    // Damage nature doc: truncate the planted file too.
+    let db = Database::open(dir.path()).expect("open");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date_b).expect("partition B");
+    let path = part.storage_dir().join("sym.gidx");
+    let bytes = std::fs::read(&path).expect("read planted gidx");
+    std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("truncate gidx");
+    drop(part);
+    drop(table);
+    drop(db);
+    // A truncated index is rebuilt, never a refusal to open.
+    let db = Database::open(dir.path()).expect("reopen with truncated gidx");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date_b).expect("partition B");
+    let gi = part.group_index("sym").expect("group_index B");
+    assert_eq!(gi.positions(aaa), &[0, 1]);
+    assert_eq!(gi.positions(bbb), &[2, 3]);
+}
+
+fn find_file_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn foreign_sidx_is_rejected_and_rebuilt() {
+    // Same class on the secondary-index sidecar: partition A's
+    // `ix_a.sidx` (same generation name, same row count, valid
+    // self-checksum, different key->position mapping) planted beside
+    // partition B must not serve B's rows.
+    use esuyo_tsdb::{Engine, QueryResult, Value};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sidx_a;
+    let sidx_b_path;
+    {
+        let engine = Engine::open(dir.path()).expect("open engine");
+        let ok = |sql: &str| {
+            engine
+                .execute(sql)
+                .unwrap_or_else(|e| panic!("statement failed: {sql}\nerror: {e}"))
+        };
+        ok("CREATE TABLE t (ts TIMESTAMP, a LONG, v LONG)");
+        // 1000 rows/day so a single-key seek passes the <=10%
+        // selectivity gate. A: a=i at pos i (v=100000+i).
+        // B: a=999-i at pos i (v=200000+i) -- reversed mapping.
+        for (day, base_v, rev) in [
+            ("2026-01-01", 100_000i64, false),
+            ("2026-01-02", 200_000i64, true),
+        ] {
+            let mut sql = String::from("INSERT INTO t VALUES ");
+            for i in 0..1000i64 {
+                if i > 0 {
+                    sql.push(',');
+                }
+                let a = if rev { 999 - i } else { i };
+                sql.push_str(&format!(
+                    "('{day} 00:{:02}:{:02}', {a}, {})",
+                    (i / 60) % 60,
+                    i % 60,
+                    base_v + i
+                ));
+            }
+            ok(&sql);
+        }
+        ok("CREATE INDEX ix_a ON t (a)");
+        // Wait for the background build of both partitions.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let _ = engine.execute("SELECT v FROM t WHERE a = 10");
+            let plan = match engine.execute("EXPLAIN SELECT v FROM t WHERE a = 10") {
+                Ok(QueryResult::Rows(rs)) => rs
+                    .to_text_rows()
+                    .iter()
+                    .map(|r| r[0].clone().unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                other => panic!("explain: {other:?}"),
+            };
+            if !plan.contains("index ix_a building") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "plan:\n{plan}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pa = find_file_named(&dir.path().join("2026.01.01"), "ix_a.sidx")
+            .expect("A sidx written by background build");
+        sidx_a = std::fs::read(&pa).expect("read A sidx");
+        sidx_b_path = find_file_named(&dir.path().join("2026.01.02"), "ix_a.sidx")
+            .expect("B sidx written by background build");
+    }
+    std::fs::write(&sidx_b_path, &sidx_a).expect("plant foreign sidx");
+    let engine = Engine::open(dir.path()).expect("reopen engine");
+    // B: a=10 sits at pos 989 -> v = 200989.
+    let rows = match engine
+        .execute("SELECT v FROM t WHERE ts >= '2026-01-02' AND a = 10")
+        .expect("query B a=10")
+    {
+        QueryResult::Rows(rs) => rs.rows(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    eprintln!("PROBE560 foreign_sidx rows={rows:?} expected_if_correct [[200989]]");
+    assert_eq!(
+        rows,
+        vec![vec![Value::Long(200_989)]],
+        "foreign sidx must not decide B's rows"
+    );
+}

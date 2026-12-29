@@ -721,6 +721,63 @@ impl SecondaryIndex {
         Some(out)
     }
 
+    /// Whether sidecar `entries` faithfully describe rows
+    /// `[0, covered)` of `source` (issue #560, the `.sidx` analogue
+    /// of `GroupIndex::validate_against`): every entry's key must
+    /// re-encode from the live slice at its position, and positions
+    /// must be distinct. The sidecar header binds only the
+    /// generation *name* (`gen-000001` is reused by every partition)
+    /// plus a self-checksum, so a foreign sidecar with the same
+    /// generation name and row count passes `load_sidecar` — this
+    /// check is what stops it deciding which rows are returned.
+    /// Only called on the no-overlay path (no deleted/updated
+    /// state), where a faithful sidecar covers every row exactly
+    /// once; anything else is rejected and rebuilt from the slices.
+    fn entries_match_source(
+        schema: &[ColumnDef],
+        source: &PartitionSource<'_>,
+        col_indexes: &[usize],
+        dict: &SymSnapshot,
+        entries: &[(Vec<u8>, u32)],
+        covered: usize,
+    ) -> bool {
+        if entries.len() != covered || source.deleted_state().is_some() {
+            return false;
+        }
+        let mut slices: Vec<ColumnSlice<'_>> = Vec::with_capacity(col_indexes.len());
+        for &idx in col_indexes {
+            match source.column_slice(schema, idx) {
+                Ok(s) => slices.push(s),
+                Err(_) => return false,
+            }
+        }
+        let mut seen = vec![0u64; covered.div_ceil(64)];
+        let mut values: Vec<Value> = Vec::with_capacity(col_indexes.len());
+        for (key, pos) in entries {
+            let pos = *pos as usize;
+            if pos >= covered {
+                return false;
+            }
+            let word = &mut seen[pos / 64];
+            let bit = 1u64 << (pos % 64);
+            if *word & bit != 0 {
+                return false;
+            }
+            *word |= bit;
+            values.clear();
+            for (slot, &idx) in col_indexes.iter().enumerate() {
+                match slice_value_checked(slices[slot], pos, dict, &schema[idx]) {
+                    Some(v) => values.push(v),
+                    None => return false,
+                }
+            }
+            if encode_ordered_key(&values).as_slice() != key.as_slice() {
+                return false;
+            }
+        }
+        true
+    }
+
     // -- sidecar persistence -------------------------------------
     //
     // `<partition-dir>/<index>.sidx`, mirroring `.gidx`: atomic
@@ -1015,7 +1072,21 @@ impl SecondaryIndex {
                         &self.def.name,
                         &snap.partition.generation_name(),
                         snap.row_count,
-                    ) {
+                    )
+                    // Issue #560: verify against the live slices
+                    // before serving; a foreign sidecar falls
+                    // through to the faithful rebuild (and rewrite)
+                    // below.
+                    .filter(|(covered, entries)| {
+                        Self::entries_match_source(
+                            schema,
+                            &source,
+                            &col_indexes,
+                            dict,
+                            entries,
+                            *covered,
+                        )
+                    }) {
                         self.cache.lock().unwrap_or_else(|p| p.into_inner()).insert(
                             date,
                             PartitionCache {
@@ -1173,7 +1244,7 @@ impl SecondaryIndex {
         source: &PartitionSource<'_>,
         dict: &SymSnapshot,
     ) -> bool {
-        let _ = (handle, schema, dict);
+        let _ = handle;
         let PartitionSource::Disk {
             partition, deleted, ..
         } = source
@@ -1183,6 +1254,14 @@ impl SecondaryIndex {
         if deleted.is_some() || partition.updated_state().is_some() {
             return false;
         }
+        // Grouped-symbol indexes are served by `.gidx` (verified in
+        // `Partition::group_index`), never by entry sidecars.
+        if self.is_grouped_symbol(schema) {
+            return false;
+        }
+        let Some(col_indexes) = self.def.column_indexes(schema) else {
+            return false;
+        };
         let Some(base) = Self::fingerprint_disk(source) else {
             return false;
         };
@@ -1194,6 +1273,13 @@ impl SecondaryIndex {
         ) else {
             return false;
         };
+        // Issue #560: the header binds only the (reused) generation
+        // name + a self-checksum. Verify every entry against the
+        // live slices before the cache may serve it; a foreign
+        // sidecar falls back to the background rebuild below.
+        if !Self::entries_match_source(schema, source, &col_indexes, dict, &entries, covered) {
+            return false;
+        }
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.entry(date).or_insert(PartitionCache {
             base,
