@@ -592,6 +592,25 @@ impl crate::Engine {
         if applied_floor < applied {
             applied = applied_floor;
         }
+        // #613: `load_replay_scope` clamps the applied replay
+        // floor to the synced data floor (see there), so the
+        // clamp above already starts this loop at the data floor
+        // whenever persisted applied ran ahead of it. Rewind the
+        // IN-MEMORY applied watermark to the loop start as well
+        // (Raft `applied_state` precedent): window records must
+        // not read as already-applied inside the apply guards
+        // (`replay` shape-discard relaxation, stale/ghost skips),
+        // or a torn pre-ALTER/COPY landing discards silently
+        // instead of landing positionally. Fresh-window applies
+        // advance it record by record; the end-of-replay
+        // `set_applied` below restores the high-water mark.
+        // The persisted file is untouched (rewind is in-memory
+        // only and recomputes identically next boot).
+        let data_floor = state.replay_floor();
+        if data_floor < applied {
+            applied = data_floor;
+        }
+        state.rewind_applied_in_memory(applied);
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
         // covers a lazily-persisted applied_seq (see

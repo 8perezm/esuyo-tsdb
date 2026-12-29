@@ -1971,6 +1971,10 @@ impl ReplState {
     /// floor — so the Raft re-delivery bound in `applied_state`
     /// clamps by the seal watermark instead; see
     /// `RaftSM::applied_state`.)
+    // #613: production certification goes through
+    // `mark_synced_to(barrier)` (sampled before the sync walk);
+    // the uncapped shorthand remains for tests.
+    #[allow(dead_code)]
     pub(crate) fn mark_synced(&self) -> Result<()> {
         self.mark_synced_to(u64::MAX)
     }

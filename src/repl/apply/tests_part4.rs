@@ -1811,3 +1811,189 @@ fn chunked_delete_rebuilds_payload_below_applied_floor_509() {
         other => panic!("select must return rows, got {other:?}"),
     }
 }
+
+/// #613: persisted `applied_seq` ahead of persisted `synced_seq`
+/// with the excess records' column writes NOT durable (the
+/// power-loss reconstruction shape: WAL fsynced under
+/// `--wal-sync always`, column appends lost, lazy `.repl_state`
+/// persist kept applied ahead of the synced data floor). Boot
+/// replay must re-land the appends in `(synced, applied]` from
+/// the WAL instead of starting the loop at persisted applied
+/// and silently losing acknowledged rows. The non-torn twin
+/// (kill-9 shape: columns already hold the rows) must replay
+/// the same window without duplicating. Pre-fix the torn case
+/// fails: only the checkpointed batch survives.
+#[test]
+fn boot_replays_appends_between_synced_and_applied_613() {
+    use crate::QueryResult;
+
+    fn open613(root: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "powerloss-613".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        (engine, state)
+    }
+    fn rids613(engine: &Engine) -> Vec<i64> {
+        match engine.execute("SELECT rid FROM t ORDER BY rid").expect("select") {
+            QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| {
+                    r[0].as_deref()
+                        .expect("rid present")
+                        .parse::<i64>()
+                        .expect("rid text")
+                })
+                .collect(),
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    }
+
+    let mut cases = 0u32;
+    for (torn, tx_copy) in [(true, false), (false, false), (true, true), (false, true)] {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let part = root.join("2026.12.11").join("t");
+        let mut batch1_lens: Vec<(std::path::PathBuf, u64)> = Vec::new();
+        // Phase 1: batch 1 checkpointed (synced == applied ==
+        // manifest lsn); batch 2 applied + persisted applied
+        // ahead of synced by a lazy persist with no column sync.
+        {
+            let (engine, state) = open613(&root);
+            engine
+                .execute("CREATE TABLE t (ts TIMESTAMP, px DOUBLE, rid LONG)")
+                .expect("create");
+            engine
+                .execute(
+                    "INSERT INTO t VALUES \
+                     ('2026-12-11 10:00:00', 1.0, 1), \
+                     ('2026-12-11 10:00:01', 2.0, 2), \
+                     ('2026-12-11 10:00:02', 3.0, 3)",
+                )
+                .expect("batch 1");
+            engine.checkpoint_applied().expect("checkpoint batch 1");
+            let synced1 = state.persisted_synced_seq();
+            assert_eq!(state.persisted_applied_seq(), synced1, "checkpoint pair");
+            let storage = crate::partition::resolve_storage_dir(&part);
+            for col in ["ts", "px", "rid"] {
+                let p = storage.join(col);
+                batch1_lens.push((p.clone(), std::fs::metadata(&p).expect("col meta").len()));
+            }
+            if tx_copy {
+                // COPY-shaped batch 2: TxBegin/TxChunk/TxCommit
+                // logged + applied through the WAL (the seed-4001
+                // mechanism: the commit sits in (synced, applied]).
+                use crate::repl::record::{TxPartitionChunk, TxPartitionCommit, TxPlacement, TxPurpose};
+                let wal = state.wal().expect("wal");
+                let date = Date::new(2026, 12, 11).expect("date");
+                let txid = 613_001u64;
+                let recs = vec![
+                    RecordKind::TxBegin {
+                        txid,
+                        table: "t".to_string(),
+                        schema_version: 1,
+                        purpose: TxPurpose::Copy,
+                    },
+                    RecordKind::TxChunk {
+                        txid,
+                        chunk_seq: 0,
+                        partitions: vec![TxPartitionChunk {
+                            date,
+                            placement: TxPlacement::Segment,
+                            start_row: 3,
+                            columns: vec![
+                                ColumnData::Timestamp(vec![
+                                    1_700_000_003_000_000,
+                                    1_700_000_004_000_000,
+                                    1_700_000_005_000_000,
+                                ]),
+                                ColumnData::Float(vec![4.0, 5.0, 6.0]),
+                                ColumnData::Long(vec![4, 5, 6]),
+                            ],
+                        }],
+                    },
+                    RecordKind::TxCommit {
+                        txid,
+                        table: "t".to_string(),
+                        schema_version: 1,
+                        partitions: vec![TxPartitionCommit {
+                            date,
+                            placement: TxPlacement::Segment,
+                            start_row: 3,
+                            row_count: 3,
+                        }],
+                    },
+                ];
+                for kind in recs {
+                    let rec = wal.append_no_wait(kind, 1).expect("append tx rec");
+                    engine.apply_log_record(&rec).expect("apply tx rec");
+                }
+                drop(wal);
+            } else {
+                engine
+                    .execute(
+                        "INSERT INTO t VALUES \
+                         ('2026-12-11 10:00:03', 4.0, 4), \
+                         ('2026-12-11 10:00:04', 5.0, 5), \
+                         ('2026-12-11 10:00:05', 6.0, 6)",
+                    )
+                    .expect("batch 2");
+            }
+            state.persist_state().expect("lazy persist");
+            assert_eq!(
+                state.persisted_synced_seq(),
+                synced1,
+                "lazy persist must not advance synced"
+            );
+            assert!(
+                state.persisted_applied_seq() > synced1,
+                "applied {} must be ahead of synced {} after batch 2",
+                state.persisted_applied_seq(),
+                synced1
+            );
+        }
+        // Power loss on the torn twin: unsynced batch-2 column
+        // appends are gone; WAL and .repl_state (both fsynced)
+        // survive exactly as persisted above.
+        if torn {
+            for (p, len) in &batch1_lens {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .expect("open col for truncate")
+                    .set_len(*len)
+                    .expect("truncate col to batch-1 length");
+            }
+        }
+        // Phase 2 (reboot): replay must land batch 2 exactly
+        // once in both shapes.
+        let (engine, _state) = open613(&root);
+        assert_eq!(
+            rids613(&engine),
+            vec![1, 2, 3, 4, 5, 6],
+            "boot must replay appends in (synced, applied] exactly once (torn={torn}, tx_copy={tx_copy})"
+        );
+        drop(engine);
+        drop(_state);
+    }
+    eprintln!("boot_replays_appends_between_synced_and_applied_613 cases examined: N={cases}");
+}

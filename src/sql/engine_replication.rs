@@ -404,6 +404,21 @@ impl Engine {
         if seal_floor < applied {
             applied = seal_floor;
         }
+        // #613: mirror `replay_wal` — start at the data/applied
+        // replay floors too (load_replay_scope clamps the applied
+        // floor to the synced data floor when persisted applied
+        // ran ahead of it) and rewind the in-memory watermark to
+        // the loop start so window records land positionally
+        // instead of reading as already-applied in the guards.
+        let data_floor = state.replay_floor();
+        if data_floor < applied {
+            applied = data_floor;
+        }
+        let applied_floor = state.applied_replay_floor();
+        if applied_floor < applied {
+            applied = applied_floor;
+        }
+        state.rewind_applied_in_memory(applied);
         let first = wal.first_seq();
         if first > applied + 1 {
             applied = first - 1;
