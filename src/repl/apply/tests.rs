@@ -3037,14 +3037,30 @@ fn checkpoint_sync_releases_seal_publish_before_fsync_loop_382() {
         set_checkpoint_sync_delay_ms(10_000);
         eng.checkpoint_applied()
     });
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    // #564: wait for the EVENT (delay hook entered, checkpoint
+    // parked in its fsync loop) instead of a fixed 700 ms sleep
+    // that a loaded host can miss. Why-line: before = sleep 700 ms
+    // then probe bound 1 s; after = poll the reached flag (10 s
+    // safety bound), then probe bound 5 s — still well inside the
+    // 10 s delay window, so a checkpoint that holds the guard
+    // through its loop (pre-fix) still fails, while a merely slow
+    // or loaded host no longer races the setup sleep.
+    let reached_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !crate::checkpoint_sync_delay_reached() {
+        assert!(
+            std::time::Instant::now() < reached_deadline,
+            "checkpoint never entered its fsync-loop delay hook"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    eprintln!("checkpoint_sync_releases_seal_publish_before_fsync_loop_382 delay reached N=1");
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let publisher = std::thread::spawn(move || {
         let _guard = crate::cluster::seal_publish_guard();
         let _ = tx.send(());
     });
-    let acquired = rx.recv_timeout(std::time::Duration::from_secs(1));
+    let acquired = rx.recv_timeout(std::time::Duration::from_secs(5));
     assert!(
         acquired.is_ok(),
         "seal_publish_guard must be released before the checkpoint fsync loop (#382 step 2)"

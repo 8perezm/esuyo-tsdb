@@ -60,7 +60,7 @@ Options:
   --wal-sync <always|batch|none>  WAL fsync policy (default batch)
   --wal-dir <path>         WAL directory override (default <data-dir>/wal)
   --wal-segment-bytes <n>  WAL segment rotation size (default 67108864)
-  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; 0 = unlimited
+  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; default 268435456 (256 MiB); 0 = unlimited (explicit opt-out; with --archive-wal the purge still never deletes a segment before it is archived)
   --wal-retain-segments <n> Retain at least n WAL segments; 0 = no minimum
   --archive-wal <dir>      Continuously archive WAL segments into <dir> (for point-in-time recovery with admin restore --until)
   --ack-mode <local|replicas=N>  Leader ack mode (default local; raft mode requires local)
@@ -2045,6 +2045,10 @@ async fn run() -> ExitCode {
         }
         rcfg.leader_addr = if raft_mode { None } else { args.follow.clone() };
         rcfg.wal_dir = args.wal_dir.as_ref().map(std::path::PathBuf::from);
+        // #591: continuous archiving floors WAL retention at the
+        // first not-yet-archived sealed segment, so the bounded
+        // default purge can never gap a PITR restore.
+        rcfg.wal_archive_dir = args.archive_wal.as_ref().map(std::path::PathBuf::from);
         rcfg.initial_role = if raft_mode {
             rcfg.initial_role
         } else {
@@ -2173,6 +2177,10 @@ async fn run() -> ExitCode {
         // HIGH-6: record this timeline's lineage id in the archive
         // so PITR can refuse a foreign timeline's WAL.
         let archive_lineage = repl_state.as_ref().map(|s| s.lineage_id());
+        esuyo_tsdb::log_line!(
+            "[esuyo-archive] WAL retention will not purge a sealed segment before it is archived in {}",
+            archive_path.display()
+        );
         std::thread::spawn(move || loop {
             match esuyo_tsdb::ops::archive_wal_segments_with_lineage(
                 &wal_path,

@@ -62,6 +62,13 @@ thread_local! {
 thread_local! {
     static CHECKPOINT_SYNC_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
+
+/// Set when the checkpoint-sync delay hook above is entered (#564):
+/// lets a test wait for the EVENT (checkpoint parked in its fsync
+/// loop) instead of guessing with a fixed sleep.
+#[cfg(any(test, feature = "fault-inject"))]
+static CHECKPOINT_SYNC_DELAY_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 mod apply_core;
 mod checkpoint;
 mod core;
@@ -76,6 +83,8 @@ pub use self::core::arm_overlap_verify_pause;
 pub(crate) use self::core::auto_seal_vacuum_risk;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::core::checkpoint_sync_delay_hook;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::checkpoint_sync_delay_reached;
 pub(crate) use self::core::collect_apply_barrier_targets;
 use self::core::collect_delete_marker_txids;
 use self::core::collect_insert_targets;
