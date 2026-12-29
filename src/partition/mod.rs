@@ -122,6 +122,7 @@ pub use self::integrity::set_checksums_pause_hook;
 pub(crate) use self::integrity::stamp_generation_checksums;
 pub(crate) use self::integrity::sweep_orphan_checksums_temps;
 pub(crate) use self::integrity::verify_partition_checksums;
+pub(crate) use self::integrity::verify_partition_checksums_recovery;
 pub use self::integrity::verify_partition_checksums_report;
 use self::integrity::wal_append_behind_issues;
 #[cfg(test)]
