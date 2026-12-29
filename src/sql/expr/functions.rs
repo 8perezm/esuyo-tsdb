@@ -1219,8 +1219,15 @@ pub fn apply_function_scalar(
                             })
                         });
                     let normalised = k.trim().to_ascii_lowercase();
+                    // `port` is a known parameter only once a server
+                    // has bound it (#547): the recorded bound port
+                    // answers even when this session's store holds
+                    // nothing (e.g. after RESET ALL).
+                    let known_port =
+                        normalised == "port" && super::super::pg_funcs::listen_port().is_some();
                     if missing_ok
                         && super::super::session_guc::current_value(&normalised).is_none()
+                        && !known_port
                         && !matches!(
                             normalised.as_str(),
                             "server_version"
@@ -1260,12 +1267,10 @@ pub fn apply_function_scalar(
                 return Ok(Value::Null);
             };
             let normalised = name.trim().to_ascii_lowercase();
-            if normalised == "is_superuser" {
-                // PostgreSQL: `parameter "is_superuser" cannot be
-                // changed` (55P02), like SET/RESET on it.
-                return Err(Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            if let Some(msg) = super::super::session_guc::immutable_setting_message(&normalised) {
+                // Start-only GUC: PostgreSQL 55P02, like SET/RESET
+                // on it (postmaster names append the restart text).
+                return Err(Error::ParameterCannotBeChanged(msg));
             }
             match scalar_to_text_string(value_arg, dict) {
                 None => Ok(Value::Text(session_setting_value(&normalised))),

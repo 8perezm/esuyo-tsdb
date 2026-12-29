@@ -488,6 +488,45 @@ pub(crate) fn enter_operator_ceiling_if_absent(limit: u64) -> OperatorCeilingGua
     }
 }
 
+/// Start-only GUCs esuyo reports: PostgreSQL `postmaster`-context
+/// names (changeable only at server start) and `internal`-context
+/// names (never changeable), plus the read-only `is_superuser`.
+/// Every SET-family entry path (wire `SET`/`SET LOCAL`/`RESET`,
+/// `set_config`, embedded `SET`/`RESET`, startup-packet pairs)
+/// refuses these through [`immutable_setting_message`] — the one
+/// classification — with PostgreSQL's `55P02`
+/// `cant_change_runtime_param` (PG 16 `guc_tables.c` contexts;
+/// oracle-measured on PG 18.7: postmaster names append
+/// `without restarting the server`, internal names do not).
+pub(crate) const POSTMASTER_GUCS: &[&str] = &["port"];
+
+pub(crate) const INTERNAL_GUCS: &[&str] = &[
+    "in_hot_standby",
+    "integer_datetimes",
+    "is_superuser",
+    "max_index_keys",
+    "server_encoding",
+    "server_version",
+    "server_version_num",
+];
+
+/// The PostgreSQL refusal message for assigning (or single-name
+/// `RESET` of) a start-only GUC, or `None` when `name` can be set.
+/// `name` is matched case-insensitively and reported lower-cased,
+/// as PostgreSQL folds GUC names.
+pub(crate) fn immutable_setting_message(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    if POSTMASTER_GUCS.contains(&lower.as_str()) {
+        Some(format!(
+            "parameter \"{lower}\" cannot be changed without restarting the server"
+        ))
+    } else if INTERNAL_GUCS.contains(&lower.as_str()) {
+        Some(format!("parameter \"{lower}\" cannot be changed"))
+    } else {
+        None
+    }
+}
+
 /// The integer-millisecond timeout GUCs (round 2, F1): every entry
 /// path (wire `SET`/`SET LOCAL`, `set_config`, `ALTER ROLE ... SET`,
 /// startup packet) validates and canonicalises these values exactly

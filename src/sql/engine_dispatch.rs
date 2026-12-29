@@ -121,10 +121,9 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
-            if w1.eq_ignore_ascii_case("is_superuser") {
-                return Err(crate::error::Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            if let Some(msg) = session_guc::immutable_setting_message(w1) {
+                // Embedded SET of a start-only GUC (55P02, #550).
+                return Err(crate::error::Error::ParameterCannotBeChanged(msg));
             }
             // Round 2 (F1): embedded `SET` of an integer-ms timeout
             // GUC validates/canonicalises with the shared PG grammar
@@ -216,10 +215,11 @@ impl Engine {
                 rest = after;
             }
             let (w1, after1) = first(rest);
-            if w1.eq_ignore_ascii_case("is_superuser") {
-                return Err(crate::error::Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            if let Some(msg) = session_guc::immutable_setting_message(w1) {
+                // Embedded single-name RESET of a start-only GUC
+                // refuses like SET (55P02); RESET ALL below is
+                // unaffected (`all` is not an immutable name).
+                return Err(crate::error::Error::ParameterCannotBeChanged(msg));
             }
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")

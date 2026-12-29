@@ -1102,9 +1102,6 @@ fn startup_name_known(lower: &str) -> bool {
                 | "esuyo_role"
                 | "esuyo_status"
                 | "esuyo_term"
-                | "port"
-                | "server_encoding"
-                | "integer_datetimes"
         )
 }
 
@@ -1126,8 +1123,8 @@ fn startup_custom_name_valid(lower: &str) -> bool {
 /// packet parameters (`direct = true`, which additionally allow
 /// the protocol parameter names `user`/`database`/`options`/
 /// `replication`). The checks, in order, mirror PostgreSQL 18.7
-/// (#512, oracle-measured): the read-only `is_superuser` /
-/// `server_version` cannot be changed (`55P02`); a dotted custom
+/// (#512, oracle-measured): start-only (postmaster/internal)
+/// names cannot be changed (`55P02`, #550); a dotted custom
 /// name defines a placeholder; any other unknown name is
 /// `42704 unrecognized configuration parameter`; a known timeout
 /// or esuyo limit GUC with a bad value is `22023` in the SET
@@ -1139,11 +1136,8 @@ pub(crate) fn startup_pair_refusal(
     direct: bool,
 ) -> Option<(String, String)> {
     let lower = name.to_ascii_lowercase();
-    if lower == "is_superuser" || lower == "server_version" {
-        return Some((
-            "55P02".to_string(),
-            format!("parameter \"{lower}\" cannot be changed"),
-        ));
+    if let Some(msg) = crate::sql::session_guc::immutable_setting_message(&lower) {
+        return Some(("55P02".to_string(), msg));
     }
     if lower.contains('.') {
         if startup_custom_name_valid(&lower) {

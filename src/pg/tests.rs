@@ -465,6 +465,49 @@ fn data_row_fields(body: &[u8]) -> Vec<String> {
     fields
 }
 
+/// Send one simple Query and collect its frames through ReadyForQuery.
+async fn simple_query_frames(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut q = vec![b'Q'];
+    let mut bytes = sql.as_bytes().to_vec();
+    bytes.push(0);
+    q.extend_from_slice(&((bytes.len() + 4) as i32).to_be_bytes());
+    q.extend_from_slice(&bytes);
+    stream.write_all(&q).await.expect("write simple query");
+    read_frames_until_ready(stream, sql).await
+}
+
+/// The `(code, message)` of the first ErrorResponse in `frames`.
+fn error_code_message(frames: &[(u8, Vec<u8>)]) -> Option<(String, String)> {
+    frames.iter().find(|(ty, _)| *ty == b'E').map(|(_, body)| {
+        let (mut code, mut message) = (String::new(), String::new());
+        let mut i = 0;
+        while i < body.len() && body[i] != 0 {
+            let field = body[i];
+            let end = body[i + 1..]
+                .iter()
+                .position(|b| *b == 0)
+                .map(|p| i + 1 + p)
+                .unwrap_or(body.len());
+            let text = String::from_utf8_lossy(&body[i + 1..end]).into_owned();
+            match field {
+                b'C' => code = text,
+                b'M' => message = text,
+                _ => {}
+            }
+            i = end + 1;
+        }
+        (code, message)
+    })
+}
+
+fn rows_of(frames: &[(u8, Vec<u8>)]) -> Vec<Vec<String>> {
+    frames
+        .iter()
+        .filter(|(ty, _)| *ty == b'D')
+        .map(|(_, body)| data_row_fields(body))
+        .collect()
+}
+
 /// #529: a server started with port 0 must report the *bound* port
 /// everywhere the configured port used to be echoed — the startup
 /// ParameterStatus, `SHOW port` and the `port` row of `SHOW ALL` —
@@ -548,6 +591,186 @@ async fn show_port_reports_bound_port_when_started_on_port_0() {
     );
 
     server.shutdown().await;
+}
+
+/// #547/#549/#550: every reporting path names the bound port, and
+/// start-only (postmaster/internal) settings refuse SET/RESET/
+/// set_config with PostgreSQL's 55P02 messages, leaving the bound
+/// port reported afterwards. Oracle (PG 18.7, port 55547):
+/// `SET port` -> `55P02 parameter "port" cannot be changed without
+/// restarting the server`; internal names drop the restart suffix.
+#[tokio::test]
+async fn bound_port_reports_everywhere_and_immutable_settings_refuse() {
+    let engine = Arc::new(Engine::in_memory());
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..PgConfig::default()
+    };
+    let server = start(engine, cfg).await.expect("start pg server");
+    let bound = server.local_addr().port().to_string();
+    assert_ne!(bound, "0", "kernel must assign a port for bound port 0");
+
+    let mut stream = TcpStream::connect(server.local_addr())
+        .await
+        .expect("connect");
+    let mut startup = Vec::new();
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    body.extend_from_slice(b"user\0esuyo\0database\0esuyo\0\0");
+    startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    startup.extend_from_slice(&body);
+    stream.write_all(&startup).await.expect("write startup");
+    let _ = read_frames_until_ready(&mut stream, "startup").await;
+
+    for sql in [
+        "SELECT current_setting('port')",
+        "SELECT current_setting('port', true)",
+        "SELECT setting FROM pg_settings WHERE name = 'port'",
+        "SHOW port",
+    ] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        let rows = rows_of(&frames);
+        assert_eq!(
+            rows.first().and_then(|r| r.first()).map(String::as_str),
+            Some(bound.as_str()),
+            "{sql} must report the bound port, got {rows:?} err={:?}",
+            error_code_message(&frames)
+        );
+    }
+    let frames = simple_query_frames(
+        &mut stream,
+        "SELECT context FROM pg_settings WHERE name = 'port'",
+    )
+    .await;
+    let rows = rows_of(&frames);
+    assert_eq!(
+        rows.first().and_then(|r| r.first()).map(String::as_str),
+        Some("postmaster"),
+        "pg_settings port context must be postmaster, got {rows:?}"
+    );
+
+    let restart_msg = "parameter \"port\" cannot be changed without restarting the server";
+    for (sql, msg) in [
+        ("SET port = '9999'", restart_msg),
+        ("RESET port", restart_msg),
+        ("SELECT set_config('port', '9999', false)", restart_msg),
+        (
+            "SET max_index_keys = '9'",
+            "parameter \"max_index_keys\" cannot be changed",
+        ),
+        (
+            "SET server_version = '9'",
+            "parameter \"server_version\" cannot be changed",
+        ),
+    ] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        assert_eq!(
+            error_code_message(&frames),
+            Some(("55P02".to_string(), msg.to_string())),
+            "{sql} must be refused with 55P02, got rows={:?}",
+            rows_of(&frames)
+        );
+    }
+    // SET LOCAL inside a transaction refuses the same way (PG oracle).
+    let _ = simple_query_frames(&mut stream, "BEGIN").await;
+    let frames = simple_query_frames(&mut stream, "SET LOCAL port = '9999'").await;
+    assert_eq!(
+        error_code_message(&frames),
+        Some(("55P02".to_string(), restart_msg.to_string())),
+        "SET LOCAL port must be refused with 55P02"
+    );
+    let _ = simple_query_frames(&mut stream, "ROLLBACK").await;
+
+    // Nothing above may have moved the reported port.
+    for sql in ["SHOW port", "SELECT current_setting('port')"] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        let rows = rows_of(&frames);
+        assert_eq!(
+            rows.first().and_then(|r| r.first()).map(String::as_str),
+            Some(bound.as_str()),
+            "{sql} after refused SETs must still report the bound port, got {rows:?}"
+        );
+    }
+    // RESET ALL is legal and does not move postmaster settings.
+    let frames = simple_query_frames(&mut stream, "RESET ALL").await;
+    assert!(
+        error_code_message(&frames).is_none(),
+        "RESET ALL must succeed, got {:?}",
+        error_code_message(&frames)
+    );
+    let frames = simple_query_frames(&mut stream, "SHOW port").await;
+    let rows = rows_of(&frames);
+    assert_eq!(
+        rows.first().and_then(|r| r.first()).map(String::as_str),
+        Some(bound.as_str()),
+        "SHOW port after RESET ALL must report the bound port, got {rows:?}"
+    );
+
+    server.shutdown().await;
+}
+
+/// The one immutable-settings classification drives wire SET
+/// validation and the startup-packet refusal with PG's messages.
+#[test]
+fn immutable_gucs_refuse_set_and_startup_with_pg_messages() {
+    let cases: [(&str, &str); 8] = [
+        (
+            "port",
+            "parameter \"port\" cannot be changed without restarting the server",
+        ),
+        (
+            "max_index_keys",
+            "parameter \"max_index_keys\" cannot be changed",
+        ),
+        (
+            "server_version",
+            "parameter \"server_version\" cannot be changed",
+        ),
+        (
+            "server_version_num",
+            "parameter \"server_version_num\" cannot be changed",
+        ),
+        (
+            "server_encoding",
+            "parameter \"server_encoding\" cannot be changed",
+        ),
+        (
+            "integer_datetimes",
+            "parameter \"integer_datetimes\" cannot be changed",
+        ),
+        (
+            "in_hot_standby",
+            "parameter \"in_hot_standby\" cannot be changed",
+        ),
+        (
+            "is_superuser",
+            "parameter \"is_superuser\" cannot be changed",
+        ),
+    ];
+    for (name, msg) in cases {
+        assert!(
+            !accepted_set_name(name),
+            "{name} is start-only and must not be an accepted SET name"
+        );
+        let err = validate_set_names(&[(name.to_string(), "9".to_string())])
+            .expect_err("SET of a start-only GUC must refuse");
+        assert_eq!(err.code, "55P02", "{name}: {err:?}");
+        assert_eq!(err.message, msg, "{name}: {err:?}");
+        assert_eq!(
+            startup_pair_refusal(name, "9", false),
+            Some(("55P02".to_string(), msg.to_string())),
+            "startup -c {name}=9 must refuse 55P02"
+        );
+        assert_eq!(
+            startup_pair_refusal(name, "9", true),
+            Some(("55P02".to_string(), msg.to_string())),
+            "direct startup {name}=9 must refuse 55P02"
+        );
+    }
+    // Control: an ordinary user-settable GUC is still accepted.
+    assert!(validate_set_names(&[("search_path".to_string(), "public".to_string())]).is_ok());
+    assert!(startup_pair_refusal("search_path", "public", false).is_none());
 }
 
 #[tokio::test]
