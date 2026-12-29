@@ -632,24 +632,102 @@ fn merge_var_segment_in_place(
     let seg_effective_len = seg_transformed
         .as_ref()
         .map_or(seg_blob_len, |(v, _)| v.len() as u64);
-    // Redo: the segment is already present at `[start_row, end)`.
-    if old_rows >= end
-        && live_offsets.get(end as usize).copied() == Some(base.saturating_add(seg_effective_len))
-    {
-        return Ok(());
-    }
-
-    let base = base as usize;
     let seg_bytes: &[u8] = seg_transformed
         .as_ref()
         .map_or(&seg_blob_bytes[..], |(v, _)| &v[..]);
+    // Redo marker for the kept-tail publish (#556): when rows beyond
+    // `end` survive, the blob-first rename pair is NOT recomputable
+    // after the blob rename (the old offsets the tail copy reads are
+    // gone). A marker fsynced (file + dir) BEFORE any rename records
+    // the old/new blob lengths and the overwritten span, so redo can
+    // tell blob-old from blob-new by length and finish exactly:
+    // blob-new redo keeps the live blob verbatim and only renames the
+    // offsets; blob-old redo rebuilds from the intact old blob.
+    // Pure appends (no tail) need no marker: the rebuild recomputes
+    // head+segment from the retained segment in either state.
+    let marker_path = partition_root.join(format!(".varmerge-{txid}--{}.redo", def.name));
+    // (start, row_count, base, seg_effective_len, old_span,
+    //  old_blob_len, new_blob_len)
+    let mut marker: Option<[u64; 7]> = fs::read_to_string(&marker_path)
+        .ok()
+        .and_then(|text| {
+            let v: Vec<u64> = text
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() == 7 {
+                Some(v.try_into().expect("7 fields"))
+            } else {
+                None
+            }
+        })
+        .filter(|m: &[u64; 7]| {
+            m[0] == start_row && m[1] == row_count && m[2] == base && m[3] == seg_effective_len
+        });
+    if fs::metadata(&marker_path).is_ok() && marker.is_none() {
+        let _ = fs::remove_file(&marker_path);
+    }
+    let tail_now = end < old_rows;
+    if marker.is_some() && !tail_now {
+        // The tail this marker guarded was cut away (boot truncate to
+        // the merge start): the merge is append-shaped again.
+        let _ = fs::remove_file(&marker_path);
+        marker = None;
+    }
+    // Redo: the segment is already present at `[start_row, end)` —
+    // window offsets AND blob bytes must both match the transformed
+    // segment (a length-only check at `end` can coincide for a
+    // same-total-size overwrite whose per-row spans differ).
+    let want_window: Vec<u64> = match &seg_transformed {
+        Some((_, outs)) => outs.iter().map(|&o| base.saturating_add(o)).collect(),
+        None => seg_offsets
+            .iter()
+            .map(|&o| base.saturating_add(o))
+            .collect(),
+    };
+    let window_end = base.saturating_add(seg_effective_len) as usize;
+    let window_blob_ok = window_end <= live_blob_bytes.len()
+        && &live_blob_bytes[base as usize..window_end] == seg_bytes;
+    if old_rows >= end
+        && live_offsets.len() > end as usize
+        && live_offsets[start_row as usize..=end as usize] == want_window[..]
+        && window_blob_ok
+    {
+        let _ = fs::remove_file(&marker_path);
+        return Ok(());
+    }
+    // Blob-rename already landed (marker present, blob at the new
+    // length, length change nonzero): the live blob is the finished
+    // new blob; verify its segment window, then only the offsets
+    // rename remains. With delta == 0 old/new layouts coincide, so
+    // the rebuild-from-current path below is correct either way.
+    let blob_is_new = marker
+        .as_ref()
+        .is_some_and(|m| seg_effective_len != m[4] && live_blob_bytes.len() as u64 == m[6]);
+    if blob_is_new && !window_blob_ok {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: var-merge redo marker present and blob at new length \
+             {window_end}, but the segment window bytes do not match \
+             the segment (torn blob publish)",
+            live_blob.display()
+        )));
+    }
+
+    let base_u64 = base;
+    let base = base as usize;
     let mut new_blob = Vec::with_capacity(
         live_blob_bytes
             .len()
             .saturating_add(seg_effective_len as usize),
     );
-    new_blob.extend_from_slice(&live_blob_bytes[..base]);
-    new_blob.extend_from_slice(seg_bytes);
+    if blob_is_new {
+        // Finished blob already live (marker above): keep verbatim;
+        // the tail copy below must not re-read it at old offsets.
+        new_blob.extend_from_slice(&live_blob_bytes);
+    } else {
+        new_blob.extend_from_slice(&live_blob_bytes[..base]);
+        new_blob.extend_from_slice(seg_bytes);
+    }
     // Blob offset just past the rows the segment replaces: kept-tail
     // bytes start there (the append-at-end case has
     // `overwritten_hi == base == live blob length`, so nothing
@@ -659,7 +737,14 @@ fn merge_var_segment_in_place(
         .get(end as usize)
         .copied()
         .unwrap_or(base as u64) as usize;
-    if def.is_text_var_column() {
+    // Tail shift (#556): kept-tail bytes move by the CHANGE in window
+    // size, not by the full segment size — the overwritten span is
+    // removed from the blob, so every tail offset/ref target shifts
+    // by `seg_effective_len - (overwritten_hi - base)`. (Adding the
+    // full segment length here pointed tail offsets past the blob
+    // end on any overwrite with a kept tail.)
+    let tail_delta: i64 = (base as u64 + seg_effective_len) as i64 - overwritten_hi as i64;
+    if def.is_text_var_column() && !blob_is_new {
         // Live tail records shift by the transformed segment length:
         // the blob copy starts at row `end` (the rows the segment
         // replaces are not copied — the offsets below skip them, so
@@ -671,14 +756,13 @@ fn merge_var_segment_in_place(
         // head prefix keeps its absolute offsets); references into
         // the overwritten range expand to their literal, read from
         // the pre-merge blob. Literal/NULL spans copy verbatim.
-        let delta = seg_effective_len as u32;
         let tail_start = (end as usize).min(live_offsets.len().saturating_sub(1));
         for w in live_offsets[tail_start..].windows(2) {
             let span = &live_blob_bytes[w[0] as usize..w[1] as usize];
             match crate::types::text_var_ref_parts(span) {
                 Some((target, len)) if u64::from(target) >= overwritten_hi as u64 => {
                     crate::types::text_var_encode_ref(
-                        target.saturating_add(delta),
+                        (target as i64 + tail_delta).max(0) as u32,
                         len,
                         &mut new_blob,
                     );
@@ -702,7 +786,7 @@ fn merge_var_segment_in_place(
                 _ => new_blob.extend_from_slice(span),
             }
         }
-    } else {
+    } else if !blob_is_new {
         new_blob.extend_from_slice(&live_blob_bytes[overwritten_hi..]);
     }
 
@@ -723,7 +807,11 @@ fn merge_var_segment_in_place(
         }
     }
     for &off in live_offsets.iter().skip((end as usize).saturating_add(1)) {
-        new_offsets.push(off.saturating_add(seg_effective_len));
+        new_offsets.push(if tail_delta >= 0 {
+            off.saturating_add(tail_delta as u64)
+        } else {
+            off.saturating_sub(tail_delta.unsigned_abs())
+        });
     }
 
     // Write a fresh pair beside the partition, then flip blob first
@@ -732,6 +820,34 @@ fn merge_var_segment_in_place(
     let tmp_blob = PathBuf::from(crate::types::var_blob_file_name(
         &tmp_offsets.to_string_lossy(),
     ));
+    // Kept-tail merges cannot rely on the caller's deferred sync: a
+    // power loss that keeps the blob rename but tears unsynced blob
+    // bytes would destroy tail rows no redo source still holds. The
+    // marker (fsynced file + dir) lands BEFORE any rename, and the
+    // staged pair is synced before its renames whenever a tail is
+    // kept — the append path keeps the existing sync_live behavior.
+    let force_sync = sync_live || tail_now;
+    if tail_now && marker.is_none() {
+        let overwritten_hi_old = live_offsets.get(end as usize).copied().unwrap_or(base_u64);
+        let old_span = overwritten_hi_old.saturating_sub(base_u64);
+        let mut mf = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&marker_path)?;
+        mf.write_all(
+            format!(
+                "{start_row} {row_count} {base_u64} {seg_effective_len} \
+                 {old_span} {} {}\n",
+                live_blob_bytes.len(),
+                new_blob.len()
+            )
+            .as_bytes(),
+        )?;
+        mf.sync_all()?;
+        drop(mf);
+        sync_dir(partition_root)?;
+    }
     let write_u64s = |path: &Path, vals: &[u64]| -> Result<()> {
         let mut f = OpenOptions::new()
             .create(true)
@@ -743,24 +859,305 @@ fn merge_var_segment_in_place(
             buf.extend_from_slice(&v.to_le_bytes());
         }
         f.write_all(&buf)?;
-        if sync_live {
+        if force_sync {
             f.sync_all()?;
         }
         Ok(())
     };
     write_u64s(&tmp_offsets, &new_offsets)?;
-    let mut bf = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp_blob)?;
-    bf.write_all(&new_blob)?;
-    if sync_live {
-        bf.sync_all()?;
+    if !blob_is_new {
+        let mut bf = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_blob)?;
+        bf.write_all(&new_blob)?;
+        if force_sync {
+            bf.sync_all()?;
+        }
+        drop(bf);
+        rename_replace(&tmp_blob, &live_blob)?;
     }
-    drop(bf);
-    rename_replace(&tmp_blob, &live_blob)?;
     rename_replace(&tmp_offsets, &live_path)?;
+    // Pair complete: the redo marker is spent (a crash before this
+    // removal redoes through the strengthened window check above).
+    let _ = fs::remove_file(&marker_path);
+    Ok(())
+}
+
+/// Marker file written inside a start-0 COPY staging generation as
+/// the LAST build step (#556): its presence (built + fsynced) is the
+/// redo authority for the generation flip — never column lengths of
+/// the live generation. Segment files are never rewritten or renamed
+/// by the build (the #555 transform-in-place window): fixed columns
+/// are hardlinked into staging, TEXT columns are transformed into
+/// fresh staging files.
+fn copy_published_marker_name(txid: u64) -> String {
+    format!(".copy-published-{txid}")
+}
+
+/// Whether every column file of generation dir `dir` holds exactly
+/// `row_count` rows (variable blobs agree with their offsets).
+fn generation_is_complete(dir: &Path, schema: &[ColumnDef], row_count: u64) -> bool {
+    for def in schema {
+        let want = column_segment_len(def, row_count);
+        match fs::metadata(dir.join(&def.name)) {
+            Ok(m) if m.len() == want => {}
+            _ => return false,
+        }
+        if def.is_var_blob_storage() {
+            let offsets_path = dir.join(&def.name);
+            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                &offsets_path.to_string_lossy(),
+            ));
+            let blob_len = fs::metadata(&blob_path)
+                .map(|m| m.len())
+                .unwrap_or(u64::MAX);
+            if var_blob_len_at(&offsets_path, &blob_path, row_count)
+                .map_or(true, |off| off != blob_len)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the live generation holds no rows: every column missing,
+/// empty, or (variable) carrying only the leading zero offset.
+fn live_generation_is_empty(storage: &Path, schema: &[ColumnDef]) -> bool {
+    schema
+        .iter()
+        .all(|def| match fs::metadata(storage.join(&def.name)) {
+            Err(_) => true,
+            Ok(m) => m.len() == 0 || (def.is_var_blob_storage() && m.len() == 8),
+        })
+}
+
+/// Whether every segment file of `txid` is present at full width
+/// (variable companion blobs agree with their offsets).
+fn segments_are_complete(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+    row_count: u64,
+) -> bool {
+    for def in schema {
+        let want = column_segment_len(def, row_count);
+        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        if !fs::metadata(&seg).is_ok_and(|m| m.len() == want) {
+            return false;
+        }
+        if def.is_var_blob_storage() {
+            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+            let blob_len = fs::metadata(&seg_blob).map(|m| m.len()).unwrap_or(0);
+            if !var_blob_len_at(&seg, &seg_blob, row_count).is_ok_and(|off| off == blob_len) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn any_segment_file(partition_root: &Path, txid: u64, schema: &[ColumnDef]) -> bool {
+    schema
+        .iter()
+        .any(|def| partition_root.join(seg_file_name(txid, &def.name)).exists())
+}
+
+/// Hardlink `src` to `dst` (the zero-copy publish: no data copy),
+/// falling back to a synced copy where hardlinks are unavailable.
+fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    match fs::hard_link(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            File::open(dst)?.sync_all()?;
+            Ok(())
+        }
+    }
+}
+
+/// Build the `.copy-tmp-<txid>` staging generation for a start-0
+/// publish from the segment files (never touching them): fixed and
+/// numeric-var columns hardlink (or copy), TEXT columns are
+/// dictionary-transformed into fresh staging files — the segments
+/// stay raw literals, so a redo recomputes identical bytes. The
+/// published marker is written + the staging dir synced LAST, so a
+/// staging dir without a marker is an incomplete build to discard.
+fn build_copy_staging(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+    row_count: u64,
+) -> Result<PathBuf> {
+    use std::io::Write;
+    let staging = partition_root.join(copy_tmp_dir_name(txid));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)?;
+    }
+    create_dir_all_synced(&staging)?;
+    for def in schema {
+        let seg = partition_root.join(seg_file_name(txid, &def.name));
+        let dst = staging.join(&def.name);
+        if def.is_text_var_column() {
+            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+            let seg_offsets = read_var_offsets(&seg)?;
+            let seg_blob_bytes = fs::read(&seg_blob)?;
+            let (out_blob, out_offsets) = transform_text_segment(
+                &seg_offsets,
+                &seg_blob_bytes,
+                &mut crate::types::TextLocalDict::new(),
+                0,
+            );
+            let dst_blob = PathBuf::from(crate::types::var_blob_file_name(&dst.to_string_lossy()));
+            {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&dst_blob)?;
+                f.write_all(&out_blob)?;
+                f.sync_all()?;
+            }
+            let mut off_bytes = Vec::with_capacity(out_offsets.len().saturating_mul(8));
+            for off in &out_offsets {
+                off_bytes.extend_from_slice(&off.to_le_bytes());
+            }
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&dst)?;
+            f.write_all(&off_bytes)?;
+            f.sync_all()?;
+        } else {
+            link_or_copy(&seg, &dst)?;
+            if def.is_var_blob_storage() {
+                let seg_blob =
+                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+                let dst_blob =
+                    PathBuf::from(crate::types::var_blob_file_name(&dst.to_string_lossy()));
+                link_or_copy(&seg_blob, &dst_blob)?;
+            }
+        }
+    }
+    {
+        let marker_path = staging.join(copy_published_marker_name(txid));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&marker_path)?;
+        f.write_all(format!("{txid} {row_count}\n").as_bytes())?;
+        f.sync_all()?;
+    }
+    sync_dir(&staging)?;
+    Ok(staging)
+}
+
+/// Rename a complete staging generation to the next `gen-N` and flip
+/// `CURRENT` (the single atomic publish step, #556).
+fn flip_copy_staging(partition_root: &Path, txid: u64) -> Result<String> {
+    let staging = partition_root.join(copy_tmp_dir_name(txid));
+    let generation = next_generation_name(partition_root);
+    let target = partition_root.join(&generation);
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    fs::rename(&staging, &target)?;
+    sync_dir(partition_root)?;
+    // No certify-at-flip (#556 speed): flip_current's checksum stamp
+    // re-reads + CRCs every column file per publish — on a 600k-row
+    // COPY that measured +5.8%. The pre-flip rename publish this
+    // replaces wrote no sidecar either; checkpoints stamp it later
+    // (an absent sidecar reads unverified at recovery, as before).
+    flip_current_no_certify(partition_root, &generation)?;
+    Ok(generation)
+}
+
+/// The newest renamed-but-unflipped generation carrying `txid`'s
+/// published marker with complete columns, if any.
+fn stray_marker_generation(
+    partition_root: &Path,
+    live_storage: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+    row_count: u64,
+) -> Option<String> {
+    let marker = copy_published_marker_name(txid);
+    let live_name = live_storage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut best: Option<(u64, String)> = None;
+    for entry in fs::read_dir(partition_root).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == live_name {
+            continue;
+        }
+        let Some(d) = name.strip_prefix("gen-") else {
+            continue;
+        };
+        let Ok(n) = d.parse::<u64>() else {
+            continue;
+        };
+        if path.join(&marker).is_file()
+            && generation_is_complete(&path, schema, row_count)
+            && best.as_ref().is_none_or(|(bn, _)| n > *bn)
+        {
+            best = Some((n, name));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Timestamp sorted flag computed from the live generation's own
+/// ts column (start-0 redo-complete path, where segments may be
+/// gone). Conservative false on any doubt.
+fn live_ts_sorted(storage: &Path, schema: &[ColumnDef], row_count: u64) -> Option<bool> {
+    let def = schema.iter().find(|c| c.is_timestamp_column())?;
+    Some(scan_ts_sorted_prefix(&storage.join(&def.name), row_count).0)
+}
+
+/// Post-flip completion shared by every start-0 publish outcome:
+/// with `sync_live`, persist the ts flag, sync dirs, and unlink the
+/// segment names (hardlink sources) while the writer guard is still
+/// held — a later WAL chunk re-land then recreates fresh segment
+/// files instead of truncating the live generation's inodes.
+/// Deferred (`sync_live=false`): segments stay as the redo source
+/// until the caller's sync wave completes.
+fn finish_flip_publish(
+    partition_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    final_sorted: Option<bool>,
+    sync_live: bool,
+) -> Result<()> {
+    if sync_live {
+        if let Some(sorted) = final_sorted {
+            write_merged_ts_sorted(partition_root, schema, sorted)?;
+        }
+        sync_dir_best_effort(storage);
+        sync_dir_best_effort(partition_root);
+        for def in schema {
+            let seg = partition_root.join(seg_file_name(txid, &def.name));
+            let _ = fs::remove_file(&seg);
+            if def.is_var_blob_storage() {
+                let seg_blob =
+                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
+                let _ = fs::remove_file(&seg_blob);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -775,15 +1172,15 @@ fn merge_var_segment_in_place(
 /// exactly `row_count × width` per column (fsynced before the
 /// marker).
 ///
-/// Zero-copy publish (owner decision): when `start_row == 0` and
-/// every live column file is either empty or already holds exactly
-/// `row_count` rows (a previous partially-renamed attempt), the
-/// segment files are renamed into the live generation instead of
-/// copied — backfilling an empty date costs no data copy. Per
-/// column: (segment present, live empty) renames; (segment gone,
-/// live full) was already renamed by a crashed attempt.
-/// `on_renamed` runs after each rename (fault injection joins a
-/// crash there in tests). Callers must drop cached partition
+/// Atomic publish (#556): when `start_row == 0` into an empty (or
+/// already-published-and-complete) live generation, the new
+/// generation is built beside the live one (`.copy-tmp-<txid>`,
+/// hardlinking fixed segment columns, transforming TEXT into fresh
+/// files) and published by a single CURRENT flip — a kill anywhere
+/// leaves the old empty generation or the new complete one, never a
+/// torn live generation. Redo decides by the in-generation
+/// `.copy-published-<txid>` marker. `on_renamed` runs after the flip
+/// (fault injection joins a crash there in tests). Callers must drop cached partition
 /// writers for the date first (a writer holding the replaced
 /// inode open would append into an unlinked file) and fsync the
 /// segment files before the commit marker.
@@ -837,96 +1234,96 @@ pub(crate) fn merge_segment_into_live(
     // sorted-shortcut query results after a backfill COPY.
     let final_sorted = merged_ts_sorted(partition_root, schema, txid, start_row, row_count);
     if start_row == 0 && row_count > 0 {
-        let mut zero_ok = true;
-        for def in schema {
-            let want = column_segment_len(def, row_count);
-            let seg = partition_root.join(seg_file_name(txid, &def.name));
-            let mut seg_full = fs::metadata(&seg).is_ok_and(|m| m.len() == want);
-            if seg_full && def.is_var_blob_storage() {
-                // The companion blob must hold exactly the bytes the
-                // segment's final offset claims.
-                let seg_blob =
-                    PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
-                let blob_len = fs::metadata(&seg_blob).map(|m| m.len()).unwrap_or(0);
-                seg_full =
-                    var_blob_len_at(&seg, &seg_blob, row_count).is_ok_and(|off| off == blob_len);
-            }
-            let live_len = fs::metadata(storage.join(&def.name))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            // A fresh variable column holds a single leading 0 offset.
-            let live_ok =
-                live_len == 0 || live_len == want || (def.is_var_blob_storage() && live_len == 8);
-            if !live_ok || (!seg_full && live_len != want) {
-                zero_ok = false;
-                break;
-            }
+        // Atomic publish (#556): build the whole generation beside the
+        // live one and flip CURRENT once, instead of renaming segment
+        // files into the live generation column by column. A kill at
+        // any point leaves either the old empty generation (staging
+        // discarded/rebuilt on redo) or the new complete generation
+        // (marker present) — never a torn live generation that boot
+        // recovery must refuse or truncate. Redo decides by the
+        // in-generation `.copy-published-<txid>` marker, never by
+        // column lengths (#555/#556 root cause). Segment files are
+        // never rewritten or renamed here: the TEXT transform lands
+        // in fresh staging files, fixed columns hardlink.
+        let marker = copy_published_marker_name(txid);
+        let segs_complete = segments_are_complete(partition_root, txid, schema, row_count);
+        // Already published by an earlier attempt (crash after the
+        // flip): marker in the live generation + complete columns.
+        if storage.join(&marker).is_file() && generation_is_complete(&storage, schema, row_count) {
+            let sorted = live_ts_sorted(&storage, schema, row_count).or(final_sorted);
+            return finish_flip_publish(partition_root, &storage, schema, txid, sorted, sync_live);
         }
-        if zero_ok {
-            create_dir_all_synced(&storage)?;
-            for def in schema {
-                let seg = partition_root.join(seg_file_name(txid, &def.name));
-                if seg.exists() {
-                    if def.is_var_blob_storage() {
-                        let seg_blob =
-                            PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
-                        let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                            &storage.join(&def.name).to_string_lossy(),
-                        ));
-                        // Round 2 (#226): the zero-copy rename must
-                        // not publish the staged literals verbatim —
-                        // transform the segment pair in place first
-                        // (fresh local dictionary, base 0) so a fresh
-                        // partition COPY lands dictionary-encoded
-                        // exactly like an in-place merge. The
-                        // transform is idempotent, so a redo after a
-                        // crash mid-publish recomputes identical
-                        // bytes; blob is rewritten+synced before the
-                        // offsets, mirroring the rename order below.
-                        if def.is_text_var_column() && seg_blob.exists() {
-                            let seg_offsets = read_var_offsets(&seg)?;
-                            let seg_blob_bytes = fs::read(&seg_blob)?;
-                            let (out_blob, out_offsets) = transform_text_segment(
-                                &seg_offsets,
-                                &seg_blob_bytes,
-                                &mut crate::types::TextLocalDict::new(),
-                                0,
-                            );
-                            fs::write(&seg_blob, &out_blob)?;
-                            fs::File::open(&seg_blob)?.sync_all()?;
-                            let mut off_bytes =
-                                Vec::with_capacity(out_offsets.len().saturating_mul(8));
-                            for off in &out_offsets {
-                                off_bytes.extend_from_slice(&off.to_le_bytes());
-                            }
-                            fs::write(&seg, &off_bytes)?;
-                            fs::File::open(&seg)?.sync_all()?;
-                        }
-                        // Blob first: the offsets become readable only
-                        // once their records are durable in place.
-                        if seg_blob.exists() {
-                            rename_replace(&seg_blob, &live_blob)?;
-                        }
-                    }
-                    rename_replace(&seg, &storage.join(&def.name))?;
-                    on_renamed()?;
-                }
+        // Staging build finished (marker) but rename/flip crashed.
+        let staging = partition_root.join(copy_tmp_dir_name(txid));
+        if staging.is_dir() {
+            if staging.join(&marker).is_file()
+                && generation_is_complete(&staging, schema, row_count)
+            {
+                flip_copy_staging(partition_root, txid)?;
+                on_renamed()?;
+                let new_storage = resolve_storage_dir(partition_root);
+                return finish_flip_publish(
+                    partition_root,
+                    &new_storage,
+                    schema,
+                    txid,
+                    final_sorted,
+                    sync_live,
+                );
             }
-            // #382 remainder (b): when the caller defers live syncs
-            // (sync_live=false), the ts_sorted persist and dir
-            // syncs move to its fanned sync wave (which recomputes
-            // the flag from the retained segments) — serial
-            // per-partition syncs here grew the commit guard hold
-            // linearly with partitions.
-            if sync_live {
-                if let Some(sorted) = final_sorted {
-                    write_merged_ts_sorted(partition_root, schema, sorted)?;
-                }
-                sync_dir_best_effort(&storage);
-                sync_dir_best_effort(partition_root);
-            }
-            return Ok(());
+            // Incomplete build (no marker, or marker but torn):
+            // discard it — rebuilt below from the intact segments.
+            fs::remove_dir_all(&staging)?;
         }
+        // Renamed to gen-N but CURRENT flip crashed.
+        if let Some(generation) =
+            stray_marker_generation(partition_root, &storage, txid, schema, row_count)
+        {
+            flip_current_no_certify(partition_root, &generation)?;
+            on_renamed()?;
+            let new_storage = resolve_storage_dir(partition_root);
+            return finish_flip_publish(
+                partition_root,
+                &new_storage,
+                schema,
+                txid,
+                final_sorted,
+                sync_live,
+            );
+        }
+        let live_empty = live_generation_is_empty(&storage, schema);
+        let live_complete = generation_is_complete(&storage, schema, row_count);
+        if segs_complete && (live_empty || live_complete) {
+            // Fresh publish into an empty partition (the COPY case),
+            // or a complete-but-markerless live generation the
+            // segment authority must replace. Builds beside, flips
+            // once. With sync_live=false the ts persist + dir syncs
+            // move to the caller's fanned wave (#382 remainder (b)),
+            // segments retained; finish_flip_publish keeps parity.
+            build_copy_staging(partition_root, txid, schema, row_count)?;
+            flip_copy_staging(partition_root, txid)?;
+            on_renamed()?;
+            let new_storage = resolve_storage_dir(partition_root);
+            return finish_flip_publish(
+                partition_root,
+                &new_storage,
+                schema,
+                txid,
+                final_sorted,
+                sync_live,
+            );
+        }
+        if live_complete && !any_segment_file(partition_root, txid, schema) {
+            // Published and staging already cleaned, but the marker
+            // was lost to a successor publish (vacuum/seal/compress
+            // replaced the generation): nothing left to redo.
+            let sorted = live_ts_sorted(&storage, schema, row_count).or(final_sorted);
+            return finish_flip_publish(partition_root, &storage, schema, txid, sorted, sync_live);
+        }
+        // Otherwise fall through to the in-place merge below (live
+        // generation partially filled with no complete segments —
+        // the in-place path overwrites positionally or errors loudly
+        // on the missing segment, exactly as before).
     }
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
