@@ -947,6 +947,18 @@ fn server_path_ops_follow_real_client_identity() {
     assert_eq!(sqlstate(&err), "42501", "analyst BACKUP: {err}");
     assert!(!dest.exists(), "analyst BACKUP created its destination");
 
+    // #631: an absent identity (registered as "") is unprivileged —
+    // never the bootstrap superuser — at the engine too.
+    let anon_dest = parent.join("anon-dest");
+    let err = e
+        .execute_as_user(&format!("BACKUP TO {}", lit(&anon_dest)), 9913, "")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "absent-identity BACKUP: {err}");
+    assert!(
+        !anon_dest.exists(),
+        "absent-identity BACKUP created its destination"
+    );
+
     // Bootstrap (embedded, owns the process) and a SUPERUSER catalog
     // role both still back up: identity, not the login name.
     let boot_dest = parent.join("boot-dest");
@@ -1141,8 +1153,67 @@ async fn gateway_backup_requires_superuser_client() {
     );
     drop(boot);
 
+    // #631: a startup packet with no `user` is refused at the
+    // gateway too (28000), never defaulted to a superuser.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        cases += 1;
+        let mut stream = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .expect("raw connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(b"database\0esuyo\0\0");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        pkt.extend_from_slice(&body);
+        stream.write_all(&pkt).await.expect("raw startup write");
+        // Cleartext gateway: first an AuthenticationCleartextPassword
+        // request ('R'), then the gateway refuses the empty role
+        // (28000) after the password round — never a default user.
+        let mut head = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+            .await
+            .expect("raw reply timeout")
+            .expect("raw reply read");
+        assert_eq!(head[0], b'R', "expected cleartext auth request");
+        let alen = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+        let mut abody = vec![0u8; alen.saturating_sub(4)];
+        if !abody.is_empty() {
+            stream.read_exact(&mut abody).await.expect("auth body read");
+        }
+        let mut pw = Vec::new();
+        pw.extend_from_slice(b"anything\0");
+        let mut ppkt = vec![b'p'];
+        ppkt.extend_from_slice(&((pw.len() + 4) as i32).to_be_bytes());
+        ppkt.extend_from_slice(&pw);
+        stream.write_all(&ppkt).await.expect("password write");
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+            .await
+            .expect("raw reply timeout")
+            .expect("raw reply read");
+        assert_eq!(head[0], b'E', "gateway no-user startup must be refused");
+        let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+        let mut rest = vec![0u8; len.saturating_sub(4)];
+        if !rest.is_empty() {
+            stream.read_exact(&mut rest).await.expect("raw body read");
+        }
+        // The gateway's cleartext auth-failure template is 28P01
+        // (indistinguishable from a wrong password); the refusal
+        // itself — never a default identity — is the contract.
+        let text = String::from_utf8_lossy(&rest);
+        assert!(
+            text.contains("28P01") || text.contains("28000"),
+            "gateway no-user refusal must be an auth failure: {text:?}"
+        );
+        assert!(
+            text.contains("user \"\""),
+            "refusal must name no user: {text:?}"
+        );
+    }
+
     eprintln!("620 gateway cases examined: N={cases}");
-    assert_eq!(cases, 4);
+    assert_eq!(cases, 5);
     gw.shutdown().await;
     drop(pg);
 }

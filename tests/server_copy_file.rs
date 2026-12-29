@@ -98,6 +98,73 @@ fn lit(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
+// ---------------------------------------------------------------------------
+// #631: raw StartupMessage probes. A missing or empty `user` must be
+// refused at startup (28000) and never defaulted to the bootstrap
+// superuser; a named bootstrap login in trust mode still works.
+// ---------------------------------------------------------------------------
+
+/// Send a raw StartupMessage with exactly `params` and return the
+/// first backend message as `(tag, sqlstate_if_error)`.
+async fn raw_startup(
+    addr: SocketAddr,
+    params: &[(&str, &str)],
+) -> Result<(u8, Option<String>), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    for (k, v) in params {
+        body.extend_from_slice(k.as_bytes());
+        body.push(0);
+        body.extend_from_slice(v.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    pkt.extend_from_slice(&body);
+    stream.write_all(&pkt).await.map_err(|e| e.to_string())?;
+    let mut head = [0u8; 5];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stream.read_exact(&mut head),
+    )
+    .await
+    .map_err(|_| "timeout waiting for first backend message".to_string())?
+    .map_err(|e| e.to_string())?;
+    let tag = head[0];
+    let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+    let mut rest = vec![0u8; len.saturating_sub(4)];
+    if !rest.is_empty() {
+        stream
+            .read_exact(&mut rest)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut code = None;
+    if tag == b'E' {
+        // ErrorResponse fields: 'C' + sqlstate + NUL.
+        let mut i = 0;
+        while i < rest.len() && rest[i] != 0 {
+            let field = rest[i];
+            let start = i + 1;
+            let end = rest[start..]
+                .iter()
+                .position(|b| *b == 0)
+                .map(|p| start + p)
+                .unwrap_or(rest.len());
+            if field == b'C' {
+                code = Some(String::from_utf8_lossy(&rest[start..end]).into_owned());
+            }
+            i = end + 1;
+        }
+    }
+    Ok((tag, code))
+}
+
 /// Connect as a named (catalog) user under `--auth trust`, as in
 /// `tests/memlimit.rs`.
 async fn connect_as(addr: SocketAddr, user: &str) -> Client {
@@ -1482,5 +1549,50 @@ async fn sql_function_body_cannot_copy_to_a_server_file() {
         .expect_err("function COPY TO file must be refused for analyst");
     assert_eq!(db_code(&err), "42501", "{}", db_msg(&err));
     assert!(!dst.exists(), "function COPY TO created a server file");
+    r.server.shutdown().await;
+}
+
+/// #631: a StartupMessage with no `user` (or an empty one) is
+/// refused at startup with 28000 — absent identity never defaults
+/// to the bootstrap superuser. Pre-fix (empty catalog, trust) the
+/// no-user connection was accepted as `esuyo` superuser and could
+/// COPY TO / BACKUP TO server paths. A *named* bootstrap login in
+/// trust mode still authenticates (first message is not an error).
+#[tokio::test]
+async fn missing_or_empty_startup_user_is_refused_never_bootstrap() {
+    let copy = tempfile::tempdir().expect("copy dir");
+    // Deliberately NO roles created: empty catalog is the case the
+    // pre-fix trust gate skipped entirely.
+    let r = rig(Some(copy.path().to_path_buf()), 1 << 20).await;
+    let mut cases = 0u32;
+
+    cases += 1;
+    let (tag, code) = raw_startup(r.addr, &[("database", "esuyo")])
+        .await
+        .expect("raw startup without user");
+    assert_eq!(tag, b'E', "no-user startup must be refused, got tag {tag}");
+    assert_eq!(code.as_deref(), Some("28000"), "code={code:?}");
+
+    cases += 1;
+    let (tag, code) = raw_startup(r.addr, &[("user", ""), ("database", "esuyo")])
+        .await
+        .expect("raw startup with empty user");
+    assert_eq!(
+        tag, b'E',
+        "empty-user startup must be refused, got tag {tag}"
+    );
+    assert_eq!(code.as_deref(), Some("28000"), "code={code:?}");
+
+    cases += 1;
+    let (tag, code) = raw_startup(r.addr, &[("user", "esuyo"), ("database", "esuyo")])
+        .await
+        .expect("raw startup with named bootstrap user");
+    assert_ne!(
+        tag, b'E',
+        "named bootstrap trust login must be accepted: {code:?}"
+    );
+
+    eprintln!("631 missing-identity cases examined: N={cases}");
+    assert_eq!(cases, 3);
     r.server.shutdown().await;
 }
