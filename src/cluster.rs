@@ -8,7 +8,7 @@
 //! symbol occupies one contiguous row slice described by a
 //! [`PartedIndex`](crate::attributes::PartedIndex).
 //!
-//! Crash protocol (see <https://esuyo.com/tsdb/docs/model/clustered-partitions/>): the rewritten columns
+//! Crash protocol (see <https://tsdb.esuyo.com/docs/model/clustered-partitions/>): the rewritten columns
 //! are written to a fresh generation directory, fsynced, then the
 //! partition's `CURRENT` marker is atomically flipped (temp file +
 //! fsync + rename) to name the new generation. The flip is the

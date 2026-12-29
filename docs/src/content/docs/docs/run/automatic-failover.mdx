@@ -10,7 +10,7 @@ Raft protocol.
 
 ## Start three nodes
 
-All nodes share a [cluster secret](/tsdb/docs/run/replication/) and the same list
+All nodes share a [cluster secret](/docs/run/replication/) and the same list
 of peers: `id=sql-address@cluster-address`. This example runs all three on one
 machine.
 
@@ -36,7 +36,7 @@ Give each node a data folder one level down, such as `node1/db`: the cluster als
 writes a file next to it.
 
 Within a few seconds one node answers `leader` to `SHOW esuyo_role` and the
-others answer `replica`. Put the [gateway](/tsdb/docs/run/gateway/) in front so
+others answer `replica`. Put the [gateway](/docs/run/gateway/) in front so
 that applications always reach the leader.
 
 A node that is not the leader refuses writes and names the leader:
@@ -71,16 +71,16 @@ each peer has come.
 The cluster takes writes while two of its three nodes are running. Make your
 application retry with a growing delay for at least a minute around restarts and
 failovers. Give rows an id and use `ON CONFLICT`, as shown in
-[Durability](/tsdb/docs/run/durability/), so that a repeated write is stored once.
+[Durability](/docs/run/durability/), so that a repeated write is stored once.
 
 ## Keep backups
 
 A cluster copies every change, including mistakes. Take
-[online backups](/tsdb/docs/run/backup-and-restore/) from any node with
+[online backups](/docs/run/backup-and-restore/) from any node with
 `--addr` set to its SQL address.
 
 <Aside type="tip">
 Run `COMPRESS` at a quiet time. After maintenance, check with `status` that all
 nodes reach the same `applied_seq`, and monitor
-[`/ready` and latency](/tsdb/docs/run/health-and-metrics/).
+[`/ready` and latency](/docs/run/health-and-metrics/).
 </Aside>

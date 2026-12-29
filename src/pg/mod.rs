@@ -5,7 +5,7 @@
 //! tokio. All engine work runs on the blocking thread pool via
 //! `tokio::task::spawn_blocking` against a shared `Arc<Engine>`.
 //!
-//! Deviations from a real PostgreSQL backend (also in <https://esuyo.com/tsdb/docs/reference/postgresql-compatibility/>):
+//! Deviations from a real PostgreSQL backend (also in <https://tsdb.esuyo.com/docs/reference/postgresql-compatibility/>):
 //! no TLS, timestamps truncated to microseconds on
 //! the wire (binary format is i64 microseconds since 2000-01-01 UTC),
 //! `CancelRequest` and `statement_timeout` cancel statements

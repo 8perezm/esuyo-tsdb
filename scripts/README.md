@@ -44,7 +44,7 @@ tests are server-free. One line per entry in this directory:
 - `ingest_throughput_bench.py` — Bulk-ingest throughput benchmark (COPY text/CSV/binary and multi-row INSERT) against a loopback server. Run: `python3 scripts/ingest_throughput_bench.py ...` (see header).
 - `insert_path_bench.py` — Row-by-row ingest benchmark comparing five client shapes. Run: `python3 scripts/insert_path_bench.py ...` (see header).
 - `keyed_insert_bench.py` — Keyed vs unkeyed single-row INSERT/upsert cost as tables grow. Run: `python3 scripts/keyed_insert_bench.py ...` (see header).
-- `load_csv.py` — Loads a CSV (optionally `.gz`) into a running server with psycopg3 only, no silent value changes. Run: `python3 scripts/load_csv.py trades.csv --dsn ...` (see <https://esuyo.com/tsdb/docs/write/copy/>).
+- `load_csv.py` — Loads a CSV (optionally `.gz`) into a running server with psycopg3 only, no silent value changes. Run: `python3 scripts/load_csv.py trades.csv --dsn ...` (see <https://tsdb.esuyo.com/docs/write/copy/>).
 - `perf_hunt.py` — Analytics query hunt over a large trades/quotes dataset; records cold/warm timings as JSONL. Run: `python3 scripts/perf_hunt.py --port <port> --repeat 5`.
 - `perf_hunt_report.py` — Renders a before/after markdown table from two `perf_hunt.py` JSONL files. Run: `python3 scripts/perf_hunt_report.py before.jsonl after.jsonl > table.md`.
 - `ph_gates.sh` — Build/check gate wrapper for the perf-hunt tree on the bench host. Run: `bash scripts/ph_gates.sh`.

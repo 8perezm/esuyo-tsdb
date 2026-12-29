@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '../dist');
-const origin = 'https://esuyo.com', base = '/tsdb';
+const origin = 'https://tsdb.esuyo.com';
 const files = fs.readdirSync(root, { recursive: true }).map(String).filter((f) => f.endsWith('.html'));
 const problems = [];
 const text = (s) => s.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(n)).replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -13,7 +13,7 @@ const sitemap = new Set([...fs.readFileSync(path.join(root, 'sitemap-0.xml'), 'u
 const pages = new Map();
 for (const file of files) {
   const html = fs.readFileSync(path.join(root, file), 'utf8');
-  const address = `${base}/${file.split(path.sep).join('/').replace(/index\.html$/, '')}`;
+  const address = `/${file.split(path.sep).join('/').replace(/index\.html$/, '')}`;
   pages.set(address, { html, ids: new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => text(m[1]))) });
 }
 

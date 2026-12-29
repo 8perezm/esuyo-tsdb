@@ -1,7 +1,7 @@
 //! Keyed tables: PRIMARY KEY persistence, canonical key encoding,
 //! existing/proposed row scans, and expression transforms shared by
 //! plain keyed INSERTs, `INSERT … ON CONFLICT`, `UPDATE … FROM`, and
-//! `DELETE … USING` (see <https://esuyo.com/tsdb/docs/model/keys-and-constraints/>, "Keyed tables").
+//! `DELETE … USING` (see <https://tsdb.esuyo.com/docs/model/keys-and-constraints/>, "Keyed tables").
 //!
 //! Persistence mirrors the `CLUSTER BY` config file: the stable
 //! column ids of the PRIMARY KEY (one decimal id per line) live in

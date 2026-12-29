@@ -469,7 +469,7 @@ async fn simple_multi_statement_over_limit_batch_still_succeeds() {
 async fn simple_multi_statement_ddl_boundary_is_documented() {
     // Statements the explicit transaction cannot hold are segment
     // boundaries in an implicit block (documented deviation in
-    // <https://esuyo.com/tsdb/docs/write/transactions/>): the preceding segment commits and the DDL
+    // <https://tsdb.esuyo.com/docs/write/transactions/>): the preceding segment commits and the DDL
     // runs in autocommit, so a later failure does not roll it back.
     // This test pins that documented behaviour; changing it means
     // updating PROTOCOL.md in the same change.

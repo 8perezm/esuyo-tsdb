@@ -72,7 +72,7 @@ impl AckMode {
 /// (Phases 5a/5b leader/replica over the ordered WAL log) or Raft
 /// (Phase 6, Openraft consensus). The modes are never mixed on one
 /// data dir: startup refuses a dir persisted in the other mode with
-/// data in it (see <https://esuyo.com/tsdb/docs/run/automatic-failover/>).
+/// data in it (see <https://tsdb.esuyo.com/docs/run/automatic-failover/>).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReplMode {
     #[default]
