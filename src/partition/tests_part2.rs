@@ -3836,3 +3836,203 @@ fn journal_rollforward_segment_kept_tail_text_exact_568() {
     );
     eprintln!("journal_rollforward_segment_kept_tail_text_exact_568: N=5 rows exact");
 }
+
+/// mg78 regression: a rewound raft follower re-applies a start-0
+/// COPY commit over the generation that same tx already flipped,
+/// after later INSERTs appended a tail row. The in-generation
+/// `.copy-published-<txid>` marker is the redo authority: the
+/// reapply must finish in place (no second generation, tail
+/// intact) so all nodes end with identical file sets. Pre-fix
+/// the marker check required exact `row_count` completeness, so
+/// the 4-row live generation fell through to a re-flip.
+#[test]
+fn atomicpub_marker_reapply_with_tail_no_second_generation() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("t");
+    fs::create_dir_all(&root).expect("root");
+    let mut blob: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u64> = vec![0];
+    for v in ["a", "b", "c"] {
+        crate::types::text_var_encode(Some(v), &mut blob);
+        offsets.push(blob.len() as u64);
+    }
+    fs::write(
+        root.join(".seg-1--ts"),
+        [1i64, 2, 3].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg ts");
+    fs::write(
+        root.join(".seg-1--txt"),
+        offsets.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg offsets");
+    fs::write(root.join(".seg-1--txt~var"), &blob).expect("seg blob");
+    let mut noop = || Ok(());
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop).expect("seed publish");
+    let storage = resolve_storage_dir(&root);
+    assert!(
+        storage.join(".copy-published-1").is_file(),
+        "seed publish flipped a marked generation"
+    );
+
+    // Post-publish INSERT tail: append row 4 straight into the
+    // live generation files, as an INSERT writer would.
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(storage.join("ts"))
+            .expect("open ts");
+        f.write_all(&4i64.to_le_bytes()).expect("append ts");
+        let mut tail: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("d"), &mut tail);
+        let mut bf = fs::OpenOptions::new()
+            .append(true)
+            .open(storage.join("txt~var"))
+            .expect("open blob");
+        bf.write_all(&tail).expect("append blob");
+        let new_end = blob.len() as u64 + tail.len() as u64;
+        let mut of = fs::OpenOptions::new()
+            .append(true)
+            .open(storage.join("txt"))
+            .expect("open offsets");
+        of.write_all(&new_end.to_le_bytes()).expect("append offset");
+    }
+
+    // Reapply the same commit (rewound follower): marker must
+    // short-circuit — no gen-000002, no error, tail intact.
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop)
+        .expect("marker reapply with tail");
+    let storage2 = resolve_storage_dir(&root);
+    assert_eq!(storage2, storage, "reapply must not flip a new generation");
+    assert!(
+        !root.join("gen-000002").exists(),
+        "no second generation minted by the reapply"
+    );
+    assert!(
+        live_generation_has_copy_marker(&storage2, 1),
+        "marker still the redo authority"
+    );
+    let ts_raw = fs::read(storage2.join("ts")).expect("ts after reapply");
+    let ts: Vec<i64> = ts_raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
+        .collect();
+    assert_eq!(ts, vec![1, 2, 3, 4], "published window + INSERT tail intact");
+    eprintln!("atomicpub_marker_reapply_with_tail_no_second_generation: N=4 rows exact, 1 generation");
+}
+
+/// mg78 follow-through: startup heal truncates a rewound node's
+/// live generation to the log-proven 0 rows (applied position
+/// reset), then raft replays the COPY. The re-flip must reuse the
+/// emptied husk's generation name — minting `gen-000002` would
+/// leave file sets diverged from peers that never rewound
+/// (CURRENT and every column path differ).
+#[test]
+fn atomicpub_heal_emptied_husk_reflip_reuses_generation() {
+    let schema = atomicpub_test_schema();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("t");
+    fs::create_dir_all(&root).expect("root");
+    write_atomicpub_seg(&root, 1, &[1, 2, 3], &["a", "b", "c"]);
+    let mut noop = || Ok(());
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop).expect("seed publish");
+    let storage = resolve_storage_dir(&root);
+    let gen_name = storage
+        .file_name()
+        .expect("generation dir")
+        .to_string_lossy()
+        .into_owned();
+    assert!(gen_name.starts_with("gen-"), "seed flipped into {gen_name}");
+
+    // Startup heal after a rewound applied position: every live
+    // column file in the generation is cut to 0 rows (marker and
+    // directory remain).
+    for f in ["ts", "txt", "txt~var"] {
+        let p = storage.join(f);
+        if p.exists() {
+            fs::write(&p, b"").expect("heal truncate");
+        }
+    }
+    // Raft replays the chunk records (segments re-land), then the
+    // commit re-merges at start 0.
+    write_atomicpub_seg(&root, 1, &[1, 2, 3], &["a", "b", "c"]);
+    merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop)
+        .expect("reflip after heal");
+
+    let storage2 = resolve_storage_dir(&root);
+    assert_eq!(
+        storage2, storage,
+        "re-flip must reuse the husk generation name {gen_name} (mg78 file-set equality)"
+    );
+    assert!(
+        !root.join("gen-000002").exists(),
+        "no gen-000002 minted over the husk"
+    );
+    let ts_raw = fs::read(storage2.join("ts")).expect("ts after reflip");
+    let ts: Vec<i64> = ts_raw
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| i64::from_le_bytes(*c))
+        .collect();
+    assert_eq!(ts, vec![1, 2, 3], "published rows restored by the re-flip");
+    eprintln!("atomicpub_heal_emptied_husk_reflip_reuses_generation: N=3 rows, generation reused");
+}
+
+fn atomicpub_test_schema() -> Vec<ColumnDef> {
+    vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ]
+}
+
+fn write_atomicpub_seg(root: &Path, txid: u64, ts: &[i64], vals: &[&str]) {
+    fs::write(
+        root.join(format!(".seg-{txid}--ts")),
+        ts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg ts");
+    let mut blob: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u64> = vec![0];
+    for v in vals {
+        crate::types::text_var_encode(Some(v), &mut blob);
+        offsets.push(blob.len() as u64);
+    }
+    fs::write(
+        root.join(format!(".seg-{txid}--txt")),
+        offsets.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<u8>>(),
+    )
+    .expect("seg offsets");
+    fs::write(root.join(format!(".seg-{txid}--txt~var")), blob).expect("seg blob");
+}

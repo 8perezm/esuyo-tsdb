@@ -282,6 +282,7 @@ pub(crate) use self::recover::recover_updated_pointers;
 pub use self::recover::verify_data_dir;
 pub use self::recover::RecoveryReport;
 pub(crate) use self::segment::flip_new_partition;
+pub(crate) use self::segment::live_generation_has_copy_marker;
 pub(crate) use self::segment::merge_segment_into_live;
 pub(crate) use self::segment::prepare_new_partition_publish;
 pub(crate) use self::segment::publish_new_partition;

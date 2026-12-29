@@ -117,21 +117,34 @@ impl crate::Engine {
                     // Never a bare guard loosening:
                     // unverified surplus is not blessed.
                     let storage = partition::resolve_storage_dir(part_root);
+                    // #556/mg78: a live generation carrying this
+                    // tx's publish marker was flipped by this very
+                    // commit (rewound raft reapply over its own
+                    // published generation + later INSERT tail).
+                    // The marker is the redo authority — never
+                    // truncate it to `start` and re-flip a second
+                    // generation (file sets would diverge between
+                    // nodes). Later records replay after this one
+                    // and re-apply their own windows over the tail.
+                    let marker_published =
+                        partition::live_generation_has_copy_marker(&storage, txid);
                     let window_matches = visible >= end
-                        && (partition::segment_window_matches(
-                            part_root,
-                            &storage,
-                            handle.schema(),
-                            txid,
-                            start,
-                            row_count,
-                        ) || partition::segment_rows_present(
-                            part_root,
-                            &storage,
-                            handle.schema(),
-                            txid,
-                            row_count,
-                        ));
+                        && (marker_published
+                            || partition::segment_window_matches(
+                                part_root,
+                                &storage,
+                                handle.schema(),
+                                txid,
+                                start,
+                                row_count,
+                            )
+                            || partition::segment_rows_present(
+                                part_root,
+                                &storage,
+                                handle.schema(),
+                                txid,
+                                row_count,
+                            ));
                     if window_matches {
                         crate::log_line!(
                             "[bootcut] TxCommit Segment tx {txid} partition {}: \

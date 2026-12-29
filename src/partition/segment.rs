@@ -315,7 +315,12 @@ pub(crate) fn flip_new_partition(
                 "cannot publish a new partition generation over a compressed generation".into(),
             ));
         }
-        let generation = next_generation_name(partition_root);
+        // Reuse an emptied husk generation's name (startup heal
+        // truncated it to the log-proven count before this redo):
+        // minting max+1 would diverge file sets between a rewound
+        // node and its peers (mg78, #556).
+        let generation = reusable_empty_generation(partition_root, schema)
+            .unwrap_or_else(|| next_generation_name(partition_root));
         let target = partition_root.join(&generation);
         if target.exists() {
             let _ = fs::remove_dir_all(&target);
@@ -896,6 +901,46 @@ fn copy_published_marker_name(txid: u64) -> String {
     format!(".copy-published-{txid}")
 }
 
+/// Whether the live generation in `storage` carries `txid`'s
+/// publish marker: this tx's flip already published exactly this
+/// generation (mg78 raft reapply: a rewound follower re-applies a
+/// COPY commit over a generation the same tx flipped, plus later
+/// INSERT tail rows — the marker, not column lengths, is the redo
+/// authority, so the surplus path must not truncate it away and
+/// re-flip a second generation).
+pub(crate) fn live_generation_has_copy_marker(storage: &Path, txid: u64) -> bool {
+    storage.join(copy_published_marker_name(txid)).is_file()
+}
+
+/// Whether generation dir `dir` holds at least `row_count` rows per
+/// column (complete-or-longer: post-publish INSERT appends grow the
+/// files past the published row count without invalidating the
+/// published window).
+fn generation_contains_rows(dir: &Path, schema: &[ColumnDef], row_count: u64) -> bool {
+    for def in schema {
+        let want = column_segment_len(def, row_count);
+        match fs::metadata(dir.join(&def.name)) {
+            Ok(m) if m.len() >= want => {}
+            _ => return false,
+        }
+        if def.is_var_blob_storage() {
+            let offsets_path = dir.join(&def.name);
+            let blob_path = PathBuf::from(crate::types::var_blob_file_name(
+                &offsets_path.to_string_lossy(),
+            ));
+            let blob_len = fs::metadata(&blob_path)
+                .map(|m| m.len())
+                .unwrap_or(u64::MAX);
+            if !var_blob_len_at(&offsets_path, &blob_path, row_count)
+                .is_ok_and(|off| off <= blob_len)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Whether every column file of generation dir `dir` holds exactly
 /// `row_count` rows (variable blobs agree with their offsets).
 fn generation_is_complete(dir: &Path, schema: &[ColumnDef], row_count: u64) -> bool {
@@ -1056,11 +1101,34 @@ fn build_copy_staging(
     Ok(staging)
 }
 
-/// Rename a complete staging generation to the next `gen-N` and flip
+/// The live generation's name when it is an emptied husk (startup
+/// heal truncated its files to the log-proven row count — e.g. a
+/// rewound raft follower whose applied position reset to 0):
+/// re-flipping into the SAME name keeps every node's file set
+/// identical, while minting `max+1` would leave this node on
+/// `gen-N+1` with an empty `gen-N` husk behind (mg78).
+fn reusable_empty_generation(partition_root: &Path, schema: &[ColumnDef]) -> Option<String> {
+    let live = resolve_storage_dir(partition_root);
+    let name = live.file_name()?.to_str()?.to_string();
+    let digits = name.strip_prefix("gen-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if live_generation_is_empty(&live, schema) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// Rename a complete staging generation to the next `gen-N` (or
+/// back into the CURRENT generation's name when that generation
+/// is an emptied husk — see `reusable_empty_generation`) and flip
 /// `CURRENT` (the single atomic publish step, #556).
-fn flip_copy_staging(partition_root: &Path, txid: u64) -> Result<String> {
+fn flip_copy_staging(partition_root: &Path, txid: u64, schema: &[ColumnDef]) -> Result<String> {
     let staging = partition_root.join(copy_tmp_dir_name(txid));
-    let generation = next_generation_name(partition_root);
+    let generation = reusable_empty_generation(partition_root, schema)
+        .unwrap_or_else(|| next_generation_name(partition_root));
     let target = partition_root.join(&generation);
     if target.exists() {
         fs::remove_dir_all(&target)?;
@@ -1248,8 +1316,14 @@ pub(crate) fn merge_segment_into_live(
         let marker = copy_published_marker_name(txid);
         let segs_complete = segments_are_complete(partition_root, txid, schema, row_count);
         // Already published by an earlier attempt (crash after the
-        // flip): marker in the live generation + complete columns.
-        if storage.join(&marker).is_file() && generation_is_complete(&storage, schema, row_count) {
+        // flip, or a rewound raft follower re-applying this commit
+        // over its own published generation): marker in the live
+        // generation. Columns may hold MORE than `row_count` rows
+        // (post-publish INSERT tail) — contains, not exact-complete,
+        // is the check; re-flipping would mint a second generation
+        // and diverge file sets between nodes (mg78).
+        if storage.join(&marker).is_file() && generation_contains_rows(&storage, schema, row_count)
+        {
             let sorted = live_ts_sorted(&storage, schema, row_count).or(final_sorted);
             return finish_flip_publish(partition_root, &storage, schema, txid, sorted, sync_live);
         }
@@ -1259,7 +1333,7 @@ pub(crate) fn merge_segment_into_live(
             if staging.join(&marker).is_file()
                 && generation_is_complete(&staging, schema, row_count)
             {
-                flip_copy_staging(partition_root, txid)?;
+                flip_copy_staging(partition_root, txid, schema)?;
                 on_renamed()?;
                 let new_storage = resolve_storage_dir(partition_root);
                 return finish_flip_publish(
@@ -1301,7 +1375,7 @@ pub(crate) fn merge_segment_into_live(
             // move to the caller's fanned wave (#382 remainder (b)),
             // segments retained; finish_flip_publish keeps parity.
             build_copy_staging(partition_root, txid, schema, row_count)?;
-            flip_copy_staging(partition_root, txid)?;
+            flip_copy_staging(partition_root, txid, schema)?;
             on_renamed()?;
             let new_storage = resolve_storage_dir(partition_root);
             return finish_flip_publish(
