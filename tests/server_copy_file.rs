@@ -38,7 +38,24 @@ async fn rig_with_data(copy_dir: Option<PathBuf>, max_bytes: u64, in_memory: boo
     let engine = if in_memory {
         Arc::new(Engine::in_memory())
     } else {
-        Arc::new(Engine::open(data.path()).expect("open disk engine"))
+        // Attach replication/WAL state (leader) so online BACKUP TO
+        // works on this rig (#620 positive controls); a plain
+        // Engine::open engine refuses online backup with E42804.
+        use esuyo_tsdb::repl::state::Role;
+        use esuyo_tsdb::{EngineOptions, ReplConfig, ReplState};
+        let rcfg = ReplConfig {
+            node_id: "copyfile-rig".to_string(),
+            initial_role: Some(Role::Leader),
+            ack_mode: esuyo_tsdb::AckMode::Local,
+            ..Default::default()
+        };
+        let rstate = ReplState::new(data.path().to_path_buf(), rcfg).expect("repl state");
+        let _ = rstate.set_role(Role::Leader);
+        let opts = EngineOptions {
+            replication: Some(Arc::clone(&rstate)),
+            ..EngineOptions::default()
+        };
+        Arc::new(Engine::open_with_options(data.path(), opts).expect("open disk engine"))
     };
     engine
         .execute(
@@ -1258,6 +1275,61 @@ async fn nonsuperuser_view_copy_to_file_and_backup_to_path_are_refused() {
         .expect_err("BACKUP TO for analyst must be refused");
     assert_eq!(db_code(&err), "42501", "{}", db_msg(&err));
     assert!(!dest.exists(), "BACKUP created its destination");
+
+    // #620: the BACKUP authority is the executing session's current
+    // role, not the startup login name. A bootstrap-login session
+    // rebased to analyst (the esuyo-gateway FLOOR shape) or SET ROLE
+    // analyst must be refused exactly like a direct analyst login,
+    // while a non-bootstrap SUPERUSER role (`boss`, set up by
+    // setup_copy_roles) is allowed — identity, not the name `esuyo`.
+    let floor_dest = backup_dir.path().join("floor-dest");
+    let floor = connect(r.addr).await;
+    floor
+        .simple_query("SET SESSION AUTHORIZATION FLOOR analyst")
+        .await
+        .expect("FLOOR rebase to analyst");
+    let who = query(&floor, "SELECT current_user")
+        .await
+        .expect("identity");
+    assert_eq!(who[0][0].as_deref(), Some("analyst"), "{who:?}");
+    let err = floor
+        .simple_query(&format!("BACKUP TO {}", lit(&floor_dest)))
+        .await
+        .expect_err("FLOOR'd analyst BACKUP must be refused");
+    assert_eq!(db_code(&err), "42501", "{}", db_msg(&err));
+    assert!(!floor_dest.exists(), "FLOOR BACKUP created its destination");
+    drop(floor);
+
+    let role_dest = backup_dir.path().join("role-dest");
+    let role_boot = connect(r.addr).await;
+    role_boot
+        .simple_query("SET ROLE analyst")
+        .await
+        .expect("set role analyst");
+    let err = role_boot
+        .simple_query(&format!("BACKUP TO {}", lit(&role_dest)))
+        .await
+        .expect_err("SET ROLE analyst BACKUP must be refused");
+    assert_eq!(db_code(&err), "42501", "{}", db_msg(&err));
+    assert!(
+        !role_dest.exists(),
+        "SET ROLE BACKUP created its destination"
+    );
+    role_boot
+        .simple_query("RESET ROLE")
+        .await
+        .expect("reset role");
+    drop(role_boot);
+
+    let boss_dest = backup_dir.path().join("boss-dest");
+    let boss = connect_as(r.addr, "boss").await;
+    boss.simple_query(&format!("BACKUP TO {}", lit(&boss_dest)))
+        .await
+        .expect("SUPERUSER role BACKUP must succeed");
+    assert!(
+        boss_dest.join(".esuyo-backup-manifest").exists(),
+        "boss BACKUP manifest missing"
+    );
 
     // Positive control: superuser COPY over the view works.
     let boot = connect(r.addr).await;

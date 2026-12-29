@@ -816,6 +816,18 @@ impl Engine {
                 rate_limit_mb_s: backup.rate_limit_mb_s,
                 allow_corrupt: backup.allow_corrupt,
             };
+            // #620: BACKUP writes a full database copy to a
+            // client-chosen server path, so it takes the same
+            // authority rule as server-side COPY files, on top of
+            // the plan privilege check every sibling branch above
+            // already runs. The server-path check keys on the
+            // executing session's live identity (current role after
+            // SET ROLE / SET SESSION AUTHORIZATION FLOOR), so a
+            // gateway client forwarded over the bootstrap backend
+            // login cannot borrow that login's superuser status.
+            self.check_plan_privileges(&plan)?;
+            let sid = sequences::current_session_id();
+            self.check_server_path_privilege(sid, "run BACKUP")?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }
