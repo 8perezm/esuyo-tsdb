@@ -1275,6 +1275,28 @@ pub(super) fn default_row_bytes(
     })
 }
 
+/// Blob record bytes of one variable-numeric default value: the
+/// payload a REPAIR var-pair fill repeats per row (empty for a
+/// NULL default — NULL rows are zero-length spans). Var-tier
+/// values are `to_var_blob` records, NOT fixed-tier coeffs, and
+/// var columns have no materialisable fixed width.
+pub(super) fn var_default_record(
+    def: &ColumnDef,
+    default: &Option<ColumnDefault>,
+) -> Result<Vec<u8>> {
+    match default {
+        None => Ok(Vec::new()),
+        Some(ColumnDefault::Numeric(d)) => {
+            Ok(decimal_for_var_target(def, d.clone())?.to_var_blob())
+        }
+        Some(other) => Err(type_err(format!(
+            "default for variable column {:?} has type {}, expected NUMERIC",
+            def.name,
+            other.ty().as_str()
+        ))),
+    }
+}
+
 pub(super) fn write_repeated(file: &mut File, row: &[u8], count: usize) -> Result<()> {
     if count == 0 || row.is_empty() {
         return Ok(());

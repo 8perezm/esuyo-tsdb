@@ -2355,3 +2355,529 @@ fn fault_twin_dotted_undotted_577() {
         }
     }
 }
+
+/// Sealed replicated generation with a strict `.manifest` (produced by
+/// startup WAL replay certification, as in production). Returns the
+/// live engine plus the manifest path and its bytes.
+fn sealed_setup_583(
+    root: &std::path::Path,
+    col: &str,
+    node: &str,
+) -> (
+    std::sync::Arc<Engine>,
+    std::sync::Arc<esuyo_tsdb::ReplState>,
+    std::path::PathBuf,
+    Vec<u8>,
+) {
+    use esuyo_tsdb::repl::state::Role;
+    let (engine, state) = repl_engine_r6(root, Role::Leader, node);
+    exec_ok_r6(
+        &engine,
+        &format!(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{col}\" LONG DEFAULT 9, \
+             v LONG DEFAULT 7) CLUSTER BY (sym)"
+        ),
+    );
+    exec_ok_r6(
+        &engine,
+        "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42, 100), \
+         ('2026-12-11 10:00:01', 'S1', 43, 200)",
+    );
+    exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+    drop(engine);
+    drop(state);
+    let (engine, state) = repl_engine_r6(root, Role::Leader, node);
+    let mut manifest = None;
+    for _ in 0..50 {
+        if let Some(p) = find_file(root, ".manifest") {
+            if std::fs::read_to_string(&p)
+                .map(|t| t.contains("gen-000001"))
+                .unwrap_or(false)
+            {
+                manifest = Some(p);
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let manifest = manifest.expect("strict manifest on gen-000001 must be produced");
+    let old_manifest = std::fs::read(&manifest).expect("read manifest");
+    let reports = esuyo_tsdb::verify_data_dir(root).expect("verify setup");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "sealed setup must start clean: {reports:?}"
+    );
+    (engine, state, manifest, old_manifest)
+}
+
+fn rows_583(engine: &Engine, col: &str) -> Vec<Vec<Option<String>>> {
+    text_rows(engine, &format!("SELECT \"{col}\", v FROM t ORDER BY ts"))
+}
+
+fn expected_rows_583() -> Vec<Vec<Option<String>>> {
+    vec![
+        vec![Some("42".to_string()), Some("7".to_string())],
+        vec![Some("43".to_string()), Some("7".to_string())],
+    ]
+}
+
+/// #583: every crash point of REPAIR's publish sequence (fill tmps →
+/// `.checksums` splice → fill renames → manifest retirement → schema
+/// rewrite) must be recoverable by a REPAIR retry, without weakening
+/// the #575 refusal of damaged sealed bytes. Intermediate states are
+/// reconstructed exactly (bytes snapshotted from a completed REPAIR,
+/// restored subset-wise after dropping the engine); the engine is
+/// reopened after every external mutation.
+#[test]
+fn repair_crash_states_recover_583() {
+    use esuyo_tsdb::repl::state::Role;
+
+    // ---- Crash after renames, before manifest retirement (#583 core),
+    //      dotted + undotted twins; the retry must heal by retiring the
+    //      stale manifest, then reopen clean with exact rows.
+    for (col, _stem, node) in [
+        ("sym.gidx", "sym%2Egidx", "r7b-dotted"),
+        ("sym_gidx", "sym_gidx", "r7b-undotted"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, col, node);
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        std::fs::remove_file(&v_path).expect("delete v");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        let repaired_v = std::fs::read(&v_path).expect("read repaired v");
+        drop(engine);
+        drop(state);
+        // Consume the WAL replay of the repair record (the next open
+        // replays it and checkpoint-certifies a fresh manifest);
+        // only opens after that see the reconstructed stale manifest.
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        drop(engine);
+        drop(state);
+        // Reconstruct crash-B: fills + spliced sidecar in place, stale
+        // strict manifest restored.
+        std::fs::write(&v_path, &repaired_v).expect("restore filled v");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+        // The durable intent marker a real crash in this window
+        // leaves behind (written before the splice, removed last).
+        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=1\n",
+        )
+        .expect("restore intent marker");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        let mid = esuyo_tsdb::verify_data_dir(&root).expect("verify wedged");
+        assert!(
+            mid.iter().any(|(_, r)| !r.is_clean()),
+            "{col}: NEGATIVE CONTROL stale manifest must be flagged: {mid:?}"
+        );
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        assert!(
+            !manifest.exists(),
+            "{col}: retry must retire the stale strict manifest (#583)"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify healed");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "{col}: healed tree must verify clean: {after:?}"
+        );
+        assert_eq!(rows_583(&engine, col), expected_rows_583(), "{col} rows");
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Crash after the splice, before the renames: boot must not
+    //      truncate healthy columns, and the retry completes the fills.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7a");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        std::fs::remove_file(&v_path).expect("delete v");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7a");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        drop(engine);
+        drop(state);
+        std::fs::remove_file(&v_path).expect("unfill v (crash A)");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore manifest");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7a");
+        assert_eq!(
+            std::fs::metadata(&gidx_path).expect("gidx meta").len(),
+            16,
+            "boot over crash-A state must not truncate healthy columns"
+        );
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify crash A healed");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "crash-A retry must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7a");
+        assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Partial renames (multi-fill crash): first fill in place,
+    //      second still missing, manifest live, sidecar spliced.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7p");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        std::fs::remove_file(&v_path).expect("delete v");
+        std::fs::remove_file(&gidx_path).expect("delete gidx");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7p");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        let filled_gidx = std::fs::read(&gidx_path).expect("read filled gidx");
+        drop(engine);
+        drop(state);
+        std::fs::write(&gidx_path, &filled_gidx).expect("restore first fill only");
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=2\n",
+        )
+        .expect("restore intent marker");
+        std::fs::remove_file(&v_path).expect("second fill still missing");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore manifest");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7p");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify partial healed");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "partial-rename retry must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7p");
+        // gidx was itself REPAIR-filled (default 9), so it serves the
+        // default; v filled on the retry (default 7).
+        assert_eq!(
+            rows_583(&engine, "sym.gidx"),
+            vec![
+                vec![Some("9".to_string()), Some("7".to_string())],
+                vec![Some("9".to_string()), Some("7".to_string())],
+            ]
+        );
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Heal must refuse damaged data (#575 preserved in the heal
+    //      path): crash-B state + a flipped sealed byte. REPAIR
+    //      refuses naming the file, manifest stays; restoring the
+    //      byte lets the heal proceed.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7h");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        let gidx_orig = std::fs::read(&gidx_path).expect("read gidx");
+        std::fs::remove_file(&v_path).expect("delete v");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let spliced = std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar"))
+            .expect("read spliced");
+        let repaired_v = std::fs::read(&v_path).expect("read repaired v");
+        drop(engine);
+        drop(state);
+        // Consume the WAL replay of the repair record (see crash-B).
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        drop(engine);
+        drop(state);
+        std::fs::write(&v_path, &repaired_v).expect("restore filled v");
+        std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+            .expect("restore spliced checksums");
+        std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=1\n",
+        )
+        .expect("restore intent marker");
+        let mut bad = gidx_orig.clone();
+        bad[0] ^= 0x5A;
+        std::fs::write(&gidx_path, &bad).expect("flip sealed byte");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        let err = engine
+            .execute("ALTER TABLE t REPAIR PARTITIONS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sym%2Egidx"),
+            "heal must refuse naming the damaged file: {err}"
+        );
+        assert!(
+            manifest.exists(),
+            "refused heal must leave the strict manifest in place"
+        );
+        drop(engine);
+        drop(state);
+        std::fs::write(&gidx_path, &gidx_orig).expect("restore byte");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        // Recovery after restore may come from the heal retiring the
+        // stale manifest or from replay re-certifying a fresh one;
+        // either way the tree ends clean with exact rows (the
+        // marker-licensed retirement itself is asserted in the
+        // crash-B twin and the no-marker test).
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify heal-refusal");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "restored tree must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7h");
+        assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- Staging leftovers (crash during tmp staging): garbage fill
+    //      tmps and a torn sidecar staging file must not block retry.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, _manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r7t");
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        let v_path = gen_dir.join("v");
+        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+        std::fs::remove_file(&v_path).expect("delete v");
+        std::fs::write(gen_dir.join(".repair-v.tmp"), b"garbage-partial")
+            .expect("plant torn fill tmp");
+        std::fs::write(gen_dir.join(".checksums-stale.tmp"), b"torn-staging")
+            .expect("plant torn sidecar staging");
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7t");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify tmp-leftover");
+        assert!(
+            after.iter().all(|(_, r)| r.is_clean()),
+            "retry over staging leftovers must heal clean: {after:?}"
+        );
+        drop(engine);
+        drop(state);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7t");
+        assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+        drop(engine);
+        drop(state);
+    }
+
+    // ---- No-op guard: REPAIR on an intact strict-manifest tree must
+    //      leave the (agreeing) manifest in place.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r7n");
+        exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+        assert!(
+            manifest.exists(),
+            "no-op REPAIR must not retire an agreeing strict manifest"
+        );
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify no-op");
+        assert!(after.iter().all(|(_, r)| r.is_clean()), "no-op stays clean");
+        drop(engine);
+        drop(state);
+    }
+}
+
+/// #583 (advisor item 7): a diverged strict manifest WITHOUT the
+/// durable intent marker must NOT be retired on retry — divergence
+/// alone is not evidence of an interrupted REPAIR. Writing the
+/// marker (as a crashed REPAIR would have) licenses the heal.
+#[test]
+fn repair_crash_b_without_intent_marker_583() {
+    use esuyo_tsdb::repl::state::Role;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let (engine, state, manifest, old_manifest) = sealed_setup_583(&root, "sym.gidx", "r7m");
+    let gen_dir = find_file(&root, ".checksums")
+        .expect("checksums")
+        .parent()
+        .expect("gen dir")
+        .to_path_buf();
+    let v_path = gen_dir.join("v");
+    std::fs::remove_file(&v_path).expect("delete v");
+    drop(engine);
+    drop(state);
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    let spliced =
+        std::fs::read(find_file(&root, ".checksums").expect("spliced sidecar")).expect("read");
+    let repaired_v = std::fs::read(&v_path).expect("read repaired v");
+    drop(engine);
+    drop(state);
+    // Consume the WAL replay of the repair record (see the crash-B
+    // twin in `repair_crash_states_recover_583`).
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    drop(engine);
+    drop(state);
+    // Crash-B state WITHOUT the marker.
+    std::fs::write(&v_path, &repaired_v).expect("restore filled v");
+    std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
+        .expect("restore spliced checksums");
+    std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    assert!(
+        manifest.exists(),
+        "without the intent marker the diverged manifest must stay"
+    );
+    let mid = esuyo_tsdb::verify_data_dir(&root).expect("verify still wedged");
+    assert!(
+        mid.iter().any(|(_, r)| !r.is_clean()),
+        "tree must still flag the stale manifest: {mid:?}"
+    );
+    // Marker present (the crashed REPAIR's durable intent): heal on
+    // the SAME engine — reopening would replay the repair record
+    // and checkpoint-certify a fresh agreeing manifest over the
+    // stale one, masking the heal this case isolates.
+    let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
+    std::fs::write(
+        gen_dir.join(".repair-intent"),
+        b"repair-intent v1 fills=1\n",
+    )
+    .expect("write intent marker");
+    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
+    assert!(
+        !manifest.exists(),
+        "marker-licensed heal must retire manifest"
+    );
+    let after = esuyo_tsdb::verify_data_dir(&root).expect("verify marker heal");
+    assert!(
+        after.iter().all(|(_, r)| r.is_clean()),
+        "healed tree must verify clean: {after:?}"
+    );
+    // Reopen: the live handle still carries the partition skipped at
+    // open (before the heal); a fresh open reads the healed tree.
+    drop(engine);
+    drop(state);
+    let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
+    assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
+    drop(engine);
+    drop(state);
+}
+
+/// #583 (advisor SUSPECTED, confirmed): filling a lost variable
+/// pair must write coeff bytes into the blob and `rows + 1`
+/// cumulative offsets — the old fill repeated coeff bytes as
+/// pseudo-offsets, one row short, serving garbage.
+#[test]
+fn repair_fills_var_blob_pair_583() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"n.d\" NUMERIC DEFAULT 1.5, \
+             v LONG DEFAULT 7) CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 12.34, 100), \
+             ('2026-12-11 10:00:01', 'S1', 56.78, 200)",
+        )
+        .expect("insert");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal");
+    let offsets_path = find_file(&root, "n%2Ed").expect("var offsets file");
+    let blob_path = find_file(&root, "n%2Ed~var").expect("var blob file");
+    assert_eq!(
+        std::fs::metadata(&blob_path).expect("blob meta").len(),
+        32,
+        "precondition: two coeff values in the blob (bare NUMERIC is F16)"
+    );
+    std::fs::remove_file(&offsets_path).expect("delete offsets");
+    std::fs::remove_file(&blob_path).expect("delete blob");
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen after external delete");
+    engine
+        .execute("ALTER TABLE t REPAIR PARTITIONS")
+        .expect("repair var pair");
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen after var repair");
+    let rows = text_rows(&engine, "SELECT \"n.d\", v FROM t ORDER BY ts");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("1.5".to_string()), Some("100".to_string())],
+            vec![Some("1.5".to_string()), Some("200".to_string())],
+        ],
+        "filled var pair must serve the default; untouched v keeps its values"
+    );
+    assert_eq!(
+        std::fs::metadata(&offsets_path)
+            .expect("offsets meta")
+            .len(),
+        24,
+        "offsets must hold rows+1 entries"
+    );
+    assert_eq!(
+        std::fs::metadata(&blob_path).expect("blob meta").len(),
+        32,
+        "blob must hold one coeff per row"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify var fill");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "var fill must verify clean: {reports:?}"
+    );
+}
