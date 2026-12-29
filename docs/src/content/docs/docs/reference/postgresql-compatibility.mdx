@@ -11,7 +11,7 @@ application or connect a tool. The server reports version `16.0`.
 
 | Feature | In esuyo tsdb |
 |---|---|
-| `psql`, psycopg, pgjdbc, Npgsql, Node.js and Go drivers | work; see [Connect](/tsdb/docs/connect/) |
+| `psql`, psycopg, pgjdbc, Npgsql, Node.js and Go drivers | work; see [Connect](/docs/connect/) |
 | Simple and extended query protocol, `$1` parameters | work |
 | `COPY` in text, CSV and binary | works |
 | Cursors, inside a transaction | work |
@@ -89,16 +89,16 @@ SELECT balance FROM accounts;
 | Integer division, NULL ordering, quoted names, row order | as in PostgreSQL |
 
 Errors carry PostgreSQL's five-character codes. See
-[Error codes](/tsdb/docs/reference/error-codes/) for the full list.
+[Error codes](/docs/reference/error-codes/) for the full list.
 
 ## Catalogs and tools
 
 The common `pg_catalog` and `information_schema` views are there, so `\d`,
 database browsers and ORMs can list your tables. See
-[Catalog views](/tsdb/docs/reference/catalog-views/).
+[Catalog views](/docs/reference/catalog-views/).
 
 ## Additions for time series
 
 `SAMPLE BY`, `LATEST ON`, `ASOF JOIN`, `LT JOIN`, `SPLICE JOIN`, `WINDOW JOIN`,
 the `SYMBOL` type and moving window functions come on top of PostgreSQL's SQL. See
-[SQL statements](/tsdb/docs/reference/sql-statements/).
+[SQL statements](/docs/reference/sql-statements/).

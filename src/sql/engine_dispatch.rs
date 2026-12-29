@@ -430,7 +430,7 @@ impl Engine {
     /// normal planner (which rejects the unknown function) instead
     /// of silently swallowing the other columns. Returns BOOLEAN:
     /// `true` when `applied_seq >= seq` was reached within the
-    /// timeout, `false` on timeout (see <https://esuyo.com/tsdb/docs/run/replication/>).
+    /// timeout, `false` on timeout (see <https://tsdb.esuyo.com/docs/run/replication/>).
     ///
     /// The wait polls `applied_seq` so a cancellation token (wire
     /// CancelRequest / statement deadline) aborts it promptly with

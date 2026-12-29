@@ -5,7 +5,7 @@ ideas, documentation, examples and code.
 
 ## Report a problem or suggest something
 
-Open a GitHub issue. For a problem, include:
+Open a [GitHub issue](https://github.com/8perezm/esuyo-tsdb/issues). For a problem, include:
 
 - what you did, as SQL or commands someone else can run
 - what you expected, and what happened, with the full error message

@@ -514,7 +514,7 @@ pub fn result_column_name() -> String {
 }
 
 /// Keep the compiler honest about the type used for JSON output: it is
-/// carried as text (VARCHAR) on the wire, see <https://esuyo.com/tsdb/docs/reference/sql-statements/>.
+/// carried as text (VARCHAR) on the wire, see <https://tsdb.esuyo.com/docs/reference/sql-statements/>.
 pub fn result_type() -> SqlType {
     SqlType::Text
 }

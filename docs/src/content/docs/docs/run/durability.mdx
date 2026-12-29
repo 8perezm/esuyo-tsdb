@@ -26,12 +26,12 @@ To have a second copy when the commit returns:
 | Setup | A successful commit is on | Survives |
 |---|---|---|
 | One server | that disk | crash and power loss |
-| [Replication](/tsdb/docs/run/replication/) with `--ack-mode local` (default) | the leader | crash and power loss. Replicas receive it shortly after |
+| [Replication](/docs/run/replication/) with `--ack-mode local` (default) | the leader | crash and power loss. Replicas receive it shortly after |
 | Replication with `--ack-mode replicas=1` | the leader and at least one replica | loss of one of them |
-| [Three-node cluster](/tsdb/docs/run/automatic-failover/) | at least two nodes | loss of one node |
+| [Three-node cluster](/docs/run/automatic-failover/) | at least two nodes | loss of one node |
 
 Keep the default `--wal-sync` on every node, and take
-[backups](/tsdb/docs/run/backup-and-restore/) as well.
+[backups](/docs/run/backup-and-restore/) as well.
 
 ## Transactions
 

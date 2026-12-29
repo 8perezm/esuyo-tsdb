@@ -174,7 +174,7 @@ WHERE action = ANY(ARRAY['buy', 'refund']);
 ## In your program
 
 Result columns are typed as `json`, `jsonb` or array, so drivers such as
-psycopg return dictionaries and lists. See [Python](/tsdb/docs/connect/python/).
+psycopg return dictionaries and lists. See [Python](/docs/connect/python/).
 
 To control the order, sort the rows in a subquery, as the examples above do. If the order matters and the table is large, sort on the
 outer query too.

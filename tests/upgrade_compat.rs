@@ -1,7 +1,7 @@
 //! Upgrade compatibility: data written by an earlier build must open
 //! unchanged with the current one, and the current build must be able to
 //! keep writing to it. The cross-build matrix is exercised against real
-//! older binaries on the Linux test node (see <https://esuyo.com/tsdb/docs/run/upgrading/>); these
+//! older binaries on the Linux test node (see <https://tsdb.esuyo.com/docs/run/upgrading/>); these
 //! small, self-contained tests guard the on-disk contract itself so a
 //! future format change cannot silently break it.
 

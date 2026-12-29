@@ -18,8 +18,8 @@ INSERT INTO quotes VALUES ('2026-12-11 09:29:00', 'ACME', 99),
 
 ## Tables
 
-See [Tables](/tsdb/docs/model/tables/) and
-[Keys and constraints](/tsdb/docs/model/keys-and-constraints/).
+See [Tables](/docs/model/tables/) and
+[Keys and constraints](/docs/model/keys-and-constraints/).
 
 ### CREATE TABLE
 
@@ -68,9 +68,9 @@ DROP TABLE cheap;
 
 ## Writing rows
 
-See [Insert](/tsdb/docs/write/insert/),
-[Update and delete](/tsdb/docs/write/update-and-delete/) and
-[COPY](/tsdb/docs/write/copy/).
+See [Insert](/docs/write/insert/),
+[Update and delete](/docs/write/update-and-delete/) and
+[COPY](/docs/write/copy/).
 
 ### INSERT
 
@@ -149,7 +149,7 @@ FROM trades GROUP BY sym HAVING count(*) > 0 ORDER BY sym LIMIT 10;
 ```
 
 `QUALIFY` filters on a window function result, and `DISTINCT ON` keeps the first
-row of each key. See [Aggregates](/tsdb/docs/query/aggregates/).
+row of each key. See [Aggregates](/docs/query/aggregates/).
 
 ```sql
 SELECT DISTINCT ON (sym) sym, price FROM trades ORDER BY sym, ts DESC;
@@ -161,7 +161,7 @@ SELECT sym, price FROM trades
 
 `ts IN 'period[;length]'` selects a time range: a year, month, day or instant,
 optionally followed by a length such as `1d` or `2h`. See
-[Time filters](/tsdb/docs/query/time-filters/).
+[Time filters](/docs/query/time-filters/).
 
 ```sql
 SELECT count(*) FROM trades WHERE ts IN '2026-12-11';
@@ -179,7 +179,7 @@ SELECT count(*) FROM trades WHERE ts IN '2026-12-11';
 Groups rows into time buckets. Units: `us`, `ms`, `s`, `m`, `h`, `d`, `w`, `M`,
 `y`. `FILL` takes `NONE`, `NULL`, `PREV`, `LINEAR` or a constant. `ALIGN TO`
 takes `CALENDAR [TIME ZONE 'zone'] [WITH OFFSET 'hh:mm']` or
-`FIRST OBSERVATION`. See [Bars](/tsdb/docs/query/bars/).
+`FIRST OBSERVATION`. See [Bars](/docs/query/bars/).
 
 ```sql
 SELECT ts, sum(qty) FROM trades
@@ -198,7 +198,7 @@ SAMPLE BY 1d FROM '2026-12-09' TO '2026-12-12' FILL(0) ORDER BY ts;
 ### LATEST ON
 
 Returns the newest row for each key. See
-[Latest values](/tsdb/docs/query/latest-values/).
+[Latest values](/docs/query/latest-values/).
 
 ```sql
 SELECT sym, ts, price FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym;
@@ -207,7 +207,7 @@ SELECT sym, ts, price FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym;
 ### Joins
 
 `[INNER] JOIN`, `LEFT`, `RIGHT`, `FULL` and `CROSS JOIN` work with `ON`, `USING`
-or `NATURAL`. See [Joins and sets](/tsdb/docs/query/joins-and-sets/).
+or `NATURAL`. See [Joins and sets](/docs/query/joins-and-sets/).
 
 | Time-series join | Matches each left row with |
 |---|---|
@@ -225,8 +225,8 @@ WINDOW JOIN quotes q ON (t.sym = q.sym)
 ORDER BY t.ts;
 ```
 
-See [As-of joins](/tsdb/docs/query/as-of-joins/) and
-[Window joins](/tsdb/docs/query/window-joins/).
+See [As-of joins](/docs/query/as-of-joins/) and
+[Window joins](/docs/query/window-joins/).
 
 ### Set operations and common table expressions
 
@@ -240,7 +240,7 @@ SELECT sum(i) FROM n;
 
 `FROM source PIVOT (aggregate FOR column IN (value [AS name], ...))` turns values
 into columns; `UNPIVOT [INCLUDE NULLS] (value FOR name IN (col, ...))` turns
-columns into rows. See [Pivot](/tsdb/docs/query/pivot/).
+columns into rows. See [Pivot](/docs/query/pivot/).
 
 ```sql
 SELECT * FROM (SELECT sym, qty FROM trades)
@@ -258,7 +258,7 @@ EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
 
 ## Views, materialized views and indexes
 
-See [Views](/tsdb/docs/model/views/) and [Indexes](/tsdb/docs/model/indexes/).
+See [Views](/docs/model/views/) and [Indexes](/docs/model/indexes/).
 
 | Statement | Meaning |
 |---|---|
@@ -300,7 +300,7 @@ DROP SEQUENCE order_no;
 
 ## Transactions and cursors
 
-See [Transactions](/tsdb/docs/write/transactions/).
+See [Transactions](/docs/write/transactions/).
 
 | Statement | Meaning |
 |---|---|
@@ -339,7 +339,7 @@ RESET statement_timeout;
 ## Notifications
 
 `LISTEN channel`, `NOTIFY channel [, 'payload']` and `UNLISTEN channel | *`. See
-[Listen and notify](/tsdb/docs/query/listen-notify/).
+[Listen and notify](/docs/query/listen-notify/).
 
 ```sql
 LISTEN alerts;
@@ -349,7 +349,7 @@ UNLISTEN *;
 
 ## Users and privileges
 
-See [Users and privileges](/tsdb/docs/run/users-and-privileges/).
+See [Users and privileges](/docs/run/users-and-privileges/).
 
 `CREATE | ALTER | DROP ROLE` (or `USER`), `GRANT`, `REVOKE`, `SET ROLE`,
 `RESET ROLE`.
@@ -397,6 +397,6 @@ SET TIER POLICY warm AFTER '30 days';
 BACKUP TO 'backup-2026-12-11';
 ```
 
-See [Clustered partitions](/tsdb/docs/model/clustered-partitions/),
-[Storage tiers](/tsdb/docs/run/storage-tiers/) and
-[Backup and restore](/tsdb/docs/run/backup-and-restore/).
+See [Clustered partitions](/docs/model/clustered-partitions/),
+[Storage tiers](/docs/run/storage-tiers/) and
+[Backup and restore](/docs/run/backup-and-restore/).
