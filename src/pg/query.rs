@@ -266,13 +266,22 @@ where
     // BACKUP TO is superuser/admin-only: this single funnel serves
     // both the simple and the extended protocol, so checking here
     // authorizes every wire path. The library path remains available
-    // to embedders who own the process.
+    // to embedders who own the process. The check keys on the
+    // executing session's live identity (current role after any
+    // SET ROLE / SET SESSION AUTHORIZATION), NOT the startup login
+    // name (#620): through esuyo-gateway the backend connection
+    // logs in as the bootstrap superuser for every client and the
+    // real client identity arrives via a later FLOOR rebase, so a
+    // startup-user comparison would pass every gateway client.
+    // The engine re-checks the same rule in its BACKUP branch.
     if sql_is_backup(sql) {
-        let client_user = client
-            .metadata()
-            .get(pgwire::api::METADATA_USER)
-            .map(String::as_str);
-        if client_user != Some(inner.config.user.as_str()) {
+        let backup_session = session_state(client, &inner.engine);
+        let sid = lock_session(&backup_session).seq_session_id;
+        if inner
+            .engine
+            .check_server_path_privilege(sid, "run BACKUP")
+            .is_err()
+        {
             return Response::Error(Box::new(err_info(
                 "42501",
                 "permission denied: BACKUP requires the admin (superuser) account".to_string(),
