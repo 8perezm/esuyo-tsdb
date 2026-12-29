@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn parse_interval_ns_clock_overflow_refused() {
+    // #528 audit: the i128 clock arithmetic must refuse too-large
+    // inputs, never panic (debug) or wrap into an accepted i64 (release).
+    assert_eq!(
+        parse_interval_ns("170141183460469231731687303715884105727 days 00:00:01"),
+        None
+    );
+    assert_eq!(
+        parse_interval_ns("170141183460469231731687303715884105727:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_interval_ns("9223372036854775807 days 9223372036854775807:00:00"),
+        None
+    );
+    // Ordinary clocks still parse.
+    assert_eq!(
+        parse_interval_ns("1 01:30:00"),
+        Some(86_400_000_000_000 + 5_400_000_000_000)
+    );
+    assert_eq!(parse_interval_ns("01:30:00"), Some(5_400_000_000_000));
+}
+
+#[test]
 fn placeholder_count_variants() {
     let e = crate::Engine::in_memory();
     e.execute("CREATE TABLE t (ts TIMESTAMP, x LONG)")

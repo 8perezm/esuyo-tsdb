@@ -714,10 +714,13 @@ impl crate::Engine {
 
         // All checks passed: write bitmaps/pointers, then publish once.
         // Flush first (all dates): buffered appends still in userspace
-        // are invisible to the path fsyncs below.
-        for plan in &plans {
-            handle.flush_disk_date(plan.0)?;
-        }
+        // are invisible to the path fsyncs below. Dates are
+        // independent — fan the flushes out (#382 remainder (a)).
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
+            plans.iter().collect::<Vec<_>>(),
+            |plan| handle.flush_disk_date(plan.0),
+        )?;
         // #382 round 11: TWO-PHASE publication. Phase A (parallel):
         // prepare every partition — F7 column sync (leader watermark
         // may skip it; followers/replay sync), the read-only #388
@@ -731,8 +734,8 @@ impl crate::Engine {
         // poisoning). Phase-B failures are rename/write_atomic IO
         // errors after staging succeeded; the retained WAL record
         // replays idempotently over them.
-        crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (_date, part_root, pointer, bitmap_bytes, _previous) = plan;
@@ -759,6 +762,8 @@ impl crate::Engine {
                 // live pointer to replay (which rebuilds the bitmap
                 // from the record), and retention stays clamped
                 // until a whole-tree sync persists the rename.
+                // #382 remainder (a): pre-stage the pointer temp
+                // here too, so phase B pays only rename + dir sync.
                 if !bitmap_bytes.is_empty() {
                     crate::partition::stage_deleted_bitmap_replicated(
                         part_root,
@@ -766,6 +771,7 @@ impl crate::Engine {
                         bitmap_bytes,
                     )?;
                 }
+                pointer.stage_temp(part_root)?;
                 Ok(())
             },
         )?;
@@ -778,8 +784,8 @@ impl crate::Engine {
             (crate::types::Date, std::sync::Arc<DeletedState>),
             Option<(std::path::PathBuf, u64)>,
         );
-        let published: Vec<Published> = crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        let published: Vec<Published> = crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (date, part_root, pointer, bitmap_bytes, previous) = plan;
@@ -789,7 +795,7 @@ impl crate::Engine {
                 if !bitmap_bytes.is_empty() {
                     crate::partition::publish_staged_deleted_bitmap(part_root, txid, bitmap_bytes)?;
                 }
-                pointer.write_atomic(part_root)?;
+                pointer.flip_staged(part_root)?;
                 let target = (
                     *date,
                     std::sync::Arc::new(DeletedState::from_validated(
@@ -1053,21 +1059,26 @@ impl crate::Engine {
 
         // F7 ordering (see apply_delete_commit): flush writers
         // (buffered appends live in userspace until flushed) before
-        // the live columns are synced.
-        for plan in &plans {
-            let date = plan.0;
-            handle.flush_disk_date(date).map_err(|e| {
-                crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
-            })?;
-        }
+        // the live columns are synced. Dates are independent —
+        // fan the flushes out (#382 remainder (a)).
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
+            plans.iter().collect::<Vec<_>>(),
+            |plan| {
+                let date = plan.0;
+                handle.flush_disk_date(date).map_err(|e| {
+                    crate::error::with_ctx(e, format!("flush_disk_date({table:?},{date})"))
+                })
+            },
+        )?;
         // #382 round 11: TWO-PHASE publication (see
         // apply_delete_commit). Phase A (parallel): prepare every
         // partition (column fsync unless watermark-covered, #388
         // verify, patch staging), flipping nothing. Phase B (only
         // after every prepare succeeded): certify + rename + flip
         // per partition under its writer guard.
-        crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (_date, part_root, pointer, patches, _previous) = plan;
@@ -1086,6 +1097,8 @@ impl crate::Engine {
                 })?;
                 // #435 round 2: stage outside the guard (see
                 // apply_delete_commit).
+                // #382 remainder (a): pre-stage the pointer temp
+                // here too, so phase B pays only rename + dir sync.
                 let bytes = encode_updated_patches(patches);
                 crate::partition::stage_updated_patch_file_replicated(part_root, txid, &bytes)
                     .map_err(|e| {
@@ -1097,6 +1110,9 @@ impl crate::Engine {
                             ),
                         )
                     })?;
+                pointer.stage_temp(part_root).map_err(|e| {
+                    crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
+                })?;
                 Ok(())
             },
         )?;
@@ -1105,8 +1121,8 @@ impl crate::Engine {
             (crate::types::Date, Arc<UpdatedState>),
             Option<(std::path::PathBuf, u64)>,
         );
-        let published: Vec<Published> = crate::partition::fan_out(
-            crate::partition::PARTITION_WIDTH,
+        let published: Vec<Published> = crate::partition::fan_out_now(
+            crate::partition::PARTITION_WIDTH * 2,
             plans.iter().collect::<Vec<_>>(),
             |plan| {
                 let (date, part_root, pointer, patches, previous) = plan;
@@ -1124,7 +1140,7 @@ impl crate::Engine {
                             ),
                         )
                     })?;
-                pointer.write_atomic(part_root).map_err(|e| {
+                pointer.flip_staged(part_root).map_err(|e| {
                     crate::error::with_ctx(e, format!("write .updated in {}", part_root.display()))
                 })?;
                 let target = (
@@ -2234,6 +2250,100 @@ impl crate::Engine {
                 }
                 // Layer 3: roll the statement back everywhere it landed.
                 self.rollback_failed_leader_record(&state, &wal, &record, &pre_rows, e)
+            }
+        }
+    }
+
+    /// Split-append half of [`Self::log_and_apply_locked`] for the
+    /// pipelined finish (#382 follow-up, UPDATE manual-WAL twin of
+    /// the chunked DELETE marker): everything
+    /// `log_and_apply_locked` does BEFORE its fsyncing append —
+    /// poison / read-only checks, pending SeqAlloc wrapping,
+    /// latched-failure refusal, append preflight — then a
+    /// no-wait WAL append under the caller's repl write lock (the
+    /// caller also holds the pipeline barrier, so no seal can be
+    /// logged between the caller's layout fence check and this
+    /// append: nothing is logged behind a pending seal, #520).
+    /// The caller drops its locks and runs
+    /// [`Self::pipeline_finish_insert`]: group-fsync wait, apply
+    /// turn in WAL order, apply under the repl write lock.
+    /// Failure semantics after a successful index match the
+    /// pipeline permanently: an indexed-but-unsynced record poisons
+    /// the node and returns OutcomeUnknown (never a rollback past
+    /// a durable record); deterministic failures surface at
+    /// preflight, before anything is logged. Record capture is
+    /// NOT handled here — the caller keeps capture on the serial
+    /// `log_and_apply_locked` path. Manual-WAL mode only.
+    pub(crate) fn log_append_pipeline_locked(&self, kind: RecordKind) -> Result<LogRecord> {
+        let state = self
+            .replication()
+            .ok_or_else(|| Error::Repl("replication not configured".into()))?;
+        let wal = state
+            .wal()
+            .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
+        if state.is_raft_mode() {
+            return Err(Error::Repl(
+                "log_append_pipeline_locked is manual-WAL only".into(),
+            ));
+        }
+        if let Some(reason) = state.apply_poison() {
+            return Err(Error::OutcomeUnknown(format!(
+                "statement not attempted: leader apply state poisoned ({reason}); \
+                 restart required"
+            )));
+        }
+        if !state.is_write_allowed() {
+            return Err(state.read_only_error());
+        }
+        let ops = self.sequences.pending();
+        let mut pending: Vec<RecordKind> = ops.iter().map(|op| op.into_record()).collect();
+        let kind = if pending.is_empty() {
+            kind
+        } else {
+            match kind {
+                RecordKind::Batch { entries } => {
+                    pending.extend(entries);
+                    RecordKind::Batch { entries: pending }
+                }
+                other => {
+                    pending.push(other);
+                    RecordKind::Batch { entries: pending }
+                }
+            }
+        };
+        if let Some(root) = self.root() {
+            crate::bg_latch::refuse_record(root, &kind, u64::MAX)?;
+        }
+        self.preflight_appends(&kind)?;
+        state.pipeline_reserve_slot();
+        let prev_last = wal.last_seq();
+        match wal.append_no_wait(kind, state.term()) {
+            Ok(record) => {
+                // Indexed: the SeqAlloc marks ride this frame, so
+                // they are logged even if the pipelined apply later
+                // poisons (replay applies the retained batch).
+                self.sequences.mark_logged(&ops);
+                state.pipeline_note_submitted(record.seq);
+                Ok(record)
+            }
+            Err(e) => {
+                if wal.last_seq() == prev_last {
+                    state.pipeline_rewind(&[]);
+                    Err(e)
+                } else {
+                    state.poison_apply(format!(
+                        "pipelined wal append failed ({e}) after indexing seq {}; \
+                         record retained unapplied",
+                        prev_last + 1
+                    ));
+                    state.pipeline_complete();
+                    Err(Error::OutcomeUnknown(format!(
+                        "wal append failed ({e}); outcome unknown: record seq {} was \
+                         indexed but not synced; record retained unapplied; node \
+                         poisoned until restart",
+                        prev_last + 1
+                    )))
+                }
             }
         }
     }

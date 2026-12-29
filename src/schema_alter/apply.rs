@@ -16,6 +16,14 @@ fn publish_and_swap(
     // rebuilds every tier's partition artefacts (N1).
     let _layouts = engine.layout_guards_for_table(&spec.table);
     let _commit = old_handle.commit_guard();
+    // Fence (#382 follow-up), in documented lock order
+    // commit -> seal_publish -> publish_gate: a DELETE/UPDATE
+    // commit closure holds seal_publish from its recheck through
+    // its flips, so this publish either lands before that recheck
+    // (the writer fails pre-marker, correctly retryable) or waits
+    // out the whole publication and then carries the committed
+    // tombstones/patches into the rebuilt generations exactly.
+    let _seal_pub = crate::cluster::seal_publish_guard();
     let _gate = old_handle.publish_write_guard();
     alter_publish_pause_after_gate(old_handle.name());
     let table_id = if old_handle.table_id() != 0 {

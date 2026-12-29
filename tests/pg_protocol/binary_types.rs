@@ -686,6 +686,18 @@ async fn pgwire_is_superuser_startup_options_refused() {
             "unrecognized configuration parameter \"'is_superuser\"",
         ),
         (
+            "quoted direct is_superuser",
+            &[("'is_superuser'", "on")][..],
+            "42704",
+            "unrecognized configuration parameter \"'is_superuser'\"",
+        ),
+        (
+            "double-quoted options is_superuser",
+            &[("options", "-c \"is_superuser=on\"")][..],
+            "42704",
+            "unrecognized configuration parameter \"\"is_superuser\"",
+        ),
+        (
             "unknown -c guc",
             &[("options", "-c nosuchguc518=1")][..],
             "42704",

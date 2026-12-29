@@ -203,7 +203,13 @@ pub(super) fn abort_open_txs_on_leader(
             drop(barrier);
         }
         for target in waits {
-            if !state.wait_for_seq(target, Duration::from_secs(65)) {
+            // #526: `waits` holds WAL seqs (raft index + 1); the
+            // shared wait ends promptly on a stopped core instead
+            // of burning its full deadline here.
+            if rt
+                .wait_applied_after_commit_cancellable(state, target.saturating_sub(1), &|| Ok(()))
+                .is_err()
+            {
                 all_ok = false;
             }
         }

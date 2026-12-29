@@ -1671,3 +1671,150 @@ fn compress_replay_accepts_raw_supersession_preserving_source_body() {
         .log_and_apply_locked(compress_replay_record(date, source, post))
         .expect("raw supersession preserving the source body must replay");
 }
+
+/// #537 (from #394 round 4): the SYNCHRONOUS checkpoint path must
+/// itself be scoped. `apply_checkpoint_scoped_to_dirty_partitions`
+/// drives the detached throttled worker (`certify_all`, manifest
+/// writer), which never executes `scoped_checkpoint_sync`; undoing
+/// the stamp-diff inside `scoped_checkpoint_sync` (ignore saved
+/// stamps / force-rewrite every partition) left that test green
+/// (regress-guard item 9). This test calls `checkpoint_applied()`
+/// directly — the only caller path into `scoped_checkpoint_sync`
+/// — after dirtying t1 only, and asserts:
+/// - t1 is re-certified: its `.manifest` lsn advances covering the
+///   insert and its `.checksums` sidecar stamp moves (the insert
+///   changes column bytes, so sidecar entries change);
+/// - t2 is NOT touched: both `.manifest` and `.checksums` stamps
+///   AND contents are byte-identical. The `.manifest` assertion is
+///   the one that catches an ignore-stamps undo on the current
+///   certify path: certifying a clean partition there still
+///   rewrites its manifest at the new effective lsn (candidate !=
+///   existing), moving its stamp, even though `ensure_sidecar`
+///   leaves its sidecar bytes alone.
+///   N = 2 partitions examined.
+#[test]
+fn sync_checkpoint_applied_scoped_to_dirty_partition_537() {
+    let _serial = crate::lock(&CHECKPOINT_TEST_SERIAL);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let state = ReplState::new(
+        root.clone(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "ckpt-sync-scoped-537".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine open"),
+    );
+    for t in ["t1", "t2"] {
+        engine
+            .execute(&format!(
+                "CREATE TABLE {t} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"
+            ))
+            .expect("create table");
+        engine
+            .execute(&format!(
+                "INSERT INTO {t} VALUES \
+                 (1,'2026-12-11 10:00:00','AAA',1.5), \
+                 (2,'2026-12-11 10:00:01','BBB',2.5)"
+            ))
+            .expect("insert rows");
+    }
+    // Baseline: the synchronous checkpoint certifies both
+    // partitions and stores the stamp map the scoped pass diffs
+    // against. This call is the path under test
+    // (`checkpoint_applied` -> `scoped_checkpoint_sync`).
+    engine.checkpoint_applied().expect("baseline sync checkpoint");
+    let artifact = |table: &str, name: &str| -> (Vec<u8>, Option<(u64, i64, u32)>) {
+        let p = root.join("2026.12.11").join(table).join(name);
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        let stamp = std::fs::metadata(&p).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.len(), m.mtime(), m.mtime_nsec() as u32)
+        });
+        (bytes, stamp)
+    };
+    let manifest_lsn = |table: &str| -> u64 {
+        crate::manifest::PartitionManifest::read_from(&root.join("2026.12.11").join(table))
+            .expect("read manifest")
+            .expect("manifest must exist after baseline checkpoint")
+            .lsn
+    };
+    let (t1_side_before, t1_side_stamp_before) = artifact("t1", ".checksums");
+    let (t2_side_before, t2_side_stamp_before) = artifact("t2", ".checksums");
+    let (t2_man_before, t2_man_stamp_before) = artifact("t2", ".manifest");
+    let t1_lsn_before = manifest_lsn("t1");
+    let t2_lsn_before = manifest_lsn("t2");
+    assert!(
+        !t1_side_before.is_empty() && !t2_side_before.is_empty() && !t2_man_before.is_empty(),
+        "both sidecars and t2 manifest must exist after baseline checkpoint (N=2 partitions)"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    // Dirty t1 only (a plain INSERT changes its column bytes).
+    engine
+        .execute("INSERT INTO t1 VALUES (3,'2026-12-11 10:00:02','CCC',3.5)")
+        .expect("insert t1 only");
+    let dirty_seq = state.applied_seq();
+    // The synchronous scoped checkpoint: no detached worker, no
+    // throttled claim — this executes `scoped_checkpoint_sync`.
+    engine
+        .checkpoint_applied()
+        .expect("sync checkpoint after t1-only insert");
+    let (t1_side_after, t1_side_stamp_after) = artifact("t1", ".checksums");
+    let (t2_side_after, t2_side_stamp_after) = artifact("t2", ".checksums");
+    let (t2_man_after, t2_man_stamp_after) = artifact("t2", ".manifest");
+    let t1_lsn_after = manifest_lsn("t1");
+    let t2_lsn_after = manifest_lsn("t2");
+    assert!(
+        t1_lsn_after > t1_lsn_before && t1_lsn_after >= dirty_seq,
+        "t1 manifest must re-certify covering the insert (lsn {t1_lsn_before} -> {t1_lsn_after}, dirty seq {dirty_seq})"
+    );
+    assert_ne!(
+        t1_side_stamp_after, t1_side_stamp_before,
+        "t1 .checksums sidecar must be rewritten by the sync checkpoint (stamp must move)"
+    );
+    assert_ne!(
+        t1_side_after, t1_side_before,
+        "t1 .checksums content must change after the insert"
+    );
+    assert_eq!(
+        t2_side_after, t2_side_before,
+        "t2 .checksums content must be untouched by a t1-only sync checkpoint"
+    );
+    assert_eq!(
+        t2_side_stamp_after, t2_side_stamp_before,
+        "t2 .checksums stamp must NOT move (scoped sync checkpoint, #537)"
+    );
+    assert_eq!(
+        t2_man_after, t2_man_before,
+        "t2 .manifest content must be untouched by a t1-only sync checkpoint"
+    );
+    assert_eq!(
+        t2_man_stamp_after, t2_man_stamp_before,
+        "t2 .manifest stamp must NOT move: certifying clean t2 here means the stamp-diff was undone (#537)"
+    );
+    assert_eq!(
+        t2_lsn_after, t2_lsn_before,
+        "t2 manifest lsn must not advance (clean partition not re-certified)"
+    );
+    eprintln!(
+        "537 sync scoped checkpoint: N=2 partitions examined \
+         (t1 lsn {t1_lsn_before}->{t1_lsn_after} sidecar moved={}, \
+          t2 lsn {t2_lsn_after} sidecar moved={}, manifest moved={})",
+        t1_side_stamp_after != t1_side_stamp_before,
+        t2_side_stamp_after != t2_side_stamp_before,
+        t2_man_stamp_after != t2_man_stamp_before,
+    );
+}

@@ -825,6 +825,53 @@ impl RaftRuntime {
         }
     }
 
+    /// Wait until this leader's SM has applied the just-committed
+    /// entry at Raft index `raft_index` (#522 post-propose wait,
+    /// #526 core-stopped check). Callers that propose under the
+    /// write gate + pipeline barrier (maintenance statements) or
+    /// that must not report success before apply hold those locks
+    /// across this wait, so a stopped core must end it promptly:
+    /// the 200 ms slices re-check [`Self::core_stopped`] between
+    /// waits, exactly like [`Self::wait_applied_through_log_cancellable`],
+    /// and return a clear outcome-unknown error naming the stopped
+    /// core instead of burning the full 65 s deadline. A leadership
+    /// change alone needs no check here: a committed entry still
+    /// applies on this node as a follower. The overall bound is
+    /// unchanged (65 s).
+    pub fn wait_applied_after_commit_cancellable(
+        &self,
+        state: &ReplState,
+        raft_index: u64,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let seq = raft_index.saturating_add(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(65);
+        loop {
+            check()?;
+            if state.applied_seq() >= seq {
+                return Ok(());
+            }
+            if self.core_stopped() {
+                return Err(Error::OutcomeUnknown(format!(
+                    "raft entry {raft_index} committed but not yet applied on this leader \
+                     (applied_seq={}); raft core stopped; outcome unknown — retry after \
+                     re-reading",
+                    state.applied_seq()
+                )));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::OutcomeUnknown(format!(
+                    "raft entry {raft_index} committed but not yet applied on this leader \
+                     (applied_seq={}); outcome unknown — retry after re-reading",
+                    state.applied_seq()
+                )));
+            }
+            let remain = deadline - now;
+            state.wait_for_seq(seq, remain.min(Duration::from_millis(200)));
+        }
+    }
+
     /// Propose one statement (already-built `RecordKind` entries:
     /// a single entry, or a `Batch` when several) and wait until it
     /// is committed AND applied on this leader. Caller must hold the

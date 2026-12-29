@@ -243,6 +243,25 @@ pub(crate) fn publish_new_partition(
     schema: &[ColumnDef],
     expected_rows: u64,
 ) -> Result<usize> {
+    prepare_new_partition_publish(partition_root, txid, schema)?;
+    flip_new_partition(partition_root, txid, schema, expected_rows)
+}
+
+/// Phase A of a fanned multi-partition NewPartition publish (#382
+/// remainder, follow-up 5): fsync every staging column file + the
+/// staging dir, WITHOUT renaming or flipping anything. Fanning
+/// this phase across partitions bounds the commit-guard sync
+/// depth to one partition's syncs instead of the serial sum;
+/// [`flip_new_partition`] then pays only rename + dir sync +
+/// CURRENT flip per partition. A staging fsync error (F-05)
+/// still aborts BEFORE any rename, leaving staging in place for
+/// redo. No-op when staging is already gone (redo states are
+/// resolved by the flip phase).
+pub(crate) fn prepare_new_partition_publish(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+) -> Result<()> {
     let staging = partition_root.join(copy_tmp_dir_name(txid));
     if staging.is_dir() {
         // Flipping CURRENT to a fresh raw generation must never
@@ -271,6 +290,31 @@ pub(crate) fn publish_new_partition(
             }
         }
         sync_dir(&staging)?;
+    }
+    Ok(())
+}
+
+/// Phase B of a fanned multi-partition NewPartition publish:
+/// rename the (already fsynced, see
+/// [`prepare_new_partition_publish`]) staging generation into
+/// place and flip `CURRENT`, or resolve the redo states exactly
+/// as [`publish_new_partition`] always has. The compression
+/// refusal is re-checked here so a flip-only caller can never
+/// discard a live compressed generation.
+pub(crate) fn flip_new_partition(
+    partition_root: &Path,
+    txid: u64,
+    schema: &[ColumnDef],
+    expected_rows: u64,
+) -> Result<usize> {
+    let staging = partition_root.join(copy_tmp_dir_name(txid));
+    if staging.is_dir() {
+        let live_storage = resolve_storage_dir(partition_root);
+        if CompressionPlan::load(&live_storage, schema)?.is_some_and(|p| p.rows > 0) {
+            return Err(Error::Unsupported(
+                "cannot publish a new partition generation over a compressed generation".into(),
+            ));
+        }
         let generation = next_generation_name(partition_root);
         let target = partition_root.join(&generation);
         if target.exists() {
@@ -444,6 +488,24 @@ fn merged_ts_sorted(
 /// (preserving the cluster line). Errors propagate so the caller
 /// rolls the merge back instead of publishing rows under a stale
 /// flag (a wrong-true flag corrupts ORDER BY/LATEST results).
+/// Deferred-sync twin of the merge-time ts_sorted persist: recompute
+/// the flag from the retained segment + prefix and write it back.
+/// Called from the fanned sync waves (#382 remainder (b)) when the
+/// merge itself ran with `sync_live=false`; segments are retained
+/// until the wave completes, so the recomputation is identical.
+pub(crate) fn rewrite_merged_ts_sorted(
+    partition_root: &Path,
+    schema: &[ColumnDef],
+    txid: u64,
+    start_row: u64,
+    row_count: u64,
+) -> Result<()> {
+    if let Some(sorted) = merged_ts_sorted(partition_root, schema, txid, start_row, row_count) {
+        write_merged_ts_sorted(partition_root, schema, sorted)?;
+    }
+    Ok(())
+}
+
 fn write_merged_ts_sorted(partition_root: &Path, schema: &[ColumnDef], sorted: bool) -> Result<()> {
     let Some(def) = schema.iter().find(|c| c.is_timestamp_column()) else {
         return Ok(());
@@ -850,11 +912,19 @@ pub(crate) fn merge_segment_into_live(
                     on_renamed()?;
                 }
             }
-            if let Some(sorted) = final_sorted {
-                write_merged_ts_sorted(partition_root, schema, sorted)?;
+            // #382 remainder (b): when the caller defers live syncs
+            // (sync_live=false), the ts_sorted persist and dir
+            // syncs move to its fanned sync wave (which recomputes
+            // the flag from the retained segments) — serial
+            // per-partition syncs here grew the commit guard hold
+            // linearly with partitions.
+            if sync_live {
+                if let Some(sorted) = final_sorted {
+                    write_merged_ts_sorted(partition_root, schema, sorted)?;
+                }
+                sync_dir_best_effort(&storage);
+                sync_dir_best_effort(partition_root);
             }
-            sync_dir_best_effort(&storage);
-            sync_dir_best_effort(partition_root);
             return Ok(());
         }
     }
@@ -941,9 +1011,14 @@ pub(crate) fn merge_segment_into_live(
         // later columns still at the merged start.
         on_renamed()?;
     }
-    if let Some(sorted) = final_sorted {
-        write_merged_ts_sorted(partition_root, schema, sorted)?;
+    // #382 remainder (b): with deferred syncs these move to the
+    // caller's fanned wave (ts_sorted recomputed there from the
+    // retained segments; dirs synced by sync_live_partition).
+    if sync_live {
+        if let Some(sorted) = final_sorted {
+            write_merged_ts_sorted(partition_root, schema, sorted)?;
+        }
+        sync_dir(partition_root)?;
     }
-    sync_dir(partition_root)?;
     Ok(())
 }

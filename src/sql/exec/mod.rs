@@ -491,6 +491,8 @@ pub(crate) use self::ddl::resolve_target_indexes;
 pub(crate) use self::ddl::truncate_column;
 use self::ddl::unique_index_defs;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_delete::arm_delete_pause_after_journal_for;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_delete::arm_delete_pause_for;
 #[cfg(test)]
 #[cfg(test)]
@@ -502,6 +504,8 @@ use self::dml_delete::delete_chunk_pred_bytes;
 pub(crate) use self::dml_delete::delete_fault_checkpoint;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_delete::delete_fault_checkpoint_disarm;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_delete::delete_pause_after_journal_reached;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_delete::delete_pause_reached;
 #[cfg(test)]
@@ -515,6 +519,8 @@ use self::dml_delete::execute_delete;
 use self::dml_delete::execute_delete_using;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_delete::release_delete_pause;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_delete::release_delete_pause_after_journal;
 #[cfg(test)]
 #[cfg(test)]
 use self::dml_delete::release_delete_pk_pause;
@@ -555,6 +561,8 @@ use self::dml_mutation::with_mutation_chunk;
 use self::dml_mutation::MutationTask;
 use self::dml_mutation::MutationTaskKind;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_update::arm_update_pause_after_journal_for;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_update::arm_update_pause_for;
 use self::dml_update::check_update_serial_null;
 use self::dml_update::execute_update;
@@ -563,11 +571,15 @@ use self::dml_update::fused_acc_update;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_update::release_update_pause;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_update::release_update_pause_after_journal;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_update::set_update_fault;
 use self::dml_update::update_agg;
 pub(crate) use self::dml_update::update_fault_checkpoint;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_update::update_fault_checkpoint_disarm;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_update::update_pause_after_journal_reached;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::dml_update::update_pause_reached;
 use self::dml_update::BatchConflictUpdate;

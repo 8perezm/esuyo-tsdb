@@ -788,7 +788,12 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::TableExists(_) => "42P07",
         EngineError::DivisionByZero => "22012",
         EngineError::Overflow(msg)
-            if msg.contains("timestamp out of range") || msg.contains("date out of range") =>
+            if msg.contains("timestamp out of range")
+                || msg.contains("date out of range")
+                // PostgreSQL: an interval literal beyond the
+                // representable range is `interval out of range`
+                // (22008, datetime_field_overflow), #528.
+                || (msg.starts_with("interval literal") && msg.ends_with("is too large")) =>
         {
             "22008"
         }

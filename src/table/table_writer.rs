@@ -34,6 +34,20 @@ impl Table {
         Arc::clone(&self.writers)
     }
 
+    /// Shared auto-seal hold set (#553): captured by `DiskTable` at
+    /// wrap time so hold checks never take the `Mutex<Table>` (the
+    /// bg-vacuum publish rechecks the hold under the writers lock,
+    /// while appends hold the table mutex then wait on writers).
+    pub(crate) fn auto_seal_holds_state(&self) -> Arc<Mutex<std::collections::HashSet<Date>>> {
+        Arc::clone(&self.auto_seal_holds)
+    }
+
+    /// Shared refcounted delete-hold map (see
+    /// [`Self::auto_seal_holds_state`]).
+    pub(crate) fn delete_holds_state(&self) -> Arc<Mutex<std::collections::HashMap<Date, usize>>> {
+        Arc::clone(&self.delete_holds)
+    }
+
     /// Take the writers mutex, flush and drop this date's cached writer,
     /// then run `f` (the short publish) while the lock is held. No append
     /// can land in the generation being superseded, and the next append
