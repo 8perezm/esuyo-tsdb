@@ -4,8 +4,14 @@ use super::*;
 /// (contents unchanged), syncing the root dir — the PRIMARY KEY
 /// twin of [`rename_cluster_file`].
 pub(super) fn rename_primary_key_file(root: &Path, old: &str, new: &str) -> Result<()> {
-    let old_path = root.join(format!("{old}.primarykey"));
-    let new_path = root.join(format!("{new}.primarykey"));
+    let old_path = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(old)
+    ));
+    let new_path = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(new)
+    ));
     if old_path.exists() {
         if new_path.exists() {
             let _ = fs::remove_file(&old_path);
@@ -20,8 +26,8 @@ pub(super) fn rename_primary_key_file(root: &Path, old: &str, new: &str) -> Resu
 /// Rename `<root>/<old>.cluster` → `<root>/<new>.cluster`
 /// (contents unchanged), syncing the root dir.
 pub(super) fn rename_cluster_file(root: &Path, old: &str, new: &str) -> Result<()> {
-    let old_path = root.join(format!("{old}.cluster"));
-    let new_path = root.join(format!("{new}.cluster"));
+    let old_path = root.join(format!("{}.cluster", crate::types::column_file_name(old)));
+    let new_path = root.join(format!("{}.cluster", crate::types::column_file_name(new)));
     if old_path.exists() {
         if new_path.exists() {
             // Both present: the new name's config wins; drop the old.
@@ -61,12 +67,18 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
     let dirs: Vec<PathBuf> = crate::tiering::live_date_dirs_on_disk(root)
         .into_values()
         .collect();
-    let cluster_old = root.join(format!("{old}.cluster"));
-    let cluster_new = root.join(format!("{new}.cluster"));
+    let cluster_old = root.join(format!("{}.cluster", crate::types::column_file_name(old)));
+    let cluster_new = root.join(format!("{}.cluster", crate::types::column_file_name(new)));
     let cluster_old_before = fs::read(&cluster_old).ok();
     let cluster_new_before = fs::read(&cluster_new).ok();
-    let pk_old = root.join(format!("{old}.primarykey"));
-    let pk_new = root.join(format!("{new}.primarykey"));
+    let pk_old = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(old)
+    ));
+    let pk_new = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(new)
+    ));
     let pk_old_before = fs::read(&pk_old).ok();
     let pk_new_before = fs::read(&pk_new).ok();
     let cons_old = crate::sql::constraints::constraints_path(root, old);
@@ -285,35 +297,572 @@ pub(crate) fn repair_partitions_fs(
         if crate::compression::generation_is_compressed(&storage) {
             continue;
         }
+        // #583: hold the partition writer guard across verify +
+        // publish so the checkpoint certifier (which takes the same
+        // guard, lock order repl write lock → commit guard → writer
+        // guard) cannot republish a manifest between our checks and
+        // the retirement below.
+        let _writer_entry = crate::partition::writer_guard_entry(&part_root);
         let existing_rows = rows_in_storage(&storage, &parsed.columns)?;
-        let mut filled_any = false;
-        for cdef in catalog_schema {
-            let file = storage.join(&cdef.name);
-            if file.exists() {
-                continue;
+        // #575: plan every fill BEFORE writing anything. Filling a
+        // sealed generation splices freshly computed entries into
+        // its existing `.checksums`; every present, non-filled file
+        // must first verify against its recorded entry, or the
+        // splice would certify damage (a flipped sealed byte would
+        // re-certify clean and serve wrong rows forever — the #570
+        // restamp-with-empty-reuse this replaces did exactly that).
+        let sidecar_path = storage.join(crate::partition::CHECKSUMS_FILE);
+        let sidecar_present = sidecar_path.is_file();
+        // (file stem, is_var_blob, catalog index for the default row)
+        let mut planned: Vec<(crate::types::FileStem, bool, usize)> = Vec::new();
+        for (idx, cdef) in catalog_schema.iter().enumerate() {
+            let stem = crate::types::column_file_name(&cdef.name);
+            let offsets_missing = !storage.join(&stem).exists();
+            if offsets_missing {
+                planned.push((stem.clone(), false, idx));
             }
-            // Missing column file (absent from the partition
-            // schema, or missing beside nonempty siblings): fill
-            // from the catalog default via temp+rename. In an
-            // empty partition this creates an empty file, which
-            // reads identically and keeps later appends uniform.
-            let row = default_row_bytes(cdef, &cdef.default, interner)?;
-            let tmp = storage.join(format!(".repair-{}.tmp", cdef.name));
-            {
-                let mut f = File::create(&tmp)?;
-                write_repeated(&mut f, &row, existing_rows)?;
-                f.sync_all()?;
+            if cdef.is_var_blob_storage() {
+                let blob =
+                    crate::types::FileStem::from_encoded(&crate::types::var_blob_file_name(&stem));
+                // Fill an empty blob only beside freshly filled
+                // offsets (or in an empty partition); offsets that
+                // are already present point into blob bytes no fill
+                // can invent — the recorded-len check below refuses.
+                if !storage.join(&blob).exists() && (offsets_missing || existing_rows == 0) {
+                    planned.push((blob, true, idx));
+                }
             }
-            fs::rename(&tmp, &file)?;
-            sync_dir_best_effort(&storage);
-            filled_any = true;
         }
         let schema_lags = parsed.columns != catalog_schema || parsed.version != version;
-        if filled_any || schema_lags {
+        if planned.is_empty() {
+            if schema_lags {
+                write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
+            }
+            // #583: a REPAIR killed after the fill renames but
+            // before the manifest retirement below leaves a live
+            // strict `.manifest` pinning pre-fill bytes over healthy,
+            // `.checksums`-certified files. Boot then refuses the
+            // partition byte-for-byte untouched (safe, but wedged:
+            // this no-op path used to `continue` past it forever).
+            // Heal on RETRY: retire the stale manifest only when
+            // every file verifies against the sidecar; any damaged
+            // file refuses (#575) and the manifest stays.
+            heal_stale_manifest_after_repair(
+                &part_root,
+                &storage,
+                catalog_schema,
+                existing_rows,
+                sidecar_present,
+            )?;
+            continue;
+        }
+        // Verify-before-write: parse the sealed sidecar (corrupt =
+        // refuse) and prefix-verify every present, non-filled file
+        // against its recorded entry. Any Mismatch / Shorter /
+        // MissingFile / unverified-nonempty survivor refuses the
+        // whole fill, naming the file — nothing is written.
+        let mut sidecar_statuses: Vec<(
+            crate::types::FileStem,
+            crate::partition::ColumnChecksumStatus,
+        )> = Vec::new();
+        let old_entries: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
+            if sidecar_present {
+                let bytes = fs::read(&sidecar_path)?;
+                let parsed_entries =
+                    crate::partition::parse_checksums(&bytes).map_err(|detail| {
+                        Error::CorruptColumnFile(format!(
+                            "{}: checksum sidecar corrupt: {detail} — refusing to repair over an unverifiable sidecar (#575)",
+                            sidecar_path.display()
+                        ))
+                    })?;
+                let report =
+                    crate::partition::verify_partition_checksums_report(&storage, catalog_schema)?;
+                sidecar_statuses.clone_from(&report.columns);
+                for (file, status) in &report.columns {
+                    if planned.iter().any(|(s, _, _)| s == file) {
+                        continue;
+                    }
+                    use crate::partition::ColumnChecksumStatus as S;
+                    match status {
+                        S::Ok | S::OkPrefix { .. } => {}
+                        S::Unverified => {
+                            let len = fs::metadata(storage.join(file))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            if len > 0 {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "{}: file {:?} is present ({len} bytes) but has no sidecar entry — refusing to repair-fill beside unverified bytes (#575)",
+                                    part_root.display(),
+                                    file.as_str()
+                                )));
+                            }
+                        }
+                        other => {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: file {:?} failed verification ({}) — refusing to repair-fill and restamp over damaged bytes (#575)",
+                                part_root.display(),
+                                file.as_str(),
+                                other.label()
+                            )));
+                        }
+                    }
+                }
+                parsed_entries
+                    .into_iter()
+                    .map(|(n, l, c)| (n, (l, c)))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+        // #583: the strict manifest is an independent witness the
+        // sidecar verify above cannot see (bytes past the sidecar
+        // length may be certified only by the manifest; retiring it
+        // unchecked would bless divergence). Verify every
+        // non-filled manifest entry (prefix len+CRC), the certified
+        // row count, the `.parted` pin and the certified overlay
+        // payloads BEFORE any write. With no sidecar at all this
+        // manifest verification is the only verification; a
+        // manifest-less, sidecar-less partition keeps legacy fills.
+        let manifest_cut = match crate::manifest_recovery::prepare_boot_cut(
+            &part_root,
+            &storage,
+            catalog_schema,
+            0,
+        ) {
+            Ok(cut) => cut,
+            Err(e) => {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: strict manifest refuses classification ({e}) — refusing to repair-fill over an unverifiable manifest (#583)",
+                    part_root.display()
+                )));
+            }
+        };
+        if let Some(cut) = &manifest_cut {
+            if manifest_pins_apply(cut, &storage) {
+                if cut.strict {
+                    crate::manifest_recovery::verify_certified_overlay_payloads(&part_root, cut)?;
+                }
+                let mut exempt: std::collections::HashSet<crate::types::FileStem> =
+                    planned.iter().map(|(s, _, _)| s.clone()).collect();
+                // A previous REPAIR interrupted after some renames
+                // leaves filled files matching the spliced sidecar
+                // exactly while their manifest entries are stale.
+                // Under its intent marker those are exempt too;
+                // without the marker the divergence is unexplained
+                // and the prefix verify below refuses.
+                if storage.join(REPAIR_INTENT_FILE).is_file() {
+                    for col in &cut.manifest.columns {
+                        let filled = old_entries
+                            .get(&col.name)
+                            .is_some_and(|&(len, crc)| (len, crc) != (col.len, col.crc))
+                            && sidecar_statuses.iter().any(|(n, s)| {
+                                n == &col.name && *s == crate::partition::ColumnChecksumStatus::Ok
+                            });
+                        if filled {
+                            exempt.insert(col.name.clone());
+                        }
+                    }
+                }
+                verify_manifest_prefixes(&storage, cut, catalog_schema, &exempt)?;
+                if cut.manifest.rows > existing_rows as u64 {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: manifest certifies {} rows but the surviving files hold {existing_rows} — refusing to repair-fill beside a diverged row count (#583)",
+                        part_root.display(),
+                        cut.manifest.rows
+                    )));
+                }
+            }
+        }
+        // Stage fills to tmps and compute their (len, crc). Missing
+        // files fill from the catalog default repeated
+        // `existing_rows` times (an empty partition gets an empty
+        // file, which reads identically); var pairs fill as coeff
+        // bytes in the blob plus cumulative offsets (above).
+        let mut staged: Vec<(crate::types::FileStem, PathBuf, u64, u32)> = Vec::new();
+        for (stem, is_blob, idx) in &planned {
+            let tmp = storage.join(format!(".repair-{}.tmp", stem.as_str()));
+            let len = {
+                let mut f = File::create(&tmp)?;
+                let cdef = &catalog_schema[*idx];
+                if cdef.is_var_blob_storage() {
+                    // #583 (advisor SUSPECTED, confirmed): a var pair
+                    // fills as VALUE bytes in the blob plus
+                    // `existing_rows + 1` cumulative offset entries —
+                    // not coeff bytes repeated as pseudo-offsets
+                    // (wrong bytes, and one row short).
+                    let coeff = var_default_record(cdef, &cdef.default)?;
+                    if *is_blob {
+                        write_repeated(&mut f, &coeff, existing_rows)?;
+                    } else {
+                        use std::io::Write as _;
+                        let step = coeff.len() as u64;
+                        for i in 0..=existing_rows {
+                            f.write_all(&(i as u64 * step).to_le_bytes())?;
+                        }
+                    }
+                } else if !*is_blob {
+                    let row = default_row_bytes(cdef, &cdef.default, interner)?;
+                    write_repeated(&mut f, &row, existing_rows)?;
+                }
+                f.sync_all()?;
+                f.metadata()?.len()
+            };
+            let crc = crate::partition::crc32c_full_and_prefix(&tmp, len, None)?.1;
+            staged.push((stem.clone(), tmp, len, crc));
+        }
+        // Durable repair intent (#583): written (and strictly synced)
+        // BEFORE the splice, removed last after the manifest
+        // retirement and schema rewrite. A retry may retire a
+        // diverged strict manifest only under this marker — without
+        // it, divergence is not evidence of an interrupted REPAIR
+        // and is left for boot to refuse.
+        let marker_path = storage.join(REPAIR_INTENT_FILE);
+        {
+            use std::io::Write as _;
+            let mut f = File::create(&marker_path)?;
+            f.write_all(format!("repair-intent v1 fills={}\n", planned.len()).as_bytes())?;
+            f.sync_all()?;
+        }
+        crate::partition::sync_dir(&storage)?;
+        // Splice the sidecar BEFORE the renames (temp+fsync+rename):
+        // a crash in this window re-runs the repair idempotently —
+        // fills still missing and re-planned, survivors still verify
+        // against the spliced entries. Old entries carry over
+        // verbatim; only filled files get computed entries.
+        if sidecar_present {
+            use std::io::Write as _;
+            let mut content = String::from(crate::partition::CHECKSUMS_HEADER);
+            content.push('\n');
+            for cf in crate::types::column_files(catalog_schema) {
+                let entry = staged
+                    .iter()
+                    .find(|(s, _, _, _)| s == &cf.file)
+                    .map(|(_, _, l, c)| (*l, *c))
+                    .or_else(|| old_entries.get(&cf.file).copied());
+                if let Some((len, crc)) = entry {
+                    content.push_str(&format!("{} {} {crc:08x}\n", cf.file.as_str(), len));
+                }
+            }
+            let trailer = crate::partition::crc32c_fast(content.as_bytes());
+            content.push_str(&format!("#end {trailer:08x}\n"));
+            let staging = crate::partition::checksums_staging_path(&storage);
+            {
+                let mut f = File::create(&staging)?;
+                f.write_all(content.as_bytes())?;
+                f.sync_all()?;
+            }
+            fs::rename(&staging, &sidecar_path)?;
+            crate::partition::sync_dir(&storage)?;
+        }
+        for (stem, tmp, _, _) in &staged {
+            fs::rename(tmp, storage.join(stem))?;
+        }
+        crate::partition::sync_dir(&storage)?;
+        // Retire the strict `.manifest`: it pins the pre-fill
+        // len/crc of the filled files (and the old row count), so
+        // keeping it would refuse boot over the refilled bytes.
+        // The spliced `.checksums` remains the certification. A
+        // crash between the renames above and this removal is
+        // healed on REPAIR retry by
+        // `heal_stale_manifest_after_repair` (#583) — retirement
+        // stays after the renames because retiring it earlier
+        // would leave "no manifest + fill missing" at boot, where
+        // legacy min-length recovery cuts every column to the
+        // missing file's 0 rows. Errors propagate (only NotFound
+        // is benign) and BOTH directories are strictly synced:
+        // the manifest lives in `part_root`, so syncing only
+        // `storage` could resurrect it after a power loss (#583).
+        for dir in [&part_root, &storage] {
+            let manifest = dir.join(crate::manifest::PARTITION_MANIFEST_FILE);
+            match fs::remove_file(&manifest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        crate::partition::sync_dir(&part_root)?;
+        if storage != part_root {
+            crate::partition::sync_dir(&storage)?;
+        }
+        if schema_lags {
             write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
+        }
+        // Marker removed last: its presence on a retry is the
+        // license to heal a diverged manifest (#583).
+        match fs::remove_file(&marker_path) {
+            Ok(()) => crate::partition::sync_dir(&storage)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
         }
     }
     Ok(())
+}
+
+/// Durable REPAIR intent marker (#583): written before the
+/// `.checksums` splice, removed last. Its presence on a retry is
+/// the license to retire a diverged strict manifest — divergence
+/// without it is not evidence of an interrupted REPAIR and is
+/// left for boot to refuse.
+const REPAIR_INTENT_FILE: &str = ".repair-intent";
+
+/// Whether a classified manifest's pins apply to this storage dir
+/// (strict, or generation-matching while the on-disk `.schema`
+/// still lags the catalog schema REPAIR is about to publish).
+fn manifest_pins_apply(cut: &crate::manifest_recovery::BootCut, storage: &Path) -> bool {
+    if cut.strict {
+        return true;
+    }
+    match &cut.manifest.generation {
+        Some(gen) => storage.file_name().and_then(|n| n.to_str()) == Some(gen.as_str()),
+        None => true,
+    }
+}
+
+/// Verify the manifest's certified prefixes against the live files
+/// for every column NOT in `exempt` (REPAIR-filled files, whose
+/// manifest entries are stale by construction), mirroring
+/// `verify_boot_cut_prefix`: recorded length present + prefix CRC,
+/// the var-blob length the offsets imply at `manifest.rows`, and
+/// the sealed `.parted` pin. Any divergence refuses by name.
+fn verify_manifest_prefixes(
+    storage: &Path,
+    cut: &crate::manifest_recovery::BootCut,
+    schema: &[ColumnDef],
+    exempt: &std::collections::HashSet<crate::types::FileStem>,
+) -> Result<()> {
+    let manifest = &cut.manifest;
+    for col in &manifest.columns {
+        if exempt.contains(&col.name) {
+            continue;
+        }
+        let file_path = storage.join(&col.name);
+        let meta = match fs::metadata(&file_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && col.len == 0 && col.crc == 0 => {
+                continue;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        if meta.len() < col.len {
+            return Err(Error::CorruptColumnFile(format!(
+                "{}: column file {:?} is {} bytes, shorter than the manifest-certified {} — refusing to repair over diverged certified bytes (#583)",
+                file_path.display(),
+                col.name.as_str(),
+                meta.len(),
+                col.len
+            )));
+        }
+        if col.len > 0 && crate::partition::crc32c_of_prefix(&file_path, col.len)? != col.crc {
+            return Err(Error::CorruptColumnFile(format!(
+                "{}: column file {:?} diverges from the manifest-certified prefix CRC — refusing to repair over diverged certified bytes (#583)",
+                file_path.display(),
+                col.name.as_str()
+            )));
+        }
+    }
+    for def in schema.iter().filter(|d| d.is_var_blob_storage()) {
+        let stem = crate::types::column_file_name(&def.name);
+        let blob_name =
+            crate::types::FileStem::from_encoded(&crate::types::var_blob_file_name(&stem));
+        if exempt.contains(&stem) || exempt.contains(&blob_name) {
+            continue;
+        }
+        let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
+            continue;
+        };
+        let offsets_path = storage.join(&stem);
+        let blob_path = storage.join(&blob_name);
+        if let Ok(want) =
+            crate::partition::var_blob_len_at(&offsets_path, &blob_path, manifest.rows)
+        {
+            if want != recorded.len {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: var blob recorded {} bytes but offsets imply {} at rows={} — refusing to repair over diverged certified bytes (#583)",
+                    blob_path.display(),
+                    recorded.len,
+                    want,
+                    manifest.rows
+                )));
+            }
+        }
+    }
+    if manifest.layout.body_rows > 0 {
+        let cluster = manifest.cluster_col.as_deref().ok_or_else(|| {
+            Error::CorruptColumnFile(format!(
+                "{}: sealed manifest (body_rows={}) without a cluster column — refusing to repair (#583)",
+                storage.display(),
+                manifest.layout.body_rows
+            ))
+        })?;
+        let parted_path = crate::attributes::PartedIndex::file_path(storage, cluster);
+        let loaded = crate::attributes::PartedIndex::load(storage, cluster).map_err(|e| {
+            Error::CorruptColumnFile(format!(
+                "{}: sealed manifest requires a loadable .parted {}: {e} (#583)",
+                storage.display(),
+                parted_path.display()
+            ))
+        })?;
+        let Some(pi) = loaded else {
+            return Err(Error::CorruptColumnFile(format!(
+                "{}: sealed manifest requires .parted {} but none is stored (#583)",
+                storage.display(),
+                parted_path.display()
+            )));
+        };
+        let mut offset_bytes = Vec::with_capacity(pi.offsets().len() * 8);
+        for o in pi.offsets() {
+            offset_bytes.extend_from_slice(&o.to_le_bytes());
+        }
+        if crate::partition::crc32c_fast(&offset_bytes) != manifest.layout.parted_crc
+            || pi.body_rows() as u64 != manifest.layout.body_rows
+        {
+            return Err(Error::CorruptColumnFile(format!(
+                "{}: .parted {} disagrees with the sealed partition manifest layout (#583)",
+                storage.display(),
+                parted_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// #583 retry-heal: retire a strict `.manifest` that pins pre-fill
+/// bytes after a REPAIR crash between the fill renames and the
+/// retirement in [`repair_partitions_fs`]. Retirement deliberately
+/// stays AFTER the renames in the publish order: retiring earlier
+/// would leave "no manifest + fill missing" at boot, where legacy
+/// min-length recovery (no strict manifest) cuts every column to
+/// the missing file's 0 rows — destroying healthy sealed bytes.
+/// The wedged state is instead boot-safe (partition skipped
+/// untouched) and this heal makes the next REPAIR retry recover it.
+///
+/// Healing is licensed ONLY by the durable intent marker (absent
+/// marker → manifest and marker state untouched), and requires the
+/// same authorities the fill path trusts: every file verifies
+/// against the sidecar, every non-REPAIR-filled manifest entry
+/// still verifies against the files, the certified row count and
+/// overlay payloads hold. Any damaged survivor refuses by name
+/// (the #575 rule) and the manifest stays. Errors propagate (only
+/// NotFound is benign); both directories are strictly synced.
+fn heal_stale_manifest_after_repair(
+    part_root: &Path,
+    storage: &Path,
+    catalog_schema: &[ColumnDef],
+    existing_rows: usize,
+    sidecar_present: bool,
+) -> Result<()> {
+    let marker_path = storage.join(REPAIR_INTENT_FILE);
+    if !marker_path.is_file() || !sidecar_present {
+        return Ok(());
+    }
+    let clear_marker = |storage: &Path, marker_path: &Path| -> Result<()> {
+        match fs::remove_file(marker_path) {
+            Ok(()) => crate::partition::sync_dir(storage),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Io(e)),
+        }
+    };
+    let cut =
+        match crate::manifest_recovery::prepare_boot_cut(part_root, storage, catalog_schema, 0) {
+            Ok(Some(cut)) if cut.strict => cut,
+            // Absent/non-strict/unclassifiable: nothing stale to
+            // retire (the interrupted repair completed, or the
+            // manifest is boot's refusal, not ours). Clear marker.
+            _ => return clear_marker(storage, &marker_path),
+        };
+    if crate::manifest_recovery::verify_boot_cut_prefix(&cut, storage, catalog_schema).is_ok() {
+        // Manifest agrees with the files: keep it, clear marker.
+        return clear_marker(storage, &marker_path);
+    }
+    // The strict manifest diverges from the files. Retire it only
+    // under the intent marker, with every file verifying against
+    // the sidecar REPAIR spliced; a damaged survivor refuses and
+    // the manifest stays (#583).
+    let report = crate::partition::verify_partition_checksums_report(storage, catalog_schema)?;
+    if let crate::partition::ChecksumsSidecarState::Corrupt(detail) = &report.sidecar {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: checksum sidecar corrupt: {detail} — refusing to retire the strict manifest over an unverifiable sidecar (#583)",
+            storage.join(crate::partition::CHECKSUMS_FILE).display()
+        )));
+    }
+    for (file, status) in &report.columns {
+        use crate::partition::ColumnChecksumStatus as S;
+        match status {
+            S::Ok | S::OkPrefix { .. } => {}
+            S::Unverified => {
+                let len = fs::metadata(storage.join(file))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    return Err(Error::CorruptColumnFile(format!(
+                        "{}: file {:?} is present ({len} bytes) but has no sidecar entry — refusing to retire the strict manifest over unverified bytes (#583)",
+                        part_root.display(),
+                        file.as_str()
+                    )));
+                }
+            }
+            other => {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: file {:?} failed verification ({}) — refusing to retire the strict manifest over damaged bytes (#583)",
+                    part_root.display(),
+                    file.as_str(),
+                    other.label()
+                )));
+            }
+        }
+    }
+    // Exempt exactly the REPAIR-filled files: manifest entry stale,
+    // sidecar entry present and different, file matching the
+    // sidecar entry exactly (full-length Ok). Every other manifest
+    // entry must still verify against the files.
+    let sidecar_entries: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
+        match fs::read(storage.join(crate::partition::CHECKSUMS_FILE)) {
+            Ok(bytes) => crate::partition::parse_checksums(&bytes)
+                .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect())
+                .map_err(|detail| {
+                    Error::CorruptColumnFile(format!(
+                        "{}: checksum sidecar corrupt: {detail} — refusing to retire the strict manifest (#583)",
+                        storage.join(crate::partition::CHECKSUMS_FILE).display()
+                    ))
+                })?,
+            Err(e) => return Err(Error::Io(e)),
+        };
+    let mut exempt: std::collections::HashSet<crate::types::FileStem> =
+        std::collections::HashSet::new();
+    for col in &cut.manifest.columns {
+        let filled = sidecar_entries
+            .get(&col.name)
+            .is_some_and(|&(len, crc)| (len, crc) != (col.len, col.crc))
+            && report
+                .columns
+                .iter()
+                .any(|(n, s)| n == &col.name && *s == crate::partition::ColumnChecksumStatus::Ok);
+        if filled {
+            exempt.insert(col.name.clone());
+        }
+    }
+    verify_manifest_prefixes(storage, &cut, catalog_schema, &exempt)?;
+    if cut.manifest.rows > existing_rows as u64 {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: manifest certifies {} rows but the surviving files hold {existing_rows} — refusing to retire the strict manifest beside a diverged row count (#583)",
+            part_root.display(),
+            cut.manifest.rows
+        )));
+    }
+    crate::manifest_recovery::verify_certified_overlay_payloads(part_root, &cut)?;
+    for dir in [part_root, storage] {
+        let manifest = dir.join(crate::manifest::PARTITION_MANIFEST_FILE);
+        match fs::remove_file(&manifest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    crate::partition::sync_dir(part_root)?;
+    if storage != part_root {
+        crate::partition::sync_dir(storage)?;
+    }
+    clear_marker(storage, &marker_path)
 }
 
 /// Whether `part_root` is a hot-root partition (`<root>/<date>/<table>`)
@@ -350,10 +899,11 @@ pub(crate) fn repair_stale_partitions_fs(
     authoritative_version: u64,
     include_hot: bool,
 ) -> Result<()> {
-    let cluster_by = fs::read_to_string(root.join(format!("{table}.cluster")))
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
+    let cluster_by =
+        fs::read_to_string(root.join(format!("{}.cluster", crate::types::column_file_name(table))))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
     for (date, part_root) in scan_partitions(root, table) {
         let schema_path = part_root.join(".schema");
         if !schema_path.exists() {

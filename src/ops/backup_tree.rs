@@ -247,14 +247,10 @@ fn find_partition_dirs(root: &Path) -> OpsResult<Vec<PathBuf>> {
 /// order (each column's main file plus its `~var` blob when
 /// variable-numeric) — mirrors `partition::column_sidecar_files`.
 pub(super) fn schema_column_files(schema: &[crate::types::ColumnDef]) -> Vec<String> {
-    let mut out = Vec::with_capacity(schema.len());
-    for def in schema {
-        out.push(def.name.clone());
-        if def.is_var_blob_storage() {
-            out.push(crate::types::var_blob_file_name(&def.name));
-        }
-    }
-    out
+    crate::types::column_files(schema)
+        .into_iter()
+        .map(|cf| cf.file.into_string())
+        .collect()
 }
 
 /// Data-bearing evidence for the schema-presence rules (round-5
@@ -300,7 +296,7 @@ pub(super) struct PartitionSourceMeta {
     pub(super) compressed: bool,
     pub(super) schema: Vec<crate::types::ColumnDef>,
     pub(super) schema_files: Vec<String>,
-    pub(super) entries: Vec<(String, u64, u32)>,
+    pub(super) entries: Vec<(crate::types::FileStem, u64, u32)>,
     pub(super) sidecar_present: bool,
     pub(super) sidecar_malformed: Option<String>,
     /// Issue #342: the partition carries data files but its
@@ -714,7 +710,7 @@ pub(super) fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResu
         let entry_lengths: Vec<(String, u64)> = meta
             .entries
             .iter()
-            .map(|(n, l, _)| (n.clone(), *l))
+            .map(|(n, l, _)| (n.as_str().to_string(), *l))
             .collect();
         let mut evidence_lengths = entry_lengths.clone();
         evidence_lengths.extend(meta.schema_files.iter().filter_map(|name| {
@@ -776,8 +772,8 @@ pub(super) fn scan_tree_source(root: &Path, live_root: Option<&Path>) -> OpsResu
             .collect();
         let mut names: Vec<String> = meta.schema_files.clone();
         for (name, _, _) in &meta.entries {
-            if !meta.schema_files.iter().any(|s| s == name) {
-                names.push(name.clone());
+            if !meta.schema_files.iter().any(|s| s == name.as_str()) {
+                names.push(name.as_str().to_string());
             }
         }
         for name in names {

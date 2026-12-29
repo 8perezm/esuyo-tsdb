@@ -2,15 +2,12 @@ use super::*;
 
 /// Column data files covered by the sidecar, in schema order:
 /// each column's main file plus its `~var` blob when variable-numeric.
-pub(super) fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
-    let mut out = Vec::with_capacity(schema.len());
-    for def in schema {
-        out.push(def.name.clone());
-        if def.is_var_blob_storage() {
-            out.push(crate::types::var_blob_file_name(&def.name));
-        }
-    }
-    out
+/// The single enumeration lives in `types::column_files`.
+pub(super) fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<crate::types::FileStem> {
+    crate::types::column_files(schema)
+        .into_iter()
+        .map(|cf| cf.file)
+        .collect()
 }
 
 /// Partition root for a storage dir (parent when `storage` is a
@@ -72,7 +69,7 @@ pub(crate) fn column_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<
     let mut issues: Vec<String> = Vec::new();
     let mut rows_by_column: Vec<(String, u64)> = Vec::with_capacity(schema.len());
     for def in schema {
-        let path = storage.join(&def.name);
+        let path = storage.join(crate::types::column_file_name(&def.name));
         let len = match fs::metadata(&path) {
             Ok(meta) => meta.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -141,7 +138,7 @@ pub(crate) fn column_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<
 /// first problem found (one issue per column is enough to flag it).
 fn var_offsets_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Option<String> {
     use std::io::{BufReader, Read as _};
-    let blob_name = crate::types::var_blob_file_name(&def.name);
+    let blob_name = crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
     let blob_len = fs::metadata(storage.join(&blob_name)).map_or(0, |m| m.len());
     let file = match File::open(offsets_path) {
         Ok(f) => f,
@@ -210,7 +207,7 @@ fn var_offsets_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Op
 /// flags a missing blob beside non-zero offsets). Offline-only:
 /// reads the pair once, never on a query path.
 fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Option<String> {
-    let blob_name = crate::types::var_blob_file_name(&def.name);
+    let blob_name = crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
     let blob_path = storage.join(&blob_name);
     if !blob_path.is_file() {
         return None;
@@ -301,7 +298,9 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
             continue;
         };
         if plan.is_encoded(idx) {
-            let path = storage.join(crate::compress::cz_file_name(&def.name));
+            let path = storage.join(crate::compress::cz_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
             match fs::metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     issues.push(format!(
@@ -346,7 +345,7 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
             } else {
                 plan.rows * def.width() as u64
             };
-            match fs::metadata(storage.join(&def.name)) {
+            match fs::metadata(storage.join(crate::types::column_file_name(&def.name))) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if plan.rows > 0 {
                         issues.push(format!(
@@ -377,9 +376,11 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
                     // generation (helper no-ops when no blob file
                     // sits beside the offsets).
                     if def.is_text_var_column() {
-                        if let Some(issue) =
-                            text_var_ref_issue(def, &storage.join(&def.name), storage)
-                        {
+                        if let Some(issue) = text_var_ref_issue(
+                            def,
+                            &storage.join(crate::types::column_file_name(&def.name)),
+                            storage,
+                        ) {
                             issues.push(issue);
                         }
                     }
@@ -425,6 +426,7 @@ pub(crate) fn metadata_issues(
     let mut issues = Vec::new();
     let mut warns = Vec::new();
     attrs_issues(part_root, storage, schema, &mut issues);
+    text_sidecar_issues(storage, schema, &mut issues);
     compression_manifest_issues(storage, schema, &mut issues);
     layout_issues(part_root, storage, schema, &mut issues, &mut warns);
     schema_header_issues(part_root, accepted_table_ids, &mut issues);
@@ -469,6 +471,90 @@ fn compression_manifest_issues(storage: &Path, schema: &[ColumnDef], issues: &mu
     }
     if let Err(e) = CompressionPlan::load(storage, schema) {
         issues.push(format!(".compression manifest invalid: {e}"));
+    }
+}
+
+/// TEXT sidecar audit (issue #290): `<col>.tid` / `<col>.tdict` /
+/// `<col>.tgi` are derived cold-read sidecars for a text-var column.
+/// This build's reader derives ids from the offsets+blob pair and
+/// never trusts those files, but a stray, foreign-generation or
+/// damaged triple must not pass `verify-data` / the backup
+/// pre-check silently (it could be copied into a tree a trusting
+/// build serves). A present triple is clean only when `.checksums`
+/// lists all three files with matching length+CRC32C — the same
+/// certification a writer must complete in the same publish. An
+/// incomplete triple, an unlisted file, or a CRC/length mismatch is
+/// a META issue; an absent triple is never flagged.
+///
+/// Issue #565/#566: derived names are built from the escaped
+/// column stem (`column_file_name`), which never contains `.`, so
+/// a legal quoted dotted column (`"col.tid"` — file `col%2Etid`)
+/// can never be mistaken for (or overwritten by) a derived
+/// sidecar (`col.tid`).
+fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<String>) {
+    // `.checksums` entries, parsed once: `None` when the sidecar is
+    // absent or unparseable (its own corruption verdict rides on
+    // the checksum report; here it simply certifies nothing).
+    let entries: Option<HashMap<crate::types::FileStem, (u64, u32)>> =
+        match fs::read(storage.join(CHECKSUMS_FILE)) {
+            Ok(bytes) => parse_checksums(&bytes)
+                .ok()
+                .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect()),
+            Err(_) => None,
+        };
+    for def in schema.iter().filter(|d| d.is_text_var_column()) {
+        let stem = crate::types::column_file_name(&def.name);
+        let names = [
+            format!("{stem}.tid"),
+            format!("{stem}.tdict"),
+            format!("{stem}.tgi"),
+        ];
+        let present: Vec<bool> = names.iter().map(|n| storage.join(n).is_file()).collect();
+        if !present.iter().any(|p| *p) {
+            continue;
+        }
+        if !present.iter().all(|p| *p) {
+            let missing: Vec<&str> = names
+                .iter()
+                .zip(&present)
+                .filter(|(_, p)| !**p)
+                .map(|(n, _)| n.as_str())
+                .collect();
+            issues.push(format!(
+                "TEXT sidecar triple for column {:?} in {} is incomplete \
+                 (.tid/.tdict/.tgi sidecar present but {} missing) — \
+                 uncertified derived sidecars are never trusted (#290)",
+                def.name,
+                storage.display(),
+                missing.join(", ")
+            ));
+            continue;
+        }
+        for name in &names {
+            let path = storage.join(name);
+            let certified = match (
+                &entries,
+                entries
+                    .as_ref()
+                    .and_then(|e| e.get(&crate::types::FileStem::from_encoded(name))),
+            ) {
+                (Some(_), Some(&(recorded_len, recorded_crc))) => {
+                    let len_ok = fs::metadata(&path).is_ok_and(|m| m.len() == recorded_len);
+                    len_ok && crc32c_of_prefix(&path, recorded_len).is_ok_and(|c| c == recorded_crc)
+                }
+                _ => false,
+            };
+            if !certified {
+                issues.push(format!(
+                    "TEXT sidecar {name} for column {:?} in {} is not certified \
+                     by .checksums (missing entry or length/CRC mismatch) — \
+                     uncertified .tid/.tdict/.tgi sidecars must never serve \
+                     rows (#290)",
+                    def.name,
+                    storage.display()
+                ));
+            }
+        }
     }
 }
 
@@ -534,7 +620,7 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
                             .iter()
                             .find(|d| d.is_timestamp_column() && d.name == *col)
                         {
-                            let ts_path = storage.join(&def.name);
+                            let ts_path = storage.join(crate::types::column_file_name(&def.name));
                             if ts_path.is_file() && is_sorted_i64_file(&ts_path) == Some(false) {
                                 issues.push(format!(
                                     ".attrs claims column {col:?} is sorted but its data \
@@ -1077,7 +1163,7 @@ fn parted_and_coverage_issues(
             None
         }
     };
-    let col_path = storage.join(&def.name);
+    let col_path = storage.join(crate::types::column_file_name(&def.name));
     let Ok(file) = File::open(&col_path) else {
         return; // absent (encoded column or missing file): length audit owns it
     };
@@ -1462,7 +1548,7 @@ pub(crate) fn cluster_file_issues(
     table: &str,
     schema: Option<&[ColumnDef]>,
 ) -> Vec<String> {
-    let path = root.join(format!("{table}.cluster"));
+    let path = root.join(format!("{}.cluster", crate::types::column_file_name(table)));
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -1503,7 +1589,9 @@ pub(crate) fn cluster_file_issues(
 /// the file exists in that shape (the shape issue itself is reported
 /// by [`cluster_file_issues`]).
 pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
-    let text = fs::read_to_string(root.join(format!("{table}.cluster"))).ok()?;
+    let text =
+        fs::read_to_string(root.join(format!("{}.cluster", crate::types::column_file_name(table))))
+            .ok()?;
     let col = text.trim();
     if col.is_empty() || col.split_whitespace().count() != 1 {
         return None;
@@ -1511,19 +1599,72 @@ pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
     Some(col.to_string())
 }
 
-/// Identity of a storage directory (device + inode on Unix), used
-/// to tell a superseded generation from the directory a sidecar
-/// write started on: a generation publish (or DROP) removes the
-/// old generation directory and a later publish may recreate the
-/// same generation name with different bytes.
+/// Identity of a storage directory: `(dev, ino, birth_s, birth_ns)`
+/// — device + inode PLUS the inode's birth (creation) time from
+/// statx, used to tell a superseded generation from the directory
+/// a sidecar write started on: a generation publish (or DROP)
+/// removes the old generation directory and a later publish may
+/// recreate the same generation name with different bytes (#562).
+/// `(dev, ino)` alone is NOT reuse-proof: ext4 (and other
+/// filesystems) hand a just-freed inode number straight back to
+/// the next mkdir, measured deterministic on dev-02's disk
+/// (same ino three recreations running, differing birth times).
+/// Birth time is allocated per inode object, so a recreated
+/// directory that reuses the number still differs in
+/// `(birth_s, birth_ns)`; unlike ctime/mtime it never changes
+/// for the life of an inode (entries added/removed inside the
+/// directory — our own staging files — must not look like a
+/// supersede). `(0, 0)` when the filesystem/kernel reports no
+/// birth time: the identity then degrades to the old `(dev, ino)`.
+pub(crate) type StorageDirIdentity = (u64, u64, i64, u32);
+
+/// Birth (creation) time of the object at `path` via statx
+/// (`STATX_BTIME`), `(0, 0)` when unavailable (non-Linux Unix,
+/// filesystem without birth timestamps, or statx failure).
 #[cfg(unix)]
-pub(crate) fn storage_dir_identity(storage: &Path) -> Option<(u64, u64)> {
+pub(crate) fn path_birth_time(path: &Path) -> (i64, u32) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return (0, 0);
+        };
+        let mut buf = std::mem::MaybeUninit::<libc::statx>::uninit();
+        let r = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                cpath.as_ptr(),
+                0,
+                libc::STATX_BTIME,
+                buf.as_mut_ptr(),
+            )
+        };
+        if r != 0 {
+            return (0, 0);
+        }
+        let st = unsafe { buf.assume_init() };
+        if st.stx_mask & libc::STATX_BTIME == 0 {
+            return (0, 0);
+        }
+        (st.stx_btime.tv_sec, st.stx_btime.tv_nsec)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        (0, 0)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn storage_dir_identity(storage: &Path) -> Option<StorageDirIdentity> {
     use std::os::unix::fs::MetadataExt as _;
-    fs::metadata(storage).ok().map(|m| (m.dev(), m.ino()))
+    let m = fs::metadata(storage).ok()?;
+    let (birth_s, birth_ns) = path_birth_time(storage);
+    Some((m.dev(), m.ino(), birth_s, birth_ns))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
+pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<StorageDirIdentity> {
     None
 }
 
@@ -1535,7 +1676,7 @@ pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
 /// pending-seal watermark clamp keeps any checkpoint from
 /// certifying the unpublished record, and a dropped partition
 /// has no sidecar to certify at all.
-pub(crate) fn storage_superseded(storage: &Path, identity: Option<(u64, u64)>) -> bool {
+pub(crate) fn storage_superseded(storage: &Path, identity: Option<StorageDirIdentity>) -> bool {
     if !storage.is_dir() {
         return true;
     }
@@ -1618,14 +1759,13 @@ pub(crate) fn segment_window_matches(
     ) -> Result<bool> {
         let end = start_row.saturating_add(row_count);
         if def.is_var_blob_storage() {
-            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
-            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &seg_path.to_string_lossy(),
+            let seg_path = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
             ));
-            let live_path = storage.join(&def.name);
-            let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &live_path.to_string_lossy(),
-            ));
+            let seg_blob = crate::types::var_blob_path(&seg_path);
+            let live_path = storage.join(crate::types::column_file_name(&def.name));
+            let live_blob = crate::types::var_blob_path(&live_path);
             let seg_offsets = read_var_offsets(&seg_path)?;
             if seg_offsets.len() as u64 != row_count.saturating_add(1) {
                 return Ok(false);
@@ -1665,12 +1805,15 @@ pub(crate) fn segment_window_matches(
         } else {
             let width = def.require_fixed_width()? as u64;
             let want = row_count.saturating_mul(width);
-            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
+            let seg_path = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
+            ));
             let seg_bytes = fs::read(&seg_path)?;
             if seg_bytes.len() as u64 != want {
                 return Ok(false);
             }
-            let live_path = storage.join(&def.name);
+            let live_path = storage.join(crate::types::column_file_name(&def.name));
             let mut live = File::open(&live_path)?;
             live.seek(SeekFrom::Start(start_row.saturating_mul(width)))?;
             let mut window = vec![0u8; want as usize];
@@ -1794,9 +1937,12 @@ pub(crate) fn segment_rows_present(
     }
     let check = || -> Result<bool> {
         // Live row count must be unambiguous across columns.
-        let mut counts = schema
-            .iter()
-            .map(|def| live_rows(def, &storage.join(&def.name)));
+        let mut counts = schema.iter().map(|def| {
+            live_rows(
+                def,
+                &storage.join(crate::types::column_file_name(&def.name)),
+            )
+        });
         let first = match counts.next() {
             Some(r) => r?,
             None => 0,
@@ -1813,15 +1959,14 @@ pub(crate) fn segment_rows_present(
             std::collections::HashMap::new();
         let mut live_keys: Vec<Vec<u8>> = vec![Vec::new(); live_total as usize];
         for def in schema {
-            let seg_path = partition_root.join(seg_file_name(txid, &def.name));
-            let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &seg_path.to_string_lossy(),
+            let seg_path = partition_root.join(seg_file_name(
+                txid,
+                &crate::types::column_file_name(&def.name),
             ));
+            let seg_blob = crate::types::var_blob_path(&seg_path);
             let seg_cells = column_cells(def, &seg_path, &seg_blob, row_count)?;
-            let live_path = storage.join(&def.name);
-            let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                &live_path.to_string_lossy(),
-            ));
+            let live_path = storage.join(crate::types::column_file_name(&def.name));
+            let live_blob = crate::types::var_blob_path(&live_path);
             let live_cells = column_cells(def, &live_path, &live_blob, live_total)?;
             for (i, cell) in seg_cells.iter().enumerate() {
                 seg_keys[i].extend_from_slice(cell);

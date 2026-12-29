@@ -235,7 +235,7 @@ pub(crate) fn compute_perm(
 /// the old whole-file read). A present file whose length is not a
 /// multiple of `width` is corrupt, exactly as before.
 fn map_column(dir: &Path, name: &str, width: usize) -> Result<Option<Mmap>> {
-    let path = dir.join(name);
+    let path = dir.join(crate::types::column_file_name(name));
     match std::fs::metadata(&path) {
         Ok(meta) => {
             let len = meta.len();
@@ -421,10 +421,8 @@ pub(crate) fn write_permuted_var_column(
     patch: Option<&crate::partition::UpdatedColumnPatch>,
     crc_rows: usize,
 ) -> Result<()> {
-    let offsets_path = storage.join(&def.name);
-    let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-        &offsets_path.to_string_lossy(),
-    ));
+    let offsets_path = storage.join(crate::types::column_file_name(&def.name));
+    let blob_path = crate::types::var_blob_path(&offsets_path);
     let raw = std::fs::read(&offsets_path).unwrap_or_default();
     if !raw.len().is_multiple_of(8) {
         return Err(Error::CorruptColumnFile(format!(
@@ -513,9 +511,7 @@ pub(crate) fn write_permuted_var_column(
 
     // Blob first: offsets become readable only once their records are
     // durable in the new generation.
-    let out_blob_path = PathBuf::from(crate::types::var_blob_file_name(
-        &out_path.to_string_lossy(),
-    ));
+    let out_blob_path = crate::types::var_blob_path(out_path);
     std::fs::write(&out_blob_path, &out_blob)?;
     std::fs::File::open(&out_blob_path)?.sync_all()?;
     std::fs::write(out_path, &out_offsets)?;
@@ -719,10 +715,10 @@ pub(crate) fn layout_desc_for_body(
 
 fn remove_generation_files(root: &Path, schema: &[ColumnDef], cluster_col: &str) {
     for def in schema {
-        let _ = std::fs::remove_file(root.join(&def.name));
-        let _ = std::fs::remove_file(PathBuf::from(crate::types::var_blob_file_name(
-            &root.join(&def.name).to_string_lossy(),
-        )));
+        let _ = std::fs::remove_file(root.join(crate::types::column_file_name(&def.name)));
+        let _ = std::fs::remove_file(crate::types::var_blob_path(
+            &root.join(crate::types::column_file_name(&def.name)),
+        ));
         let _ = std::fs::remove_file(crate::attributes::GroupIndex::file_path(root, &def.name));
     }
     let _ = std::fs::remove_file(PartedIndex::file_path(root, cluster_col));
@@ -947,7 +943,7 @@ pub fn seal_partition_dir(
                 &source_storage,
                 def,
                 &perm,
-                &tmp_dir.join(&def.name),
+                &tmp_dir.join(crate::types::column_file_name(&def.name)),
                 &mut body_crc_stream,
                 patch,
                 perm.len(),
@@ -957,7 +953,7 @@ pub fn seal_partition_dir(
                 &source_storage,
                 def,
                 &perm,
-                &tmp_dir.join(&def.name),
+                &tmp_dir.join(crate::types::column_file_name(&def.name)),
                 &mut body_crc_stream,
                 patch,
                 perm.len(),
@@ -1207,11 +1203,14 @@ pub(crate) fn build_sealed_generation(
     };
     let physical = match &plan {
         Some(plan) => plan.rows_usize(),
-        None => match std::fs::metadata(storage.join(&cluster_def.name)) {
-            Ok(meta) => (meta.len() / cluster_def.width() as u64) as usize,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(Error::Io(e)),
-        },
+        None => {
+            match std::fs::metadata(storage.join(crate::types::column_file_name(&cluster_def.name)))
+            {
+                Ok(meta) => (meta.len() / cluster_def.width() as u64) as usize,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
     };
     let rows = target_rows.min(physical);
     let deleted = crate::partition::load_deleted_state(root, rows as u64)?;
@@ -1249,7 +1248,7 @@ pub(crate) fn build_sealed_generation(
                 &read_dir,
                 def,
                 &perm,
-                &tmp_dir.join(&def.name),
+                &tmp_dir.join(crate::types::column_file_name(&def.name)),
                 &mut body_crc_stream,
                 patch,
                 perm.len(),
@@ -1259,7 +1258,7 @@ pub(crate) fn build_sealed_generation(
                 &read_dir,
                 def,
                 &perm,
-                &tmp_dir.join(&def.name),
+                &tmp_dir.join(crate::types::column_file_name(&def.name)),
                 &mut body_crc_stream,
                 patch,
                 perm.len(),
@@ -1344,7 +1343,7 @@ pub(crate) fn merge_tail_into(
             continue;
         }
         let width = def.require_fixed_width()?;
-        let src_path = source_storage.join(&def.name);
+        let src_path = source_storage.join(crate::types::column_file_name(&def.name));
         let meta = match std::fs::metadata(&src_path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1360,7 +1359,7 @@ pub(crate) fn merge_tail_into(
         source.seek(SeekFrom::Start(start))?;
         let mut file = std::fs::OpenOptions::new()
             .append(true)
-            .open(tmp_dir.join(&def.name))?;
+            .open(tmp_dir.join(crate::types::column_file_name(&def.name)))?;
         let mut buf = vec![0u8; 1 << 20];
         let mut left = end - start;
         while left > 0 {
@@ -1390,10 +1389,8 @@ fn merge_tail_var_into(
     to_row: usize,
 ) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let src_offsets_path = source_storage.join(&def.name);
-    let src_blob_path = PathBuf::from(crate::types::var_blob_file_name(
-        &src_offsets_path.to_string_lossy(),
-    ));
+    let src_offsets_path = source_storage.join(crate::types::column_file_name(&def.name));
+    let src_blob_path = crate::types::var_blob_path(&src_offsets_path);
     let available = match std::fs::metadata(&src_offsets_path) {
         Ok(m) => ((m.len() / 8) as usize).saturating_sub(1),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1404,10 +1401,8 @@ fn merge_tail_var_into(
     if from >= to {
         return Ok(());
     }
-    let dst_offsets_path = tmp_dir.join(&def.name);
-    let dst_blob_path = PathBuf::from(crate::types::var_blob_file_name(
-        &dst_offsets_path.to_string_lossy(),
-    ));
+    let dst_offsets_path = tmp_dir.join(crate::types::column_file_name(&def.name));
+    let dst_blob_path = crate::types::var_blob_path(&dst_offsets_path);
     let dst_base = std::fs::metadata(&dst_blob_path).map_or(0, |m| m.len());
 
     // Text-var tail (#360): a dictionary-reference record carries an
@@ -1599,7 +1594,7 @@ fn validate_sealed_generation(
 ) -> Result<()> {
     let mut common_rows: Option<u64> = None;
     for def in schema {
-        let path = tmp_dir.join(&def.name);
+        let path = tmp_dir.join(crate::types::column_file_name(&def.name));
         let meta = std::fs::metadata(&path).map_err(|e| {
             Error::CorruptColumnFile(format!(
                 "sealed generation {} is incomplete: missing column file {} ({e})",
@@ -1608,8 +1603,7 @@ fn validate_sealed_generation(
             ))
         })?;
         let rows = if def.is_var_blob_storage() {
-            let blob_path =
-                PathBuf::from(crate::types::var_blob_file_name(&path.to_string_lossy()));
+            let blob_path = crate::types::var_blob_path(&path);
             if !blob_path.is_file() {
                 return Err(Error::CorruptColumnFile(format!(
                     "sealed generation {} is incomplete: missing var-numeric blob {}",
@@ -1675,7 +1669,10 @@ fn validate_sealed_generation(
             )));
         }
     }
-    let parted_path = tmp_dir.join(format!("{cluster_col}.parted"));
+    let parted_path = tmp_dir.join(format!(
+        "{}.parted",
+        crate::types::column_file_name(cluster_col)
+    ));
     if !parted_path.is_file() {
         return Err(Error::CorruptColumnFile(format!(
             "sealed generation {} is incomplete: missing parted index {}",
@@ -1819,7 +1816,10 @@ pub(crate) fn publish_built_generation(
         // (`ts_tail_continues_sorted`); any doubt stays false.
         let non_empty_slices = built.offsets.windows(2).filter(|w| w[1] > w[0]).count();
         let sorted = non_empty_slices <= 1
-            && ts_tail_continues_sorted(&gen_dir.join(&def.name), built.body_rows);
+            && ts_tail_continues_sorted(
+                &gen_dir.join(crate::types::column_file_name(&def.name)),
+                built.body_rows,
+            );
         flags.insert(def.name.clone(), sorted);
     }
     attributes::write_attrs_atomic_cluster(root, &flags, Some(cluster_col))?;
@@ -2132,7 +2132,11 @@ mod tests {
         }
         let off_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
         write_col(&part, "n", &off_bytes);
-        write_col(&part, &crate::types::var_blob_file_name("n"), &blob);
+        write_col(
+            &part,
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("n")),
+            &blob,
+        );
 
         let out = seal_partition_dir(&part, &schema, "sym").expect("seal");
         assert!(!out.already_sealed);
@@ -2147,8 +2151,10 @@ mod tests {
             .iter()
             .map(|c| u64::from_le_bytes(*c))
             .collect();
-        let new_blob = std::fs::read(storage.join(crate::types::var_blob_file_name("n")))
-            .expect("sealed blob");
+        let new_blob = std::fs::read(storage.join(crate::types::var_blob_file_name(
+            &crate::types::column_file_name("n"),
+        )))
+        .expect("sealed blob");
         assert_eq!(new_offsets.len(), values.len() + 1);
         assert_eq!(new_offsets[0], 0);
         let got: Vec<Option<String>> = (0..values.len())
@@ -2224,7 +2230,11 @@ mod tests {
                 .flat_map(|o| o.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        write_col(&src, &crate::types::var_blob_file_name("tag"), &blob);
+        write_col(
+            &src,
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("tag")),
+            &blob,
+        );
 
         // Built body: permuted literals t9, t11, t12 (11 bytes).
         let mut dst_blob: Vec<u8> = Vec::new();
@@ -2240,7 +2250,11 @@ mod tests {
                 .flat_map(|o| o.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        write_col(&dst, &crate::types::var_blob_file_name("tag"), &dst_blob);
+        write_col(
+            &dst,
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("tag")),
+            &dst_blob,
+        );
 
         merge_tail_into(&src, &dst, &schema, 3, 7).expect("tail merge");
         let raw_offsets = std::fs::read(dst.join("tag")).expect("dst offsets");
@@ -2250,8 +2264,10 @@ mod tests {
             .iter()
             .map(|c| u64::from_le_bytes(*c))
             .collect();
-        let new_blob =
-            std::fs::read(dst.join(crate::types::var_blob_file_name("tag"))).expect("dst blob");
+        let new_blob = std::fs::read(dst.join(crate::types::var_blob_file_name(
+            &crate::types::column_file_name("tag"),
+        )))
+        .expect("dst blob");
         assert_eq!(
             crate::types::text_var_pair_first_bad_row(&new_offsets, &new_blob),
             None,
@@ -2297,11 +2313,15 @@ mod tests {
         );
         write_col(
             &bad_src,
-            &crate::types::var_blob_file_name("tag"),
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("tag")),
             &bad_blob,
         );
         write_col(&bad_dst, "tag", &0u64.to_le_bytes());
-        write_col(&bad_dst, &crate::types::var_blob_file_name("tag"), &[]);
+        write_col(
+            &bad_dst,
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("tag")),
+            &[],
+        );
         let err = merge_tail_into(&bad_src, &bad_dst, &schema, 1, 2)
             .expect_err("out-of-blob reference must refuse");
         assert!(
@@ -2385,7 +2405,11 @@ mod tests {
                 .flat_map(|o| o.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        write_col(&part, &crate::types::var_blob_file_name("n"), &blob);
+        write_col(
+            &part,
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("n")),
+            &blob,
+        );
 
         let built = build_sealed_generation(&part, &schema, "sym", 5, false).expect("build");
         let out = publish_built_generation(&part, &schema, "sym", built, None, false)
@@ -2539,7 +2563,11 @@ mod tests {
                 .flat_map(|o| o.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        write_col(&src, &crate::types::var_blob_file_name("n"), &blob);
+        write_col(
+            &src,
+            &crate::types::var_blob_file_name(&crate::types::column_file_name("n")),
+            &blob,
+        );
         let perm = [4u32, 1, 2, 0, 3];
         let crc_rows = 3usize;
         let mut crc = crate::partition::Crc32cStream::new();
@@ -2560,9 +2588,7 @@ mod tests {
         // All five permuted rows are written even though only the first
         // three enter the body-content CRC.
         assert_eq!(out_offsets, vec![0, 2, 2, 5, 7, 8]);
-        let out_blob = PathBuf::from(crate::types::var_blob_file_name(
-            &out.join("n").to_string_lossy(),
-        ));
+        let out_blob = crate::types::var_blob_path(&out.join("n"));
         assert_eq!(std::fs::read(out_blob).expect("blob").len(), 8);
     }
 }

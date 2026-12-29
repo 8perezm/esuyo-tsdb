@@ -766,9 +766,10 @@ impl CopyTxState {
                     }?;
                     let part_root = date_root.join(&self.table);
                     for def in handle.schema() {
-                        files.push(
-                            part_root.join(crate::partition::seg_file_name(self.txid, &def.name)),
-                        );
+                        files.push(part_root.join(crate::partition::seg_file_name(
+                            self.txid,
+                            &crate::types::column_file_name(&def.name),
+                        )));
                     }
                 }
                 crate::partition::fan_out(
@@ -996,7 +997,10 @@ impl CopyTxState {
             }?;
             let part_root = date_root.join(&self.table);
             for def in handle.schema() {
-                files.push(part_root.join(crate::partition::seg_file_name(self.txid, &def.name)));
+                files.push(part_root.join(crate::partition::seg_file_name(
+                    self.txid,
+                    &crate::types::column_file_name(&def.name),
+                )));
             }
             dirs.push(part_root);
         }

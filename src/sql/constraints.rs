@@ -29,7 +29,10 @@ use super::value::{SqlType, Value};
 
 /// Path of a table's constraint sidecar (`<root>/<table>.constraints`).
 pub(crate) fn constraints_path(root: &Path, table: &str) -> PathBuf {
-    root.join(format!("{table}.constraints"))
+    root.join(format!(
+        "{}.constraints",
+        crate::types::column_file_name(table)
+    ))
 }
 
 /// Persist `state` for `table` (atomic temp-file + rename + fsync,
@@ -86,7 +89,10 @@ pub(crate) fn rename_constraints_file(root: &Path, old: &str, new: &str) -> std:
 /// Remove a table's constraint sidecar (DROP TABLE / rename-away).
 pub(crate) fn remove_constraints_file(root: &Path, table: &str) {
     let _ = std::fs::remove_file(constraints_path(root, table));
-    let _ = std::fs::remove_file(root.join(format!("{table}.constraints.tmp")));
+    let _ = std::fs::remove_file(root.join(format!(
+        "{}.constraints.tmp",
+        crate::types::column_file_name(table)
+    )));
     crate::partition::sync_dir_best_effort(root);
 }
 

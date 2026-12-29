@@ -90,8 +90,8 @@ use crate::partition::{
     checksums_staging_path, crc32c_fast, crc32c_full_and_prefix, crc32c_of_prefix,
     current_layout_desc, is_generation_name, live_partition_rows, parse_checksums,
     resolve_storage_dir, storage_dir_identity, storage_superseded, sync_dir, writer_guard_entry,
-    LayoutDesc, CHECKSUMS_FILE, CHECKSUMS_HEADER, DELETED_POINTER_FILE, LEGACY_GEN_NAME,
-    UPDATED_POINTER_FILE,
+    LayoutDesc, StorageDirIdentity, CHECKSUMS_FILE, CHECKSUMS_HEADER, DELETED_POINTER_FILE,
+    LEGACY_GEN_NAME, UPDATED_POINTER_FILE,
 };
 use crate::types::{ColumnDef, DISK_FORMAT_VERSION};
 
@@ -254,19 +254,39 @@ impl CertifyOutcome {
     }
 }
 
-/// `(dev, ino, len)` identity of a file for capture/re-verify; inode
-/// and device are 0 on non-unix platforms (length-only there).
-fn file_identity(path: &Path) -> Option<(u64, u64, u64)> {
+/// File identity for capture/re-verify:
+/// `(dev, ino, len, birth_s, birth_ns, mtime_s, mtime_ns)`.
+/// `(dev, ino, len)` alone is fooled by inode reuse (#562): a
+/// column file deleted and recreated under the same name gets
+/// the same `(dev, ino)` back on ext4 and, with the same length,
+/// compared equal to the capture — certifying the old
+/// generation's CRCs over the new bytes. Birth time (per inode
+/// object, immutable) separates the reused number; mtime catches
+/// an in-place same-length rewrite. Neither moves on a plain
+/// read, so verification of an unchanged file still compares
+/// equal. Dev/ino/birth/mtime are 0 on non-unix (length-only).
+type FileIdentity = (u64, u64, u64, i64, u32, i64, u32);
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino(), meta.len()))
+        let (birth_s, birth_ns) = crate::partition::path_birth_time(path);
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            birth_s,
+            birth_ns,
+            meta.mtime(),
+            meta.mtime_nsec() as u32,
+        ))
     }
     #[cfg(not(unix))]
     {
         let _ = &meta;
-        Some((0, 0, meta.len()))
+        Some((0, 0, meta.len(), 0, 0, 0, 0))
     }
 }
 
@@ -275,8 +295,8 @@ struct CapturedColumn {
     file: PathBuf,
     /// Live-generation file name (for the sidecar cache; `.cz`
     /// containers are excluded there, mirroring the old writer).
-    sidecar_name: Option<String>,
-    identity: Option<(u64, u64, u64)>,
+    sidecar_name: Option<crate::types::FileStem>,
+    identity: Option<FileIdentity>,
 }
 
 struct CapturedOverlay {
@@ -294,11 +314,13 @@ struct Captured {
     schema_table_id: Option<u64>,
     generation: Option<String>,
     storage: PathBuf,
-    /// `(dev, ino)` of `storage` at capture time (round-2 Finding C
-    /// hardening): a generation directory removed and recreated
-    /// under the same name with byte-identical contents must not
-    /// compare equal to the capture that read the old directory.
-    storage_identity: Option<(u64, u64)>,
+    /// [`StorageDirIdentity`] of `storage` at capture time
+    /// (round-2 Finding C hardening, #562): a generation
+    /// directory removed and recreated under the same name with
+    /// byte-identical contents must not compare equal to the
+    /// capture that read the old directory — birth time separates
+    /// a directory that reused the same inode number.
+    storage_identity: Option<StorageDirIdentity>,
     layout: LayoutDesc,
     rows: u64,
     columns: Vec<CapturedColumn>,
@@ -313,12 +335,13 @@ struct Captured {
 }
 
 /// Identity fields the re-verification compares (schema, generation,
-/// storage `(dev, ino)`, layout, rows, closed flag, attrs bytes) —
-/// everything the candidate depends on; CRCs are computed off-lock last.
+/// storage [`StorageDirIdentity`], layout, rows, closed flag, attrs
+/// bytes) — everything the candidate depends on; CRCs are computed
+/// off-lock last.
 type IdentityKey = (
     Vec<u8>,
     Option<String>,
-    Option<(u64, u64)>,
+    Option<StorageDirIdentity>,
     LayoutDesc,
     u64,
     bool,
@@ -326,7 +349,11 @@ type IdentityKey = (
 );
 
 /// Per-column identity compared by the re-verification.
-type ColumnKey = (String, ManifestColumnKind, Option<(u64, u64, u64)>);
+type ColumnKey = (
+    crate::types::FileStem,
+    ManifestColumnKind,
+    Option<FileIdentity>,
+);
 
 impl Captured {
     fn identity_key(&self) -> IdentityKey {
@@ -420,43 +447,49 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
     let compressed = layout.codec_crc != 0;
     let mut columns = Vec::new();
     for def in schema {
+        let stem = crate::types::column_file_name(&def.name);
         if def.is_var_blob_storage() {
-            let off_path = storage.join(&def.name);
+            let off_path = storage.join(&stem);
             columns.push(CapturedColumn {
                 identity: file_identity(&off_path),
                 col: ManifestColumn {
-                    name: def.name.clone(),
+                    name: stem.clone(),
                     kind: ManifestColumnKind::VarOffset,
                     len: fs::metadata(&off_path).map(|m| m.len()).unwrap_or(0),
                     crc: 0,
                 },
                 file: off_path,
-                sidecar_name: Some(def.name.clone()),
+                sidecar_name: Some(stem.clone()),
             });
-            let blob_name = crate::types::var_blob_file_name(&def.name);
+            let blob_name = crate::types::var_blob_file_name(&stem);
             let blob_path = storage.join(&blob_name);
             columns.push(CapturedColumn {
                 identity: file_identity(&blob_path),
                 col: ManifestColumn {
-                    name: blob_name.clone(),
+                    name: crate::types::FileStem::from_encoded(&blob_name),
                     kind: ManifestColumnKind::VarBlob,
                     len: fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0),
                     crc: 0,
                 },
                 file: blob_path,
-                sidecar_name: Some(blob_name),
+                sidecar_name: Some(crate::types::FileStem::from_encoded(&blob_name)),
             });
         } else {
-            let cz_path = storage.join(crate::compress::cz_file_name(&def.name));
-            let (file, sidecar_name) = if compressed && cz_path.is_file() {
-                (cz_path, None)
+            let cz_name = crate::compress::cz_file_name(&stem);
+            let cz_path = storage.join(&cz_name);
+            let (file, col_name, sidecar_name) = if compressed && cz_path.is_file() {
+                (
+                    cz_path,
+                    crate::types::FileStem::from_encoded(&cz_name),
+                    None,
+                )
             } else {
-                (storage.join(&def.name), Some(def.name.clone()))
+                (storage.join(&stem), stem.clone(), Some(stem.clone()))
             };
             columns.push(CapturedColumn {
                 identity: file_identity(&file),
                 col: ManifestColumn {
-                    name: def.name.clone(),
+                    name: col_name,
                     kind: ManifestColumnKind::Fixed,
                     len: fs::metadata(&file).map(|m| m.len()).unwrap_or(0),
                     crc: 0,
@@ -648,7 +681,10 @@ fn run_sidecar_pause_hook(storage: &Path) {
 /// Returns the sidecar path (`None` when the storage generation was
 /// superseded mid-write — the publisher owns the new generation's
 /// sidecar). A no-change sidecar is left untouched.
-fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Option<PathBuf>> {
+fn ensure_sidecar(
+    storage: &Path,
+    entries: &[(crate::types::FileStem, u64, u32)],
+) -> Result<Option<PathBuf>> {
     let mut content = String::from(CHECKSUMS_HEADER);
     content.push('\n');
     for (name, len, crc) in entries {
@@ -673,7 +709,7 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
     // A superseded storage is not an error — the publisher owns
     // the new generation's sidecar (written at its flip) — so
     // every staging failure below first asks whether the directory
-    // is still the one this refresh started on (device+inode) and
+    // is still the one this refresh started on (storage identity) and
     // skips (`Ok(None)`) when it is not. The staging name comes
     // from the shared `checksums_staging_path` counter, so the
     // sibling integrity writer can no longer hand the same temp
@@ -702,7 +738,7 @@ fn ensure_sidecar(storage: &Path, entries: &[(String, u64, u32)]) -> Result<Opti
     }
     if let Err(e) = fs::rename(&tmp, &target) {
         // Only a superseded generation may skip: the discriminator
-        // is the storage directory's `(dev, ino)` identity, sampled
+        // is the storage directory's identity (incl. birth time, #562), sampled
         // BEFORE the staging file is removed. Never gate on
         // `!tmp.exists()` after `remove_file(&tmp)` — that is always
         // true and would swallow every real rename IO error
@@ -865,7 +901,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
                 };
             }
         };
-        let sidecar: std::collections::HashMap<String, (u64, u32)> = match fs::read(
+        let sidecar: std::collections::HashMap<crate::types::FileStem, (u64, u32)> = match fs::read(
             cap.storage.join(CHECKSUMS_FILE),
         ) {
             Ok(bytes) => match parse_checksums(&bytes) {
@@ -953,7 +989,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
     }
 
     // ---- Phase 2 (off-lock): per-column CRCs with prefix verify.
-    let prev_cols: std::collections::HashMap<String, (u64, u32)> = prev
+    let prev_cols: std::collections::HashMap<crate::types::FileStem, (u64, u32)> = prev
         .map(|p| {
             p.columns
                 .iter()
@@ -962,7 +998,7 @@ pub(crate) fn certify_partition(req: &CertifyRequest<'_>) -> Result<CertifyOutco
         })
         .unwrap_or_default();
     let mut manifest_columns: Vec<ManifestColumn> = Vec::new();
-    let mut sidecar_entries: Vec<(String, u64, u32)> = Vec::new();
+    let mut sidecar_entries: Vec<(crate::types::FileStem, u64, u32)> = Vec::new();
     for col in cap.columns.iter_mut() {
         let name = col.col.name.clone();
         let recorded_manifest = prev_cols.get(&name).copied();
@@ -1319,7 +1355,7 @@ enum ColumnCrcError {
 /// and return `(len, full_crc)` over exactly the captured length.
 fn compute_column_crc(
     file: &Path,
-    identity: (u64, u64, u64),
+    identity: FileIdentity,
     recorded_manifest: Option<(u64, u32)>,
     recorded_sidecar: Option<(u64, u32)>,
 ) -> std::result::Result<(u64, u32), ColumnCrcError> {
@@ -1637,21 +1673,22 @@ fn verify_partition_once(
             && p.schema_crc == cap.schema_crc
             && p.layout == cap.layout
     });
-    let prev_cols: std::collections::HashMap<String, (u64, u32)> = if manifest_applies {
-        prev_manifest
-            .as_ref()
-            .map(|p| {
-                p.columns
-                    .iter()
-                    .map(|c| (c.name.clone(), (c.len, c.crc)))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Default::default()
-    };
+    let prev_cols: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
+        if manifest_applies {
+            prev_manifest
+                .as_ref()
+                .map(|p| {
+                    p.columns
+                        .iter()
+                        .map(|c| (c.name.clone(), (c.len, c.crc)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
     let sidecar_path = cap.storage.join(CHECKSUMS_FILE);
-    let sidecar_recorded: std::collections::HashMap<String, (u64, u32)> =
+    let sidecar_recorded: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
         match fs::read(&sidecar_path) {
             Ok(bytes) => parse_checksums(&bytes)
                 .map(|entries| {
@@ -1850,7 +1887,8 @@ mod tests {
     /// publisher owns the new generation's sidecar.
     #[test]
     fn ensure_sidecar_skips_storage_superseded_mid_write() {
-        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let entries: Vec<(crate::types::FileStem, u64, u32)> =
+            vec![(crate::types::column_file_name("px"), 8, 0x1234_5678)];
 
         // Case 1: storage removed between staging write and rename.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1913,13 +1951,14 @@ mod tests {
     /// on a LIVE storage directory must propagate — only a
     /// superseded generation may be skipped. `.checksums` exists as
     /// a directory, so `fs::rename(staging, target)` fails EISDIR
-    /// while the storage `(dev, ino)` is unchanged. N=3 storages,
+    /// while the storage identity is unchanged. N=3 storages,
     /// plus a retry-after-removing-the-blocker case (the writer
     /// must not wedge: once the cause is gone the same call
     /// publishes).
     #[test]
     fn ensure_sidecar_rename_io_error_propagates_on_live_storage() {
-        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let entries: Vec<(crate::types::FileStem, u64, u32)> =
+            vec![(crate::types::column_file_name("px"), 8, 0x1234_5678)];
         for case in 0..3 {
             let dir = tempfile::tempdir().expect("tempdir");
             let storage = dir.path().join("gen-000001");
@@ -1953,7 +1992,8 @@ mod tests {
     #[test]
     fn ensure_sidecar_create_io_error_propagates_on_live_storage() {
         use std::os::unix::fs::PermissionsExt as _;
-        let entries: Vec<(String, u64, u32)> = vec![("px".to_string(), 8, 0x1234_5678)];
+        let entries: Vec<(crate::types::FileStem, u64, u32)> =
+            vec![(crate::types::column_file_name("px"), 8, 0x1234_5678)];
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = dir.path().join("gen-000001");
         fs::create_dir_all(&storage).expect("storage dir");
@@ -1999,7 +2039,10 @@ mod tests {
         );
         write_partition_checksums(&storage, &[]).expect("integrity sidecar");
         set_sidecar_pause_hook(storage.clone(), observe(&seen, storage.clone()));
-        let _ = ensure_sidecar(&storage, &[("px".to_string(), 8, 0x1234_5678)]);
+        let _ = ensure_sidecar(
+            &storage,
+            &[(crate::types::column_file_name("px"), 8, 0x1234_5678)],
+        );
         let names = seen.lock().expect("lock").clone();
         eprintln!("both_checksums_writers_use_distinct_staging_names: N=2 names={names:?}");
         assert_eq!(
@@ -2019,15 +2062,18 @@ mod tests {
         }
     }
 
-    /// #487 round 2 (review Finding C): the capture identity key
-    /// includes the storage directory's `(dev, ino)`, so a
-    /// generation removed and recreated under the same name (same
-    /// contents, different directory) never compares equal to the
-    /// capture that read the old directory — the re-verification
-    /// defers instead of certifying against the wrong generation.
+    /// #487 round 2 (review Finding C) + #562: the capture
+    /// identity key includes the storage directory's
+    /// [`StorageDirIdentity`], so a generation removed and
+    /// recreated under the same name (same contents, different
+    /// directory) never compares equal to the capture that read
+    /// the old directory — the re-verification defers instead of
+    /// certifying against the wrong generation. On ext4 the
+    /// recreated directory reuses the same inode number, so the
+    /// birth-time component is what separates them.
     #[test]
     fn captured_identity_key_includes_storage_dev_ino() {
-        fn captured(storage_identity: Option<(u64, u64)>) -> Captured {
+        fn captured(storage_identity: Option<StorageDirIdentity>) -> Captured {
             Captured {
                 table: "t".to_string(),
                 date: crate::types::Date::new(2026, 12, 11).expect("date"),
@@ -2051,21 +2097,79 @@ mod tests {
                 attrs_torn: false,
             }
         }
-        let base = captured(Some((10, 100)));
+        let base = captured(Some((10, 100, 5, 7)));
         assert_eq!(
             base.identity_key(),
-            captured(Some((10, 100))).identity_key()
+            captured(Some((10, 100, 5, 7))).identity_key()
         );
         assert_ne!(
             base.identity_key(),
-            captured(Some((10, 101))).identity_key(),
+            captured(Some((10, 101, 5, 7))).identity_key(),
             "recreated generation dir (new ino) must not compare equal"
         );
         assert_ne!(
             base.identity_key(),
-            captured(Some((11, 100))).identity_key(),
+            captured(Some((11, 100, 5, 7))).identity_key(),
             "moved generation dir (new dev) must not compare equal"
         );
-        eprintln!("captured_identity_key_includes_storage_dev_ino: N=3 comparisons");
+        assert_ne!(
+            base.identity_key(),
+            captured(Some((10, 100, 6, 7))).identity_key(),
+            "recreated generation dir (same ino reused, later birth) must not compare equal (#562)"
+        );
+        assert_ne!(
+            base.identity_key(),
+            captured(Some((10, 100, 5, 8))).identity_key(),
+            "recreated generation dir (same ino, birth ns differs) must not compare equal (#562)"
+        );
+        eprintln!("captured_identity_key_includes_storage_dev_ino: N=5 comparisons");
+    }
+
+    /// #562: `file_identity` must change when a column file is
+    /// deleted and recreated with the same length under the same
+    /// name — ext4 hands the freed inode number straight back, so
+    /// `(dev, ino, len)` alone compared a replaced file equal to
+    /// the capture and certification could publish the old
+    /// generation's CRCs over the new bytes. Birth time (and
+    /// mtime) separate the replacement; an unchanged file keeps
+    /// its identity across reads. N=3 recreations (+ happy-path
+    /// and in-place-rewrite checks).
+    #[cfg(unix)]
+    #[test]
+    fn file_identity_changes_on_recreate_even_if_ino_reused_562() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("col.bin");
+        fs::write(&file, b"12345678").expect("write col");
+        let mut prev = file_identity(&file).expect("identity");
+        // A plain read must not move the identity (no atime/ctime
+        // components, by design).
+        let _ = fs::read(&file).expect("read col");
+        assert_eq!(
+            file_identity(&file),
+            Some(prev),
+            "read must not change identity"
+        );
+        for case in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            fs::remove_file(&file).expect("remove col");
+            fs::write(&file, b"87654321").expect("recreate col, same length");
+            let now = file_identity(&file).expect("identity");
+            assert_ne!(
+                now, prev,
+                "case {case}: recreated file must not reuse the identity \
+                 (dev={} ino={} len={} prev={prev:?} now={now:?})",
+                now.0, now.1, now.2
+            );
+            prev = now;
+        }
+        // In-place same-length rewrite: mtime separates it.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&file, b"abcdefgh").expect("in-place rewrite");
+        assert_ne!(
+            file_identity(&file),
+            Some(prev),
+            "in-place same-length rewrite must change identity"
+        );
+        eprintln!("file_identity_changes_on_recreate_even_if_ino_reused_562: N=3 recreations + read + rewrite");
     }
 }

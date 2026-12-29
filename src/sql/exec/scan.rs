@@ -2713,7 +2713,7 @@ pub(super) fn estimate_table_rows(engine: &crate::Engine, name: &str) -> Option<
                 total += crate::partition::live_partition_rows(&part_root, handle.schema()) as u64;
                 continue;
             }
-            let path = storage.join(&first.name);
+            let path = storage.join(crate::types::column_file_name(&first.name));
             match std::fs::metadata(&path) {
                 Ok(m) => {
                     total += if is_var {

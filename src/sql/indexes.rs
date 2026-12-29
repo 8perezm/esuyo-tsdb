@@ -736,7 +736,12 @@ impl SecondaryIndex {
     // treated as absent (rebuilt in background, never trusted).
 
     fn sidecar_path(dir: &std::path::Path, index_name: &str) -> std::path::PathBuf {
-        dir.join(format!("{index_name}.sidx"))
+        // Escaped stem (#565/#566): an index name becomes a file
+        // stem the same way a column name does.
+        dir.join(format!(
+            "{}.sidx",
+            crate::types::column_file_name(index_name)
+        ))
     }
 
     fn fnv1a64(parts: &[&[u8]]) -> u64 {
@@ -778,7 +783,10 @@ impl SecondaryIndex {
         bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         bytes.extend_from_slice(generation.as_bytes());
         bytes.extend_from_slice(&payload);
-        let tmp = dir.join(format!("{index_name}.sidx.tmp"));
+        let tmp = dir.join(format!(
+            "{}.sidx.tmp",
+            crate::types::column_file_name(index_name)
+        ));
         {
             use std::io::Write as _;
             let mut f = std::fs::File::create(&tmp)?;

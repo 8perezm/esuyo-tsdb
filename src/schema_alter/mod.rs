@@ -189,6 +189,7 @@ use self::typed::scalar_at;
 use self::typed::scalar_at_mem;
 use self::typed::scalar_to_decimal_opt;
 use self::typed::type_err;
+use self::typed::var_default_record;
 use self::typed::write_empty_var_pair;
 use self::typed::write_filled_text_var_pair;
 use self::typed::write_repeated;

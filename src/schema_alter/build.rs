@@ -33,7 +33,7 @@ pub(super) fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize>
         // and an empty file reads as 0 rows even for a variable-tier
         // numeric column, so a never-populated partition can be
         // ALTERed without requiring fixed-width storage for it.
-        if let Ok(meta) = fs::metadata(dir.join(&def.name)) {
+        if let Ok(meta) = fs::metadata(dir.join(crate::types::column_file_name(&def.name))) {
             if meta.len() == 0 {
                 min = 0;
                 continue;
@@ -46,7 +46,8 @@ pub(super) fn rows_in_storage(dir: &Path, schema: &[ColumnDef]) -> Result<usize>
                 if !meta.len().is_multiple_of(8) {
                     return Err(crate::Error::CorruptColumnFile(format!(
                         "{}: numeric-var offsets length {} is not a multiple of 8",
-                        dir.join(&def.name).display(),
+                        dir.join(crate::types::column_file_name(&def.name))
+                            .display(),
                         meta.len()
                     )));
                 }
@@ -316,7 +317,12 @@ fn append_converted_range(
                 let n = CHUNK_ROWS.min(end - pos);
                 let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
                 for c in old_schema {
-                    chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                    chunks.push(read_typed_range(
+                        &live_dir.join(crate::types::column_file_name(&c.name)),
+                        c,
+                        pos,
+                        n,
+                    )?);
                 }
                 let slices: Vec<Option<ChunkCol<'_>>> = chunks
                     .iter()
@@ -366,7 +372,7 @@ fn append_converted_range(
                 )));
             }
             let width = src_def.require_fixed_width()?;
-            let path = live_dir.join(&src_def.name);
+            let path = live_dir.join(crate::types::column_file_name(&src_def.name));
             if !path.exists() {
                 return write_repeated(out, &null_bytes(final_def)?, count);
             }
@@ -390,7 +396,7 @@ fn append_converted_range(
         }
         ColAction::Convert { old_idx, using_sql } => {
             let old_def = &old_schema[*old_idx];
-            let src_path = live_dir.join(&old_def.name);
+            let src_path = live_dir.join(crate::types::column_file_name(&old_def.name));
             if let Some(expr) = using_sql
                 .as_ref()
                 .and_then(|_| using_plans.get(&final_def.id))
@@ -406,7 +412,12 @@ fn append_converted_range(
                     // propagate instead of being masked as a fill.
                     let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
                     for c in old_schema {
-                        chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                        chunks.push(read_typed_range(
+                            &live_dir.join(crate::types::column_file_name(&c.name)),
+                            c,
+                            pos,
+                            n,
+                        )?);
                     }
                     let slices: Vec<Option<ChunkCol<'_>>> = chunks
                         .iter()
@@ -521,7 +532,12 @@ fn variable_values_for_range(
                     let n = CHUNK_ROWS.min(end - pos);
                     let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
                     for c in old_schema {
-                        chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                        chunks.push(read_typed_range(
+                            &live_dir.join(crate::types::column_file_name(&c.name)),
+                            c,
+                            pos,
+                            n,
+                        )?);
                     }
                     let slices: Vec<Option<ChunkCol<'_>>> = chunks
                         .iter()
@@ -578,7 +594,12 @@ fn variable_values_for_range(
                     final_def.ty.as_str()
                 )));
             }
-            let tc = read_typed_range(&live_dir.join(&src_def.name), src_def, start, count)?;
+            let tc = read_typed_range(
+                &live_dir.join(crate::types::column_file_name(&src_def.name)),
+                src_def,
+                start,
+                count,
+            )?;
             for i in 0..count {
                 let d = scalar_to_decimal_opt(&scalar_at(&tc, i))?;
                 out.push(
@@ -599,7 +620,12 @@ fn variable_values_for_range(
                     let n = CHUNK_ROWS.min(end - pos);
                     let mut chunks: Vec<TypedChunk> = Vec::with_capacity(old_schema.len());
                     for c in old_schema {
-                        chunks.push(read_typed_range(&live_dir.join(&c.name), c, pos, n)?);
+                        chunks.push(read_typed_range(
+                            &live_dir.join(crate::types::column_file_name(&c.name)),
+                            c,
+                            pos,
+                            n,
+                        )?);
                     }
                     let slices: Vec<Option<ChunkCol<'_>>> = chunks
                         .iter()
@@ -630,7 +656,7 @@ fn variable_values_for_range(
                 }
             } else {
                 let old_def = &old_schema[*old_idx];
-                let path = live_dir.join(&old_def.name);
+                let path = live_dir.join(crate::types::column_file_name(&old_def.name));
                 let mut pos = start;
                 let end = start + count;
                 while pos < end {
@@ -746,7 +772,7 @@ pub(super) fn build_partition(
     let rows0 = live_rows;
     let mut linked = vec![false; final_schema.len()];
     for (i, (fdef, action)) in final_schema.iter().zip(actions).enumerate() {
-        let dst = tmp.join(&fdef.name);
+        let dst = tmp.join(crate::types::column_file_name(&fdef.name));
         if fdef.is_var_blob_storage() {
             // A variable column is a file pair. A `Link` hardlinks both
             // files (and stays delta-shared via the inode); every other
@@ -757,15 +783,12 @@ pub(super) fn build_partition(
             if fdef.is_text_var_column() {
                 match action {
                     ColAction::Link { old_idx } => {
-                        let src = live_dir.join(&basis_schema[*old_idx].name);
+                        let src = live_dir
+                            .join(crate::types::column_file_name(&basis_schema[*old_idx].name));
                         if src.exists() {
                             link_or_copy(&src, &dst)?;
-                            let src_blob = PathBuf::from(crate::types::var_blob_file_name(
-                                &src.to_string_lossy(),
-                            ));
-                            let dst_blob = PathBuf::from(crate::types::var_blob_file_name(
-                                &dst.to_string_lossy(),
-                            ));
+                            let src_blob = crate::types::var_blob_path(&src);
+                            let dst_blob = crate::types::var_blob_path(&dst);
                             if src_blob.exists() {
                                 link_or_copy(&src_blob, &dst_blob)?;
                             }
@@ -801,13 +824,12 @@ pub(super) fn build_partition(
             }
             match action {
                 ColAction::Link { old_idx } => {
-                    let src = live_dir.join(&basis_schema[*old_idx].name);
+                    let src =
+                        live_dir.join(crate::types::column_file_name(&basis_schema[*old_idx].name));
                     if src.exists() {
                         link_or_copy(&src, &dst)?;
-                        let src_blob =
-                            PathBuf::from(crate::types::var_blob_file_name(&src.to_string_lossy()));
-                        let dst_blob =
-                            PathBuf::from(crate::types::var_blob_file_name(&dst.to_string_lossy()));
+                        let src_blob = crate::types::var_blob_path(&src);
+                        let dst_blob = crate::types::var_blob_path(&dst);
                         if src_blob.exists() {
                             link_or_copy(&src_blob, &dst_blob)?;
                         }
@@ -835,7 +857,8 @@ pub(super) fn build_partition(
         }
         match action {
             ColAction::Link { old_idx } => {
-                let src = live_dir.join(&basis_schema[*old_idx].name);
+                let src =
+                    live_dir.join(crate::types::column_file_name(&basis_schema[*old_idx].name));
                 if src.exists() {
                     link_or_copy(&src, &dst)?;
                     linked[i] = true;
@@ -904,7 +927,10 @@ pub(super) fn build_partition(
         if let Some(idx) = final_schema.iter().position(|c| c.id == id) {
             let fdef = &final_schema[idx];
             if fdef.ty == ColumnType::Symbol {
-                let symbols = read_symbol_values(&tmp.join(&fdef.name), rows0)?;
+                let symbols = read_symbol_values(
+                    &tmp.join(crate::types::column_file_name(&fdef.name)),
+                    rows0,
+                )?;
                 GroupIndex::build(&symbols)?.save(&tmp, &fdef.name)?;
             }
         }
@@ -935,9 +961,13 @@ pub(super) fn build_partition(
                     .position(|c| c.id == f)
                     .is_some_and(|idx| matches!(actions.get(idx), Some(ColAction::Link { .. })));
                 if untouched {
-                    let src = live_dir.join(format!("{bname}.parted"));
+                    let src =
+                        live_dir.join(format!("{}.parted", crate::types::column_file_name(bname)));
                     if src.exists() {
-                        let _ = link_or_copy(&src, &tmp.join(format!("{fname}.parted")));
+                        let _ = link_or_copy(
+                            &src,
+                            &tmp.join(format!("{}.parted", crate::types::column_file_name(fname))),
+                        );
                     }
                 }
             }
@@ -973,7 +1003,7 @@ pub(super) fn build_partition(
     // the bulk writeback out of the commit-lock window (fix 4).
     for (i, fdef) in final_schema.iter().enumerate() {
         if linked[i] {
-            let path = tmp.join(&fdef.name);
+            let path = tmp.join(crate::types::column_file_name(&fdef.name));
             if path.exists() {
                 sync_recorded(&path)?;
             }
@@ -1149,10 +1179,11 @@ pub(super) fn publish_partition(
             l.strip_prefix("txid=")
                 .is_some_and(|v| v.trim().parse::<u64>().ok() == Some(spec.txid))
         })
-    }) && spec
-        .final_schema
-        .iter()
-        .all(|c| live_dir.join(&c.name).exists());
+    }) && spec.final_schema.iter().all(|c| {
+        live_dir
+            .join(crate::types::column_file_name(&c.name))
+            .exists()
+    });
     if flipped_pending {
         // Same staged-flush replay as the already-final branch: the
         // flipped generation's files may reference symbols the live
@@ -1237,8 +1268,15 @@ pub(super) fn publish_partition(
         let rows = rows_in_storage(&storage, &spec.final_schema)?;
         for id in set_grouped_ids(&spec.ops) {
             if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
-                if fdef.ty == ColumnType::Symbol && storage.join(&fdef.name).exists() {
-                    let symbols = read_symbol_values(&storage.join(&fdef.name), rows)?;
+                if fdef.ty == ColumnType::Symbol
+                    && storage
+                        .join(crate::types::column_file_name(&fdef.name))
+                        .exists()
+                {
+                    let symbols = read_symbol_values(
+                        &storage.join(crate::types::column_file_name(&fdef.name)),
+                        rows,
+                    )?;
                     GroupIndex::build(&symbols)?.save(&storage, &fdef.name)?;
                 }
             }
@@ -1341,7 +1379,11 @@ pub(super) fn publish_partition(
                         )));
                     }
                 };
-                append_text_var_pair(&built.tmp.join(&fdef.name), start, &vec![value; count])?;
+                append_text_var_pair(
+                    &built.tmp.join(crate::types::column_file_name(&fdef.name)),
+                    start,
+                    &vec![value; count],
+                )?;
                 continue;
             }
             if fdef.is_variable_numeric() {
@@ -1359,12 +1401,16 @@ pub(super) fn publish_partition(
                     &using_plans,
                     &fill_plans,
                 )?;
-                append_var_pair(&built.tmp.join(&fdef.name), start, &values)?;
+                append_var_pair(
+                    &built.tmp.join(crate::types::column_file_name(&fdef.name)),
+                    start,
+                    &values,
+                )?;
                 continue;
             }
             let mut f = OpenOptions::new()
                 .append(true)
-                .open(built.tmp.join(&fdef.name))?;
+                .open(built.tmp.join(crate::types::column_file_name(&fdef.name)))?;
             append_converted_range(
                 ctx,
                 &mut f,
@@ -1383,7 +1429,10 @@ pub(super) fn publish_partition(
         for id in set_grouped_ids(&spec.ops) {
             if let Some(fdef) = spec.final_schema.iter().find(|c| c.id == id) {
                 if fdef.ty == ColumnType::Symbol {
-                    let symbols = read_symbol_values(&built.tmp.join(&fdef.name), r1)?;
+                    let symbols = read_symbol_values(
+                        &built.tmp.join(crate::types::column_file_name(&fdef.name)),
+                        r1,
+                    )?;
                     GroupIndex::build(&symbols)?.save(&built.tmp, &fdef.name)?;
                 }
             }
@@ -1458,15 +1507,13 @@ pub(super) fn publish_partition(
         let mut entries: Vec<PathBuf> = Vec::new();
         for (i, fdef) in spec.final_schema.iter().enumerate() {
             if built.linked[i] {
-                let path = built.tmp.join(&fdef.name);
+                let path = built.tmp.join(crate::types::column_file_name(&fdef.name));
                 if path.exists() {
                     if fdef.is_var_blob_storage() {
                         if !skip_linked_syncs {
                             entries.push(path.clone());
                         }
-                        let blob = PathBuf::from(crate::types::var_blob_file_name(
-                            &path.to_string_lossy(),
-                        ));
+                        let blob = crate::types::var_blob_path(&path);
                         if blob.exists() {
                             entries.push(blob);
                         }
@@ -1510,7 +1557,7 @@ pub(super) fn publish_partition(
     // its rename is journaled by the generation-dir sync after
     // the rename below (#402: no third tmp-dir sync).
     {
-        let mut reuse: HashMap<String, String> = HashMap::new();
+        let mut reuse: HashMap<crate::types::FileStem, crate::types::FileStem> = HashMap::new();
         if delta_empty {
             for (i, (fdef, action)) in spec.final_schema.iter().zip(actions.iter()).enumerate() {
                 if !built.linked[i] {
@@ -1518,17 +1565,28 @@ pub(super) fn publish_partition(
                 }
                 if let ColAction::Link { old_idx } = action {
                     let old = &basis[*old_idx];
-                    reuse.insert(fdef.name.clone(), old.name.clone());
+                    reuse.insert(
+                        crate::types::column_file_name(&fdef.name),
+                        crate::types::column_file_name(&old.name),
+                    );
                     if fdef.is_var_blob_storage() && old.is_var_blob_storage() {
                         reuse.insert(
-                            crate::types::var_blob_file_name(&fdef.name),
-                            crate::types::var_blob_file_name(&old.name),
+                            crate::types::FileStem::from_encoded(
+                                &crate::types::var_blob_file_name(&crate::types::column_file_name(
+                                    &fdef.name,
+                                )),
+                            ),
+                            crate::types::FileStem::from_encoded(
+                                &crate::types::var_blob_file_name(&crate::types::column_file_name(
+                                    &old.name,
+                                )),
+                            ),
                         );
                     }
                 }
             }
         }
-        let basis_entries: HashMap<String, (u64, u32)> =
+        let basis_entries: HashMap<crate::types::FileStem, (u64, u32)> =
             match fs::read(resolve_storage_dir(part_root).join(".checksums")) {
                 Ok(bytes) => crate::partition::parse_checksums(&bytes)
                     .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect())

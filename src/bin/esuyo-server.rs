@@ -941,7 +941,7 @@ fn run_offline_cluster(argv: &[String]) -> ExitCode {
     let column = match column {
         Some(c) if !c.trim().is_empty() => c.trim().to_string(),
         _ => {
-            let cfg = root.join(format!("{table}.cluster"));
+            let cfg = root.join(format!("{}.cluster", esuyo_tsdb::column_file_name(&table)));
             match std::fs::read_to_string(&cfg) {
                 Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
                 _ => "sym".to_string(),
