@@ -876,9 +876,10 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
         (stream, t, o)
     }
 
-    // (a) Failed COMMIT publish (40001): portal and in-block
-    // statement are destroyed; executing the portal publishes
-    // nothing.
+    // (a) Failed COMMIT publish (40001): the portal dies with the
+    // transaction (executing it publishes nothing); the prepared
+    // statement is session-owned (#632, PG 18.7 measured) and
+    // survives — it can only run via a fresh Bind.
     {
         let (mut stream, t, o) = setup(addr, &mut observer, 0).await;
         observer_alter(&mut observer, &o).await;
@@ -892,16 +893,20 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
         );
         assert_eq!(ready_status(&msgs), Some(b'I'));
         let msgs = ext_describe_stmt(&mut stream, "s2").await;
-        assert_eq!(
-            error_code(&msgs).as_deref(),
-            Some("26000"),
-            "in-tx statement after failed COMMIT: {msgs:?}"
+        assert!(
+            error_code(&msgs).is_none(),
+            "session-owned statement survives failed COMMIT: {msgs:?}"
         );
         assert_eq!(
             observer_count(&mut observer, &t).await,
             0,
             "row 2 published"
         );
+        // A fresh Bind+Execute is a new, client-requested
+        // execution in the new (autocommit) transaction.
+        let msgs = ext_bind_execute_named(&mut stream, "p3", "s2").await;
+        assert!(error_code(&msgs).is_none(), "fresh Bind: {msgs:?}");
+        assert_eq!(observer_count(&mut observer, &t).await, 1);
         assert_eq!(
             observer_count(&mut observer, &o).await,
             0,
@@ -931,7 +936,7 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
         assert_eq!(observer_count(&mut observer, &t).await, 0);
     }
 
-    // (c) Plain ROLLBACK: same destruction.
+    // (c) Plain ROLLBACK: portal dies, statement survives (#632).
     {
         let (mut stream, t, _o) = setup(addr, &mut observer, 2).await;
         assert_eq!(
@@ -941,7 +946,10 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
         let msgs = ext_execute_only(&mut stream, "p2").await;
         assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
         let msgs = ext_describe_stmt(&mut stream, "s2").await;
-        assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+        assert!(
+            error_code(&msgs).is_none(),
+            "session-owned statement survives ROLLBACK: {msgs:?}"
+        );
         assert_eq!(observer_count(&mut observer, &t).await, 0);
     }
 
@@ -1018,8 +1026,9 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
         assert_eq!(observer_count(&mut observer, &t).await, 1);
     }
 
-    // (f) Savepoint: portal/statement created after the savepoint
-    // die at ROLLBACK TO; a portal bound before it survives.
+    // (f) Savepoint: portals created after the savepoint die at
+    // ROLLBACK TO; a portal bound before it survives; prepared
+    // statements are session-owned and survive (#632).
     {
         let t = "t622_5".to_string();
         observer_exec(
@@ -1054,23 +1063,25 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
             tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
             tx_ok(b'T', "ROLLBACK")
         );
-        // Probe order matters: the first error aborts the block.
-        // The pre-savepoint portal still executes (row 7 stages);
-        // the post-savepoint statement is already gone (26000,
-        // which aborts the block, so the COMMIT answering
-        // ROLLBACK discards row 7 again).
+        // The pre-savepoint portal still executes (row 7
+        // stages); the post-savepoint prepared statement is
+        // session-owned and survives ROLLBACK TO (#632), so the
+        // COMMIT publishes row 7 only.
         let msgs = ext_execute_only(&mut stream, "p_pre").await;
         assert!(
             error_code(&msgs).is_none(),
             "pre-savepoint portal survives: {msgs:?}"
         );
         let msgs = ext_describe_stmt(&mut stream, "s_sp").await;
-        assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+        assert!(
+            error_code(&msgs).is_none(),
+            "session-owned statement survives ROLLBACK TO: {msgs:?}"
+        );
         assert_eq!(
             tx_outcome(&ext_cycle(&mut stream, "COMMIT").await),
-            tx_ok(b'I', "ROLLBACK")
+            tx_ok(b'I', "COMMIT")
         );
-        assert_eq!(observer_count(&mut observer, &t).await, 0);
+        assert_eq!(observer_count(&mut observer, &t).await, 1);
     }
 
     // (f2) The post-savepoint portal itself is gone (34000 as
@@ -1288,6 +1299,375 @@ async fn end_and_chain_and_describe_aborted_623_624() {
         error_code(&msgs).is_none(),
         "Describe after rollback: {msgs:?}"
     );
+
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (#632/#633, review 2 NO-GO): the single lifetime rule,
+// measured against PostgreSQL 18.7 — portals/cursors are owned
+// by their (sub)transaction epoch; prepared statements are
+// session-owned and survive every ending.
+// ---------------------------------------------------------------------------
+
+async fn ext_close(stream: &mut TcpStream, target: u8, name: &str) {
+    let mut payload = vec![target];
+    payload.extend_from_slice(name.as_bytes());
+    payload.push(0);
+    let mut wire = frame(b'C', &payload);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write close");
+    let msgs = read_until_ready(stream).await;
+    assert_eq!(count_kind(&msgs, b'3'), 1, "CloseComplete: {msgs:?}");
+}
+
+async fn ext_describe_portal(stream: &mut TcpStream, portal: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut wire = describe_msg(b'P', portal);
+    wire.extend(sync_msg());
+    stream
+        .write_all(&wire)
+        .await
+        .expect("write describe portal");
+    read_until_ready(stream).await
+}
+
+/// #632: a server-prepared COMMIT created inside a transaction
+/// survives a failed (40001) publish — the JDBC/psycopg retry
+/// loop `commit() -> 40001 -> BEGIN -> ... -> commit()` works.
+/// Prepared statements of every kind likewise survive plain
+/// ROLLBACK and ROLLBACK TO (PG 18.7 oracle, round 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn prepared_statements_survive_every_ending_632() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(
+        &mut observer,
+        "CREATE TABLE t632 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    observer_exec(&mut observer, "CREATE TABLE o632 (id LONG)").await;
+
+    // JDBC shape: prepared COMMIT inside the failing transaction.
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "INSERT INTO o632 VALUES (1)").await),
+        tx_ok(b'T', "INSERT 0 1")
+    );
+    ext_parse_named(&mut stream, "S_10", "COMMIT").await;
+    observer_alter(&mut observer, "o632").await;
+    let out = tx_outcome(&ext_bind_execute_named(&mut stream, "pc", "S_10").await);
+    assert_eq!(out, tx_err("40001", b'I'), "prepared COMMIT fails 40001");
+    // The cached statement name stays valid after the failure.
+    let msgs = ext_describe_stmt(&mut stream, "S_10").await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "prepared COMMIT survives failed publish: {msgs:?}"
+    );
+    // Retry loop: a fresh transaction commits through the same name.
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    assert_eq!(
+        tx_outcome(
+            &ext_cycle(
+                &mut stream,
+                "INSERT INTO t632 VALUES (7, '2026-12-07 01:00:00', 'D', 7.5)"
+            )
+            .await
+        ),
+        tx_ok(b'T', "INSERT 0 1")
+    );
+    let out = tx_outcome(&ext_bind_execute_named(&mut stream, "pc2", "S_10").await);
+    assert_eq!(out, tx_ok(b'I', "COMMIT"), "prepared COMMIT retry");
+    assert_eq!(observer_count(&mut observer, "t632").await, 1);
+    assert_eq!(observer_count(&mut observer, "o632").await, 0);
+
+    // Kinds survive ROLLBACK TO + ROLLBACK: INSERT, SELECT, SET.
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+        tx_ok(b'T', "SAVEPOINT")
+    );
+    ext_parse_named(
+        &mut stream,
+        "k_ins",
+        "INSERT INTO t632 VALUES (8, '2026-12-08 01:00:00', 'E', 8.5)",
+    )
+    .await;
+    ext_parse_named(&mut stream, "k_sel", "SELECT 1").await;
+    ext_parse_named(&mut stream, "k_set", "SET timezone TO 'UTC'").await;
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+        tx_ok(b'T', "ROLLBACK")
+    );
+    for name in ["k_ins", "k_sel", "k_set"] {
+        let msgs = ext_describe_stmt(&mut stream, name).await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "{name} survives ROLLBACK TO: {msgs:?}"
+        );
+    }
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+        tx_ok(b'I', "ROLLBACK")
+    );
+    for name in ["k_ins", "k_sel", "k_set"] {
+        let msgs = ext_describe_stmt(&mut stream, name).await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "{name} survives ROLLBACK: {msgs:?}"
+        );
+    }
+    assert_eq!(observer_count(&mut observer, "t632").await, 1);
+
+    handle.shutdown().await;
+}
+
+/// #633: subtransaction ownership is by epoch, not journal
+/// position — Close+rebind churn after a savepoint cannot keep
+/// a post-savepoint portal alive across ROLLBACK TO; RELEASE
+/// merges upward; DECLAREd cursors die with their subtransaction.
+/// Plus #634 (42P05 duplicate Parse, 42P03 named rebind) and
+/// #635 (Describe missing portal = 34000).
+#[tokio::test(flavor = "multi_thread")]
+async fn savepoint_epoch_ownership_633_634_635() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(
+        &mut observer,
+        "CREATE TABLE t633x (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+
+    // K: Close('P',p1) after the savepoint, re-Bind p1 to the
+    // INSERT, ROLLBACK TO: the portal is gone (34000), 0 rows.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        ext_parse_named(&mut stream, "s_pre", "SELECT 1").await;
+        ext_parse_named(
+            &mut stream,
+            "s_post",
+            "INSERT INTO t633x VALUES (7, '2026-12-07 01:00:00', 'D', 7.5)",
+        )
+        .await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_bind_only(&mut stream, "p1", "s_pre").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        ext_close(&mut stream, b'P', "p1").await;
+        ext_bind_only(&mut stream, "p1", "s_post").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        let msgs = ext_execute_only(&mut stream, "p1").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "post-savepoint portal after Close+rebind: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "COMMIT").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        assert_eq!(observer_count(&mut observer, "t633x").await, 0);
+    }
+
+    // K2: re-Bind of a LIVE named portal is 42P03 (PG); the
+    // original portal is untouched and survives ROLLBACK TO.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        ext_parse_named(&mut stream, "s_pre", "SELECT 1").await;
+        ext_parse_named(
+            &mut stream,
+            "s_post",
+            "INSERT INTO t633x VALUES (7, '2026-12-07 01:00:00', 'D', 7.5)",
+        )
+        .await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_bind_only(&mut stream, "p1", "s_pre").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        let mut wire = bind_msg("p1", "s_post", &[], &[], &[]);
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write rebind");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("42P03"),
+            "named rebind of live portal: {msgs:?}"
+        );
+        assert_eq!(ready_status(&msgs), Some(b'E'));
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        let msgs = ext_execute_only(&mut stream, "p1").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "original portal survives: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        assert_eq!(observer_count(&mut observer, "t633x").await, 0);
+    }
+
+    // RELEASE merges upward: a portal created under sp2 dies at
+    // ROLLBACK TO sp1 after RELEASE sp2.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp1").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp2").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        ext_parse_named(
+            &mut stream,
+            "s_ins",
+            "INSERT INTO t633x VALUES (9, '2026-12-09 01:00:00', 'E', 9.5)",
+        )
+        .await;
+        ext_bind_only(&mut stream, "p_ins", "s_ins").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "RELEASE sp2").await),
+            tx_ok(b'T', "RELEASE")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp1").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        let msgs = ext_execute_only(&mut stream, "p_ins").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "released-subtxn portal at outer ROLLBACK TO: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        assert_eq!(observer_count(&mut observer, "t633x").await, 0);
+    }
+
+    // DECLARE after the savepoint dies at ROLLBACK TO (34000 on
+    // FETCH); DECLARE before it survives.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        let out =
+            tx_outcome(&ext_cycle(&mut stream, "DECLARE mc CURSOR FOR SELECT id FROM t633x").await);
+        assert_eq!(out, tx_ok(b'T', "DECLARE CURSOR"), "{out:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        let msgs = raw_simple(&mut stream, "FETCH 1 FROM mc").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "FETCH of post-savepoint cursor: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        let out = tx_outcome(
+            &ext_cycle(&mut stream, "DECLARE mc2 CURSOR FOR SELECT id FROM t633x").await,
+        );
+        assert_eq!(out, tx_ok(b'T', "DECLARE CURSOR"), "{out:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "SAVEPOINT sp").await),
+            tx_ok(b'T', "SAVEPOINT")
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK TO sp").await),
+            tx_ok(b'T', "ROLLBACK")
+        );
+        let msgs = raw_simple(&mut stream, "FETCH 1 FROM mc2").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "pre-savepoint cursor FETCH: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // #634: duplicate named Parse is 42P05 and the original
+    // statement is untouched; #635: Describe(P) missing = 34000.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        ext_parse_named(&mut stream, "dup", "SELECT 1").await;
+        let mut wire = parse_msg(
+            "dup",
+            "INSERT INTO t633x VALUES (10, '2026-12-10 01:00:00', 'F', 1.5)",
+            &[],
+        );
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write dup parse");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("42P05"),
+            "duplicate named Parse: {msgs:?}"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "dup").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "original statement survives: {msgs:?}"
+        );
+        let msgs = ext_bind_execute_named(&mut stream, "pd", "dup").await;
+        assert!(error_code(&msgs).is_none(), "original runs: {msgs:?}");
+        assert_eq!(observer_count(&mut observer, "t633x").await, 0);
+
+        let msgs = ext_describe_portal(&mut stream, "nope_portal").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "Describe missing portal: {msgs:?}"
+        );
+    }
 
     handle.shutdown().await;
 }

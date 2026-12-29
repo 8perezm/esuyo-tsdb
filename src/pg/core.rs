@@ -1194,26 +1194,45 @@ pub(super) fn drop_all_cursors(session: &std::sync::Mutex<SessionState>) {
     lock_session(session).cursors.clear();
 }
 
-/// #622: record a freshly parsed statement name. Returns the
-/// journal entry effect: a statement first parsed while this
-/// session's transaction block is open is journalled so a
-/// rollback ending can destroy it (PostgreSQL rolls back
-/// in-transaction preparations); one parsed outside a block is
-/// session-level and survives every ending.
-pub(super) fn note_statement_parsed(
-    session: &std::sync::Mutex<SessionState>,
-    engine: &Engine,
-    name: String,
-) {
-    let mut guard = lock_session(session);
-    let fresh = guard.prepared_names.insert(name.clone());
-    if fresh && engine.explicit_tx_is_active(guard.seq_session_id) {
-        guard.tx_journal.push((true, name));
-    }
+/// The epoch that owns objects created right now: the innermost
+/// live savepoint's id, or 0 for the top-level block (#633).
+fn current_epoch(guard: &SessionState) -> u64 {
+    guard.savepoint_epochs.last().copied().unwrap_or(0)
 }
 
-/// #622: record a freshly bound portal name (also journalled
-/// when bound inside an open block, for savepoint rollback).
+/// Record (or retag) one portal/cursor as owned by the current
+/// epoch. Upsert-shaped: creating the same name again inside a
+/// later subtransaction moves its ownership there — the object
+/// now in the store is the new creation (the #633 Close+rebind
+/// shape), and ROLLBACK TO that subtransaction must destroy it.
+fn journal_note(guard: &mut SessionState, kind: TxOwnedKind, name: &str, epoch: u64) {
+    if let Some(e) = guard
+        .tx_journal
+        .iter_mut()
+        .find(|e| e.kind == kind && e.name == name)
+    {
+        e.epoch = epoch;
+        return;
+    }
+    guard.tx_journal.push(TxOwnedEntry {
+        kind,
+        name: name.to_string(),
+        epoch,
+    });
+}
+
+/// #622/#633: remember a parsed statement's name for DISCARD ALL /
+/// DEALLOCATE tracking. Prepared statements are session-owned
+/// (see the lifetime rule in `session.rs`): they are NEVER
+/// journalled and never destroyed by a transaction ending.
+pub(super) fn note_statement_name(session: &std::sync::Mutex<SessionState>, name: String) {
+    lock_session(session).prepared_names.insert(name);
+}
+
+/// #622/#633: record a freshly bound portal name. Tracked for
+/// transaction-end cleanup always (autocommit portals die at the
+/// cycle's Sync); journalled under the current epoch while a
+/// block is open so ROLLBACK TO destroys it.
 pub(super) fn note_portal_created(
     session: &std::sync::Mutex<SessionState>,
     engine: &Engine,
@@ -1223,38 +1242,105 @@ pub(super) fn note_portal_created(
     if !guard.portal_names.iter().any(|n| n == name) {
         guard.portal_names.push(name.to_string());
     }
-    if engine.explicit_tx_is_active(guard.seq_session_id)
-        && !guard
-            .tx_journal
-            .iter()
-            .any(|(is_stmt, n)| !*is_stmt && n == name)
-    {
-        guard.tx_journal.push((false, name.to_string()));
+    if engine.explicit_tx_is_active(guard.seq_session_id) {
+        let epoch = current_epoch(&guard);
+        journal_note(&mut guard, TxOwnedKind::Portal, name, epoch);
     }
 }
 
-/// #622: transaction-end cleanup of wire-layer cached state.
-/// PostgreSQL destroys every portal when a transaction ends,
-/// however it ends; statements created inside a block that
-/// rolled back (plain ROLLBACK, COMMIT of an aborted block, a
-/// failed COMMIT publish, an implicit-segment rollback) are
-/// destroyed with it, while statements parsed outside the block
-/// and statements carried by a successful COMMIT survive and
-/// run fresh (a new Bind makes a new portal). WITH HOLD cursor
-/// portals survive a successful COMMIT (and an idle Sync) —
-/// `keep_hold_cursors` — and die with every rollback ending,
-/// exactly like the cursors themselves (callers drop cursors
-/// first, so the hold set read here is the surviving set).
+/// #633: record a DECLAREd cursor under the current epoch, so
+/// ROLLBACK TO the creating subtransaction destroys it (the
+/// cursor and its portal) exactly as PostgreSQL does.
+pub(super) fn note_cursor_declared(
+    session: &std::sync::Mutex<SessionState>,
+    engine: &Engine,
+    name: &str,
+) {
+    let mut guard = lock_session(session);
+    if engine.explicit_tx_is_active(guard.seq_session_id) {
+        let epoch = current_epoch(&guard);
+        journal_note(&mut guard, TxOwnedKind::Cursor, name, epoch);
+    }
+}
+
+/// #633: forget one journalled object (Close / SQL CLOSE CURSOR).
+/// Epoch-tagged entries make this safe at any point: removing an
+/// entry never shifts another object's ownership.
+pub(super) fn journal_forget(
+    session: &std::sync::Mutex<SessionState>,
+    kind: TxOwnedKind,
+    name: &str,
+) {
+    lock_session(session)
+        .tx_journal
+        .retain(|e| !(e.kind == kind && e.name == name));
+}
+
+/// Retag every journal entry owned by one of `from_epochs` to
+/// `to_epoch`: RELEASE / same-name-savepoint replacement merges
+/// a subtransaction upward, so its objects become the parent's —
+/// a later ROLLBACK TO an outer savepoint still destroys them.
+pub(super) fn journal_retag_epochs(guard: &mut SessionState, from_epochs: &[u64], to_epoch: u64) {
+    if from_epochs.is_empty() {
+        return;
+    }
+    for e in guard.tx_journal.iter_mut() {
+        if from_epochs.contains(&e.epoch) {
+            e.epoch = to_epoch;
+        }
+    }
+}
+
+/// Drain (remove and return) every journal entry owned by one
+/// of `epochs`: the objects a ROLLBACK TO destroys. Side
+/// effects on the session maps (cursor registrations, portal
+/// name tracking) happen here, under the same lock; the caller
+/// removes the drained portals from the wire store.
+pub(super) fn journal_drain_epochs(guard: &mut SessionState, epochs: &[u64]) -> Vec<TxOwnedEntry> {
+    let mut drained = Vec::new();
+    guard.tx_journal.retain(|e| {
+        if epochs.contains(&e.epoch) {
+            drained.push(e.clone());
+            false
+        } else {
+            true
+        }
+    });
+    for e in &drained {
+        match e.kind {
+            TxOwnedKind::Cursor => {
+                guard.cursors.remove(&e.name);
+            }
+            TxOwnedKind::Portal => {
+                guard.portal_names.retain(|n| n != &e.name);
+            }
+        }
+    }
+    drained
+}
+
+/// Allocate the epoch id for a newly established savepoint.
+pub(super) fn journal_new_savepoint_epoch(guard: &mut SessionState) -> u64 {
+    guard.next_subxact += 1;
+    guard.next_subxact
+}
+
+/// #622/#632: transaction-end cleanup of wire-layer cached state
+/// — the ONE place every ending path goes through. Portals die
+/// at every transaction end, however it ends (WITH HOLD cursor
+/// portals survive a successful COMMIT / idle Sync when
+/// `keep_hold_cursors`, re-owned by the session); cursors follow
+/// the same rule in `session.cursors`. Prepared statements are
+/// session-owned and are deliberately NOT touched here.
 pub(super) fn cleanup_after_tx_end<C>(
     client: &mut C,
     session: &std::sync::Mutex<SessionState>,
     keep_hold_cursors: bool,
-    drop_journal_statements: bool,
 ) where
     C: ClientInfo + ClientPortalStore,
     C::PortalStore: PortalStore,
 {
-    let (portal_names, journal) = {
+    let portal_names = {
         let mut guard = lock_session(session);
         let hold_names: Vec<String> = if keep_hold_cursors {
             guard
@@ -1266,6 +1352,14 @@ pub(super) fn cleanup_after_tx_end<C>(
         } else {
             Vec::new()
         };
+        // Cursors follow their portals: non-HOLD die at every
+        // ending, HOLD die at rollback endings (callers also
+        // drop them; this keeps the map honest on every path).
+        if keep_hold_cursors {
+            guard.cursors.retain(|n, _| hold_names.contains(n));
+        } else {
+            guard.cursors.clear();
+        }
         let portal_names: Vec<String> = guard
             .portal_names
             .iter()
@@ -1273,27 +1367,13 @@ pub(super) fn cleanup_after_tx_end<C>(
             .cloned()
             .collect();
         guard.portal_names.retain(|n| hold_names.contains(n));
-        let journal = std::mem::take(&mut guard.tx_journal);
-        guard.savepoint_journal.clear();
-        (portal_names, journal)
+        guard.tx_journal.clear();
+        guard.savepoint_epochs.clear();
+        portal_names
     };
     let store = client.portal_store();
     for name in &portal_names {
         store.rm_portal(name);
-    }
-    if drop_journal_statements {
-        let mut dropped: Vec<String> = Vec::new();
-        for (is_statement, name) in &journal {
-            if *is_statement && !dropped.contains(name) {
-                dropped.push(name.clone());
-                store.rm_statement(name);
-            }
-        }
-        if !dropped.is_empty() {
-            lock_session(session)
-                .prepared_names
-                .retain(|n| !dropped.contains(n));
-        }
     }
 }
 
@@ -1420,7 +1500,7 @@ pub(super) fn implicit_tx_begin(
         let mut guard = lock_session(session);
         guard.tx_params_snapshot = Some(guard.params.clone());
         guard.savepoint_params.clear();
-        guard.savepoint_journal.clear();
+        guard.savepoint_epochs.clear();
         guard.tx_journal.clear();
         guard.tx_local_params.clear();
         guard.tx_local_saved.clear();
@@ -1516,19 +1596,19 @@ where
             end_tx_params(session, false);
             // #622: the segment's portals die with it (hold
             // cursors survive, as at COMMIT).
-            cleanup_after_tx_end(client, session, true, false);
+            cleanup_after_tx_end(client, session, true);
             Ok(())
         }
         Ok(Err(e)) => {
             drop_all_cursors(session);
             end_tx_params(session, true);
-            cleanup_after_tx_end(client, session, false, true);
+            cleanup_after_tx_end(client, session, false);
             Err(map_engine_error(&e))
         }
         Err(_) => {
             drop_all_cursors(session);
             end_tx_params(session, true);
-            cleanup_after_tx_end(client, session, false, true);
+            cleanup_after_tx_end(client, session, false);
             Err(err_info(
                 "XX000",
                 "internal error during COMMIT".to_string(),
@@ -1560,7 +1640,7 @@ pub(super) async fn implicit_tx_rollback<C>(
     end_tx_params(session, true);
     // #622: portals (and any in-segment statements) die with the
     // segment, exactly as at an explicit ROLLBACK.
-    cleanup_after_tx_end(client, session, false, true);
+    cleanup_after_tx_end(client, session, false);
     if !effects.is_empty() {
         send_notice(
             client,

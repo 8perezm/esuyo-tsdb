@@ -194,19 +194,43 @@ pub(super) struct SessionState {
     /// creation order (#622). The store exposes no listing, so
     /// transaction-end cleanup removes portals by tracked name.
     pub(super) portal_names: Vec<String>,
-    /// Journal of statements/portals first created while an
-    /// explicit (or implicit-segment) transaction block was open
-    /// for this session: `(is_statement, name)` in creation order
-    /// (#622). A block ending in rollback (including a failed
-    /// COMMIT publish and COMMIT of an aborted block) destroys
-    /// the journal's statements, as PostgreSQL rolls back their
-    /// creation; a successful COMMIT keeps them. Savepoints
-    /// record journal lengths so ROLLBACK TO destroys only what
-    /// was created after the savepoint.
-    pub(super) tx_journal: Vec<(bool, String)>,
-    /// Per-savepoint `tx_journal` lengths, parallel to
-    /// `savepoint_params` (#622).
-    pub(super) savepoint_journal: Vec<usize>,
+    /// THE lifetime rule for wire-layer cached state (round 3,
+    /// #622/#632/#633; measured against PostgreSQL 18.7):
+    ///
+    /// - **Portals and DECLARE cursors are owned by the
+    ///   (sub)transaction that created them.** They die when that
+    ///   (sub)transaction ends by ANY path (COMMIT, ROLLBACK,
+    ///   failed COMMIT publish, ROLLBACK TO SAVEPOINT, implicit
+    ///   segment end, disconnect). The one exception: WITH HOLD
+    ///   cursor portals/cursors are re-owned by the session at a
+    ///   successful top-level COMMIT. This journal records every
+    ///   portal/cursor created (or rebound) while a block is
+    ///   open, tagged with the epoch (subtransaction id) that
+    ///   owns it, so endings destroy by epoch membership — never
+    ///   by position/length, which Close/DEALLOCATE removals
+    ///   would desynchronise (#633).
+    /// - **Prepared statements are session-owned.** A `Parse`d
+    ///   statement survives every transaction and subtransaction
+    ///   ending, whatever its kind and however the ending went
+    ///   (measured: SELECT/INSERT/SET/COMMIT/... all Describe
+    ///   cleanly after ROLLBACK, ROLLBACK TO and a 40001 failed
+    ///   COMMIT on PG 18.7). Only Close('S')/DEALLOCATE/
+    ///   DISCARD ALL/session end destroy them. Data safety does
+    ///   not need statement destruction: a surviving statement
+    ///   can only run through a fresh Bind, whose portal is
+    ///   owned by the new transaction (#632: drivers cache
+    ///   prepared COMMIT across a failed publish and retry it).
+    /// - RELEASE SAVEPOINT merges the subtransaction upward:
+    ///   its journal entries are retagged to the parent epoch,
+    ///   so a later ROLLBACK TO an outer savepoint still
+    ///   destroys them. Same-name SAVEPOINT replacement does
+    ///   the same for the replaced savepoint's epoch.
+    pub(super) tx_journal: Vec<TxOwnedEntry>,
+    /// Epoch (subtransaction id) per live savepoint, parallel to
+    /// `savepoint_params`. Epoch 0 is the top-level block.
+    pub(super) savepoint_epochs: Vec<u64>,
+    /// Monotonic source of savepoint epoch ids for this session.
+    pub(super) next_subxact: u64,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -364,7 +388,22 @@ pub(super) fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: b
         guard.tx_params_snapshot = None;
     }
     guard.savepoint_params.clear();
-    guard.savepoint_journal.clear();
+    guard.savepoint_epochs.clear();
+}
+
+/// One portal/cursor owned by a (sub)transaction epoch (#633):
+/// see the lifetime rule on `SessionState::tx_journal`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TxOwnedKind {
+    Portal,
+    Cursor,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TxOwnedEntry {
+    pub(super) kind: TxOwnedKind,
+    pub(super) name: String,
+    pub(super) epoch: u64,
 }
 
 impl Drop for SessionState {

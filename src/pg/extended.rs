@@ -527,6 +527,22 @@ impl ExtendedQueryHandler for Backend {
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
+        // #634 (PostgreSQL 42P05): a named Parse may not redefine
+        // a live prepared statement — the original survives and
+        // the pipeline aborts until Sync. The unnamed Parse
+        // replaces silently, as in PostgreSQL.
+        if let Some(dup_name) = message.name.as_deref().filter(|n| !n.is_empty()) {
+            if client.portal_store().get_statement(dup_name).is_some() {
+                flush_deferred(&self.inner, client).await?;
+                lock_session(&session).skip_until_sync = true;
+                mark_extended_error(client, &self.inner);
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "42P05".to_owned(),
+                    format!("prepared statement \"{dup_name}\" already exists"),
+                ))));
+            }
+        }
         pump_notifications_at_ext_start(client, &self.inner, &session).await?;
         let defer_pc = {
             let g = lock_session(&session);
@@ -543,11 +559,10 @@ impl ExtendedQueryHandler for Backend {
                 return Err(e);
             }
             // Remember the name so DISCARD ALL / DEALLOCATE ALL can
-            // remove it from the portal store (#167), and journal
-            // it when parsed inside a block (#622).
-            note_statement_parsed(
+            // remove it from the portal store (#167). Prepared
+            // statements are session-owned (#632): no journal.
+            note_statement_name(
                 &session,
-                &self.inner.engine,
                 message
                     .name
                     .clone()
@@ -577,11 +592,10 @@ impl ExtendedQueryHandler for Backend {
             });
         }
         // Remember the name so DISCARD ALL / DEALLOCATE ALL can
-        // remove it from the portal store (#167), and journal
-        // it when parsed inside a block (#622).
-        note_statement_parsed(
+        // remove it from the portal store (#167). Prepared
+        // statements are session-owned (#632): no journal.
+        note_statement_name(
             &session,
-            &self.inner.engine,
             message
                 .name
                 .clone()
@@ -648,6 +662,22 @@ impl ExtendedQueryHandler for Backend {
                         return Err(e);
                     }
                 };
+                // #633/#634 (PostgreSQL 42P03): a named Bind may
+                // not replace a live portal — the existing
+                // portal survives untouched (ownership stays with
+                // the epoch that created it). Unnamed portals
+                // replace silently, as in PostgreSQL.
+                if !skip
+                    && !is_unnamed_portal(message.portal_name.as_deref())
+                    && client.portal_store().get_portal(portal_name).is_some()
+                {
+                    mark_extended_error(client, &self.inner);
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        SEVERITY_ERROR.to_owned(),
+                        "42P03".to_owned(),
+                        format!("cursor \"{portal_name}\" already exists"),
+                    ))));
+                }
                 suppress = is_unnamed_portal(message.portal_name.as_deref())
                     && !skip
                     && !tx_error
@@ -1007,6 +1037,21 @@ impl ExtendedQueryHandler for Backend {
                     .to_string(),
             ))));
         }
+        // #635: Describe of a missing portal is PostgreSQL's
+        // 34000 invalid_cursor_name, not pgwire's 26000 — the
+        // same answer Execute gives for a portal destroyed at
+        // transaction end.
+        if message.target_type == b'P' {
+            let pname = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+            if client.portal_store().get_portal(pname).is_none() {
+                mark_extended_error(client, &self.inner);
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "34000".to_owned(),
+                    format!("portal \"{pname}\" does not exist"),
+                ))));
+            }
+        }
         // Deferred Describe(portal) (Phase 7d, Bug #16): the
         // canonical pipelined shape is Bind -> Describe -> Execute
         // per row against the unnamed portal. When this bind was
@@ -1060,19 +1105,19 @@ impl ExtendedQueryHandler for Backend {
         let session = session_state(client, &self.inner.engine);
         let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
         {
+            // #633: epoch-tagged journal entries forget cleanly —
+            // removing this name never disturbs another object's
+            // (sub)transaction ownership.
             let mut guard = lock_session(&session);
             match message.target_type {
                 b'S' => {
                     guard.prepared_names.remove(name);
-                    guard
-                        .tx_journal
-                        .retain(|(is_stmt, n)| !*is_stmt || n != name);
                 }
                 b'P' => {
                     guard.portal_names.retain(|n| n != name);
                     guard
                         .tx_journal
-                        .retain(|(is_stmt, n)| *is_stmt || n != name);
+                        .retain(|e| !(e.kind == TxOwnedKind::Portal && e.name == name));
                 }
                 _ => {}
             }
@@ -1146,7 +1191,7 @@ impl ExtendedQueryHandler for Backend {
             lock_session(&session)
                 .portal_names
                 .retain(|n| n != pgwire::api::DEFAULT_NAME);
-            cleanup_after_tx_end(client, &session, true, false);
+            cleanup_after_tx_end(client, &session, true);
         }
         // #596: if this cycle errored, the ReadyForQuery byte
         // must reflect whether the engine block still exists (a
