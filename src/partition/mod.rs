@@ -57,6 +57,9 @@ thread_local! {
     static DEFERRED_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SYNC_LIVE_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static SLOW_FSYNC_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SYNC_INTERVAL_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SYNC_INTERVALS: std::cell::RefCell<Vec<(std::time::Instant, std::time::Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static WRITER_SYNC_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static POST_PRESYNC_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -359,8 +362,6 @@ pub use self::store::set_overlay_load_pause_hook;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_post_presync_hook;
 #[cfg(any(test, feature = "fault-inject"))]
-pub use self::store::set_slow_fsync_ms;
-#[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_staging_sync_fault;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::store::set_sync_dir_fault;
@@ -392,3 +393,8 @@ pub(crate) use self::store::WriterGuardEntry;
 pub use self::store::CURRENT_FILE;
 pub use self::store::LAYOUT_FILE;
 pub use self::store::LEGACY_GEN_NAME;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::store::{
+    max_concurrent_sync_intervals, record_sync_intervals, set_slow_fsync_ms,
+    set_sync_interval_recording, take_sync_intervals,
+};
