@@ -146,6 +146,26 @@ impl crate::Engine {
         date: Date,
     ) -> Result<u64> {
         let _commit = handle.commit_guard();
+        self.tx_allocate_segment_start_locked(handle, txid, date)
+    }
+
+    /// [`Self::tx_allocate_segment_start`] without acquiring the
+    /// commit guard: for fan-out workers spawned by a caller that
+    /// ALREADY holds the commit guard on its own thread across the
+    /// whole fan-out scope (#382 remainder (b) standalone COPY
+    /// allocation). The guard is thread-reentrant only on the
+    /// holding thread — a worker re-acquiring it deadlocks against
+    /// the parent waiting in `thread::scope` (gate13 hang,
+    /// pid 95809: 4 `esuyo-sync` workers futex-waiting on the
+    /// guard held at copy.rs commit). The parent's hold still
+    /// serializes `visible` against concurrent INSERT publishes
+    /// for every date allocated in the scope.
+    pub(crate) fn tx_allocate_segment_start_locked(
+        &self,
+        handle: &TableHandle,
+        txid: u64,
+        date: Date,
+    ) -> Result<u64> {
         let visible = handle.row_count_for_date(date)? as u64;
         let part_root = self
             .tx_partition_root(handle.name(), date)?

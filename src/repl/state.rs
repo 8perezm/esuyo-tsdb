@@ -185,12 +185,15 @@ pub struct ReplicaInfo {
 
 /// File-stamp map of the last certified synchronous checkpoint
 /// (#332 round 4 scoped checkpoint, hardened round 5): path ->
-/// `(dev, ino, len, mtime_s, mtime_ns, ctime_s, ctime_ns)`. The
-/// `(dev, ino)` component catches same-length replacement files
-/// (generation publishes rename a new inode over the old path)
-/// even if their mtime is restored to the previous file's.
+/// `(dev, ino, len, mtime_s, mtime_ns, ctime_s, ctime_ns,
+/// birth_s, birth_ns)`. The `(dev, ino)` component catches
+/// same-length replacement files (generation publishes rename a
+/// new inode over the old path) even if their mtime is restored
+/// to the previous file's; birth time (#562) additionally
+/// separates a replacement that reuses the freed inode number,
+/// which mtime/ctime alone could miss on a coarse timestamp tick.
 pub(crate) type CheckpointStamps =
-    std::collections::HashMap<std::path::PathBuf, (u64, u64, u64, i64, u32, i64, u32)>;
+    std::collections::HashMap<std::path::PathBuf, (u64, u64, u64, i64, u32, i64, u32, i64, u32)>;
 
 struct Inner {
     mode: ReplMode,

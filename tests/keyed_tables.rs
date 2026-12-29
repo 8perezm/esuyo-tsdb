@@ -561,6 +561,36 @@ fn update_from_matches_and_multiple_match_errors() {
 }
 
 #[test]
+fn update_from_multiple_match_leaves_prior_rows_applied_382() {
+    // Atomicity contract of UPDATE ... FROM / DELETE ... USING
+    // (#382 round 15 follow-up): per-row commits, NOT
+    // all-or-nothing. Rows matched and applied before a later row
+    // errors stay committed. The round-15 guard fix (outer
+    // delete_guard dropped around inner calls, mirroring the
+    // commit guard) must preserve exactly this contract.
+    both_backends(|engine| {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "CREATE TABLE s (id LONG, nv LONG)");
+        ok(engine, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)");
+        // id=1 matches once (applied), id=2 matches twice (error).
+        ok(engine, "INSERT INTO s VALUES (1, 100), (2, 200), (2, 201)");
+        let err = engine
+            .execute("UPDATE t SET v = s.nv FROM s WHERE s.id = t.id")
+            .expect_err("multiple FROM matches must error");
+        assert!(
+            matches!(err, Error::TypeError(ref m) if m.contains("multiple")),
+            "expected multiple-match TypeError, got {err:?}"
+        );
+        // Row 1 was applied by its own inner commit before the error.
+        assert_eq!(
+            value_rows(engine, "SELECT id, v FROM t ORDER BY id"),
+            vec![vec![l(1), l(100)], vec![l(2), l(20)], vec![l(3), l(30)]],
+            "per-row contract: prior rows stay committed on error"
+        );
+    });
+}
+
+#[test]
 fn delete_using_matches() {
     both_backends(|engine| {
         ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");

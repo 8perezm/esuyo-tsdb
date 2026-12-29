@@ -353,6 +353,20 @@ impl crate::Engine {
         }
         let mut handles = self.resolve_tx_dml_handles(tables, disk)?;
         handles.sort_by(|a, b| a.0.cmp(&b.0));
+        // #382 remainder (b): plain-table commits whose record carries
+        // no inserts may drop the delete guards before apply — no
+        // PK/UNIQUE check and no start_row allocation can interleave
+        // (delete/update apply touches only pre-snapshot positions,
+        // concurrent appends reserve from unchanged physical counts).
+        // Keyed/unique tables and insert-carrying commits keep the
+        // guards across apply exactly as before.
+        let plain_handles = handles.iter().all(|(_, h)| {
+            !h.is_keyed()
+                && self
+                    .indexes_for_table(h.name())
+                    .iter()
+                    .all(|i| !i.def.unique)
+        });
         if handles.is_empty() {
             return Ok(0);
         }
@@ -419,6 +433,17 @@ impl crate::Engine {
                     Error::Unsupported("transactional DML requires a disk engine".into())
                 })?;
                 let path = write_txdml_journal(root, &commit)?;
+                // Journal durable: on plain delete/update-only
+                // commits the guards drop here, before the fanned
+                // apply syncs (#382 remainder (b) — see
+                // `plain_handles` decl); the apply itself holds
+                // tier guards and its Phase-1 validation re-fences
+                // layouts. Keyed/unique/insert commits keep both
+                // guards across apply + PK rebuild as before.
+                if plain_handles && commit.tables.iter().all(|t| t.inserts.is_empty()) {
+                    drop(_delete_guards);
+                    drop(_guards);
+                }
                 match self.apply_tx_dml_commit(&commit, 0) {
                     Ok(()) => {
                         self.rebuild_tx_dml_pk_indexes(&commit);
@@ -561,8 +586,16 @@ impl crate::Engine {
                 // Serialization point passed (record built under
                 // guards + repl lock): release the commit guards so
                 // the inline apply's settle and any racing publish
-                // can take them; delete guards stay held.
+                // can take them; delete guards stay held — except
+                // plain delete/update-only commits (#382 remainder
+                // (b), see `plain_handles` decl), which drop them
+                // too: barrier + repl lock still serialize the
+                // apply against pipeline writers, and no PK/UNIQUE
+                // check or insert start_row can interleave.
                 drop(_commit_guards);
+                if plain_handles && commit.tables.iter().all(|t| t.inserts.is_empty()) {
+                    drop(_delete_guards);
+                }
                 let rec =
                     self.log_and_apply_locked(crate::repl::RecordKind::TxDmlCommit(commit))?;
                 self.wait_ack_mode(rec.seq)?;

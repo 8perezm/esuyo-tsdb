@@ -712,6 +712,53 @@ fn snapshot_package_sweep_keeps_newest_valid_only() {
     assert!(keep.exists(), "non-package files untouched");
 }
 
+/// #541: the runtime sweep deletes superseded persisted packages
+/// (`raft-<seq>-<term>-<pid>-<nonce>.pkg`) but keeps the recorded
+/// package, the previously recorded package (#304's ignored-file
+/// contract), transient leader-built packages, received packages
+/// and unrelated files. With no recorded identity it deletes every
+/// persisted package.
+#[test]
+fn runtime_snapshot_sweep_deletes_only_superseded_persisted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let snap_dir = root.join(".snapshots");
+    std::fs::create_dir_all(&snap_dir).expect("snap dir");
+    let old = snap_dir.join("raft-4999-1-4242-aabbccdd.pkg");
+    let prev = snap_dir.join("raft-7499-1-4242-33445566.pkg");
+    let keep = snap_dir.join("raft-9998-1-4242-11223344.pkg");
+    let transient = snap_dir.join("raft-4242-55667788.pkg");
+    let recv = snap_dir.join("recv-4242-99aabb.pkg");
+    let other = snap_dir.join("keep.txt");
+    for p in [&old, &prev, &keep, &transient, &recv, &other] {
+        std::fs::write(p, b"x").expect("write file");
+    }
+    sweep_superseded_snapshot_packages(
+        &root,
+        &[
+            "raft-9998-1-4242-11223344".to_string(),
+            "raft-7499-1-4242-33445566".to_string(),
+        ],
+    );
+    assert!(!old.exists(), "superseded persisted package deleted");
+    assert!(prev.exists(), "previously recorded package kept one cycle");
+    assert!(keep.exists(), "recorded persisted package kept");
+    assert!(
+        transient.exists(),
+        "transient package untouched (RAII-owned)"
+    );
+    assert!(recv.exists(), "received package untouched (cache-owned)");
+    assert!(other.exists(), "unrelated files untouched");
+    // No recorded identity (post-install): every persisted package goes.
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(!keep.exists(), "persisted package deleted with no keeper");
+    assert!(!prev.exists(), "previous package deleted with no keeper");
+    assert!(transient.exists(), "transient still untouched");
+    assert!(recv.exists(), "recv still untouched");
+    // Missing directory is a no-op, not an error.
+    sweep_superseded_snapshot_packages(&dir.path().join("nope"), &[]);
+}
+
 fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
     let path = root.join(".repl_state");
     let text = std::fs::read_to_string(&path).expect(".repl_state exists");

@@ -1321,23 +1321,48 @@ impl CopyTxState {
                 );
             }
             let t_alloc = std::time::Instant::now();
-            let mut parts: Vec<TxPartitionCommit> = Vec::with_capacity(self.tracks.len());
-            for (date, track) in &self.tracks {
-                // Segment starts allocate (and persist their meta)
-                // BEFORE the journal COMMIT record; journal recovery
-                // merges at the recorded start.
-                let start_row = if track.placement == TxPlacement::Segment {
-                    engine.tx_allocate_segment_start(handle, self.txid, *date)?
-                } else {
-                    track.start_row
-                };
-                parts.push(TxPartitionCommit {
-                    date: *date,
-                    placement: track.placement,
-                    start_row,
-                    row_count: track.rows,
-                });
-            }
+            // Segment starts allocate (and persist their meta)
+            // BEFORE the journal COMMIT record; journal recovery
+            // merges at the recorded start. #382 remainder (b):
+            // the per-partition meta fsyncs are independent — fan
+            // them out instead of one serial journal-commit wait
+            // per partition under the delete+commit guards.
+            let alloc_items: Vec<(Date, TxPlacement, u64, u64)> = self
+                .tracks
+                .iter()
+                .map(|(date, track)| (*date, track.placement, track.start_row, track.rows))
+                .collect();
+            let alloc_meta = alloc_items.clone();
+            let starts = crate::partition::fan_out(
+                crate::partition::PARTITION_WIDTH,
+                alloc_items,
+                |(date, placement, track_start, _rows)| {
+                    if placement == TxPlacement::Segment {
+                        // The delete+commit guards above are held by
+                        // THIS thread across the fan-out scope, so
+                        // workers must use the locked variant: the
+                        // commit guard is thread-reentrant only here,
+                        // and a worker re-acquiring it deadlocks
+                        // against this thread waiting in the scope
+                        // join (gate13 hang, pid 95809).
+                        engine.tx_allocate_segment_start_locked(handle, self.txid, date)
+                    } else {
+                        Ok(track_start)
+                    }
+                },
+            )?;
+            let mut parts: Vec<TxPartitionCommit> = alloc_meta
+                .into_iter()
+                .zip(starts)
+                .map(
+                    |((date, placement, _s, rows), start_row)| TxPartitionCommit {
+                        date,
+                        placement,
+                        start_row,
+                        row_count: rows,
+                    },
+                )
+                .collect();
             parts.sort_by_key(|p| p.date);
             if let Some(journal) = &mut self.journal {
                 journal.commit(&self.table, self.schema_version, &parts)?;

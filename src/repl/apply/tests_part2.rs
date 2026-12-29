@@ -61,6 +61,7 @@ fn sync_and_mark_refuses_mmap_flipped_tier_bytes_449() {
     let victim = tier399_find_col_file(&part);
     let stamp = |p: &std::path::Path| {
         let m = std::fs::metadata(p).expect("victim metadata");
+        let (birth_s, birth_ns) = crate::partition::path_birth_time(p);
         (
             m.dev(),
             m.ino(),
@@ -69,6 +70,8 @@ fn sync_and_mark_refuses_mmap_flipped_tier_bytes_449() {
             m.mtime_nsec(),
             m.ctime(),
             m.ctime_nsec(),
+            birth_s,
+            birth_ns,
         )
     };
     let orig = std::fs::read(&victim).expect("victim before");

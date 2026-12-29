@@ -413,6 +413,143 @@ async fn oversized_query_frame_is_rejected_from_its_header() {
     server.shutdown().await;
 }
 
+/// Read backend frames until ReadyForQuery (`Z`), returning
+/// `(type, body)` pairs. Used by the SHOW port regression below.
+async fn read_frames_until_ready(stream: &mut TcpStream, stage: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut frames: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut header = [0u8; 5];
+    loop {
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut header))
+            .await
+            .expect("timed out reading backend frame header")
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{stage}: read backend frame header: {e:?}; frames so far: {:?}",
+                    frames
+                        .iter()
+                        .map(|(ty, body)| (*ty as char, String::from_utf8_lossy(body).into_owned()))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let ty = header[0];
+        let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+        assert!(len >= 4, "backend frame {ty} has bogus length {len}");
+        let mut body = vec![0u8; (len - 4) as usize];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read backend frame body");
+        frames.push((ty, body));
+        if ty == b'Z' {
+            return frames;
+        }
+    }
+}
+
+/// Parse a DataRow body into its (text) fields.
+fn data_row_fields(body: &[u8]) -> Vec<String> {
+    let n = i16::from_be_bytes([body[0], body[1]]) as usize;
+    let mut fields = Vec::new();
+    let mut pos = 2;
+    for _ in 0..n {
+        let flen = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+        pos += 4;
+        if flen < 0 {
+            fields.push(String::new());
+        } else {
+            let flen = flen as usize;
+            fields.push(String::from_utf8_lossy(&body[pos..pos + flen]).into_owned());
+            pos += flen;
+        }
+    }
+    fields
+}
+
+/// #529: a server started with port 0 must report the *bound* port
+/// everywhere the configured port used to be echoed — the startup
+/// ParameterStatus, `SHOW port` and the `port` row of `SHOW ALL` —
+/// never 0.
+#[tokio::test]
+async fn show_port_reports_bound_port_when_started_on_port_0() {
+    let engine = Arc::new(Engine::in_memory());
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..PgConfig::default()
+    };
+    let server = start(engine, cfg).await.expect("start pg server");
+    let bound = server.local_addr().port();
+    assert_ne!(bound, 0, "kernel must assign a port for bound port 0");
+
+    let mut stream = TcpStream::connect(server.local_addr())
+        .await
+        .expect("connect");
+    let mut startup = Vec::new();
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    body.extend_from_slice(b"user\0esuyo\0database\0esuyo\0\0");
+    startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    startup.extend_from_slice(&body);
+    stream.write_all(&startup).await.expect("write startup");
+
+    let frames = read_frames_until_ready(&mut stream, "startup").await;
+    let param_port = frames
+        .iter()
+        .filter(|(ty, _)| *ty == b'S')
+        .find_map(|(_, body)| {
+            let mut parts = body.split(|b| *b == 0);
+            let name = parts.next()?;
+            let value = parts.next()?;
+            (name == b"port").then(|| String::from_utf8_lossy(value).into_owned())
+        })
+        .expect("startup ParameterStatus must carry a port parameter");
+    assert_eq!(
+        param_port,
+        bound.to_string(),
+        "ParameterStatus port must be the bound port"
+    );
+
+    // SHOW port (simple query).
+    let mut q = vec![b'Q'];
+    let sql = b"SHOW port\0";
+    q.extend_from_slice(&((sql.len() + 4) as i32).to_be_bytes());
+    q.extend_from_slice(sql);
+    stream.write_all(&q).await.expect("write SHOW port");
+    let frames = read_frames_until_ready(&mut stream, "SHOW port").await;
+    let shown: Vec<String> = frames
+        .iter()
+        .filter(|(ty, _)| *ty == b'D')
+        .flat_map(|(_, body)| data_row_fields(body))
+        .collect();
+    assert_eq!(
+        shown.first().map(String::as_str),
+        Some(bound.to_string().as_str()),
+        "SHOW port must report the bound port, got {shown:?}"
+    );
+
+    // SHOW ALL: the `port` row must agree.
+    let mut q = vec![b'Q'];
+    let sql = b"SHOW ALL\0";
+    q.extend_from_slice(&((sql.len() + 4) as i32).to_be_bytes());
+    q.extend_from_slice(sql);
+    stream.write_all(&q).await.expect("write SHOW ALL");
+    let frames = read_frames_until_ready(&mut stream, "SHOW ALL").await;
+    let all_port = frames
+        .iter()
+        .filter(|(ty, _)| *ty == b'D')
+        .map(|(_, body)| data_row_fields(body))
+        .find(|fields| fields.first().map(String::as_str) == Some("port"))
+        .and_then(|fields| fields.get(1).cloned())
+        .expect("SHOW ALL must carry a port row");
+    assert_eq!(
+        all_port,
+        bound.to_string(),
+        "SHOW ALL port row must be the bound port"
+    );
+
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn oversized_bulk_frame_before_auth_is_rejected() {
     // A raw client that has only sent Startup (no password / SASL

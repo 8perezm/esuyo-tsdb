@@ -202,9 +202,10 @@ impl crate::Engine {
     ) -> Result<crate::repl::state::CheckpointStamps> {
         use std::io::ErrorKind;
         use std::os::unix::fs::MetadataExt;
-        type Stamp = (u64, u64, u64, i64, u32, i64, u32);
+        type Stamp = (u64, u64, u64, i64, u32, i64, u32, i64, u32);
         fn stamp_of(p: &std::path::Path) -> Option<Stamp> {
             let m = std::fs::metadata(p).ok()?;
+            let (birth_s, birth_ns) = crate::partition::path_birth_time(p);
             Some((
                 m.dev(),
                 m.ino(),
@@ -213,6 +214,8 @@ impl crate::Engine {
                 m.mtime_nsec() as u32,
                 m.ctime(),
                 m.ctime_nsec() as u32,
+                birth_s,
+                birth_ns,
             ))
         }
         // Hold the seal-publish guard across the stat walk +
