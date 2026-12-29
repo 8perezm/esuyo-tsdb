@@ -287,6 +287,7 @@ pub(crate) use self::segment::merge_segment_into_live;
 pub(crate) use self::segment::prepare_new_partition_publish;
 pub(crate) use self::segment::publish_new_partition;
 use self::segment::read_var_offsets;
+pub(crate) use self::segment::remove_live_marked_generation;
 pub(crate) use self::segment::rewrite_merged_ts_sorted;
 pub(crate) use self::segment::seg_file_name;
 pub(crate) use self::segment::seg_start_file_name;

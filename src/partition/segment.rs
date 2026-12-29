@@ -315,12 +315,7 @@ pub(crate) fn flip_new_partition(
                 "cannot publish a new partition generation over a compressed generation".into(),
             ));
         }
-        // Reuse an emptied husk generation's name (startup heal
-        // truncated it to the log-proven count before this redo):
-        // minting max+1 would diverge file sets between a rewound
-        // node and its peers (mg78, #556).
-        let generation = reusable_empty_generation(partition_root, schema)
-            .unwrap_or_else(|| next_generation_name(partition_root));
+        let generation = next_generation_name(partition_root);
         let target = partition_root.join(&generation);
         if target.exists() {
             let _ = fs::remove_dir_all(&target);
@@ -1041,7 +1036,12 @@ fn build_copy_staging(
     if staging.exists() {
         fs::remove_dir_all(&staging)?;
     }
-    create_dir_all_synced(&staging)?;
+    // Plain create (no parent-dir sync): if a power loss drops the
+    // staging entry, redo rebuilds beside from the intact segments;
+    // the entry that must be durable is the renamed gen-N, whose
+    // root-dir sync happens inside the CURRENT flip. (Speed: the
+    // synced-create parent fsync measured into the COPY +2% overage.)
+    fs::create_dir_all(&staging)?;
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
         let dst = staging.join(&def.name);
@@ -1088,6 +1088,11 @@ fn build_copy_staging(
         }
     }
     {
+        // Marker content is never read (existence is the authority),
+        // so no file sync: the sync_dir below persists its entry
+        // (and every column entry) before the rename. A torn-empty
+        // marker still reads as published; a lost entry discards
+        // the staging for rebuild from the segments.
         let marker_path = staging.join(copy_published_marker_name(txid));
         let mut f = OpenOptions::new()
             .create(true)
@@ -1095,46 +1100,81 @@ fn build_copy_staging(
             .write(true)
             .open(&marker_path)?;
         f.write_all(format!("{txid} {row_count}\n").as_bytes())?;
-        f.sync_all()?;
     }
     sync_dir(&staging)?;
     Ok(staging)
 }
 
-/// The live generation's name when it is an emptied husk (startup
-/// heal truncated its files to the log-proven row count — e.g. a
-/// rewound raft follower whose applied position reset to 0):
-/// re-flipping into the SAME name keeps every node's file set
-/// identical, while minting `max+1` would leave this node on
-/// `gen-N+1` with an empty `gen-N` husk behind (mg78).
-fn reusable_empty_generation(partition_root: &Path, schema: &[ColumnDef]) -> Option<String> {
-    let live = resolve_storage_dir(partition_root);
-    let name = live.file_name()?.to_str()?.to_string();
-    let digits = name.strip_prefix("gen-")?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if live_generation_is_empty(&live, schema) {
-        Some(name)
-    } else {
-        None
-    }
+/// Whether generation dir `dir` carries any `.copy-published-*`
+/// marker (a start-0 COPY generation flip published it).
+fn generation_has_any_copy_marker(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with(".copy-published-")
+    })
 }
 
-/// Rename a complete staging generation to the next `gen-N` (or
-/// back into the CURRENT generation's name when that generation
-/// is an emptied husk — see `reusable_empty_generation`) and flip
-/// `CURRENT` (the single atomic publish step, #556).
-fn flip_copy_staging(partition_root: &Path, txid: u64, schema: &[ColumnDef]) -> Result<String> {
+/// Remove the live generation (dir + `CURRENT`) when it is a
+/// `gen-*` directory carrying a `.copy-published-*` marker;
+/// returns whether anything was removed. Startup-heal helper
+/// (#556/mg78): heal cuts a rewound node's partition to the
+/// log-proven 0 rows — truncating the marked generation's files
+/// in place would leave an emptied husk that the replayed COPY
+/// re-flip must mint `gen-N+1` beside, diverging file sets from
+/// peers. Removing the husk instead lets the replay flip a
+/// FRESH `gen-000001` (publishes always mint a fresh name —
+/// same-name delete+recreate under a pointing `CURRENT` is the
+/// non-atomic window #578 rejects). Boot-only caller (heal runs
+/// before this incarnation serves readers); a crash here leaves
+/// either the intact marked generation (heal re-runs) or no
+/// generation (replay re-flips from the durable log).
+pub(crate) fn remove_live_marked_generation(partition_root: &Path) -> Result<bool> {
+    let storage = resolve_storage_dir(partition_root);
+    if storage == partition_root {
+        return Ok(false);
+    }
+    let Some(name) = storage.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    let Some(digits) = name.strip_prefix("gen-") else {
+        return Ok(false);
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(false);
+    }
+    if !generation_has_any_copy_marker(&storage) {
+        return Ok(false);
+    }
+    fs::remove_dir_all(&storage)?;
+    let _ = fs::remove_file(partition_root.join(CURRENT_FILE));
+    sync_dir(partition_root)?;
+    Ok(true)
+}
+
+/// Rename a complete staging generation to the next `gen-N` and
+/// flip `CURRENT` (the single atomic publish step, #556). The
+/// name is ALWAYS fresh (`next_generation_name`); converging
+/// file sets after a heal-emptied husk is the heal's job (above),
+/// never a same-name rewrite under a pointing `CURRENT` (#578).
+fn flip_copy_staging(partition_root: &Path, txid: u64) -> Result<String> {
     let staging = partition_root.join(copy_tmp_dir_name(txid));
-    let generation = reusable_empty_generation(partition_root, schema)
-        .unwrap_or_else(|| next_generation_name(partition_root));
+    let generation = next_generation_name(partition_root);
     let target = partition_root.join(&generation);
     if target.exists() {
         fs::remove_dir_all(&target)?;
     }
     fs::rename(&staging, &target)?;
-    sync_dir(partition_root)?;
+    // No root-dir sync here: flip_current_no_certify's own
+    // post-rename sync_dir(partition_root) persists BOTH the
+    // gen-N entry and the CURRENT entry in one flush. A crash
+    // before the flip leaves either the stray gen-N (redo flips
+    // it) or the staging name (redo flips that) — both durable
+    // states are redoable, so the extra sync bought nothing
+    // (speed: COPY +2% overage, review-atomicpub-556).
     // No certify-at-flip (#556 speed): flip_current's checksum stamp
     // re-reads + CRCs every column file per publish — on a 600k-row
     // COPY that measured +5.8%. The pre-flip rename publish this
@@ -1333,7 +1373,7 @@ pub(crate) fn merge_segment_into_live(
             if staging.join(&marker).is_file()
                 && generation_is_complete(&staging, schema, row_count)
             {
-                flip_copy_staging(partition_root, txid, schema)?;
+                flip_copy_staging(partition_root, txid)?;
                 on_renamed()?;
                 let new_storage = resolve_storage_dir(partition_root);
                 return finish_flip_publish(
@@ -1375,7 +1415,7 @@ pub(crate) fn merge_segment_into_live(
             // move to the caller's fanned wave (#382 remainder (b)),
             // segments retained; finish_flip_publish keeps parity.
             build_copy_staging(partition_root, txid, schema, row_count)?;
-            flip_copy_staging(partition_root, txid, schema)?;
+            flip_copy_staging(partition_root, txid)?;
             on_renamed()?;
             let new_storage = resolve_storage_dir(partition_root);
             return finish_flip_publish(

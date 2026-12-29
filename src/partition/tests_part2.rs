@@ -3940,14 +3940,16 @@ fn atomicpub_marker_reapply_with_tail_no_second_generation() {
     eprintln!("atomicpub_marker_reapply_with_tail_no_second_generation: N=4 rows exact, 1 generation");
 }
 
-/// mg78 follow-through: startup heal truncates a rewound node's
-/// live generation to the log-proven 0 rows (applied position
-/// reset), then raft replays the COPY. The re-flip must reuse the
-/// emptied husk's generation name — minting `gen-000002` would
-/// leave file sets diverged from peers that never rewound
-/// (CURRENT and every column path differ).
+/// mg78/#578 follow-through: startup heal must not leave an
+/// emptied husk for a published COPY generation. Heal removes
+/// the marked generation outright (`remove_live_marked_generation`)
+/// instead of truncating its files in place; the replayed COPY
+/// then flips a FRESH `gen-000001` — publishes always mint a
+/// fresh name (same-name reuse is the non-atomic window in
+/// #578) — landing on exactly the file set peers that never
+/// rewound hold. An unmarked generation is untouched.
 #[test]
-fn atomicpub_heal_emptied_husk_reflip_reuses_generation() {
+fn atomicpub_heal_clears_marked_husk_reflip_fresh_generation() {
     let schema = atomicpub_test_schema();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("t");
@@ -3956,36 +3958,51 @@ fn atomicpub_heal_emptied_husk_reflip_reuses_generation() {
     let mut noop = || Ok(());
     merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop).expect("seed publish");
     let storage = resolve_storage_dir(&root);
-    let gen_name = storage
-        .file_name()
-        .expect("generation dir")
-        .to_string_lossy()
-        .into_owned();
-    assert!(gen_name.starts_with("gen-"), "seed flipped into {gen_name}");
+    assert!(
+        storage.file_name().expect("gen dir").to_string_lossy() == "gen-000001",
+        "seed flipped into gen-000001"
+    );
 
-    // Startup heal after a rewound applied position: every live
-    // column file in the generation is cut to 0 rows (marker and
-    // directory remain).
-    for f in ["ts", "txt", "txt~var"] {
-        let p = storage.join(f);
-        if p.exists() {
-            fs::write(&p, b"").expect("heal truncate");
-        }
-    }
+    // Negative control: an unmarked generation is never cleared.
+    let plain = root.join("plain");
+    let plain_gen = plain.join("gen-000003");
+    fs::create_dir_all(&plain_gen).expect("plain gen");
+    fs::write(plain.join(CURRENT_FILE), b"gen-000003\n").expect("CURRENT plain");
+    fs::write(plain_gen.join("ts"), b"12345678").expect("plain ts");
+    assert!(
+        !remove_live_marked_generation(&plain).expect("plain clear check"),
+        "unmarked generation must be left alone"
+    );
+    assert!(plain_gen.join("ts").exists(), "unmarked generation intact");
+    assert!(plain.join(CURRENT_FILE).is_file(), "plain CURRENT intact");
+
+    // Heal after a rewound applied position: marked husk removed
+    // (dir + CURRENT), so no emptied generation remains behind.
+    assert!(
+        remove_live_marked_generation(&root).expect("heal clears marked husk"),
+        "marked generation cleared by heal"
+    );
+    assert!(!storage.exists(), "husk generation dir removed");
+    assert!(!root.join(CURRENT_FILE).exists(), "CURRENT removed with husk");
+    assert_eq!(resolve_storage_dir(&root), root, "legacy root resolves empty");
+
     // Raft replays the chunk records (segments re-land), then the
-    // commit re-merges at start 0.
+    // commit re-merges at start 0: fresh gen-000001, exact rows.
     write_atomicpub_seg(&root, 1, &[1, 2, 3], &["a", "b", "c"]);
     merge_segment_into_live(&root, &schema, 1, 0, 3, true, &mut noop)
         .expect("reflip after heal");
-
     let storage2 = resolve_storage_dir(&root);
     assert_eq!(
-        storage2, storage,
-        "re-flip must reuse the husk generation name {gen_name} (mg78 file-set equality)"
+        storage2
+            .file_name()
+            .expect("gen dir")
+            .to_string_lossy(),
+        "gen-000001",
+        "re-flip mints a fresh gen-000001 like peers that never rewound"
     );
     assert!(
         !root.join("gen-000002").exists(),
-        "no gen-000002 minted over the husk"
+        "no gen-000002 minted over a husk"
     );
     let ts_raw = fs::read(storage2.join("ts")).expect("ts after reflip");
     let ts: Vec<i64> = ts_raw
@@ -3995,7 +4012,9 @@ fn atomicpub_heal_emptied_husk_reflip_reuses_generation() {
         .map(|c| i64::from_le_bytes(*c))
         .collect();
     assert_eq!(ts, vec![1, 2, 3], "published rows restored by the re-flip");
-    eprintln!("atomicpub_heal_emptied_husk_reflip_reuses_generation: N=3 rows, generation reused");
+    eprintln!(
+        "atomicpub_heal_clears_marked_husk_reflip_fresh_generation: N=3 rows, fresh gen-000001"
+    );
 }
 
 fn atomicpub_test_schema() -> Vec<ColumnDef> {
