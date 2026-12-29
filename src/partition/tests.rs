@@ -1200,6 +1200,116 @@ fn row_count_reresolves_generation_after_publish_deletes_source() {
     assert_eq!(empty_part.row_count().expect("empty count"), 0);
 }
 
+/// Review 16 / #558: under continuous publish churn — flip
+/// `CURRENT` to a fresh complete generation, then delete the
+/// superseded one — a healthy busy partition must keep returning
+/// its count: never an error from the generation fence and never
+/// a spurious 0. The first fence shape spun to its deadline and
+/// errored `CorruptColumnFile("generation changed repeatedly...")`
+/// under exactly this churn; the cost-shaped fence probes the
+/// live generation with bounded backoff instead (and probes the
+/// opened generation first, at main's cost, when nothing moved).
+#[test]
+fn row_count_returns_count_under_generation_churn() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let gen1 = root.join(generation_name(1));
+    fs::create_dir_all(&gen1).expect("gen1 dir");
+    write_file(&gen1, "ts", 3 * 8);
+    write_file(&gen1, "sym", 3 * 4);
+    write_file(&gen1, "px", 3 * 8);
+    fs::write(root.join(CURRENT_FILE), "gen-000001\n").expect("CURRENT=gen1");
+
+    let part = Partition::new(
+        root.clone(),
+        Date::new(2026, 12, 11).expect("date"),
+        "trades".to_string(),
+        schema(),
+    );
+    assert_eq!(part.row_count().expect("pre-churn count"), 3);
+
+    // Flipper: publish-shaped churn between two generation dirs
+    // (bounded — a monotonic-name flipper accumulates a dir per
+    // flip and exhausts the tempdir under suite load): write the
+    // inactive generation complete, flip CURRENT to it, delete the
+    // superseded generation's files. Content is identical (3 rows)
+    // in both, so the equal-name ABA a ping-pong allows is benign.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flips = Arc::new(AtomicUsize::new(0));
+    let (froot, fstop, fflips) = (root.clone(), Arc::clone(&stop), Arc::clone(&flips));
+    let flipper = std::thread::spawn(move || {
+        let mut live = 1u64;
+        while !fstop.load(Ordering::Relaxed) {
+            let next = if live == 1 { 2 } else { 1 };
+            let newgen = froot.join(generation_name(next));
+            fs::create_dir_all(&newgen).expect("gen dir");
+            write_file(&newgen, "ts", 3 * 8);
+            write_file(&newgen, "sym", 3 * 4);
+            write_file(&newgen, "px", 3 * 8);
+            let tmp = froot.join("CURRENT.tmp");
+            fs::write(&tmp, format!("{}\n", generation_name(next))).expect("CURRENT tmp");
+            fs::rename(&tmp, froot.join(CURRENT_FILE)).expect("flip CURRENT");
+            fflips.fetch_add(1, Ordering::Relaxed);
+            for def in schema() {
+                let _ = fs::remove_file(froot.join(generation_name(live)).join(&def.name));
+            }
+            live = next;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    // Probe until the churn has demonstrably overlapped the counts
+    // (bounded so a broken flipper fails the flips assert below
+    // instead of hanging the test).
+    let mut counts = 0usize;
+    while counts < 200 || flips.load(Ordering::Relaxed) < 10 {
+        let n = part
+            .row_count()
+            .expect("busy partition must return a count, not an error");
+        if n != 3 {
+            stop.store(true, Ordering::Relaxed);
+            let _ = flipper.join();
+            let mut dump = format!(
+                "wrong count {n} at iteration {counts}; CURRENT={:?}\n",
+                fs::read_to_string(root.join(CURRENT_FILE))
+            );
+            for entry in fs::read_dir(&root).expect("root listing") {
+                let p = entry.expect("entry").path();
+                if p.is_dir() {
+                    let sizes: Vec<String> = schema()
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{}={:?}",
+                                d.name,
+                                fs::metadata(p.join(&d.name)).map(|m| m.len())
+                            )
+                        })
+                        .collect();
+                    dump.push_str(&format!("{}: {}\n", p.display(), sizes.join(" ")));
+                }
+            }
+            panic!("count under publish churn (iteration {counts}):\n{dump}");
+        }
+        counts += 1;
+        assert!(counts <= 10_000, "churn probe loop did not converge");
+    }
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().expect("flipper thread");
+    assert!(
+        flips.load(Ordering::Relaxed) >= 10,
+        "flipper only made {} flips — churn not exercised",
+        flips.load(Ordering::Relaxed)
+    );
+    eprintln!(
+        "busy churn: counts={counts} flips={}",
+        flips.load(Ordering::Relaxed)
+    );
+}
+
 // --- Standalone COPY journal recovery (design §2.4 step 3) ---
 
 fn journal_root(dir: &std::path::Path, date: Date, rows: usize) -> PathBuf {

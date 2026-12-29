@@ -704,7 +704,8 @@ impl Partition {
             // count is authoritative and the exact cross-check in
             // `metadata_row_count_once` stays (no torn flush possible).
             let _ = plan;
-            return self.metadata_row_count_once();
+            let storage = resolve_storage_dir(&self.path);
+            return self.metadata_row_count_once(&storage).map(|(n, _)| n);
         }
         if let Some(e) = self.compression.error() {
             return Err(e);
@@ -819,58 +820,100 @@ impl Partition {
         // Bounded by wall clock, not attempts: under load the thread
         // flushing the remaining columns may itself be descheduled
         // mid-flush for tens of milliseconds.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        //
+        // Generation fence (mg70, #382 follow-up 10; cost-shaped in
+        // review 16 / #558): a background publish (seal/vacuum/
+        // compress) flips `CURRENT` and deletes the superseded
+        // generation's files. A probe of the superseded generation
+        // after the deletion observes files missing — by length
+        // alone indistinguishable from a never-written partition
+        // (0), but wrong: positional apply then fail-stops a valid
+        // replay with a spurious `start_row ahead of current
+        // rows=0` LogGap.
+        //
+        // The uncontended path therefore probes the handle's opened
+        // generation first — exactly main's cost, no `CURRENT` read
+        // — and fences only on the two outcomes a mid-probe publish
+        // can corrupt: a *missing* column file (unlink is atomic per
+        // file, so a publish can make a file missing, or stale-length
+        // disagree with its siblings, but never a shorter length
+        // that still agrees with them) or a length *mismatch*
+        // (`CorruptColumnFile`, the torn-flush shape). Present-and-
+        // agreeing means the probed generation's files were intact
+        // for the whole stat pass: publishers carry rows forward
+        // (seal/compress preserve the count, vacuum only removes
+        // tombstoned rows), so that count is exact for the probed
+        // generation and comprehensive for its successor — main's
+        // semantics, unchanged. On missing/mismatch we re-resolve
+        // `CURRENT` once: stable generation means the outcome is
+        // genuine (never-written partition, or a torn flush on the
+        // live generation — retried exactly as main did); moved
+        // generation means recount on the live one.
+        //
+        // Retries back off (100µs doubling to 4ms) instead of
+        // spinning. A persistent mismatch on a *stable* generation
+        // still errors at the 500ms deadline (real corruption, main
+        // semantics); generation churn alone never errors and has
+        // no wall-clock cap: a healthy busy partition keeps probing
+        // the live generation until a probe lands clean (real
+        // publishes cannot flip+delete continuously — each builds a
+        // complete generation first, so a live-generation probe is
+        // clean within a few backoff rounds). Returning a count
+        // from the last *suspicious* probe at some deadline would
+        // reintroduce exactly the wrong-0 this fence exists to
+        // prevent, so no such fallback exists.
+        let start = std::time::Instant::now();
+        let mismatch_deadline = start + std::time::Duration::from_millis(500);
+        // `None` until a fence moves us: the uncontended first probe
+        // borrows the opened generation directly (no allocation, no
+        // `CURRENT` read — main's exact cost shape).
+        let mut moved_dir: Option<PathBuf> = None;
+        let mut delay = std::time::Duration::from_micros(100);
         loop {
-            // Generation fence (mg70, #382 follow-up 10): a
-            // background publish (seal/vacuum/compress) flips
-            // `CURRENT` and deletes the superseded generation's
-            // files. A count that resolved the old generation and
-            // stats after the deletion observes every file missing —
-            // indistinguishable by length alone from a never-written
-            // partition (0), but wrong: positional apply then
-            // fail-stops a valid replay with a spurious
-            // `start_row ahead of current rows=0` LogGap.
-            // Re-resolve after the stat pass; if `CURRENT` moved
-            // underneath us, recount on the live generation instead
-            // of trusting the dead one.
-            let generation_before = resolve_storage_dir(&self.path);
-            match self.metadata_row_count_once() {
-                Ok(n) => {
-                    if resolve_storage_dir(&self.path) == generation_before {
+            let dir: &Path = moved_dir.as_deref().unwrap_or(&self.storage_dir);
+            match self.metadata_row_count_once(dir) {
+                Ok((n, any_missing)) => {
+                    if !any_missing {
                         return Ok(n);
                     }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(Error::CorruptColumnFile(format!(
-                            "partition {} generation changed repeatedly during row count \
-                             (resolved {}, now {}); refusing to guess",
-                            self.path.display(),
-                            generation_before.display(),
-                            resolve_storage_dir(&self.path).display()
-                        )));
+                    let live = resolve_storage_dir(&self.path);
+                    if live.as_path() == dir {
+                        return Ok(n);
                     }
-                    std::thread::yield_now();
+                    moved_dir = Some(live);
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(4));
                 }
-                Err(Error::CorruptColumnFile(_)) if std::time::Instant::now() < deadline => {
-                    std::thread::yield_now();
+                Err(e @ Error::CorruptColumnFile(_)) => {
+                    let live = resolve_storage_dir(&self.path);
+                    let moved = live.as_path() != dir;
+                    if moved {
+                        moved_dir = Some(live);
+                    }
+                    if !moved && std::time::Instant::now() >= mismatch_deadline {
+                        return Err(e);
+                    }
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(4));
                 }
                 Err(e) => return Err(e),
             }
         }
     }
 
-    fn metadata_row_count_once(&self) -> Result<usize> {
-        // Re-resolve the live generation for this probe (see
-        // `metadata_row_count`): this handle may have been opened
-        // against a generation a publish has since superseded and
-        // deleted. When the resolved generation is the one this
-        // handle opened against, reuse its loaded compression
-        // state; otherwise load the live generation's state fresh.
-        let storage = resolve_storage_dir(&self.path);
+    /// One stat pass over `storage` (the caller carries the resolved
+    /// generation through; see `metadata_row_count`). Returns the
+    /// count plus whether any column file was missing — missing is
+    /// the publish-corruption signal the caller fences on. When
+    /// `storage` is the generation this handle opened against,
+    /// reuse its loaded compression state; otherwise load that
+    /// generation's state fresh.
+    fn metadata_row_count_once(&self, storage: &Path) -> Result<(usize, bool)> {
         let loaded;
         let compression: &CompressionState = if storage == self.storage_dir {
             &self.compression
         } else {
-            loaded = CompressionState::load(&storage, &self.schema);
+            loaded = CompressionState::load(storage, &self.schema);
             &loaded
         };
         if let Some(e) = compression.error() {
@@ -881,6 +924,7 @@ impl Partition {
             // of a mixed generation (encoded columns have no raw file
             // to measure). A mismatch is corruption, not a torn append.
             let want = plan.rows;
+            let mut any_missing = false;
             for (idx, column) in self.schema.iter().enumerate() {
                 if plan.is_encoded(idx) {
                     continue;
@@ -890,6 +934,7 @@ impl Partition {
                     Ok(m) => m.len(),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         if want == 0 {
+                            any_missing = true;
                             continue;
                         }
                         return Err(Error::CorruptColumnFile(format!(
@@ -916,9 +961,10 @@ impl Partition {
                     }
                 }
             }
-            return Ok(plan.rows_usize());
+            return Ok((plan.rows_usize(), any_missing));
         }
         let mut rows: Option<usize> = None;
+        let mut any_missing = false;
         for column in &self.schema {
             let path = storage.join(&column.name);
             // A missing column file counts as 0 rows (same invariant
@@ -949,7 +995,10 @@ impl Partition {
                         (metadata.len() / width) as usize
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    any_missing = true;
+                    0
+                }
                 Err(e) => return Err(Error::Io(e)),
             };
             match rows {
@@ -963,7 +1012,7 @@ impl Partition {
                 Some(_) => {}
             }
         }
-        Ok(rows.unwrap_or_default())
+        Ok((rows.unwrap_or_default(), any_missing))
     }
 
     /// Whether any present column file of this partition holds bytes
