@@ -195,7 +195,10 @@ fn parse_notify(rest: &str) -> Option<(String, String)> {
 fn parse_set(rest: &str) -> Vec<(String, String)> {
     let mut s = rest;
     for _ in 0..2 {
-        let (word, after) = first_word(s.trim_start());
+        // Comments between tokens are whitespace (#582), also
+        // before the LOCAL/SESSION keywords.
+        let skipped = crate::sql::session_guc::skip_ws_and_comments(s);
+        let (word, after) = first_word(skipped);
         if word == "LOCAL" || word == "SESSION" {
             s = after;
         } else {
@@ -207,7 +210,7 @@ fn parse_set(rest: &str) -> Vec<(String, String)> {
     if name.is_empty() {
         return Vec::new();
     }
-    let mut value_part = after_name.trim_start();
+    let mut value_part = crate::sql::session_guc::skip_ws_and_comments(after_name);
     if let Some(stripped) = value_part.strip_prefix('=') {
         value_part = stripped;
     } else {
@@ -216,6 +219,7 @@ fn parse_set(rest: &str) -> Vec<(String, String)> {
             value_part = after;
         }
     }
+    let value_part = crate::sql::session_guc::skip_ws_and_comments(value_part);
     vec![(name.to_ascii_lowercase(), unquote_value(value_part))]
 }
 
@@ -328,6 +332,9 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
     let (word, rest) = first_word(s);
     match word.as_str() {
         "SET" => {
+            // Comments after the keyword are whitespace (#582):
+            // every token check below sees through them.
+            let rest = crate::sql::session_guc::skip_ws_and_comments(rest);
             // `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
             // `SET SESSION AUTHORIZATION`: engine-owned identity.
             {
@@ -420,7 +427,10 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
         "RESET" => {
             let mut r = rest.trim_start();
             for _ in 0..2 {
-                let (w, after) = first_word(r);
+                // Comments before LOCAL/SESSION/a name are
+                // whitespace (#582).
+                let skipped = crate::sql::session_guc::skip_ws_and_comments(r);
+                let (w, after) = first_word(skipped);
                 if w == "LOCAL" || w == "SESSION" {
                     r = after.trim_start();
                 } else {
@@ -463,7 +473,8 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
             // `SHOW TIME ZONE` is the long form of `SHOW timezone`.
             if name.eq_ignore_ascii_case("TIME") {
                 let (_, after_name) = next_token(rest);
-                let (w2, _) = next_token(after_name);
+                let skipped = crate::sql::session_guc::skip_ws_and_comments(after_name);
+                let (w2, _) = next_token(skipped);
                 if w2.eq_ignore_ascii_case("ZONE") {
                     return SessionCmd::Show("timezone".to_string());
                 }

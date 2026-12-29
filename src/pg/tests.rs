@@ -874,6 +874,96 @@ fn quoted_and_mixed_case_start_only_names_refuse() {
     );
 }
 
+/// #582/#584: SQL comments between tokens are whitespace, so
+/// comment-separated spellings classify to the same folded name
+/// and refuse like the plain forms; padded quoted names keep
+/// their padding and refuse as unknown parameters (42704).
+#[test]
+fn comment_separated_and_padded_names_classify_like_pg() {
+    for name in [
+        "port",
+        "max_index_keys",
+        "server_version",
+        "server_version_num",
+        "server_encoding",
+        "integer_datetimes",
+        "in_hot_standby",
+        "is_superuser",
+    ] {
+        let msg = crate::sql::session_guc::immutable_setting_message(name)
+            .expect("test name must be start-only");
+        for sql in [
+            format!("SET /* c */ {name} = '9'"),
+            format!("SET /* c */ \"{name}\" = '9'"),
+            format!("SET -- c\n {name} = '9'"),
+            format!("SET SESSION /* c */ {name} = '9'"),
+            format!("SET /* c */ LOCAL {name} = '9'"),
+            format!(
+                "SET /* outer /* inner */ still */ {} = '9'",
+                name.to_ascii_uppercase()
+            ),
+        ] {
+            match classify(&sql) {
+                SessionCmd::Set(pairs) | SessionCmd::SetLocal(pairs) => {
+                    assert_eq!(pairs.len(), 1, "{sql} must parse one pair");
+                    assert_eq!(pairs[0].0, name, "{sql} must fold to {name}");
+                    let err =
+                        validate_set_names(&pairs).expect_err("start-only GUC SET must refuse");
+                    assert_eq!(err.code, "55P02", "{sql}: {err:?}");
+                    assert_eq!(err.message, msg, "{sql}: {err:?}");
+                }
+                other => panic!("{sql} must classify as Set/SetLocal, got {other:?}"),
+            }
+        }
+        for sql in [
+            format!("RESET /* c */ {name}"),
+            format!("RESET -- c\n \"{}\"", name.to_ascii_uppercase()),
+            format!("RESET LOCAL /* c */ {name}"),
+        ] {
+            assert_eq!(
+                classify(&sql),
+                SessionCmd::Reset(Some(name.to_string())),
+                "{sql} must classify as Reset(Some({name}))"
+            );
+        }
+        assert_eq!(
+            classify(&format!("SHOW /* c */ {name}")),
+            SessionCmd::Show(name.to_string()),
+            "SHOW with comment before {name} must fold to {name}"
+        );
+    }
+    // Controls: comment-separated ordinary settings still set,
+    // with comments around the `=` skipped too.
+    assert_eq!(
+        classify("SET /* c */ search_path /* c */ = /* c */ 'public'"),
+        SessionCmd::Set(vec![("search_path".to_string(), "public".to_string())])
+    );
+    assert_eq!(
+        classify("SET -- c\n statement_timeout = '1s'"),
+        SessionCmd::Set(vec![("statement_timeout".to_string(), "1s".to_string())])
+    );
+    // #584: padded quoted names keep their padding and are
+    // unknown parameters (42704), not start-only refusals.
+    for (sql, padded) in [
+        ("SET \" port\" = '9'", " port"),
+        ("SET \"port \" = '9'", "port "),
+    ] {
+        match classify(sql) {
+            SessionCmd::Set(pairs) => {
+                assert_eq!(pairs[0].0, padded, "{sql} must keep the padding");
+                let err = validate_set_names(&pairs).expect_err("padded name must refuse");
+                assert_eq!(err.code, "42704", "{sql}: {err:?}");
+                assert_eq!(
+                    err.message,
+                    format!("unrecognized configuration parameter \"{padded}\""),
+                    "{sql}: {err:?}"
+                );
+            }
+            other => panic!("{sql} must classify as Set, got {other:?}"),
+        }
+    }
+}
+
 /// #559 (wire): quoted/mixed SET and RESET of start-only GUCs
 /// refuse end-to-end with PG's 55P02 messages; the bound port is
 /// reported afterwards.
@@ -939,6 +1029,116 @@ async fn quoted_start_only_set_reset_refuse_like_unquoted() {
             rows.first().and_then(|r| r.first()).map(String::as_str),
             Some(bound.as_str()),
             "{sql} after quoted refusals must report the bound port, got {rows:?}"
+        );
+    }
+    server.shutdown().await;
+}
+
+/// #582/#584 (wire): comment-separated start-only SET/RESET
+/// refuse end-to-end with PG's 55P02; padded quoted names and
+/// padded set_config refuse 42704; comment-separated ordinary
+/// settings still take effect.
+#[tokio::test]
+async fn comment_separated_start_only_names_refuse_like_unquoted() {
+    let engine = Arc::new(Engine::in_memory());
+    let cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("listen"),
+        auth: AuthMode::Trust,
+        ..PgConfig::default()
+    };
+    let server = start(engine, cfg).await.expect("start pg server");
+    let bound = server.local_addr().port().to_string();
+    let mut stream = TcpStream::connect(server.local_addr())
+        .await
+        .expect("connect");
+    let mut startup = Vec::new();
+    let mut body = Vec::new();
+    body.extend_from_slice(&196608i32.to_be_bytes());
+    body.extend_from_slice(b"user\0esuyo\0database\0esuyo\0\0");
+    startup.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    startup.extend_from_slice(&body);
+    stream.write_all(&startup).await.expect("write startup");
+    let _ = read_frames_until_ready(&mut stream, "startup").await;
+
+    let restart_msg = "parameter \"port\" cannot be changed without restarting the server";
+    for (sql, msg) in [
+        ("SET /* c */ port = '9999'", restart_msg),
+        ("SET /* c */ \"port\" = '9999'", restart_msg),
+        ("SET -- c\n port = '9999'", restart_msg),
+        ("SET SESSION /* c */ port = '9999'", restart_msg),
+        (
+            "SET /* outer /* inner */ still */ \"PORT\" = '9999'",
+            restart_msg,
+        ),
+        ("RESET /* c */ port", restart_msg),
+        ("RESET -- c\n \"PORT\"", restart_msg),
+        ("RESET LOCAL /* c */ port", restart_msg),
+        (
+            "SET /* c */ max_index_keys = '9'",
+            "parameter \"max_index_keys\" cannot be changed",
+        ),
+    ] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        assert_eq!(
+            error_code_message(&frames),
+            Some(("55P02".to_string(), msg.to_string())),
+            "{sql} must be refused with 55P02, got rows={:?}",
+            rows_of(&frames)
+        );
+    }
+    let _ = simple_query_frames(&mut stream, "BEGIN").await;
+    let frames = simple_query_frames(&mut stream, "SET LOCAL /* c */ port = '9999'").await;
+    assert_eq!(
+        error_code_message(&frames),
+        Some(("55P02".to_string(), restart_msg.to_string())),
+        "SET LOCAL with comment must be refused with 55P02"
+    );
+    let _ = simple_query_frames(&mut stream, "ROLLBACK").await;
+
+    // #584: padded lookalikes are unknown parameters (42704).
+    for (sql, padded) in [
+        ("SET \" port\" = '9999'", " port"),
+        ("SET \"port \" = '9999'", "port "),
+        ("SELECT set_config(' port ', '9999', false)", " port "),
+    ] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        assert_eq!(
+            error_code_message(&frames),
+            Some((
+                "42704".to_string(),
+                format!("unrecognized configuration parameter \"{padded}\"")
+            )),
+            "{sql} must refuse 42704, got rows={:?}",
+            rows_of(&frames)
+        );
+    }
+
+    // Controls: comment-separated ordinary SET takes effect;
+    // SHOW with a comment reports the bound port.
+    let frames =
+        simple_query_frames(&mut stream, "SET /* c */ search_path /* c */ = 'public'").await;
+    assert!(
+        error_code_message(&frames).is_none(),
+        "comment-separated ordinary SET must succeed, got {:?}",
+        error_code_message(&frames)
+    );
+    for sql in [
+        "SHOW /* c */ port",
+        "SHOW search_path",
+        "SHOW port",
+        "SELECT current_setting('port')",
+    ] {
+        let frames = simple_query_frames(&mut stream, sql).await;
+        let rows = rows_of(&frames);
+        let want = if sql.contains("search_path") {
+            "public"
+        } else {
+            bound.as_str()
+        };
+        assert_eq!(
+            rows.first().and_then(|r| r.first()).map(String::as_str),
+            Some(want),
+            "{sql} must report {want}, got {rows:?}"
         );
     }
     server.shutdown().await;

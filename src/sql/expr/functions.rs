@@ -1266,11 +1266,20 @@ pub fn apply_function_scalar(
             let Some(name) = scalar_to_text_string(name_arg, dict) else {
                 return Ok(Value::Null);
             };
-            let normalised = name.trim().to_ascii_lowercase();
+            // Fold case only, never trim (#584): a padded
+            // lookalike is a different name in PostgreSQL.
+            let normalised = name.to_ascii_lowercase();
             if let Some(msg) = super::super::session_guc::immutable_setting_message(&normalised) {
                 // Start-only GUC: PostgreSQL 55P02, like SET/RESET
                 // on it (postmaster names append the restart text).
                 return Err(Error::ParameterCannotBeChanged(msg));
+            }
+            if super::super::session_guc::immutable_setting_message(normalised.trim()).is_some() {
+                // Padded lookalike of a start-only name: unknown
+                // parameter (42704), not the 55P02 refusal (#584).
+                return Err(Error::UndefinedObject(format!(
+                    "unrecognized configuration parameter \"{normalised}\""
+                )));
             }
             match scalar_to_text_string(value_arg, dict) {
                 None => Ok(Value::Text(session_setting_value(&normalised))),

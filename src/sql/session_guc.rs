@@ -510,12 +510,61 @@ pub(crate) const INTERNAL_GUCS: &[&str] = &[
     "server_version_num",
 ];
 
+/// Skip SQL whitespace and comments (`--` to end of line and
+/// nested `/* ... */` block comments) at the head of `s`,
+/// returning the remainder. Comments are whitespace in
+/// PostgreSQL, including between the tokens of a SET-family
+/// statement (#582); an unterminated block or line comment
+/// consumes the rest. The fast path (no comment at the head)
+/// is a trim plus two prefix checks.
+pub(crate) fn skip_ws_and_comments(s: &str) -> &str {
+    let mut t = s;
+    loop {
+        let trimmed = t.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(pos) => t = &rest[(pos + 1).min(rest.len())..],
+                None => return "",
+            }
+        } else if trimmed.starts_with("/*") {
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = None;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            match end {
+                Some(pos) => t = &trimmed[pos..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
 /// The PostgreSQL refusal message for assigning (or single-name
 /// `RESET` of) a start-only GUC, or `None` when `name` can be set.
-/// `name` is matched case-insensitively and reported lower-cased,
-/// as PostgreSQL folds GUC names.
+/// `name` is matched after case folding only — never trimmed:
+/// a padded lookalike (`" port"`) is a different, unknown
+/// parameter name in PostgreSQL and must not match here (#584).
+/// Callers tokenize names exactly (see [`guc_name_token`]) and
+/// fold case before calling.
 pub(crate) fn immutable_setting_message(name: &str) -> Option<String> {
-    let lower = name.trim().to_ascii_lowercase();
+    let lower = name.to_ascii_lowercase();
     if POSTMASTER_GUCS.contains(&lower.as_str()) {
         Some(format!(
             "parameter \"{lower}\" cannot be changed without restarting the server"
@@ -538,7 +587,10 @@ pub(crate) fn immutable_setting_message(name: &str) -> Option<String> {
 /// RESET ALL. Callers fold the returned name to lowercase, as
 /// PostgreSQL folds GUC names however they were written.
 pub(crate) fn guc_name_token(s: &str) -> (String, &str) {
-    let t = s.trim_start();
+    // Comments before the name are whitespace (#582); comments
+    // inside a quoted identifier are contents, handled verbatim
+    // by the quoted branch below.
+    let t = skip_ws_and_comments(s);
     if let Some(quoted) = t.strip_prefix('"') {
         let mut out = String::new();
         let mut chars = quoted.char_indices();

@@ -114,13 +114,14 @@ impl Engine {
             }))
         };
         if word.eq_ignore_ascii_case("set") {
-            let (w, after) = first(rest);
+            // Comments between tokens are whitespace (#582).
+            let (w, after) = first(session_guc::skip_ws_and_comments(rest));
             let mut is_local = false;
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
                 is_local = w.eq_ignore_ascii_case("local");
                 rest = after;
             }
-            let (w1, after1) = first(rest);
+            let (w1, after1) = first(session_guc::skip_ws_and_comments(rest));
             // Quoted identifier spellings fold to the same name
             // (#559): `SET "port"` tokenizes here as `"port"`.
             let w1_name = session_guc::guc_name_token(w1).0;
@@ -213,11 +214,11 @@ impl Engine {
             return tag("SET");
         }
         if word.eq_ignore_ascii_case("reset") {
-            let (w, after) = first(rest);
+            let (w, after) = first(session_guc::skip_ws_and_comments(rest));
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
                 rest = after;
             }
-            let (w1, after1) = first(rest);
+            let (w1, after1) = first(session_guc::skip_ws_and_comments(rest));
             let w1_name = session_guc::guc_name_token(w1).0;
             if let Some(msg) = session_guc::immutable_setting_message(&w1_name) {
                 // Embedded single-name RESET of a start-only GUC
