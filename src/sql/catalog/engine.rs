@@ -614,9 +614,13 @@ impl crate::Engine {
                 let tier_registry = table.tier_registry().cloned();
                 let damaged_registry = table.damaged_registry().cloned();
                 let writers_state = table.writers_state();
+                let auto_seal_holds = table.auto_seal_holds_state();
+                let delete_holds = table.delete_holds_state();
                 let disk = Arc::new(DiskTable {
                     tiers: tier_registry.clone(),
                     table: std::sync::Mutex::new(table),
+                    auto_seal_holds,
+                    delete_holds,
                     cache: std::sync::Mutex::new(PartitionCacheState::default()),
                     capacity: self.options.partition_cache_capacity,
                     visible: std::sync::Mutex::new(visible),

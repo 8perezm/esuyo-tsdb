@@ -52,6 +52,19 @@ impl crate::tiering::MoveBufferHook for DiskMoveBufferHook {
 
 pub struct DiskTable {
     pub(super) table: std::sync::Mutex<Table>,
+    /// Shared auto-seal/delete hold sets, captured from the wrapped
+    /// `Table` at construction (the same `Arc`s the `Table` and all
+    /// its clones use — mirroring `Table::writers_state`). #553:
+    /// hold checks must NEVER take `table`'s mutex. The bg-vacuum
+    /// publish rechecks the auto-seal hold while holding the writers
+    /// lock, and appends hold the table mutex across `Table::append`
+    /// (which then waits on the writers lock) — locking the table
+    /// there inverted the order (writers -> table vs table ->
+    /// writers) and deadlocked the node. Reading/writing these
+    /// `Arc<Mutex<..>>` sets directly keeps the table mutex out of
+    /// every hold path.
+    pub(super) auto_seal_holds: Arc<Mutex<HashSet<Date>>>,
+    pub(super) delete_holds: Arc<Mutex<HashMap<Date, usize>>>,
     /// Tier registry captured at wrap time (R5): `Table::set_tiers`
     /// only runs before a `DiskTable` is built, so snapshots and
     /// tier lookups read this `Arc` directly instead of locking the
@@ -308,6 +321,37 @@ fn pause_live_count_window(_root: &Path, _attempt: u32) {}
 impl DiskTable {
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         crate::lock(&self.table)
+    }
+
+    /// Whether `date` is auto-seal-held, WITHOUT taking the table
+    /// mutex (#553 — see the `auto_seal_holds` field). Safe to call
+    /// while holding the writers lock (vacuum publish recheck).
+    pub(super) fn auto_seal_hold(&self, date: Date) -> bool {
+        crate::lock(&self.auto_seal_holds).contains(&date)
+    }
+
+    /// Hold/release `date`'s auto-seal without the table mutex
+    /// (same lock discipline as [`Self::auto_seal_hold`]).
+    pub(super) fn set_auto_seal_hold(&self, date: Date, held: bool) {
+        let mut holds = crate::lock(&self.auto_seal_holds);
+        if held {
+            holds.insert(date);
+        } else {
+            holds.remove(&date);
+        }
+    }
+
+    /// Refcounted delete-hold set/release without the table mutex.
+    pub(super) fn set_delete_hold(&self, date: Date, held: bool) {
+        let mut holds = crate::lock(&self.delete_holds);
+        if held {
+            *holds.entry(date).or_insert(0) += 1;
+        } else if let Some(count) = holds.get_mut(&date) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                holds.remove(&date);
+            }
+        }
     }
 
     pub(super) fn note_append(&self, date: Date) {
