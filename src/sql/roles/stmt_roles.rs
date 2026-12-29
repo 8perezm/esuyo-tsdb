@@ -1131,6 +1131,19 @@ impl crate::Engine {
                 // non-superuser ceiling scan above has already
                 // refused any raising multi-SET with 42501.
                 let mut multi_clause: Option<String> = None;
+                // #527: an unexpected extra token after the value (or
+                // after RESET) is a PostgreSQL syntax error at that
+                // token (42601, PG 18.7 oracle: `SET x = 1 hour`
+                // errors at "hour"), never an accepted no-op that
+                // silently ignores the requested timeout.
+                let mut extra_token: Option<String> = None;
+                let peek_text = |probe: &Cursor<'_>| -> String {
+                    match probe.peek() {
+                        Some(Tok::Word(w) | Tok::Ident(w) | Tok::Str(w)) => w.clone(),
+                        Some(Tok::Sym(c)) => c.to_string(),
+                        None => String::new(),
+                    }
+                };
                 // action: (guc names to touch, Some(value)=set / None=remove)
                 let action: Option<(Vec<&'static str>, Option<String>)> = (|| {
                     let gname = probe.ident()?.to_ascii_lowercase();
@@ -1139,6 +1152,8 @@ impl crate::Engine {
                             && matches!(probe.peek_word(), Some("set") | Some("reset"))
                         {
                             multi_clause = probe.peek_word().map(|w| w.to_string());
+                        } else if !probe.at_end() {
+                            extra_token = Some(peek_text(&probe));
                         }
                         return probe.at_end().then_some((stored_gucs.clone(), None));
                     }
@@ -1148,6 +1163,8 @@ impl crate::Engine {
                             && matches!(probe.peek_word(), Some("set") | Some("reset"))
                         {
                             multi_clause = probe.peek_word().map(|w| w.to_string());
+                        } else if !probe.at_end() {
+                            extra_token = Some(peek_text(&probe));
                         }
                         return probe.at_end().then_some((vec![guc], None));
                     }
@@ -1155,15 +1172,23 @@ impl crate::Engine {
                     probe.eat_sym('=');
                     let value = match probe.next()? {
                         Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => w,
-                        Tok::Sym(_) => return None,
+                        Tok::Sym(c) => {
+                            extra_token = Some(c.to_string());
+                            return None;
+                        }
                     };
                     if !probe.at_end() && matches!(probe.peek_word(), Some("set") | Some("reset")) {
                         multi_clause = probe.peek_word().map(str::to_string);
                         return None;
                     }
-                    if !probe.at_end() || value.is_empty() || value.contains(['\t', '\n', '\r']) {
+                    if !probe.at_end() {
+                        extra_token = Some(peek_text(&probe));
                         return None;
                     }
+                    // An empty quoted value (`= ''`) reaches the
+                    // validators below and refuses 22023 there, as
+                    // PostgreSQL does, instead of falling through to
+                    // the historic accepted no-op (#527).
                     if value.eq_ignore_ascii_case("default") {
                         Some((vec![guc], None))
                     } else {
@@ -1175,6 +1200,9 @@ impl crate::Engine {
                         "syntax error at or near \"{}\"",
                         clause.to_uppercase()
                     )));
+                }
+                if let Some(tok) = extra_token {
+                    return Err(parse_error(format!("syntax error at or near \"{tok}\"")));
                 }
                 if let Some((gucs, value)) = action {
                     if self.role_def(&name).is_some() || name == ident.bootstrap_user {

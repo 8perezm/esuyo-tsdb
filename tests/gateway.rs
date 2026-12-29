@@ -3706,6 +3706,12 @@ async fn gateway_greeting_is_superuser_param() {
             "unrecognized configuration parameter \"'is_superuser\"",
         ),
         (
+            "quoted direct is_superuser",
+            &[("'is_superuser'", "on")][..],
+            "42704",
+            "unrecognized configuration parameter \"'is_superuser'\"",
+        ),
+        (
             "unknown -c guc",
             &[("options", "-c nosuchguc518=1")][..],
             "42704",

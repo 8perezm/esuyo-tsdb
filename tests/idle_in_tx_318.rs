@@ -855,6 +855,99 @@ async fn show_canonical_form_and_set_rejection() {
     handle.shutdown().await;
 }
 
+/// #527: `ALTER ROLE ... SET` of an integer-ms timeout GUC must
+/// never accept-and-ignore a value: quoted long unit names refuse
+/// `22023` (PostgreSQL 16), and unquoted multi-word values refuse
+/// `42601` at the extra token (PostgreSQL syntax error, oracle
+/// PG 18.7: `ALTER ROLE ... SET statement_timeout = 1 hour` errors
+/// at "hour" and stores nothing). A previously stored good value
+/// survives every refusal and still seeds a fresh login.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn alter_role_timeout_long_and_multiword_values_refused() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+    let mut a = raw_connect(addr).await;
+
+    async fn show_on(addr: SocketAddr, name: &str) -> String {
+        let mut c = raw_connect(addr).await;
+        let msgs = raw_simple(&mut c, &format!("SHOW {name}")).await;
+        assert_eq!(error_code(&msgs), None, "SHOW {name}: {msgs:?}");
+        data_rows(&msgs)[0][0].clone()
+    }
+
+    // Seed a good stored value; a fresh login must see it.
+    let msgs = raw_simple(&mut a, "ALTER ROLE esuyo SET statement_timeout = '5s'").await;
+    assert_eq!(error_code(&msgs), None, "seed ALTER ROLE: {msgs:?}");
+    assert_eq!(show_on(addr, "statement_timeout").await, "5s", "seeded");
+
+    for (sql, code, needle) in [
+        (
+            "ALTER ROLE esuyo SET statement_timeout = 1 hour",
+            "42601",
+            "syntax error at or near \"hour\"",
+        ),
+        (
+            "ALTER ROLE esuyo SET statement_timeout = 5 s",
+            "42601",
+            "syntax error at or near \"s\"",
+        ),
+        (
+            "ALTER ROLE esuyo SET statement_timeout TO 1000 microseconds",
+            "42601",
+            "syntax error at or near \"microseconds\"",
+        ),
+        (
+            "ALTER ROLE esuyo SET idle_in_transaction_session_timeout = 1 hour",
+            "42601",
+            "syntax error at or near \"hour\"",
+        ),
+        (
+            "ALTER ROLE esuyo SET lock_timeout = 1 hour",
+            "42601",
+            "syntax error at or near \"hour\"",
+        ),
+        (
+            "ALTER ROLE esuyo SET statement_timeout = '1day'",
+            "22023",
+            "invalid value for parameter \"statement_timeout\": \"1day\"",
+        ),
+        (
+            "ALTER ROLE esuyo SET statement_timeout = ''",
+            "22023",
+            "invalid value for parameter \"statement_timeout\": \"\"",
+        ),
+        (
+            "ALTER ROLE esuyo RESET statement_timeout extra",
+            "42601",
+            "syntax error at or near \"extra\"",
+        ),
+    ] {
+        let msgs = raw_simple(&mut a, sql).await;
+        let fields =
+            error_fields(&msgs).unwrap_or_else(|| panic!("{code} expected for {sql:?}: {msgs:?}"));
+        assert_eq!(
+            fields.get(&b'C').map(String::as_str),
+            Some(code),
+            "{sql:?}: {fields:?}"
+        );
+        assert!(
+            fields.get(&b'M').is_some_and(|m| m.contains(needle)),
+            "{sql:?}: expected {needle:?} in {fields:?}"
+        );
+        assert_eq!(
+            show_on(addr, "statement_timeout").await,
+            "5s",
+            "stored value must survive refused {sql:?}"
+        );
+    }
+
+    let msgs = raw_simple(&mut a, "ALTER ROLE esuyo RESET statement_timeout").await;
+    assert_eq!(error_code(&msgs), None, "cleanup RESET: {msgs:?}");
+    assert_eq!(show_on(addr, "statement_timeout").await, "0", "reset");
+    handle.shutdown().await;
+}
+
 /// Round 2 (F1): `statement_timeout` (and the other honoured integer-ms
 /// timeout GUCs) must never be accepted and then ignored. Bad values
 /// are rejected at SET with 22023 (previous value kept, PG 16.16/18.7
