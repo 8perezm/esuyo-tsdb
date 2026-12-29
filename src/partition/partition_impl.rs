@@ -724,7 +724,9 @@ impl Partition {
         // semantics recovery/replay need to observe torn tails.
         let mut min_rows: Option<usize> = None;
         for column in &self.schema {
-            let path = self.storage_dir.join(&column.name);
+            let path = self
+                .storage_dir
+                .join(crate::types::column_file_name(&column.name));
             let count = match fs::metadata(&path) {
                 Ok(metadata) => {
                     if column.is_var_blob_storage() {
@@ -789,7 +791,10 @@ impl Partition {
         }
         let mut min_rows: Option<usize> = None;
         for column in &self.schema {
-            let count = match fs::metadata(self.storage_dir.join(&column.name)) {
+            let count = match fs::metadata(
+                self.storage_dir
+                    .join(crate::types::column_file_name(&column.name)),
+            ) {
                 Ok(metadata) => {
                     if column.is_var_blob_storage() {
                         var_rows_and_partial(metadata.len()).0
@@ -844,7 +849,9 @@ impl Partition {
                 if plan.is_encoded(idx) {
                     continue;
                 }
-                let path = self.storage_dir.join(&column.name);
+                let path = self
+                    .storage_dir
+                    .join(crate::types::column_file_name(&column.name));
                 let olen = match fs::metadata(&path) {
                     Ok(m) => m.len(),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -879,7 +886,9 @@ impl Partition {
         }
         let mut rows: Option<usize> = None;
         for column in &self.schema {
-            let path = self.storage_dir.join(&column.name);
+            let path = self
+                .storage_dir
+                .join(crate::types::column_file_name(&column.name));
             // A missing column file counts as 0 rows (same invariant
             // as recovery): all-missing/all-empty is a never-written
             // partition (0 rows), but a missing file beside nonempty
@@ -932,7 +941,11 @@ impl Partition {
             return plan.rows > 0;
         }
         self.schema.iter().any(|column| {
-            fs::metadata(self.storage_dir.join(&column.name)).is_ok_and(|meta| meta.len() > 0)
+            fs::metadata(
+                self.storage_dir
+                    .join(crate::types::column_file_name(&column.name)),
+            )
+            .is_ok_and(|meta| meta.len() > 0)
         })
     }
 
@@ -1076,7 +1089,9 @@ impl Partition {
             Some(column) => column,
             None => return Err(Error::UnknownColumn(format!("#{idx}"))),
         };
-        let path = self.storage_dir.join(&column.name);
+        let path = self
+            .storage_dir
+            .join(crate::types::column_file_name(&column.name));
         // #458/#464: open FIRST, then take identity and length from
         // the opened descriptor (`file.metadata()`), never from a
         // path metadata taken before the open — a COW rename in
@@ -1660,7 +1675,9 @@ impl Partition {
             .schema
             .get(idx)
             .ok_or_else(|| Error::UnknownColumn(format!("#{idx}")))?;
-        let offsets_path = self.storage_dir.join(&column.name);
+        let offsets_path = self
+            .storage_dir
+            .join(crate::types::column_file_name(&column.name));
         let blob_path = PathBuf::from(crate::types::var_blob_file_name(
             &offsets_path.to_string_lossy(),
         ));
@@ -1869,7 +1886,9 @@ impl Partition {
         let Some(column) = self.schema.get(idx) else {
             return false;
         };
-        let offsets_path = self.storage_dir.join(&column.name);
+        let offsets_path = self
+            .storage_dir
+            .join(crate::types::column_file_name(&column.name));
         let blob_path = PathBuf::from(crate::types::var_blob_file_name(
             &offsets_path.to_string_lossy(),
         ));

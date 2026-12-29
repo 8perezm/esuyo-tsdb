@@ -142,11 +142,17 @@ fn live_column_files(storage: &Path, schema: &[crate::types::ColumnDef]) -> Vec<
     let mut out = Vec::new();
     for def in schema {
         if def.is_var_blob_storage() {
-            out.push((def.name.clone(), storage.join(&def.name)));
-            let blob = crate::types::var_blob_file_name(&def.name);
+            out.push((
+                def.name.clone(),
+                storage.join(crate::types::column_file_name(&def.name)),
+            ));
+            let blob = crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
             out.push((blob.clone(), storage.join(&blob)));
         } else {
-            out.push((def.name.clone(), storage.join(&def.name)));
+            out.push((
+                def.name.clone(),
+                storage.join(crate::types::column_file_name(&def.name)),
+            ));
         }
     }
     out

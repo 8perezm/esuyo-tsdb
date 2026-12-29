@@ -73,7 +73,10 @@ fn publish_and_swap(
         .iter()
         .map(|(_, part_root)| capture_partition_rollback(part_root))
         .collect();
-    let cluster_path = root.join(format!("{}.cluster", spec.table));
+    let cluster_path = root.join(format!(
+        "{}.cluster",
+        crate::types::column_file_name(&spec.table)
+    ));
     let cluster_before = fs::read(&cluster_path).ok();
     let run_publish = || -> Result<()> {
         for (date, part_root) in &partitions {
@@ -206,7 +209,10 @@ pub(super) fn publish_fs(root: &Path, ctx: &AlterCtx, spec: &AlterSpec) -> Resul
         .iter()
         .map(|(_, part_root)| capture_partition_rollback(part_root))
         .collect();
-    let cluster_path = root.join(format!("{}.cluster", spec.table));
+    let cluster_path = root.join(format!(
+        "{}.cluster",
+        crate::types::column_file_name(&spec.table)
+    ));
     let cluster_before = fs::read(&cluster_path).ok();
     let result = (|| {
         for (date, part_root) in &partitions {
@@ -432,7 +438,7 @@ fn validate_sorted(engine: &crate::Engine, handle: &TableHandle, col: &ColumnDef
             }
             continue;
         }
-        let path = storage.join(&col.name);
+        let path = storage.join(crate::types::column_file_name(&col.name));
         if !path.exists() || col.is_var_blob_storage() {
             continue;
         }
@@ -1158,8 +1164,14 @@ pub(crate) fn apply_rename_table_record(
                 if let Backend::Disk { db } = engine.backend() {
                     let root = db.root().to_path_buf();
                     oh.remove_disk_partitions(&root)?;
-                    let _ = fs::remove_file(root.join(format!("{old_name}.cluster")));
-                    let _ = fs::remove_file(root.join(format!("{old_name}.primarykey")));
+                    let _ = fs::remove_file(root.join(format!(
+                        "{}.cluster",
+                        crate::types::column_file_name(old_name)
+                    )));
+                    let _ = fs::remove_file(root.join(format!(
+                        "{}.primarykey",
+                        crate::types::column_file_name(old_name)
+                    )));
                     crate::sql::constraints::remove_constraints_file(&root, old_name);
                     sync_dir_best_effort(&root);
                 }

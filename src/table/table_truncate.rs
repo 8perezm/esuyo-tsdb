@@ -169,7 +169,7 @@ impl Table {
         let mut first_missing: Option<PathBuf> = None;
         let mut any_present = false;
         for definition in &self.schema {
-            let file_path = storage.join(&definition.name);
+            let file_path = storage.join(crate::types::column_file_name(&definition.name));
             match fs::metadata(&file_path) {
                 Ok(meta) => {
                     any_present = true;
@@ -257,7 +257,7 @@ impl Table {
             let Some(meta) = meta else {
                 continue;
             };
-            let file_path = storage.join(&definition.name);
+            let file_path = storage.join(crate::types::column_file_name(&definition.name));
             if definition.is_var_blob_storage() {
                 // Offset pairs: keep `keep_rows + 1` offset entries and
                 // truncate the blob to `offsets[keep_rows]` (design §5.4).

@@ -793,7 +793,7 @@ fn fence_of(root: &Path, table: &Table, schema_version: u64) -> Result<Fence> {
     // build on an empty body.
     let rows = match crate::partition::CompressionPlan::load(&storage, table.schema())? {
         Some(plan) => plan.rows_usize(),
-        None => match std::fs::metadata(storage.join(col)) {
+        None => match std::fs::metadata(storage.join(crate::types::column_file_name(&col))) {
             Ok(m) => (m.len() / width as u64) as usize,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(Error::Io(e)),
@@ -1978,7 +1978,7 @@ fn heal_torn_publish_at(
         let non_empty_slices = parted.offsets().windows(2).filter(|w| w[1] > w[0]).count();
         let sorted = non_empty_slices <= 1
             && crate::cluster::ts_tail_continues_sorted(
-                &storage.join(&def.name),
+                &storage.join(crate::types::column_file_name(&def.name)),
                 parted.body_rows(),
             );
         flags.insert(def.name.clone(), sorted);

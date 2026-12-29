@@ -607,7 +607,7 @@ pub(super) fn apply_var_effective_rows(
     let all_equal = row_counts.iter().all(|&r| r == min_rows);
     if all_equal {
         let healthy = schema.iter().filter(|c| c.is_var_blob_storage()).all(|c| {
-            let offsets_path = storage.join(&c.name);
+            let offsets_path = storage.join(crate::types::column_file_name(&c.name));
             let blob_path =
                 PathBuf::from(crate::types::var_blob_file_name(&offsets_path.to_string_lossy()));
             let blob_len = fs::metadata(&blob_path).map(|m| m.len()).unwrap_or(0);
@@ -621,7 +621,7 @@ pub(super) fn apply_var_effective_rows(
         if !column.is_var_blob_storage() {
             continue;
         }
-        let offsets_path = storage.join(&column.name);
+        let offsets_path = storage.join(crate::types::column_file_name(&column.name));
         if !offsets_path.exists() {
             continue;
         }

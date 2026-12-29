@@ -1431,9 +1431,11 @@ pub(super) fn column_file_snapshot(
 ) -> Vec<(Option<u64>, Option<std::time::SystemTime>)> {
     schema
         .iter()
-        .map(|column| match fs::metadata(storage.join(&column.name)) {
-            Ok(meta) => (Some(meta.len()), meta.modified().ok()),
-            Err(_) => (None, None),
+        .map(|column| {
+            match fs::metadata(storage.join(crate::types::column_file_name(&column.name))) {
+                Ok(meta) => (Some(meta.len()), meta.modified().ok()),
+                Err(_) => (None, None),
+            }
         })
         .collect()
 }

@@ -2569,15 +2569,25 @@ fn wal_seal_body_pin_inner(
                 if surviving {
                     let fin = fin.expect("surviving column");
                     if def.is_var_blob_storage() {
-                        std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
+                        std::fs::copy(
+                            decoded.join(&fin.name),
+                            hybrid.join(crate::types::column_file_name(&def.name)),
+                        )
+                        .ok()?;
                         let blob = crate::types::var_blob_file_name(&fin.name);
-                        let blob_dst = crate::types::var_blob_file_name(&def.name);
+                        let blob_dst = crate::types::var_blob_file_name(
+                            &crate::types::column_file_name(&def.name),
+                        );
                         let src_blob = decoded.join(&blob);
                         if src_blob.exists() {
                             std::fs::copy(&src_blob, hybrid.join(&blob_dst)).ok()?;
                         }
                     } else {
-                        std::fs::copy(decoded.join(&fin.name), hybrid.join(&def.name)).ok()?;
+                        std::fs::copy(
+                            decoded.join(&fin.name),
+                            hybrid.join(crate::types::column_file_name(&def.name)),
+                        )
+                        .ok()?;
                     }
                 } else {
                     if def.is_var_blob_storage() {
@@ -2608,7 +2618,8 @@ fn wal_seal_body_pin_inner(
                         let hi = lo.saturating_add(def.width());
                         buf.extend_from_slice(segbytes.get(lo..hi)?);
                     }
-                    std::fs::write(hybrid.join(&def.name), buf).ok()?;
+                    std::fs::write(hybrid.join(crate::types::column_file_name(&def.name)), buf)
+                        .ok()?;
                 }
             }
             crate::partition::body_content_crc(&hybrid, seal_schema, live.body_rows).ok()

@@ -1046,7 +1046,7 @@ impl PartitionManifest {
 impl TableDurableRecord {
     /// File name of the table's durable record in the data root.
     pub fn file_name_for_table(table: &str) -> String {
-        format!("{table}.durable")
+        format!("{}.durable", crate::types::column_file_name(table))
     }
 
     /// Validate cross-field invariants (called on both write and read).

@@ -5,9 +5,11 @@ use super::*;
 pub(super) fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
     let mut out = Vec::with_capacity(schema.len());
     for def in schema {
-        out.push(def.name.clone());
+        out.push(crate::types::column_file_name(&def.name));
         if def.is_var_blob_storage() {
-            out.push(crate::types::var_blob_file_name(&def.name));
+            out.push(crate::types::var_blob_file_name(
+                &crate::types::column_file_name(&def.name),
+            ));
         }
     }
     out
@@ -72,7 +74,7 @@ pub(crate) fn column_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<
     let mut issues: Vec<String> = Vec::new();
     let mut rows_by_column: Vec<(String, u64)> = Vec::with_capacity(schema.len());
     for def in schema {
-        let path = storage.join(&def.name);
+        let path = storage.join(crate::types::column_file_name(&def.name));
         let len = match fs::metadata(&path) {
             Ok(meta) => meta.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -141,7 +143,7 @@ pub(crate) fn column_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<
 /// first problem found (one issue per column is enough to flag it).
 fn var_offsets_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Option<String> {
     use std::io::{BufReader, Read as _};
-    let blob_name = crate::types::var_blob_file_name(&def.name);
+    let blob_name = crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
     let blob_len = fs::metadata(storage.join(&blob_name)).map_or(0, |m| m.len());
     let file = match File::open(offsets_path) {
         Ok(f) => f,
@@ -210,7 +212,7 @@ fn var_offsets_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Op
 /// flags a missing blob beside non-zero offsets). Offline-only:
 /// reads the pair once, never on a query path.
 fn text_var_ref_issue(def: &ColumnDef, offsets_path: &Path, storage: &Path) -> Option<String> {
-    let blob_name = crate::types::var_blob_file_name(&def.name);
+    let blob_name = crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
     let blob_path = storage.join(&blob_name);
     if !blob_path.is_file() {
         return None;
@@ -346,7 +348,7 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
             } else {
                 plan.rows * def.width() as u64
             };
-            match fs::metadata(storage.join(&def.name)) {
+            match fs::metadata(storage.join(crate::types::column_file_name(&def.name))) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     if plan.rows > 0 {
                         issues.push(format!(
@@ -377,9 +379,11 @@ fn compressed_length_issues(storage: &Path, schema: &[ColumnDef]) -> Vec<String>
                     // generation (helper no-ops when no blob file
                     // sits beside the offsets).
                     if def.is_text_var_column() {
-                        if let Some(issue) =
-                            text_var_ref_issue(def, &storage.join(&def.name), storage)
-                        {
+                        if let Some(issue) = text_var_ref_issue(
+                            def,
+                            &storage.join(crate::types::column_file_name(&def.name)),
+                            storage,
+                        ) {
                             issues.push(issue);
                         }
                     }
@@ -484,6 +488,12 @@ fn compression_manifest_issues(storage: &Path, schema: &[ColumnDef], issues: &mu
 /// certification a writer must complete in the same publish. An
 /// incomplete triple, an unlisted file, or a CRC/length mismatch is
 /// a META issue; an absent triple is never flagged.
+///
+/// Issue #565/#566: derived names are built from the escaped
+/// column stem (`column_file_name`), which never contains `.`, so
+/// a legal quoted dotted column (`"col.tid"` — file `col%2Etid`)
+/// can never be mistaken for (or overwritten by) a derived
+/// sidecar (`col.tid`).
 fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<String>) {
     // `.checksums` entries, parsed once: `None` when the sidecar is
     // absent or unparseable (its own corruption verdict rides on
@@ -496,10 +506,11 @@ fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<St
         Err(_) => None,
     };
     for def in schema.iter().filter(|d| d.is_text_var_column()) {
+        let stem = crate::types::column_file_name(&def.name);
         let names = [
-            format!("{}.tid", def.name),
-            format!("{}.tdict", def.name),
-            format!("{}.tgi", def.name),
+            format!("{stem}.tid"),
+            format!("{stem}.tdict"),
+            format!("{stem}.tgi"),
         ];
         let present: Vec<bool> = names.iter().map(|n| storage.join(n).is_file()).collect();
         if !present.iter().any(|p| *p) {
@@ -607,7 +618,7 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
                             .iter()
                             .find(|d| d.is_timestamp_column() && d.name == *col)
                         {
-                            let ts_path = storage.join(&def.name);
+                            let ts_path = storage.join(crate::types::column_file_name(&def.name));
                             if ts_path.is_file() && is_sorted_i64_file(&ts_path) == Some(false) {
                                 issues.push(format!(
                                     ".attrs claims column {col:?} is sorted but its data \
@@ -1150,7 +1161,7 @@ fn parted_and_coverage_issues(
             None
         }
     };
-    let col_path = storage.join(&def.name);
+    let col_path = storage.join(crate::types::column_file_name(&def.name));
     let Ok(file) = File::open(&col_path) else {
         return; // absent (encoded column or missing file): length audit owns it
     };
@@ -1535,7 +1546,7 @@ pub(crate) fn cluster_file_issues(
     table: &str,
     schema: Option<&[ColumnDef]>,
 ) -> Vec<String> {
-    let path = root.join(format!("{table}.cluster"));
+    let path = root.join(format!("{}.cluster", crate::types::column_file_name(table)));
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -1576,7 +1587,9 @@ pub(crate) fn cluster_file_issues(
 /// the file exists in that shape (the shape issue itself is reported
 /// by [`cluster_file_issues`]).
 pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
-    let text = fs::read_to_string(root.join(format!("{table}.cluster"))).ok()?;
+    let text =
+        fs::read_to_string(root.join(format!("{}.cluster", crate::types::column_file_name(table))))
+            .ok()?;
     let col = text.trim();
     if col.is_empty() || col.split_whitespace().count() != 1 {
         return None;
@@ -1695,7 +1708,7 @@ pub(crate) fn segment_window_matches(
             let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
                 &seg_path.to_string_lossy(),
             ));
-            let live_path = storage.join(&def.name);
+            let live_path = storage.join(crate::types::column_file_name(&def.name));
             let live_blob = PathBuf::from(crate::types::var_blob_file_name(
                 &live_path.to_string_lossy(),
             ));
@@ -1743,7 +1756,7 @@ pub(crate) fn segment_window_matches(
             if seg_bytes.len() as u64 != want {
                 return Ok(false);
             }
-            let live_path = storage.join(&def.name);
+            let live_path = storage.join(crate::types::column_file_name(&def.name));
             let mut live = File::open(&live_path)?;
             live.seek(SeekFrom::Start(start_row.saturating_mul(width)))?;
             let mut window = vec![0u8; want as usize];
@@ -1867,9 +1880,12 @@ pub(crate) fn segment_rows_present(
     }
     let check = || -> Result<bool> {
         // Live row count must be unambiguous across columns.
-        let mut counts = schema
-            .iter()
-            .map(|def| live_rows(def, &storage.join(&def.name)));
+        let mut counts = schema.iter().map(|def| {
+            live_rows(
+                def,
+                &storage.join(crate::types::column_file_name(&def.name)),
+            )
+        });
         let first = match counts.next() {
             Some(r) => r?,
             None => 0,
@@ -1891,7 +1907,7 @@ pub(crate) fn segment_rows_present(
                 &seg_path.to_string_lossy(),
             ));
             let seg_cells = column_cells(def, &seg_path, &seg_blob, row_count)?;
-            let live_path = storage.join(&def.name);
+            let live_path = storage.join(crate::types::column_file_name(&def.name));
             let live_blob = PathBuf::from(crate::types::var_blob_file_name(
                 &live_path.to_string_lossy(),
             ));

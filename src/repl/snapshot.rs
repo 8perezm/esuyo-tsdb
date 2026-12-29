@@ -190,7 +190,7 @@ fn damaged_partition_detail(
         }
     }
     for def in schema {
-        let path = storage.join(&def.name);
+        let path = storage.join(crate::types::column_file_name(&def.name));
         match std::fs::metadata(&path) {
             Err(_) => return format!("{} (column file missing)", path.display()),
             Ok(meta) if meta.len() == 0 => {
@@ -896,7 +896,7 @@ pub fn create_snapshot_opts(
                         }
                         // Tier-aware absolute paths (`storage` may sit in a
                         // warm/cold root); canonical rels stay hot-shaped.
-                        let offsets_abs = storage.join(&def.name);
+                        let offsets_abs = storage.join(crate::types::column_file_name(&def.name));
                         let blob_abs = std::path::PathBuf::from(crate::types::var_blob_file_name(
                             &offsets_abs.to_string_lossy(),
                         ));

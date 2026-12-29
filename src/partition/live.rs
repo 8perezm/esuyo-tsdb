@@ -16,9 +16,10 @@ pub fn partition_dir_has_rows(partition_root: &Path) -> bool {
         return manifest.rows > 0;
     }
     match crate::types::read_schema_file(&partition_root.join(".schema")) {
-        Ok(schema) => schema
-            .iter()
-            .any(|col| fs::metadata(storage.join(&col.name)).is_ok_and(|m| m.len() > 0)),
+        Ok(schema) => schema.iter().any(|col| {
+            fs::metadata(storage.join(crate::types::column_file_name(&col.name)))
+                .is_ok_and(|m| m.len() > 0)
+        }),
         Err(_) => true,
     }
 }
@@ -229,7 +230,7 @@ pub(crate) fn live_partition_rows(partition_root: &Path, schema: &[ColumnDef]) -
     }
     let mut min = usize::MAX;
     for def in schema {
-        let count = match fs::metadata(storage.join(&def.name)) {
+        let count = match fs::metadata(storage.join(crate::types::column_file_name(&def.name))) {
             Ok(meta) => {
                 if def.is_var_blob_storage() {
                     var_rows_and_partial(meta.len()).0
@@ -507,7 +508,7 @@ pub(crate) fn rollback_segment_rename(
     let mut renamed_any = false;
     for def in schema {
         let seg = partition_root.join(seg_file_name(txid, &def.name));
-        let live = storage.join(&def.name);
+        let live = storage.join(crate::types::column_file_name(&def.name));
         if seg.exists() {
             continue;
         }
@@ -635,7 +636,7 @@ fn sync_live_columns_and_dirs(partition_root: &Path, schema: &[ColumnDef]) -> Re
     if storage.is_dir() {
         let columns = schema
             .iter()
-            .map(|def| storage.join(&def.name))
+            .map(|def| storage.join(crate::types::column_file_name(&def.name)))
             .filter(|path| path.exists())
             .collect();
         super::fanout::fan_out(super::fanout::COLUMN_WIDTH, columns, |path: PathBuf| {
@@ -742,7 +743,7 @@ pub(crate) fn presync_live_partition(
         let _writer_guard_lock = writer_guard.mutex.lock();
         let storage = resolve_storage_dir(partition_root);
         for def in schema {
-            let path = storage.join(&def.name);
+            let path = storage.join(crate::types::column_file_name(&def.name));
             let mut len = 0;
             if path.exists() {
                 let f = OpenOptions::new()
@@ -901,7 +902,7 @@ pub(crate) fn live_partition_covered(
         let Some(&recorded) = wm.lens.get(def.name.as_str()) else {
             return false;
         };
-        let current = fs::metadata(storage.join(&def.name))
+        let current = fs::metadata(storage.join(crate::types::column_file_name(&def.name)))
             .map(|m| m.len())
             .unwrap_or(0);
         if current < recorded {
@@ -982,8 +983,11 @@ pub(crate) fn remove_orphan_partition_skeleton(partition_root: &Path) -> bool {
                 continue;
             };
             let storage = resolve_storage_dir(&candidate);
-            if schema.iter().any(|def| storage.join(&def.name).exists())
-                || CompressionPlan::load(&storage, &schema).is_ok_and(|p| p.is_some())
+            if schema.iter().any(|def| {
+                storage
+                    .join(crate::types::column_file_name(&def.name))
+                    .exists()
+            }) || CompressionPlan::load(&storage, &schema).is_ok_and(|p| p.is_some())
             {
                 break 'scan true;
             }

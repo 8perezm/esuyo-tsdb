@@ -3445,3 +3445,85 @@ fn text_sidecar_audit_certified_vs_uncertified_290() {
     eprintln!("text sidecar audit cases examined: N={n}");
     assert_eq!(n, 4);
 }
+
+/// Issue #565: a derived sidecar name that is itself a schema
+/// column file (legal quoted dotted column `"col.tid"` next to
+/// `col TEXT`) must not be audited as a sidecar; the remaining
+/// derived names (`.tdict`/`.tgi`) are still audited. N = 3 cases
+/// (real column only, real column + planted `.tdict`, planted
+/// `.tdict`+`.tgi` pair uncertified).
+#[test]
+fn text_sidecar_audit_skips_real_dotted_columns_565() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.01.02").join("t");
+    fs::create_dir_all(&part).expect("mkdir");
+    let schema = vec![
+        ColumnDef {
+            name: "col".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+        ColumnDef {
+            name: "col.tid".to_string(),
+            ty: ColumnType::Long,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+    ];
+    let sidecar_issues = |storage: &Path| -> Vec<String> {
+        let (issues, _warns) = metadata_issues(storage, storage, &schema, None, None, &[]);
+        issues
+            .into_iter()
+            .filter(|i| i.contains("sidecar"))
+            .collect()
+    };
+    let mut n = 0usize;
+
+    // The real `col.tid` column file alone: clean. Its on-disk name
+    // is the escaped stem (#566), never the derived-looking name.
+    fs::write(
+        part.join(crate::types::column_file_name("col.tid")),
+        1i64.to_le_bytes(),
+    )
+    .expect("real column file");
+    n += 1;
+    assert!(
+        sidecar_issues(&part).is_empty(),
+        "real dotted column must not flag: {:?}",
+        sidecar_issues(&part)
+    );
+
+    // A planted derived `.tdict` (not a column) beside it: the
+    // remaining derived pair is incomplete, so it flags.
+    fs::write(part.join("col.tdict"), b"planted\n").expect("planted tdict");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("incomplete") && i.contains("col.tgi missing")),
+        "planted .tdict must flag as incomplete derived pair: {flagged:?}"
+    );
+    // (No negative name assertion here: the incomplete-triple
+    // message lists missing derived names, which legitimately
+    // includes the derived `col.tid` for column `col`; the real
+    // dotted column's protection is case 1 above + the SQL-level
+    // tests.)
+
+    // Completing the derived triple (verbatim derived names,
+    // distinct from the encoded real column file) without
+    // `.checksums` flags every derived file.
+    fs::write(part.join("col.tgi"), vec![9u8; 8]).expect("planted tgi");
+    fs::write(part.join("col.tid"), vec![7u8; 16]).expect("planted derived tid");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("col.tdict"))
+            && flagged.iter().any(|i| i.contains("col.tgi")),
+        "uncertified derived pair must flag: {flagged:?}"
+    );
+
+    eprintln!("text sidecar dotted-column cases examined: N={n}");
+    assert_eq!(n, 3);
+}

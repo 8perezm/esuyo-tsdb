@@ -421,7 +421,7 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
     let mut columns = Vec::new();
     for def in schema {
         if def.is_var_blob_storage() {
-            let off_path = storage.join(&def.name);
+            let off_path = storage.join(crate::types::column_file_name(&def.name));
             columns.push(CapturedColumn {
                 identity: file_identity(&off_path),
                 col: ManifestColumn {
@@ -431,9 +431,10 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
                     crc: 0,
                 },
                 file: off_path,
-                sidecar_name: Some(def.name.clone()),
+                sidecar_name: Some(crate::types::column_file_name(&def.name)),
             });
-            let blob_name = crate::types::var_blob_file_name(&def.name);
+            let blob_name =
+                crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
             let blob_path = storage.join(&blob_name);
             columns.push(CapturedColumn {
                 identity: file_identity(&blob_path),
@@ -451,7 +452,10 @@ fn capture(part_root: &Path) -> Result<Option<Captured>> {
             let (file, sidecar_name) = if compressed && cz_path.is_file() {
                 (cz_path, None)
             } else {
-                (storage.join(&def.name), Some(def.name.clone()))
+                (
+                    storage.join(crate::types::column_file_name(&def.name)),
+                    Some(crate::types::column_file_name(&def.name)),
+                )
             };
             columns.push(CapturedColumn {
                 identity: file_identity(&file),

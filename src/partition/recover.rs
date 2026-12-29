@@ -823,7 +823,8 @@ pub fn cleanup_partition_generations(
                     }
                     continue;
                 }
-                let meta = fs::metadata(dir.join(&def.name)).ok()?;
+                let meta =
+                    fs::metadata(dir.join(crate::types::column_file_name(&def.name))).ok()?;
                 if def.is_var_blob_storage() {
                     if plan.rows > 0 && meta.len() != (plan.rows + 1) * 8 {
                         return None;
@@ -839,7 +840,7 @@ pub fn cleanup_partition_generations(
         }
         let mut rows: Option<usize> = None;
         for def in schema {
-            let meta = fs::metadata(dir.join(&def.name)).ok()?;
+            let meta = fs::metadata(dir.join(crate::types::column_file_name(&def.name))).ok()?;
             let r = if def.is_var_blob_storage() {
                 if meta.len() % 8 != 0 {
                     return None;
@@ -1199,7 +1200,7 @@ fn recover_partition_dir_inner(
             if plan.is_encoded(idx) {
                 continue;
             }
-            let file_path = storage.join(&column.name);
+            let file_path = storage.join(crate::types::column_file_name(&column.name));
             let olen = match fs::metadata(&file_path) {
                 Ok(m) => m.len(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && plan.rows == 0 => continue,
@@ -1309,7 +1310,7 @@ fn recover_partition_dir_inner(
     let mut any_missing = false;
     let mut any_nonempty_present = false;
     for column in schema {
-        let file_path = storage.join(&column.name);
+        let file_path = storage.join(crate::types::column_file_name(&column.name));
         match fs::metadata(&file_path) {
             Ok(meta) => {
                 if meta.len() > 0 {
@@ -1357,7 +1358,7 @@ fn recover_partition_dir_inner(
             any_nonempty_present = false;
             report.partial_bytes_dropped = 0;
             for column in schema {
-                let file_path = storage.join(&column.name);
+                let file_path = storage.join(crate::types::column_file_name(&column.name));
                 match fs::metadata(&file_path) {
                     Ok(meta) => {
                         if meta.len() > 0 {
@@ -1465,16 +1466,23 @@ fn recover_partition_dir_inner(
             if rows > min_rows {
                 recovery_changed_any = true;
                 let desired = column_desired_len(column, min_rows);
-                let q = quarantine_suffix(&storage.join(&column.name), desired)?;
+                let q = quarantine_suffix(
+                    &storage.join(crate::types::column_file_name(&column.name)),
+                    desired,
+                )?;
                 report.quarantined_files.push(q);
                 // The blob's live prefix ends at offsets[min_rows].
                 if column.is_var_blob_storage() {
                     let blob_path = PathBuf::from(crate::types::var_blob_file_name(
-                        &storage.join(&column.name).to_string_lossy(),
+                        &storage
+                            .join(crate::types::column_file_name(&column.name))
+                            .to_string_lossy(),
                     ));
-                    if let Ok(blob_len) =
-                        var_blob_len_at(&storage.join(&column.name), &blob_path, min_rows as u64)
-                    {
+                    if let Ok(blob_len) = var_blob_len_at(
+                        &storage.join(crate::types::column_file_name(&column.name)),
+                        &blob_path,
+                        min_rows as u64,
+                    ) {
                         let q = quarantine_suffix(&blob_path, blob_len)?;
                         report.quarantined_files.push(q);
                     }
@@ -1483,7 +1491,7 @@ fn recover_partition_dir_inner(
         }
     }
     for column in schema.iter() {
-        let file_path = storage.join(&column.name);
+        let file_path = storage.join(crate::types::column_file_name(&column.name));
         if let Ok(meta) = fs::metadata(&file_path) {
             let desired = column_desired_len(column, min_rows);
             if meta.len() != desired {
@@ -1635,7 +1643,8 @@ fn recover_partition_dir_inner(
                 // Data changed under the flag (truncation) or rows
                 // exist beyond the sealed body: recompute by
                 // streaming the ts column — constant memory.
-                let computed = is_sorted_i64_file(&storage.join(&def.name));
+                let computed =
+                    is_sorted_i64_file(&storage.join(crate::types::column_file_name(&def.name)));
                 if let Some(computed) = computed {
                     if stored != Some(computed) {
                         new_flags.insert(def.name.clone(), computed);
@@ -1687,6 +1696,8 @@ fn recover_partition_dir_inner(
     // (a torn tail truncation can drop below body_rows only if the
     // seal itself was torn — but the flip is atomic, so this is
     // belt-and-braces against external corruption).
+    // Derived paths use escaped stems (`column_file_name`), so a
+    // real dotted column file can never sit at these paths (#566).
     for column in schema.iter().filter(|c| c.ty == ColumnType::Symbol) {
         let gidx_path = GroupIndex::file_path(&storage, &column.name);
         if gidx_path.exists() && GroupIndex::load(&storage, &column.name, min_rows).is_none() {

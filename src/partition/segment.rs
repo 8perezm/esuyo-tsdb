@@ -101,7 +101,7 @@ fn truncate_partition_tail_inner(
     let mut any_present = false;
     let mut missing: Vec<bool> = Vec::with_capacity(schema.len());
     for def in schema {
-        let count = match fs::metadata(storage.join(&def.name)) {
+        let count = match fs::metadata(storage.join(crate::types::column_file_name(&def.name))) {
             Ok(meta) => {
                 any_present = true;
                 missing.push(false);
@@ -156,7 +156,7 @@ fn truncate_partition_tail_inner(
     // having to bless unexplained shrinkage.
     let mut cut_any = false;
     for def in schema {
-        let file_path = storage.join(&def.name);
+        let file_path = storage.join(crate::types::column_file_name(&def.name));
         if def.is_var_blob_storage() {
             let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                 &file_path.to_string_lossy(),
@@ -257,14 +257,15 @@ pub(crate) fn publish_new_partition(
         // fsync staging files + dir before the rename (followers
         // fsync their own staging bytes at this point, §3.2).
         for def in schema {
-            if let Ok(f) = File::open(staging.join(&def.name)) {
+            if let Ok(f) = File::open(staging.join(crate::types::column_file_name(&def.name))) {
                 // F-05: propagate — swallowing an EIO here used to
                 // rename+flip over unstable bytes and later
                 // hard-fail recovery with a wrong diagnosis.
                 staging_sync_all(&f)?;
             }
             if def.is_var_blob_storage() {
-                let blob_name = crate::types::var_blob_file_name(&def.name);
+                let blob_name =
+                    crate::types::var_blob_file_name(&crate::types::column_file_name(&def.name));
                 if let Ok(f) = File::open(staging.join(&blob_name)) {
                     staging_sync_all(&f)?;
                 }
@@ -301,7 +302,7 @@ pub(crate) fn publish_new_partition(
                 };
                 let mut rows = usize::MAX;
                 for def in schema {
-                    match fs::metadata(path.join(&def.name)) {
+                    match fs::metadata(path.join(crate::types::column_file_name(&def.name))) {
                         Ok(meta) => {
                             let count = if def.is_var_blob_storage() {
                                 var_rows_and_partial(meta.len()).0
@@ -417,7 +418,7 @@ fn merged_ts_sorted(
         return Some(true);
     }
     let storage = resolve_storage_dir(partition_root);
-    let live_path = storage.join(&def.name);
+    let live_path = storage.join(crate::types::column_file_name(&def.name));
     let flags = attributes::read_attrs(partition_root);
     let recorded = flags.as_ref().and_then(|f| f.get(&def.name).copied());
     let (prefix_sorted, prefix_last) = match recorded {
@@ -495,7 +496,7 @@ fn merge_var_segment_in_place(
     let seg_blob = PathBuf::from(crate::types::var_blob_file_name(
         &seg_path.to_string_lossy(),
     ));
-    let live_path = storage.join(&def.name);
+    let live_path = storage.join(crate::types::column_file_name(&def.name));
     let live_blob = PathBuf::from(crate::types::var_blob_file_name(
         &live_path.to_string_lossy(),
     ));
@@ -789,7 +790,7 @@ pub(crate) fn merge_segment_into_live(
                 seg_full =
                     var_blob_len_at(&seg, &seg_blob, row_count).is_ok_and(|off| off == blob_len);
             }
-            let live_len = fs::metadata(storage.join(&def.name))
+            let live_len = fs::metadata(storage.join(crate::types::column_file_name(&def.name)))
                 .map(|m| m.len())
                 .unwrap_or(0);
             // A fresh variable column holds a single leading 0 offset.
@@ -809,7 +810,9 @@ pub(crate) fn merge_segment_into_live(
                         let seg_blob =
                             PathBuf::from(crate::types::var_blob_file_name(&seg.to_string_lossy()));
                         let live_blob = PathBuf::from(crate::types::var_blob_file_name(
-                            &storage.join(&def.name).to_string_lossy(),
+                            &storage
+                                .join(crate::types::column_file_name(&def.name))
+                                .to_string_lossy(),
                         ));
                         // Round 2 (#226): the zero-copy rename must
                         // not publish the staged literals verbatim —
@@ -846,7 +849,10 @@ pub(crate) fn merge_segment_into_live(
                             rename_replace(&seg_blob, &live_blob)?;
                         }
                     }
-                    rename_replace(&seg, &storage.join(&def.name))?;
+                    rename_replace(
+                        &seg,
+                        &storage.join(crate::types::column_file_name(&def.name)),
+                    )?;
                     on_renamed()?;
                 }
             }
@@ -886,7 +892,7 @@ pub(crate) fn merge_segment_into_live(
     let mut buf = vec![0u8; 1024 * 1024];
     for def in schema {
         let seg_path = partition_root.join(seg_file_name(txid, &def.name));
-        let live_path = storage.join(&def.name);
+        let live_path = storage.join(crate::types::column_file_name(&def.name));
         if def.is_var_blob_storage() {
             merge_var_segment_in_place(
                 partition_root,

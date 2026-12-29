@@ -1428,3 +1428,314 @@ fn planted_text_sidecars_without_checksums_never_serve_wrong_rows_290() {
     eprintln!("text sidecar scenarios examined: N={cases}");
     assert_eq!(cases, 3);
 }
+
+#[test]
+fn dotted_column_names_are_not_text_sidecars_565() {
+    // Issue #565 (review of #290): legal quoted dotted column names
+    // (`"col.tid"` etc. next to `col TEXT`) are real column files,
+    // not derived TEXT sidecars, and must verify clean. N = 2 cases
+    // (all three dotted names checksumless; one dotted name sealed
+    // with `.checksums`).
+    let mut cases = 0usize;
+
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, col TEXT, \"col.tid\" LONG, \"col.tdict\" LONG, \"col.tgi\" LONG)",
+            )
+            .expect("create dotted");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'legal', 1, 2, 3)")
+            .expect("insert dotted");
+        drop(engine);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "dotted columns (checksumless) must verify clean: {reports:?}"
+        );
+        let engine = Engine::open(&root).expect("reopen engine");
+        assert_eq!(
+            one(&engine, "SELECT \"col.tid\" FROM t").as_deref(),
+            Some("1"),
+            "dotted column answers exact"
+        );
+        drop(engine);
+    }
+
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, col TEXT, \"col.tid\" LONG, sym SYMBOL) CLUSTER BY (sym)",
+            )
+            .expect("create dotted single");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'legal', 1, 'S1')")
+            .expect("insert dotted single");
+        engine
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("seal dotted single");
+        drop(engine);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "dotted column (sealed) must verify clean: {reports:?}"
+        );
+    }
+    eprintln!("dotted column collision scenarios examined: N={cases}");
+    assert_eq!(cases, 2);
+}
+
+#[test]
+fn dotted_gidx_column_survives_reopen_and_grouped_queries_565() {
+    // Issue #565, writer side: a real column named "sym.gidx" next
+    // to `sym SYMBOL` must survive recovery (which discards stale
+    // `<col>.gidx` files) and grouped-index use (which persists
+    // `<col>.gidx`) with its values intact.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    {
+        let engine = Engine::open(&root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"sym.gidx\" LONG) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 'AAPL', 10), \
+                 ('2026-12-11 10:00:01', 'MSFT', 20), \
+                 ('2026-12-11 10:00:02', 'AAPL', 30), \
+                 ('2026-12-11 10:00:03', 'AAPL', 40)",
+            )
+            .expect("insert");
+        engine
+            .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+            .expect("seal");
+        drop(engine);
+    }
+    let engine = Engine::open(&root).expect("reopen engine");
+    let rows = text_rows(&engine, "SELECT \"sym.gidx\" FROM t ORDER BY ts");
+    assert_eq!(
+        rows,
+        vec![
+            vec![Some("10".to_string())],
+            vec![Some("20".to_string())],
+            vec![Some("30".to_string())],
+            vec![Some("40".to_string())],
+        ],
+        "dotted .gidx column values must survive reopen: {rows:?}"
+    );
+    assert_eq!(
+        one(&engine, "SELECT COUNT(*) FROM t WHERE sym = 'AAPL'").as_deref(),
+        Some("3"),
+        "grouped SYMBOL query exact"
+    );
+    drop(engine);
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "dotted .gidx column tree must verify clean: {reports:?}"
+    );
+}
+
+#[test]
+fn dotted_columns_survive_rewrite_paths_566() {
+    // Issue #566/#565 source fix: column file names are escaped
+    // stems, so dotted columns colliding with derived names
+    // (`.tid`, `.gidx`, `.parted`) keep their data through recovery
+    // (reopen), ALTER ADD/DROP/RENAME, VACUUM, COMPRESS, tiering
+    // MOVE, and backup/restore — and verify clean throughout.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let warm = dir.path().join("warm");
+    let open = |warm: &std::path::Path| {
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                tiers: vec![("warm".to_string(), warm.to_path_buf())],
+                ..Default::default()
+            },
+        )
+        .expect("open engine")
+    };
+    let check = |engine: &Engine, where_: &str| {
+        let rows = text_rows(
+            engine,
+            "SELECT col, \"col.tid\", \"sym.gidx2\", \"col.tdict\" FROM t ORDER BY \"col.tid\"",
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Some("a0".into()),
+                    Some("100".into()),
+                    Some("1000".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("patched".into()),
+                    Some("102".into()),
+                    Some("1002".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("b0".into()),
+                    Some("200".into()),
+                    Some("2000".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("b1".into()),
+                    Some("201".into()),
+                    Some("2001".into()),
+                    Some("7".into())
+                ],
+                vec![
+                    Some("b2".into()),
+                    Some("202".into()),
+                    Some("2002".into()),
+                    Some("99".into())
+                ],
+            ],
+            "{where_}: dotted column answers exact"
+        );
+    };
+    let verify_clean = |where_: &str| {
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "{where_}: must verify clean: {reports:?}"
+        );
+    };
+
+    let engine = open(&warm);
+    engine
+        .execute(
+            "CREATE TABLE t (ts TIMESTAMP, col TEXT, sym SYMBOL, \
+             \"col.tid\" LONG, \"sym.gidx\" LONG, \"sym.parted\" LONG) \
+             CLUSTER BY (sym)",
+        )
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-10 10:00:00', 'a0', 'S0', 100, 1000, 10000), \
+             ('2026-12-10 10:00:01', 'a1', 'S1', 101, 1001, 10001), \
+             ('2026-12-10 10:00:02', 'a2', 'S0', 102, 1002, 10002), \
+             ('2026-12-11 10:00:00', 'b0', 'S1', 200, 2000, 20000), \
+             ('2026-12-11 10:00:01', 'b1', 'S0', 201, 2001, 20001)",
+        )
+        .expect("insert");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-10'")
+        .expect("seal 10");
+    engine
+        .execute("SEAL TABLE t FOR DATE '2026-12-11'")
+        .expect("seal 11");
+    // ALTER ADD a colliding dotted column, then write to it.
+    engine
+        .execute("ALTER TABLE t ADD COLUMN \"col.tdict\" LONG DEFAULT 7")
+        .expect("alter add dotted");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:02', 'b2', 'S1', 202, 2002, 20002, 99)",
+        )
+        .expect("insert after add");
+    // ALTER RENAME a dotted column.
+    engine
+        .execute("ALTER TABLE t RENAME COLUMN \"sym.gidx\" TO \"sym.gidx2\"")
+        .expect("alter rename dotted");
+    // UPDATE overlay + DELETE, then VACUUM (compaction rewrite).
+    engine
+        .execute("UPDATE t SET col = 'patched' WHERE \"col.tid\" = 102")
+        .expect("update");
+    engine
+        .execute("DELETE FROM t WHERE \"col.tid\" = 101")
+        .expect("delete");
+    engine
+        .execute("VACUUM TABLE t FOR DATE '2026-12-10'")
+        .expect("vacuum");
+    // COMPRESS + tier MOVE warm and back (older sealed date).
+    engine
+        .execute("COMPRESS TABLE t FOR DATE '2026-12-10'")
+        .expect("compress");
+    engine
+        .execute("MOVE PARTITION '2026-12-10' TO TIER warm")
+        .expect("tier warm");
+    check(&engine, "in warm tier");
+    engine
+        .execute("MOVE PARTITION '2026-12-10' TO TIER hot")
+        .expect("tier hot");
+    // ALTER DROP a dotted column.
+    engine
+        .execute("ALTER TABLE t DROP COLUMN \"sym.parted\"")
+        .expect("alter drop dotted");
+    check(&engine, "after rewrites");
+    drop(engine);
+    verify_clean("after rewrites");
+
+    // Recovery: reopen must keep every dotted value.
+    let engine = open(&warm);
+    check(&engine, "after reopen (recovery)");
+    drop(engine);
+    verify_clean("after reopen");
+
+    // Backup/restore round-trip (offline backup of the stopped dir).
+    let engine = open(&warm);
+    check(&engine, "before backup");
+    drop(engine);
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match esuyo_tsdb::Database::lock_data_dir(&root) {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "data dir stayed locked"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    let backup = dir.path().join("backup");
+    esuyo_tsdb::ops::backup_data_dir(&root, &backup).expect("offline backup");
+    let restored = dir.path().join("restored");
+    esuyo_tsdb::ops::restore_backup(&backup, &restored).expect("restore");
+    let engine = Engine::open(&restored).expect("open restored");
+    let rows = text_rows(
+        &engine,
+        "SELECT col, \"col.tid\", \"sym.gidx2\", \"col.tdict\" FROM t ORDER BY \"col.tid\"",
+    );
+    assert_eq!(rows.len(), 5, "restored row count: {rows:?}");
+    assert_eq!(
+        rows[4],
+        vec![
+            Some("b2".to_string()),
+            Some("202".to_string()),
+            Some("2002".to_string()),
+            Some("99".to_string())
+        ],
+        "restored dotted answers exact"
+    );
+    drop(engine);
+    let reports = esuyo_tsdb::verify_data_dir(&restored).expect("verify restored");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "restored tree must verify clean: {reports:?}"
+    );
+}

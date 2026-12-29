@@ -215,7 +215,7 @@ fn encode_source_columns(
             continue;
         }
         let width = def.width();
-        let path = src_storage.join(&def.name);
+        let path = src_storage.join(crate::types::column_file_name(&def.name));
         let raw = match fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -301,7 +301,7 @@ fn materialize_patched_dir(
                 storage,
                 def,
                 &perm,
-                &dir.join(&def.name),
+                &dir.join(crate::types::column_file_name(&def.name)),
                 &mut crate::partition::Crc32cStream::new(),
                 patch,
                 perm.len(),
@@ -311,7 +311,7 @@ fn materialize_patched_dir(
                 storage,
                 def,
                 &perm,
-                &dir.join(&def.name),
+                &dir.join(crate::types::column_file_name(&def.name)),
                 &mut crate::partition::Crc32cStream::new(),
                 patch,
                 perm.len(),
@@ -374,7 +374,7 @@ pub(crate) fn compress_raw_directory(
             EncodedColumn::Raw => {}
             EncodedColumn::Encoded { container, .. } => {
                 write_file_sync(&dir.join(cz_file_name(&def.name)), container)?;
-                let _ = fs::remove_file(dir.join(&def.name));
+                let _ = fs::remove_file(dir.join(crate::types::column_file_name(&def.name)));
             }
         }
     }
@@ -430,10 +430,12 @@ pub(crate) fn partition_has_live_tombstone(root: &Path, schema: &[ColumnDef]) ->
 
 fn remove_legacy_generation_files(storage: &Path, schema: &[ColumnDef], root: &Path) {
     for def in schema {
-        let _ = fs::remove_file(storage.join(&def.name));
+        let _ = fs::remove_file(storage.join(crate::types::column_file_name(&def.name)));
         let _ = fs::remove_file(storage.join(crate::compress::cz_file_name(&def.name)));
         let _ = fs::remove_file(PathBuf::from(crate::types::var_blob_file_name(
-            &storage.join(&def.name).to_string_lossy(),
+            &storage
+                .join(crate::types::column_file_name(&def.name))
+                .to_string_lossy(),
         )));
         let _ = fs::remove_file(crate::attributes::GroupIndex::file_path(storage, &def.name));
     }
@@ -660,19 +662,29 @@ pub(crate) fn compress_partition_dir_gated(
 
         for (idx, def) in schema.iter().enumerate() {
             if def.is_var_blob_storage() {
-                write_raw_copy(&source_dir.join(&def.name), &staging.join(&def.name))?;
+                write_raw_copy(
+                    &source_dir.join(crate::types::column_file_name(&def.name)),
+                    &staging.join(crate::types::column_file_name(&def.name)),
+                )?;
                 let blob_src = PathBuf::from(crate::types::var_blob_file_name(
-                    &source_dir.join(&def.name).to_string_lossy(),
+                    &source_dir
+                        .join(crate::types::column_file_name(&def.name))
+                        .to_string_lossy(),
                 ));
                 let blob_dst = PathBuf::from(crate::types::var_blob_file_name(
-                    &staging.join(&def.name).to_string_lossy(),
+                    &staging
+                        .join(crate::types::column_file_name(&def.name))
+                        .to_string_lossy(),
                 ));
                 write_raw_copy(&blob_src, &blob_dst)?;
                 continue;
             }
             match &encoded[idx] {
                 EncodedColumn::Raw => {
-                    write_raw_copy(&source_dir.join(&def.name), &staging.join(&def.name))?;
+                    write_raw_copy(
+                        &source_dir.join(crate::types::column_file_name(&def.name)),
+                        &staging.join(crate::types::column_file_name(&def.name)),
+                    )?;
                 }
                 EncodedColumn::Encoded { container, .. } => {
                     write_file_sync(&staging.join(cz_file_name(&def.name)), container)?;
@@ -820,12 +832,18 @@ pub(crate) fn materialize_decoded_generation(
     let plan = CompressionPlan::load(src_storage, schema)?;
     for (idx, def) in schema.iter().enumerate() {
         if def.is_var_blob_storage() {
-            write_raw_copy(&src_storage.join(&def.name), &dst.join(&def.name))?;
+            write_raw_copy(
+                &src_storage.join(crate::types::column_file_name(&def.name)),
+                &dst.join(crate::types::column_file_name(&def.name)),
+            )?;
             let blob_src = PathBuf::from(crate::types::var_blob_file_name(
-                &src_storage.join(&def.name).to_string_lossy(),
+                &src_storage
+                    .join(crate::types::column_file_name(&def.name))
+                    .to_string_lossy(),
             ));
             let blob_dst = PathBuf::from(crate::types::var_blob_file_name(
-                &dst.join(&def.name).to_string_lossy(),
+                &dst.join(crate::types::column_file_name(&def.name))
+                    .to_string_lossy(),
             ));
             write_raw_copy(&blob_src, &blob_dst)?;
             continue;
@@ -850,10 +868,16 @@ pub(crate) fn materialize_decoded_generation(
                 let rows = plan.as_ref().expect("plan").rows;
                 let decoded =
                     crate::compress::decode_column_parallel(line.codec, def.width(), rows, &bytes)?;
-                write_file_sync(&dst.join(&def.name), &decoded)?;
+                write_file_sync(
+                    &dst.join(crate::types::column_file_name(&def.name)),
+                    &decoded,
+                )?;
             }
             _ => {
-                write_raw_copy(&src_storage.join(&def.name), &dst.join(&def.name))?;
+                write_raw_copy(
+                    &src_storage.join(crate::types::column_file_name(&def.name)),
+                    &dst.join(crate::types::column_file_name(&def.name)),
+                )?;
             }
         }
     }

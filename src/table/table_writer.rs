@@ -254,7 +254,7 @@ impl Table {
         let mut byte_lens = Vec::with_capacity(self.schema.len());
         let mut created_any_column = false;
         for definition in &self.schema {
-            let col_path = storage.join(&definition.name);
+            let col_path = storage.join(crate::types::column_file_name(&definition.name));
             if !col_path.exists() {
                 created_any_column = true;
             }
@@ -334,7 +334,7 @@ impl Table {
         for definition in &self.schema {
             if definition.is_text_var_column() {
                 let mut dict = crate::types::TextLocalDict::new();
-                let col_path = storage.join(&definition.name);
+                let col_path = storage.join(crate::types::column_file_name(&definition.name));
                 let blob_path = PathBuf::from(crate::types::var_blob_file_name(
                     &col_path.to_string_lossy(),
                 ));
@@ -479,7 +479,7 @@ impl Table {
         // Fault-inject pause for the resolve->open race (#243).
         sync_pause_checkpoint(&self.name);
         for definition in &self.schema {
-            let file_path = storage.join(&definition.name);
+            let file_path = storage.join(crate::types::column_file_name(&definition.name));
             if definition.is_var_blob_storage() {
                 // Blob first, then offsets (design §5.4): a dirty
                 // eviction must not leave committed offsets pointing

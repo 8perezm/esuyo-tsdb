@@ -699,7 +699,10 @@ fn verify_manifest_columns(
     for def in schema {
         if def.is_var_blob_storage() {
             expected.push((def.name.clone(), ManifestColumnKind::VarOffset));
-            expected.push((var_blob_file_name(&def.name), ManifestColumnKind::VarBlob));
+            expected.push((
+                var_blob_file_name(&crate::types::column_file_name(&def.name)),
+                ManifestColumnKind::VarBlob,
+            ));
         } else {
             expected.push((def.name.clone(), ManifestColumnKind::Fixed));
         }
@@ -768,7 +771,7 @@ pub(crate) fn verify_boot_cut_prefix(
     debug_assert!(cut.strict);
     let manifest = &cut.manifest;
     for col in &manifest.columns {
-        let file_path = storage.join(&col.name);
+        let file_path = storage.join(crate::types::column_file_name(&col.name));
         let meta = match std::fs::metadata(&file_path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && col.len == 0 && col.crc == 0 => {
@@ -798,11 +801,11 @@ pub(crate) fn verify_boot_cut_prefix(
     }
     // Var-blob recorded lengths must match the offsets-implied prefix.
     for def in schema.iter().filter(|d| d.is_var_blob_storage()) {
-        let blob_name = var_blob_file_name(&def.name);
+        let blob_name = var_blob_file_name(&crate::types::column_file_name(&def.name));
         let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
             continue;
         };
-        let offsets_path = storage.join(&def.name);
+        let offsets_path = storage.join(crate::types::column_file_name(&def.name));
         let blob_path = storage.join(&blob_name);
         if let Ok(want) =
             crate::partition::var_blob_len_at(&offsets_path, &blob_path, manifest.rows)

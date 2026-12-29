@@ -675,7 +675,7 @@ impl crate::Engine {
                         None => &part.columns[idx],
                     };
                     Self::append_typed_file(
-                        &staging.join(&def.name),
+                        &staging.join(crate::types::column_file_name(&def.name)),
                         def.fixed_width().unwrap_or(0),
                         prior_rows,
                         col,

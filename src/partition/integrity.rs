@@ -214,7 +214,7 @@ pub(crate) fn body_content_crc(
     let mut stream = Crc32cStream::new();
     for def in schema {
         if def.is_var_blob_storage() {
-            let offsets_path = storage.join(&def.name);
+            let offsets_path = storage.join(crate::types::column_file_name(&def.name));
             let entry_bytes = (body_rows.saturating_add(1)).saturating_mul(8);
             // Blob prefix length = offsets[body_rows] (0 when the
             // offsets file is missing/short).
@@ -242,7 +242,11 @@ pub(crate) fn body_content_crc(
             let width = def.width() as u64;
             let seg_len = body_rows.saturating_mul(width);
             stream.update(&seg_len.to_le_bytes());
-            hash_prefix(&mut stream, &storage.join(&def.name), seg_len)?;
+            hash_prefix(
+                &mut stream,
+                &storage.join(crate::types::column_file_name(&def.name)),
+                seg_len,
+            )?;
         }
     }
     Ok(stream.finish())

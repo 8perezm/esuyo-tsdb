@@ -1708,7 +1708,7 @@ pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
     let _ = sweep_drop_trash(root);
     let mut ok = leftover.is_empty();
     for suffix in [".cluster", ".cluster.tmp", ".primarykey", ".primarykey.tmp"] {
-        let cfg = root.join(format!("{table}{suffix}"));
+        let cfg = root.join(format!("{}{suffix}", crate::types::column_file_name(table)));
         match fs::remove_file(&cfg) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1815,7 +1815,10 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
             crate::partition::sync_dir(date_dir)?;
         }
         for suffix in [".cluster", ".cluster.tmp", ".primarykey", ".primarykey.tmp"] {
-            let cfg = root.join(format!("{table}{suffix}"));
+            let cfg = root.join(format!(
+                "{}{suffix}",
+                crate::types::column_file_name(&table)
+            ));
             match fs::remove_file(&cfg) {
                 Ok(()) => root_dirty = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2564,7 +2567,8 @@ impl Database {
     /// name). Written at creation so [`Database::table`] can restore
     /// the option after reopen.
     fn cluster_config_path(&self, name: &str) -> PathBuf {
-        self.root.join(format!("{name}.cluster"))
+        self.root
+            .join(format!("{}.cluster", crate::types::column_file_name(name)))
     }
 
     /// Create a handle for a new table with `schema` and an optional

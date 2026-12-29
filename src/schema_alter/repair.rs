@@ -4,8 +4,14 @@ use super::*;
 /// (contents unchanged), syncing the root dir — the PRIMARY KEY
 /// twin of [`rename_cluster_file`].
 pub(super) fn rename_primary_key_file(root: &Path, old: &str, new: &str) -> Result<()> {
-    let old_path = root.join(format!("{old}.primarykey"));
-    let new_path = root.join(format!("{new}.primarykey"));
+    let old_path = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(old)
+    ));
+    let new_path = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(new)
+    ));
     if old_path.exists() {
         if new_path.exists() {
             let _ = fs::remove_file(&old_path);
@@ -20,8 +26,8 @@ pub(super) fn rename_primary_key_file(root: &Path, old: &str, new: &str) -> Resu
 /// Rename `<root>/<old>.cluster` → `<root>/<new>.cluster`
 /// (contents unchanged), syncing the root dir.
 pub(super) fn rename_cluster_file(root: &Path, old: &str, new: &str) -> Result<()> {
-    let old_path = root.join(format!("{old}.cluster"));
-    let new_path = root.join(format!("{new}.cluster"));
+    let old_path = root.join(format!("{}.cluster", crate::types::column_file_name(old)));
+    let new_path = root.join(format!("{}.cluster", crate::types::column_file_name(new)));
     if old_path.exists() {
         if new_path.exists() {
             // Both present: the new name's config wins; drop the old.
@@ -61,12 +67,18 @@ pub(crate) fn rename_table_fs(root: &Path, old: &str, new: &str) -> Result<()> {
     let dirs: Vec<PathBuf> = crate::tiering::live_date_dirs_on_disk(root)
         .into_values()
         .collect();
-    let cluster_old = root.join(format!("{old}.cluster"));
-    let cluster_new = root.join(format!("{new}.cluster"));
+    let cluster_old = root.join(format!("{}.cluster", crate::types::column_file_name(old)));
+    let cluster_new = root.join(format!("{}.cluster", crate::types::column_file_name(new)));
     let cluster_old_before = fs::read(&cluster_old).ok();
     let cluster_new_before = fs::read(&cluster_new).ok();
-    let pk_old = root.join(format!("{old}.primarykey"));
-    let pk_new = root.join(format!("{new}.primarykey"));
+    let pk_old = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(old)
+    ));
+    let pk_new = root.join(format!(
+        "{}.primarykey",
+        crate::types::column_file_name(new)
+    ));
     let pk_old_before = fs::read(&pk_old).ok();
     let pk_new_before = fs::read(&pk_new).ok();
     let cons_old = crate::sql::constraints::constraints_path(root, old);
@@ -288,7 +300,7 @@ pub(crate) fn repair_partitions_fs(
         let existing_rows = rows_in_storage(&storage, &parsed.columns)?;
         let mut filled_any = false;
         for cdef in catalog_schema {
-            let file = storage.join(&cdef.name);
+            let file = storage.join(crate::types::column_file_name(&cdef.name));
             if file.exists() {
                 continue;
             }
@@ -298,7 +310,10 @@ pub(crate) fn repair_partitions_fs(
             // empty partition this creates an empty file, which
             // reads identically and keeps later appends uniform.
             let row = default_row_bytes(cdef, &cdef.default, interner)?;
-            let tmp = storage.join(format!(".repair-{}.tmp", cdef.name));
+            let tmp = storage.join(format!(
+                ".repair-{}.tmp",
+                crate::types::column_file_name(&cdef.name)
+            ));
             {
                 let mut f = File::create(&tmp)?;
                 write_repeated(&mut f, &row, existing_rows)?;
@@ -350,10 +365,11 @@ pub(crate) fn repair_stale_partitions_fs(
     authoritative_version: u64,
     include_hot: bool,
 ) -> Result<()> {
-    let cluster_by = fs::read_to_string(root.join(format!("{table}.cluster")))
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
+    let cluster_by =
+        fs::read_to_string(root.join(format!("{}.cluster", crate::types::column_file_name(table))))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
     for (date, part_root) in scan_partitions(root, table) {
         let schema_path = part_root.join(".schema");
         if !schema_path.exists() {

@@ -303,7 +303,8 @@ impl crate::Engine {
                                 // but a live writer's rows are the only
                                 // copy of those rows.
                                 let staging_complete = handle.schema().iter().all(|def| {
-                                    let file = staging_dir.join(&def.name);
+                                    let file =
+                                        staging_dir.join(crate::types::column_file_name(&def.name));
                                     let want = if def.is_var_blob_storage() {
                                         part.row_count.saturating_add(1).saturating_mul(8)
                                     } else {
@@ -390,9 +391,11 @@ impl crate::Engine {
                                     // (recorded start > 0, merged end in
                                     // place) lands here too.
                                     let storage = partition::resolve_storage_dir(&part_root);
-                                    let live_len = std::fs::metadata(storage.join(&def.name))
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
+                                    let live_len = std::fs::metadata(
+                                        storage.join(crate::types::column_file_name(&def.name)),
+                                    )
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
                                     let end_row = part.start_row.saturating_add(part.row_count);
                                     let merged_end = if def.is_var_blob_storage() {
                                         end_row.saturating_add(1).saturating_mul(8)
@@ -566,9 +569,11 @@ impl crate::Engine {
                                     let seg_full =
                                         std::fs::metadata(&seg).is_ok_and(|m| m.len() == want);
                                     let storage = partition::resolve_storage_dir(&part_root);
-                                    let live_len = std::fs::metadata(storage.join(&def.name))
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
+                                    let live_len = std::fs::metadata(
+                                        storage.join(crate::types::column_file_name(&def.name)),
+                                    )
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
                                     (live_len == 0 || live_len == want)
                                         && (seg_full || live_len == want)
                                 });

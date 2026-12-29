@@ -89,8 +89,34 @@ pub fn bool_to_stored(v: Option<bool>) -> u8 {
 /// column file can collide with a generated blob name (design §5.4).
 pub const VAR_BLOB_SUFFIX: &str = "~var";
 
+/// On-disk file name for a column (issues #565/#566): the single
+/// mapping from a column name to its file stem, used by every path
+/// that turns a SQL identifier into a file name (also for index
+/// names and table descriptor stems such as `<table>.cluster`).
+///
+/// `.` is escaped to `%2E` (and `%` itself to `%25`, `/` to `%2F`,
+/// `\` to `%5C`): validated names allow only `[A-Za-z0-9_.-]`, so
+/// the escape introducer `%` can never appear unescaped, the
+/// mapping is injective, and an encoded stem NEVER contains `.`.
+/// Derived files append a dotted suffix to the stem (`.gidx`,
+/// `.parted`, `.sidx`, `.tid`, `.tdict`, `.tgi`, `.cz`, `~var`
+/// blobs, `.tmp` staging), so a derived name can never equal a
+/// column file name — the collision class behind #565/#566 is
+/// impossible by construction. Names without `.`/`%` map to
+/// themselves. This is name-building only (no per-row/per-query
+/// cost beyond the stem string, built once per file access path).
+pub fn column_file_name(column: &str) -> String {
+    column
+        .replace('%', "%25")
+        .replace('.', "%2E")
+        .replace('/', "%2F")
+        .replace('\\', "%5C")
+}
+
 /// Name of the blob file for a variable numeric column. The offsets
-/// file is named by the column itself; the blob adds this suffix.
+/// file is named by [`column_file_name`]; the blob adds this suffix
+/// to that encoded stem. Callers holding a full path must pass the
+/// already-encoded file name (or path) — this helper only appends.
 pub fn var_blob_file_name(column: &str) -> String {
     format!("{column}{VAR_BLOB_SUFFIX}")
 }
@@ -1521,7 +1547,12 @@ pub fn format_schema(schema: &[ColumnDef]) -> String {
 /// loudly on the trailing bytes, and no other on-disk structure
 /// changes — so the disk format stays v11 and only the wire
 /// protocol bumps, see `PROTO_VERSION`.)
-pub const DISK_FORMAT_VERSION: u32 = 11;
+/// v12 (issues #565/#566): column file names are the escaped stems
+/// from [`column_file_name`] instead of verbatim column names, so
+/// no column file can collide with a derived file name. A
+/// v11-or-older marked directory is refused loudly (exact-version
+/// rule above); no migration.
+pub const DISK_FORMAT_VERSION: u32 = 12;
 
 /// First token of the on-disk format marker line.
 pub const DISK_FORMAT_MARKER_PREFIX: &str = "ESUYO-FORMAT-";
@@ -2700,7 +2731,7 @@ mod tests {
         }
         // The marker bump is what makes an older binary refuse a directory
         // that can hold the new sentinel (old builds understand at most v2).
-        assert_eq!(DISK_FORMAT_VERSION, 11);
+        assert_eq!(DISK_FORMAT_VERSION, 12);
         assert!(disk_format_marker_line().contains(&format!("FORMAT-{DISK_FORMAT_VERSION}")));
     }
 

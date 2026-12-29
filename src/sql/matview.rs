@@ -864,9 +864,17 @@ impl crate::Engine {
                     );
                 }
                 let _ = std::fs::remove_dir_all(&sub_path);
-                let _ = std::fs::remove_file(root.join(format!("{name}.cluster")));
-                let _ = std::fs::remove_file(root.join(format!("{name}.primarykey")));
-                let _ = std::fs::remove_file(root.join(format!("{name}.primarykey.tmp")));
+                let _ = std::fs::remove_file(
+                    root.join(format!("{}.cluster", crate::types::column_file_name(&name))),
+                );
+                let _ = std::fs::remove_file(root.join(format!(
+                    "{}.primarykey",
+                    crate::types::column_file_name(&name)
+                )));
+                let _ = std::fs::remove_file(root.join(format!(
+                    "{}.primarykey.tmp",
+                    crate::types::column_file_name(&name)
+                )));
             }
         }
         if !removed.is_empty() {
@@ -948,7 +956,10 @@ impl crate::Engine {
             let _ = handle.remove_disk_partitions(&root);
             let _ = std::fs::remove_file(root.join(format!("{}.cluster", handle.name())));
             let _ = std::fs::remove_file(root.join(format!("{}.primarykey", handle.name())));
-            let _ = std::fs::remove_file(root.join(format!("{}.primarykey.tmp", handle.name())));
+            let _ = std::fs::remove_file(root.join(format!(
+                "{}.primarykey.tmp",
+                crate::types::column_file_name(handle.name())
+            )));
             crate::partition::sync_dir_best_effort(&root);
         }
     }

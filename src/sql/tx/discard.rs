@@ -23,7 +23,7 @@ impl crate::Engine {
             };
             let storage = partition::resolve_storage_dir(&part_root);
             for def in handle.schema() {
-                let file = storage.join(&def.name);
+                let file = storage.join(crate::types::column_file_name(&def.name));
                 let want = if def.is_var_blob_storage() {
                     // Offsets carry rows+1 entries (design §5.4).
                     end.saturating_add(1).saturating_mul(8)
