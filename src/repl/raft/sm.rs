@@ -649,6 +649,15 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
             meta: meta.clone(),
             snapshot: Box::new(data),
         });
+        // #541: the install cleared any recorded local package
+        // identity above, so every persisted `raft-*.pkg` on this
+        // node is superseded; the installed snapshot is served
+        // from its cache-owned `recv-*.pkg`, which the sweep never
+        // touches. Reclaim now instead of at the next startup.
+        if let Some(root) = self.engine.root() {
+            let root = root.to_path_buf();
+            sweep_superseded_snapshot_packages(&root, &[]);
+        }
         Ok(())
     }
 
