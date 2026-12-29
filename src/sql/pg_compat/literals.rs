@@ -111,7 +111,9 @@ pub(crate) fn parse_interval_ns(text: &str) -> Option<i64> {
                 return None;
             }
             let days: i128 = first.parse().ok()?;
-            total += days * 86_400 * 1_000_000_000;
+            // #528: checked, so a huge day count is refused instead of
+            // overflowing i128 (panic in debug, wrap in release).
+            total = total.checked_add(days.checked_mul(86_400 * 1_000_000_000i128)?)?;
             second
         } else {
             first
@@ -123,8 +125,11 @@ pub(crate) fn parse_interval_ns(text: &str) -> Option<i64> {
         if it.next().is_some() || !(0..60).contains(&m) || !(0.0..60.0).contains(&sec) {
             return None;
         }
-        total += h * 3_600 * 1_000_000_000 + m * 60 * 1_000_000_000 + (sec * 1e9) as i128;
-        return i64::try_from(sign * total).ok();
+        total = total
+            .checked_add(h.checked_mul(3_600 * 1_000_000_000i128)?)?
+            .checked_add(m.checked_mul(60 * 1_000_000_000i128)?)?
+            .checked_add((sec * 1e9) as i128)?;
+        return i64::try_from(sign.checked_mul(total)?).ok();
     }
     // Number/unit sequence (`1h30m`, `1 day 2 hours`, bare number =
     // seconds). Each field carries its OWN sign; a leading sign belongs
@@ -186,7 +191,9 @@ pub(crate) fn parse_interval_ns(text: &str) -> Option<i64> {
         total += sign * number * unit_ns as f64;
         saw_any = true;
     }
-    if !saw_any || !total.is_finite() || total.abs() > i64::MAX as f64 {
+    // `>=`: i64::MAX as f64 is exactly 2^63, which the cast below
+    // would saturate to i64::MAX instead of refusing (#528).
+    if !saw_any || !total.is_finite() || total.abs() >= i64::MAX as f64 {
         return None;
     }
     Some(total.round() as i64)
