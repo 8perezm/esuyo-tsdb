@@ -369,18 +369,17 @@ struct Inner {
     /// barrier cross-check; distinct from the durable `synced_seq`
     /// watermark above, which this machinery never touches).
     pipeline_last_submitted_seq: u64,
-    /// #561 lifecycle fence: set by [`ReplState::close_persist`]
-    /// when the owning engine shuts down, under the same inner
-    /// mutex `persist_locked` is called with — so closing waits
-    /// for any in-flight persist to finish, and every later
-    /// persist on this instance fails with an error instead of
-    /// writing. Detached threads of a dropped engine holding
-    /// `Arc<ReplState>` therefore cannot rename stale state over
-    /// a successor's `.repl_state` after the data-dir lock is
-    /// released and the root reopened. No global registry: a
-    /// fresh instance is never closed, and constructing one has
-    /// no effect on any other instance (#606/#607/#608).
-    closed: bool,
+    /// #561/#617 writer-claim fence (advisor design): `retired`
+    /// is set under this mutex when the owning engine's claim is
+    /// released (claim drop, incl. field-drop before `<root>/.lock`
+    /// release), so every later persist on this instance fails
+    /// with an error instead of writing — detached threads of the
+    /// dropped engine cannot rename stale state over a successor.
+    /// `claim_writer` clears it, so drop-then-reopen with the same
+    /// `Arc` persists again. `claim_id` is the live claim token
+    /// (0 = engine-less); the per-root slot compares against it.
+    retired: bool,
+    claim_id: u64,
 }
 
 impl std::fmt::Debug for ReplState {
@@ -396,10 +395,89 @@ impl std::fmt::Debug for ReplState {
     }
 }
 
+/// #561/#617 per-root writer slot (advisor design): at most one
+/// engine claim may write a root's `.repl_state`. `write_seq`
+/// bumps on every successful persist so a stale instance (built
+/// before a claimed owner's last write) is refused even after the
+/// owner releases; `ever_claimed` arms that stale check (before
+/// the first claim, engine-less instances persist freely — the
+/// Q3 concurrent bare-state shape). Lock order: inner, then slot.
+#[derive(Default)]
+struct RootWriteSlot {
+    owner_claim: u64,
+    write_seq: u64,
+    ever_claimed: bool,
+}
+
+fn root_write_slots() -> &'static Mutex<std::collections::HashMap<PathBuf, RootWriteSlot>> {
+    static SLOTS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, RootWriteSlot>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Slot key for `root`: canonical when it exists; otherwise the
+/// canonical parent plus the file name (so relative/absolute/
+/// symlink spellings of a not-yet-created root share one slot) —
+/// deliberately WITHOUT creating the root: creating it before
+/// `Database::open` would break snapshot-sibling restore in
+/// `reconcile_snapshot_root` (empty root + sibling = refusal).
+fn write_slot_key(root: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(root) {
+        return canon;
+    }
+    let parent = root.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    if let Ok(canon_parent) = fs::canonicalize(parent) {
+        if let Some(name) = root.file_name() {
+            return canon_parent.join(name);
+        }
+    }
+    std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn slot_write_seq(root: &Path) -> u64 {
+    if root.as_os_str().is_empty() || !root.exists() {
+        return 0;
+    }
+    let key = write_slot_key(root);
+    let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+    slots.entry(key).or_default().write_seq
+}
+
+/// Exclusive right for one engine to persist `state`'s root
+/// (#617). Held as the first field of `Engine`, so its drop
+/// (retire + release) runs before the backend drops the
+/// `<root>/.lock` guard. Dropping a failed open's local claim
+/// releases the same way, so a retry with the same `Arc` works.
+pub(crate) struct WriterClaim {
+    id: u64,
+    state: Arc<ReplState>,
+}
+
+impl WriterClaim {
+    /// Retire + release now (test-only abandon hook; the stored
+    /// claim's later drop is a no-op for a superseded id).
+    pub(crate) fn release(&self) {
+        self.state.release_claim(self.id);
+    }
+}
+
+impl Drop for WriterClaim {
+    fn drop(&mut self) {
+        self.state.release_claim(self.id);
+    }
+}
+
 pub struct ReplState {
     root: PathBuf, // empty for in-memory
     config: ReplConfig,
     inner: Mutex<Inner>,
+    /// Slot `write_seq` as of this instance's load, advanced to
+    /// the slot's value on each of its own successful persists.
+    seen_write_seq: std::sync::atomic::AtomicU64,
+    /// Cached `write_slot_key(root)` from construction, so a
+    /// persist needs no `canonicalize` syscall.
+    slot_key: PathBuf,
     raft_info: RwLock<RaftStatusInfo>,
     changed: Condvar,
     /// Pipeline apply-turn condvar, split from `changed`: turn
@@ -672,15 +750,26 @@ impl ReplState {
             pipeline_entries: BTreeMap::new(),
             pipeline_in_flight: 0,
             pipeline_last_submitted_seq: 0,
-            closed: false,
+            retired: false,
+            claim_id: 0,
         };
         if !config.node_id.trim().is_empty() {
             inner.node_id = config.node_id.clone();
         }
+        // #617: record the slot write_seq at load (0 if the root
+        // does not exist yet) — the stale-successor baseline.
+        let seen_write_seq = slot_write_seq(&root);
+        let slot_key = if root.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            write_slot_key(&root)
+        };
         let state = Arc::new(ReplState {
             root: root.clone(),
             config: config.clone(),
             inner: Mutex::new(inner),
+            seen_write_seq: std::sync::atomic::AtomicU64::new(seen_write_seq),
+            slot_key,
             raft_info: RwLock::new(RaftStatusInfo::default()),
             changed: Condvar::new(),
             turn_changed: Condvar::new(),
@@ -1051,21 +1140,21 @@ impl ReplState {
     // retires the pair from certification entirely in Step 1c.)
 
     fn persist_locked(&self, g: &Inner) -> Result<()> {
-        // #561/#606 lifecycle fence: a closed instance (its engine
-        // was dropped — see `close_persist`) must never write
-        // `.repl_state` again, and the failure is an error, never
-        // a silent Ok: callers that treat Ok as durable (promote,
-        // set_role/bump_term, mark_synced_to, acked-floor persist)
-        // must see the refusal. The check rides the caller's
-        // inner-lock guard, so it is atomic against `close_persist`
-        // setting the flag under the same mutex. Every in-process
-        // writer of `.repl_state` funnels through here; the only
+        // #561/#617 writer-claim fence: a retired instance (its
+        // engine's claim was released — see `WriterClaim`) must
+        // never write `.repl_state` again, and the failure is an
+        // error, never a silent Ok: callers that treat Ok as
+        // durable (promote, set_role/bump_term, mark_synced_to,
+        // acked-floor persist) must see the refusal. The check
+        // rides the caller's inner-lock guard, atomic against
+        // `release_claim` setting the flag under the same mutex.
+        // Every in-process writer funnels through here; the only
         // direct writers outside are offline seeding of a
         // non-live restore tree under `<dest>/.lock`
         // (`ops::backup::write_seeded_repl_state`).
-        if g.closed {
+        if g.retired {
             return Err(Error::Repl(
-                "replication state is closed (engine dropped); persist refused".into(),
+                "replication state is retired (its engine was dropped); persist refused".into(),
             ));
         }
         let durable_applied = Self::durable(g);
@@ -1083,6 +1172,35 @@ impl ReplState {
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
+        // #617 slot fence, held across check+write+rename (lock
+        // order inner -> slot): refuse when another claim owns
+        // the root, or — once the root was ever claimed — when
+        // another instance wrote since this one loaded (stale
+        // successor). Before the first claim ever, engine-less
+        // instances persist freely (Q3 shape).
+        let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = match slots.get_mut(&self.slot_key) {
+            Some(s) => s,
+            None => slots.entry(self.slot_key.clone()).or_default(),
+        };
+        if slot.owner_claim != 0 && slot.owner_claim != g.claim_id {
+            return Err(Error::Repl(format!(
+                "replication root {} is owned by another writer engine; persist refused",
+                self.root.display()
+            )));
+        }
+        if slot.ever_claimed
+            && self
+                .seen_write_seq
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != slot.write_seq
+        {
+            return Err(Error::Repl(format!(
+                "replication state for {} is stale (another instance wrote \
+                 since this one loaded); persist refused",
+                self.root.display()
+            )));
+        }
         // #561: a unique tmp name per persist. Two `ReplState`
         // instances on one root can persist concurrently — a
         // dropped predecessor's detached checkpoint/bg threads
@@ -1197,6 +1315,11 @@ impl ReplState {
             .store(persisted_synced, std::sync::atomic::Ordering::Relaxed);
         self.persisted_seal_synced_mirror
             .store(persisted_seal, std::sync::atomic::Ordering::Relaxed);
+        // #617: publish this write to the slot (still under the
+        // slot lock) so stale instances refuse from now on.
+        slot.write_seq += 1;
+        self.seen_write_seq
+            .store(slot.write_seq, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -2386,18 +2509,80 @@ impl ReplState {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Close this instance's persist path (#561 lifecycle): after
-    /// this call every persist fails with an error (never a
-    /// silent Ok). Called by `Engine`'s `Drop` BEFORE the engine's
-    /// fields drop (which releases `<root>/.lock`), so a successor
-    /// opening the root afterwards can never race a detached
-    /// thread of the dropped engine persisting stale state.
-    /// Taking the inner mutex waits for any in-flight persist
-    /// (callers hold it across the file write) to finish first.
-    /// Idempotent. Standalone `ReplState`s with no engine are
-    /// never closed by construction and persist normally.
-    pub(crate) fn close_persist(&self) {
-        self.lock_inner().closed = true;
+    /// Claim exclusive persist ownership of this instance's root
+    /// for one engine (#617): refused when another claim owns the
+    /// root (including a live claim by this same `Arc` — a second
+    /// replicated engine on one root is unsupported) or when this
+    /// instance is stale (another instance wrote since it loaded,
+    /// once the root was ever claimed). On success the instance's
+    /// retired flag is cleared, so drop-then-reopen with the same
+    /// `Arc` persists again. Taking the inner mutex first waits
+    /// out any in-flight persist. Lock order: inner, then slot.
+    pub(crate) fn claim_writer(self: &Arc<Self>) -> Result<WriterClaim> {
+        if self.root.as_os_str().is_empty() {
+            return Err(Error::Repl(
+                "empty-root replication state cannot claim a writer slot".into(),
+            ));
+        }
+        static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut g = self.lock_inner();
+        let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = slots.entry(self.slot_key.clone()).or_default();
+        if slot.owner_claim != 0 {
+            return Err(Error::Repl(format!(
+                "replication root {} already has a writer engine; refusing a \
+                 second replicated engine on one root",
+                self.root.display()
+            )));
+        }
+        if slot.ever_claimed
+            && self
+                .seen_write_seq
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != slot.write_seq
+        {
+            return Err(Error::Repl(format!(
+                "replication state for {} is stale (another instance wrote \
+                 since this one loaded); refusing writer claim",
+                self.root.display()
+            )));
+        }
+        let id = CLAIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        slot.owner_claim = id;
+        slot.ever_claimed = true;
+        g.claim_id = id;
+        g.retired = false;
+        self.seen_write_seq
+            .store(slot.write_seq, std::sync::atomic::Ordering::Relaxed);
+        drop(slots);
+        drop(g);
+        Ok(WriterClaim {
+            id,
+            state: Arc::clone(self),
+        })
+    }
+
+    /// Release claim `id`: retire this instance (waiting out any
+    /// in-flight persist via the inner mutex) and clear the slot
+    /// owner — only when `id` is still the current claim, so a
+    /// stale `WriterClaim` drop after `abandon` + re-claim by the
+    /// same `Arc` cannot retire the live successor claim.
+    pub(crate) fn release_claim(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        {
+            let mut g = self.lock_inner();
+            if g.claim_id == id {
+                g.claim_id = 0;
+                g.retired = true;
+            }
+        }
+        let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = slots.entry(self.slot_key.clone()).or_default();
+        if slot.owner_claim == id {
+            slot.owner_claim = 0;
+        }
     }
 
     /// Fsync the current in-memory state to `.repl_state`.
@@ -3942,24 +4127,34 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// #561/#606 lifecycle: an instance closed by its engine's
-    /// drop (`close_persist`, as `Engine::drop` calls it) fails
-    /// every later persist with an error — never a silent Ok —
-    /// and cannot move term/role/floors backwards over a
-    /// successor's persisted state. Reviewer probe shape
-    /// (PROBE_ROLE): B bumps term to 2 and fences; closed A's
-    /// persist landing last must refuse, leaving B's state exact.
+    /// #561/#617 writer claim: an instance retired by its
+    /// engine's claim release (claim field drops first in
+    /// `Engine`, before `<root>/.lock`) fails every later persist
+    /// with an error — never a silent Ok — and cannot move
+    /// term/role/floors backwards over a successor's persisted
+    /// state. Reviewer probe shape (PROBE_ROLE): B bumps term to
+    /// 2 and fences; retired A's persist landing last must
+    /// refuse, leaving B's state exact.
     #[test]
     fn closed_instance_persist_fails_and_never_regresses() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
         a.set_role(Role::Leader).expect("a leader");
-        // Engine A dropped: its Drop closes A's persist path
-        // before the data-dir lock is released.
-        a.close_persist();
-        // Successor B opens the same root and advances state.
+        // Engine A claimed the root, then dropped: the claim's
+        // drop retires A and releases the slot.
+        let claim_a = a.claim_writer().expect("a claims writer slot");
+        drop(claim_a);
+        // Retired arm alone: no successor has claimed or written
+        // yet (owner free, seen == write_seq), so only the retired
+        // flag can refuse this persist.
+        assert!(
+            a.persist_state().is_err(),
+            "retired persist must refuse before any successor writes"
+        );
+        // Successor B opens the same root, claims, advances state.
         let b = ReplState::new(root.clone(), ReplConfig::default()).expect("state b");
+        let _claim_b = b.claim_writer().expect("b claims writer slot");
         let t2 = b.bump_term().expect("bump term");
         b.set_role(Role::Fenced).expect("b fenced");
         b.set_applied(1094).expect("b applied");
@@ -3994,6 +4189,66 @@ mod tests {
         eprintln!(
             "closed_instance_persist cases examined: \
              N=4 (persist_state/set_role/bump_term refuse, reopen exact)"
+        );
+    }
+
+    /// #617 writer claim: a second claim is refused (same `Arc`
+    /// and separate instance alike); a successor built before the
+    /// owner's last write is stale after the owner releases
+    /// (claim and persists refused, file unchanged); dropping
+    /// the claim then re-claiming the SAME `Arc` persists again.
+    #[test]
+    fn writer_claim_exclusive_stale_and_same_arc_reclaim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
+        a.set_role(Role::Leader).expect("a leader");
+        let claim_a = a.claim_writer().expect("a claims");
+        // Same Arc, second engine: refused while claim lives.
+        assert!(
+            a.claim_writer().is_err(),
+            "second claim by same Arc must refuse while owned"
+        );
+        // Separate instance on the owned root: claim + persist refused.
+        let other = ReplState::new(root.clone(), ReplConfig::default()).expect("other");
+        assert!(
+            other.claim_writer().is_err(),
+            "second engine claim on owned root must refuse"
+        );
+        assert!(
+            other.set_role(Role::Fenced).is_err(),
+            "non-owner persist must refuse while owned"
+        );
+        // Stale successor: built while A lives, A writes after its
+        // load, A releases — successor is stale.
+        let stale = ReplState::new(root.clone(), ReplConfig::default()).expect("stale");
+        a.set_applied(500).expect("a applied 500");
+        a.persist_state().expect("a persists as owner");
+        let want = state_file_text(&root);
+        drop(claim_a);
+        assert!(
+            stale.claim_writer().is_err(),
+            "stale successor claim must refuse after owner wrote"
+        );
+        assert!(
+            stale.persist_state().is_err(),
+            "stale successor persist must refuse"
+        );
+        assert_eq!(
+            state_file_text(&root),
+            want,
+            "refused stale writes must not touch .repl_state"
+        );
+        // Same-Arc reclaim after drop: retired clears on claim.
+        let claim_a2 = a.claim_writer().expect("same Arc reclaim after drop");
+        a.set_role(Role::Fenced)
+            .expect("reclaimed Arc persists again");
+        assert!(state_file_text(&root).contains("role=fenced"));
+        drop(claim_a2);
+        eprintln!(
+            "writer_claim cases examined: \
+             N=4 (same-Arc second claim, other-owner refuse, stale refuse, reclaim)"
         );
     }
 
@@ -4066,7 +4321,6 @@ mod tests {
         let root = dir.path().to_path_buf();
         let first = ReplState::new(root.clone(), ReplConfig::default()).expect("state 1");
         first.set_role(Role::Leader).expect("leader");
-        first.close_persist();
         let want = state_file_text(&root);
         drop(first);
         for i in 0..3 {
