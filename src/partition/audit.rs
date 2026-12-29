@@ -425,6 +425,7 @@ pub(crate) fn metadata_issues(
     let mut issues = Vec::new();
     let mut warns = Vec::new();
     attrs_issues(part_root, storage, schema, &mut issues);
+    text_sidecar_issues(storage, schema, &mut issues);
     compression_manifest_issues(storage, schema, &mut issues);
     layout_issues(part_root, storage, schema, &mut issues, &mut warns);
     schema_header_issues(part_root, accepted_table_ids, &mut issues);
@@ -469,6 +470,78 @@ fn compression_manifest_issues(storage: &Path, schema: &[ColumnDef], issues: &mu
     }
     if let Err(e) = CompressionPlan::load(storage, schema) {
         issues.push(format!(".compression manifest invalid: {e}"));
+    }
+}
+
+/// TEXT sidecar audit (issue #290): `<col>.tid` / `<col>.tdict` /
+/// `<col>.tgi` are derived cold-read sidecars for a text-var column.
+/// This build's reader derives ids from the offsets+blob pair and
+/// never trusts those files, but a stray, foreign-generation or
+/// damaged triple must not pass `verify-data` / the backup
+/// pre-check silently (it could be copied into a tree a trusting
+/// build serves). A present triple is clean only when `.checksums`
+/// lists all three files with matching length+CRC32C — the same
+/// certification a writer must complete in the same publish. An
+/// incomplete triple, an unlisted file, or a CRC/length mismatch is
+/// a META issue; an absent triple is never flagged.
+fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<String>) {
+    // `.checksums` entries, parsed once: `None` when the sidecar is
+    // absent or unparseable (its own corruption verdict rides on
+    // the checksum report; here it simply certifies nothing).
+    let entries: Option<HashMap<String, (u64, u32)>> = match fs::read(storage.join(CHECKSUMS_FILE))
+    {
+        Ok(bytes) => parse_checksums(&bytes)
+            .ok()
+            .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect()),
+        Err(_) => None,
+    };
+    for def in schema.iter().filter(|d| d.is_text_var_column()) {
+        let names = [
+            format!("{}.tid", def.name),
+            format!("{}.tdict", def.name),
+            format!("{}.tgi", def.name),
+        ];
+        let present: Vec<bool> = names.iter().map(|n| storage.join(n).is_file()).collect();
+        if !present.iter().any(|p| *p) {
+            continue;
+        }
+        if !present.iter().all(|p| *p) {
+            let missing: Vec<&str> = names
+                .iter()
+                .zip(&present)
+                .filter(|(_, p)| !**p)
+                .map(|(n, _)| n.as_str())
+                .collect();
+            issues.push(format!(
+                "TEXT sidecar triple for column {:?} in {} is incomplete \
+                 (.tid/.tdict/.tgi sidecar present but {} missing) — \
+                 uncertified derived sidecars are never trusted (#290)",
+                def.name,
+                storage.display(),
+                missing.join(", ")
+            ));
+            continue;
+        }
+        for name in &names {
+            let path = storage.join(name);
+            let certified = match (&entries, entries.as_ref().and_then(|e| e.get(name))) {
+                (Some(_), Some(&(recorded_len, recorded_crc))) => {
+                    let len_ok = fs::metadata(&path).is_ok_and(|m| m.len() == recorded_len);
+                    len_ok && crc32c_of_prefix(&path, recorded_len).is_ok_and(|c| c == recorded_crc)
+                }
+                _ => false,
+            };
+            if !certified {
+                issues.push(format!(
+                    "TEXT sidecar {name} for column {:?} in {} is not certified \
+                     by .checksums (missing entry or length/CRC mismatch) — \
+                     uncertified .tid/.tdict/.tgi sidecars must never serve \
+                     rows (#290)",
+                    def.name,
+                    storage.display()
+                ));
+            }
+        }
     }
 }
 

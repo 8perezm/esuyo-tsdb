@@ -1259,3 +1259,172 @@ fn order_by_and_group_by_merge_across_partitions_by_string() {
         assert_eq!(row[1].as_deref(), Some(n.to_string().as_str()));
     }
 }
+
+#[test]
+fn planted_text_sidecars_without_checksums_never_serve_wrong_rows_290() {
+    // Issue #290: cold TEXT sidecars (`.tid`/`.tdict`/`.tgi`) must
+    // never return wrong rows when stale or damaged. On this tree
+    // the live reader derives TEXT ids from the offsets+blob pair
+    // and ignores those files, so answers stay exact; the offline
+    // audit must still flag an uncertified or incomplete sidecar
+    // triple (a stray sidecar must not silently travel through
+    // verify-data/backup into a build that trusts it). `.checksums`
+    // is removed in both attack cases, matching the issue's
+    // reproduced setup. N = 3 scenarios (foreign triple, lone
+    // damaged `.tid`, clean control).
+    fn build(root: &std::path::Path) {
+        let engine = Engine::open(root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE tt (ts TIMESTAMP, col TEXT, sym SYMBOL, n LONG) CLUSTER BY (sym)",
+            )
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..600i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            let v = if i % 20 == 0 {
+                "swapped".to_string()
+            } else {
+                format!("v{:02}", i % 20)
+            };
+            tuples.push_str(&format!(
+                "('2026-12-11 10:00:{:02}', '{v}', 'S{}', {i})",
+                i % 60,
+                i % 3
+            ));
+        }
+        engine
+            .execute(&format!("INSERT INTO tt VALUES {tuples}"))
+            .expect("insert");
+        engine
+            .execute("SEAL TABLE tt FOR DATE '2026-12-11'")
+            .expect("seal");
+        drop(engine);
+    }
+
+    fn storage_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut dirs: Vec<std::path::PathBuf> = find_files(root, "col~var")
+            .iter()
+            .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        assert!(!dirs.is_empty(), "sealed col blob exists under {root:?}");
+        dirs
+    }
+
+    fn strip_checksums(root: &std::path::Path) {
+        for cs in find_files(root, ".checksums") {
+            std::fs::remove_file(&cs).expect("remove .checksums");
+        }
+    }
+
+    fn assert_exact(root: &std::path::Path, where_: &str) {
+        let engine = Engine::open(root).expect("reopen engine");
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM tt WHERE col = 'swapped'").as_deref(),
+            Some("30"),
+            "{where_}: swapped count"
+        );
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM tt WHERE col = 'v01'").as_deref(),
+            Some("30"),
+            "{where_}: v01 count"
+        );
+        assert_eq!(
+            one(&engine, "SELECT COUNT(DISTINCT col) FROM tt").as_deref(),
+            Some("20"),
+            "{where_}: distinct count"
+        );
+        let grouped = text_rows(
+            &engine,
+            "SELECT col, COUNT(*) FROM tt GROUP BY col ORDER BY col",
+        );
+        assert_eq!(grouped.len(), 20, "{where_}: group count {grouped:?}");
+        assert!(
+            grouped
+                .iter()
+                .any(|r| r[0].as_deref() == Some("swapped") && r[1].as_deref() == Some("30")),
+            "{where_}: swapped group present {grouped:?}"
+        );
+        drop(engine);
+    }
+
+    let mut cases = 0usize;
+
+    // Foreign-generation triple: same row count, different mapping
+    // (every id points at entry 7), no `.checksums`, no `text_dict`
+    // record in `.attrs`.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        strip_checksums(&root);
+        let mut tid = Vec::with_capacity(600 * 4);
+        for _ in 0..600 {
+            tid.extend_from_slice(&7u32.to_le_bytes());
+        }
+        for d in storage_dirs(&root) {
+            std::fs::write(d.join("col.tid"), &tid).expect("plant foreign .tid");
+            std::fs::write(d.join("col.tdict"), b"foreign-0\nforeign-1\nforeign-7\n")
+                .expect("plant foreign .tdict");
+            std::fs::write(d.join("col.tgi"), vec![0xABu8; 64]).expect("plant foreign .tgi");
+        }
+        assert_exact(&root, "foreign triple");
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        let flagged = reports.iter().any(|(_, r)| {
+            r.meta_issues
+                .iter()
+                .any(|m| m.contains(".tid") && m.contains("sidecar"))
+        });
+        assert!(
+            flagged,
+            "foreign triple: verify-data must flag uncertified TEXT sidecars: {reports:?}"
+        );
+    }
+
+    // Lone damaged `.tid` (incomplete triple, byte-flipped content).
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        strip_checksums(&root);
+        for d in storage_dirs(&root) {
+            std::fs::write(d.join("col.tid"), vec![0xFFu8; 2400]).expect("plant damaged .tid");
+        }
+        assert_exact(&root, "lone damaged .tid");
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        let flagged = reports.iter().any(|(_, r)| {
+            r.meta_issues
+                .iter()
+                .any(|m| m.contains(".tid") && m.contains("sidecar"))
+        });
+        assert!(
+            flagged,
+            "lone .tid: verify-data must flag incomplete/uncertified TEXT sidecar: {reports:?}"
+        );
+    }
+
+    // Clean control: no sidecars at all (and no `.checksums`) must
+    // verify clean and answer exactly — never used to flag a
+    // healthy tree.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        strip_checksums(&root);
+        assert_exact(&root, "clean control");
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "clean control must verify clean: {reports:?}"
+        );
+    }
+    eprintln!("text sidecar scenarios examined: N={cases}");
+    assert_eq!(cases, 3);
+}

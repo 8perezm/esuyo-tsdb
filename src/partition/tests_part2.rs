@@ -3360,3 +3360,88 @@ fn verify_data_dir_warns_stale_layout_pair_after_drop_column() {
     eprintln!("verify_data_dir stale-layout-pair cases examined: N={n}");
     assert!(n >= 2, "expected at least 2 cases, got {n}");
 }
+
+/// Issue #290: the TEXT sidecar audit flags an uncertified or
+/// incomplete `.tid`/`.tdict`/`.tgi` triple, and accepts a triple
+/// that `.checksums` certifies with matching length+CRC (the shape
+/// a writer publishes in the same atomic publish). N = 4 cases
+/// (absent, certified, uncertified, certified-but-damaged).
+#[test]
+fn text_sidecar_audit_certified_vs_uncertified_290() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.01.02").join("t");
+    fs::create_dir_all(&part).expect("mkdir");
+    let schema = vec![ColumnDef {
+        name: "col".to_string(),
+        ty: ColumnType::Symbol,
+        id: 0,
+        default: None,
+        typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+    }];
+    let sidecar_issues = |storage: &Path| -> Vec<String> {
+        let (issues, _warns) = metadata_issues(storage, storage, &schema, None, None, &[]);
+        issues
+            .into_iter()
+            .filter(|i| i.contains("sidecar"))
+            .collect()
+    };
+    let mut n = 0usize;
+
+    // Absent triple: never flagged.
+    n += 1;
+    assert!(
+        sidecar_issues(&part).is_empty(),
+        "absent triple must not flag"
+    );
+
+    // Plant a triple and certify it in `.checksums`: clean.
+    let files: [(&str, Vec<u8>); 3] = [
+        ("col.tid", vec![7u8; 16]),
+        ("col.tdict", b"a\nb\n".to_vec()),
+        ("col.tgi", vec![9u8; 8]),
+    ];
+    for (name, bytes) in &files {
+        fs::write(part.join(name), bytes).expect("plant sidecar");
+    }
+    let mut content = String::from("# esuyo-checksums v1\n");
+    for (name, bytes) in &files {
+        content.push_str(&format!(
+            "{name} {} {:08x}\n",
+            bytes.len(),
+            crc32c_fast(bytes)
+        ));
+    }
+    let trailer = crc32c_fast(content.as_bytes());
+    content.push_str(&format!("#end {trailer:08x}\n"));
+    fs::write(part.join(CHECKSUMS_FILE), &content).expect("checksums");
+    n += 1;
+    assert!(
+        sidecar_issues(&part).is_empty(),
+        "certified triple must audit clean: {:?}",
+        sidecar_issues(&part)
+    );
+
+    // Same triple, `.checksums` removed: uncertified, flagged.
+    fs::remove_file(part.join(CHECKSUMS_FILE)).expect("remove checksums");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("col.tid")),
+        "uncertified triple must flag col.tid: {flagged:?}"
+    );
+
+    // Certified listing but a flipped byte in `.tid`: flagged.
+    fs::write(part.join(CHECKSUMS_FILE), &content).expect("restore checksums");
+    let mut damaged = files[0].1.clone();
+    damaged[0] ^= 0xFF;
+    fs::write(part.join("col.tid"), &damaged).expect("damage tid");
+    n += 1;
+    let flagged = sidecar_issues(&part);
+    assert!(
+        flagged.iter().any(|i| i.contains("col.tid")),
+        "damaged certified triple must flag col.tid: {flagged:?}"
+    );
+
+    eprintln!("text sidecar audit cases examined: N={n}");
+    assert_eq!(n, 4);
+}
