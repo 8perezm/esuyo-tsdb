@@ -81,6 +81,8 @@ pub(crate) use self::audit::column_length_issues;
 use self::audit::column_sidecar_files;
 pub(crate) use self::audit::metadata_issues;
 pub(crate) use self::audit::partition_root_of_storage;
+#[cfg(unix)]
+pub(crate) use self::audit::path_birth_time;
 pub(crate) use self::audit::read_cluster_config;
 use self::audit::read_repl_watermark;
 pub(crate) use self::audit::repl_state_issues;
@@ -95,6 +97,7 @@ use self::audit::strict_manifest_issue;
 pub(crate) use self::audit::sym_dictionary_audit;
 pub(crate) use self::audit::sym_dictionary_len;
 use self::audit::ReplStateWatermark;
+pub(crate) use self::audit::StorageDirIdentity;
 use self::audit::WalPartitionMeta;
 pub(crate) use self::integrity::body_content_crc;
 pub(crate) use self::integrity::body_crc;

@@ -838,6 +838,52 @@ fn checksums_write_skips_storage_removed_mid_write() {
     );
 }
 
+/// #562: `storage_dir_identity` must change when a directory is
+/// removed and recreated under the same name — on ext4 the
+/// recreation reuses the same inode number (measured on dev-02
+/// disk: ino 7747067 three recreations running), so `(dev, ino)`
+/// alone compared equal and `storage_superseded` missed the new
+/// generation. The birth-time component separates them. N=3
+/// recreations, each also checked against the identity of the
+/// directory it replaced; a live directory is never superseded.
+#[cfg(unix)]
+#[test]
+fn storage_dir_identity_changes_on_recreate_even_if_ino_reused_562() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = dir.path().join("gen-000001");
+    fs::create_dir_all(&storage).expect("storage dir");
+    let mut prev = crate::partition::storage_dir_identity(&storage).expect("identity");
+    assert!(
+        !crate::partition::storage_superseded(&storage, Some(prev)),
+        "live directory must not look superseded"
+    );
+    for case in 0..3 {
+        // Birth timestamps may be coarse-grained; space the
+        // recreations out so successive inode objects are
+        // distinguishable on any filesystem clock.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::remove_dir_all(&storage).expect("remove storage");
+        fs::create_dir_all(&storage).expect("recreate storage");
+        let now = crate::partition::storage_dir_identity(&storage).expect("identity");
+        assert_ne!(
+            now, prev,
+            "case {case}: recreated directory must not reuse the identity \
+             (dev={} ino={} prev={prev:?} now={now:?})",
+            now.0, now.1
+        );
+        assert!(
+            crate::partition::storage_superseded(&storage, Some(prev)),
+            "case {case}: replaced directory must read as superseded"
+        );
+        assert!(
+            !crate::partition::storage_superseded(&storage, Some(now)),
+            "case {case}: recreated directory is live under its own identity"
+        );
+        prev = now;
+    }
+    eprintln!("storage_dir_identity_changes_on_recreate_even_if_ino_reused_562: N=3 recreations");
+}
+
 /// #487 round 2 (review Finding A): a genuine rename IO error on a
 /// LIVE storage directory must propagate from the integrity writer
 /// too — only a superseded generation may be skipped. The trusted
