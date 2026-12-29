@@ -1057,6 +1057,57 @@ pub(super) fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> 
         ("default_transaction_isolation", "read committed", "string"),
         ("transaction_isolation", "read committed", "string"),
     ];
+    let mut setting_rows: Vec<Vec<Value>> = settings
+        .iter()
+        .map(|(n, v, t)| {
+            // The `setting` column follows the session (#176):
+            // a set_config/SET value wins over the boot default;
+            // boot_val/reset_val below stay the static defaults.
+            let current = super::super::expr::session_setting_value(n);
+            vec![
+                txt(n),
+                txt(&current),
+                nul(),
+                txt("Client Connection Defaults"),
+                txt(n),
+                nul(),
+                txt("user"),
+                txt(t),
+                txt("default"),
+                nul(),
+                nul(),
+                nul(),
+                txt(v),
+                txt(v),
+                nul(),
+                nul(),
+            ]
+        })
+        .collect();
+    // #549: the bound listen port, context `postmaster` as in
+    // PostgreSQL. Its setting follows the session value above
+    // (wire login seeds the bound port; the recorded bound port
+    // is the fallback), so boot/reset carry the same value, as
+    // for the static rows.
+    let port_value = super::super::expr::session_setting_value("port");
+    setting_rows.push(vec![
+        txt("port"),
+        txt(&port_value),
+        nul(),
+        txt("Client Connection Defaults"),
+        txt("port"),
+        nul(),
+        txt("postmaster"),
+        txt("int"),
+        txt("default"),
+        nul(),
+        nul(),
+        nul(),
+        txt(&port_value),
+        txt(&port_value),
+        nul(),
+        nul(),
+    ]);
     defs.push((
         "pg_settings".into(),
         vec![
@@ -1077,33 +1128,7 @@ pub(super) fn build_virtual_defs(engine: &crate::Engine, users: &[UserInfo]) -> 
             col("sourcefile", ColumnType::Symbol),
             col("sourceline", ColumnType::Long),
         ],
-        settings
-            .iter()
-            .map(|(n, v, t)| {
-                // The `setting` column follows the session (#176):
-                // a set_config/SET value wins over the boot default;
-                // boot_val/reset_val below stay the static defaults.
-                let current = super::super::expr::session_setting_value(n);
-                vec![
-                    txt(n),
-                    txt(&current),
-                    nul(),
-                    txt("Client Connection Defaults"),
-                    txt(n),
-                    nul(),
-                    txt("user"),
-                    txt(t),
-                    txt("default"),
-                    nul(),
-                    nul(),
-                    nul(),
-                    txt(v),
-                    txt(v),
-                    nul(),
-                    nul(),
-                ]
-            })
-            .collect(),
+        setting_rows,
     ));
 
     // --- empty stubs with the right columns ---

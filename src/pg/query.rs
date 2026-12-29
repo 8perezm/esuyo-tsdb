@@ -643,13 +643,15 @@ where
             return Response::Execution(Tag::new("SET"));
         }
         SessionCmd::Reset(name) => {
-            if matches!(name.as_deref(), Some("is_superuser")) {
-                // PostgreSQL: `parameter "is_superuser" cannot be
-                // changed` (55P02), as for SET on it.
-                return Response::Error(Box::new(err_info(
-                    "55P02",
-                    "parameter \"is_superuser\" cannot be changed".to_string(),
-                )));
+            if let Some(msg) = name
+                .as_deref()
+                .and_then(crate::sql::session_guc::immutable_setting_message)
+            {
+                // Single-name RESET of a start-only GUC refuses in
+                // PostgreSQL exactly like SET on it (55P02);
+                // RESET ALL (no name) stays legal and leaves
+                // postmaster settings at their bound values (#550).
+                return Response::Error(Box::new(err_info("55P02", msg)));
             }
             let sid0 = lock_session(&session).seq_session_id;
             let owner = inner.engine.identity_for_session(sid0).login_user;
