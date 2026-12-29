@@ -25,8 +25,9 @@ pub(super) struct FileSnapshotFile {
     /// drops. A persisted package loaded from disk after a restart
     /// must survive handle drops (it is the on-disk snapshot the
     /// startup sweep deliberately kept), so its handle opts out;
-    /// superseded persisted packages are removed by the next
-    /// startup sweep instead.
+    /// superseded persisted packages are removed by the runtime
+    /// sweep (#541, after each build/install records the new
+    /// identity) with the next startup sweep as backstop.
     delete_on_drop: bool,
 }
 
@@ -722,6 +723,13 @@ impl SnapshotBuilderImpl {
                 }
             }
         };
+        // #541: identity recorded before this build supersedes it.
+        // The runtime sweep below reclaims its package only when
+        // it still verifies against this identity (#304's
+        // ignored-file contract: a tampered file at the previous
+        // recorded name is evidence the rebuild must not delete).
+        let prev_meta = self.meta.snapshot();
+        let built_pkg_id = meta.snapshot_id.clone();
         if let Some(l) = last_log_id {
             // The snapshot's column files were flushed inside
             // `create_snapshot` at `manifest.seq`; persist that
@@ -767,6 +775,48 @@ impl SnapshotBuilderImpl {
             Ok(mut g) => *g = Some(snap.clone()),
             Err(p) => *p.into_inner() = Some(snap.clone()),
         }
+        // #541: the durable meta update above recorded this build's
+        // persisted identity (or kept the previous one when the
+        // rename failed). Reclaim superseded persisted packages
+        // now — not only at the next startup. Keepers: the recorded
+        // identity, plus the previous identity only when its file
+        // no longer verifies against it (#304: tampered/ignored
+        // files are never deleted by the rebuild that supersedes
+        // them; a genuine previous package is reclaimed here, so a
+        // node holds one persisted package in normal operation).
+        // See `sweep_superseded_snapshot_packages`.
+        let keep_pkg_id = self.meta.snapshot().snapshot_pkg_id.clone();
+        let mut keep_pkg_ids: Vec<String> = Vec::new();
+        if let Some(id) = &keep_pkg_id {
+            keep_pkg_ids.push(id.clone());
+        }
+        // The package returned in `snap` above must survive this
+        // sweep even if the meta update failed to record it (its
+        // handle is `delete_on_drop=false` only on the persisted
+        // path; unlinking it here would strand the cache snapshot
+        // a lagging follower streams from).
+        if pkg_named && !keep_pkg_ids.iter().any(|id| id == &built_pkg_id) {
+            keep_pkg_ids.push(built_pkg_id.clone());
+        }
+        if let Some(prev_id) = &prev_meta.snapshot_pkg_id {
+            if keep_pkg_id.as_deref() != Some(prev_id.as_str()) {
+                let prev_path = root.join(".snapshots").join(format!("{prev_id}.pkg"));
+                let probe = RaftMeta {
+                    snapshot_pkg_digest: prev_meta.snapshot_pkg_digest.clone(),
+                    snapshot_pkg_last_log_id: prev_meta.snapshot_pkg_last_log_id,
+                    snapshot_pkg_id: Some(prev_id.clone()),
+                    ..Default::default()
+                };
+                if !snapshot_package_matches_recorded(
+                    &prev_path,
+                    &probe,
+                    self.cluster_tag.as_deref(),
+                ) {
+                    keep_pkg_ids.push(prev_id.clone());
+                }
+            }
+        }
+        sweep_superseded_snapshot_packages(&root, &keep_pkg_ids);
         Ok(snap)
     }
 }
@@ -1234,6 +1284,85 @@ pub(super) fn sweep_snapshot_packages(root: &Path, meta: &RaftMeta, cluster_tag:
             continue;
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Whether `name` is a persisted snapshot package file name
+/// (`raft-<seq>-<term>-<pid>-<nonce>.pkg`, the
+/// `SnapshotMeta::snapshot_id` shape renamed onto disk in
+/// `build_snapshot_inner`). Transient leader-built packages
+/// (`raft-<pid>-<nonce>.pkg`, RAII-owned via `delete_on_drop`) and
+/// received packages (`recv-<pid>-<nonce>.pkg`, cache-owned) never
+/// match, so the runtime sweep below can never unlink a file some
+/// in-flight handle owns.
+fn is_persisted_snapshot_pkg_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".pkg") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    parts.len() == 5
+        && parts[0] == "raft"
+        && parts[1..4]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Runtime superseded-package sweep (#541): delete every persisted
+/// snapshot package under `<root>/.snapshots/` except those whose
+/// stems are in `keep_pkg_ids` (the package identities the caller
+/// decided to retain: normally exactly the identity recorded in
+/// the raft meta after the build, plus — per the #304 contract
+/// pinned by
+/// `snapshot304_tampered_persisted_packages_are_ignored_and_rebuilt`
+/// — a previous package that no longer verifies against its
+/// recorded identity, i.e. a tampered/ignored file the rebuild
+/// must not delete; a genuine previous package verifies and is
+/// reclaimed immediately, bounding a node at one persisted
+/// package in normal operation). An empty keeper list (after an
+/// install cleared the identity) supersedes every persisted
+/// package. Until now superseded persisted packages were
+/// reclaimed only by the startup sweep, so a long-running node —
+/// which builds a whole-tree snapshot package every
+/// `LogsSinceLast(5000)` entries — leaked one package per build
+/// unboundedly at fixed live data (#541: ~1 MB/min/node at steady
+/// churn, VACUUM unaffected because the growth was never in the
+/// column files).
+///
+/// Safety: a snapshot stream holds its package file open by fd for
+/// the whole transfer, so unlinking a superseded package cannot
+/// corrupt an in-flight stream; a stream that has not opened the
+/// file yet opens by path and fails once, after which Openraft
+/// retries from the snapshot cached by the build that ran this
+/// sweep. Callers run this only AFTER the new identity is durable
+/// in the meta (build) or the install has completed (install), so
+/// a crash mid-sweep at worst leaves files the startup sweep
+/// reclaims again. Best-effort: failures are logged, never fatal.
+pub(super) fn sweep_superseded_snapshot_packages(root: &Path, keep_pkg_ids: &[String]) {
+    let dir = root.join(".snapshots");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_persisted_snapshot_pkg_name(&name) {
+            continue;
+        }
+        let stem = name.strip_suffix(".pkg").unwrap_or(&name);
+        if keep_pkg_ids.iter().any(|id| id == stem) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => crate::log_line!(
+                "esuyo-server: raft snapshot package sweep (runtime, #541) \
+                 removed superseded {}",
+                entry.path().display()
+            ),
+            Err(e) => crate::log_line!(
+                "esuyo-server: raft snapshot package sweep (runtime, #541) \
+                 failed to remove superseded {}: {e}",
+                entry.path().display()
+            ),
+        }
     }
 }
 
