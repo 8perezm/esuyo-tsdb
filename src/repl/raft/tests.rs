@@ -1263,9 +1263,10 @@ fn meta_concurrent_updates_last_wins() {
 
 /// #332 round 3: a burst of concurrent meta updates coalesces
 /// onto few fsync waves instead of one serialized wave per
-/// caller. With a 400 ms injected persist latency, N=8 updates
-/// serialized would take >= 3.2 s; group-committed they take
-/// at most ~2 waves. Each caller must also find its OWN update
+/// caller. With a 3000 ms injected persist latency, N=8 updates
+/// serialized would run 8 waves; group-committed they run at
+/// most ~2 waves (asserted by count, #564). Each caller must
+/// also find its OWN update
 /// durable in the file the moment its `update()` returns
 /// (durability-before-return semantics preserved).
 #[test]
@@ -1276,14 +1277,18 @@ fn meta_persist_group_commit_coalesces_burst() {
     std::fs::create_dir_all(&root).expect("root");
     let (_engine, state) = make_engine_and_state(&root, 1);
     let meta = RaftMetaFile::open(&state).expect("meta open");
-    let _delay = PersistDelayGuard::set(400);
+    let _delay = PersistDelayGuard::set(3000);
     const N: u64 = 8;
+    test_persist_waves_reset(&meta.path);
+    let start_gate = Arc::new(std::sync::Barrier::new((N + 1) as usize));
     let t0 = std::time::Instant::now();
     let mut joins = Vec::new();
     for idx in 0..N {
         let m = Arc::clone(&meta);
         let st = Arc::clone(&state);
+        let gate = Arc::clone(&start_gate);
         joins.push(std::thread::spawn(move || {
+            gate.wait();
             let term = 1000 + idx;
             // #405: `term_leaders` is deleted; `committed` is the
             // arbitrary persisted field this test updates per
@@ -1309,6 +1314,7 @@ fn meta_persist_group_commit_coalesces_burst() {
             );
         }));
     }
+    start_gate.wait();
     for j in joins {
         j.join().expect("writer");
     }
@@ -1327,16 +1333,33 @@ fn meta_persist_group_commit_coalesces_burst() {
         snap.committed
     );
     println!("meta group-commit N={N} survivors={:?}", snap.committed);
+    // #564: wave-count evidence instead of a wall-clock bound.
+    // Why-line: before = burst elapsed < 2000 ms at 400 ms/wave;
+    // after = waves <= 3 counted at the delay hook, because a
+    // loaded host stretches even coalesced waves past a fixed
+    // elapsed bound, while uncoalesced updates run one wave per
+    // caller (8). The barrier start above makes all 8 callers
+    // arrive together; 1-2 waves is the group-commit shape, 3
+    // leaves scheduling slack. The injected wave is 3000 ms
+    // (raised from 1000 ms after a whole-lib gate run recorded
+    // waves=4: a barrier-released caller descheduled past the
+    // 1000 ms arrival window correctly started a later wave —
+    // the window, not the coalescing, was the flake). The count
+    // is per meta file: a later whole-lib run at 3000 ms recorded
+    // waves=7 from parallel raft tests sharing the process-global
+    // delay, which the per-path count excludes.)
+    let waves = test_persist_waves_for(&meta.path);
     eprintln!(
-            "332r3: N={N} concurrent meta updates coalesced in {:?} (injected wave 400 ms; serialized would be >= {:?})",
-            elapsed,
-            Duration::from_millis(400 * N)
-        );
+        "332r3: N={N} concurrent meta updates coalesced in {elapsed:?} \
+             (injected wave 3000 ms; waves={waves}; serialized would be \
+             {N} waves >= {:?})",
+        Duration::from_millis(3000 * N)
+    );
     assert!(
-            elapsed < Duration::from_millis(2000),
-            "N={N} updates took {elapsed:?}; serialized waves would be >= {:?}, group commit must coalesce",
-            Duration::from_millis(400 * N)
-        );
+        (1..=3).contains(&waves),
+        "N={N} updates ran {waves} persist waves; group commit must \
+             coalesce onto <=3 waves (serialized would be {N})"
+    );
 }
 
 /// Regression (c): `save_vote` on a current-thread

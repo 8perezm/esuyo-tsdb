@@ -442,6 +442,28 @@ impl crate::Engine {
         // order. Ignoring it (instead of replacing) makes a racing
         // equal-version snapshot harmless instead of a clobber.
         if cat.version <= self.roles_snapshot().version {
+            // #601: "already live" must not mean "never persisted".
+            // On the proposer's own apply the in-memory catalog is
+            // the optimistic install, and returning here without
+            // writing `<root>/.roles` left the file at the older
+            // version forever — so every path that drops the WAL
+            // record (online backup / snapshot cut, admin compact,
+            // WAL retention, a follower bootstrapped from a
+            // snapshot) silently lost the roles, grants, sequence
+            // definitions and owners the record carried, while a
+            // plain restart (WAL retained, replay re-installs)
+            // masked the loss. Persist the live catalog (the same
+            // version) so the file becomes durable at apply time,
+            // in WAL order; `persist_roles` is version-guarded by
+            // `persisted_version`, so this is a no-op when the
+            // file already holds this version. A strictly older
+            // snapshot still installs and persists nothing: the
+            // ahead-of-record live catalog is not this record's
+            // to write.
+            let live = self.roles_snapshot();
+            if live.version == cat.version {
+                self.persist_roles(&live)?;
+            }
             return Ok(());
         }
         self.persist_roles(&cat)?;

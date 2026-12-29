@@ -338,6 +338,27 @@ impl crate::Engine {
         Ok(interned)
     }
 
+    /// Unlink `path` when another name still links its inode
+    /// (segment files hardlinked into a published generation,
+    /// #556): the other name keeps the bytes, the next create makes
+    /// a fresh inode. No-op when missing or singly linked.
+    fn unlink_if_hardlinked(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(path)
+                .map(|m| m.nlink() > 1)
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+    }
+
     /// Append one chunk's typed bytes to a staging/segment file,
     /// redo-truncating to `prior_rows × width` first (§3.2 redo:
     /// a crash mid-append leaves a longer file; the next land of
@@ -714,6 +735,22 @@ impl crate::Engine {
                 partition::create_dir_all_synced(&part_root)?;
                 let typed = self.intern_typed_columns(&part.columns, handle.schema())?;
                 for (idx, def) in handle.schema().iter().enumerate() {
+                    // Hardlink hazard (#556): a start-0 publish hardlinks
+                    // segment files into the live generation and unlinks
+                    // the segment names only at publish completion. A
+                    // WAL replay that re-lands chunks after a crash in
+                    // that window must unlink (never redo-truncate) a
+                    // still-linked segment name first — truncating it
+                    // would truncate the live generation's inode.
+                    if prior_rows == 0 {
+                        let seg_path = part_root.join(partition::seg_file_name(
+                            txid,
+                            &crate::types::column_file_name(&def.name),
+                        ));
+                        Self::unlink_if_hardlinked(&seg_path);
+                        let seg_blob = crate::types::var_blob_path(&seg_path);
+                        Self::unlink_if_hardlinked(&seg_blob);
+                    }
                     // Segment files are derived state: the WAL chunk
                     // records (durable) re-create them on replay, and
                     // the standalone journal COMMIT is written only
