@@ -1,0 +1,130 @@
+---
+title: Go
+description: "Use esuyo tsdb from Go with pgx: connect, query, load in bulk and pool connections."
+---
+import { Aside, Code } from '@astrojs/starlight/components';
+import program from '../../../../../examples/go/main.go?raw';
+
+Use [pgx](https://github.com/jackc/pgx) version 5 with its default settings.
+
+## Install
+
+In your module:
+
+```sh
+go get github.com/jackc/pgx/v5
+go mod tidy
+```
+
+## A complete program
+
+<Code code={program} lang="go" title="main.go" />
+
+```sh
+export ESUYO_PASSWORD='Change-this-1!'
+go run .
+```
+
+```text title="Output"
+inserted 5 rows
+hourly average:
+  2026-12-11T10:00:00Z boiler 72.5
+  2026-12-11T10:00:00Z freezer -18
+  2026-12-11T11:00:00Z boiler 74
+  2026-12-11T11:00:00Z freezer -19
+boiler since 10:15:
+  2026-12-11T10:20:00Z 73.5
+  2026-12-11T11:10:00Z 74
+expected error 42P01 table not found: "missing_table"
+```
+
+## Types and time zones
+
+| Column type         | Go type                          |
+| ------------------- | -------------------------------- |
+| `TIMESTAMP`         | `time.Time` in UTC               |
+| `TIMESTAMPTZ`       | `time.Time`                      |
+| `SYMBOL`, `VARCHAR` | `string`                         |
+| `DOUBLE`            | `float64`                        |
+| `LONG`              | `int64`                          |
+| `INT`               | `int32`                          |
+| `DECIMAL`           | `pgtype.Numeric`                 |
+| `BOOLEAN`           | `bool`                           |
+
+`sum` and `avg` of a `LONG` column are numeric. You can scan a whole-number
+`sum` into an `int64`. Timestamps keep microseconds.
+
+<Aside type="tip">
+Call `.UTC()` on a `time.Time` before you write it to a `TIMESTAMP` column.
+</Aside>
+
+## Lists as parameters
+
+For numbers and slices in `IN (...)` and `= ANY(...)`, add a cast to the
+placeholder:
+
+```go
+var count int64
+err = conn.QueryRow(ctx,
+	"SELECT count(*) FROM readings WHERE temperature = ANY($1::float8[])",
+	[]float64{70}).Scan(&count)
+```
+
+For single values, write `IN ($1::float8, $2::float8)`. Write a `LIMIT` as a
+number in the SQL text.
+
+## Transactions
+
+`pgx.BeginFunc` commits when your function returns `nil` and rolls back when it
+returns an error.
+
+```go
+err = pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "INSERT INTO readings VALUES ($1, $2, $3)",
+		time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC), "boiler", 75.0)
+	return err
+})
+```
+
+See [transactions](/tsdb/docs/write/transactions/) for how they work.
+
+## Bulk loading
+
+Load with `COPY` in CSV format through `PgConn().CopyFrom`:
+
+```go
+var data bytes.Buffer
+writer := csv.NewWriter(&data)
+start := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+for i := range 100_000 {
+	at := start.Add(time.Duration(i) * time.Second)
+	writer.Write([]string{at.Format("2006-01-02 15:04:05.999999"), "boiler", "70"})
+}
+writer.Flush()
+tag, err := conn.PgConn().CopyFrom(ctx, &data,
+	"COPY readings (ts, sensor, temperature) FROM STDIN WITH (FORMAT csv)")
+```
+
+For smaller batches of rows, use a `pgx.Batch` of inserts.
+
+## Connection pooling
+
+Use `pgxpool` when several goroutines share the database:
+
+```go
+// import "github.com/jackc/pgx/v5/pgxpool"
+address := url.URL{
+	Scheme:   "postgres",
+	User:     url.UserPassword("esuyo", os.Getenv("ESUYO_PASSWORD")),
+	Host:     "127.0.0.1:5432",
+	Path:     "esuyo",
+	RawQuery: "pool_max_conns=10",
+}
+pool, err := pgxpool.New(ctx, address.String())
+if err != nil {
+	log.Fatal(err)
+}
+defer pool.Close()
+```
+
+Then call `pool.QueryRow`, `pool.Query` and `pool.Exec` as on a connection.

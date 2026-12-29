@@ -1,0 +1,114 @@
+---
+title: Data types
+description: Every column type and its aliases, ranges, accepted literals, PostgreSQL wire type and NULL behaviour.
+---
+
+This page lists the types you can use in `CREATE TABLE`. For help choosing, see
+[Data types](/tsdb/docs/model/data-types/) and
+[Symbols](/tsdb/docs/model/symbols/).
+
+```sql
+CREATE TABLE t (ts TIMESTAMP, id UUID, name SYMBOL, note TEXT, price NUMERIC(10,2));
+INSERT INTO t VALUES ('2026-12-11 10:00:00',
+  'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'ACME', 'first order', 1.005);
+SELECT ts, id, name, note, price FROM t;
+```
+
+```text title="Result"
+         ts          |                  id                  | name |    note     | price
+---------------------+--------------------------------------+------+-------------+-------
+ 2026-12-11 10:00:00 | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | ACME | first order |  1.01
+(1 row)
+```
+
+## Numbers and booleans
+
+| Type | Aliases | Size and range | Client sees |
+|---|---|---|---|
+| `BOOLEAN` | `BOOL` | true or false | `bool` |
+| `SMALLINT` | `INT2` | 2 bytes, -32767 to 32767 | `int2` |
+| `INTEGER` | `INT`, `INT4` | 4 bytes, -2147483647 to 2147483647 | `int4` |
+| `BIGINT` | `LONG`, `INT8`, `TINYINT`, `MEDIUMINT`, `HUGEINT` | 8 bytes, -9223372036854775807 to 9223372036854775807 | `int8` |
+| `REAL` | `FLOAT4`, `FLOAT(1..24)` | 4-byte float | `float4` |
+| `DOUBLE` | `DOUBLE PRECISION`, `FLOAT`, `FLOAT8`, `FLOAT(25..53)` | 8-byte float | `float8` |
+| `NUMERIC(p,s)` | `DECIMAL`, `DEC` | exact; p from 1 to 1000, s from -1000 to 1000 | `numeric` |
+| `SMALLSERIAL`, `SERIAL`, `BIGSERIAL` | `SERIAL2`, `SERIAL4`, `SERIAL8` | integer column filled from a sequence, NOT NULL | `int2`, `int4`, `int8` |
+
+`NUMERIC` without precision keeps every digit you give it. Values are rounded
+half away from zero to the column's scale.
+
+Literals: `TRUE`, `FALSE`, or text such as `'t'`, `'off'`, `'yes'`, `'1'`.
+Floats accept `'Infinity'` and `'-Infinity'`.
+
+## Date and time
+
+| Type | Aliases | Range and precision | Client sees |
+|---|---|---|---|
+| `TIMESTAMP` | `DATETIME` | 1677-09-21 to 2262-04-11, nanoseconds, no time zone (treated as UTC) | `timestamp` |
+| `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | the same range; an instant, shown in the session time zone | `timestamptz` |
+| `DATE` | | the same range, whole days | `date` |
+| `TIME` | | `00:00` to `24:00`, nanoseconds | `time` |
+
+| Literal | Meaning |
+|---|---|
+| `'2026-12-11'` | midnight, or the date |
+| `'2026-12-11 10:00:00.123456789'` | full precision; `T` also separates date and time |
+| `'2026-12-11 10:00:00+02'` | with an offset, or `Z` |
+| `'10:30'` | time of day |
+| `INTERVAL '1 day 2 hours'`, `'1h30m'`, `'P1D'` | a length of time, for arithmetic only |
+
+Results show six decimal places of seconds. For all nine:
+
+```sql
+SET esuyo_timestamp_precision = 9;
+SELECT TIMESTAMP '2026-12-11 10:00:00.123456789' AS t;
+```
+
+```text title="Result"
+               t
+-------------------------------
+ 2026-12-11 10:00:00.123456789
+(1 row)
+```
+
+Binary results and binary `COPY` carry microseconds. Store a length of time as a
+number, for example of seconds.
+
+## Text, JSON and identifiers
+
+| Type | Aliases | Holds | Client sees |
+|---|---|---|---|
+| `SYMBOL` | | text that repeats, stored once per distinct value | `varchar` |
+| `TEXT` | `STRING`, `LONGTEXT`, `MEDIUMTEXT`, `TINYTEXT` | any UTF-8 text | `text` |
+| `VARCHAR` | `VARCHAR(n)`, `CHARACTER VARYING`, `NVARCHAR` | any UTF-8 text | `varchar` |
+| `CHAR` | `CHAR(n)`, `CHARACTER`, `BPCHAR` | any UTF-8 text | `bpchar` |
+| `NAME` | | short names | `name` |
+| `JSON`, `JSONB` | | JSON text, returned as written | `json`, `jsonb` |
+| `UUID` | `GUID` | 16 bytes; several input spellings, shown as `8-4-4-4-12` | `uuid` |
+
+## Arrays
+
+Add `[]` to a type, for example `TEXT[]` or `INT[]`, and write values as
+`ARRAY[1,2]` or `'{1,2}'`.
+
+```sql
+CREATE TABLE tags (ts TIMESTAMP, labels TEXT[]);
+INSERT INTO tags VALUES ('2026-12-11', ARRAY['hot','new']);
+SELECT labels, cardinality(labels) FROM tags;
+```
+
+```text title="Result"
+  labels   | cardinality
+-----------+-------------
+ {hot,new} |           2
+(1 row)
+```
+
+## NULL
+
+Any column can be NULL unless it is declared `NOT NULL`, part of a primary key,
+or serial. NULL sorts last with `ORDER BY ... ASC` and first with `DESC`.
+Aggregates skip NULL.
+
+To limit the length of a text column, add `CHECK (length(col) <= n)`. To check JSON
+as you insert it, cast it: `'...'::json`.

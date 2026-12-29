@@ -1,0 +1,68 @@
+:root, :root[data-theme='light'] {
+  --sl-font: var(--font-text);
+  --sl-font-mono: var(--font-code);
+  /* Page content uses all the width between the sidebar and "On this page". */
+  --sl-content-width: 100%;
+  --sl-content-pad-x: 2.5rem;
+  --sl-sidebar-width: 16rem;
+  --sl-nav-height: 3.9rem;
+  --sl-color-bg: var(--bg);
+  --sl-color-bg-nav: var(--bg);
+  --sl-color-bg-sidebar: var(--bg);
+  --sl-color-bg-inline-code: var(--subtle);
+  --sl-color-hairline: var(--line);
+  --sl-color-hairline-light: var(--line);
+  --sl-color-hairline-shade: var(--line);
+  --sl-color-text: var(--text);
+  --sl-color-text-accent: var(--link);
+  --sl-color-accent: var(--accent);
+  --sl-color-accent-high: var(--link);
+  --sl-color-accent-low: color-mix(in srgb, var(--accent) 20%, var(--bg));
+  --sl-color-text-invert: #1A1816;
+  --sl-color-bg-accent: var(--accent);
+}
+/* Warm greys in place of Starlight's blue ones. */
+:root {
+  --sl-color-white: #F2EEE7; --sl-color-gray-1: #E8E3DA; --sl-color-gray-2: #D3CDC2;
+  --sl-color-gray-3: #ACA498; --sl-color-gray-4: #6B645A; --sl-color-gray-5: #332E28;
+  --sl-color-gray-6: #1D1A17; --sl-color-black: #151311;
+}
+:root[data-theme='light'] {
+  --sl-color-white: #1A1816; --sl-color-gray-1: #2B2824; --sl-color-gray-2: #3D3933;
+  --sl-color-gray-3: #625C54; --sl-color-gray-4: #938C82; --sl-color-gray-5: #D5CEC1;
+  --sl-color-gray-6: #F3EFE7; --sl-color-gray-7: #FBF9F5; --sl-color-black: #FFFFFF;
+}
+h1, h2, h3, h4, h5, .site-title { font-family: var(--font-head); letter-spacing: -0.02em; }
+
+/* Result tables written as ```text title="Result" and ordinary tables. */
+.sl-markdown-content table { display: table; width: 100%; background: var(--surface); }
+
+/* "On this page": mark the section being read. */
+starlight-toc ul a { border-inline-start: 2px solid var(--line); border-radius: 0; }
+starlight-toc ul a[aria-current='true'] {
+  border-inline-start-color: var(--accent); color: var(--link); font-weight: 600;
+}
+
+/* Selected page in the sidebar: a soft amber tint, readable in both themes. */
+a[aria-current='page'], a[aria-current='page']:hover, a[aria-current='page']:focus {
+  background: color-mix(in srgb, var(--accent) 18%, transparent) !important;
+  color: var(--link) !important; font-weight: 600;
+}
+/* No divider between the page title and the text. */
+.content-panel + .content-panel { border-top: 0; padding-top: 0; }
+.content-panel:first-of-type { padding-bottom: 0.5rem; }
+
+/* Notes and tips use the page's own colours instead of Starlight's blue and purple. */
+.starlight-aside {
+  --sl-color-asides-text-accent: var(--text);
+  --sl-color-asides-border: var(--accent);
+  background: var(--subtle);
+  color: var(--text);
+  border-radius: 0 8px 8px 0;
+}
+.starlight-aside__title { color: var(--text); }
+.starlight-aside code:not(:where(pre *)) { background: var(--surface); color: var(--text); }
+
+/* Starlight removes the padding of the outer cells; tables here have a background, so keep it. */
+.sl-markdown-content :is(th, td):not(:where(.not-content *)):first-child { padding-inline-start: 16px; }
+.sl-markdown-content :is(th, td):not(:where(.not-content *)):last-child { padding-inline-end: 16px; }

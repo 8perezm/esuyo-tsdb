@@ -1,0 +1,402 @@
+---
+title: SQL statements
+description: Every statement and SELECT clause esuyo tsdb accepts, with syntax and a short example.
+---
+
+Each entry gives the syntax, what it does and a small example. Square brackets
+mark optional parts and `|` separates choices. The examples run in order and
+use the tables created here:
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE, qty LONG);
+CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE);
+INSERT INTO trades VALUES ('2026-12-10 09:30:00', 'ACME', 100, 10),
+  ('2026-12-11 09:30:00', 'ACME', 101, 20), ('2026-12-11 10:10:00', 'GLOBEX', 50, 5);
+INSERT INTO quotes VALUES ('2026-12-11 09:29:00', 'ACME', 99),
+  ('2026-12-11 10:00:00', 'GLOBEX', 49);
+```
+
+## Tables
+
+See [Tables](/tsdb/docs/model/tables/) and
+[Keys and constraints](/tsdb/docs/model/keys-and-constraints/).
+
+### CREATE TABLE
+
+`CREATE TABLE [IF NOT EXISTS] name (column type [constraints], ...) [CLUSTER BY (symbol_column)]`
+creates a table. The first `TIMESTAMP` column orders the data in time.
+Constraints: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `DEFAULT expr`, `CHECK (expr)`,
+`GENERATED ALWAYS AS (expr) STORED`.
+
+```sql
+CREATE TABLE fills (ts TIMESTAMP, sym SYMBOL, qty LONG DEFAULT 1 CHECK (qty > 0))
+  CLUSTER BY (sym);
+CREATE TABLE venues (id LONG PRIMARY KEY, name TEXT NOT NULL);
+```
+
+### CREATE TABLE AS
+
+`CREATE TABLE name AS query` creates a table from a query result.
+
+```sql
+CREATE TABLE cheap AS SELECT * FROM trades WHERE price < 60;
+```
+
+### ALTER TABLE
+
+`ALTER TABLE name action [, ...]`, where an action is `ADD COLUMN [IF NOT EXISTS]`,
+`DROP COLUMN [IF EXISTS]`, `RENAME [COLUMN] a TO b`, `ALTER COLUMN c TYPE type`,
+`ALTER COLUMN c SET|DROP DEFAULT`, `ALTER COLUMN c SET|DROP NOT NULL`,
+`ADD CONSTRAINT`, `DROP CONSTRAINT`, or `RENAME TO new_name` on its own.
+
+```sql
+ALTER TABLE cheap ADD COLUMN venue SYMBOL;
+ALTER TABLE cheap RENAME COLUMN venue TO mic;
+ALTER TABLE cheap ALTER COLUMN mic SET DEFAULT 'XNAS';
+ALTER TABLE cheap DROP COLUMN mic;
+```
+
+### TRUNCATE and DROP TABLE
+
+`TRUNCATE [TABLE] name` removes every row. `DROP TABLE [IF EXISTS] name [CASCADE]`
+removes the table.
+
+```sql
+TRUNCATE TABLE cheap;
+DROP TABLE cheap;
+```
+
+## Writing rows
+
+See [Insert](/tsdb/docs/write/insert/),
+[Update and delete](/tsdb/docs/write/update-and-delete/) and
+[COPY](/tsdb/docs/write/copy/).
+
+### INSERT
+
+`INSERT INTO t [(cols)] VALUES (...), ... | query [ON CONFLICT [(cols)] DO NOTHING | DO UPDATE SET ...] [RETURNING ...]`
+
+```sql
+INSERT INTO venues VALUES (1, 'north') RETURNING id, name;
+INSERT INTO venues VALUES (1, 'south')
+  ON CONFLICT (id) DO UPDATE SET name = excluded.name;
+```
+
+### UPDATE
+
+`UPDATE t SET col = expr, ... [FROM other] [WHERE ...] [RETURNING ...]`
+
+```sql
+UPDATE venues SET name = 'east' WHERE id = 1 RETURNING name;
+UPDATE trades SET price = q.bid FROM quotes q
+  WHERE trades.sym = q.sym AND trades.sym = 'GLOBEX';
+```
+
+### DELETE
+
+`DELETE FROM t [USING other] [WHERE ...] [RETURNING ...]`
+
+```sql
+DELETE FROM venues WHERE id = 1 RETURNING *;
+```
+
+### COPY
+
+`COPY t [(cols)] FROM STDIN | TO STDOUT | FROM 'file' | TO 'file' [WITH (...)]`
+loads or exports rows in text, CSV or binary format. `COPY (query) TO ...`
+exports a query result. File paths need the server's `--copy-dir` flag.
+
+```sql
+COPY trades TO STDOUT WITH (FORMAT csv, HEADER);
+```
+
+With `SUBSCRIBE` in the options, `COPY t TO STDOUT` stays open and sends new
+changes as they arrive:
+
+```text
+COPY trades TO STDOUT WITH (FORMAT csv, SUBSCRIBE);
+```
+
+## Querying
+
+```text
+[WITH [RECURSIVE] name AS (query), ...]
+SELECT [DISTINCT [ON (expr, ...)]] items
+FROM source [AS alias] [TABLESAMPLE BERNOULLI|SYSTEM (percent) [REPEATABLE (seed)]]
+  [join ...]
+[SAMPLE BY interval [FROM t1 TO t2] [FILL (...)] [ALIGN TO ...]]
+[LATEST ON ts_column [PARTITION BY cols]]
+[WHERE condition]
+[GROUP BY exprs | ROLLUP (...) | CUBE (...) | GROUPING SETS (...)]
+[HAVING condition]
+[WINDOW name AS (...)]
+[QUALIFY condition]
+[UNION | INTERSECT | EXCEPT [ALL] query]
+[ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST], ...]
+[LIMIT n] [OFFSET n] | [FETCH FIRST n ROWS ONLY]
+[FOR UPDATE|SHARE [OF table] [NOWAIT | SKIP LOCKED]]
+```
+
+`FROM` also takes subqueries, `LATERAL` subqueries, views,
+`generate_series(...)` and `unnest(...)`. `VALUES (...), (...)` works as a
+statement of its own.
+
+### Filtering, grouping and ordering
+
+```sql
+SELECT sym, sum(qty) FILTER (WHERE price > 60) AS big_qty, count(*)
+FROM trades GROUP BY sym HAVING count(*) > 0 ORDER BY sym LIMIT 10;
+```
+
+`QUALIFY` filters on a window function result, and `DISTINCT ON` keeps the first
+row of each key. See [Aggregates](/tsdb/docs/query/aggregates/).
+
+```sql
+SELECT DISTINCT ON (sym) sym, price FROM trades ORDER BY sym, ts DESC;
+SELECT sym, price FROM trades
+  QUALIFY row_number() OVER (PARTITION BY sym ORDER BY ts DESC) = 1 ORDER BY sym;
+```
+
+### Time filter
+
+`ts IN 'period[;length]'` selects a time range: a year, month, day or instant,
+optionally followed by a length such as `1d` or `2h`. See
+[Time filters](/tsdb/docs/query/time-filters/).
+
+```sql
+SELECT count(*) FROM trades WHERE ts IN '2026-12-11';
+```
+
+```text title="Result"
+ count
+-------
+     2
+(1 row)
+```
+
+### SAMPLE BY
+
+Groups rows into time buckets. Units: `us`, `ms`, `s`, `m`, `h`, `d`, `w`, `M`,
+`y`. `FILL` takes `NONE`, `NULL`, `PREV`, `LINEAR` or a constant. `ALIGN TO`
+takes `CALENDAR [TIME ZONE 'zone'] [WITH OFFSET 'hh:mm']` or
+`FIRST OBSERVATION`. See [Bars](/tsdb/docs/query/bars/).
+
+```sql
+SELECT ts, sum(qty) FROM trades
+SAMPLE BY 1d FROM '2026-12-09' TO '2026-12-12' FILL(0) ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | sum
+---------------------+-----
+ 2026-12-09 00:00:00 |   0
+ 2026-12-10 00:00:00 |  10
+ 2026-12-11 00:00:00 |  25
+(3 rows)
+```
+
+### LATEST ON
+
+Returns the newest row for each key. See
+[Latest values](/tsdb/docs/query/latest-values/).
+
+```sql
+SELECT sym, ts, price FROM trades LATEST ON ts PARTITION BY sym ORDER BY sym;
+```
+
+### Joins
+
+`[INNER] JOIN`, `LEFT`, `RIGHT`, `FULL` and `CROSS JOIN` work with `ON`, `USING`
+or `NATURAL`. See [Joins and sets](/tsdb/docs/query/joins-and-sets/).
+
+| Time-series join | Matches each left row with |
+|---|---|
+| `ASOF JOIN r ON (key) [TOLERANCE 1m]` | the latest right row at or before it |
+| `LT JOIN r ON (key) [TOLERANCE 1m]` | the latest right row strictly before it |
+| `SPLICE JOIN r ON (key)` | as `ASOF`, in both directions |
+| `WINDOW JOIN r ON (key) RANGE BETWEEN 1m PRECEDING AND CURRENT ROW` | the right rows in a time window, for aggregating |
+
+```sql
+SELECT t.ts, t.sym, t.price, q.bid FROM trades t
+ASOF JOIN quotes q ON (t.sym = q.sym) ORDER BY t.ts;
+SELECT t.ts, t.sym, count(q.bid) AS quotes_seen FROM trades t
+WINDOW JOIN quotes q ON (t.sym = q.sym)
+  RANGE BETWEEN 1m PRECEDING AND CURRENT ROW
+ORDER BY t.ts;
+```
+
+See [As-of joins](/tsdb/docs/query/as-of-joins/) and
+[Window joins](/tsdb/docs/query/window-joins/).
+
+### Set operations and common table expressions
+
+```sql
+SELECT sym FROM trades UNION SELECT sym FROM quotes ORDER BY sym;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3)
+SELECT sum(i) FROM n;
+```
+
+### PIVOT and UNPIVOT
+
+`FROM source PIVOT (aggregate FOR column IN (value [AS name], ...))` turns values
+into columns; `UNPIVOT [INCLUDE NULLS] (value FOR name IN (col, ...))` turns
+columns into rows. See [Pivot](/tsdb/docs/query/pivot/).
+
+```sql
+SELECT * FROM (SELECT sym, qty FROM trades)
+PIVOT (sum(qty) FOR sym IN ('ACME', 'GLOBEX'));
+```
+
+### EXPLAIN
+
+`EXPLAIN [(ANALYZE, FORMAT TEXT|JSON)] query` shows the plan; `ANALYZE` also
+runs it.
+
+```sql
+EXPLAIN SELECT sym, count(*) FROM trades GROUP BY sym;
+```
+
+## Views, materialized views and indexes
+
+See [Views](/tsdb/docs/model/views/) and [Indexes](/tsdb/docs/model/indexes/).
+
+| Statement | Meaning |
+|---|---|
+| `CREATE VIEW name AS query` | a named query |
+| `DROP VIEW [IF EXISTS] name` | remove it |
+| `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [WITH (AUTO_REFRESH = '1m')] AS query [WITH NO DATA]` | a stored query result |
+| `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name` | recompute it |
+| `ALTER MATERIALIZED VIEW name RENAME TO new_name` | rename it |
+| `DROP MATERIALIZED VIEW [IF EXISTS] name [CASCADE]` | remove it |
+| `CREATE [UNIQUE] INDEX name ON table (columns)` | add an index |
+| `DROP INDEX [IF EXISTS] name` | remove it |
+
+```sql
+CREATE VIEW high AS SELECT sym, max(price) AS high FROM trades GROUP BY sym;
+CREATE MATERIALIZED VIEW daily AS
+  SELECT ts, sym, sum(qty) AS qty FROM trades SAMPLE BY 1d;
+REFRESH MATERIALIZED VIEW daily;
+CREATE INDEX trades_sym ON trades (sym);
+DROP INDEX trades_sym;
+DROP MATERIALIZED VIEW daily;
+DROP VIEW high;
+```
+
+## Functions and sequences
+
+`CREATE [OR REPLACE] FUNCTION name(arg type [DEFAULT value], ...) RETURNS type AS 'SELECT ...' LANGUAGE SQL`
+defines a SQL function; `DROP FUNCTION [IF EXISTS] name` removes it.
+`CREATE SEQUENCE name` and `DROP SEQUENCE name` manage number generators.
+
+```sql
+CREATE FUNCTION notional(p DOUBLE, q LONG) RETURNS DOUBLE
+  AS 'SELECT p * q' LANGUAGE SQL;
+SELECT notional(2.5, 4);
+DROP FUNCTION notional;
+CREATE SEQUENCE order_no;
+SELECT nextval('order_no');
+DROP SEQUENCE order_no;
+```
+
+## Transactions and cursors
+
+See [Transactions](/tsdb/docs/write/transactions/).
+
+| Statement | Meaning |
+|---|---|
+| `BEGIN` / `START TRANSACTION` | start a transaction |
+| `COMMIT`, `ROLLBACK` | finish it |
+| `SAVEPOINT name`, `ROLLBACK TO SAVEPOINT name`, `RELEASE SAVEPOINT name` | partial rollback |
+| `DECLARE name CURSOR [WITH HOLD] FOR query` | open a cursor, inside a transaction |
+| `FETCH [n] FROM name`, `MOVE [n] FROM name`, `CLOSE name` | use and close it |
+
+```sql
+BEGIN;
+SAVEPOINT before_fix;
+UPDATE trades SET qty = 0;
+ROLLBACK TO SAVEPOINT before_fix;
+DECLARE c CURSOR FOR SELECT sym FROM trades ORDER BY ts;
+FETCH 2 FROM c;
+CLOSE c;
+COMMIT;
+```
+
+## Session
+
+| Statement | Meaning |
+|---|---|
+| `SET name = value`, `SET LOCAL name = value`, `RESET name` | change a setting |
+| `SHOW name`, `SHOW ALL` | read settings |
+| `DISCARD ALL`, `DISCARD SEQUENCES` | reset session state |
+| `DEALLOCATE [PREPARE] name` or `ALL` | release a driver's prepared statement |
+
+```sql
+SET statement_timeout = '30s';
+SHOW statement_timeout;
+RESET statement_timeout;
+```
+
+## Notifications
+
+`LISTEN channel`, `NOTIFY channel [, 'payload']` and `UNLISTEN channel | *`. See
+[Listen and notify](/tsdb/docs/query/listen-notify/).
+
+```sql
+LISTEN alerts;
+NOTIFY alerts, 'boiler';
+UNLISTEN *;
+```
+
+## Users and privileges
+
+See [Users and privileges](/tsdb/docs/run/users-and-privileges/).
+
+`CREATE | ALTER | DROP ROLE` (or `USER`), `GRANT`, `REVOKE`, `SET ROLE`,
+`RESET ROLE`.
+
+```sql
+CREATE ROLE reporter LOGIN PASSWORD 'Change-this-1!';
+GRANT SELECT ON trades TO reporter;
+SET ROLE reporter;
+SELECT count(*) FROM trades;
+RESET ROLE;
+REVOKE SELECT ON trades FROM reporter;
+DROP ROLE reporter;
+```
+
+## Storage and maintenance
+
+| Statement | Meaning |
+|---|---|
+| `SEAL TABLE t [FOR DATE 'yyyy-mm-dd']` | close and cluster partitions of a `CLUSTER BY` table |
+| `COMPRESS TABLE t [FOR DATE 'yyyy-mm-dd']` | compress older partitions |
+| `VACUUM [FULL] t` | reclaim space from deleted rows |
+| `VERIFY TABLE t` | check stored files against their checksums |
+| `ALTER TABLE t REPAIR PARTITIONS` | repair partitions of a table |
+| `MOVE PARTITION 'date' TO TIER name` | move one day to another storage tier |
+| `MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER name [TABLE t]` | move by age |
+| `SET TIER POLICY tier AFTER '30 days', ...` | move old days automatically |
+| `SHOW TIERS` | where each day is stored |
+| `BACKUP TO 'dir' [INCREMENTAL FROM 'dir'] [RATE LIMIT mb_per_s]` | back up a running server |
+
+```sql
+VACUUM trades;
+VERIFY TABLE quotes;
+SHOW TIERS;
+```
+
+These need a particular table layout, server flags or a server folder:
+
+```text
+SEAL TABLE fills FOR DATE '2026-12-10';
+COMPRESS TABLE trades FOR DATE '2026-12-10';
+ALTER TABLE trades REPAIR PARTITIONS;
+MOVE PARTITION '2026-12-10' TO TIER warm;
+MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER warm TABLE trades;
+SET TIER POLICY warm AFTER '30 days';
+BACKUP TO 'backup-2026-12-11';
+```
+
+See [Clustered partitions](/tsdb/docs/model/clustered-partitions/),
+[Storage tiers](/tsdb/docs/run/storage-tiers/) and
+[Backup and restore](/tsdb/docs/run/backup-and-restore/).

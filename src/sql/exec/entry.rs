@@ -682,7 +682,7 @@ pub fn execute_plan<'a>(
             };
             // FORMAT TEXT keeps one line per row (existing behaviour);
             // FORMAT JSON is a single JSON document in one row. Both are
-            // carried as text on the wire; see docs/USER-GUIDE.md.
+            // carried as text on the wire; see <https://esuyo.com/tsdb/docs/reference/data-types/>.
             let rows: Vec<Vec<Value>> = if *json {
                 vec![vec![Value::Text(text)]]
             } else {

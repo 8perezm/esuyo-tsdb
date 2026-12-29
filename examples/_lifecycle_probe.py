@@ -5,7 +5,7 @@ Usage: python3 _lifecycle_probe.py LABEL "SQL"
 Use @ in place of a single quote so shell quoting stays simple, e.g.
   python3 _lifecycle_probe.py seal "SEAL TABLE trades FOR DATE @2026-01-05@"
 This is the helper used to verify the maintenance statements in
-docs/GETTING-STARTED.md §7; it is not part of the dataset example.
+the operations documentation; it is not part of the dataset example.
 """
 import sys
 import psycopg

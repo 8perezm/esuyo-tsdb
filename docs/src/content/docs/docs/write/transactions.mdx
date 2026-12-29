@@ -1,0 +1,157 @@
+---
+title: Transactions
+description: Group writes with BEGIN and COMMIT, and know what other sessions see and when to retry.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+A transaction groups several statements, so that all of their changes are stored
+or none of them. Without `BEGIN`, each statement is committed on its own.
+
+```sql
+CREATE TABLE stock (ts TIMESTAMP, item SYMBOL, quantity BIGINT);
+CREATE TABLE moves (ts TIMESTAMP, item SYMBOL, delta BIGINT);
+INSERT INTO stock VALUES ('2026-12-11 10:00:00', 'bolt', 500);
+
+BEGIN;
+UPDATE stock SET quantity = quantity - 20 WHERE item = 'bolt';
+INSERT INTO moves VALUES ('2026-12-11 10:05:00', 'bolt', -20);
+COMMIT;
+
+SELECT item, quantity FROM stock;
+```
+
+```text title="Result"
+ item | quantity
+------+----------
+ bolt |      480
+(1 row)
+```
+
+`INSERT`, `COPY ... FROM STDIN`, `UPDATE`, `DELETE` and `TRUNCATE` can all be
+part of a transaction, across any number of tables. `ROLLBACK` discards them, and
+so does losing the connection or a server crash before `COMMIT`.
+
+```sql
+BEGIN;
+DELETE FROM stock;
+ROLLBACK;
+SELECT count(*) FROM stock;
+```
+
+```text title="Result"
+ count
+-------
+     1
+(1 row)
+```
+
+## Errors
+
+After an error inside a transaction, later statements are rejected until you
+roll back. A `COMMIT` at that point stores nothing and answers `ROLLBACK`.
+
+```sql
+BEGIN;
+INSERT INTO moves VALUES ('2026-12-11 11:00:00', 'bolt', -1);
+```
+
+```sql
+-- expect-error
+INSERT INTO moves VALUES ('2026-12-11 11:01:00', 'bolt', 'many');
+```
+
+```sql
+-- expect-error
+SELECT count(*) FROM moves;
+```
+
+```sql
+ROLLBACK;
+SELECT count(*) FROM moves;
+```
+
+```text title="Result"
+ count
+-------
+     1
+(1 row)
+```
+
+`SAVEPOINT name` marks a point, and `ROLLBACK TO name` undoes what came after it,
+including an error, without ending the transaction.
+
+```sql
+BEGIN;
+INSERT INTO moves VALUES ('2026-12-11 12:00:00', 'bolt', 5);
+SAVEPOINT before_second;
+INSERT INTO moves VALUES ('2026-12-11 12:01:00', 'bolt', 7);
+ROLLBACK TO before_second;
+COMMIT;
+SELECT delta FROM moves ORDER BY ts;
+```
+
+```text title="Result"
+ delta
+-------
+   -20
+     5
+(2 rows)
+```
+
+Several statements sent together in one query string, without `BEGIN`, also
+succeed or fail together.
+
+## What other sessions see
+
+- Nothing from your transaction until `COMMIT`. Then all of it at once.
+- You see your own uncommitted changes.
+- The isolation level is read committed: two reads in one transaction can return
+  different results if another session committed between them.
+
+## Sessions writing at the same time
+
+| While your transaction is open, another session... | What happens |
+|---|---|
+| reads the tables | Does not wait; sees the data as before |
+| inserts rows | Does not wait |
+| updates or deletes a table that you updated or deleted from | Waits for your `COMMIT` or `ROLLBACK`, then runs on the result |
+| inserts the same primary key or unique value as you | Does not wait; the later `COMMIT` fails |
+| alters, truncates or drops a table you changed | Does not wait; your `COMMIT` fails |
+| changes a table where you ran `ON CONFLICT DO UPDATE` | May not wait; if it changed existing rows, your `COMMIT` fails |
+
+An `UPDATE` that computes from the current value, such as
+`quantity = quantity - 20`, is safe: a second one waits and then applies to the
+new value. If you read a value and then decide what to write, lock it first:
+
+```sql
+BEGIN;
+SELECT quantity FROM stock WHERE item = 'bolt' FOR UPDATE;
+UPDATE stock SET quantity = 470 WHERE item = 'bolt';
+COMMIT;
+```
+
+The lock covers the whole table, not one row. It blocks other `FOR UPDATE`,
+`UPDATE` and `DELETE`, but not plain reads or inserts. `NOWAIT` returns an error
+instead of waiting. If two transactions wait for each other, one of them gets a
+deadlock error.
+
+## When to retry
+
+`COMMIT` itself can fail, and then nothing from the transaction is stored. A
+deadlock is reported earlier, by the statement that could not get its lock.
+
+| Error code | Cause | What to do |
+|---|---|---|
+| `40001` | Another session changed or replaced something you had changed | Run the whole transaction again |
+| `23505` | A duplicate key or unique value | Fix the data; do not repeat it unchanged |
+| `40P01` | Deadlock between two transactions | Roll back and run it again |
+
+After any of these, send `ROLLBACK` before you use the connection again.
+
+<Aside type="tip">
+- Run schema changes such as `CREATE` and `ALTER` outside transactions. They take
+  effect immediately and commit what came before them.
+- Split a very large load into several transactions.
+- With autocommit off, the default in some drivers such as `psycopg`, call commit to
+  store your changes.
+</Aside>

@@ -1078,7 +1078,7 @@ fn csv_defaults_apply_per_option_not_only_when_all_are_absent() {
     // PostgreSQL's CSV defaults are applied to each option the client
     // did not give. Setting NULL alone must NOT leave the text-format
     // TAB delimiter, and setting DELIMITER alone must NOT leave the
-    // text-format `\N` null string (the CSV NULL-only delimiter default; see docs/LOADING-CSV.md).
+    // text-format `\N` null string (the CSV NULL-only delimiter default; see <https://esuyo.com/tsdb/docs/write/copy/>).
     let spec = parse_copy_spec("COPY t FROM STDIN WITH (FORMAT csv, NULL 'x')").unwrap();
     assert_eq!(spec.delimiter, ",");
     assert_eq!(spec.null_str, "x");

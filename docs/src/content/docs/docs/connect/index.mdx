@@ -1,0 +1,90 @@
+---
+title: Connect
+description: Connect to esuyo tsdb with psql or any PostgreSQL client library.
+---
+
+esuyo tsdb speaks the PostgreSQL wire protocol, so you connect with PostgreSQL
+tools and drivers you already have.
+
+## Connection settings
+
+| Setting  | Value                                            |
+| -------- | ------------------------------------------------ |
+| Host     | `127.0.0.1` (the server's `--listen` address)    |
+| Port     | `5432`                                           |
+| User     | `esuyo`, or a [user you created](/tsdb/docs/run/users-and-privileges/) |
+| Password | the server's password, or the user's own         |
+| Database | `esuyo`                                          |
+| SSL mode | `disable`, or your driver's default               |
+
+As a connection URL:
+
+```text
+postgresql://esuyo:Change-this-1!@127.0.0.1:5432/esuyo
+```
+
+Login uses SCRAM authentication. Keep connections on a private network, or use an
+SSH tunnel or a VPN to connect from elsewhere.
+
+To accept connections from other machines, change the server's `--listen`
+address. See [configuration](/tsdb/docs/run/configuration/).
+
+## psql
+
+```sh
+psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
+```
+
+psql asks for the password. In scripts, set `PGPASSWORD` or use a `~/.pgpass`
+file.
+
+Create a table to look at:
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+```
+
+The usual backslash commands work. `\dt` lists tables and `\d readings`
+describes one:
+
+```text title="\d readings"
+                          Table "public.readings"
+   Column    |            Type             | Collation | Nullable | Default
+-------------+-----------------------------+-----------+----------+---------
+ ts          | timestamp without time zone |           |          |
+ sensor      | character varying           |           |          |
+ temperature | double precision            |           |          |
+```
+
+A `SYMBOL` column is reported to clients as `character varying`, so your driver
+reads it as an ordinary string.
+
+`\copy` loads a file from your machine. Given this `readings.csv`:
+
+```text title="readings.csv"
+ts,sensor,temperature
+2026-12-11 12:00:00,boiler,75
+2026-12-11 12:10:00,freezer,-20
+```
+
+```text title="In psql"
+\copy readings FROM 'readings.csv' WITH (FORMAT csv, HEADER true)
+COPY 2
+```
+
+See [COPY](/tsdb/docs/write/copy/) for the formats and options.
+
+## Client libraries
+
+Each page has a complete program that connects, writes, queries and handles an
+error.
+
+- [Python](/tsdb/docs/connect/python/) with psycopg 3
+- [Java](/tsdb/docs/connect/java/) with the PostgreSQL JDBC driver
+- [Node.js and TypeScript](/tsdb/docs/connect/nodejs/) with `pg`
+- [Go](/tsdb/docs/connect/go/) with pgx
+- [C#](/tsdb/docs/connect/csharp/) with Npgsql
+- [Grafana](/tsdb/docs/connect/grafana/) for dashboards
+
+For what carries over from PostgreSQL, see
+[PostgreSQL compatibility](/tsdb/docs/reference/postgresql-compatibility/).

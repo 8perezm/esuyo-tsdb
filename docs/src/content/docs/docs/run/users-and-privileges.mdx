@@ -1,0 +1,97 @@
+---
+title: Users and privileges
+description: Create users and roles and grant access to tables.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+The user you start the server with (`esuyo` by default) is a superuser. Create a
+separate user with only the access it needs for each application.
+
+## Create users and grant access
+
+```sql
+CREATE TABLE orders (ts TIMESTAMP, customer SYMBOL, amount DOUBLE);
+
+CREATE ROLE reporting NOLOGIN;
+GRANT SELECT ON orders TO reporting;
+
+CREATE ROLE dashboard LOGIN PASSWORD 'Dash-board-pass1';
+GRANT reporting TO dashboard;
+
+CREATE ROLE ingest LOGIN PASSWORD 'Ingest-writer-1!' CONNECTION LIMIT 8;
+GRANT SELECT, INSERT ON orders TO ingest;
+```
+
+`reporting` is a group: it cannot log in, and its members get its privileges.
+Connected as `dashboard`, reading `orders` works and everything else is refused:
+
+```text
+INSERT INTO orders VALUES (now(), 'ACME', 1);
+ERROR:  permission denied for table orders
+
+CREATE TABLE mine (ts TIMESTAMP);
+ERROR:  permission denied for schema public
+
+DROP TABLE orders;
+ERROR:  must be owner of table orders
+```
+
+## Passwords
+
+A role password needs at least 12 characters, with a letter, a digit and a
+symbol.
+
+```sql
+-- expect-error
+CREATE ROLE intern LOGIN PASSWORD 'short';
+ALTER ROLE dashboard PASSWORD 'Dash-board-pass2';
+```
+
+Roles can change their own password. Other options of `CREATE ROLE` and
+`ALTER ROLE` include `NOLOGIN`, `SUPERUSER`, `CREATEROLE`, `CONNECTION LIMIT`
+and `VALID UNTIL`.
+
+## Privileges
+
+Table privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE`.
+`SELECT` and `UPDATE` can also name columns. A view needs its own grant.
+
+```sql
+CREATE VIEW big_orders AS SELECT * FROM orders WHERE amount > 100;
+GRANT SELECT ON big_orders TO reporting;
+GRANT SELECT (ts, amount) ON orders TO PUBLIC;
+```
+
+`GRANT ... ON ALL TABLES IN SCHEMA public` covers tables that exist now. For
+tables created later, use `ALTER DEFAULT PRIVILEGES`. To let a role create
+tables, run `GRANT CREATE ON SCHEMA public TO` that role.
+
+## Remove access
+
+Grants and revokes apply from the next statement of every session. Revoke a
+role's privileges before you drop it.
+
+```sql
+REVOKE reporting FROM dashboard;
+REVOKE ALL ON orders FROM ingest;
+DROP ROLE ingest;
+```
+
+Dropping a role also ends its open sessions.
+
+## See who has what
+
+```sql
+SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname;
+```
+
+In `psql`, `\du` lists roles and `\dp` lists privileges.
+
+<Aside type="tip" title="Keep a script of your users and grants">
+Keep your `CREATE ROLE` and `GRANT` statements in a file. Run it after you restore
+an [online backup](/tsdb/docs/run/backup-and-restore/), add a replica, or remove old
+write-ahead log.
+</Aside>
+
+Through the [gateway](/tsdb/docs/run/gateway/), roles log in with their own
+passwords and keep their privileges.

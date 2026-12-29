@@ -1,0 +1,217 @@
+---
+title: Command line
+description: Every flag of esuyo-server and esuyo-gateway, the admin commands and environment variables.
+---
+
+There are two programs. `esuyo-server` is the database. `esuyo-gateway` sits in
+front of several servers and routes clients to them. Both accept `-h, --help`
+and `-v, --version`. A flag takes its value as the next word.
+
+```sh
+(umask 077; printf '%s\n' 'Change-this-1!' > db.password)
+./target/release/esuyo-server --data-dir ./db --password-file ./db.password
+```
+
+## esuyo-server
+
+### Listening and login
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data-dir <path>` | required | data folder, created if missing, or `:memory:` |
+| `--listen <addr>` | `127.0.0.1:5432` | address for clients |
+| `--user <name>` | `esuyo` | name of the administrator account |
+| `--password-file <path>` | `$ESUYO_PASSWORD` | file holding its password |
+| `--auth <mode>` | `scram` | `scram`, `md5`, `cleartext` or `trust`; `trust` only on a loopback address |
+
+A password is required unless you use `--auth trust`.
+
+### Connections and timeouts
+
+A value of `0` turns a timeout off.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-connections <n>` | `100` | concurrent connections |
+| `--idle-timeout-secs <n>` | `0` | close connections idle this long |
+| `--frame-read-timeout-secs <n>` | `30` | time allowed to receive a started message |
+| `--statement-timeout-ms <n>` | `0` | stop statements running longer (`57014`) |
+| `--idle-in-transaction-timeout-ms <n>` | `0` | end sessions idle inside a transaction (`25P03`) |
+| `--idle-session-timeout-ms <n>` | `0` | end sessions idle outside a transaction (`57P05`) |
+| `--max-message-bytes <n>` | `16777216` | largest query message |
+
+A session can change the last three timeouts with `SET`.
+
+### Memory
+
+See [Memory limits](/tsdb/docs/run/memory-limits/).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--query-memory-limit-bytes <n>` | 1/8 of memory, at most 4 GiB | limit per statement; `0` is off |
+| `--total-memory-limit-bytes <n>` | 1/4 of memory, at most 4 GiB | limit across all statements; `0` is off |
+| `--result-memory-limit-bytes <n>` | `0` (off) | refuse a result that is larger than this, after building it |
+
+### Loading and exporting files
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--copy-dir <dir>` | off | allow `COPY ... FROM` and `TO` files inside this folder (Linux) |
+| `--copy-file-max-bytes <n>` | `1073741824` | largest file for one such `COPY` |
+| `--copy-chunk-rows <n>` | `100000` | rows handled at a time by `COPY FROM STDIN` |
+
+The copy folder must be separate from the data folder.
+
+### Durability and the write-ahead log
+
+See [Durability](/tsdb/docs/run/durability/).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--wal-sync <always\|batch\|none>` | `batch` | when the log is flushed to disk |
+| `--wal-dir <path>` | `<data-dir>/wal` | log folder |
+| `--wal-segment-bytes <n>` | `67108864` | size of one log file |
+| `--wal-retain-bytes <n>` | `0` (no cap) | cap on closed log files |
+| `--wal-retain-segments <n>` | `0` (no minimum) | log files always kept |
+| `--archive-wal <dir>` | off | copy log files to a folder, for point-in-time restore |
+
+### Replication
+
+See [Replication](/tsdb/docs/run/replication/).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--role <leader\|replica\|standalone>` | `standalone` | this node's role, remembered in the data folder |
+| `--repl-listen <addr\|off>` | `127.0.0.1:5433` for leader and replica | address for replicas |
+| `--follow <addr>` | | follow the leader at this replication address |
+| `--cluster-secret-file <path>` | | shared secret between nodes; required for replication |
+| `--repl-insecure-loopback` | off | run replication without a secret, loopback only |
+| `--node-id <id>` | generated | node name |
+| `--ack-mode <local\|replicas=N>` | `local` | how many replicas must confirm a write |
+| `--ack-timeout-ms <n>` | `5000` | how long to wait for them |
+
+### Automatic failover
+
+These turn on Raft mode. See
+[Automatic failover](/tsdb/docs/run/automatic-failover/).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--raft-id <n>` | | this node's number; turns Raft mode on |
+| `--raft-peer <id>=<pg>@<raft>` | | a cluster member, repeated; the `<pg>@` part is optional |
+| `--raft-listen <addr>` | this node's peer address | address for cluster traffic |
+| `--raft-election-timeout-ms <min>-<max>` | `500-1000` | time without a leader before an election |
+| `--raft-heartbeat-ms <n>` | `150` | leader heartbeat interval |
+| `--raft-read-mode <readindex\|lease\|none>` | `readindex` | how the leader checks a read is current |
+| `--raft-write-timeout-ms <n>` | `0` (derived) | wait for a write to be confirmed |
+| `--raft-proxy-peer <id>=<addr>` | | dial a peer through another address, for testing |
+
+In Raft mode, leave out `--role`, `--follow` and `--ack-mode`.
+
+### Storage tiers
+
+See [Storage tiers](/tsdb/docs/run/storage-tiers/).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--tier <name>=<path>` | | an extra storage folder, repeated, absolute path |
+| `--tier-move-rate-bytes-per-sec <n>` | `0` (unlimited) | copy speed limit for moves |
+| `--tier-policy-scan-secs <n>` | `30` | how often the tier policy runs |
+
+### Monitoring
+
+See [Health and metrics](/tsdb/docs/run/health-and-metrics/).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--metrics-listen <addr\|off>` | `off` | HTTP `/health`, `/ready` and `/metrics` |
+| `--metrics-allow-non-loopback` | off | allow a non-loopback metrics address |
+| `--log-queries` | off | write every query to standard error |
+
+## Admin commands
+
+`esuyo-server admin <command>`. Add `--help` after a command for details.
+
+These talk to a running server over its replication address. They take
+`--addr host:port`, `--cluster-secret-file <path>` and `--node-id <id>`.
+Commands that change the cluster need the secret.
+
+| Command | Meaning |
+|---|---|
+| `status` | role, term, progress and lag |
+| `promote` | make this node the leader (manual replication) |
+| `demote [leader-addr]` | make it a replica (manual replication) |
+| `compact` | compact old log files |
+| `snapshot` | take a snapshot (Raft) |
+| `add-node <id>=<addr>`, `remove-node <id>` | change the members (Raft) |
+
+These work on folders. See
+[Backup and restore](/tsdb/docs/run/backup-and-restore/).
+
+| Command | Meaning |
+|---|---|
+| `backup <data-dir> <dest>` | copy a stopped server's data |
+| `backup --online <dest>` | back up a running server; takes `--addr`, `--user`, `--password-file`, `--incremental-from`, `--rate-limit-mb-s`, `--prefer-follower` |
+| `restore <backup> <data-dir> [--until <seq> --wal-dir <dir>]` | restore into an empty folder |
+| `verify <backup> [--deep]` | check a backup |
+| `verify-data <data-dir>` | check a stopped server's files |
+| `cluster <data-dir> --table <name> [--column <col>]` | rewrite a stopped server's table into clustered layout |
+
+## esuyo-gateway
+
+See [Gateway](/tsdb/docs/run/gateway/).
+
+```sh
+./target/release/esuyo-gateway --listen 127.0.0.1:6432 \
+    --node 127.0.0.1:5432@127.0.0.1:5433 --node 127.0.0.1:5434@127.0.0.1:5435 \
+    --password-file ./db.password --backend-password-file ./db.password \
+    --cluster-secret-file ./cluster.secret
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--listen <addr>` | `127.0.0.1:5432` | address for clients |
+| `--node <pg@repl>` | required, repeated | a server's client and replication addresses |
+| `--user <name>` | `esuyo` | accepted client user name |
+| `--password-file <path>` | `$ESUYO_PASSWORD` | client password |
+| `--auth <mode>` | `scram` | client login method; `trust` only on loopback |
+| `--backend-user <name>` | `esuyo` | user for connections to the servers |
+| `--backend-password-file <path>` | `$ESUYO_BACKEND_PASSWORD` | its password |
+| `--backend-auth <mode>` | `scram` | login method the servers expect |
+| `--cluster-secret-file <path>` | | secret for reading node status |
+| `--max-lag-records <n>` | `1000` | skip replicas further behind than this |
+| `--max-lag-ms <n>` | `0` (off) | skip replicas more than this far behind in time |
+| `--poll-interval-ms <n>` | `250` | how often node status is read |
+| `--wait-for-seq-timeout-ms <n>` | `2000` | wait for read-your-writes |
+| `--max-connections <n>` | `100` | concurrent client connections |
+| `--idle-timeout-secs <n>` | `0` | close idle client connections |
+| `--frame-read-timeout-secs <n>` | `30` | time allowed to receive a started message |
+| `--max-frame-bytes <n>` | `67108864` | largest message in either direction |
+| `--log-routing` | off | log where each query goes |
+| `--metrics-listen <addr\|off>` | `off` | HTTP health and metrics |
+| `--metrics-allow-non-loopback` | off | allow a non-loopback metrics address |
+
+## Environment variables
+
+A flag, where one exists, overrides its variable.
+
+| Variable | Used by | Meaning |
+|---|---|---|
+| `ESUYO_PASSWORD` | both | password when there is no `--password-file` |
+| `ESUYO_BACKEND_PASSWORD` | gateway | password for the servers |
+| `ESUYO_QUERY_MEMORY_LIMIT_BYTES` | server | as `--query-memory-limit-bytes` |
+| `ESUYO_TOTAL_MEMORY_LIMIT_BYTES` | server | as `--total-memory-limit-bytes` |
+| `ESUYO_FRAME_READ_TIMEOUT_SECS` | both | as `--frame-read-timeout-secs` |
+| `ESUYO_FRAME_MEMORY_BUDGET_BYTES` | both | memory for messages being received; default 256 MiB, `0` is off |
+| `ESUYO_TIER_POLICY_SCAN_SECS` | server | as `--tier-policy-scan-secs` |
+| `ESUYO_VACUUM_MIN_RATIO` | server | share of deleted rows that starts an automatic vacuum; default `1.0`, which is off |
+| `ESUYO_VACUUM_MIN_BYTES` | server | smallest space worth an automatic vacuum; default 10 MiB |
+| `ESUYO_VACUUM_SWEEP_SECS` | server | automatic vacuum interval; default `60` |
+| `ESUYO_AUTH_THROTTLE` | server | `off` disables the slowdown after failed logins |
+| `ESUYO_BACKUP_THREADS` | server | threads used for backups |
+| `ESUYO_MAX_RECURSIVE_ITERATIONS` | server | limit for `WITH RECURSIVE`; default `100000` |
+| `ESUYO_DELETE_RETURNING_MAX_ROWS` | server | limit for `DELETE ... RETURNING`; default `1000000` |
+| `ESUYO_UPDATE_RETURNING_MAX_ROWS` | server | limit for `UPDATE ... RETURNING`; default `1000000` |
+
+Keep the server on a loopback or private network, or put a TLS proxy in front of
+it.

@@ -1,0 +1,132 @@
+---
+title: Configuration
+description: Run esuyo tsdb as a service, choose addresses and authentication, and set connection limits.
+---
+
+The server is configured with command-line flags. There is no configuration
+file. `esuyo-server --help` lists every flag, and the
+[command line reference](/tsdb/docs/reference/command-line/) describes them.
+
+## Start the server
+
+```sh
+(umask 077; printf '%s\n' 'Change-this-1!' > db.password)
+esuyo-server --data-dir ./db --listen 127.0.0.1:5432 --password-file ./db.password
+```
+
+The password comes from `--password-file`, or from the `ESUYO_PASSWORD`
+environment variable. The default user name is `esuyo` (change it with
+`--user`). Use at least 12 characters with a letter, a digit and a symbol.
+
+Everything is stored under `--data-dir`. Only one server can use a folder at a
+time.
+
+## Run it as a systemd service
+
+The source tree has an example unit in `packaging/esuyo-server.service`. Install
+the binary, create a user and a password file, then add the unit:
+
+```sh
+sudo install -m 755 target/release/esuyo-server /usr/local/bin/
+sudo useradd --system --home-dir /var/lib/esuyo --shell /usr/sbin/nologin esuyo
+sudo install -d -o esuyo -g esuyo -m 750 /var/lib/esuyo /etc/esuyo
+printf '%s\n' 'Change-this-1!' | sudo install -o esuyo -g esuyo -m 600 /dev/stdin /etc/esuyo/server-password
+sudo install -m 644 packaging/esuyo-server.service /etc/systemd/system/
+```
+
+The important lines of the unit are:
+
+```ini
+[Service]
+User=esuyo
+Group=esuyo
+ExecStart=/usr/local/bin/esuyo-server --data-dir /var/lib/esuyo/db --listen 127.0.0.1:5432 --password-file /etc/esuyo/server-password
+Restart=on-failure
+RestartSec=2
+UMask=0027
+ProtectSystem=strict
+ReadWritePaths=/var/lib/esuyo
+```
+
+Set `--data-dir` to a folder one level below `/var/lib/esuyo`, as above. A
+[three-node cluster](/tsdb/docs/run/automatic-failover/) also writes a file next
+to the data folder.
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now esuyo-server
+journalctl -u esuyo-server
+```
+
+A good start ends with a line like this:
+
+```text
+2026-12-29T15:11:13.180Z esuyo-server 0.1.0 listening on 127.0.0.1:5432 (user esuyo, auth scram, data /var/lib/esuyo/db)
+```
+
+## Listen address and network security
+
+The default, `127.0.0.1:5432`, only accepts clients on the same machine. To
+accept other machines, listen on a private address such as
+`--listen 10.0.0.5:5432` and limit who can reach the port with your firewall.
+
+To connect across a network, use a VPN or an SSH tunnel, for example
+`ssh -L 5432:127.0.0.1:5432 you@dbhost`, and `sslmode=disable` in the client. Login
+uses SCRAM.
+
+| Port | Flag | Default | Who should reach it |
+|---|---|---|---|
+| SQL | `--listen` | `127.0.0.1:5432` | Your applications |
+| Replication and admin | `--repl-listen` | `127.0.0.1:5433` on a leader or replica | Other database nodes, the gateway and administrators |
+| Cluster | `--raft-listen` | this node's `--raft-peer` address | Other cluster nodes, the gateway and administrators |
+| Health and metrics | `--metrics-listen` | off | Your monitoring, on a private network |
+
+## Authentication
+
+| `--auth` | Meaning |
+|---|---|
+| `scram` | Default. SCRAM-SHA-256 password check. Use this |
+| `md5` | For old clients only |
+| `cleartext` | The password crosses the network unprotected |
+| `trust` | No password. Refused unless the server listens on a loopback address |
+
+With `trust`, anyone who can log in to the machine can connect as any database
+user, including the administrator. Add more users with
+[roles](/tsdb/docs/run/users-and-privileges/).
+
+## Connection limits and timeouts
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--max-connections` | 100 | Open client connections |
+| `--statement-timeout-ms` | 0 (off) | Cancel statements that run too long |
+| `--idle-in-transaction-timeout-ms` | 0 (off) | Roll back and close a session left inside a transaction |
+| `--idle-session-timeout-ms` | 0 (off) | Close an idle session |
+| `--max-message-bytes` | 16777216 | Largest query message |
+
+A session can change its own statement timeout:
+
+```sql
+SET statement_timeout = '30s';
+SHOW statement_timeout;
+```
+
+```text title="Result"
+ statement_timeout
+-------------------
+ 30s
+(1 row)
+```
+
+## Loading files on the server
+
+`COPY` can read and write files on the server only when you name a folder with
+`--copy-dir`. It must be outside the data folder. See
+[Copy](/tsdb/docs/write/copy/).
+
+## Related
+
+[Memory limits](/tsdb/docs/run/memory-limits/),
+[Durability](/tsdb/docs/run/durability/),
+[Backup and restore](/tsdb/docs/run/backup-and-restore/),
+[Health and metrics](/tsdb/docs/run/health-and-metrics/).

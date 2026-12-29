@@ -472,7 +472,7 @@ async fn isolated_follower_heal_converges_no_data_loss() {
         "isolated follower term={isolated_term} leader term={leader_term_iso} (baseline leader term={leader_term0})"
     );
     // Documented 0.9.26 behaviour: term inflation while isolated.
-    // (If a future openraft adds pre-vote this flips and docs/RAFT.md
+    // (If a future openraft adds pre-vote this flips and <https://esuyo.com/tsdb/docs/run/automatic-failover/>
     // must be updated together with this assertion.)
     assert!(
         isolated_term > leader_term_iso,

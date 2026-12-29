@@ -15,12 +15,14 @@ tests are server-free. One line per entry in this directory:
 - `check_clients.py` — Runs the full real-client check set (psql, psycopg, pgjdbc) directly and through the gateway. Run: `python3 scripts/check_clients.py [--direct|--gateway]`.
 - `check_compress_sql.py` — Wire-level check of `COMPRESS TABLE` SQL in standalone and manual-replication modes. Run: `python3 scripts/check_compress_sql.py --mode <standalone|manual>`.
 - `check_copy_out_bytes.py` — Real-client check of `COPY TO STDOUT` framing bytes and command tags (text/CSV/binary, zero and non-zero rows). Run: `python3 scripts/check_copy_out_bytes.py <port>`.
-- `check_doc_examples.py` — Runs every SQL example from `README.md` and `docs/*.md` against a live server and fails on unannounced errors. Run: `python3 scripts/check_doc_examples.py --host 127.0.0.1 --port <port>`.
+- `check_doc_examples.py` — Runs every SQL example from `README.md` against a live server and fails on unannounced errors. Run: `python3 scripts/check_doc_examples.py --host 127.0.0.1 --port <port>`.
 - `check_doc_examples_test.py` — Unit tests for `check_doc_examples.py` (no server). Run: `python3 scripts/check_doc_examples_test.py`.
 - `check_grafana.py` — Checks the dashboard datasource query shapes (expanded time macros). Run: `python3 scripts/check_grafana.py [port]`.
 - `check_pipeline.py` — psycopg3 pipeline-mode, transaction and aborted-state recovery check. Run: `python3 scripts/check_pipeline.py [port]`.
 - `check_psql.sh` — psql end-to-end check: runs the psql fixture files under `tests/fixtures/psql16/` against a running server. Run: `bash scripts/check_psql.sh` (see header for env).
 - `check_psycopg.py` — Real-client psycopg3 check (DDL, typed parameters, RETURNING, savepoints) against a running server. Run: `ESUYO_PASSWORD=... python3 scripts/check_psycopg.py [dsn]`.
+- `check_site_examples.py` — Runs every SQL example of the documentation site (`docs/src/content/docs/docs/**/*.mdx`) against a live server and checks the shown Result blocks. Run: `python3 scripts/check_site_examples.py --host 127.0.0.1 --port <port>` (`--list` needs no server).
+- `check_site_examples_test.py` — Unit tests for `check_site_examples.py` (no server). Run: `python3 scripts/check_site_examples_test.py`.
 - `combo_chaos.py` — Combined chaos + soak driver exercising the cluster, failover and soak surfaces in one run. Run: `python3 scripts/combo_chaos.py ...` (see header).
 - `crash_features.py` — Deterministic crash-consistency models (pure functions) used by `crash_torture.py`; unit-tested by `test_crash_features.py`. Imported, not run directly.
 - `crash_torture.py` — Crash-consistency torture harness over real server processes (standalone / manual replication / Raft). Run: `python3 scripts/crash_torture.py --mode standalone --seed 7 --cycles 6`.
@@ -35,13 +37,14 @@ tests are server-free. One line per entry in this directory:
 - `fuzz_wire.py` — Re-runnable hostile-input fuzz driver for the PostgreSQL-wire port (loopback only). Run: `ESUYO_BIN=<server> python3 scripts/fuzz_wire.py ...` (see header).
 - `gateway_bench.py` — Gateway benchmarks with real processes (direct-to-leader vs through-gateway throughput). Run: `python3 scripts/gateway_bench.py ...` (see header).
 - `gateway_failover_load.py` — Sustained psycopg load through the gateway during cluster failover. Run: `python3 scripts/gateway_failover_load.py --mode raft --duration 60 --clients 4`.
+- `gen_showcase.py` — Produces the real query results drawn on the product page (`docs/src/data/showcase.json`) from a running server. Run: see its header.
 - `gen_tz_vectors.py` — Generates expected IANA transition vectors from `zoneinfo` (output consumed by the tz tests). Run: `python3 scripts/gen_tz_vectors.py > tests/tz_transitions.txt`.
 - `gen_tzdata.py` — Generates `src/sql/tzdata.bin` (IANA transition tables) from the system zoneinfo database. Run: `python3 scripts/gen_tzdata.py`.
 - `generate_pg_catalog.py` — Generates `src/sql/pg_catalog_schema.rs` from the catalog headers under `tests/fixtures/pg16_src/catalog/`. Run: `python3 scripts/generate_pg_catalog.py`.
 - `ingest_throughput_bench.py` — Bulk-ingest throughput benchmark (COPY text/CSV/binary and multi-row INSERT) against a loopback server. Run: `python3 scripts/ingest_throughput_bench.py ...` (see header).
 - `insert_path_bench.py` — Row-by-row ingest benchmark comparing five client shapes. Run: `python3 scripts/insert_path_bench.py ...` (see header).
 - `keyed_insert_bench.py` — Keyed vs unkeyed single-row INSERT/upsert cost as tables grow. Run: `python3 scripts/keyed_insert_bench.py ...` (see header).
-- `load_csv.py` — Loads a CSV (optionally `.gz`) into a running server with psycopg3 only, no silent value changes. Run: `python3 scripts/load_csv.py trades.csv --dsn ...` (see `docs/LOADING-CSV.md`).
+- `load_csv.py` — Loads a CSV (optionally `.gz`) into a running server with psycopg3 only, no silent value changes. Run: `python3 scripts/load_csv.py trades.csv --dsn ...` (see <https://esuyo.com/tsdb/docs/write/copy/>).
 - `perf_hunt.py` — Analytics query hunt over a large trades/quotes dataset; records cold/warm timings as JSONL. Run: `python3 scripts/perf_hunt.py --port <port> --repeat 5`.
 - `perf_hunt_report.py` — Renders a before/after markdown table from two `perf_hunt.py` JSONL files. Run: `python3 scripts/perf_hunt_report.py before.jsonl after.jsonl > table.md`.
 - `ph_gates.sh` — Build/check gate wrapper for the perf-hunt tree on the bench host. Run: `bash scripts/ph_gates.sh`.
