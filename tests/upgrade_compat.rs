@@ -482,10 +482,13 @@ fn replication_protocol_covers_layout_record_kinds() {
     // v10 (disk format v10, issue #405) fences WAL frame v3, which
     // carries the proposing leader id in every frame. v11 (disk
     // format v11, issue #404 F1+#456) fences the changed kind-21
-    // VacuumPartition payload: a v10 peer would misdecode it.
+    // VacuumPartition payload: a v10 peer would misdecode it. v12
+    // (disk format stays v11, issue #485 round 2) fences the
+    // trailing optional `deleted_min_pos` on kind 21: a v11 peer
+    // cannot decode the appended field (exact-consumption refusal).
     assert_eq!(
         esuyo_tsdb::repl::net::PROTO_VERSION,
-        11,
+        12,
         "bump PROTO_VERSION whenever a new WAL kind/tag is added or the wire transport changes incompatibly"
     );
 }

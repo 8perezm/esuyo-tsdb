@@ -946,7 +946,7 @@ impl Drop for PipelineTicketGuard {
 }
 
 /// Records scanned per batched WAL read in [`overlay_commit_after_seq`].
-const OVERLAY_SCAN_CHUNK: u64 = 512;
+pub(super) const OVERLAY_SCAN_CHUNK: u64 = 512;
 
 /// True when `kind` is a commit (Batch-unwrapped) of one of `txids`
 /// on `table`.
@@ -2002,7 +2002,16 @@ fn update_patches_in_live_body(
 /// `.updated` pointer still names this txid (a surviving pointer
 /// means the overlay was never baked), a later WAL record
 /// explains the successor publish for this txid, and every
-/// patched value is provably already in the live body.
+/// patched value is provably already in the live body. On a
+/// degenerate 0/0 layout there is one more condition (#485): no
+/// later WAL vacuum for this partition removed a tombstone at
+/// or below a patched position (`deleted_min_pos` vs the
+/// patches' maximum position), because that shifts physical
+/// positions and the 0/0 descriptor cannot bind a recorded
+/// position to the same row — the content check would then
+/// accept value coincidence at a different survivor. A vacuum
+/// whose lowest tombstone sits strictly above every patched
+/// position moves none of them and does not fence.
 pub(super) fn update_commit_superseded_by_publish(
     engine: &crate::Engine,
     handle: &TableHandle,
@@ -2036,7 +2045,29 @@ pub(super) fn update_commit_superseded_by_publish(
     let Some(wal) = state.wal() else {
         return false;
     };
-    if !wal_update_superseded(
+    // #485: on a degenerate 0/0 layout the rows/parted equality
+    // above is vacuous (0 == 0), so a later tombstone-removing
+    // vacuum could have shifted recorded positions; the fused
+    // scan proves explainer and position binding in one tail
+    // pass. Non-degenerate layouts keep the explainer-only scan.
+    if part.layout.body_rows == 0 && part.layout.parted_crc == 0 {
+        let max_patch_pos = part
+            .patches
+            .iter()
+            .flat_map(|p| p.positions.iter().map(|&pos| u64::from(pos)))
+            .max();
+        if !super::update_proof::wal_update_superseded_unshifted(
+            wal.as_ref(),
+            table,
+            part.date,
+            &part.layout,
+            live,
+            max_patch_pos,
+            record_seq,
+        ) {
+            return false;
+        }
+    } else if !wal_update_superseded(
         wal.as_ref(),
         table,
         part.date,
@@ -3092,6 +3123,7 @@ mod apply_barrier_target_tests {
                     updated_crc32c: 0,
                     post_body_rows: 0,
                     post_parted_crc: 0,
+                    deleted_min_pos: None,
                 },
                 vec![("t".to_string(), d)],
             ),

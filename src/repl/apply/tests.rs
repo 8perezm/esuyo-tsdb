@@ -461,6 +461,7 @@ fn heal_manifest_cut_restores_certified_deleted_pointer_468() {
                 updated_crc32c: 0,
                 post_body_rows: 0,
                 post_parted_crc: 0,
+                deleted_min_pos: None,
             },
             1,
         )
@@ -620,6 +621,7 @@ fn startup_heal_truncates_rows_beyond_log_proven_end() {
                     updated_crc32c: 0,
                     post_body_rows: 0,
                     post_parted_crc: 0,
+                    deleted_min_pos: None,
                 },
                 1,
             )
@@ -979,6 +981,7 @@ fn startup_heal_manifest_cut_poisoned_fold_partition_397() {
             updated_crc32c: 0,
             post_body_rows: 0,
             post_parted_crc: 0,
+            deleted_min_pos: None,
         },
         1,
     )
@@ -1485,6 +1488,7 @@ fn fold_proven_rows_absolute_ends_poison_and_reestablish() {
             updated_crc32c: 0,
             post_body_rows: 4,
             post_parted_crc: 0x1234,
+            deleted_min_pos: Some(0),
         },
         4,
         FLOOR,
