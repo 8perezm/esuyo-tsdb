@@ -449,6 +449,16 @@ where
         if let Some(v) = state.params.get("lock_timeout").cloned() {
             engine.session_guc_set(state.seq_session_id, "lock_timeout", &v, false);
         }
+        // #547: seed the bound listen port (recorded at server start
+        // from the bound listener address) into both stores, so
+        // SHOW, current_setting() and pg_settings report the one
+        // bound value. SET/RESET of `port` refuse (55P02), and
+        // RESET ALL falls back to the same recorded value.
+        if let Some(p) = crate::sql::pg_funcs::listen_port() {
+            let v = p.to_string();
+            engine.session_guc_set(state.seq_session_id, "port", &v, false);
+            state.params.insert("port".to_string(), v);
+        }
         // #513 (merged with #354 above; round 2: the ONE resolution
         // function): ALTER ROLE ... SET of the esuyo limits seeds
         // at login through `resolve_role_limits` — under any
@@ -677,12 +687,14 @@ where
 /// verbatim. Accepted: every PG 18.7 user/superuser-settable GUC
 /// (`PG_USER_SETTABLE_NAMES`), the special-GUC/long-form names main
 /// accepted (`names` from SET NAMES, `role`, `session_authorization`,
-/// `authorization` from SET SESSION AUTHORIZATION), the names this
-/// server reports via SHOW (internal/postmaster context in PG), and
-/// exactly the three settable `esuyo_*` knobs — other `esuyo_*` names
+/// `authorization` from SET SESSION AUTHORIZATION), and exactly
+/// the three settable `esuyo_*` knobs — other `esuyo_*` names
 /// (read-only status values, startup-only knobs like
 /// `esuyo_repl_insecure_loopback`) are rejected like any unknown
-/// name. Names arrive lower-cased from `parse_set`.
+/// name. Start-only names this server reports via SHOW (PG
+/// internal/postmaster context, e.g. `port`) are NOT accepted
+/// here; `validate_set_names` refuses them with 55P02 (#550).
+/// Names arrive lower-cased from `parse_set`.
 pub(super) fn accepted_set_name(name: &str) -> bool {
     if name.contains('.') {
         return true;
@@ -696,15 +708,8 @@ pub(super) fn accepted_set_name(name: &str) -> bool {
             | "esuyo_query_memory_limit"
             | "esuyo_result_memory_limit"
             | "esuyo_timestamp_precision"
-            | "in_hot_standby"
-            | "integer_datetimes"
-            | "max_index_keys"
             | "names"
-            | "port"
             | "role"
-            | "server_encoding"
-            | "server_version"
-            | "server_version_num"
             | "session_authorization"
     )
 }
@@ -716,13 +721,11 @@ pub(super) fn accepted_set_name(name: &str) -> bool {
 /// not (e.g. `SET esuyo_repl_insecure_loopback = on`).
 pub(super) fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, _) in pairs {
-        if name == "is_superuser" {
-            // Read-only GUC (PostgreSQL 55P02), maintained by the
-            // server from the session role identity.
-            return Err(err_info(
-                "55P02",
-                "parameter \"is_superuser\" cannot be changed".to_string(),
-            ));
+        if let Some(msg) = crate::sql::session_guc::immutable_setting_message(name) {
+            // Start-only GUC (PostgreSQL 55P02): postmaster names
+            // cannot be changed without restarting the server,
+            // internal ones cannot be changed at all (#550).
+            return Err(err_info("55P02", msg));
         }
         if !accepted_set_name(name) {
             return Err(err_info(

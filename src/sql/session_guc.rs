@@ -488,6 +488,138 @@ pub(crate) fn enter_operator_ceiling_if_absent(limit: u64) -> OperatorCeilingGua
     }
 }
 
+/// Start-only GUCs esuyo reports: PostgreSQL `postmaster`-context
+/// names (changeable only at server start) and `internal`-context
+/// names (never changeable), plus the read-only `is_superuser`.
+/// Every SET-family entry path (wire `SET`/`SET LOCAL`/`RESET`,
+/// `set_config`, embedded `SET`/`RESET`, startup-packet pairs)
+/// refuses these through [`immutable_setting_message`] — the one
+/// classification — with PostgreSQL's `55P02`
+/// `cant_change_runtime_param` (PG 16 `guc_tables.c` contexts;
+/// oracle-measured on PG 18.7: postmaster names append
+/// `without restarting the server`, internal names do not).
+pub(crate) const POSTMASTER_GUCS: &[&str] = &["port"];
+
+pub(crate) const INTERNAL_GUCS: &[&str] = &[
+    "in_hot_standby",
+    "integer_datetimes",
+    "is_superuser",
+    "max_index_keys",
+    "server_encoding",
+    "server_version",
+    "server_version_num",
+];
+
+/// Skip SQL whitespace and comments (`--` to end of line and
+/// nested `/* ... */` block comments) at the head of `s`,
+/// returning the remainder. Comments are whitespace in
+/// PostgreSQL, including between the tokens of a SET-family
+/// statement (#582); an unterminated block or line comment
+/// consumes the rest. The fast path (no comment at the head)
+/// is a trim plus two prefix checks.
+pub(crate) fn skip_ws_and_comments(s: &str) -> &str {
+    let mut t = s;
+    loop {
+        let trimmed = t.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(pos) => t = &rest[(pos + 1).min(rest.len())..],
+                None => return "",
+            }
+        } else if trimmed.starts_with("/*") {
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0usize;
+            let mut i = 0usize;
+            let mut end = None;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            match end {
+                Some(pos) => t = &trimmed[pos..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// The PostgreSQL refusal message for assigning (or single-name
+/// `RESET` of) a start-only GUC, or `None` when `name` can be set.
+/// `name` is matched after case folding only — never trimmed:
+/// a padded lookalike (`" port"`) is a different, unknown
+/// parameter name in PostgreSQL and must not match here (#584).
+/// Callers tokenize names exactly (see [`guc_name_token`]) and
+/// fold case before calling.
+pub(crate) fn immutable_setting_message(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if POSTMASTER_GUCS.contains(&lower.as_str()) {
+        Some(format!(
+            "parameter \"{lower}\" cannot be changed without restarting the server"
+        ))
+    } else if INTERNAL_GUCS.contains(&lower.as_str()) {
+        Some(format!("parameter \"{lower}\" cannot be changed"))
+    } else {
+        None
+    }
+}
+
+/// Tokenize a GUC name at the head of `s`: a double-quoted SQL
+/// identifier (contents returned with `""` unescaped to `"`, and
+/// the remainder after the closing quote) or an unquoted run of
+/// identifier characters (alphanumerics, `_`, `.` for custom
+/// classes). This is the one name tokenizer for SET-family paths
+/// whose input is SQL text (#559): without it a quoted name
+/// tokenizes as empty, so `SET "port" = '9'` classified as a
+/// zero-pair SET acked as a no-op and `RESET "port"` degraded to
+/// RESET ALL. Callers fold the returned name to lowercase, as
+/// PostgreSQL folds GUC names however they were written.
+pub(crate) fn guc_name_token(s: &str) -> (String, &str) {
+    // Comments before the name are whitespace (#582); comments
+    // inside a quoted identifier are contents, handled verbatim
+    // by the quoted branch below.
+    let t = skip_ws_and_comments(s);
+    if let Some(quoted) = t.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '"' {
+                if quoted[i + 1..].starts_with('"') {
+                    out.push('"');
+                    let _ = chars.next();
+                } else {
+                    return (out, &quoted[(i + 1).min(quoted.len())..]);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        (out, "")
+    } else {
+        let mut end = 0usize;
+        for (i, ch) in t.char_indices() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+                end = i + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (t[..end].to_string(), &t[end..])
+    }
+}
+
 /// The integer-millisecond timeout GUCs (round 2, F1): every entry
 /// path (wire `SET`/`SET LOCAL`, `set_config`, `ALTER ROLE ... SET`,
 /// startup packet) validates and canonicalises these values exactly
