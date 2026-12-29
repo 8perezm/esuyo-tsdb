@@ -1583,9 +1583,20 @@ impl<'a> ExprPlanner<'a> {
                         "date_trunc requires a timestamp argument, got {}",
                         arg_tys[1]
                     ));
+                } else if arg_tys[1] == SqlType::Text && arg_tys.len() == 2 {
+                    // PostgreSQL: date_trunc(unknown, unknown) is not
+                    // unique (timestamp vs timestamptz overloads).
+                    return Err(Error::UndefinedFunction(
+                        "function date_trunc(unknown, unknown) is not unique".into(),
+                    ));
                 } else if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
                     return type_error("date_trunc zone must be text");
-                } else if arg_tys[1] == SqlType::TimestampTz {
+                } else if arg_tys[1] == SqlType::TimestampTz
+                    || arg_tys[1] == SqlType::Text
+                {
+                    // The 3-argument form exists only for timestamptz
+                    // in PostgreSQL, so an untyped literal resolves
+                    // there (offset applied).
                     SqlType::TimestampTz
                 } else {
                     SqlType::Timestamp
@@ -1599,9 +1610,11 @@ impl<'a> ExprPlanner<'a> {
                 match arg_tys[1] {
                     SqlType::TimestampTz => SqlType::Timestamp,
                     SqlType::Time => SqlType::Time,
-                    SqlType::Timestamp | SqlType::Date | SqlType::Text | SqlType::Null => {
-                        SqlType::TimestampTz
-                    }
+                    SqlType::Timestamp | SqlType::Date => SqlType::TimestampTz,
+                    // Untyped literal: PostgreSQL resolves it as
+                    // timestamptz (preferred), yielding a plain
+                    // timestamp result with the offset applied (#627).
+                    SqlType::Text | SqlType::Null => SqlType::Timestamp,
                     other => {
                         return type_error(format!(
                             "timezone requires a timestamp argument, got {other}"
@@ -2274,10 +2287,15 @@ impl<'a> ExprPlanner<'a> {
                 if !is_timestampish(arg_tys[1]) || !is_timestampish(arg_tys[2]) {
                     return type_error("date_bin source and origin must be timestamps");
                 }
-                if arg_tys[1] == SqlType::TimestampTz {
+                // PostgreSQL overload resolution for untyped literals:
+                // timestamptz is preferred, unless a typed plain
+                // `timestamp` argument selects that overload (#629).
+                if arg_tys[1] == SqlType::TimestampTz || arg_tys[2] == SqlType::TimestampTz {
                     SqlType::TimestampTz
-                } else {
+                } else if arg_tys[1] == SqlType::Timestamp || arg_tys[2] == SqlType::Timestamp {
                     SqlType::Timestamp
+                } else {
+                    SqlType::TimestampTz
                 }
             }
             "xbar" | "bar" => {
@@ -2299,6 +2317,13 @@ impl<'a> ExprPlanner<'a> {
             }
             "to_char" => {
                 arity((2, 2))?;
+                if arg_tys[0] == SqlType::Text {
+                    // PostgreSQL: to_char(unknown, unknown) is not
+                    // unique across its many overloads (#630).
+                    return Err(Error::UndefinedFunction(
+                        "function to_char(unknown, unknown) is not unique".into(),
+                    ));
+                }
                 // PG has to_char overloads for timestamp, interval and
                 // numeric/integer/real/double inputs.
                 let ok_first = is_timestampish(arg_tys[0])

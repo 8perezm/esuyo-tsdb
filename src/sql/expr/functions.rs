@@ -637,7 +637,14 @@ pub fn apply_function_scalar(
             if let ScalarRef::Interval(iv) = ts {
                 return Ok(Value::Interval(tz::date_trunc_interval(&unit_text, iv)?));
             }
-            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
+            // 3-argument form with an untyped literal resolves to
+            // timestamptz in PostgreSQL: the offset converts.
+            let ns = match ts {
+                ScalarRef::Text(t) if ty == SqlType::TimestampTz => {
+                    parse_timestamptz_ns(t, tz::current_zone())?
+                }
+                _ => scalar_to_timestamp(ts)?.unwrap_or(0),
+            };
             if ty == SqlType::TimestampTz {
                 let zone = match args.get(2).copied() {
                     Some(z) if !z.is_null() => {
@@ -677,11 +684,24 @@ pub fn apply_function_scalar(
                 };
                 return Ok(Value::Interval(tz::justify_interval(diff)));
             }
-            let a_ns = scalar_to_timestamp(a)?.unwrap_or(0);
-            let b_ns = scalar_to_timestamp(b)?.unwrap_or(0);
             let a_ty = arg_tys.first().copied().unwrap_or(SqlType::Null);
             let b_ty = arg_tys.get(1).copied().unwrap_or(SqlType::Null);
-            if a_ty == SqlType::TimestampTz || b_ty == SqlType::TimestampTz {
+            // PostgreSQL resolves two untyped literals to
+            // age(timestamptz, timestamptz) (preferred type); a typed
+            // plain timestamp on either side selects the plain
+            // overload (#628).
+            let tstz_mode = a_ty == SqlType::TimestampTz
+                || b_ty == SqlType::TimestampTz
+                || (a_ty == SqlType::Text && b_ty == SqlType::Text);
+            let parse_age_arg = |s: ScalarRef<'_>| -> Result<i64> {
+                match s {
+                    ScalarRef::Text(t) if tstz_mode => parse_timestamptz_ns(t, tz::current_zone()),
+                    _ => scalar_to_timestamp(s).map(|v| v.unwrap_or(0)),
+                }
+            };
+            let a_ns = parse_age_arg(a)?;
+            let b_ns = parse_age_arg(b)?;
+            if tstz_mode {
                 // TIMESTAMPTZ age is computed on session-zone wall
                 // readings, as in PostgreSQL.
                 let zone = tz::current_zone();
@@ -703,7 +723,15 @@ pub fn apply_function_scalar(
             // runs per row; `parse_zone` itself caches by name.
             let zone_name = scalar_text_cow(zone_arg, dict).unwrap_or_default();
             let zone = tz::parse_zone_explicit(&zone_name)?;
-            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
+            // A Text input reaching the plain-timestamp result was
+            // resolved as timestamptz by the planner (untyped
+            // literal): its offset converts to the instant (#627).
+            let ns = match ts {
+                ScalarRef::Text(t) if ty == SqlType::Timestamp => {
+                    parse_timestamptz_ns(t, tz::current_zone())?
+                }
+                _ => scalar_to_timestamp(ts)?.unwrap_or(0),
+            };
             Ok(match ty {
                 // plain timestamp -> timestamptz: read wall in zone.
                 SqlType::TimestampTz => Value::TimestampTz(zone.wall_to_utc(ns)),

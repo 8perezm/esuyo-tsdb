@@ -2144,8 +2144,24 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
-                let ts = ts_arg(arg(args, 1))? as i128;
-                let origin = ts_arg(arg(args, 2))? as i128;
+                // PostgreSQL overload resolution mirrors the planner:
+                // timestamptz preferred, unless a typed plain
+                // `timestamp` argument selects that overload (#629).
+                let ty1 = arg_tys.get(1).copied().unwrap_or(SqlType::Null);
+                let ty2 = arg_tys.get(2).copied().unwrap_or(SqlType::Null);
+                let tstz_mode = ty1 == SqlType::TimestampTz
+                    || ty2 == SqlType::TimestampTz
+                    || (ty1 != SqlType::Timestamp && ty2 != SqlType::Timestamp);
+                let parse_bin_arg = |s: ScalarRef<'_>| -> Result<i64> {
+                    match s {
+                        ScalarRef::Text(t) if tstz_mode => {
+                            super::value::parse_timestamptz_ns(t, super::tz::current_zone())
+                        }
+                        _ => ts_arg(s),
+                    }
+                };
+                let ts = parse_bin_arg(arg(args, 1))? as i128;
+                let origin = parse_bin_arg(arg(args, 2))? as i128;
                 checked_timestamp(origin + (ts - origin).div_euclid(stride) * stride, name)?
             }
         }

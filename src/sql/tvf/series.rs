@@ -152,14 +152,27 @@ pub(super) fn gen_series(
     if args.len() != 3 {
         return Ok(None);
     }
-    let is_tz =
-        matches!(args[0], ConstVal::TimestampTz(_)) || matches!(args[1], ConstVal::TimestampTz(_));
+    // PostgreSQL resolves two untyped bounds to the timestamptz
+    // overload (preferred type); a typed plain timestamp/date bound
+    // selects the timestamp overload, so its text partner's offset
+    // is ignored there (#603 class).
+    let is_tz = matches!(args[0], ConstVal::TimestampTz(_))
+        || matches!(args[1], ConstVal::TimestampTz(_))
+        || (matches!(args[0], ConstVal::Text(_)) && matches!(args[1], ConstVal::Text(_)));
     let ts_args_ok = matches!(
         args[0],
-        ConstVal::Timestamp(_) | ConstVal::TimestampTz(_) | ConstVal::Date(_) | ConstVal::Null
+        ConstVal::Timestamp(_)
+            | ConstVal::TimestampTz(_)
+            | ConstVal::Date(_)
+            | ConstVal::Text(_)
+            | ConstVal::Null
     ) && matches!(
         args[1],
-        ConstVal::Timestamp(_) | ConstVal::TimestampTz(_) | ConstVal::Date(_) | ConstVal::Null
+        ConstVal::Timestamp(_)
+            | ConstVal::TimestampTz(_)
+            | ConstVal::Date(_)
+            | ConstVal::Text(_)
+            | ConstVal::Null
     ) && matches!(args[2], ConstVal::Interval(_) | ConstVal::Null);
     if !ts_args_ok {
         return Ok(None);
@@ -183,16 +196,31 @@ pub(super) fn gen_series(
         )));
     }
     let zone = super::super::tz::current_zone();
-    let bound_ns = |a: &ConstVal| -> i64 {
-        let ns = a.as_ts_ns().expect("checked");
-        if is_tz && !matches!(a, ConstVal::TimestampTz(_)) {
-            zone.wall_to_utc(ns)
-        } else {
-            ns
+    // Untyped text bounds parse under the resolved overload; an
+    // unparseable bound declines the expansion (Ok(None) below via
+    // the `bound` Option), leaving the planner to report it.
+    let bound = |a: &ConstVal| -> Option<i64> {
+        match a {
+            ConstVal::Text(t) => {
+                if is_tz {
+                    parse_timestamptz_ns(t, zone.clone()).ok()
+                } else {
+                    parse_timestamp_ns(t).ok()
+                }
+            }
+            _ => {
+                let ns = a.as_ts_ns()?;
+                Some(if is_tz && !matches!(a, ConstVal::TimestampTz(_)) {
+                    zone.wall_to_utc(ns)
+                } else {
+                    ns
+                })
+            }
         }
     };
-    let lo = bound_ns(&args[0]);
-    let hi = bound_ns(&args[1]);
+    let (Some(lo), Some(hi)) = (bound(&args[0]), bound(&args[1])) else {
+        return Ok(None);
+    };
     let ConstVal::Interval(step) = &args[2] else {
         return Ok(None);
     };

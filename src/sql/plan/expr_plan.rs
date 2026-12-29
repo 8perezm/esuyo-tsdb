@@ -295,7 +295,10 @@ impl<'a> ExprPlanner<'a> {
                     SqlType::TimestampTz => SqlType::Timestamp,
                     SqlType::Time => SqlType::Time,
                     SqlType::Timestamp | SqlType::Date => SqlType::TimestampTz,
-                    SqlType::Text | SqlType::Null => SqlType::TimestampTz,
+                    // An untyped literal resolves as timestamptz in
+                    // PostgreSQL (preferred type), so the result is a
+                    // plain timestamp and the offset converts (#627).
+                    SqlType::Text | SqlType::Null => SqlType::Timestamp,
                     other => {
                         return type_error(format!(
                             "AT TIME ZONE requires a timestamp argument, got {other}"
