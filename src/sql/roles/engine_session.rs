@@ -1714,6 +1714,61 @@ impl crate::Engine {
         self.require_table_priv(&ident, table, bit, columns)
     }
 
+    /// Server-side COPY file gate (#595, PostgreSQL parity): besides
+    /// the table privilege, `COPY FROM '<path>'` / `COPY TO '<path>'`
+    /// require the session's *current* role to be a superuser —
+    /// table access alone must not reach the server filesystem (read
+    /// every file the server OS user can read, overwrite files in
+    /// `--copy-dir`). The `COPY FROM STDIN` / `TO STDOUT` forms never
+    /// call this; they stay governed by table privileges only.
+    ///
+    /// PostgreSQL also accepts membership in the predefined roles
+    /// `pg_read_server_files` / `pg_write_server_files`; this catalog
+    /// has no predefined roles (only user-created ones), so a
+    /// user-created role of that name grants nothing here — superuser
+    /// only. Checked against the live identity of the executing
+    /// session (current role after any `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION`, gateway FLOOR included), at
+    /// execution time, for both wire protocols.
+    ///
+    /// Unlike [`Self::require_superuser`] this does not consult
+    /// `enforcement_active`: a *registered* wire session whose
+    /// current user is not a superuser is refused even when the
+    /// catalog is still empty (e.g. `--auth trust` login under a
+    /// non-bootstrap name). The bootstrap user is a superuser by
+    /// construction, and unregistered embedded callers (who own the
+    /// process) keep bootstrap semantics.
+    pub fn check_server_copy_file_privilege(&self, sid: u64, from: bool) -> Result<()> {
+        self.check_server_path_privilege(
+            sid,
+            if from {
+                "copy from a server file"
+            } else {
+                "copy to a server file"
+            },
+        )
+    }
+
+    /// Shared authority rule for every operation that reads or writes
+    /// a server-side path (#620 class): the executing session's
+    /// current role must be a superuser, judged on the node that
+    /// executes it from the real client's identity — the live
+    /// session identity after any `SET ROLE` /
+    /// `SET SESSION AUTHORIZATION` (gateway FLOOR included), never
+    /// the connection's startup login name (a gateway backend
+    /// connection logs in as the bootstrap superuser for every
+    /// client). `what` completes the message `must be superuser to
+    /// {what}`. Same registered-session strictness as the COPY file
+    /// gate above; unregistered embedded callers keep bootstrap
+    /// semantics (they own the process).
+    pub fn check_server_path_privilege(&self, sid: u64, what: &str) -> Result<()> {
+        let ident = self.identity_for_session(sid);
+        if !ident.registered || ident.superuser {
+            return Ok(());
+        }
+        Err(permission_denied(format!("must be superuser to {what}")))
+    }
+
     /// Sequence privilege gate for `nextval`/`currval`/`setval` on a
     /// standalone sequence (PostgreSQL: USAGE allows nextval/currval,
     /// SELECT allows currval, UPDATE allows nextval/setval; the

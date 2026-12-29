@@ -132,6 +132,17 @@ where
     use std::io::Read;
 
     let path = spec.file_path.clone().unwrap_or_default();
+    // #595: a server file is not table data — only a superuser session
+    // (current role, after any SET ROLE) may reach it, checked before
+    // the copy dir is enabled-checked, opened, or even stat'ed. This
+    // single funnel serves the simple protocol, the extended
+    // protocol and prepared statements (all execute through here).
+    {
+        let sid = lock_session(session).seq_session_id;
+        if let Err(e) = inner.engine.check_server_copy_file_privilege(sid, true) {
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    }
     let dir = match &inner.copy_dir {
         Some(d) => d,
         None => return file_error_response(copy_file::CopyDir::disabled_error()),
@@ -339,6 +350,16 @@ where
     use std::io::Write;
 
     let path = spec.file_path.clone().unwrap_or_default();
+    // #595: superuser-only, as for COPY FROM file — checked before the
+    // copy dir is touched at all (no temp file, no target stat), for
+    // the plain-table and COPY (query) forms alike, in both wire
+    // protocols and for prepared statements (execution-time check).
+    {
+        let sid = lock_session(session).seq_session_id;
+        if let Err(e) = inner.engine.check_server_copy_file_privilege(sid, false) {
+            return Response::Error(Box::new(map_engine_error(&e)));
+        }
+    }
     let dir = match &inner.copy_dir {
         Some(d) => d,
         None => return file_error_response(copy_file::CopyDir::disabled_error()),

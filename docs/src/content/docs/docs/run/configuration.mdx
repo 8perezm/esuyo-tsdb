@@ -92,7 +92,9 @@ uses SCRAM.
 
 With `trust`, anyone who can log in to the machine can connect as any database
 user, including the administrator. Add more users with
-[roles](/docs/run/users-and-privileges/).
+[roles](/docs/run/users-and-privileges/). In every authentication mode the
+connection still has to name a user: a startup message with no user name, or
+an empty one, is refused and is never treated as the administrator.
 
 ## Connection limits and timeouts
 
@@ -121,8 +123,11 @@ SHOW statement_timeout;
 ## Loading files on the server
 
 `COPY` can read and write files on the server only when you name a folder with
-`--copy-dir`. It must be outside the data folder. See
-[Copy](/docs/write/copy/).
+`--copy-dir`, outside the data folder, and only from a session whose current
+role is a superuser. Table privileges alone govern `COPY ... FROM STDIN`,
+`COPY ... TO STDOUT` and `\copy` from your own machine. See
+[Copy](/docs/write/copy/) and
+[Users and privileges](/docs/run/users-and-privileges/).
 
 ## Related
 
