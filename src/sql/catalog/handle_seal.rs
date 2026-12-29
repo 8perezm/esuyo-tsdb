@@ -13,19 +13,24 @@ impl TableHandle {
 
     /// Hold (or release) the `append`-triggered auto-seal of `date`
     /// on disk tables (in-memory tables never auto-seal: no-op).
-    /// See `Table::set_auto_seal_hold`.
+    /// See `DiskTable::set_auto_seal_hold`.
     pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
         if let TableKind::Disk(disk) = &self.kind {
-            disk.lock().set_auto_seal_hold(date, held);
+            // #553: never `disk.lock()` here — see
+            // `DiskTable::set_auto_seal_hold`.
+            disk.set_auto_seal_hold(date, held);
         }
     }
 
     /// Whether `date` is auto-seal-held (in-place COPY tail open).
-    /// See `Table::auto_seal_hold`.
+    /// See `DiskTable::auto_seal_hold`. Lock-free w.r.t. the table
+    /// mutex (#553): the bg-vacuum publish calls this under the
+    /// writers lock, where taking the table mutex deadlocks
+    /// against appends (table -> writers).
     pub(crate) fn auto_seal_hold(&self, date: Date) -> bool {
         match &self.kind {
             TableKind::Mem(_) => false,
-            TableKind::Disk(disk) => disk.lock().auto_seal_hold(date),
+            TableKind::Disk(disk) => disk.auto_seal_hold(date),
         }
     }
 
@@ -36,7 +41,7 @@ impl TableHandle {
     /// `Table`, so it composes with `auto_seal_holds`. Disk only.
     pub(crate) fn set_delete_hold(&self, date: Date, held: bool) {
         if let TableKind::Disk(disk) = &self.kind {
-            disk.lock().set_delete_hold(date, held);
+            disk.set_delete_hold(date, held);
         }
     }
 

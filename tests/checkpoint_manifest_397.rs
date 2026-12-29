@@ -848,11 +848,13 @@ fn publish_must_wait_for_barrier(
 /// #483/#484: a publish that bakes DELETE / TxDmlCommit /
 /// overlapping UPDATEs, or a plain seal that permutes rows, must
 /// not become durable before the certification of the records it
-/// bakes. Frontier evidence per case: the persisted floors
-/// captured just before the publish statement still sit below the
-/// baked records (no persist advanced them — the barrier
-/// checkpoint at the publish record is the first one that can),
-/// so a flip landing inside the checkpoint window leaves exactly
+/// bakes. Frontier evidence per case: the persisted *synced*
+/// floor captured just before the publish statement still sits
+/// below the baked records (no certification advanced it — the
+/// barrier checkpoint at the publish record is the first one
+/// that can; the persisted *applied* mirror may already cover
+/// them via a lagging unrelated certify persist, #552), so a
+/// flip landing inside the checkpoint window leaves exactly
 /// the refused-boot mixture. Round 4 root ordering: the publish
 /// worker certifies itself (whole-tree sync + floor persist,
 /// capped below its own pending record) BEFORE its build/flip on
@@ -975,10 +977,15 @@ fn baked_publish_waits_for_barrier_certification_483() {
             "case 2 must log a TxDmlCommit record (WAL kinds checked)"
         );
         let floors = persisted_floors(&state);
+        // Evidence floor is the persisted *synced* floor, not applied
+        // (#552): a lagging auto-seal `certify_before_publish` (cand=2)
+        // legitimately persists applied=7/synced=2 in this window, while
+        // synced is the certification the barrier advances and cannot
+        // reach the tx seq before the publish worker certifies it.
         assert!(
-            floors.0 <= pre_tx_seq,
-            "frontier evidence: persisted applied {} at/below pre-tx seq {} at publish time",
-            floors.0,
+            floors.1 <= pre_tx_seq,
+            "frontier evidence: persisted synced {} at/below pre-tx seq {} at publish time",
+            floors.1,
             pre_tx_seq
         );
         publish_must_wait_for_barrier(
@@ -1059,10 +1066,11 @@ fn baked_publish_waits_for_barrier_certification_483() {
             .execute("UPDATE t SET px = 222.0, qty = 7 WHERE rid = 250")
             .expect("update 2 overlapping");
         let floors = persisted_floors(&state);
+        // Synced floor, not applied (#552, same reason as case 2).
         assert!(
-            floors.0 <= pre_update_seq,
-            "frontier evidence: persisted applied {} at/below pre-update seq {} at publish time",
-            floors.0,
+            floors.1 <= pre_update_seq,
+            "frontier evidence: persisted synced {} at/below pre-update seq {} at publish time",
+            floors.1,
             pre_update_seq
         );
         publish_must_wait_for_barrier(

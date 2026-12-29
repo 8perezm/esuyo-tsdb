@@ -250,41 +250,13 @@ impl Table {
         self.seal_column_for(&self.partition_path(date).ok()?)
     }
 
-    /// Hold (or release) the `append`-triggered auto-seal of `date`
-    /// (see the `auto_seal_holds` field). Idempotent: holding an
-    /// already-held date or releasing an unheld one is a no-op.
-    pub(crate) fn set_auto_seal_hold(&self, date: Date, held: bool) {
-        let mut holds = crate::lock(&self.auto_seal_holds);
-        if held {
-            holds.insert(date);
-        } else {
-            holds.remove(&date);
-        }
-    }
-
-    /// Whether `date` is currently auto-seal-held (an in-place COPY
-    /// tail is open on it). Vacuum publish consults the same hold:
-    /// flipping the generation would scramble the invisible tail's
-    /// recorded coordinates exactly like a seal permutation would.
-    pub(crate) fn auto_seal_hold(&self, date: Date) -> bool {
-        crate::lock(&self.auto_seal_holds).contains(&date)
-    }
-
-    /// Hold (or release) the `append`-triggered auto-seal of
-    /// `date` for one in-flight standalone DELETE scan (see the
-    /// `delete_holds` field). Refcounted: balanced set/release
-    /// pairs per scan; releasing past zero is a no-op.
-    pub(crate) fn set_delete_hold(&self, date: Date, held: bool) {
-        let mut holds = crate::lock(&self.delete_holds);
-        if held {
-            *holds.entry(date).or_insert(0) += 1;
-        } else if let Some(count) = holds.get_mut(&date) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                holds.remove(&date);
-            }
-        }
-    }
+    // NOTE (#553): the auto-seal/delete hold accessors that used to
+    // live here moved to `DiskTable` (which shares these same
+    // `Arc<Mutex<..>>` sets via `auto_seal_holds_state` /
+    // `delete_holds_state`): going through `Mutex<Table>` for a hold
+    // check deadlocked vacuum publish against appends. The fields
+    // themselves stay here; `Table::auto_seal_targets` reads them
+    // directly.
 
     /// Table name (its directory inside each date partition).
     pub fn name(&self) -> &str {
