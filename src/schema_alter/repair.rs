@@ -298,49 +298,162 @@ pub(crate) fn repair_partitions_fs(
             continue;
         }
         let existing_rows = rows_in_storage(&storage, &parsed.columns)?;
-        let mut filled_any = false;
-        for cdef in catalog_schema {
-            let file = storage.join(crate::types::column_file_name(&cdef.name));
-            if file.exists() {
-                continue;
+        // #575: plan every fill BEFORE writing anything. Filling a
+        // sealed generation splices freshly computed entries into
+        // its existing `.checksums`; every present, non-filled file
+        // must first verify against its recorded entry, or the
+        // splice would certify damage (a flipped sealed byte would
+        // re-certify clean and serve wrong rows forever — the #570
+        // restamp-with-empty-reuse this replaces did exactly that).
+        let sidecar_path = storage.join(crate::partition::CHECKSUMS_FILE);
+        let sidecar_present = sidecar_path.is_file();
+        // (file stem, is_var_blob, catalog index for the default row)
+        let mut planned: Vec<(crate::types::FileStem, bool, usize)> = Vec::new();
+        for (idx, cdef) in catalog_schema.iter().enumerate() {
+            let stem = crate::types::column_file_name(&cdef.name);
+            let offsets_missing = !storage.join(&stem).exists();
+            if offsets_missing {
+                planned.push((stem.clone(), false, idx));
             }
-            // Missing column file (absent from the partition
-            // schema, or missing beside nonempty siblings): fill
-            // from the catalog default via temp+rename. In an
-            // empty partition this creates an empty file, which
-            // reads identically and keeps later appends uniform.
-            let row = default_row_bytes(cdef, &cdef.default, interner)?;
-            let tmp = storage.join(format!(
-                ".repair-{}.tmp",
-                crate::types::column_file_name(&cdef.name)
-            ));
-            {
-                let mut f = File::create(&tmp)?;
-                write_repeated(&mut f, &row, existing_rows)?;
-                f.sync_all()?;
+            if cdef.is_var_blob_storage() {
+                let blob =
+                    crate::types::FileStem::from_encoded(&crate::types::var_blob_file_name(&stem));
+                // Fill an empty blob only beside freshly filled
+                // offsets (or in an empty partition); offsets that
+                // are already present point into blob bytes no fill
+                // can invent — the recorded-len check below refuses.
+                if !storage.join(&blob).exists() && (offsets_missing || existing_rows == 0) {
+                    planned.push((blob, true, idx));
+                }
             }
-            fs::rename(&tmp, &file)?;
-            sync_dir_best_effort(&storage);
-            filled_any = true;
         }
         let schema_lags = parsed.columns != catalog_schema || parsed.version != version;
-        if filled_any || schema_lags {
-            write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
+        if planned.is_empty() {
+            if schema_lags {
+                write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
+            }
+            continue;
         }
-        // #570: a filled file's bytes (schema defaults) differ from
-        // what a sealed generation's `.checksums` certifies, so the
-        // stale sidecar would flag the repaired generation forever.
-        // Restamp in place when a sidecar exists (sealed generations);
-        // an absent sidecar stays absent (open generations certify at
-        // seal/flip time as before).
-        if filled_any && storage.join(crate::partition::CHECKSUMS_FILE).is_file() {
-            crate::partition::stamp_generation_checksums(
-                &storage,
-                catalog_schema,
-                &std::collections::HashMap::new(),
-                &std::collections::HashMap::new(),
-            )?;
+        // Verify-before-write: parse the sealed sidecar (corrupt =
+        // refuse) and prefix-verify every present, non-filled file
+        // against its recorded entry. Any Mismatch / Shorter /
+        // MissingFile / unverified-nonempty survivor refuses the
+        // whole fill, naming the file — nothing is written.
+        let old_entries: std::collections::HashMap<crate::types::FileStem, (u64, u32)> =
+            if sidecar_present {
+                let bytes = fs::read(&sidecar_path)?;
+                let parsed_entries =
+                    crate::partition::parse_checksums(&bytes).map_err(|detail| {
+                        Error::CorruptColumnFile(format!(
+                            "{}: checksum sidecar corrupt: {detail} — refusing to repair over an unverifiable sidecar (#575)",
+                            sidecar_path.display()
+                        ))
+                    })?;
+                let report =
+                    crate::partition::verify_partition_checksums_report(&storage, catalog_schema)?;
+                for (file, status) in &report.columns {
+                    if planned.iter().any(|(s, _, _)| s == file) {
+                        continue;
+                    }
+                    use crate::partition::ColumnChecksumStatus as S;
+                    match status {
+                        S::Ok | S::OkPrefix { .. } => {}
+                        S::Unverified => {
+                            let len = fs::metadata(storage.join(file))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            if len > 0 {
+                                return Err(Error::CorruptColumnFile(format!(
+                                    "{}: file {:?} is present ({len} bytes) but has no sidecar entry — refusing to repair-fill beside unverified bytes (#575)",
+                                    part_root.display(),
+                                    file.as_str()
+                                )));
+                            }
+                        }
+                        other => {
+                            return Err(Error::CorruptColumnFile(format!(
+                                "{}: file {:?} failed verification ({}) — refusing to repair-fill and restamp over damaged bytes (#575)",
+                                part_root.display(),
+                                file.as_str(),
+                                other.label()
+                            )));
+                        }
+                    }
+                }
+                parsed_entries
+                    .into_iter()
+                    .map(|(n, l, c)| (n, (l, c)))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+        // Stage fills to tmps and compute their (len, crc). Missing
+        // files fill from the catalog default repeated
+        // `existing_rows` times (an empty partition gets an empty
+        // file, which reads identically); blob fills are empty.
+        let mut staged: Vec<(crate::types::FileStem, PathBuf, u64, u32)> = Vec::new();
+        for (stem, is_blob, idx) in &planned {
+            let tmp = storage.join(format!(".repair-{}.tmp", stem.as_str()));
+            let len = {
+                let mut f = File::create(&tmp)?;
+                if !*is_blob {
+                    let cdef = &catalog_schema[*idx];
+                    let row = default_row_bytes(cdef, &cdef.default, interner)?;
+                    write_repeated(&mut f, &row, existing_rows)?;
+                }
+                f.sync_all()?;
+                f.metadata()?.len()
+            };
+            let crc = crate::partition::crc32c_full_and_prefix(&tmp, len, None)?.1;
+            staged.push((stem.clone(), tmp, len, crc));
+        }
+        // Splice the sidecar BEFORE the renames (temp+fsync+rename):
+        // a crash in this window re-runs the repair idempotently —
+        // fills still missing and re-planned, survivors still verify
+        // against the spliced entries. Old entries carry over
+        // verbatim; only filled files get computed entries.
+        if sidecar_present {
+            use std::io::Write as _;
+            let mut content = String::from(crate::partition::CHECKSUMS_HEADER);
+            content.push('\n');
+            for cf in crate::types::column_files(catalog_schema) {
+                let entry = staged
+                    .iter()
+                    .find(|(s, _, _, _)| s == &cf.file)
+                    .map(|(_, _, l, c)| (*l, *c))
+                    .or_else(|| old_entries.get(&cf.file).copied());
+                if let Some((len, crc)) = entry {
+                    content.push_str(&format!("{} {} {crc:08x}\n", cf.file.as_str(), len));
+                }
+            }
+            let trailer = crate::partition::crc32c_fast(content.as_bytes());
+            content.push_str(&format!("#end {trailer:08x}\n"));
+            let staging = crate::partition::checksums_staging_path(&storage);
+            {
+                let mut f = File::create(&staging)?;
+                f.write_all(content.as_bytes())?;
+                f.sync_all()?;
+            }
+            fs::rename(&staging, &sidecar_path)?;
             sync_dir_best_effort(&storage);
+        }
+        for (stem, tmp, _, _) in &staged {
+            fs::rename(tmp, storage.join(stem))?;
+        }
+        sync_dir_best_effort(&storage);
+        // Retire the strict `.manifest`: it pins the pre-fill
+        // len/crc of the filled files (and the old row count), so
+        // keeping it would refuse boot over the refilled bytes.
+        // The spliced `.checksums` remains the certification.
+        for dir in [&part_root, &storage] {
+            let manifest = dir.join(crate::manifest::PARTITION_MANIFEST_FILE);
+            if manifest.is_file() {
+                let _ = fs::remove_file(&manifest);
+            }
+        }
+        sync_dir_best_effort(&storage);
+        if schema_lags {
+            write_schema_file_with_header(&schema_path, catalog_schema, table_id, version)?;
         }
     }
     Ok(())

@@ -188,9 +188,13 @@ pub fn verify_data_dir(root: &Path) -> Result<Vec<(PathBuf, PartitionChecksumRep
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(table) = name.strip_suffix(".cluster") {
-                if !cluster_checked.iter().any(|t| t == table) {
-                    root_issues.extend(cluster_file_issues(root, table, None));
+            if let Some(stem) = name.strip_suffix(".cluster") {
+                // On-disk descriptor stems are encoded; decode once
+                // to the logical table name the checker (and the
+                // already-checked list) speaks (#577-adjacent).
+                let table = crate::types::decode_file_stem(stem);
+                if !cluster_checked.iter().any(|t| t == &table) {
+                    root_issues.extend(cluster_file_issues(root, &table, None));
                 }
             }
         }

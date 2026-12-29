@@ -695,16 +695,19 @@ fn verify_manifest_columns(
     schema: &[ColumnDef],
     path: &Path,
 ) -> Result<()> {
-    let mut expected: Vec<(String, ManifestColumnKind)> = Vec::new();
+    // Expected lines are the schema's on-disk file names (#576):
+    // manifest `col=` names are file stems for every kind.
+    let mut expected: Vec<(crate::types::ColumnFile, ManifestColumnKind)> = Vec::new();
     for def in schema {
-        if def.is_var_blob_storage() {
-            expected.push((def.name.clone(), ManifestColumnKind::VarOffset));
-            expected.push((
-                var_blob_file_name(&crate::types::column_file_name(&def.name)),
-                ManifestColumnKind::VarBlob,
-            ));
-        } else {
-            expected.push((def.name.clone(), ManifestColumnKind::Fixed));
+        for cf in crate::types::column_files(std::slice::from_ref(def)) {
+            let kind = if cf.blob {
+                ManifestColumnKind::VarBlob
+            } else if def.is_var_blob_storage() {
+                ManifestColumnKind::VarOffset
+            } else {
+                ManifestColumnKind::Fixed
+            };
+            expected.push((cf, kind));
         }
     }
     if manifest.columns.len() != expected.len() {
@@ -716,13 +719,13 @@ fn verify_manifest_columns(
             path.display()
         )));
     }
-    for (col, (want_name, want_kind)) in manifest.columns.iter().zip(expected.iter()) {
-        if &col.name != want_name || col.kind != *want_kind {
+    for (col, (want_file, want_kind)) in manifest.columns.iter().zip(expected.iter()) {
+        if col.name != want_file.file || col.kind != *want_kind {
             return Err(refuse(format!(
                 "manifest column {:?}/{:?} != schema {:?}/{:?} at {}",
                 col.name,
                 col.kind,
-                want_name,
+                want_file.file,
                 want_kind,
                 path.display()
             )));
@@ -731,7 +734,7 @@ fn verify_manifest_columns(
             ManifestColumnKind::Fixed => {
                 let def = schema
                     .iter()
-                    .find(|d| !d.is_var_blob_storage() && d.name == col.name)
+                    .find(|d| d.name == want_file.logical)
                     .expect("matched above");
                 let width = def.require_fixed_width().map_err(|_| {
                     refuse(format!(
@@ -771,7 +774,9 @@ pub(crate) fn verify_boot_cut_prefix(
     debug_assert!(cut.strict);
     let manifest = &cut.manifest;
     for col in &manifest.columns {
-        let file_path = storage.join(crate::types::column_file_name(&col.name));
+        // `col.name` is already the on-disk file name (#576): join it
+        // directly — re-escaping double-escapes VarBlob names.
+        let file_path = storage.join(&col.name);
         let meta = match std::fs::metadata(&file_path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && col.len == 0 && col.crc == 0 => {
@@ -801,7 +806,9 @@ pub(crate) fn verify_boot_cut_prefix(
     }
     // Var-blob recorded lengths must match the offsets-implied prefix.
     for def in schema.iter().filter(|d| d.is_var_blob_storage()) {
-        let blob_name = var_blob_file_name(&crate::types::column_file_name(&def.name));
+        let blob_name = crate::types::FileStem::from_encoded(&var_blob_file_name(
+            &crate::types::column_file_name(&def.name),
+        ));
         let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
             continue;
         };

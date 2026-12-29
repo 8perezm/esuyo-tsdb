@@ -2,17 +2,12 @@ use super::*;
 
 /// Column data files covered by the sidecar, in schema order:
 /// each column's main file plus its `~var` blob when variable-numeric.
-pub(super) fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<String> {
-    let mut out = Vec::with_capacity(schema.len());
-    for def in schema {
-        out.push(crate::types::column_file_name(&def.name).into_string());
-        if def.is_var_blob_storage() {
-            out.push(crate::types::var_blob_file_name(
-                &crate::types::column_file_name(&def.name),
-            ));
-        }
-    }
-    out
+/// The single enumeration lives in `types::column_files`.
+pub(super) fn column_sidecar_files(schema: &[ColumnDef]) -> Vec<crate::types::FileStem> {
+    crate::types::column_files(schema)
+        .into_iter()
+        .map(|cf| cf.file)
+        .collect()
 }
 
 /// Partition root for a storage dir (parent when `storage` is a
@@ -500,13 +495,13 @@ fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<St
     // `.checksums` entries, parsed once: `None` when the sidecar is
     // absent or unparseable (its own corruption verdict rides on
     // the checksum report; here it simply certifies nothing).
-    let entries: Option<HashMap<String, (u64, u32)>> = match fs::read(storage.join(CHECKSUMS_FILE))
-    {
-        Ok(bytes) => parse_checksums(&bytes)
-            .ok()
-            .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect()),
-        Err(_) => None,
-    };
+    let entries: Option<HashMap<crate::types::FileStem, (u64, u32)>> =
+        match fs::read(storage.join(CHECKSUMS_FILE)) {
+            Ok(bytes) => parse_checksums(&bytes)
+                .ok()
+                .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect()),
+            Err(_) => None,
+        };
     for def in schema.iter().filter(|d| d.is_text_var_column()) {
         let stem = crate::types::column_file_name(&def.name);
         let names = [
@@ -537,7 +532,12 @@ fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<St
         }
         for name in &names {
             let path = storage.join(name);
-            let certified = match (&entries, entries.as_ref().and_then(|e| e.get(name))) {
+            let certified = match (
+                &entries,
+                entries
+                    .as_ref()
+                    .and_then(|e| e.get(&crate::types::FileStem::from_encoded(name))),
+            ) {
                 (Some(_), Some(&(recorded_len, recorded_crc))) => {
                     let len_ok = fs::metadata(&path).is_ok_and(|m| m.len() == recorded_len);
                     len_ok && crc32c_of_prefix(&path, recorded_len).is_ok_and(|c| c == recorded_crc)

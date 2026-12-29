@@ -137,56 +137,39 @@ fn attrs_ok(part_root: &Path) -> bool {
 
 /// Live column files of a raw generation, in schema order (mirrors
 /// `capture`): variable-blob columns contribute offset+blob pairs.
-/// Each entry carries both names the certifiers key on: the manifest
-/// name (logical for Fixed/VarOffset, the encoded blob name for
-/// VarBlob) and the encoded sidecar file stem (`.checksums` entries
-/// are encoded file names, #573) — keeping them in distinct typed
-/// slots makes a logical-vs-encoded mix-up a compile error.
+/// Manifest `col=` names and `.checksums` entries are both on-disk
+/// file names now (#573/#576), so one typed `FileStem` per entry
+/// keys both certifiers.
 #[cfg(unix)]
 fn live_column_files(
     storage: &Path,
     schema: &[crate::types::ColumnDef],
-) -> Vec<(String, crate::types::FileStem, PathBuf)> {
-    let mut out = Vec::new();
-    for def in schema {
-        let stem = crate::types::column_file_name(&def.name);
-        if def.is_var_blob_storage() {
-            out.push((def.name.clone(), stem.clone(), storage.join(&stem)));
-            let blob = crate::types::var_blob_file_name(&stem);
-            out.push((
-                blob.clone(),
-                crate::types::FileStem::from_encoded(&blob),
-                storage.join(&blob),
-            ));
-        } else {
-            out.push((def.name.clone(), stem.clone(), storage.join(&stem)));
-        }
-    }
-    out
+) -> Vec<(crate::types::FileStem, PathBuf)> {
+    crate::types::column_files(schema)
+        .into_iter()
+        .map(|cf| (cf.file.clone(), storage.join(&cf.file)))
+        .collect()
 }
 
 #[cfg(unix)]
 fn manifest_columns_match(
     manifest: &crate::manifest::PartitionManifest,
-    live: &[(String, crate::types::FileStem, PathBuf)],
+    live: &[(crate::types::FileStem, PathBuf)],
 ) -> bool {
     if manifest.columns.len() != live.len() {
         return false;
     }
-    live.iter().all(|(name, _stem, path)| {
+    live.iter().all(|(file, path)| {
         manifest
             .columns
             .iter()
-            .find(|c| &c.name == name)
+            .find(|c| &c.name == file)
             .is_some_and(|c| std::fs::metadata(path).is_ok_and(|m| m.len() == c.len))
     })
 }
 
 #[cfg(unix)]
-fn sidecar_columns_match(
-    storage: &Path,
-    live: &[(String, crate::types::FileStem, PathBuf)],
-) -> bool {
+fn sidecar_columns_match(storage: &Path, live: &[(crate::types::FileStem, PathBuf)]) -> bool {
     let Ok(bytes) = std::fs::read(storage.join(crate::partition::CHECKSUMS_FILE)) else {
         return false;
     };
@@ -196,10 +179,10 @@ fn sidecar_columns_match(
     if entries.len() != live.len() {
         return false;
     }
-    live.iter().all(|(_name, stem, path)| {
+    live.iter().all(|(file, path)| {
         entries
             .iter()
-            .find(|(n, _, _)| n == stem.as_str())
+            .find(|(n, _, _)| n == file)
             .is_some_and(|(_, len, _)| std::fs::metadata(path).is_ok_and(|m| m.len() == *len))
     })
 }

@@ -26,7 +26,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io::Write;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -97,12 +96,14 @@ pub const VAR_BLOB_SUFFIX: &str = "~var";
 pub const MAX_FILE_STEM_LEN: usize = 255;
 
 /// An encoded on-disk file stem for a SQL identifier (column, index,
-/// or table descriptor stem): the *only* representation allowed to
-/// be joined onto a directory path or suffixed into a derived file
-/// name. Raw logical names cannot be used where a `FileStem` is
-/// required, so a raw-name path construction fails to compile
-/// instead of silently addressing the wrong file (issues
-/// #565/#566/#569–#574).
+/// or table descriptor stem), and the on-disk *file name* type used
+/// by the manifest and `.checksums` records: typed APIs (path
+/// building, sidecar/manifest lookups keyed by `FileStem`) reject a
+/// raw logical `String` at compile time, so a logical-vs-encoded
+/// mix-up cannot silently address the wrong file (issues
+/// #565/#566/#569–#577). There is deliberately no `Deref<str>` and
+/// no `PartialEq<str/String>`: crossing to text requires the
+/// explicit `as_str()`/`into_string()`/`Display` seams.
 ///
 /// Encoding ([`FileStem::from_identifier`]): `.`→`%2E`, `%`→`%25`,
 /// `/`→`%2F`, `\`→`%5C`. Validated names allow only
@@ -143,14 +144,25 @@ impl FileStem {
     /// Wrap a file name read back from disk or a manifest, which is
     /// already an encoded stem (or an encoded derived name such as a
     /// `~var` blob). The caller asserts prior encoding; this is the
-    /// only unchecked constructor.
-    pub fn from_encoded(name: &str) -> Self {
+    /// only unchecked constructor, crate-private so external callers
+    /// cannot forge a stem from a logical name.
+    pub(crate) fn from_encoded(name: &str) -> Self {
         FileStem(name.to_string())
     }
 
     /// The encoded stem text.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Byte length of the encoded stem text.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the encoded stem text is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     /// Consume into the encoded stem text.
@@ -174,13 +186,6 @@ impl FileStem {
     /// The `~var` blob file name for this stem.
     pub fn var_blob_name(&self) -> String {
         self.with_suffix(VAR_BLOB_SUFFIX)
-    }
-}
-
-impl Deref for FileStem {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
     }
 }
 
@@ -214,36 +219,6 @@ impl From<&FileStem> for String {
     }
 }
 
-impl PartialEq<str> for FileStem {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl PartialEq<&str> for FileStem {
-    fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<String> for FileStem {
-    fn eq(&self, other: &String) -> bool {
-        &self.0 == other
-    }
-}
-
-impl PartialEq<FileStem> for str {
-    fn eq(&self, other: &FileStem) -> bool {
-        self == other.0.as_str()
-    }
-}
-
-impl PartialEq<FileStem> for String {
-    fn eq(&self, other: &FileStem) -> bool {
-        self == &other.0
-    }
-}
-
 /// The encoded file stem for an identifier (column, index, or table
 /// descriptor stem such as `<table>.cluster`): the single mapping
 /// from a SQL identifier to its on-disk stem, used by every path
@@ -266,6 +241,86 @@ pub fn var_blob_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_owned();
     os.push(VAR_BLOB_SUFFIX);
     PathBuf::from(os)
+}
+
+/// One on-disk column file of a schema: its logical column name, its
+/// encoded file name, and whether it is the `~var` blob half of a
+/// variable-numeric pair. This is the single "files of a schema"
+/// enumeration every consumer (sidecar lists, manifest capture and
+/// verification, boot-seed, backup evidence, repair) derives from,
+/// so the logical↔encoded mapping exists in exactly one place
+/// (#576/#577).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnFile {
+    /// Logical column name (schema-facing identity).
+    pub logical: String,
+    /// On-disk file name (encoded stem, or encoded stem + `~var`).
+    pub file: FileStem,
+    /// True only for the `~var` blob half of a variable pair.
+    pub blob: bool,
+}
+
+/// Every column file of `schema`, in schema order: one entry per
+/// column, plus a second (`blob`) entry immediately after the
+/// offsets entry of each variable-numeric column.
+pub fn column_files(schema: &[ColumnDef]) -> Vec<ColumnFile> {
+    let mut out = Vec::with_capacity(schema.len());
+    for def in schema {
+        let stem = column_file_name(&def.name);
+        if def.is_var_blob_storage() {
+            out.push(ColumnFile {
+                logical: def.name.clone(),
+                file: stem.clone(),
+                blob: false,
+            });
+            out.push(ColumnFile {
+                logical: def.name.clone(),
+                file: FileStem::from_encoded(&stem.var_blob_name()),
+                blob: true,
+            });
+        } else {
+            out.push(ColumnFile {
+                logical: def.name.clone(),
+                file: stem,
+                blob: false,
+            });
+        }
+    }
+    out
+}
+
+/// Inverse of the [`FileStem::from_identifier`] escaping: decode an
+/// encoded stem back to the logical identifier (`%2E`→`.`, `%25`→`%`,
+/// `%2F`→`/`, `%5C`→`\`). Unknown `%` sequences pass through
+/// verbatim. Used where an on-disk name must be matched against
+/// logical names (orphan descriptor discovery, #577-adjacent).
+pub(crate) fn decode_file_stem(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    let mut chars = stem.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hi = chars.next();
+            let lo = chars.next();
+            match (hi, lo) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('2'), Some('E')) => out.push('.'),
+                (Some('2'), Some('F')) => out.push('/'),
+                (Some('5'), Some('C')) => out.push('\\'),
+                (h, l) => {
+                    out.push('%');
+                    if let Some(h) = h {
+                        out.push(h);
+                    }
+                    if let Some(l) = l {
+                        out.push(l);
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 /// Canonical NaN bit pattern written for `Real` NULLs.
 pub const REAL_NULL_BITS: u32 = 0x7fc0_0000;

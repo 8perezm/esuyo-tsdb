@@ -170,7 +170,7 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
     let varoff = manifest
         .columns
         .iter()
-        .find(|c| c.name == "tag")
+        .find(|c| c.name.as_str() == "tag")
         .expect("varoff line for tag");
     assert_eq!(
         varoff.len,

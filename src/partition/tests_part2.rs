@@ -672,7 +672,7 @@ fn column_status<'a>(report: &'a PartitionChecksumReport, name: &str) -> &'a Col
     &report
         .columns
         .iter()
-        .find(|(n, _)| n == name)
+        .find(|(n, _)| n.as_str() == name)
         .expect("column in report")
         .1
 }

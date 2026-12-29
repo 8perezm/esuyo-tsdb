@@ -1586,7 +1586,7 @@ pub(super) fn publish_partition(
                 }
             }
         }
-        let basis_entries: HashMap<String, (u64, u32)> =
+        let basis_entries: HashMap<crate::types::FileStem, (u64, u32)> =
             match fs::read(resolve_storage_dir(part_root).join(".checksums")) {
                 Ok(bytes) => crate::partition::parse_checksums(&bytes)
                     .map(|es| es.into_iter().map(|(n, l, c)| (n, (l, c))).collect())

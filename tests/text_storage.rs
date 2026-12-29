@@ -1949,3 +1949,409 @@ fn alter_linked_dotted_columns_checksums_exact_574() {
         "tree must verify clean after ALTER: {reports:?}"
     );
 }
+
+fn repl_engine_r6(
+    root: &std::path::Path,
+    role: esuyo_tsdb::repl::state::Role,
+    node: &str,
+) -> (
+    std::sync::Arc<Engine>,
+    std::sync::Arc<esuyo_tsdb::ReplState>,
+) {
+    use esuyo_tsdb::repl::state::ReplConfig;
+    std::fs::create_dir_all(root).expect("root dir");
+    let cfg = ReplConfig {
+        node_id: node.to_string(),
+        initial_role: Some(role),
+        ..Default::default()
+    };
+    let state = esuyo_tsdb::ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+    let _ = state.set_role(role);
+    let engine = Engine::open_with_options(
+        root,
+        EngineOptions {
+            replication: Some(std::sync::Arc::clone(&state)),
+            ..Default::default()
+        },
+    )
+    .expect("open repl engine");
+    (std::sync::Arc::new(engine), state)
+}
+
+fn exec_ok_r6(engine: &Engine, sql: &str) {
+    match engine.execute(sql) {
+        Ok(QueryResult::Command { .. }) | Ok(QueryResult::Rows(_)) => {}
+        other => panic!("statement {sql:?} failed: {other:?}"),
+    }
+}
+
+fn find_all_files(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, name: &str, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).ok().into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, name, out);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, name, &mut out);
+    out
+}
+
+/// #576: strict manifest verification must not double-escape the
+/// already-encoded VarBlob manifest name. Dotted NUMERIC (VarBlob)
+/// and dotted LONG (Fixed) strict manifests must both verify clean
+/// after reopen; undotted controls behave identically.
+#[test]
+fn strict_manifest_dotted_columns_clean_576() {
+    use esuyo_tsdb::repl::state::Role;
+    for (label, col_type) in [("NUMERIC", "NUMERIC"), ("LONG", "LONG")] {
+        for dotted in [true, false] {
+            let col = if dotted { "n.d" } else { "nd" };
+            let node = format!("r6-576-{label}-{dotted}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().join("db");
+            let (engine, _state) = repl_engine_r6(&root, Role::Leader, &node);
+            exec_ok_r6(
+                &engine,
+                &format!(
+                    "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{col}\" {col_type}) CLUSTER BY (sym)"
+                ),
+            );
+            if col_type == "NUMERIC" {
+                exec_ok_r6(
+                    &engine,
+                    "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 12.34), \
+                     ('2026-12-11 10:00:01', 'S1', 56.78)",
+                );
+            } else {
+                exec_ok_r6(
+                    &engine,
+                    "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 1234), \
+                     ('2026-12-11 10:00:01', 'S1', 5678)",
+                );
+            }
+            exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+            drop(engine);
+            drop(_state);
+            let (engine2, _state2) = repl_engine_r6(&root, Role::Leader, &node);
+            // Startup WAL replay certifies a strict .manifest; poll
+            // briefly for it to land on the sealed generation.
+            let mut manifest_found = false;
+            for _ in 0..50 {
+                if find_all_files(&root, ".manifest")
+                    .iter()
+                    .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("gen-000001")))
+                {
+                    manifest_found = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(
+                manifest_found,
+                "{label} dotted={dotted}: strict manifest must exist"
+            );
+            let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+            assert!(
+                reports.iter().all(|r| r.1.is_clean()),
+                "{label} dotted={dotted}: strict manifest must verify clean: {reports:?}"
+            );
+            drop(engine2);
+        }
+    }
+}
+
+/// #575 twin: REPAIR on a sealed generation must refuse (naming the
+/// file) when a surviving column's bytes no longer match the sealed
+/// `.checksums`, instead of re-certifying the damage. Dotted and
+/// undotted twins must refuse identically.
+#[test]
+fn repair_refuses_damaged_sealed_twin_575() {
+    for (gidx_col, gidx_file) in [("sym.gidx", "sym%2Egidx"), ("sgidx", "sgidx")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open");
+        exec_ok_r6(
+            &engine,
+            &format!(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{gidx_col}\" LONG DEFAULT 9, \
+                 v LONG DEFAULT 7) CLUSTER BY (sym)"
+            ),
+        );
+        exec_ok_r6(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42, 100), \
+             ('2026-12-11 10:00:01', 'S1', 43, 200)",
+        );
+        exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        let gidx = find_file(&root, gidx_file).expect("sealed column file");
+        let mut bytes = std::fs::read(&gidx).expect("read");
+        bytes[0] ^= 0x5A;
+        std::fs::write(&gidx, &bytes).expect("flip byte");
+        let damaged = esuyo_tsdb::verify_data_dir(&root).expect("verify damaged");
+        assert!(
+            damaged.iter().any(|(_, r)| !r.is_clean()),
+            "{gidx_col}: verify must flag the flipped sealed byte (negative control)"
+        );
+        let v = find_file(&root, "v").expect("v file");
+        std::fs::remove_file(&v).expect("delete v");
+        let err = engine
+            .execute("ALTER TABLE t REPAIR PARTITIONS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(gidx_file),
+            "{gidx_col}: REPAIR must refuse naming the damaged file, got: {err}"
+        );
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify after refused repair");
+        assert!(
+            after.iter().any(|(_, r)| !r.is_clean()),
+            "{gidx_col}: damage must stay flagged after refused REPAIR"
+        );
+    }
+}
+
+/// Advisor finding A twin: with only a `.checksums` sidecar recorded
+/// (no applying manifest), a flipped sealed byte must make certify
+/// refuse — for dotted names exactly as for undotted. (Pre-fix the
+/// sidecar lookup by logical name misses for dotted Fixed columns,
+/// so the damaged bytes get re-certified.)
+#[test]
+fn certify_refuses_flipped_dotted_sidecar_only_a() {
+    use esuyo_tsdb::repl::state::Role;
+    for (col, file) in [("a.b", "a%2Eb"), ("ab", "ab")] {
+        let node = format!("r6-a-{col}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, &node);
+        exec_ok_r6(
+            &engine,
+            &format!("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, \"{col}\" LONG) CLUSTER BY (sym)"),
+        );
+        exec_ok_r6(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42), \
+             ('2026-12-11 10:00:01', 'S1', 43)",
+        );
+        exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        drop(engine);
+        drop(state);
+        // Damage one sealed byte; remove any strict manifest so the
+        // .checksums sidecar is the only recorded certification.
+        let fpath = find_file(&root, file).expect("sealed column file");
+        let mut bytes = std::fs::read(&fpath).expect("read");
+        bytes[0] ^= 0x5A;
+        std::fs::write(&fpath, &bytes).expect("flip byte");
+        for m in find_all_files(&root, ".manifest") {
+            std::fs::remove_file(&m).expect("remove manifest");
+        }
+        let damaged = esuyo_tsdb::verify_data_dir(&root).expect("verify damaged");
+        assert!(
+            damaged.iter().any(|(_, r)| !r.is_clean()),
+            "{col}: verify must flag the flip before reopen (negative control)"
+        );
+        // Reopen: startup replay checkpoint certifies. It must refuse
+        // over the flipped byte and leave the sidecar untouched.
+        let sidecar_before =
+            std::fs::read(find_file(&root, ".checksums").expect("sidecar")).expect("read sidecar");
+        let (engine2, _state2) = repl_engine_r6(&root, Role::Leader, &node);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let after = esuyo_tsdb::verify_data_dir(&root).expect("verify after reopen");
+        assert!(
+            after.iter().any(|(_, r)| !r.is_clean()),
+            "{col}: flipped sealed byte must stay flagged after certify (no re-certification)"
+        );
+        let sidecar_after =
+            std::fs::read(find_file(&root, ".checksums").expect("sidecar")).expect("read sidecar");
+        assert_eq!(
+            sidecar_before, sidecar_after,
+            "{col}: refused certify must leave .checksums untouched"
+        );
+        drop(engine2);
+    }
+}
+
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).expect("dst dir");
+    for entry in std::fs::read_dir(src).expect("read src").flatten() {
+        let p = entry.path();
+        let d = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_tree(&p, &d);
+        } else {
+            std::fs::copy(&p, &d).expect("copy file");
+        }
+    }
+}
+
+/// Twin fault injection (#575/#576 class): for every sealed column
+/// file (and the sidecar), flip / truncate / delete it in a copy of
+/// the tree, then run REPAIR + verify. Dotted and undotted twins
+/// must reach the identical outcome classification, and a flipped
+/// byte must never end up clean with changed values.
+#[test]
+fn fault_twin_dotted_undotted_577() {
+    // (logical col name, [file names in wal order]) per twin.
+    let twins: Vec<(&str, &str, &str)> = vec![
+        // (numeric col, numeric offsets file, numeric blob file)
+        ("n.d", "n%2Ed", "n%2Ed~var"),
+        ("nd", "nd", "nd~var"),
+    ];
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Fault {
+        Flip,
+        Truncate,
+        Delete,
+    }
+    // One base tree per twin, built once and copied per fault.
+    let mut bases: Vec<(tempfile::TempDir, std::path::PathBuf, Vec<String>)> = Vec::new();
+    for (num_col, _off, _blob) in &twins {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let engine = Engine::open(&root).expect("open base");
+        exec_ok_r6(
+            &engine,
+            &format!(
+                "CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, v LONG DEFAULT 7, \"{num_col}\" NUMERIC) \
+                 CLUSTER BY (sym)"
+            ),
+        );
+        exec_ok_r6(
+            &engine,
+            "INSERT INTO t VALUES ('2026-12-11 10:00:00', 'S0', 42, 12.34), \
+             ('2026-12-11 10:00:01', 'S1', 43, 56.78)",
+        );
+        exec_ok_r6(&engine, "SEAL TABLE t FOR DATE '2026-12-11'");
+        drop(engine);
+        bases.push((dir, root.clone(), Vec::new()));
+    }
+    // Files under test per twin: map by role, not by literal name.
+    let roles_for = |num_off: &str, num_blob: &str| -> Vec<(&'static str, String)> {
+        vec![
+            ("ts", "ts".to_string()),
+            ("sym", "sym".to_string()),
+            ("v", "v".to_string()),
+            ("numoff", num_off.to_string()),
+            ("numblob", num_blob.to_string()),
+            ("sidecar", ".checksums".to_string()),
+        ]
+    };
+    let run_case = |base_root: &std::path::Path,
+                    file_name: &str,
+                    fault: Fault,
+                    secondary_delete: Option<&str>|
+     -> (bool, bool, Option<Vec<Vec<Option<String>>>>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        copy_tree(base_root, &root);
+        // Open BEFORE faulting (the rv3 shape): recovery-at-open
+        // skips damaged partitions, which would mask the repair leg.
+        let engine = match Engine::open(&root) {
+            Ok(e) => e,
+            Err(_) => return (false, false, None),
+        };
+        // Faults land in the sealed generation directory (the one
+        // holding .checksums) — a bare name search can hit unrelated
+        // empty files elsewhere in the tree.
+        let storage = find_file(&root, ".checksums")
+            .expect("sealed generation sidecar")
+            .parent()
+            .expect("storage dir")
+            .to_path_buf();
+        let target = Some(storage.join(file_name));
+        assert!(
+            target.as_ref().unwrap().exists(),
+            "fault target {file_name} must exist in sealed generation"
+        );
+        match fault {
+            Fault::Delete => {
+                if let Some(p) = &target {
+                    std::fs::remove_file(p).expect("delete fault file");
+                }
+            }
+            Fault::Flip => {
+                if let Some(p) = &target {
+                    let mut b = std::fs::read(p).expect("read fault file");
+                    if !b.is_empty() {
+                        b[0] ^= 0xFF;
+                        std::fs::write(p, &b).expect("flip fault file");
+                    }
+                }
+            }
+            Fault::Truncate => {
+                if let Some(p) = &target {
+                    let len = std::fs::metadata(p).expect("meta").len();
+                    if len > 1 {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(p)
+                            .expect("open truncate")
+                            .set_len(len / 2)
+                            .expect("truncate");
+                    }
+                }
+            }
+        }
+        // Flip/truncate alone never reaches the repair restamp (no
+        // missing file to fill); deleting a second column forces the
+        // fill+restamp path, the rv3/#575 shape.
+        if let Some(sec) = secondary_delete {
+            let p = storage.join(sec);
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let repair_ok = engine.execute("ALTER TABLE t REPAIR PARTITIONS").is_ok();
+        let clean = esuyo_tsdb::verify_data_dir(&root)
+            .map(|rs| rs.iter().all(|(_, r)| r.is_clean()))
+            .unwrap_or(false);
+        let rows = match engine.execute("SELECT v FROM t ORDER BY ts") {
+            Ok(QueryResult::Rows(rs)) => Some(rs.to_text_rows()),
+            _ => None,
+        };
+        (repair_ok, clean, rows)
+    };
+    let orig_values: Vec<Vec<Option<String>>> =
+        vec![vec![Some("42".to_string())], vec![Some("43".to_string())]];
+    for (role_idx, role) in ["ts", "sym", "v", "numoff", "numblob", "sidecar"]
+        .iter()
+        .enumerate()
+    {
+        for fault in [Fault::Flip, Fault::Truncate, Fault::Delete] {
+            let f0 = roles_for(twins[0].1, twins[0].2)[role_idx].1.clone();
+            let f1 = roles_for(twins[1].1, twins[1].2)[role_idx].1.clone();
+            // Secondary delete forces the fill+restamp branch on
+            // flip/truncate faults (see run_case).
+            let sec0 = if *role == "v" { twins[0].1 } else { "v" };
+            let sec1 = if *role == "v" { twins[1].1 } else { "v" };
+            let sec0 = if fault == Fault::Delete {
+                None
+            } else {
+                Some(sec0)
+            };
+            let sec1 = if fault == Fault::Delete {
+                None
+            } else {
+                Some(sec1)
+            };
+            let (rok0, clean0, rows0) = run_case(&bases[0].1, &f0, fault, sec0);
+            let (rok1, clean1, _rows1) = run_case(&bases[1].1, &f1, fault, sec1);
+            assert_eq!(
+                (rok0, clean0),
+                (rok1, clean1),
+                "twin mismatch role={role} fault={fault:?}: dotted=({rok0},{clean0}) undotted=({rok1},{clean1})"
+            );
+            if fault == Fault::Flip && clean0 {
+                assert_eq!(
+                    rows0.as_deref(),
+                    Some(orig_values.as_slice()),
+                    "role={role}: flipped bytes must never verify clean with changed values"
+                );
+            }
+        }
+    }
+}
