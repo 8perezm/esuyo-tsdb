@@ -98,6 +98,35 @@ pub(super) static TEST_PERSIST_DELAY_MS: std::sync::atomic::AtomicU64 =
 #[cfg(test)]
 pub(super) static TEST_PERSIST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Test-only count of group-commit waves started, per meta file
+/// (#564): each `persist_latest` wave that runs the injected
+/// delay increments its file's count once. Keyed by path because
+/// the delay itself is process-global: in a whole-`--lib` run,
+/// parallel raft tests also run waves through the delay, and a
+/// single global count would attribute their waves to the burst
+/// test (recorded waves=7 there). Group-commit evidence is the
+/// wave COUNT for this file (event evidence), not a wall-clock
+/// bound a loaded host cannot meet.
+#[cfg(test)]
+pub(super) static TEST_PERSIST_WAVES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn test_persist_waves_reset(path: &Path) {
+    if let Ok(mut m) = TEST_PERSIST_WAVES.lock() {
+        m.insert(path.to_path_buf(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_persist_waves_for(path: &Path) -> u64 {
+    TEST_PERSIST_WAVES
+        .lock()
+        .map(|m| m.get(path).copied().unwrap_or(0))
+        .unwrap_or(0)
+}
+
 /// Group-commit bookkeeping for `RaftMetaFile` persists: seqs are
 /// assigned in `persist_through` call order; a wave snapshots the
 /// in-memory meta at wave start and, on completion, advances
@@ -290,6 +319,9 @@ impl RaftMetaFile {
             {
                 let ms = TEST_PERSIST_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
                 if ms > 0 {
+                    if let Ok(mut m) = TEST_PERSIST_WAVES.lock() {
+                        *m.entry(self.path.clone()).or_default() += 1;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
             }

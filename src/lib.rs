@@ -127,15 +127,19 @@ pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use partition::{
-    set_deferred_sync_fault, set_post_presync_hook, set_slow_fsync_ms, set_staging_sync_fault,
-    set_sync_dir_fault, set_sync_dir_fault_for_root, set_sync_live_delay_ms, set_writer_sync_fault,
+    max_concurrent_sync_intervals, record_sync_intervals, set_deferred_sync_fault,
+    set_post_presync_hook, set_slow_fsync_ms, set_staging_sync_fault, set_sync_dir_fault,
+    set_sync_dir_fault_for_root, set_sync_interval_recording, set_sync_live_delay_ms,
+    set_writer_sync_fault, take_sync_intervals,
 };
 pub use partition::{
     verify_data_dir, verify_partition_checksums_report, ChecksumsSidecarState,
     ColumnChecksumStatus, PartitionChecksumReport, CHECKSUMS_FILE,
 };
 #[cfg(any(test, feature = "fault-inject"))]
-pub use repl::apply::{set_checkpoint_sync_delay_ms, set_epoch_marker_fault};
+pub use repl::apply::{
+    checkpoint_sync_delay_reached, set_checkpoint_sync_delay_ms, set_epoch_marker_fault,
+};
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
     ReplState, Role, UpdateColumnPatch, UpdatePartitionCommit, Wal, WalConfig, WalSync,
