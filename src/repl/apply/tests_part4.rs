@@ -995,6 +995,7 @@ fn restart_seeded_checkpoint_refuses_damage_and_fallback_495() {
         let victim = tier399_find_col_file(&part);
         let stamp = |p: &std::path::Path| {
             let m = std::fs::metadata(p).expect("victim metadata");
+            let (birth_s, birth_ns) = crate::partition::path_birth_time(p);
             (
                 m.dev(),
                 m.ino(),
@@ -1003,6 +1004,8 @@ fn restart_seeded_checkpoint_refuses_damage_and_fallback_495() {
                 m.mtime_nsec(),
                 m.ctime(),
                 m.ctime_nsec(),
+                birth_s,
+                birth_ns,
             )
         };
         let before = stamp(&victim);

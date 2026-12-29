@@ -1599,19 +1599,72 @@ pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
     Some(col.to_string())
 }
 
-/// Identity of a storage directory (device + inode on Unix), used
-/// to tell a superseded generation from the directory a sidecar
-/// write started on: a generation publish (or DROP) removes the
-/// old generation directory and a later publish may recreate the
-/// same generation name with different bytes.
+/// Identity of a storage directory: `(dev, ino, birth_s, birth_ns)`
+/// — device + inode PLUS the inode's birth (creation) time from
+/// statx, used to tell a superseded generation from the directory
+/// a sidecar write started on: a generation publish (or DROP)
+/// removes the old generation directory and a later publish may
+/// recreate the same generation name with different bytes (#562).
+/// `(dev, ino)` alone is NOT reuse-proof: ext4 (and other
+/// filesystems) hand a just-freed inode number straight back to
+/// the next mkdir, measured deterministic on dev-02's disk
+/// (same ino three recreations running, differing birth times).
+/// Birth time is allocated per inode object, so a recreated
+/// directory that reuses the number still differs in
+/// `(birth_s, birth_ns)`; unlike ctime/mtime it never changes
+/// for the life of an inode (entries added/removed inside the
+/// directory — our own staging files — must not look like a
+/// supersede). `(0, 0)` when the filesystem/kernel reports no
+/// birth time: the identity then degrades to the old `(dev, ino)`.
+pub(crate) type StorageDirIdentity = (u64, u64, i64, u32);
+
+/// Birth (creation) time of the object at `path` via statx
+/// (`STATX_BTIME`), `(0, 0)` when unavailable (non-Linux Unix,
+/// filesystem without birth timestamps, or statx failure).
 #[cfg(unix)]
-pub(crate) fn storage_dir_identity(storage: &Path) -> Option<(u64, u64)> {
+pub(crate) fn path_birth_time(path: &Path) -> (i64, u32) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return (0, 0);
+        };
+        let mut buf = std::mem::MaybeUninit::<libc::statx>::uninit();
+        let r = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                cpath.as_ptr(),
+                0,
+                libc::STATX_BTIME,
+                buf.as_mut_ptr(),
+            )
+        };
+        if r != 0 {
+            return (0, 0);
+        }
+        let st = unsafe { buf.assume_init() };
+        if st.stx_mask & libc::STATX_BTIME == 0 {
+            return (0, 0);
+        }
+        (st.stx_btime.tv_sec, st.stx_btime.tv_nsec)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        (0, 0)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn storage_dir_identity(storage: &Path) -> Option<StorageDirIdentity> {
     use std::os::unix::fs::MetadataExt as _;
-    fs::metadata(storage).ok().map(|m| (m.dev(), m.ino()))
+    let m = fs::metadata(storage).ok()?;
+    let (birth_s, birth_ns) = path_birth_time(storage);
+    Some((m.dev(), m.ino(), birth_s, birth_ns))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
+pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<StorageDirIdentity> {
     None
 }
 
@@ -1623,7 +1676,7 @@ pub(crate) fn storage_dir_identity(_storage: &Path) -> Option<(u64, u64)> {
 /// pending-seal watermark clamp keeps any checkpoint from
 /// certifying the unpublished record, and a dropped partition
 /// has no sidecar to certify at all.
-pub(crate) fn storage_superseded(storage: &Path, identity: Option<(u64, u64)>) -> bool {
+pub(crate) fn storage_superseded(storage: &Path, identity: Option<StorageDirIdentity>) -> bool {
     if !storage.is_dir() {
         return true;
     }

@@ -82,12 +82,13 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-type Stamp = (u64, u64, u64, i64, u32, i64, u32);
+type Stamp = (u64, u64, u64, i64, u32, i64, u32, i64, u32);
 
 #[cfg(unix)]
 fn stamp_of(p: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(p).ok()?;
+    let (birth_s, birth_ns) = crate::partition::path_birth_time(p);
     Some((
         m.dev(),
         m.ino(),
@@ -96,6 +97,8 @@ fn stamp_of(p: &Path) -> Option<Stamp> {
         m.mtime_nsec() as u32,
         m.ctime(),
         m.ctime_nsec() as u32,
+        birth_s,
+        birth_ns,
     ))
 }
 
