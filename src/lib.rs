@@ -143,6 +143,7 @@ pub use repl::apply::{
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
     ReplState, Role, UpdateColumnPatch, UpdatePartitionCommit, Wal, WalConfig, WalSync,
+    DEFAULT_WAL_RETAIN_BYTES,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use schema_alter::set_alter_fault;
