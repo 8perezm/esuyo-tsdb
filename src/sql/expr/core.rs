@@ -1938,6 +1938,13 @@ pub(crate) fn session_setting_value(key: &str) -> String {
         "bytea_output" => "hex".into(),
         "server_version_num" => "160000".into(),
         "max_index_keys" => "32".into(),
+        // #547: the bound listen port recorded at server start.
+        // A session-seeded value (wire login) wins above; this
+        // arm answers after RESET ALL and for embedded holders of
+        // a started server. No server started: "" as before.
+        "port" => super::super::pg_funcs::listen_port()
+            .map(|p| p.to_string())
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
