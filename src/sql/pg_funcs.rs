@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static STARTED_NS: AtomicI64 = AtomicI64::new(0);
 static IN_RECOVERY: AtomicBool = AtomicBool::new(false);
 static NEXT_XID: AtomicU64 = AtomicU64::new(1);
+static LISTEN_PORT: AtomicU64 = AtomicU64::new(0);
 
 fn now_ns() -> i64 {
     SystemTime::now()
@@ -21,10 +22,22 @@ fn now_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// Called by the PostgreSQL frontend when a server starts.
-pub(crate) fn mark_started(in_recovery: bool) {
+/// Called by the PostgreSQL frontend when a server starts, after
+/// the listener is bound: `listen_port` is the *bound* port (never
+/// the requested 0), the one value every port report reads (#547).
+pub(crate) fn mark_started(in_recovery: bool, listen_port: u16) {
     STARTED_NS.store(now_ns(), Ordering::Relaxed);
     IN_RECOVERY.store(in_recovery, Ordering::Relaxed);
+    LISTEN_PORT.store(u64::from(listen_port), Ordering::Relaxed);
+}
+
+/// The bound listen port recorded at server start, if no server
+/// has started in this process (embedded callers).
+pub(crate) fn listen_port() -> Option<u16> {
+    match u16::try_from(LISTEN_PORT.load(Ordering::Relaxed)) {
+        Ok(0) | Err(_) => None,
+        Ok(port) => Some(port),
+    }
 }
 
 pub(crate) fn in_recovery() -> bool {
