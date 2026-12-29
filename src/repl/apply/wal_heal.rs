@@ -1384,15 +1384,62 @@ impl crate::Engine {
             // the previous incarnation drained on shutdown, so
             // cutting below the seeded published-looking physical
             // count strands no mapping.
-            match handle.truncate_partition_date_at_boot(date, proven_rows) {
+            // #556/mg78: cutting a marked published-copy generation
+            // to the log-proven 0 in place leaves an emptied husk;
+            // the replayed COPY would then flip a FRESH gen-N
+            // beside it and node file sets would diverge from
+            // peers that never rewound. Remove the marked husk
+            // generation instead (boot-only: this incarnation
+            // serves no readers yet): the replay re-flips a fresh
+            // gen-000001 exactly like peers. Publishes never reuse
+            // a generation name (#578). Manifest-covered
+            // partitions keep the certified-restore path below.
+            let mut husk_cleared = false;
+            if proven_rows == 0 && !manifest_covered {
+                if let Some(part_path) = part_path_for(&table, date, &handle) {
+                    let _ = handle.drop_partition_writer(date);
+                    match crate::partition::remove_live_marked_generation(&part_path) {
+                        Ok(true) => {
+                            husk_cleared = true;
+                            handle.invalidate_date_bg(date);
+                            crate::log_line!(
+                                "[repl] startup heal: table {table:?} partition {date}: \
+                                 removed marked published-copy generation husk \
+                                 ({physical} surplus rows belonged to entries absent \
+                                 from the surviving log and will re-land iff the \
+                                 leader replicates them)"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => crate::log_line!(
+                            "[repl] startup heal: table {table:?} partition {date}: \
+                             marked husk removal failed ({e}); truncating in place"
+                        ),
+                    }
+                }
+            }
+            match if husk_cleared {
+                // The removal already cut the bytes; this call
+                // resets the visible watermark to the actual
+                // post-removal physical count (0 — every column
+                // missing under the legacy root is the allowed
+                // interrupted-creation shape), so no stale
+                // visible>physical watermark survives the husk
+                // removal (startup_heal torn-edge cases).
+                handle.truncate_partition_date_at_boot(date, 0)
+            } else {
+                handle.truncate_partition_date_at_boot(date, proven_rows)
+            } {
                 Ok(actual) => {
-                    crate::log_line!(
-                        "[repl] startup heal: table {table:?} partition {date}: truncated \
-                         {physical} physical rows to the log-proven {proven_rows} \
-                         ({actual} rows remain; surplus rows belonged to entries absent \
-                         from the surviving log and will re-land iff the leader \
-                         replicates them)"
-                    );
+                    if !husk_cleared {
+                        crate::log_line!(
+                            "[repl] startup heal: table {table:?} partition {date}: truncated \
+                             {physical} physical rows to the log-proven {proven_rows} \
+                             ({actual} rows remain; surplus rows belonged to entries absent \
+                             from the surviving log and will re-land iff the leader \
+                             replicates them)"
+                        );
+                    }
                     // #459 §5.2 step 3: restore the certified
                     // overlay pointers (or remove uncertified ones
                     // the manifest certifies none of) + `.closed` /

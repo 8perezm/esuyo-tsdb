@@ -88,6 +88,8 @@ fn side_by_side<T: Send, R: Send>(
         let faults = super::store::SyncFaults::capture();
         #[cfg(any(test, feature = "fault-inject"))]
         let synced = parking_lot::Mutex::new(Vec::new());
+        #[cfg(any(test, feature = "fault-inject"))]
+        let intervals = parking_lot::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..extra {
                 let worker = || {
@@ -96,6 +98,8 @@ fn side_by_side<T: Send, R: Send>(
                     drain();
                     #[cfg(any(test, feature = "fault-inject"))]
                     synced.lock().extend(crate::table::take_synced_files());
+                    #[cfg(any(test, feature = "fault-inject"))]
+                    intervals.lock().extend(super::store::take_sync_intervals());
                 };
                 if std::thread::Builder::new()
                     .name("esuyo-sync".into())
@@ -111,6 +115,8 @@ fn side_by_side<T: Send, R: Send>(
         for path in synced.into_inner() {
             crate::table::record_synced_file(&path);
         }
+        #[cfg(any(test, feature = "fault-inject"))]
+        super::store::record_sync_intervals(intervals.into_inner());
     }
     slots
         .into_iter()

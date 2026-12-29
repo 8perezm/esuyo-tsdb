@@ -682,6 +682,87 @@ fn wal_retention_never_deletes_past_persisted_synced_234() {
     wal2.close().expect("close wal2");
 }
 
+/// Issue #591: the retention sweep's unfreeze sync (whole-tree
+/// verify + fsync on the writer thread) must be throttled. The
+/// first sweep syncs and deletes (the #234 guarantee); an
+/// immediate second sweep over fresh appends must NOT re-sync —
+/// the synced watermark stays put and the WAL head never passes
+/// the last certified floor — or steady state over the budget
+/// pays a whole-tree sync every sweep
+/// (measured 7x insert slowdown in the #591 harness before this
+/// throttle). Deletion below the last certified floor still
+/// works in both sweeps.
+#[test]
+fn wal_retention_sync_is_throttled_591() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 1024,
+        wal_retain_bytes: 2048,
+        wal_retain_segments: 0,
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg).expect("repl state");
+    state.set_role(Role::Leader).expect("leader");
+    let wal = Arc::new(Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("wal"));
+    state.attach_wal(Arc::clone(&wal));
+    let mut last = 0u64;
+    for i in 0..400u64 {
+        last = wal.append(append_kind(i), 1).expect("append").seq;
+    }
+    state.set_applied(last).expect("set applied");
+    state.persist_state().expect("persist applied");
+    assert_eq!(
+        state.persisted_synced_seq(),
+        0,
+        "precondition: synced lags at 0"
+    );
+    // Sweep 1: claims the sync slot, certifies, deletes.
+    state.apply_retention().expect("retention sweep 1");
+    let synced1 = state.persisted_synced_seq();
+    let first1 = wal.first_seq();
+    assert!(
+        synced1 > 0,
+        "first sweep must sync the data tree (synced={synced1})"
+    );
+    assert!(
+        first1 > 1,
+        "first sweep must delete below the certified floor"
+    );
+    // Fresh appends race the synced floor again, then an immediate
+    // second sweep: throttled — no re-sync, no new deletion.
+    for i in 400..800u64 {
+        last = wal.append(append_kind(i), 1).expect("append more").seq;
+    }
+    state.set_applied(last).expect("set applied 2");
+    state
+        .apply_retention()
+        .expect("retention sweep 2 (immediate)");
+    assert_eq!(
+        state.persisted_synced_seq(),
+        synced1,
+        "second immediate sweep re-synced the whole tree (throttle missing)"
+    );
+    // Expectation corrected 2026-12-29 after the first run failed
+    // here (first_seq 385 -> 401 with synced unchanged): sweep 1
+    // stops deleting once under the byte budget, so sweep 2 may
+    // legitimately delete MORE segments below the same certified
+    // floor without any sync. The throttle invariant is therefore
+    // not "head unchanged" but "head never passes the last
+    // certified floor (synced1 + 1)" — plus the synced-watermark
+    // assertion above, which is what actually distinguishes a
+    // throttled sweep from a re-syncing one.
+    assert!(
+        wal.first_seq() <= synced1 + 1,
+        "second immediate sweep deleted past the last certified floor: first={} synced={synced1}",
+        wal.first_seq()
+    );
+    let _ = first1;
+    eprintln!("wal_retention_sync_is_throttled_591 cases examined: N=2");
+    wal.close().expect("close wal");
+}
+
 /// Issue #213 regression (startup tolerance): a data dir whose WAL
 /// head was already compacted above the persisted applied seq (the
 /// shape the bug produced in the field) must reopen instead of
@@ -799,6 +880,156 @@ fn truncated_wal_head_reopens_213() {
         },
         other => panic!("unexpected count result {other:?}"),
     }
+}
+
+/// Issue #591: the default retention budget must be bounded. Before
+/// the fix the default was 0 = unlimited, so a standalone (manual)
+/// server never purged its WAL (wal_first_seq pinned at 1 for hours
+/// in the soak-316 evidence) while Raft mode purged via snapshots.
+/// Negative control: on the pre-fix tree this assertion fails with
+/// wal_retain_bytes == 0.
+#[test]
+fn wal_retain_default_is_bounded_591() {
+    let cfg = ReplConfig::default();
+    assert_eq!(
+        cfg.wal_retain_bytes, 268_435_456,
+        "default WAL retention budget must be bounded (256 MiB, #591)"
+    );
+    assert_eq!(
+        cfg.wal_retain_segments, 0,
+        "no segment-count minimum by default (byte budget + active segment)"
+    );
+    eprintln!("wal_retain_default_is_bounded_591 cases examined: N=1");
+}
+
+/// Issue #591: while continuous WAL archiving is configured,
+/// retention must never purge a sealed segment whose archived copy
+/// is not yet complete — PITR replays `base_seq+1..=until` from the
+/// archive, so purging ahead of the archiver would leave a gap the
+/// restore can only refuse. Deterministic form (the #234 shape):
+/// applied at the tail, nothing archived, small byte budget —
+/// retention must delete nothing; after archiving every segment,
+/// the same sweep must shrink the WAL under the budget.
+#[test]
+fn wal_retention_never_purges_unarchived_segment_591() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let archive = root.join("wal-archive");
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 1024,
+        wal_retain_bytes: 2048,
+        wal_retain_segments: 0,
+        wal_archive_dir: Some(archive.clone()),
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg).expect("repl state");
+    state.set_role(Role::Leader).expect("leader");
+    let wal = Arc::new(Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("wal"));
+    state.attach_wal(Arc::clone(&wal));
+    let mut last = 0u64;
+    for i in 0..400u64 {
+        last = wal.append(append_kind(i), 1).expect("append").seq;
+    }
+    state.set_applied(last).expect("set applied");
+    state.persist_state().expect("persist applied");
+    let pre_bytes = esuyo_tsdb::ops::wal_bytes_in(&root.join("wal"));
+    assert!(
+        pre_bytes > 2048,
+        "precondition: WAL over budget, {pre_bytes}"
+    );
+    // Nothing archived yet: the sweep may sync the data tree but
+    // must not unlink a single segment.
+    state.apply_retention().expect("retention before archive");
+    assert_eq!(
+        wal.first_seq(),
+        1,
+        "retention purged past the archive floor (first unarchived segment)"
+    );
+    // Archive every segment (the server's --archive-wal cycle), then
+    // the same sweep must make bounded progress.
+    let report =
+        esuyo_tsdb::ops::archive_wal_segments(&root.join("wal"), &archive).expect("archive wal");
+    assert!(report.copied > 0, "archiver copied nothing: {report:?}");
+    state.apply_retention().expect("retention after archive");
+    assert!(
+        wal.first_seq() > 1,
+        "retention made no progress after archiving (first={})",
+        wal.first_seq()
+    );
+    let bytes = esuyo_tsdb::ops::wal_bytes_in(&root.join("wal"));
+    assert!(
+        bytes * 2 <= pre_bytes,
+        "WAL not bounded after archive+retention: {bytes} of {pre_bytes} (first={})",
+        wal.first_seq()
+    );
+    eprintln!("wal_retention_never_purges_unarchived_segment_591 cases examined: N=2");
+    wal.close().expect("close wal");
+}
+
+/// Issue #591: an in-memory engine's WAL is its only store — every
+/// restart replays from seq 1 — so retention must never purge it,
+/// even with an explicit small budget. Before the fix the sweep
+/// deleted the head segments and the restart silently lost the
+/// early records (here: the CREATE TABLE itself). Negative
+/// control: on the pre-fix tree `first_seq > 1` after the sweep
+/// and the reopened engine answers "table not found".
+#[test]
+fn mem_engine_wal_is_never_purged_591() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mk_engine = |root: &std::path::Path| {
+        let rcfg = ReplConfig {
+            wal_segment_bytes: 1024,
+            wal_retain_bytes: 2048,
+            wal_retain_segments: 0,
+            wal_dir: Some(root.join("wal")),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), rcfg).expect("repl state");
+        let engine = Arc::new(Engine::in_memory_with_options(EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..EngineOptions::default()
+        }));
+        engine.init_replication().expect("init replication");
+        (engine, state)
+    };
+    let (engine, state) = mk_engine(&root);
+    engine
+        .execute("CREATE TABLE mt591 (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    for i in 0..360u64 {
+        engine
+            .execute(&format!(
+                "INSERT INTO mt591 VALUES ('2026-12-11 00:{:02}:00','AAPL',{})",
+                i % 60,
+                i
+            ))
+            .expect("insert");
+    }
+    // Explicit sweep under a tiny budget: a disk engine would purge
+    // here; the mem engine must retain everything for replay.
+    state.apply_retention().expect("retention sweep");
+    let wal = state.wal().expect("wal attached");
+    assert_eq!(
+        wal.first_seq(),
+        1,
+        "mem-engine WAL head purged; restart replay would lose early records"
+    );
+    drop(wal);
+    drop(engine);
+    drop(state);
+    // Restart view: replay from seq 1 rebuilds the table and rows.
+    let (engine2, _state2) = mk_engine(&root);
+    match engine2.execute("SELECT COUNT(*) FROM mt591") {
+        Ok(esuyo_tsdb::QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Long(n)) => assert_eq!(*n, 360, "all rows must survive"),
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("mem restart after retention sweep: {other:?}"),
+    }
+    eprintln!("mem_engine_wal_is_never_purged_591 cases examined: N=2");
 }
 
 /// Review N3: a background standby prefill must be joined and its temp

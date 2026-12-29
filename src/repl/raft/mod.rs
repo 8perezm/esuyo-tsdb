@@ -135,6 +135,8 @@ use self::log_store::TEST_PERSIST_GATE;
 #[cfg(test)]
 use self::log_store::TEST_SAVE_COMMITTED_BLOCKING_SPAWNS;
 #[cfg(test)]
+use self::log_store::{test_persist_waves_for, test_persist_waves_reset};
+#[cfg(test)]
 use self::network::append_entries_too_large_hint;
 pub use self::network::RaftNetworkFactoryImpl;
 pub use self::network::RaftNetworkImpl;

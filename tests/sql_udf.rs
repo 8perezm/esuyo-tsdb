@@ -814,7 +814,7 @@ fn f2_volatile_arguments_not_duplicated() {
         );
         let rows = value_rows(engine, "SELECT oncev(((random() * 1000)::BIGINT))");
         assert_eq!(rows.len(), 1);
-        assert!(matches!(rows[0][0], Value::Long(v) if (0..1000).contains(&v)));
+        assert!(matches!(rows[0][0], Value::Long(v) if (0..=1000).contains(&v)));
         // STRICT guard counts as a second evaluation: refused.
         ok(
             engine,

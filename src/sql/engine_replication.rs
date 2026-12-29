@@ -194,6 +194,11 @@ impl Engine {
             // discovering its tables; a mem engine must rebuild from
             // seq 1 or every table is missing after a restart.
             state.force_set_applied_persisted(0)?;
+            // #591: this WAL is the mem engine's only store, so
+            // retention must never purge it (a purged early segment
+            // is silent table loss on the next restart). The pin is
+            // consulted by the manual retention sweep and cap.
+            state.note_mem_replay_from_first();
             state.set_replay_scope(0, 0, 0, Default::default());
         }
         if state.wal().is_none() {
