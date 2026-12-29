@@ -12,7 +12,7 @@ tools and drivers you already have.
 | -------- | ------------------------------------------------ |
 | Host     | `127.0.0.1` (the server's `--listen` address)    |
 | Port     | `5432`                                           |
-| User     | `esuyo`, or a [user you created](/tsdb/docs/run/users-and-privileges/) |
+| User     | `esuyo`, or a [user you created](/docs/run/users-and-privileges/) |
 | Password | the server's password, or the user's own         |
 | Database | `esuyo`                                          |
 | SSL mode | `disable`, or your driver's default               |
@@ -27,7 +27,7 @@ Login uses SCRAM authentication. Keep connections on a private network, or use a
 SSH tunnel or a VPN to connect from elsewhere.
 
 To accept connections from other machines, change the server's `--listen`
-address. See [configuration](/tsdb/docs/run/configuration/).
+address. See [configuration](/docs/run/configuration/).
 
 ## psql
 
@@ -72,19 +72,19 @@ ts,sensor,temperature
 COPY 2
 ```
 
-See [COPY](/tsdb/docs/write/copy/) for the formats and options.
+See [COPY](/docs/write/copy/) for the formats and options.
 
 ## Client libraries
 
 Each page has a complete program that connects, writes, queries and handles an
 error.
 
-- [Python](/tsdb/docs/connect/python/) with psycopg 3
-- [Java](/tsdb/docs/connect/java/) with the PostgreSQL JDBC driver
-- [Node.js and TypeScript](/tsdb/docs/connect/nodejs/) with `pg`
-- [Go](/tsdb/docs/connect/go/) with pgx
-- [C#](/tsdb/docs/connect/csharp/) with Npgsql
-- [Grafana](/tsdb/docs/connect/grafana/) for dashboards
+- [Python](/docs/connect/python/) with psycopg 3
+- [Java](/docs/connect/java/) with the PostgreSQL JDBC driver
+- [Node.js and TypeScript](/docs/connect/nodejs/) with `pg`
+- [Go](/docs/connect/go/) with pgx
+- [C#](/docs/connect/csharp/) with Npgsql
+- [Grafana](/docs/connect/grafana/) for dashboards
 
 For what carries over from PostgreSQL, see
-[PostgreSQL compatibility](/tsdb/docs/reference/postgresql-compatibility/).
+[PostgreSQL compatibility](/docs/reference/postgresql-compatibility/).

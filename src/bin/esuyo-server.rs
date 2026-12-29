@@ -1,5 +1,5 @@
 //! `esuyo-server`: serve the esuyo-tsdb engine over the PostgreSQL wire
-//! protocol. See <https://esuyo.com/tsdb/docs/reference/postgresql-compatibility/> for the supported surface and
+//! protocol. See <https://tsdb.esuyo.com/docs/reference/postgresql-compatibility/> for the supported surface and
 //! deviations from a real PostgreSQL backend.
 //!
 //! Usage:
@@ -90,14 +90,14 @@ Admin: esuyo-server admin [--addr host:port] <status|promote|demote|compact|snap
         backup/restore/verify/verify-data/cluster are offline commands, detailed below)
 
 Offline clustering converter (Phase 7a; no running node needed — stop the
-server first; see https://esuyo.com/tsdb/docs/model/clustered-partitions/):
+server first; see https://tsdb.esuyo.com/docs/model/clustered-partitions/):
   esuyo-server admin cluster <data-dir> --table <name> [--column <sym-col>]
        Rewrites every partition of the table into symbol-clustered
        (parted) layout. --column defaults to the table's persisted
        CLUSTER BY column (<data-dir>/<table>.cluster), else `sym`.
        Crash-safe and idempotent; prints per-partition throughput.
 
-Backup/restore (see https://esuyo.com/tsdb/docs/run/backup-and-restore/):
+Backup/restore (see https://tsdb.esuyo.com/docs/run/backup-and-restore/):
   esuyo-server admin backup <data-dir> <dest>   Offline backup (server stopped;
        enforced via the data-dir lock). dest must not exist or be empty.
   esuyo-server admin backup --online <dest> [--addr host:port] [--user name]
@@ -876,7 +876,7 @@ fn read_password(args: &Args) -> Result<Option<String>, String> {
 /// Offline clustering converter: `esuyo-server admin cluster <data-dir>
 /// --table <name> [--column <sym-col>]`. Runs directly on the data
 /// directory (the server must be stopped — single-writer assumption,
-/// see <https://esuyo.com/tsdb/docs/model/clustered-partitions/>) and seals every partition of the table via
+/// see <https://tsdb.esuyo.com/docs/model/clustered-partitions/>) and seals every partition of the table via
 /// `esuyo_tsdb::cluster::seal_table_dir` (crash-safe, idempotent).
 fn run_offline_cluster(argv: &[String]) -> ExitCode {
     let mut data_dir: Option<String> = None;
@@ -1163,7 +1163,7 @@ async fn run_online_backup_cli(
 /// <backup-dir> <data-dir> [--until <seq> --wal-dir <archive>]`,
 /// `admin verify <backup-dir> [--deep]`. Offline backup/restore
 /// take the data-dir lock and refuse while a server holds it,
-/// while verify is a pure read (see <https://esuyo.com/tsdb/docs/run/backup-and-restore/>).
+/// while verify is a pure read (see <https://tsdb.esuyo.com/docs/run/backup-and-restore/>).
 async fn run_offline_backup_restore(argv: &[String]) -> ExitCode {
     let op = argv.get(2).map(|s| s.as_str()).unwrap_or("");
     let mut positional: Vec<String> = Vec::new();

@@ -75,7 +75,7 @@ await using (var transaction = await db.BeginTransactionAsync())
 
 A transaction that you do not commit is rolled back. Savepoints work with
 `SaveAsync` and `RollbackAsync`. See
-[transactions](/tsdb/docs/write/transactions/).
+[transactions](/docs/write/transactions/).
 
 ## Bulk loading
 
@@ -97,7 +97,7 @@ var rows = await writer.CompleteAsync();
 
 For CSV text, use `BeginTextImportAsync` with
 `COPY readings FROM STDIN WITH (FORMAT csv, HEADER true)`. See
-[COPY](/tsdb/docs/write/copy/).
+[COPY](/docs/write/copy/).
 
 ## Connection pooling
 

@@ -1,7 +1,7 @@
 # Runnable "own tick data" example
 
 This directory is the executable companion to
-the [quick start](https://esuyo.com/tsdb/docs/quick-start/). It generates a
+the [quick start](https://tsdb.esuyo.com/docs/quick-start/). It generates a
 deterministic synthetic trades/quotes dataset, loads it with psycopg COPY, and
 runs ten time-series queries and prints timings for them.
 
@@ -18,7 +18,7 @@ runs ten time-series queries and prints timings for them.
 ## Run it
 
 ```sh
-# 1. Start a server (see https://esuyo.com/tsdb/docs/quick-start/)
+# 1. Start a server (see https://tsdb.esuyo.com/docs/quick-start/)
 # 2. Generate data (small first, then full size)
 python3 examples/gen_ticks.py --out-dir ./tickdata --trades 1000000 --quotes 200000
 python3 examples/gen_ticks.py --out-dir ./tickdata-10m        # default 10M / 2M
@@ -54,5 +54,5 @@ Query 10 returns five rows, newest first. Exact numbers depend on
 `--trades`/`--quotes`/`--seed`.
 
 Prices are `DOUBLE` here, so query 7 returns the last price. See
-[COPY and CSV files](https://esuyo.com/tsdb/docs/write/copy/) for CSV loading
+[COPY and CSV files](https://tsdb.esuyo.com/docs/write/copy/) for CSV loading
 traps, including type inference for price columns.

@@ -1,5 +1,5 @@
 //! Phase 6 Raft consensus (Openraft 0.9.26) over the existing WAL and
-//! TCP transport. See <https://esuyo.com/tsdb/docs/run/automatic-failover/> for the design.
+//! TCP transport. See <https://tsdb.esuyo.com/docs/run/automatic-failover/> for the design.
 //!
 //! Mapping maintained throughout this module:
 //! - Raft log index + 1 == WAL `seq` (Openraft indexes start at 0, WAL

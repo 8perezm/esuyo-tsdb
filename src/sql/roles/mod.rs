@@ -2,7 +2,7 @@
 //! privileges, ownership, and per-session effective identity.
 //!
 //! Model (PostgreSQL semantics, deliberately a subset — see
-//! <https://esuyo.com/tsdb/docs/run/users-and-privileges/>):
+//! <https://tsdb.esuyo.com/docs/run/users-and-privileges/>):
 //!
 //! * A [`RoleCatalog`] holds roles (login/superuser flags, SCRAM-SHA-256
 //!   verifiers only — never plaintext — optional MD5 verifier, connection

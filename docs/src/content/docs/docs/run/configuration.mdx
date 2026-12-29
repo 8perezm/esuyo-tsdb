@@ -5,7 +5,7 @@ description: Run esuyo tsdb as a service, choose addresses and authentication, a
 
 The server is configured with command-line flags. There is no configuration
 file. `esuyo-server --help` lists every flag, and the
-[command line reference](/tsdb/docs/reference/command-line/) describes them.
+[command line reference](/docs/reference/command-line/) describes them.
 
 ## Start the server
 
@@ -49,7 +49,7 @@ ReadWritePaths=/var/lib/esuyo
 ```
 
 Set `--data-dir` to a folder one level below `/var/lib/esuyo`, as above. A
-[three-node cluster](/tsdb/docs/run/automatic-failover/) also writes a file next
+[three-node cluster](/docs/run/automatic-failover/) also writes a file next
 to the data folder.
 
 ```sh
@@ -92,7 +92,7 @@ uses SCRAM.
 
 With `trust`, anyone who can log in to the machine can connect as any database
 user, including the administrator. Add more users with
-[roles](/tsdb/docs/run/users-and-privileges/).
+[roles](/docs/run/users-and-privileges/).
 
 ## Connection limits and timeouts
 
@@ -122,11 +122,11 @@ SHOW statement_timeout;
 
 `COPY` can read and write files on the server only when you name a folder with
 `--copy-dir`. It must be outside the data folder. See
-[Copy](/tsdb/docs/write/copy/).
+[Copy](/docs/write/copy/).
 
 ## Related
 
-[Memory limits](/tsdb/docs/run/memory-limits/),
-[Durability](/tsdb/docs/run/durability/),
-[Backup and restore](/tsdb/docs/run/backup-and-restore/),
-[Health and metrics](/tsdb/docs/run/health-and-metrics/).
+[Memory limits](/docs/run/memory-limits/),
+[Durability](/docs/run/durability/),
+[Backup and restore](/docs/run/backup-and-restore/),
+[Health and metrics](/docs/run/health-and-metrics/).

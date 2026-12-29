@@ -166,7 +166,7 @@ fn not_over_erroring_operand_still_raises_22012() {
     );
 }
 
-/// USER-GUIDE guard claim (<https://esuyo.com/tsdb/docs/reference/functions/>): `a / NULLIF(b, 0)` and
+/// USER-GUIDE guard claim (<https://tsdb.esuyo.com/docs/reference/functions/>): `a / NULLIF(b, 0)` and
 /// `CASE WHEN b <> 0 THEN ...` make the guard certain — these never raise
 /// on a zero divisor and return exactly the guarded PostgreSQL rows.
 #[test]
