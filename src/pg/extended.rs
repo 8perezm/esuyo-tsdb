@@ -984,6 +984,37 @@ impl ExtendedQueryHandler for Backend {
         self._on_describe(client, message).await
     }
 
+    /// Close is a pipelined message like the others: after an
+    /// error the rest of the cycle until Sync is consumed
+    /// silently (#596), so a skipped Close neither answers nor
+    /// removes the statement/portal.
+    async fn on_close<C>(&self, client: &mut C, message: Close) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let session = session_state(client, &self.inner.engine);
+        if lock_session(&session).skip_until_sync {
+            return Ok(());
+        }
+        let name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
+        match message.target_type {
+            b'S' => {
+                client.portal_store().rm_statement(name);
+            }
+            b'P' => {
+                client.portal_store().rm_portal(name);
+            }
+            _ => {}
+        }
+        client
+            .send(PgWireBackendMessage::CloseComplete(CloseComplete::new()))
+            .await?;
+        Ok(())
+    }
+
     async fn on_flush<C>(&self, client: &mut C, _message: Flush) -> PgWireResult<()>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -1026,6 +1057,12 @@ impl ExtendedQueryHandler for Backend {
             g.ext_notify_pumped = false;
         }
         client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+        // #596: if this cycle errored, the ReadyForQuery byte
+        // must reflect whether the engine block still exists (a
+        // failed COMMIT ended it: 'I', session usable; a failed
+        // statement inside a block: 'E'). No-op unless the status
+        // is Error, so the success path pays nothing.
+        reconcile_tx_status_after_error(client, &self.inner);
         // Review N4: notifications queued during this extended
         // cycle (the deferred executes just flushed included)
         // are delivered at the sync point, after CommandComplete
@@ -1058,6 +1095,8 @@ impl ExtendedQueryHandler for Backend {
             Ok(p) => Some(p),
             Err(info) => {
                 mark_extended_error(client, &self.inner);
+                // #596 pipeline semantics (below).
+                lock_session(&session).skip_until_sync = true;
                 return Ok(Response::Error(Box::new(info)));
             }
         };
@@ -1070,6 +1109,16 @@ impl ExtendedQueryHandler for Backend {
             Some(&portal.result_column_format),
         )
         .await;
+        // #596: PostgreSQL consumes silently every extended
+        // message after an error until Sync. The deferred-batch
+        // paths already set this; an ordinary Execute error must
+        // too, so a pipelined BEGIN/INSERT after a failed COMMIT
+        // is skipped (not run, not answered 25P02) and the Sync
+        // that follows reports the engine's true state via
+        // `reconcile_tx_status_after_error`.
+        if matches!(resp, Response::Error(_)) {
+            lock_session(&session).skip_until_sync = true;
+        }
         Ok(resp)
     }
 }

@@ -47,6 +47,37 @@ pub(super) fn first_word(s: &str) -> (String, &str) {
     (s[..end].to_ascii_uppercase(), &s[end..])
 }
 
+/// Whether `sql` is a `COMMIT`/`ROLLBACK` statement with the
+/// `AND CHAIN` suffix (comments are whitespace between tokens;
+/// `AND NO CHAIN` is not chaining, and `END` takes no chain
+/// suffix in PostgreSQL).
+pub(super) fn stmt_and_chain(sql: &str) -> bool {
+    // Collect the folded word tokens (comments skipped between
+    // them) and match the exact shapes `COMMIT|ROLLBACK
+    // [WORK|TRANSACTION] AND CHAIN`.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = crate::sql::session_guc::skip_ws_and_comments(sql);
+    loop {
+        let (w, after) = first_word(cur);
+        if w.is_empty() {
+            break;
+        }
+        tokens.push(w);
+        cur = crate::sql::session_guc::skip_ws_and_comments(after);
+    }
+    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["COMMIT" | "ROLLBACK", "AND", "CHAIN"]
+            | [
+                "COMMIT" | "ROLLBACK",
+                "WORK" | "TRANSACTION",
+                "AND",
+                "CHAIN"
+            ]
+    )
+}
+
 pub(super) fn next_token(s: &str) -> (String, &str) {
     let trimmed = s.trim_start();
     let mut end = 0usize;

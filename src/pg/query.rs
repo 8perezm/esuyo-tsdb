@@ -809,6 +809,12 @@ where
             return Response::TransactionStart(Tag::new("BEGIN"));
         }
         SessionCmd::Commit => {
+            // #596 AND CHAIN: a successful ending (including the
+            // aborted-block rollback ending) immediately starts a
+            // fresh block at the same session settings; a failed
+            // publish starts none. PostgreSQL refuses the chained
+            // form outside a block (25P01, handled below).
+            let chained = stmt_and_chain(sql);
             drop_cursors_at_commit(&session);
             let sid = lock_session(&session).seq_session_id;
             // In a multi-statement simple Query the wire status is
@@ -817,12 +823,23 @@ where
             // responses are sent), so an engine-side open block for
             // this session also counts as in-transaction here.
             if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid) {
+                if chained {
+                    return Response::Error(Box::new(err_info(
+                        "25P01",
+                        "COMMIT AND CHAIN can only be used in transaction blocks".to_string(),
+                    )));
+                }
                 send_notice(client, "25001", "there is no transaction in progress").await;
                 lock_session(&session).wrote_in_tx = false;
                 end_tx_params(&session, false);
                 return Response::TransactionEnd(Tag::new("COMMIT"));
             }
-            if tx_status == TransactionStatus::Error {
+            // The engine aborted flag counts too (#596): the
+            // AND CHAIN pre-clear (`clear_aborted_for_rollback_to`)
+            // has already presented this statement as in-transaction
+            // to pgwire, so the wire status alone no longer shows
+            // the aborted block whose COMMIT must tag ROLLBACK.
+            if tx_status == TransactionStatus::Error || inner.engine.explicit_tx_is_aborted(sid) {
                 // COMMIT of a failed block: discard EVERYTHING
                 // staged (PostgreSQL semantics — never a silent
                 // partial publish), warn about any non-transactional
@@ -831,7 +848,9 @@ where
                 let effects = inner.engine.explicit_tx_rollback(sid);
                 lock_session(&session).wrote_in_tx = false;
                 // COMMIT of a failed block rolled everything back,
-                // transactional SETs included.
+                // transactional SETs (and WITH HOLD cursors, as for
+                // ROLLBACK) included.
+                drop_all_cursors(&session);
                 end_tx_params(&session, true);
                 if !effects.is_empty() {
                     send_notice(
@@ -845,6 +864,12 @@ where
                         ),
                     )
                     .await;
+                }
+                if chained {
+                    // PostgreSQL: `COMMIT AND CHAIN` of an aborted
+                    // block starts a fresh block (tag ROLLBACK).
+                    implicit_tx_begin(inner, &session);
+                    return Response::TransactionStart(Tag::new("ROLLBACK"));
                 }
                 return Response::TransactionEnd(Tag::new("ROLLBACK"));
             }
@@ -878,26 +903,45 @@ where
                     if rows > 0 || had_staged_writes {
                         feed_last_write_seq(inner, client).await;
                     }
-                    Response::TransactionEnd(Tag::new("COMMIT"))
+                    if chained {
+                        implicit_tx_begin(inner, &session);
+                        Response::TransactionStart(Tag::new("COMMIT"))
+                    } else {
+                        Response::TransactionEnd(Tag::new("COMMIT"))
+                    }
                 }
                 Ok(Err(e)) => {
-                    // The block has ended with nothing published
-                    // (or, post-marker, recovery owns roll-forward);
-                    // put the wire state in the aborted state so the
-                    // client ends the block with ROLLBACK, as in
-                    // PostgreSQL.
-                    if client.transaction_status() == TransactionStatus::Transaction {
-                        client.set_transaction_status(TransactionStatus::Error);
-                    }
+                    // #596: a failed publish has ENDED the block
+                    // (`explicit_tx_commit` removes it before
+                    // publishing, whatever the error — schema
+                    // change, constraint, outcome-unknown,
+                    // read-only node, …): nothing is published and
+                    // there is no aborted block left to ROLLBACK.
+                    // Roll the session back like a ROLLBACK ending
+                    // (params restore, cursors die) and answer the
+                    // error; both protocols derive the
+                    // ReadyForQuery byte from the engine block's
+                    // existence (simple in `on_query`, extended at
+                    // Sync), so the session reports idle and is
+                    // immediately usable — never aborted.
+                    drop_all_cursors(&session);
+                    end_tx_params(&session, true);
                     Response::Error(Box::new(map_engine_error(&e)))
                 }
-                Err(_) => Response::Error(Box::new(err_info(
-                    "XX000",
-                    "internal error during COMMIT".to_string(),
-                ))),
+                Err(_) => {
+                    drop_all_cursors(&session);
+                    end_tx_params(&session, true);
+                    Response::Error(Box::new(err_info(
+                        "XX000",
+                        "internal error during COMMIT".to_string(),
+                    )))
+                }
             };
         }
         SessionCmd::Rollback => {
+            // #596 AND CHAIN: after the rollback a fresh block
+            // starts (PostgreSQL refuses it outside a block).
+            let chained = stmt_and_chain(sql);
             // A ROLLBACK closes all cursors, including WITH HOLD ones.
             drop_all_cursors(&session);
             // Discard every staged row. Nothing staged was ever
@@ -910,6 +954,12 @@ where
             lock_session(&session).wrote_in_tx = false;
             // Transactional SET: revert params to the BEGIN snapshot.
             end_tx_params(&session, true);
+            if chained && tx_status == TransactionStatus::Idle && !was_active {
+                return Response::Error(Box::new(err_info(
+                    "25P01",
+                    "ROLLBACK AND CHAIN can only be used in transaction blocks".to_string(),
+                )));
+            }
             if tx_status == TransactionStatus::Idle && !was_active {
                 send_notice(client, "25001", "there is no transaction in progress").await;
             } else if !effects.is_empty() {
@@ -923,6 +973,10 @@ where
                     ),
                 )
                 .await;
+            }
+            if chained {
+                implicit_tx_begin(inner, &session);
+                return Response::TransactionStart(Tag::new("ROLLBACK"));
             }
             return Response::TransactionEnd(Tag::new("ROLLBACK"));
         }
@@ -1830,8 +1884,14 @@ impl SimpleQueryHandler for Backend {
                     // (publish, or the no-transaction notice).
                     let resp = handle_sql(&self.inner, client, piece, None, None).await;
                     let is_error = matches!(resp, Response::Error(_));
+                    // #596 AND CHAIN: a TransactionStart answer
+                    // opened the chained block, which stays open
+                    // (explicit) past this piece.
+                    let chained_start = matches!(resp, Response::TransactionStart(_));
                     responses.push(resp);
-                    if was_implicit {
+                    if chained_start {
+                        seg = SimpleSeg::Explicit;
+                    } else if was_implicit {
                         seg = SimpleSeg::None;
                         if is_error {
                             // The failed publish already discarded the
@@ -1855,8 +1915,13 @@ impl SimpleQueryHandler for Backend {
                     // arm; the next piece starts a fresh segment.
                     let resp = handle_sql(&self.inner, client, piece, None, None).await;
                     let is_error = matches!(resp, Response::Error(_));
+                    let chained_start = matches!(resp, Response::TransactionStart(_));
                     responses.push(resp);
-                    seg = SimpleSeg::None;
+                    seg = if chained_start {
+                        SimpleSeg::Explicit
+                    } else {
+                        SimpleSeg::None
+                    };
                     if is_error {
                         break;
                     }

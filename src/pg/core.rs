@@ -1133,7 +1133,11 @@ pub(super) fn clear_aborted_for_rollback_to<C>(client: &mut C, sql: &str)
 where
     C: ClientInfo,
 {
-    if matches!(classify(sql), SessionCmd::RollbackToSavepoint(_))
+    // #596: an `AND CHAIN` ending of an aborted block also starts
+    // a fresh block, so it needs the same pre-clear (pgwire would
+    // otherwise map its TransactionStart from the Error snapshot
+    // back to Error).
+    if (matches!(classify(sql), SessionCmd::RollbackToSavepoint(_)) || stmt_and_chain(sql))
         && client.transaction_status() == TransactionStatus::Error
     {
         client.set_transaction_status(TransactionStatus::Transaction);
@@ -1535,6 +1539,34 @@ where
         client.set_transaction_status(TransactionStatus::Error);
     }
     inner.engine.explicit_tx_mark_aborted(sid);
+}
+
+/// #596: reconcile the wire transaction status with the engine
+/// at an extended-protocol Sync after an error. pgwire maps every
+/// extended `Response::Error` from a Transaction snapshot to the
+/// aborted state ('E'), but a COMMIT (or END) whose publish fails
+/// has already ENDED the engine block (`explicit_tx_commit`
+/// removes it before publishing, whatever the error — 40001
+/// schema change, a constraint, outcome-unknown, a read-only
+/// node, …), so PostgreSQL and the simple protocol (whose
+/// replicated `_on_query` derives the same byte from
+/// `explicit_tx_is_active`) report idle ('I') there and the next
+/// BEGIN works. This is that same engine check for the extended
+/// protocol. It runs only when the status is Error — the success
+/// path never pays for it (and `explicit_tx_is_active` itself is
+/// one relaxed atomic load when no block is open anywhere).
+pub(super) fn reconcile_tx_status_after_error<C>(client: &mut C, inner: &Arc<ServerInner>)
+where
+    C: ClientInfo,
+{
+    if client.transaction_status() != TransactionStatus::Error {
+        return;
+    }
+    let session = session_state(client, &inner.engine);
+    let sid = lock_session(&session).seq_session_id;
+    if !inner.engine.explicit_tx_is_active(sid) {
+        client.set_transaction_status(TransactionStatus::Idle);
+    }
 }
 
 /// Send every pending `LISTEN` notification for this connection's

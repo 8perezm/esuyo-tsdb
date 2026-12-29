@@ -80,7 +80,9 @@ use pgwire::error::{
 
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 
-use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Close, CloseComplete, Execute, Flush, Parse, ParseComplete,
+};
 
 use pgwire::messages::response::{
     GssEncResponse, NoticeResponse, NotificationResponse, ReadyForQuery, SslResponse,
@@ -182,6 +184,7 @@ use self::classify::parse_result_memory_limit_value;
 pub(crate) use self::classify::parse_startup_options;
 use self::classify::split_top_level;
 pub(crate) use self::classify::startup_pair_refusal;
+use self::classify::stmt_and_chain;
 use self::classify::strip_leading_comments;
 use self::classify::take_parse_complete_markers;
 use self::copy_resp::copy_from_file_response;
@@ -213,6 +216,7 @@ use self::core::is_unnamed_portal;
 use self::core::is_write_statement;
 use self::core::mark_extended_error;
 use self::core::pump_notifications_for_client;
+use self::core::reconcile_tx_status_after_error;
 use self::core::run_engine_blocking;
 use self::core::run_engine_blocking_typed_lane;
 use self::core::savepoint_name_token;

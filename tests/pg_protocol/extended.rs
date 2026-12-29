@@ -353,3 +353,434 @@ async fn raw_binary_parameters_and_results() {
     assert_eq!(values[0].as_deref(), Some("2026-12-11 10:00:00"));
     handle.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// #596: a transaction-ending statement must leave the SAME wire
+// transaction state ('I'/'T'/'E' in ReadyForQuery) and session
+// usability on the simple and extended protocols, whether it
+// succeeds or fails. The reported case: a prepared COMMIT that
+// fails with 40001 (concurrent ALTER) ended the engine block, but
+// the extended protocol reported 'E' and every later statement
+// got 25P02, while the simple protocol reported 'I'.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TxProto {
+    Simple,
+    Extended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TxOutcome {
+    error: Option<String>,
+    ready: Option<u8>,
+    tag: Option<String>,
+}
+
+fn tx_outcome(msgs: &[(u8, Vec<u8>)]) -> TxOutcome {
+    TxOutcome {
+        error: error_code(msgs),
+        ready: ready_status(msgs),
+        tag: msgs
+            .iter()
+            .find(|(kind, _)| *kind == b'C')
+            .map(|(_, body)| {
+                String::from_utf8_lossy(body)
+                    .trim_end_matches('\0')
+                    .to_string()
+            }),
+    }
+}
+
+fn tx_ok(ready: u8, tag: &str) -> TxOutcome {
+    TxOutcome {
+        error: None,
+        ready: Some(ready),
+        tag: Some(tag.to_string()),
+    }
+}
+
+fn tx_err(code: &str, ready: u8) -> TxOutcome {
+    TxOutcome {
+        error: Some(code.to_string()),
+        ready: Some(ready),
+        tag: None,
+    }
+}
+
+/// One extended-protocol cycle for `sql` (unnamed Parse/Bind/
+/// Execute/Sync — the prepared-statement path psycopg takes with
+/// `prepare=True`, and the same `do_query` a named statement uses).
+async fn ext_cycle(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    let mut wire = parse_msg("", sql, &[]);
+    wire.extend(bind_msg("", "", &[], &[], &[]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write extended cycle");
+    read_until_ready(stream).await
+}
+
+async fn proto_exec(proto: TxProto, stream: &mut TcpStream, sql: &str) -> TxOutcome {
+    let msgs = match proto {
+        TxProto::Simple => raw_simple(stream, sql).await,
+        TxProto::Extended => ext_cycle(stream, sql).await,
+    };
+    tx_outcome(&msgs)
+}
+
+async fn observer_exec(observer: &mut Client, sql: &str) {
+    observer
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("observer {sql:?}: {e}"));
+}
+
+async fn observer_count(observer: &mut Client, table: &str) -> i64 {
+    let rows = simple_text_rows(observer, &format!("SELECT COUNT(*) FROM {table}")).await;
+    rows[0][0]
+        .as_deref()
+        .expect("count column")
+        .parse::<i64>()
+        .expect("count value")
+}
+
+async fn observer_alter(observer: &mut Client, table: &str) {
+    observer_exec(
+        observer,
+        &format!("ALTER TABLE {table} ADD COLUMN extra LONG DEFAULT 0"),
+    )
+    .await;
+}
+
+/// #596 table test: both protocols, every transaction-ending
+/// statement, success and failure. Each row runs the identical
+/// statement sequence on a simple-protocol connection and on an
+/// extended-protocol (prepared) connection and asserts the same
+/// (error, ReadyForQuery byte, command tag) outcomes, plus the
+/// expected PG outcome per row.
+#[tokio::test(flavor = "multi_thread")]
+async fn tx_end_state_agrees_simple_and_extended_596() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    let protos = [TxProto::Simple, TxProto::Extended];
+    let mut cases_run = 0usize;
+
+    // Rows: a COMMIT/END/COMMIT AND CHAIN whose publish fails with
+    // 40001 (concurrent ALTER under the staged INSERT). The block
+    // is OVER: ReadyForQuery must be 'I' and the next BEGIN must
+    // work (the retry loop the issue asks for).
+    for word in ["COMMIT", "END", "COMMIT AND CHAIN"] {
+        let mut per_proto: Vec<Vec<TxOutcome>> = Vec::new();
+        for (pi, proto) in protos.iter().enumerate() {
+            let table = format!("t596fail_{pi}_{}", word.replace(' ', "_").to_lowercase());
+            observer_exec(
+                &mut observer,
+                &format!("CREATE TABLE {table} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+            )
+            .await;
+            let (mut stream, _) = raw_connect(addr, "esuyo").await;
+            let mut seq = Vec::new();
+            seq.push(proto_exec(*proto, &mut stream, "BEGIN").await);
+            seq.push(
+                proto_exec(
+                    *proto,
+                    &mut stream,
+                    &format!("INSERT INTO {table} VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)"),
+                )
+                .await,
+            );
+            observer_alter(&mut observer, &table).await;
+            seq.push(proto_exec(*proto, &mut stream, word).await);
+            seq.push(proto_exec(*proto, &mut stream, "BEGIN").await);
+            seq.push(proto_exec(*proto, &mut stream, "ROLLBACK").await);
+            assert_eq!(
+                observer_count(&mut observer, &table).await,
+                0,
+                "{word} via {proto:?} published discarded rows"
+            );
+            per_proto.push(seq);
+            cases_run += 1;
+        }
+        let expected = vec![
+            tx_ok(b'T', "BEGIN"),
+            tx_ok(b'T', "INSERT 0 1"),
+            tx_err("40001", b'I'),
+            tx_ok(b'T', "BEGIN"),
+            tx_ok(b'I', "ROLLBACK"),
+        ];
+        assert_eq!(per_proto[0], expected, "{word} simple outcomes");
+        assert_eq!(
+            per_proto[1], expected,
+            "{word} extended outcomes (no 25P02 after failed COMMIT)"
+        );
+        assert_eq!(per_proto[0], per_proto[1], "{word}: protocols disagree");
+    }
+
+    // Rows: successful transaction endings, plain and AND CHAIN.
+    // (word, tag, ready after word, chained?)
+    for (word, tag, ready, chained) in [
+        ("COMMIT", "COMMIT", b'I', false),
+        ("END", "COMMIT", b'I', false),
+        ("ROLLBACK", "ROLLBACK", b'I', false),
+        ("COMMIT AND CHAIN", "COMMIT", b'T', true),
+        ("ROLLBACK AND CHAIN", "ROLLBACK", b'T', true),
+        ("COMMIT AND NO CHAIN", "COMMIT", b'I', false),
+    ] {
+        let mut per_proto: Vec<Vec<TxOutcome>> = Vec::new();
+        for (pi, proto) in protos.iter().enumerate() {
+            let table = format!("t596ok_{pi}_{}", word.replace(' ', "_").to_lowercase());
+            observer_exec(
+                &mut observer,
+                &format!("CREATE TABLE {table} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+            )
+            .await;
+            let (mut stream, _) = raw_connect(addr, "esuyo").await;
+            let ins1 = format!("INSERT INTO {table} VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)");
+            let ins2 = format!("INSERT INTO {table} VALUES (2, '2026-12-02 01:00:00', 'B', 2.5)");
+            let mut seq = Vec::new();
+            seq.push(proto_exec(*proto, &mut stream, "BEGIN").await);
+            seq.push(proto_exec(*proto, &mut stream, &ins1).await);
+            seq.push(proto_exec(*proto, &mut stream, word).await);
+            if chained {
+                // The chain started a fresh block: this INSERT
+                // stages, and the ROLLBACK discards only it.
+                seq.push(proto_exec(*proto, &mut stream, &ins2).await);
+                seq.push(proto_exec(*proto, &mut stream, "ROLLBACK").await);
+            } else {
+                // The block ended: a new BEGIN works at once.
+                seq.push(proto_exec(*proto, &mut stream, "BEGIN").await);
+                seq.push(proto_exec(*proto, &mut stream, "ROLLBACK").await);
+            }
+            // END is COMMIT (tag COMMIT, row publishes); only the
+            // ROLLBACK forms discard the staged row.
+            let want_count = if word.starts_with("ROLLBACK") { 0 } else { 1 };
+            assert_eq!(
+                observer_count(&mut observer, &table).await,
+                want_count,
+                "{word} via {proto:?}"
+            );
+            per_proto.push(seq);
+            cases_run += 1;
+        }
+        let mut expected = vec![
+            tx_ok(b'T', "BEGIN"),
+            tx_ok(b'T', "INSERT 0 1"),
+            tx_ok(ready, tag),
+        ];
+        if chained {
+            expected.push(tx_ok(b'T', "INSERT 0 1"));
+            expected.push(tx_ok(b'I', "ROLLBACK"));
+        } else {
+            expected.push(outcome_begin());
+            expected.push(tx_ok(b'I', "ROLLBACK"));
+        }
+        assert_eq!(per_proto[0], expected, "{word} simple outcomes");
+        assert_eq!(per_proto[1], expected, "{word} extended outcomes");
+        assert_eq!(per_proto[0], per_proto[1], "{word}: protocols disagree");
+    }
+
+    // Rows: endings of an aborted block. COMMIT answers with the
+    // ROLLBACK tag; readiness after a plain ending is 'I', after
+    // AND CHAIN a fresh block is open ('T').
+    for (word, tag, ready, chained) in [
+        ("COMMIT", "ROLLBACK", b'I', false),
+        ("ROLLBACK", "ROLLBACK", b'I', false),
+        ("COMMIT AND CHAIN", "ROLLBACK", b'T', true),
+        ("ROLLBACK AND CHAIN", "ROLLBACK", b'T', true),
+    ] {
+        let mut per_proto: Vec<Vec<TxOutcome>> = Vec::new();
+        for (pi, proto) in protos.iter().enumerate() {
+            let table = format!("t596ab_{pi}_{}", word.replace(' ', "_").to_lowercase());
+            observer_exec(
+                &mut observer,
+                &format!("CREATE TABLE {table} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+            )
+            .await;
+            let (mut stream, _) = raw_connect(addr, "esuyo").await;
+            let mut seq = Vec::new();
+            seq.push(proto_exec(*proto, &mut stream, "BEGIN").await);
+            seq.push(
+                proto_exec(
+                    *proto,
+                    &mut stream,
+                    &format!("INSERT INTO {table}_nope VALUES (1)"),
+                )
+                .await,
+            );
+            seq.push(proto_exec(*proto, &mut stream, "SELECT 1").await);
+            seq.push(proto_exec(*proto, &mut stream, word).await);
+            seq.push(proto_exec(*proto, &mut stream, "ROLLBACK").await);
+            per_proto.push(seq);
+            cases_run += 1;
+        }
+        let expected = vec![
+            tx_ok(b'T', "BEGIN"),
+            tx_err("42P01", b'E'),
+            tx_err("25P02", b'E'),
+            tx_ok(ready, tag),
+            // Plain endings: ROLLBACK is a no-tx notice, still 'I'
+            // with the ROLLBACK tag. Chained endings: the ROLLBACK
+            // ends the fresh chained block, also 'I'/ROLLBACK.
+            tx_ok(b'I', "ROLLBACK"),
+        ];
+        assert_eq!(per_proto[0], expected, "aborted {word} simple outcomes");
+        assert_eq!(per_proto[1], expected, "aborted {word} extended outcomes");
+        assert_eq!(
+            per_proto[0], per_proto[1],
+            "aborted {word}: protocols disagree"
+        );
+        let _ = chained;
+    }
+
+    // Rows: AND CHAIN outside a transaction block is an error in
+    // PostgreSQL (25P01), leaving the session idle and usable.
+    for word in ["COMMIT AND CHAIN", "ROLLBACK AND CHAIN"] {
+        let mut per_proto: Vec<Vec<TxOutcome>> = Vec::new();
+        for proto in protos {
+            let (mut stream, _) = raw_connect(addr, "esuyo").await;
+            let mut seq = Vec::new();
+            seq.push(proto_exec(proto, &mut stream, word).await);
+            seq.push(proto_exec(proto, &mut stream, "BEGIN").await);
+            seq.push(proto_exec(proto, &mut stream, "ROLLBACK").await);
+            per_proto.push(seq);
+            cases_run += 1;
+        }
+        let expected = vec![
+            tx_err("25P01", b'I'),
+            tx_ok(b'T', "BEGIN"),
+            tx_ok(b'I', "ROLLBACK"),
+        ];
+        assert_eq!(per_proto[0], expected, "no-tx {word} simple outcomes");
+        assert_eq!(per_proto[1], expected, "no-tx {word} extended outcomes");
+    }
+
+    // Row: an autocommit statement error leaves 'I' on both
+    // protocols (the reconcile must not invent a transaction).
+    for (pi, proto) in protos.iter().enumerate() {
+        let table = format!("t596ac_{pi}");
+        observer_exec(
+            &mut observer,
+            &format!("CREATE TABLE {table} (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)"),
+        )
+        .await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        let bad = proto_exec(*proto, &mut stream, "INSERT INTO t596_nope VALUES (1)").await;
+        assert_eq!(bad, tx_err("42P01", b'I'), "autocommit error via {proto:?}");
+        let begin = proto_exec(*proto, &mut stream, "BEGIN").await;
+        assert_eq!(
+            begin,
+            outcome_begin(),
+            "BEGIN after autocommit error via {proto:?}"
+        );
+        let _ = proto_exec(*proto, &mut stream, "ROLLBACK").await;
+        cases_run += 1;
+    }
+
+    assert!(
+        cases_run >= 20,
+        "table test must cover many protocol cases, ran {cases_run}"
+    );
+    handle.shutdown().await;
+}
+
+fn outcome_begin() -> TxOutcome {
+    tx_ok(b'T', "BEGIN")
+}
+
+/// #596 pipelined rows (extended protocol): messages sent before
+/// the Sync that follows an error are consumed silently until
+/// Sync (PostgreSQL pipeline semantics), and the ReadyForQuery
+/// byte at that Sync reflects the engine state — 'I' after a
+/// failed COMMIT ended the block, 'E' while an aborted block is
+/// still open.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_after_tx_end_error_skips_until_sync_596() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(
+        &mut observer,
+        "CREATE TABLE t596pipe (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE)",
+    )
+    .await;
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    assert_eq!(
+        tx_outcome(
+            &ext_cycle(
+                &mut stream,
+                "INSERT INTO t596pipe VALUES (1, '2026-12-01 01:00:00', 'A', 1.5)",
+            )
+            .await
+        ),
+        tx_ok(b'T', "INSERT 0 1")
+    );
+    observer_alter(&mut observer, "t596pipe").await;
+
+    // One write: failed COMMIT cycle, then BEGIN and INSERT
+    // cycles, then a single Sync. Only the COMMIT cycle answers
+    // (ParseComplete, BindComplete, ErrorResponse); the rest of
+    // the pipeline is skipped, and Sync reports idle.
+    let cycle = |sql: &str| {
+        let mut wire = parse_msg("", sql, &[]);
+        wire.extend(bind_msg("", "", &[], &[], &[]));
+        wire.extend(execute_msg("", 0));
+        wire
+    };
+    let mut wire = cycle("COMMIT");
+    wire.extend(cycle("BEGIN"));
+    wire.extend(cycle(
+        "INSERT INTO t596pipe VALUES (2, '2026-12-02 01:00:00', 'B', 2.5, 9)",
+    ));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write pipeline");
+    let msgs = read_until_ready(&mut stream).await;
+    let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![b'1', b'2', b'E', b'Z'],
+        "pipeline after failed COMMIT: only the failing cycle answers: {msgs:?}"
+    );
+    assert_eq!(error_code(&msgs).as_deref(), Some("40001"));
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+    assert_eq!(
+        observer_count(&mut observer, "t596pipe").await,
+        0,
+        "pipelined INSERT after failed COMMIT must not execute"
+    );
+
+    // The session is usable in the next cycle, as the issue asks.
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    // An error inside the block, with a ROLLBACK pipelined before
+    // the Sync: the ROLLBACK is skipped, Sync still reports the
+    // aborted block ('E'), and the next cycle's ROLLBACK ends it.
+    let mut wire = cycle("INSERT INTO t596_nope VALUES (1)");
+    wire.extend(cycle("ROLLBACK"));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write pipeline2");
+    let msgs = read_until_ready(&mut stream).await;
+    let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![b'1', b'2', b'E', b'Z'],
+        "pipelined ROLLBACK after an error is skipped until Sync: {msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), Some(b'E'));
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+        tx_ok(b'I', "ROLLBACK")
+    );
+    assert_eq!(
+        tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+        tx_ok(b'T', "BEGIN")
+    );
+    let _ = ext_cycle(&mut stream, "ROLLBACK").await;
+
+    handle.shutdown().await;
+}
