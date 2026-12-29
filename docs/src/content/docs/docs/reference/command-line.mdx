@@ -57,11 +57,14 @@ See [Memory limits](/docs/run/memory-limits/).
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--copy-dir <dir>` | off | allow `COPY ... FROM` and `TO` files inside this folder (Linux) |
-| `--copy-file-max-bytes <n>` | `1073741824` | largest file for one such `COPY` |
+| `--copy-dir <dir>` | off | allow `COPY ... FROM` and `TO` files inside this folder (Linux; superuser sessions only — table privileges alone never reach a server file) |
+| `--copy-file-max-bytes <n>` | `1073741824` | largest file for one such server-side `COPY` |
 | `--copy-chunk-rows <n>` | `100000` | rows handled at a time by `COPY FROM STDIN` |
 
-The copy folder must be separate from the data folder.
+The copy folder must be separate from the data folder. Both conditions apply
+to a server-side `COPY`: the folder is named here, and the session's current
+role is a superuser. See [Copy](/docs/write/copy/) and
+[Users and privileges](/docs/run/users-and-privileges/).
 
 ### Durability and the write-ahead log
 
@@ -155,7 +158,7 @@ These work on folders. See
 | Command | Meaning |
 |---|---|
 | `backup <data-dir> <dest> [--allow-corrupt]` | copy a stopped server's data |
-| `backup --online <dest>` | back up a running server; takes `--addr`, `--user`, `--password-file`, `--incremental-from`, `--rate-limit-mb-s`, `--prefer-follower`, `--allow-corrupt` |
+| `backup --online <dest>` | back up a running server; the `--user` login must be a superuser; takes `--addr`, `--user`, `--password-file`, `--incremental-from`, `--rate-limit-mb-s`, `--prefer-follower`, `--allow-corrupt` |
 | `restore <backup> <data-dir> [--until <seq> --wal-dir <dir>] [--allow-corrupt]` | restore into an empty folder |
 | `verify <backup> [--deep]` | check a backup |
 | `verify-data <data-dir>` | check a stopped server's files |

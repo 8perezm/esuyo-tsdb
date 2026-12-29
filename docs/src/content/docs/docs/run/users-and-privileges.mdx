@@ -66,6 +66,35 @@ GRANT SELECT (ts, amount) ON orders TO PUBLIC;
 tables created later, use `ALTER DEFAULT PRIVILEGES`. To let a role create
 tables, run `GRANT CREATE ON SCHEMA public TO` that role.
 
+## Server paths
+
+Statements that read or write a path on the server's machine need your
+session's current role to be a superuser:
+
+- `COPY ... FROM 'file'` and `COPY ... TO 'file'`, including
+  `COPY (query) TO 'file'`
+- `BACKUP TO 'dir'`
+
+Table privileges do not substitute for this. `INSERT` and `SELECT` still govern
+`COPY ... FROM STDIN`, `COPY ... TO STDOUT` and a client's `\copy`; they never
+reach a server file. For server-side `COPY`, the server also needs
+`--copy-dir` (see [Command line](/docs/reference/command-line/)).
+
+It is the current role that counts, after any `SET ROLE` or
+`SET SESSION AUTHORIZATION`. A superuser who switches to a non-superuser role
+loses server-path access until the current role is a superuser again. Creating
+a role named `pg_read_server_files` or `pg_write_server_files` grants nothing:
+only being a superuser counts here.
+
+Through the [gateway](/docs/run/gateway/), your own login counts in the same
+way. The gateway's backend login to the nodes does not lend its authority to
+your session, so a non-superuser client is refused for these statements and a
+superuser client can use them.
+
+Always connect with a user name. A connection that arrives with no user name,
+or an empty one, is refused in every authentication mode; it is never treated
+as the administrator account.
+
 ## Remove access
 
 Grants and revokes apply from the next statement of every session. Revoke a

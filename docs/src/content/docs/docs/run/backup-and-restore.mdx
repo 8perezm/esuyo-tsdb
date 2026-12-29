@@ -27,9 +27,14 @@ esuyo-server admin backup --online /backups/full \
 BACKUP-ONLINE dest=/backups/full wal_seq=2 term=1 files=13 bytes=485 manifest_sha256=7ba242892b16...
 ```
 
-The destination must not exist or must be empty. Use an absolute path. Only a
-superuser can take a backup. The same backup in SQL is
-`BACKUP TO '/backups/full'`.
+The destination must not exist or must be empty. Use an absolute path. An
+online backup needs a superuser: for `admin backup --online` that is the
+`--user` you log in with, and in SQL it is your session's current role (after
+any `SET ROLE`). The same backup in SQL is `BACKUP TO '/backups/full'`. Through
+the [gateway](/docs/run/gateway/), your own client role counts, not the
+gateway's backend login to the node, so a non-superuser client is refused
+before the destination is created. See
+[Users and privileges](/docs/run/users-and-privileges/).
 
 The backup is the data as it was at one moment, at log position `wal_seq`.
 Writes that arrive after it are not included.
