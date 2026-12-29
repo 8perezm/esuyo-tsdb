@@ -3571,3 +3571,86 @@ fn snap1_chunk_crc_detects_flipped_data_byte() {
     h2.update(&data);
     assert_ne!(h2.finish(), good, "flipped chunk byte must change CRC");
 }
+
+/// #526 (lib level): `wait_applied_after_commit_cancellable` — the
+/// shared post-commit apply wait behind the maintenance wait —
+/// returns Ok at once for an already-applied index, and ends
+/// promptly with a clear core-stopped error (not the 65 s deadline)
+/// once the Raft core has stopped. N=1 stopped-core wait + N=1
+/// already-applied wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_applied_after_commit_ends_on_core_stopped_526() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).expect("root");
+    let (engine, state) = make_engine_and_state(&root, 1);
+    engine.init_replication().expect("init replication");
+    let rcfg = RaftConfig {
+        raft_id: 1,
+        peers: vec![(1, "127.0.0.1:1".to_string())],
+        dial_overrides: BTreeMap::new(),
+        election_timeout_min_ms: 300,
+        election_timeout_max_ms: 600,
+        heartbeat_ms: 60,
+        read_mode: RaftReadMode::default(),
+        write_timeout_ms: 10_000,
+        secret: None,
+        faults: Arc::new(FaultControl::new()),
+    };
+    let runtime = start_raft_node(Arc::clone(&engine), Arc::clone(&state), rcfg)
+        .await
+        .expect("raft node starts");
+    // Already-applied index: Ok at once (poll until the single node
+    // has applied its first entry so applied_seq >= 1).
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while state.applied_seq() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "#526: single node never applied its first entry"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let applied = state.applied_seq();
+    runtime
+        .wait_applied_after_commit_cancellable(&state, applied - 1, &|| Ok(()))
+        .expect("#526: already-applied index must wait Ok");
+    runtime.shutdown().await;
+    assert!(
+        runtime.core_stopped(),
+        "#526: core must report stopped after shutdown (N=1)"
+    );
+    // Unreachable index on the stopped core: must end promptly with
+    // a core-stopped error, in a thread bounded by recv_timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rt2 = Arc::clone(&runtime);
+    let state2 = Arc::clone(&state);
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let r = rt2
+            .wait_applied_after_commit_cancellable(&state2, u64::MAX / 2, &|| Ok(()))
+            .map_err(|e| format!("{e:?}"));
+        let _ = tx.send((t0.elapsed(), r));
+    });
+    let (elapsed, res) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| {
+            panic!(
+                "#526: post-commit apply wait did not end within 10 s on a \
+             stopped core (pre-fix shape burns the full 65 s deadline)"
+            )
+        });
+    eprintln!("526-lib: N=1 stopped-core wait returned in {elapsed:?} res={res:?}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "#526: stopped-core wait took {elapsed:?}"
+    );
+    let err = res.expect_err("#526: unreachable index on stopped core must error");
+    assert!(
+        err.contains("core stopped"),
+        "#526: error must name the stopped core, got: {err}"
+    );
+    // Already-applied target still succeeds (applied check wins).
+    runtime
+        .wait_applied_after_commit_cancellable(&state, applied - 1, &|| Ok(()))
+        .expect("#526: already-applied index stays Ok on a stopped core");
+}

@@ -128,12 +128,8 @@ pub(super) fn raft_propose_one(
 ) -> Result<u64> {
     let rx = rt.pipeline_submit(entries)?;
     let idx = rt.await_pipeline_reply(rx)?;
-    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
-        return Err(Error::OutcomeUnknown(format!(
-            "raft entry {idx} committed but not yet applied on this leader; \
-             outcome unknown — re-read the row count before retrying"
-        )));
-    }
+    // #526: shared post-commit apply wait (prompt core-stopped error).
+    rt.wait_applied_after_commit_cancellable(state, idx, &|| Ok(()))?;
     Ok(idx)
 }
 
@@ -164,12 +160,8 @@ pub(super) fn raft_abort_tx(engine: &crate::Engine, txid: u64) -> Result<()> {
     // TX_ABORT (`tx_discard_registered`) takes the table commit
     // guard, which a concurrent COPY commit / unique INSERT can hold
     // while waiting for the write gate or barrier submit lock.
-    if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
-        return Err(Error::OutcomeUnknown(format!(
-            "raft TX_ABORT entry {idx} committed but not yet applied on this leader; \
-             outcome unknown - re-read the row count before retrying"
-        )));
-    }
+    // #526: shared post-commit apply wait (prompt core-stopped error).
+    rt.wait_applied_after_commit_cancellable(&state, idx, &|| Ok(()))?;
     Ok(())
 }
 
@@ -635,12 +627,8 @@ pub(super) fn commit_txs_group_raft(
         drop(_delete_guards);
         drop(_barrier);
         drop(_gate);
-        if !state.wait_for_seq(idx + 1, std::time::Duration::from_secs(65)) {
-            return Err(Error::OutcomeUnknown(format!(
-                "raft entry {idx} committed but not yet applied on this leader; \
-                 outcome unknown — re-read the row count before retrying"
-            )));
-        }
+        // #526: shared post-commit apply wait (prompt core-stopped error).
+        rt.wait_applied_after_commit_cancellable(&state, idx, &|| Ok(()))?;
         let mut outcomes: Vec<Option<TxOutcome>> = Vec::with_capacity(txs.len());
         for (tx, _) in txs.iter_mut() {
             tx.resolved = true;
