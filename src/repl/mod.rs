@@ -19,4 +19,6 @@ pub use record::{
     DeletePartitionCommit, DeletePartitionMeta, LogRecord, RecordKind, UpdateColumnPatch,
     UpdatePartitionCommit,
 };
-pub use state::{AckMode, RaftStatusInfo, ReplConfig, ReplMode, ReplState, Role};
+pub use state::{
+    AckMode, RaftStatusInfo, ReplConfig, ReplMode, ReplState, Role, DEFAULT_WAL_RETAIN_BYTES,
+};

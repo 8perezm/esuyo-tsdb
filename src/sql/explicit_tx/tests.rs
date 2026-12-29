@@ -3563,15 +3563,33 @@ fn multi_partition_commit_does_not_sync_serially_382() {
     engine
         .execute_in_session("UPDATE t SET px = 100 WHERE px = 4", sid)
         .expect("update");
-    crate::set_slow_fsync_ms(200);
-    let started = std::time::Instant::now();
+    // #564: overlap evidence instead of a wall-clock bound. Why-
+    // line: before = commit elapsed < 2500 ms; after = max
+    // concurrent sync-entry intervals >= 3, because on a loaded
+    // host real fsyncs stretch a perfectly parallel commit past
+    // any fixed bound (recorded 10.516 s failures on both trees),
+    // while serial syncs can never overlap.
+    crate::set_slow_fsync_ms(300);
+    crate::set_sync_interval_recording(true);
+    let _ = crate::take_sync_intervals();
     let committed = engine.explicit_tx_commit(sid, None);
-    let elapsed = started.elapsed();
+    let commit_intervals = crate::take_sync_intervals();
+    crate::set_sync_interval_recording(false);
     crate::set_slow_fsync_ms(0);
     committed.expect("commit");
+    let commit_overlap = crate::max_concurrent_sync_intervals(&commit_intervals);
+    eprintln!(
+        "multi_partition_commit_does_not_sync_serially_382 N={} \
+         commit_overlap={} (serial syncs overlap=1)",
+        commit_intervals.len(),
+        commit_overlap
+    );
     assert!(
-        elapsed < std::time::Duration::from_millis(2500),
-        "COMMIT {elapsed:?}"
+        commit_overlap >= 3,
+        "COMMIT over 6 partitions never synced side by side: max \
+         concurrent sync entries {commit_overlap} from {} intervals \
+         (serial would be 1)",
+        commit_intervals.len()
     );
     assert_eq!(count(&engine, "t"), 54);
 }

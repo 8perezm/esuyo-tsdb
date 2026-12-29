@@ -55,6 +55,25 @@ fn seg_name(txid: u64, col: &str) -> String {
     format!(".seg-{txid}--{col}")
 }
 
+/// Live column file for `part`, resolving `CURRENT` the way
+/// `resolve_storage_dir` does (generation dir when flipped, else
+/// the legacy root). #556: the start-0 segment roll-forward now
+/// publishes by CURRENT flip, so merged columns sit in `gen-N`,
+/// not the partition root — the assertions below check the
+/// resolved live file, same intent as before.
+fn live_file(part: &Path, col: &str) -> PathBuf {
+    if let Ok(text) = fs::read_to_string(part.join("CURRENT")) {
+        let name = text.trim();
+        if name
+            .strip_prefix("gen-")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return part.join(name).join(col);
+        }
+    }
+    part.join(col)
+}
+
 fn write_segments(part: &Path, txid: u64, cols: &[ColumnDef]) {
     fs::create_dir_all(part).expect("seg partition dir");
     for def in cols {
@@ -135,7 +154,7 @@ fn stale_epoch_v2_journal_picks_matching_version() {
     let (version, names) = schema_of(&p3);
     assert_eq!(version, 2, "journal schema version must be honoured");
     assert_eq!(names, vec!["ts", "sym", "px", "extra"]);
-    let extra = p3.join("extra");
+    let extra = live_file(&p3, "extra");
     assert_eq!(
         fs::metadata(&extra).expect("extra live file").len() as usize,
         cols2()[3].width(),
@@ -169,7 +188,10 @@ fn cold_tier_only_schema_found_across_roots() {
     let (version, names) = schema_of(&p3);
     assert_eq!(version, 1);
     assert_eq!(names, vec!["ts", "sym", "px"]);
-    assert!(p3.join("ts").exists(), "segment merged into live file");
+    assert!(
+        live_file(&p3, "ts").exists(),
+        "segment merged into live file"
+    );
     assert!(!journal.exists(), "journal deleted after roll-forward");
 }
 
@@ -222,7 +244,10 @@ fn table_level_sentinel_schema_used_on_exact_match() {
     let (version, names) = schema_of(&p3);
     assert_eq!(version, 2);
     assert_eq!(names, vec!["ts", "sym", "px", "extra"]);
-    assert!(p3.join("extra").exists(), "segment merged into live file");
+    assert!(
+        live_file(&p3, "extra").exists(),
+        "segment merged into live file"
+    );
 }
 
 /// Fast path: the target partition already holds a `.schema` at the
@@ -244,5 +269,8 @@ fn fast_path_target_partition_schema_matches() {
     let (version, names) = schema_of(&p3);
     assert_eq!(version, 2);
     assert_eq!(names, vec!["ts", "sym", "px", "extra"]);
-    assert!(p3.join("extra").exists(), "segment merged into live file");
+    assert!(
+        live_file(&p3, "extra").exists(),
+        "segment merged into live file"
+    );
 }
