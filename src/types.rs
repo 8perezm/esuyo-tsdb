@@ -58,7 +58,7 @@ pub const NUMERIC16_NULL: i128 = i128::MIN;
 /// Null sentinel for `Uuid` columns: the all-zero GUID, matching kdb+.
 /// PostgreSQL treats all-zero as an ordinary UUID value; this engine
 /// reserves it for NULL and rejects it on value-bearing writes (see
-/// `docs/KDB-PARITY.md`).
+/// <https://esuyo.com/tsdb/docs/model/data-types/>).
 pub const UUID_NULL: crate::uuid::Uuid = crate::uuid::Uuid::from_bytes([0u8; 16]);
 
 /// Storage byte for a NULL boolean. `0`/`1` are false/true; `2` is NULL.

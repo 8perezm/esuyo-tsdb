@@ -1,0 +1,136 @@
+---
+title: Catalog views
+description: The views and functions that clients, tools and monitoring can query.
+---
+
+Drivers, `psql`, Grafana and database browsers find tables through the
+PostgreSQL catalogs. You can query them too. All are read-only.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES ('2026-12-11 10:00:00', 'boiler', 71.5);
+CREATE TABLE sensors (id LONG PRIMARY KEY, name TEXT NOT NULL);
+```
+
+## Tables and columns
+
+```sql
+SELECT column_name, data_type FROM information_schema.columns
+WHERE table_name = 'readings' ORDER BY ordinal_position;
+```
+
+```text title="Result"
+ column_name |          data_type
+-------------+-----------------------------
+ ts          | timestamp without time zone
+ sensor      | character varying
+ temperature | double precision
+(3 rows)
+```
+
+| View | Lists |
+|---|---|
+| `information_schema.schemata`, `.tables`, `.columns`, `.views` | schemas, tables and views, columns |
+| `information_schema.table_constraints`, `.key_column_usage`, `.constraint_column_usage`, `.check_constraints` | constraints |
+| `pg_tables`, `pg_indexes` | tables, indexes with their definitions |
+| `pg_class`, `pg_attribute`, `pg_type`, `pg_namespace` | the core PostgreSQL catalogs |
+| `pg_constraint`, `pg_index`, `pg_attrdef` | constraints, indexes, column defaults |
+| `pg_database`, `pg_settings` | the database, settings |
+
+The other `pg_catalog` tables exist so that tools can query them; those
+that do not apply to esuyo tsdb are empty.
+
+## Table information
+
+`esuyo_table_info` shows the time column, the clustering column, and the size of
+each table.
+
+```sql
+SELECT table_name, designated_timestamp, row_count, partition_count
+FROM esuyo_table_info ORDER BY table_name;
+```
+
+```text title="Result"
+ table_name | designated_timestamp | row_count | partition_count
+------------+----------------------+-----------+-----------------
+ readings   | ts                   |         1 |               1
+ sensors    |                      |         0 |               0
+(2 rows)
+```
+
+It also has `cluster_by` and `schema_version`.
+
+## Activity and statistics
+
+| View | Shows |
+|---|---|
+| `pg_stat_activity` | one row per connection: `pid`, `usename`, `application_name`, `client_addr`, `state`, `query`, `query_start`, `backend_start` |
+| `pg_stat_database` | connections, commits, rollbacks, rows inserted, updated, deleted, deadlocks |
+| `pg_stat_user_tables` | per table: live rows, rows inserted, updated, deleted, last vacuum |
+| `pg_stat_statements` | counts and times by kind of statement, such as `select` or `insert`; no query text |
+| `pg_locks` | row and table locks held by `FOR UPDATE` and `FOR SHARE` |
+| `pg_tier_partitions` | per day: storage tier, bytes, rows |
+
+```sql
+SELECT relname, n_live_tup FROM pg_stat_user_tables
+WHERE relname = 'readings';
+```
+
+```text title="Result"
+ relname  | n_live_tup
+----------+------------
+ readings |          1
+(1 row)
+```
+
+To stop a statement or connection that you own, use the `pid` with
+`pg_cancel_backend(pid)` or `pg_terminate_backend(pid)`.
+
+## Users and privileges
+
+| View | Shows |
+|---|---|
+| `pg_roles`, `pg_user`, `pg_auth_members` | roles and memberships |
+| `pg_authid` | roles with password verifiers; administrator only |
+| `information_schema.role_table_grants`, `.table_privileges` | table privileges |
+| `information_schema.role_column_grants`, `.column_privileges` | column privileges |
+
+See [Users and privileges](/tsdb/docs/run/users-and-privileges/).
+
+## Replication
+
+`SELECT * FROM esuyo_replication` returns the node's status: `role`, `term`,
+`leader`, `applied_seq`, `last_write_seq`, `ack_mode`, `replica_count` and the
+log positions. `SHOW esuyo_role` returns `standalone`, `leader` or `replica`.
+See [Replication](/tsdb/docs/run/replication/).
+
+## Settings
+
+```sql
+SHOW server_version;
+```
+
+```text title="Result"
+    server_version
+-----------------------
+ 16.0 (esuyo-tsdb 0.1)
+(1 row)
+```
+
+`SHOW ALL` lists every setting, including `esuyo_role`,
+`esuyo_applied_seq`, `esuyo_query_memory_limit`,
+`esuyo_result_memory_limit` and `esuyo_timestamp_precision`.
+
+## Helper functions
+
+| Function | Returns |
+|---|---|
+| `pg_table_size`, `pg_relation_size`, `pg_total_relation_size(table)` | bytes used by a table |
+| `pg_size_pretty(bytes)` | a readable size |
+| `pg_get_indexdef(oid)`, `pg_get_constraintdef(oid)` | definitions |
+| `pg_get_serial_sequence(table, column)` | the sequence of a serial column |
+| `has_table_privilege(table, privilege)` | whether you have it |
+| `format_type(oid, typmod)`, `to_regtype(name)`, `pg_get_userbyid(oid)` | names and ids |
+
+The `psql` commands `\dt`, `\d`, `\di`, `\dv`, `\du` and `\gdesc` work as
+usual.

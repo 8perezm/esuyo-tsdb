@@ -1,0 +1,313 @@
+---
+title: Functions
+description: Scalar, aggregate, window and time-series functions, with signatures and example values.
+---
+
+Function names are not case-sensitive. Most functions return NULL when an
+argument is NULL. In the tables, `ts` stands for the timestamp
+`'2026-12-11 10:23:45'`.
+
+## Maths
+
+| Function | Meaning | Example | Result |
+|---|---|---|---|
+| `abs(x)` | absolute value | `abs(-7)` | `7` |
+| `sign(x)`, `signum(x)` | -1, 0 or 1 | `sign(-3)` | `-1` |
+| `ceil(x)`, `ceiling(x)` | round up | `ceil(1.2)` | `2` |
+| `floor(x)` | round down | `floor(1.8)` | `1` |
+| `round(x [, digits])` | round | `round(3.14159, 2)` | `3.14` |
+| `trunc(x [, digits])` | round toward zero | `trunc(-1.8)` | `-1` |
+| `sqrt(x)`, `cbrt(x)` | square and cube root | `cbrt(27)` | `3` |
+| `power(x, y)` | x to the power y, also `x ^ y` | `power(2, 10)` | `1024` |
+| `exp(x)`, `ln(x)` | e to the x, natural log | `exp(1)` | `2.718281828459045` |
+| `log(x)`, `log10(x)` | base 10 logarithm | `log(100)` | `2` |
+| `log(b, x)` | logarithm in base b | `log(2, 8)` | `3` |
+| `mod(a, b)`, `a % b` | remainder | `mod(7, 3)` | `1` |
+| `div(a, b)` | integer quotient, toward zero | `div(-7, 3)` | `-2` |
+| `pi()` | pi | `pi()` | `3.141592653589793` |
+| `sin`, `cos`, `tan(x)` | trigonometry, radians | `cos(0)` | `1` |
+| `asin`, `acos`, `atan(x)` | inverse trigonometry | `asin(1)` | `1.5707963267948966` |
+| `atan2(y, x)` | angle of a point | `atan2(1, 1)` | `0.7853981633974483` |
+| `random()` | number from 0 up to 1 | `random() < 1` | `t` |
+| `width_bucket(x, low, high, n)` | bucket number of x | `width_bucket(5, 0, 10, 2)` | `2` |
+| `xbar(width, x)`, `bar(width, x)` | round x down to a multiple | `xbar(5, 12)` | `10` |
+
+Integer division keeps integers: `7/2` is `3`, `7.0/2` is `3.5`. Division by
+zero and arguments outside a function's range are errors.
+
+## Comparison and conditions
+
+| Function | Meaning | Example | Result |
+|---|---|---|---|
+| `coalesce(a, b, ...)`, `ifnull(a, b)` | first value that is not NULL | `coalesce(NULL, 'none')` | `none` |
+| `nullif(a, b)` | NULL when equal | `nullif(5, 5)` | NULL |
+| `iif(cond, a, b)` | a when true, else b | `iif(1 > 0, 'yes', 'no')` | `yes` |
+| `greatest(...)`, `least(...)` | largest, smallest argument | `greatest(3, 9, 4)` | `9` |
+
+`CASE`, `CAST(x AS type)`, `x::type`, `IN`, `BETWEEN`, `IS [NOT] DISTINCT FROM`,
+`ANY` and `ALL` also work.
+
+## Text
+
+| Function | Meaning | Example | Result |
+|---|---|---|---|
+| `length(s)` | characters | `length('héllo')` | `5` |
+| `lower(s)`, `upper(s)`, `initcap(s)` | change case | `initcap('boiler room')` | `Boiler Room` |
+| `a \|\| b` | join two values | `'ab' \|\| 'cd'` | `abcd` |
+| `concat(...)` | join, skipping NULL | `concat('a', 1, NULL, 'b')` | `a1b` |
+| `concat_ws(sep, ...)` | join with a separator | `concat_ws('-', 'a', 'b')` | `a-b` |
+| `format(fmt, ...)` | `%s`, `%I`, `%L` formatting | `format('%s rows', 5)` | `5 rows` |
+| `substring(s, start [, len])`, `substr` | part of a string | `substr('boiler', 4)` | `ler` |
+| `left(s, n)`, `right(s, n)` | first or last n | `left('boiler', 3)` | `boi` |
+| `strpos(s, sub)` | position, 0 if absent | `strpos('boiler', 'il')` | `3` |
+| `starts_with(s, prefix)` | prefix test | `starts_with('boiler', 'boi')` | `t` |
+| `replace(s, from, to)` | replace every match | `replace('a-b', '-', '+')` | `a+b` |
+| `translate(s, from, to)` | replace characters | `translate('12345', '143', 'ax')` | `a2x5` |
+| `overlay(s PLACING r FROM n FOR len)` | replace a section | `overlay('boiler' placing 'XX' from 2 for 3)` | `bXXer` |
+| `trim(s)`, `btrim`, `ltrim`, `rtrim(s [, chars])` | strip characters | `btrim('xxaxx', 'x')` | `a` |
+| `lpad(s, n [, fill])`, `rpad` | pad to a length | `lpad('7', 3, '0')` | `007` |
+| `repeat(s, n)`, `reverse(s)` | repeat, reverse | `repeat('ab', 3)` | `ababab` |
+| `split_part(s, sep, n)` | n-th field; negative counts from the end | `split_part('a,b,c', ',', -1)` | `c` |
+| `ascii(s)`, `chr(n)` | character codes | `chr(65)` | `A` |
+| `to_hex(n)` | hexadecimal | `to_hex(255)` | `ff` |
+| `md5(s)` | MD5 digest | `md5('abc')` | `900150983cd24fb0d6963f7d28e17f72` |
+| `regexp_replace(s, pattern, r [, flags])` | replace by pattern | `regexp_replace('a1b2', '[0-9]', 'X', 'g')` | `aXbX` |
+| `regexp_match(s, pattern [, flags])` | captured groups, as array text | `regexp_match('abc123', '([a-z]+)([0-9]+)')` | `{"abc","123"}` |
+| `quote_ident(s)`, `quote_literal(s)` | quote for SQL | `quote_ident('my table')` | `"my table"` |
+
+Matching operators: `LIKE`, `ILIKE`, `SIMILAR TO`, and the regular expression
+operators `~`, `~*`, `!~`, `!~*`.
+
+## Date and time
+
+| Function | Meaning | Example | Result |
+|---|---|---|---|
+| `now()`, `current_timestamp` | start of the statement | `now()` | the current time |
+| `clock_timestamp()`, `statement_timestamp()` | same as `now()` | | |
+| `current_date` | today | `current_date` | a date |
+| `date(ts)` | date part | `date(ts)` | `2026-12-11` |
+| `date_trunc(unit, ts)` | truncate to a unit | `date_trunc('hour', ts)` | `2026-12-11 10:00:00` |
+| `extract(field FROM ts)`, `date_part('field', ts)` | one field | `date_part('dow', ts)` | `5` |
+| `year`, `month`, `day`, `hour`, `minute(ts)` | one field | `hour(ts)` | `10` |
+| `second(ts)`, `seconds(ts)` | seconds with fraction | `second(ts)` | `45` |
+| `time_bucket(width, ts)`, `timestamp_floor` | bucket start | `time_bucket('5 minutes', ts)` | `2026-12-11 10:20:00` |
+| `xbar(width, ts)`, `bar` | bucket start | `xbar('15 minutes', ts)` | `2026-12-11 10:15:00` |
+| `date_bin(width, ts, origin)` | bucket counted from origin | `date_bin('15 minutes', ts, '2026-12-11 10:05'::timestamp)` | `2026-12-11 10:20:00` |
+| `datediff(unit, a, b)` | units from a to b | `datediff('minute', '2026-12-11 10:00'::timestamp, '2026-12-11 11:30'::timestamp)` | `90` |
+| `age(a, b)` | a minus b, in calendar units | `age('2026-12-11'::timestamp, '2026-10-01'::timestamp)` | `2 mons 10 days` |
+| `make_date(y, m, d)` | build a date | `make_date(2026, 12, 11)` | `2026-12-11` |
+| `make_time(h, m, s)` | build a time | `make_time(10, 20, 30.5)` | `10:20:30.5` |
+| `make_timestamp(y, mo, d, h, mi, s)` | build a timestamp | `make_timestamp(2026, 12, 11, 10, 20, 30)` | `2026-12-11 10:20:30` |
+| `make_timestamptz(..., [zone])` | build a timestamptz | `make_timestamptz(2026, 12, 11, 10, 20, 30, 'UTC')` | `2026-12-11 10:20:30+00` |
+| `make_interval(years, months, weeks, days, hours, mins, secs)` | build an interval | `make_interval(days => 2)` | `2 days` |
+| `justify_hours`, `justify_days`, `justify_minutes`, `justify_interval(i)` | normalise an interval | `justify_hours('27 hours'::interval)` | `1 day 03:00:00` |
+| `timezone(zone, t)`, `t AT TIME ZONE zone` | convert between zones | `'2026-12-11 15:00+00'::timestamptz AT TIME ZONE 'Europe/Paris'` | `2026-12-11 16:00:00` |
+| `to_char(value, format)` | format a time or number | `to_char(ts, 'YYYY-MM-DD HH24:MI')` | `2026-12-11 10:23` |
+| `to_date(s, format)` | parse a date | `to_date('11/12/2026', 'DD/MM/YYYY')` | `2026-12-11` |
+| `to_timestamp(s, format)` | parse a timestamp | `to_timestamp('2026-12-11 10:20', 'YYYY-MM-DD HH24:MI')` | `2026-12-11 10:20:00+00` |
+| `to_timestamp(seconds)` | from a Unix time | `to_timestamp(1796983200)` | `2026-12-11 10:00:00+00` |
+
+Widths are text such as `'250 milliseconds'`, `'5 minutes'` or `'1 day'`.
+`timestamp + interval` and `timestamp - interval` work, as do `date + integer`
+and `date - date`.
+
+## Aggregates
+
+Use these with `GROUP BY`, `SAMPLE BY` or over a whole table. They skip NULL and
+accept `FILTER (WHERE ...)`. See [Aggregates](/tsdb/docs/query/aggregates/).
+The examples use this table:
+
+```sql
+CREATE TABLE t (ts TIMESTAMP, px DOUBLE, qty LONG, ok BOOLEAN);
+INSERT INTO t VALUES
+  ('2026-12-11 10:00:00', 10, 100, true), ('2026-12-11 10:01:00', 12, 200, false),
+  ('2026-12-11 10:02:00', 11, 100, true), ('2026-12-11 10:04:00', 15, 400, true),
+  ('2026-12-11 10:05:00', 15, 300, NULL);
+```
+
+| Function | Meaning | Example | Result |
+|---|---|---|---|
+| `count(*)`, `count([DISTINCT] x)` | rows, values | `count(DISTINCT px)` | `4` |
+| `sum(x)`, `avg(x)` | total, mean | `avg(px)` | `12.6` |
+| `min(x)`, `max(x)` | smallest, largest | `max(px)` | `15` |
+| `first(x)`, `last(x)` | value at the earliest, latest time | `first(px)` | `10` |
+| `median(x)`, `mode(x)` | median, most frequent | `median(px)` | `12` |
+| `stddev(x)`, `stddev_samp`, `stddev_pop` | standard deviation | `stddev_pop(px)` | `2.0591260281974` |
+| `variance(x)`, `var_samp`, `var_pop` | variance | `var_pop(px)` | `4.24` |
+| `percentile_cont(f) WITHIN GROUP (ORDER BY x)` | interpolated percentile | `percentile_cont(0.5) WITHIN GROUP (ORDER BY px)` | `12` |
+| `percentile_disc(f) WITHIN GROUP (ORDER BY x)` | percentile taken from the data | `percentile_disc(0.9) WITHIN GROUP (ORDER BY px)` | `15` |
+| `vwap(price, size)` | volume-weighted average price | `vwap(px, qty)` | `13.636363636363637` |
+| `wavg(weight, x)`, `weighted_avg` | weighted average | `wavg(qty, px)` | `13.636363636363637` |
+| `weighted_sum(weight, x)`, `wsum` | sum of products | `wsum(qty, px)` | `15000` |
+| `twap(ts, price)` | time-weighted average price | `twap(ts, px)` | `11.8` |
+| `corr(y, x)`, `cor` | correlation | `corr(qty, px)` | `0.9494726616301966` |
+| `covar_samp(y, x)`, `covariance`, `cov` | sample covariance | `cov(qty, px)` | `285` |
+| `covar_pop(y, x)` | population covariance | `covar_pop(qty, px)` | `228` |
+| `regr_slope(y, x)`, `regr_intercept` | line fit | `regr_slope(px, qty)` | `0.016764705882352942` |
+| `regr_r2`, `regr_count`, `regr_avgx`, `regr_avgy`, `regr_sxx`, `regr_syy`, `regr_sxy` | other fit statistics | `regr_sxx(px, qty)` | `68000` |
+| `skewness(x)`, `kurtosis(x)` | sample shape statistics | `skewness(px)` | `0.19669686464742667` |
+| `bool_and(x)`, `every`, `bool_or(x)` | all true, any true | `bool_and(ok)` | `f` |
+| `count_if(cond)` | rows where true | `count_if(px > 11)` | `3` |
+| `product(x)`, `prd` | product | `prd(px)` | `297000` |
+| `bit_and(x)`, `bit_or(x)` | bitwise combination | `bit_or(qty)` | `508` |
+| `max_by(v, k)`, `arg_max` | v at the largest k | `max_by(px, qty)` | `15` |
+| `min_by(v, k)`, `arg_min` | v at the smallest k | `min_by(px, qty)` | `10` |
+| `array_agg(x [ORDER BY y])` | collect into an array | `array_agg(px ORDER BY px DESC)` | `{15,15,12,11,10}` |
+| `string_agg(x, sep [ORDER BY y])` | join text | `string_agg(qty::text, '+')` | `100+200+100+400+300` |
+| `json_agg(x)`, `jsonb_agg(x)` | collect into a JSON array | `json_agg(px)` | `[10, 12, 11, 15, 15]` |
+| `json_object_agg(k, v)`, `jsonb_object_agg` | build a JSON object | `jsonb_object_agg(px, qty)` | `{"10": 100, ...}` |
+| `grouping(cols)`, `grouping_id` | which columns a `ROLLUP` row totals | `grouping(sym)` | `0` or `1` |
+
+```sql
+SELECT vwap(px, qty), twap(ts, px), count_if(px > 11),
+       string_agg(qty::text, '+') FROM t;
+```
+
+```text title="Result"
+        vwap        | twap | count_if |     string_agg
+--------------------+------+----------+---------------------
+ 13.636363636363637 | 11.8 |        3 | 100+200+100+400+300
+(1 row)
+```
+
+## Window functions
+
+Call these with `OVER (PARTITION BY ... ORDER BY ...)`. Frames use `ROWS`,
+`RANGE` or `GROUPS`. See [Window functions](/tsdb/docs/query/window-functions/).
+
+| Function | Meaning |
+|---|---|
+| `row_number()`, `rank()`, `dense_rank()` | position in the partition |
+| `percent_rank()`, `cume_dist()` | relative position |
+| `ntile(n)` | split into n groups |
+| `lag(x [, n [, default]])`, `lead(...)` | value n rows before or after |
+| `first_value(x)`, `last_value(x)`, `nth_value(x, n)` | value within the frame |
+
+These aggregates also work over a window: `sum`, `avg`, `min`, `max`, `count`,
+`stddev`, `variance`, `median`, `array_agg`, `first`, `last`, `corr`,
+`covar_pop`, `covar_samp` and `regr_*`.
+
+```sql
+SELECT px, lag(px) OVER w, rank() OVER (ORDER BY px), sum(px) OVER w
+FROM t WINDOW w AS (ORDER BY ts) ORDER BY ts;
+```
+
+```text title="Result"
+ px | lag(px) OVER w | rank() OVER (ORDER BY px) | sum(px) OVER w
+----+----------------+---------------------------+----------------
+ 10 |                |                         1 |             10
+ 12 |             10 |                         3 |             22
+ 11 |             12 |                         2 |             33
+ 15 |             11 |                         4 |             48
+ 15 |             15 |                         4 |             63
+(5 rows)
+```
+
+## Time-series functions
+
+These are window functions for ordered series. `n` is a number of rows,
+including the current one.
+
+| Function | Meaning |
+|---|---|
+| `mavg(x, n)`, `msum(x, n)` | moving average and sum |
+| `mmin(x, n)`, `mmax(x, n)` | moving minimum and maximum |
+| `mcount(x, n)`, `mdev(x, n)`, `mmed(x, n)` | moving count, sample deviation, median |
+| `ema(x, n)` | exponential moving average with span n, from the first row |
+| `deltas(x)`, `ratios(x)` | difference from, ratio to the previous row |
+| `differ(x)` | true where x changes |
+| `fills(x)` | carry the last value over NULL |
+| `prds(x)` | running product |
+
+```sql
+SELECT px, mavg(px, 2) OVER w, mmed(px, 3) OVER w, ema(px, 3) OVER w,
+       deltas(px) OVER w, differ(px) OVER w, prds(px) OVER w
+FROM t WINDOW w AS (ORDER BY ts) ORDER BY ts;
+```
+
+```text title="Result"
+ px | mavg(px, 2) OVER w | mmed(px, 3) OVER w | ema(px, 3) OVER w | deltas(px) OVER w | differ(px) OVER w | prds(px) OVER w
+----+--------------------+--------------------+-------------------+-------------------+-------------------+-----------------
+ 10 |                 10 |                 10 |                10 |                   | t                 |              10
+ 12 |                 11 |                 11 |                11 |                 2 | t                 |             120
+ 11 |               11.5 |                 11 |                11 |                -1 | t                 |            1320
+ 15 |                 13 |                 12 |                13 |                 4 | t                 |           19800
+ 15 |                 15 |                 15 |                14 |                 0 | f                 |          297000
+(5 rows)
+```
+
+## JSON
+
+| Function or operator | Meaning | Example | Result |
+|---|---|---|---|
+| `to_json(x)`, `to_jsonb(x)` | value as JSON | `to_json('a'::text)` | `"a"` |
+| `json_build_object(k, v, ...)`, `jsonb_build_object` | build an object | `jsonb_build_object('a', 1)` | `{"a": 1}` |
+| `json_extract_path(j, key, ...)`, `jsonb_extract_path` | value at a path | `json_extract_path('{"a":{"b":2}}', 'a', 'b')` | `2` |
+| `json_extract_path_text`, `jsonb_extract_path_text` | the same, as text | `json_extract_path_text('{"a":{"b":"x"}}', 'a', 'b')` | `x` |
+| `->`, `->>` | member as JSON or text | `'{"a":"x"}'::json ->> 'a'` | `x` |
+| `#>`, `#>>` (on `jsonb`) | value at a path | `'{"a":{"b":2}}'::jsonb #>> '{a,b}'` | `2` |
+| `@>`, `?`, `?\|`, `?&` (on `jsonb`) | contains, has key | `'{"a":1}'::jsonb ? 'a'` | `t` |
+
+## Arrays and rows
+
+| Function | Meaning | Example | Result |
+|---|---|---|---|
+| `array_length(a, 1)`, `array_upper(a, 1)`, `cardinality(a)` | element count | `cardinality(ARRAY[1,2,3])` | `3` |
+| `array_position(a, x)` | index of x, from 1 | `array_position(ARRAY['a','b'], 'b')` | `2` |
+| `array_append(a, x)`, `array_prepend(x, a)`, `array_cat(a, b)` | grow an array | `array_prepend(0, ARRAY[1,2])` | `{0,1,2}` |
+| `array_remove(a, x)` | remove every x | `array_remove(ARRAY[1,2,1], 1)` | `{2}` |
+| `array_to_string(a, sep)`, `string_to_array(s, sep)` | convert | `string_to_array('a,b,c', ',')` | `{a,b,c}` |
+
+Two functions return rows and are used in `FROM`: `unnest(array)` and
+`generate_series(start, stop [, step])`, for integers or timestamps with an
+interval step. Add `WITH ORDINALITY` for a row number. One
+`generate_series` call returns at most 100,000 rows.
+
+```sql
+SELECT * FROM generate_series('2026-12-11 10:00'::timestamp,
+  '2026-12-11 11:00'::timestamp, INTERVAL '30 minutes');
+```
+
+```text title="Result"
+   generate_series
+---------------------
+ 2026-12-11 10:00:00
+ 2026-12-11 10:30:00
+ 2026-12-11 11:00:00
+(3 rows)
+```
+
+## Sequences and identifiers
+
+| Function | Meaning |
+|---|---|
+| `nextval('seq')` | take the next number |
+| `currval('seq')`, `lastval()` | last number this session took |
+| `setval('seq', n [, is_called])` | set the sequence |
+| `gen_random_uuid()`, `gen_random_guid()` | random UUID |
+
+Call `nextval` and `setval` in a `SELECT` of their own.
+
+## Session and system
+
+| Function | Returns |
+|---|---|
+| `version()` | `PostgreSQL 16.0 on esuyo-tsdb 0.1` |
+| `current_database()`, `current_schema()` | `esuyo`, `public` |
+| `current_user`, `current_role`, `session_user`, `user` | role names |
+| `current_setting(name)`, `set_config(name, value, is_local)` | read or set a setting |
+| `pg_typeof(x)` | type name |
+| `pg_backend_pid()` | this connection's process id |
+| `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` | stop a statement or connection |
+| `pg_notify(channel, payload)`, `pg_listening_channels()`, `pg_notification_queue_usage()` | [notifications](/tsdb/docs/query/listen-notify/) |
+| `txid_current()`, `pg_current_xact_id()` | transaction id |
+| `pg_postmaster_start_time()`, `pg_is_in_recovery()` | server start time, replica flag |
+| `esuyo_wait_for_seq(seq, timeout_ms)` | wait until a write has arrived on this node |
+
+For catalog helpers such as `pg_get_indexdef`, see
+[Catalog views](/tsdb/docs/reference/catalog-views/).
+
+You can add your own with `CREATE FUNCTION ... LANGUAGE SQL`. See
+[SQL statements](/tsdb/docs/reference/sql-statements/#functions-and-sequences).
+
+`SHOW name` reads a session setting.

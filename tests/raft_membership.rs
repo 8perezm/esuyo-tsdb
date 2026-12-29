@@ -1,5 +1,5 @@
 //! Phase 6 Raft membership-change end-to-end tests (the gap called out
-//! in `docs/RAFT.md` §Membership): grow a running 3-node cluster by
+//! in <https://esuyo.com/tsdb/docs/run/automatic-failover/> §Membership): grow a running 3-node cluster by
 //! adding a pristine node 4 through the real admin path
 //! (`admin_command` -> repl listener -> `RaftRuntime::admin_blocking`
 //! -> openraft `add_learner` + `change_membership`), verify the new

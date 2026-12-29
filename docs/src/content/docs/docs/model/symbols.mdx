@@ -1,0 +1,68 @@
+---
+title: Symbols
+description: The SYMBOL type for text values that repeat, and when to use TEXT instead.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`SYMBOL` is a text type for values that repeat: sensor names, ticker codes,
+status words, country codes. Each different value is stored once, and every row
+holds a small reference to it. To your application it is an ordinary string.
+
+```sql
+CREATE TABLE requests (ts TIMESTAMP, service SYMBOL, status SYMBOL, url TEXT, ms DOUBLE);
+INSERT INTO requests VALUES
+  ('2026-12-11 10:00:00', 'checkout', 'ok',    '/cart/81',  12.0),
+  ('2026-12-11 10:00:01', 'search',   'ok',    '/q?w=lamp', 30.5),
+  ('2026-12-11 10:00:02', 'checkout', 'error', '/cart/82', 140.0);
+SELECT service, count(*), max(ms) FROM requests
+WHERE service = 'checkout'
+GROUP BY service;
+```
+
+```text title="Result"
+ service  | count | max
+----------+-------+-----
+ checkout |     2 | 140
+(1 row)
+```
+
+You filter, group, join and sort symbols as you would any string. You do not
+declare the allowed values: a new value is added when you first insert it.
+
+## SYMBOL or TEXT
+
+| | `SYMBOL` | `TEXT` / `VARCHAR` |
+|---|---|---|
+| Good for | A limited set of values on many rows | Values that are mostly different |
+| Examples | sensor, service, currency | log message, URL, request ID, JSON |
+| Memory | Each different value stays in memory | Grows with the data a query reads |
+
+Use `SYMBOL` for the columns you group by or use in
+[`LATEST ON`](/tsdb/docs/query/latest-values/), and `TEXT` for everything
+free-form. You can cluster a table by a symbol column; see
+[Clustered partitions](/tsdb/docs/model/clustered-partitions/).
+
+<Aside type="tip">
+Use `TEXT` or `UUID` for columns with millions of different values, such as
+request IDs.
+</Aside>
+
+## Empty and missing values
+
+An empty string and `NULL` are different values.
+
+```sql
+CREATE TABLE tags (ts TIMESTAMP, tag SYMBOL);
+INSERT INTO tags VALUES
+  ('2026-12-11 10:00:00', ''),
+  ('2026-12-11 10:00:01', NULL);
+SELECT ts, tag IS NULL AS missing, tag = '' AS empty FROM tags ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | missing | empty
+---------------------+---------+-------
+ 2026-12-11 10:00:00 | f       | t
+ 2026-12-11 10:00:01 | t       |
+(2 rows)
+```

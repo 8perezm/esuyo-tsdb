@@ -1,4 +1,4 @@
-//! UUID / GUID scalar type (docs/KDB-PARITY.md item 5).
+//! UUID / GUID scalar type.
 //!
 //! A UUID is exactly 16 bytes, both on disk (a flat, headerless column
 //! file like every other fixed-width type) and in memory (a transparent

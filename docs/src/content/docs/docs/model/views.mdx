@@ -1,0 +1,94 @@
+---
+title: Views
+description: Save a query as a view, or store its result in a materialized view that you refresh.
+---
+
+A view gives a name to a query. A plain view runs the query each time you read
+it. A materialized view stores the result, and you decide when to update it.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES
+  ('2026-12-11 10:00:00', 'boiler', 71.5),
+  ('2026-12-11 10:30:00', 'boiler', 93.0),
+  ('2026-12-11 10:40:00', 'freezer', -18.0);
+```
+
+## Plain views
+
+```sql
+CREATE VIEW overheating AS
+SELECT ts, sensor, temperature FROM readings WHERE temperature > 90;
+
+SELECT * FROM overheating;
+```
+
+```text title="Result"
+         ts          | sensor | temperature
+---------------------+--------+-------------
+ 2026-12-11 10:30:00 | boiler |          93
+(1 row)
+```
+
+The view always shows the current rows.
+`CREATE OR REPLACE VIEW` changes its query, and `DROP VIEW overheating` removes
+it.
+
+## Materialized views
+
+Use one when a summary is expensive to compute and read often.
+
+```sql
+CREATE MATERIALIZED VIEW hourly AS
+SELECT ts, sensor, max(temperature) AS peak FROM readings SAMPLE BY 1h;
+
+INSERT INTO readings VALUES ('2026-12-11 10:50:00', 'boiler', 95.0);
+
+SELECT * FROM hourly ORDER BY ts, sensor;
+```
+
+```text title="Result"
+         ts          | sensor  | peak
+---------------------+---------+------
+ 2026-12-11 10:00:00 | boiler  |   93
+ 2026-12-11 10:00:00 | freezer |  -18
+(2 rows)
+```
+
+The new row is not there yet. `REFRESH` brings the view up to date:
+
+```sql
+REFRESH MATERIALIZED VIEW hourly;
+SELECT * FROM hourly ORDER BY ts, sensor;
+```
+
+```text title="Result"
+         ts          | sensor  | peak
+---------------------+---------+------
+ 2026-12-11 10:00:00 | boiler  |   95
+ 2026-12-11 10:00:00 | freezer |  -18
+(2 rows)
+```
+
+Readers see either the old result or the new one, never a mix. To refresh on a
+schedule, run `REFRESH` from your application or a job scheduler.
+
+`WITH NO DATA` creates the view empty; reading it is an error until the first
+refresh.
+
+If you change a source table, the view keeps its last result until the next
+successful `REFRESH`. Run `CREATE`, `REFRESH` and `DROP` of materialized views
+outside a transaction.
+
+## Remove views
+
+Drop the views first, then the table they read:
+
+```sql
+DROP MATERIALIZED VIEW hourly;
+DROP VIEW overheating;
+DROP TABLE readings;
+```
+
+`DROP TABLE readings CASCADE` drops the table and its views in one step. In
+`psql`, `\dv` lists views and `\dm` lists materialized views.

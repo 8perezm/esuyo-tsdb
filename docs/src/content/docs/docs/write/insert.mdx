@@ -1,0 +1,111 @@
+---
+title: Insert
+description: Add rows with INSERT, from values or from a query, and get the stored rows back.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`INSERT` adds rows to a table. For large loads, use
+[`COPY`](/tsdb/docs/write/copy/).
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE,
+                       source SYMBOL DEFAULT 'live');
+INSERT INTO readings VALUES ('2026-12-11 10:00:00', 'boiler', 71.5, 'live');
+```
+
+## Many rows at once
+
+Put several rows in one statement. Name the columns to leave some out; they get
+their default, or `NULL`.
+
+```sql
+INSERT INTO readings (ts, sensor, temperature) VALUES
+  ('2026-12-11 10:10:00', 'boiler',  72.0),
+  ('2026-12-11 10:10:00', 'freezer', -18.0),
+  ('2026-12-10 23:59:00', 'freezer', -18.5);
+SELECT * FROM readings ORDER BY ts, sensor;
+```
+
+```text title="Result"
+         ts          | sensor  | temperature | source
+---------------------+---------+-------------+--------
+ 2026-12-10 23:59:00 | freezer |       -18.5 | live
+ 2026-12-11 10:00:00 | boiler  |        71.5 | live
+ 2026-12-11 10:10:00 | boiler  |          72 | live
+ 2026-12-11 10:10:00 | freezer |         -18 | live
+(4 rows)
+```
+
+Rows may arrive in any order of time.
+
+One `INSERT` stores all of its rows or none. Here the second row is bad, so the
+first is not stored either:
+
+```sql
+-- expect-error
+INSERT INTO readings (ts, sensor, temperature) VALUES
+  ('2026-12-11 11:00:00', 'boiler', 73.0),
+  ('2026-12-11 11:00:00', 'boiler', 'hot');
+```
+
+```sql
+SELECT count(*) FROM readings;
+```
+
+```text title="Result"
+ count
+-------
+     4
+(1 row)
+```
+
+## Get the stored rows back
+
+`RETURNING` returns the rows as they were stored, including generated values.
+
+```sql
+CREATE TABLE events (ts TIMESTAMP, id BIGSERIAL, message TEXT);
+INSERT INTO events (ts, message) VALUES ('2026-12-11 10:00:00', 'pump started')
+RETURNING id, message;
+```
+
+```text title="Result"
+ id |   message
+----+--------------
+  1 | pump started
+(1 row)
+```
+
+## Insert from a query
+
+```sql
+CREATE TABLE alerts (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO alerts
+SELECT ts, sensor, temperature FROM readings WHERE temperature > 71.8;
+SELECT * FROM alerts ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | sensor | temperature
+---------------------+--------+-------------
+ 2026-12-11 10:10:00 | boiler |          72
+(1 row)
+```
+
+## From your application
+
+Use your driver's parameters, never string building, and send rows in batches
+(for example `executemany` in Python) instead of one request per row. See the
+[client guides](/tsdb/docs/connect/).
+
+```text
+INSERT INTO readings (ts, sensor, temperature) VALUES ($1, $2, $3)
+```
+
+To insert or update by key, see
+[Upsert](/tsdb/docs/model/keys-and-constraints/#upsert).
+
+<Aside type="tip">
+With a primary key and `ON CONFLICT DO NOTHING` you can safely send rows again, for
+example after a dropped connection.
+</Aside>

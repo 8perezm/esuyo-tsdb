@@ -1,0 +1,114 @@
+---
+title: C#
+description: "Use esuyo tsdb from C# and .NET with Npgsql: connect, query, load in bulk and pool connections."
+---
+import { Aside, Code } from '@astrojs/starlight/components';
+import program from '../../../../../examples/csharp/Program.cs?raw';
+import project from '../../../../../examples/csharp/Quickstart.csproj?raw';
+
+Use [Npgsql](https://www.npgsql.org/) with its default settings.
+
+## Install
+
+In a new console project:
+
+```sh
+dotnet add package Npgsql
+```
+
+## A complete program
+
+<Code code={project} lang="xml" title="Quickstart.csproj" />
+
+<Code code={program} lang="csharp" title="Program.cs" />
+
+```sh
+export ESUYO_PASSWORD='Change-this-1!'
+dotnet run
+```
+
+```text title="Output"
+inserted 5 rows
+hourly average:
+  2026-12-11T10:00:00 boiler 72.5
+  2026-12-11T10:00:00 freezer -18
+  2026-12-11T11:00:00 boiler 74
+  2026-12-11T11:00:00 freezer -19
+boiler since 10:15:
+  2026-12-11T10:20:00 73.5
+  2026-12-11T11:10:00 74
+expected error 42P01 table not found: "missing_table"
+```
+
+## Types and time zones
+
+| Column type         | .NET value                                  |
+| ------------------- | ------------------------------------------- |
+| `TIMESTAMP`         | `DateTime`, kind `Unspecified`, UTC time    |
+| `TIMESTAMPTZ`       | `DateTime`, kind `Utc`                      |
+| `DATE`              | `DateOnly`                                  |
+| `SYMBOL`, `VARCHAR` | `string`                                    |
+| `DOUBLE`            | `double`                                    |
+| `LONG`              | `long`                                      |
+| `INT`               | `int`                                       |
+| `DECIMAL`           | `decimal`                                   |
+| `BOOLEAN`           | `bool`                                      |
+
+`sum` and `avg` of a `LONG` column return `decimal`. A `DateTime` comes back
+with microseconds.
+
+<Aside title="How it behaves">
+A `DateTime` of kind `Utc` written to a `TIMESTAMP` column is converted to the
+session time zone. The default zone is `UTC`, so the time is unchanged. If you
+run `SET TIME ZONE`, use kind `Unspecified` for UTC values.
+</Aside>
+
+## Transactions
+
+```csharp
+await using (var transaction = await db.BeginTransactionAsync())
+{
+    await Run("INSERT INTO readings VALUES ('2026-12-11 12:00', 'boiler', 75.0)");
+    await transaction.CommitAsync();
+}
+```
+
+A transaction that you do not commit is rolled back. Savepoints work with
+`SaveAsync` and `RollbackAsync`. See
+[transactions](/tsdb/docs/write/transactions/).
+
+## Bulk loading
+
+Npgsql's binary import works:
+
+```csharp
+// using NpgsqlTypes;
+await using var writer = await db.BeginBinaryImportAsync(
+    "COPY readings (ts, sensor, temperature) FROM STDIN (FORMAT BINARY)");
+for (var i = 0; i < 100_000; i++)
+{
+    await writer.StartRowAsync();
+    await writer.WriteAsync(new DateTime(2026, 12, 13).AddSeconds(i), NpgsqlDbType.Timestamp);
+    await writer.WriteAsync("boiler", NpgsqlDbType.Varchar);
+    await writer.WriteAsync(70.0, NpgsqlDbType.Double);
+}
+var rows = await writer.CompleteAsync();
+```
+
+For CSV text, use `BeginTextImportAsync` with
+`COPY readings FROM STDIN WITH (FORMAT csv, HEADER true)`. See
+[COPY](/tsdb/docs/write/copy/).
+
+## Connection pooling
+
+An `NpgsqlDataSource` is a pool. Create one for your application and ask it for
+connections or commands. Set the size in the connection string:
+
+```csharp
+await using var pool = NpgsqlDataSource.Create(
+    login.ConnectionString + ";Maximum Pool Size=10");
+
+await using var command = pool.CreateCommand("SELECT count(*) FROM readings WHERE sensor = $1");
+command.Parameters.Add(new() { Value = "freezer" });
+var count = (long)(await command.ExecuteScalarAsync())!;
+```

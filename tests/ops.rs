@@ -1,4 +1,4 @@
-//! Operability surface tests (see `docs/OPERATIONS.md`):
+//! Operability surface tests (see <https://esuyo.com/tsdb/docs/run/health-and-metrics/>):
 //! metrics registry + HTTP endpoints over the engine and the pg
 //! frontend, the binary flags end-to-end, gateway readiness, and
 //! backup/restore byte-identity + corruption detection.

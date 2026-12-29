@@ -1,0 +1,127 @@
+---
+title: Java
+description: Use esuyo tsdb from Java with the PostgreSQL JDBC driver.
+---
+import { Aside, Code } from '@astrojs/starlight/components';
+import program from '../../../../../examples/java/Quickstart.java?raw';
+
+Use the PostgreSQL JDBC driver with its default settings. The URL is
+`jdbc:postgresql://127.0.0.1:5432/esuyo`.
+
+## Install
+
+With Maven:
+
+```xml
+<dependency>
+  <groupId>org.postgresql</groupId>
+  <artifactId>postgresql</artifactId>
+  <version>42.7.4</version>
+</dependency>
+```
+
+Or download `postgresql-42.7.4.jar` from
+[jdbc.postgresql.org](https://jdbc.postgresql.org/download/).
+
+## A complete program
+
+<Code code={program} lang="java" title="Quickstart.java" />
+
+Java can run the single source file with the driver on the class path:
+
+```sh
+export ESUYO_PASSWORD='Change-this-1!'
+java -cp postgresql-42.7.4.jar Quickstart.java
+```
+
+```text title="Output"
+inserted 5 rows
+hourly average:
+  2026-12-11T10:00 boiler 72.5
+  2026-12-11T10:00 freezer -18.0
+  2026-12-11T11:00 boiler 74.0
+  2026-12-11T11:00 freezer -19.0
+boiler since 10:15:
+  2026-12-11T10:20 73.5
+  2026-12-11T11:10 74.0
+expected error 42P01 ERROR: table not found: "missing_table"
+```
+
+## Types and time zones
+
+| Column type   | Read with                               |
+| ------------- | --------------------------------------- |
+| `TIMESTAMP`   | `getObject(n, LocalDateTime.class)`, UTC |
+| `TIMESTAMPTZ` | `getObject(n, OffsetDateTime.class)`    |
+| `SYMBOL`, `VARCHAR` | `getString`                       |
+| `DOUBLE`      | `getDouble`                             |
+| `LONG`        | `getLong`                               |
+| `DECIMAL`     | `getBigDecimal`                         |
+| `DATE`        | `getObject(n, LocalDate.class)`         |
+
+`sum` and `avg` of a `LONG` column return `BigDecimal`. Timestamps keep
+microseconds.
+
+The driver sets the session time zone to the zone of your Java program. That
+affects `TIMESTAMPTZ` values and functions that depend on the zone, not stored
+`TIMESTAMP` values.
+
+<Aside type="tip">
+Use `LocalDateTime` for `TIMESTAMP` columns, with `setObject` and `getObject`. If
+you use `setTimestamp`, run Java with `-Duser.timezone=UTC`.
+</Aside>
+
+## Transactions
+
+```java
+db.setAutoCommit(false);
+statement.executeUpdate("INSERT INTO readings VALUES ('2026-12-11 12:00', 'boiler', 75.0)");
+db.commit();
+db.setAutoCommit(true);
+```
+
+`rollback()` and savepoints work as usual. After an error inside a transaction,
+roll back (to a savepoint or completely) before you run more statements. See
+[transactions](/tsdb/docs/write/transactions/).
+
+## Bulk loading
+
+For batched inserts, add `?reWriteBatchedInserts=true` to the URL and use
+`addBatch` and `executeBatch` as in the program above.
+
+For large loads, use the driver's `COPY` support:
+
+```java
+// import org.postgresql.PGConnection;
+// import org.postgresql.copy.CopyManager;
+CopyManager copy = db.unwrap(PGConnection.class).getCopyAPI();
+long rows = copy.copyIn(
+        "COPY readings (ts, sensor, temperature) FROM STDIN WITH (FORMAT csv)",
+        new StringReader("2026-12-13T00:00:00,boiler,70\n2026-12-13T00:00:01,boiler,70\n"));
+```
+
+See [COPY](/tsdb/docs/write/copy/).
+
+## Connection pooling
+
+HikariCP works without special settings:
+
+```java
+// import com.zaxxer.hikari.HikariConfig;
+// import com.zaxxer.hikari.HikariDataSource;
+HikariConfig config = new HikariConfig();
+config.setJdbcUrl("jdbc:postgresql://127.0.0.1:5432/esuyo");
+config.setUsername("esuyo");
+config.setPassword(System.getenv("ESUYO_PASSWORD"));
+config.setMaximumPoolSize(4);
+
+try (HikariDataSource pool = new HikariDataSource(config);
+        Connection db = pool.getConnection()) {
+    // use db
+}
+```
+
+## Large results
+
+To read a large result in pieces, turn autocommit off and set a fetch size with
+`statement.setFetchSize(1000)`.
