@@ -783,7 +783,12 @@ pub fn backup_data_dir_allow_corrupt(
     // otherwise ship in every offline backup forever.
     files.retain(|rel| {
         let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
+        // `.roles` atomic-write temps (issue #616/#615) are transient
+        // crash orphans, never backup data — same class as the
+        // `.checksums` staging temps above.
         !crate::partition::is_checksums_staging_name(name)
+            && name != ".roles.tmp"
+            && name != ".roles.bak.tmp"
     });
     // Storage tiers: a tiered date's live copy sits in its tier root,
     // not under the hot root. The backup COLLAPSES tiers onto the hot

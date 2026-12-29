@@ -513,7 +513,7 @@ impl Engine {
             matview_auto_backoff: std::sync::Mutex::new(std::collections::HashMap::new()),
             row_locks: Arc::new(locks::LockManager::default()),
         };
-        engine.load_roles();
+        engine.load_roles()?;
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
@@ -866,7 +866,7 @@ impl Engine {
         self.load_views();
         // Same for user-defined functions (`.functions/`).
         self.load_functions();
-        self.load_roles();
+        self.load_roles()?;
         // Same for secondary indexes (`.indexes/`).
         self.load_indexes();
         Ok(())

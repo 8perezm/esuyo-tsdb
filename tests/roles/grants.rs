@@ -438,10 +438,24 @@ fn torn_roles_tmp_ignored_and_no_plaintext() {
         !String::from_utf8_lossy(&content).contains("Alice!Secret1pw"),
         ".roles must hold verifiers only"
     );
-    // Even a corrupt .roles must not brick startup (empty catalog).
+    // #616 (supersedes the old "corrupt .roles must not brick
+    // startup (empty catalog)" expectation, which was the bug): a
+    // corrupt `.roles` recovers from the verified `.roles.bak`
+    // copy, so alice survives; with no verified source left, open
+    // refuses instead of starting with an empty catalog.
     std::fs::write(dir.path().join(".roles"), b"not a catalog at all\n").unwrap();
     let e2 = Engine::open(dir.path()).unwrap();
-    assert!(!e2.role_can_login("alice"));
+    assert!(
+        e2.role_can_login("alice"),
+        "#616: corrupt .roles must recover from verified .roles.bak, not start empty"
+    );
+    drop(e2);
+    let _ = std::fs::remove_file(dir.path().join(".roles.bak"));
+    std::fs::write(dir.path().join(".roles"), b"not a catalog at all\n").unwrap();
+    match Engine::open(dir.path()) {
+        Ok(_) => panic!("#616: open must refuse with no verified .roles source"),
+        Err(e) => assert!(e.to_string().contains(".roles"), "{e}"),
+    }
 }
 
 /// S1 (wire): COPY TO/FROM enforce privileges for the wire session,

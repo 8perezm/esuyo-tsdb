@@ -430,17 +430,50 @@ impl RoleCatalog {
         if self.schema_public_usage_revoked {
             out.push_str("SCHEMAUSAGEREVOKED\t1\n");
         }
+        // #616: trailing integrity line over every preceding byte, so
+        // a truncated/torn catalog file (even one cut at a line
+        // boundary, which would otherwise parse as a smaller
+        // catalog) is detected instead of silently losing the
+        // roles/grants past the cut.
+        let digest = crate::ops::sha256_hex(out.as_bytes());
+        out.push_str(&format!("CHECKSUM\t{digest}\n"));
         out
     }
 
-    /// Parse a serialized catalog. Returns `None` on any malformed line
-    /// (callers warn and start empty, mirroring `.views/` loading).
+    /// Parse a serialized catalog. Returns `None` on any malformed
+    /// line or checksum mismatch. A `CHECKSUM` trailer line (written
+    /// by [`Self::serialize`]) is verified when present; legacy
+    /// checksum-less texts (WAL fixtures) still parse here — the
+    /// on-disk loaders use [`Self::parse_file`], which requires it.
+    /// Callers must NOT fall back to an empty catalog on `None`
+    /// (issue #616): the WAL apply path already errors, and
+    /// `load_roles` refuses or recovers from `.roles.bak`.
     pub fn parse(text: &str) -> Option<RoleCatalog> {
+        let body: &str = match text.rfind("\nCHECKSUM\t") {
+            Some(pos) => {
+                let trailer = text[pos + 1..].trim_end_matches('\n');
+                if trailer.contains('\n') {
+                    return None;
+                }
+                let expected = trailer.strip_prefix("CHECKSUM\t")?;
+                let body = &text[..pos + 1];
+                if crate::ops::sha256_hex(body.as_bytes()) != expected {
+                    return None;
+                }
+                body
+            }
+            None => {
+                if text.starts_with("CHECKSUM\t") {
+                    return None;
+                }
+                text
+            }
+        };
         let mut cat = RoleCatalog {
             next_oid: 11,
             ..Default::default()
         };
-        let mut lines = text.lines();
+        let mut lines = body.lines();
         if lines.next()? != "ESUYO-ROLES-V1" {
             return None;
         }
@@ -641,6 +674,18 @@ impl RoleCatalog {
         }
         cat.synthesize_legacy_grantors();
         Some(cat)
+    }
+
+    /// Parse an ON-DISK catalog file (`.roles` / `.roles.bak`): the
+    /// `CHECKSUM` trailer written by [`Self::serialize`] is REQUIRED
+    /// (issue #616), so a truncated, torn, edited or pre-checksum
+    /// file is rejected instead of being read as a smaller catalog.
+    pub(crate) fn parse_file(text: &str) -> Option<RoleCatalog> {
+        let pos = text.rfind("\nCHECKSUM\t")?;
+        if text[pos + 1..].trim_end_matches('\n').contains('\n') {
+            return None;
+        }
+        Self::parse(text)
     }
 
     /// Backfill grantor records for merged grants that predate them
