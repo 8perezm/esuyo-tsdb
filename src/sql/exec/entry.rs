@@ -1,5 +1,32 @@
 use super::*;
 
+// Committed-publish marker (#382 fence follow-up): set by the
+// DELETE/UPDATE commit paths on this thread once their marker is
+// durable (standalone journal) or their record has applied
+// (replicated), cleared at statement start by `execute_plan`.
+// The touch epilogue below converts an Ok into a retryable
+// SchemaChanged when a racing TRUNCATE/ALTER/DROP invalidated the
+// writer's handle — correct for a statement that never committed,
+// wrong for one whose marker is durable: retrying would re-run a
+// committed statement, and the DDL is serial-after it. The DDL
+// publishes are fenced on `seal_publish_guard` (TRUNCATE bump,
+// ALTER publish, DROP removal), so an invalidation landing while
+// this flag is set is always serial-after the commit point.
+thread_local! {
+    static STATEMENT_COMMITTED_PUBLISH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Record that this thread's current statement committed past its
+/// point of no return (durable marker / applied record).
+pub(crate) fn note_statement_committed_publish() {
+    STATEMENT_COMMITTED_PUBLISH.with(|c| c.set(true));
+}
+
+fn take_statement_committed_publish() -> bool {
+    STATEMENT_COMMITTED_PUBLISH.with(|c| c.take())
+}
+
 // ---------------------------------------------------------------------------
 // DDL / INSERT execution
 // ---------------------------------------------------------------------------
@@ -17,6 +44,10 @@ pub fn execute_plan<'a>(
     // nothing. Once a write is logged/proposed (see
     // `append_partitioned`) it is past the point of cancellation.
     stats.check_cancel()?;
+    // Per-statement committed-publish marker (see decl): reset here
+    // so a commit by an inner call of THIS statement is the only
+    // thing that can set it before the touch epilogue reads it.
+    let _ = take_statement_committed_publish();
     // Replication: replica/fenced nodes reject writes outright (25006 at
     // the PG layer); leader/standalone-with-WAL nodes log before apply.
     if let Some(state) = engine.replication() {
@@ -682,7 +713,16 @@ pub fn execute_plan<'a>(
         }
         _ => false,
     };
-    let result = if handle_invalidated && !matches!(result, Err(Error::Cancelled(_))) {
+    // A DELETE/UPDATE whose marker went durable / record applied
+    // on this thread is committed: a concurrent DDL invalidation
+    // is serial-after it (their publishes fence on seal_pub), so
+    // the committed outcome — Ok or OutcomeUnknown — stands
+    // instead of being relabelled retryable SchemaChanged.
+    let committed_publish = take_statement_committed_publish();
+    let result = if handle_invalidated
+        && !committed_publish
+        && !matches!(result, Err(Error::Cancelled(_)))
+    {
         match result {
             Err(Error::SchemaChanged(msg)) => Err(Error::SchemaChanged(msg)),
             _ => Err(Error::SchemaChanged(format!(

@@ -51,6 +51,17 @@ pub(crate) fn seal_publish_guard() -> std::sync::MutexGuard<'static, ()> {
     SEAL_PUBLISH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Non-blocking [`seal_publish_guard`]: `None` while another
+/// publisher holds it. advice-382b §3 step 3 try-lock acquisition
+/// for deferred-guard DML commits.
+pub(crate) fn try_seal_publish_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match SEAL_PUBLISH.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Outcome of one partition seal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealOutcome {

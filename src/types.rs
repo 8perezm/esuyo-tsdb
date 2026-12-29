@@ -106,11 +106,25 @@ pub const VAR_BLOB_SUFFIX: &str = "~var";
 /// themselves. This is name-building only (no per-row/per-query
 /// cost beyond the stem string, built once per file access path).
 pub fn column_file_name(column: &str) -> String {
-    column
-        .replace('%', "%25")
-        .replace('.', "%2E")
-        .replace('/', "%2F")
-        .replace('\\', "%5C")
+    // Fast path: undotted names (the overwhelming common case) need
+    // no escaping — one scan, one allocation, no replace chain.
+    if !column
+        .bytes()
+        .any(|b| matches!(b, b'%' | b'.' | b'/' | b'\\'))
+    {
+        return column.to_string();
+    }
+    let mut out = String::with_capacity(column.len() + 8);
+    for ch in column.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '.' => out.push_str("%2E"),
+            '/' => out.push_str("%2F"),
+            '\\' => out.push_str("%5C"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Name of the blob file for a variable numeric column. The offsets

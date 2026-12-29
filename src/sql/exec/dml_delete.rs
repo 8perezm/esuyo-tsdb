@@ -290,6 +290,72 @@ fn delete_pause_after_snapshot(cancel: Option<&CancelToken>, table: &str) {
 #[cfg(not(any(test, feature = "fault-inject")))]
 fn delete_pause_after_snapshot(_cancel: Option<&CancelToken>, _table: &str) {}
 
+// Post-journal pause (#382 round 15): parks a standalone DELETE after
+// its journal marker is durable but before any pointer flip, so tests
+// can race a loser statement / SEAL / SELECT against the publication
+// window. Post-marker the statement is committed: the pause polls
+// only the release flag (a cancel token must not abort it).
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_JOURNAL_PAUSE_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_JOURNAL_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_JOURNAL_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_JOURNAL_PAUSE_TABLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_delete_pause_after_journal_for(table: &str) {
+    DELETE_JOURNAL_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_JOURNAL_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    *crate::lock(&DELETE_JOURNAL_PAUSE_TABLE) = Some(table.to_string());
+    DELETE_JOURNAL_PAUSE_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn delete_pause_after_journal_reached() -> bool {
+    DELETE_JOURNAL_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_delete_pause_after_journal() {
+    DELETE_JOURNAL_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn delete_pause_after_journal(table: &str) {
+    if !DELETE_JOURNAL_PAUSE_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    {
+        let armed_for = crate::lock(&DELETE_JOURNAL_PAUSE_TABLE);
+        if armed_for.as_deref() != Some(table) {
+            return;
+        }
+    }
+    if !DELETE_JOURNAL_PAUSE_ARMED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    DELETE_JOURNAL_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while !DELETE_JOURNAL_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DELETE_JOURNAL_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn delete_pause_after_journal(_table: &str) {}
+
 // Deterministic pause point for the unit regression proving the
 // standalone DELETE rebuilds the PRIMARY KEY index while still
 // holding the delete lock (before the rebuild scan swaps its set in).
@@ -432,6 +498,11 @@ struct StagedDelete {
     bitmap: Option<crate::partition::DeletedBitmap>,
     pub(super) state: crate::partition::DeletedState,
     pub(super) prev_txid: Option<u64>,
+    /// Predecessor UpdatedPointer txid at scan time (advice-382b
+    /// race A): the commit recheck compares BOTH pointers, so a
+    /// concurrent UPDATE flip after our snapshot fails us retryable
+    /// instead of letting us delete on stale values.
+    prev_updated_txid: Option<u64>,
     prev_had_bitmap: bool,
     /// Pre-delete tombstone state, pinned by the statement snapshot.
     /// Used by RETURNING to exclude rows a previous DELETE had already
@@ -860,7 +931,7 @@ fn execute_delete_once(
 ) -> Result<QueryResult> {
     use crate::partition::{
         current_layout_desc, deleted_bitmap_file_name, live_generation_name,
-        DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState,
+        DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState, UpdatedPointer,
     };
 
     // Standalone, manual WAL and Raft all share this scan (§7); only the
@@ -921,8 +992,51 @@ fn execute_delete_once(
         crate::bg_vacuum::wait_inflight_settled_cancellable(root, &|| check_token(cancel))?;
     }
     // Serialize DELETE vs DELETE on this table (§6.1). INSERT,
-    // COPY and SELECT never take this lock.
-    let _delete_lock = handle.delete_guard(cancel)?;
+    // COPY and SELECT never take this lock. advice-382b §3: for a
+    // non-keyed autocommit standalone DELETE the guard is taken
+    // only in the commit closure (try-lock, recheck, journal —
+    // a small constant number of syncs under it); scan/stage/sync
+    // run unguarded, fenced by the dispatch WriterUpdate lock
+    // (held for the whole statement) plus the closure recheck of
+    // gen/layout and BOTH predecessor pointers. #382 remainder
+    // (a): keyed and unique-indexed tables take the same bounded
+    // closure now — the delete guard is held continuously from
+    // the closure recheck through the flips AND the PK rebuild
+    // (`fence_through_publish` below), which is exactly the
+    // window race B fences (a keyed upsert/INSERT's PK check
+    // blocks on the guard until the rebuilt index is visible);
+    // appends landing in the guard-free scan/stage window are
+    // fenced by the both-pointer recheck (an upsert publish
+    // flips UpdatedPointer and fails us pre-marker, retryable;
+    // a plain append lands in the kept tail and is picked up
+    // by the PK rebuild scan under the guard). Raft and
+    // explicit-tx executions keep the early guard unchanged.
+    let explicit_tx_active_early = engine.explicit_tx_is_active_current();
+    // Deferred also on the manual-WAL leader path (advice-382b §3
+    // applied to the server's standalone mode): presync runs
+    // unguarded, the guard is taken around the chunked commit.
+    // Raft cluster leaders keep the early guard (out of scope).
+    let is_raft = engine
+        .replication()
+        .is_some_and(|state| state.is_raft_mode());
+    let has_unique_indexes = engine
+        .indexes_for_table(handle.name())
+        .iter()
+        .any(|i| i.def.unique);
+    // Keyed / unique-indexed tables: the closure guard is held
+    // through flips + PK rebuild (see decl comment); plain
+    // tables drop it at the marker as before.
+    let fence_through_publish = handle.is_keyed() || has_unique_indexes;
+    let deferred_guard = !explicit_tx_active_early && !is_raft;
+    // Held (early path: Raft / explicit-tx only now) for the whole
+    // statement incl. flips/PK rebuild; `None` on the deferred
+    // path, whose closure takes its own try-locked guard at the
+    // marker window.
+    let _delete_lock = if deferred_guard {
+        None
+    } else {
+        Some(handle.delete_guard(cancel)?)
+    };
     check_token(cancel)?;
     let schema_version = handle.schema_version();
     let layout_generation = handle.layout_generation();
@@ -934,7 +1048,6 @@ fn execute_delete_once(
     if pruning.unknown_symbol {
         return delete_zero_result(engine, schema, returning, now_ns);
     }
-    let explicit_tx_active_early = engine.explicit_tx_is_active_current();
     let staged_tx_partitions: Vec<(Date, Vec<ColumnData>)> = if explicit_tx_active_early {
         engine
             .explicit_tx_staged_columns_current(handle.name())
@@ -1016,6 +1129,7 @@ fn execute_delete_once(
         let layout = current_layout_desc(&part_root)?;
         let prev = snap.deleted.clone();
         let prev_txid = prev.as_ref().map(|s| s.txid);
+        let prev_updated_txid = snap.updated.as_ref().map(|s| s.txid);
         let prev_had_bitmap = prev.as_ref().is_some_and(|s| !s.bitmap.is_empty());
 
         if whole_partition_proof(where_expr, designated, *date, dict, now_ns) {
@@ -1034,6 +1148,7 @@ fn execute_delete_once(
                 bitmap: None,
                 state,
                 prev_txid,
+                prev_updated_txid,
                 prev_had_bitmap,
                 prev_state: prev,
             });
@@ -1206,6 +1321,7 @@ fn execute_delete_once(
             bitmap: Some(bm),
             state,
             prev_txid,
+            prev_updated_txid,
             prev_had_bitmap,
             prev_state: prev,
         });
@@ -1355,18 +1471,46 @@ fn execute_delete_once(
         // The commit helper builds a bare Command tag; RETURNING instead
         // returns the captured rows with the DELETE tag (set in the pg
         // layer). Both transports share the scan and the capture above.
-        commit_delete_replicated(
-            engine,
-            &handle,
-            table,
-            &staged,
-            txid,
-            schema_version,
-            layout_generation,
-            now_ns,
-            total_newly,
-            cancel,
-        )?;
+        if deferred_guard {
+            // advice-382b §3 on the manual-WAL leader path: presync
+            // (the bulk sync waves) runs BEFORE the delete guard;
+            // the guard is then taken around the chunked commit
+            // (ship + settle + marker + apply). The chunked
+            // commit's recheck under barrier+repl lock fences any
+            // change presync raced with.
+            presync_delete_replicated(engine, &handle, &staged)?;
+            // Guard is taken inside the chunked commit around the
+            // marker append only (ship/settle/apply stay outside).
+            commit_delete_replicated_after_presync(
+                engine,
+                &handle,
+                table,
+                &staged,
+                txid,
+                schema_version,
+                layout_generation,
+                now_ns,
+                total_newly,
+                cancel,
+                Some(&handle),
+            )?;
+        } else {
+            commit_delete_replicated(
+                engine,
+                &handle,
+                table,
+                &staged,
+                txid,
+                schema_version,
+                layout_generation,
+                now_ns,
+                total_newly,
+                cancel,
+            )?;
+        }
+        // Record applied on this leader: committed for the touch
+        // epilogue (entry.rs), as at the standalone marker.
+        super::entry::note_statement_committed_publish();
         return Ok(delete_final_result(delete_returning_rows, total_newly));
     }
 
@@ -1442,17 +1586,76 @@ fn execute_delete_once(
         .ok_or_else(|| Error::Unsupported("DELETE requires a disk-backed engine".to_string()))?;
     let table_name = handle.name().to_string();
 
-    // Steps 3-6 under _commit_guard: the recheck + journal write
-    // are serialized against seal/ALTER publishes (which take
-    // the same lock), so gen/layout/schema cannot move between
-    // the check and the flips. Lock order _commit_guard ->
-    // publish_gate matches the ALTER/INSERT publish paths.
+    // Steps 3-5: the recheck + journal write are serialized
+    // against seal/ALTER publishes (which take the same locks),
+    // so gen/layout/schema/prev-txid cannot move between the
+    // check and the marker.
+    //
+    // advice-382b §3: on the deferred path the delete/commit
+    // guards are taken here by try-lock (retrying empty-handed)
+    // and end as soon as the journal marker is durable; on the
+    // early-guard path the outer delete lock is already held and
+    // stays held through the flips. Two fences carry the
+    // publication window on both paths, both taken here (before
+    // the recheck) in the documented global order
+    // delete -> commit -> seal_publish -> writer_guard:
+    // - `seal_publish_guard` fences seal/vacuum publishes, whose
+    //   publish-time fence recheck (commit -> seal_publish ->
+    //   publish_gate -> writers) must not pass against the
+    //   pre-flip pointers and then flip CURRENT under us (the
+    //   sealed body would resurrect the deleted rows);
+    // - every staged partition's `writer_guard` serializes
+    //   publishers recheck->flips (a loser blocks here, then its
+    //   prev-txid recheck fails pre-marker) and excludes the
+    //   orphan sweep, which holds the same guard across its
+    //   pointer read + unlink.
+    // Tier write guards and the auto-seal delete holds stay held
+    // by the outer scope through publication: they fence MOVE
+    // finalization and auto-seal targeting per date and block
+    // neither SELECT nor INSERT.
     let mut marker_durable = false;
     let commit_outcome: Result<()> = (|| {
-        // Cancellable commit-guard wait (#382 round 8): a statement
-        // cancelled while queued behind a seal/ALTER publish fails
-        // here, pre-marker, with nothing published.
-        let _commit = handle.commit_guard_cancellable(cancel)?;
+        // advice-382b §3 step 3: the deferred path try-locks every
+        // guard (delete -> commit -> seal_pub -> writers); on any
+        // miss it drops everything and retries holding nothing, so
+        // it never waits on another publisher's fsyncs while
+        // holding a watchdog guard (race D). Bounded: cancel token
+        // or a 30 s budget, then the retryable SchemaChanged below.
+        // The early-guard (keyed/replicated/explicit) path keeps
+        // the blocking cancellable acquires.
+        let (mut _delete_try, _commit, _seal_pub, _writer_guards) = if deferred_guard {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let attempt = (|| {
+                    let d = handle.try_delete_guard()?;
+                    let c = handle.try_commit_guard()?;
+                    let s = crate::cluster::try_seal_publish_guard()?;
+                    let mut ws = Vec::with_capacity(guard_entries.len());
+                    for e in &guard_entries {
+                        ws.push(e.mutex.try_lock()?);
+                    }
+                    Some((d, c, s, ws))
+                })();
+                if let Some((d, c, s, ws)) = attempt {
+                    break (Some(d), c, s, ws);
+                }
+                check_token(cancel)?;
+                if std::time::Instant::now() >= deadline {
+                    return Err(Error::SchemaChanged(format!(
+                        "table {table:?} changed during DELETE; retry the statement"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        } else {
+            // Cancellable commit-guard wait (#382 round 8): a
+            // statement cancelled while queued behind a seal/ALTER
+            // publish fails here, pre-marker, with nothing published.
+            let c = handle.commit_guard_cancellable(cancel)?;
+            let s = crate::cluster::seal_publish_guard();
+            let ws: Vec<_> = guard_entries.iter().map(|e| e.mutex.lock()).collect();
+            (None, c, s, ws)
+        };
         if handle.is_retired()
             || !engine
                 .lookup_table(table)
@@ -1481,6 +1684,30 @@ fn execute_delete_once(
                 return Err(Error::SchemaChanged(format!(
                     "table {table:?} partition {} changed layout during DELETE \
                      (seal/ALTER raced the scan); retry the statement",
+                    s.date
+                )));
+            }
+            // #382 round 15 (UPDATE twin): the predecessor pointer
+            // must still name the txid this statement scanned
+            // against. Another publisher that flipped first under
+            // its writer guards makes this statement the loser:
+            // fail pre-marker (staged bitmaps are cleaned up by the
+            // caller) instead of overwriting the winner's pointer
+            // with a bitmap computed from the older predecessor.
+            let current = DeletedPointer::read_from(&s.part_root)?;
+            if current.map(|p| p.txid) != s.prev_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during DELETE; retry the statement",
+                    s.date
+                )));
+            }
+            // advice-382b race A (both pointers): a concurrent
+            // UPDATE flip after our snapshot also fails us here —
+            // our bitmap was computed on pre-update values.
+            let current_upd = UpdatedPointer::read_from(&s.part_root)?;
+            if current_upd.map(|p| p.txid) != s.prev_updated_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during DELETE; retry the statement",
                     s.date
                 )));
             }
@@ -1518,6 +1745,10 @@ fn execute_delete_once(
         // surface as OutcomeUnknown and recovery rolls forward
         // from the journal — bitmaps and journal stay in place.
         marker_durable = true;
+        // Point of no return for the touch epilogue (entry.rs):
+        // a racing DDL invalidation from here on is serial-after
+        // this commit, not a retryable SchemaChanged.
+        super::entry::note_statement_committed_publish();
         crate::partition::sync_dir(&tx_dir).map_err(|e| {
             Error::OutcomeUnknown(format!(
                 "DELETE tx {txid} committed but syncing its journal directory \
@@ -1526,21 +1757,50 @@ fn execute_delete_once(
         })?;
         delete_fault_after_marker(DELETE_FAULT_AFTER_JOURNAL, txid)?;
 
+        // The marker is durable. Deferred path: its closure
+        // delete+commit holds end here (a small constant number of
+        // syncs) — except keyed / unique-indexed tables
+        // (`fence_through_publish`, #382 remainder (a)): there the
+        // closure delete guard stays held through the flips and
+        // the PK rebuild below (advice-382b race B: a keyed
+        // append's PK check must block until the rebuilt index is
+        // visible), dropping only at the end of this closure.
+        // Publication continues under
+        // _seal_pub + the per-partition writer guards above (see
+        // the fence comment at the top of this closure); tier
+        // guards / delete holds fence MOVE and auto-seal in the
+        // outer scope. Past the marker a cancel is ignored, as
+        // before: the journal owns completion.
+        //
+        // The dispatch WriterUpdate tuple lock is deliberately NOT
+        // released here (advice-382b §3 step 2, reversing round
+        // 15): it stays held for the whole statement so overlapping
+        // autocommit and explicit-block writers serialize behind
+        // our publication window instead of committing on pre-flip
+        // pointers (races A and C). The execute_plan epilogue
+        // releases it at statement end.
+        if !fence_through_publish {
+            drop(_delete_try.take());
+        }
+        drop(_commit);
+        delete_pause_after_journal(table);
+
         // Step 4: rename staged bitmaps + flip pointers (temp +
-        // fsync + rename + dir sync), all inside the brief
-        // writer-guard window (#435 round 2): every staged
-        // partition's writer guard (sorted by part_root, after
-        // commit_guard per the documented order) is held from the
-        // bitmap renames until the flips complete, then dropped
-        // BEFORE the publish-gate hold below (writer_guard is
-        // innermost). The orphan sweep holds the same guard across
-        // its pointer read + unlink, so it can neither observe a
-        // renamed bitmap without its pointer nor unlink one
-        // between rename and flip; a staging `.tmp` it took earlier
-        // is re-staged from memory by `publish_staged_*`.
-        {
-            let _writer_guards: Vec<_> = guard_entries.iter().map(|e| e.mutex.lock()).collect();
-            for s in &staged {
+        // fsync + rename + dir sync), fanned out per partition
+        // under its writer guard (held by this thread since the
+        // recheck). Partitions are independent; every flip is
+        // attempted and the first error in staged order wins, as
+        // the fan_out contract. The orphan sweep holds the same
+        // guard across its pointer read + unlink, so it can
+        // neither observe a renamed bitmap without its pointer
+        // nor unlink one between rename and flip; a staging
+        // `.tmp` it took earlier is re-staged from memory by
+        // `publish_staged_*`.
+        let flip_items: Vec<(usize, &StagedDelete)> = staged.iter().enumerate().collect();
+        crate::partition::fan_out(
+            crate::partition::PARTITION_WIDTH,
+            flip_items,
+            |(i, s): (usize, &StagedDelete)| {
                 if let Some(bm) = &s.bitmap {
                     crate::partition::publish_staged_deleted_bitmap(
                         &s.part_root,
@@ -1556,8 +1816,6 @@ fn execute_delete_once(
                         ))
                     })?;
                 }
-            }
-            for (i, s) in staged.iter().enumerate() {
                 s.pointer.write_atomic(&s.part_root).map_err(|e| {
                     Error::OutcomeUnknown(format!(
                         "DELETE tx {txid} committed but publishing tombstones for \
@@ -1566,12 +1824,19 @@ fn execute_delete_once(
                         s.date
                     ))
                 })?;
-                if i + 1 < staged.len() {
+                if i == 0 && staged.len() > 1 {
                     delete_fault_after_marker(DELETE_FAULT_BETWEEN_FLIPS, txid)?;
                 }
-            }
-            delete_fault_after_marker(DELETE_FAULT_AFTER_FLIPS, txid)?;
-        }
+                Ok(())
+            },
+        )?;
+        delete_fault_after_marker(DELETE_FAULT_AFTER_FLIPS, txid)?;
+
+        // Writer guards are innermost: drop them BEFORE the
+        // publish-gate hold below (seal publishes take
+        // publish_gate -> writer_guard, so holding both here
+        // would invert that order).
+        drop(_writer_guards);
 
         // Step 5: publish all partitions under one gate hold.
         let targets: Vec<(Date, Arc<DeletedState>)> = staged
@@ -1582,6 +1847,19 @@ fn execute_delete_once(
         #[cfg(feature = "server")]
         handle.publish_live_kind(crate::sql::subscription::TickKind::Delete, Vec::new());
         delete_fault_after_marker(DELETE_FAULT_AFTER_PUBLISH, txid)?;
+        drop(_seal_pub);
+
+        // Keyed path (#382 remainder (a)): rebuild the PK index
+        // from the post-flip live rows while the closure delete
+        // guard is still held, then drop it. Keyed appends take
+        // that guard across their PK check and append, so they
+        // either landed before this scan (included) or block
+        // until the rebuilt index is swapped in (race B).
+        if fence_through_publish && maintain_pk_index {
+            delete_pause_before_pk_rebuild(table);
+            super::super::keyed::rebuild_pk_index(engine, &handle);
+        }
+        drop(_delete_try.take());
 
         // Step 6 (journal half): the delete is published; a
         // failure here only leaves roll-forward work for the
@@ -1617,13 +1895,18 @@ fn execute_delete_once(
     }
 
     // Standalone DELETE maintains the PRIMARY KEY index by rebuilding
-    // from the post-commit live rows. Keep the rebuild under the
-    // statement's delete lock (still held here): keyed appends take
-    // that same guard across their PK check and append, so a rebuild
-    // running after the guard drops could replace the index with a
-    // scan snapshot that missed a concurrent append's newly inserted
-    // key, letting a later INSERT duplicate that key.
-    if maintain_pk_index {
+    // from the post-commit live rows. The bounded path rebuilt
+    // inside the closure above, still under its delete guard
+    // (#382 remainder (a)); this tail rebuild remains only for
+    // the early-guard path (Raft/explicit shapes that still land
+    // here), where the outer delete lock makes the re-acquire
+    // reentrant (no cancel token: the delete is committed).
+    // Keyed appends take that same guard across their PK check and
+    // append, so a rebuild running without it could replace the
+    // index with a scan snapshot that missed a concurrent append's
+    // newly inserted key, letting a later INSERT duplicate that key.
+    if maintain_pk_index && !fence_through_publish {
+        let _pk_rebuild_lock = handle.delete_guard(None)?;
         delete_pause_before_pk_rebuild(table);
         super::super::keyed::rebuild_pk_index(engine, &handle);
     }
@@ -1905,6 +2188,7 @@ where
         now_ns,
         &partitions,
         Some(handle),
+        None,
         cancel,
         || {
             verify()?;
@@ -2228,6 +2512,7 @@ fn commit_delete_chunked<F>(
     now_ns: i64,
     partitions: &[crate::repl::DeletePartitionCommit],
     mem_handle: Option<&Arc<TableHandle>>,
+    deferred_guard_handle: Option<&Arc<TableHandle>>,
     cancel: Option<&CancelToken>,
     mut recheck: F,
 ) -> Result<()>
@@ -2377,8 +2662,21 @@ where
     // serialise the recheck with the marker append (no
     // seal/ALTER can move a descriptor between them). The append
     // itself is `append_no_wait`; the fsync wait + apply
-    // (`pipeline_finish_insert`) run off-lock. A settle error
+    // (`pipeline_finish_insert`) run off-lock — except on keyed /
+    // unique-indexed tables (#382 remainder (a)), where the
+    // delete guard is held through the finish (apply flips +
+    // PK rebuild) so a keyed append's PK check cannot interleave
+    // (race B); presync/ship/settle still ran unguarded, and the
+    // apply's own syncs are fanned per partition. A settle error
     // flows into `marker_record` so the shipped staging aborts.
+    let hold_guard_through_finish = deferred_guard_handle.is_some_and(|h| {
+        h.is_keyed()
+            || engine
+                .indexes_for_table(h.name())
+                .iter()
+                .any(|i| i.def.unique)
+    });
+    let mut finish_guard = None;
     let marker_record = loop {
         // Targeted gate-free settle first (see the Raft arm), then
         // the broad snapshot settle, then barrier+lock+recheck.
@@ -2388,6 +2686,17 @@ where
         match wait_layout_settled_cancellable(engine, cancel) {
             Err(e) => break Err(e),
             Ok(()) => {
+                // advice-382b §3 (manual-WAL deferred path): the
+                // delete guard is taken only for the marker window —
+                // barrier + recheck + append (no fsyncs) — and drops
+                // with this iteration (including on the #520 fence
+                // `continue` below), before the fsync wait + apply in
+                // `pipeline_finish_insert`. Ship and settle ran
+                // unguarded.
+                let _deferred_delete_guard = match deferred_guard_handle {
+                    Some(h) => Some(h.delete_guard(cancel)?),
+                    None => None,
+                };
                 let _barrier = state.pipeline_barrier_begin_cancellable(&|| check_token(cancel))?;
                 let _lock = lock_repl_write_cancellable(engine, cancel)?;
                 let precheck = (|| -> Result<()> {
@@ -2411,6 +2720,12 @@ where
                                 state.pipeline_note_submitted(record.seq);
                                 for (date, post) in post_shrink_seeds() {
                                     state.pipeline_seed_entry(table, date, post);
+                                }
+                                // Move the guard out of the iteration
+                                // when it must span the finish below;
+                                // otherwise it drops with this iteration.
+                                if hold_guard_through_finish {
+                                    finish_guard = _deferred_delete_guard;
                                 }
                                 break Ok(Some(record));
                             }
@@ -2455,7 +2770,15 @@ where
             return Err(e);
         }
     };
-    let seq = engine.pipeline_finish_insert(record)?;
+    let seq = if hold_guard_through_finish {
+        // Held across fsync wait + apply (flips + PK rebuild run
+        // inside the finish's apply); dropped before the ack wait.
+        let _hold = finish_guard;
+        engine.pipeline_finish_insert(record)?
+    } else {
+        drop(finish_guard);
+        engine.pipeline_finish_insert(record)?
+    };
     engine.wait_ack_mode(seq)?;
     Ok(())
 }
@@ -2484,6 +2807,39 @@ fn gc_superseded_delete_bitmaps(staged: &[StagedDelete], txid: u64) {
 /// logged under the transport write gate after the layout recheck, so
 /// no seal/ALTER can move a descriptor between the check and the
 /// marker (§8.2 step 4) while INSERTs flow throughout shipping.
+/// #382 step 1 presync for the replicated DELETE commit, extracted
+/// (advice-382b §3) so the deferred-guard path can run it BEFORE
+/// taking the delete guard; the early-guard path calls it from
+/// `commit_delete_replicated` exactly as before.
+fn presync_delete_replicated(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    staged: &[StagedDelete],
+) -> Result<()> {
+    let _ = engine;
+    for s in staged {
+        handle.flush_disk_date(s.date)?;
+    }
+    // Partitions side by side: the guard hold must not grow with one
+    // journal-commit wait per column file on a busy disk (#382).
+    crate::partition::fan_out(
+        crate::partition::PARTITION_WIDTH,
+        staged.iter().collect(),
+        |s: &StagedDelete| {
+            crate::partition::presync_live_partition(
+                &s.part_root,
+                handle.schema(),
+                &s.pointer.gen_name,
+                &s.pointer.layout,
+                s.pointer.snapshot_end,
+            )
+        },
+    )?;
+    #[cfg(any(test, feature = "fault-inject"))]
+    crate::partition::run_post_presync_hook();
+    Ok(())
+}
+
 fn commit_delete_replicated(
     engine: &crate::Engine,
     handle: &Arc<TableHandle>,
@@ -2495,6 +2851,35 @@ fn commit_delete_replicated(
     now_ns: i64,
     total_newly: u64,
     cancel: Option<&CancelToken>,
+) -> Result<QueryResult> {
+    presync_delete_replicated(engine, handle, staged)?;
+    commit_delete_replicated_after_presync(
+        engine,
+        handle,
+        table,
+        staged,
+        txid,
+        schema_version,
+        layout_generation,
+        now_ns,
+        total_newly,
+        cancel,
+        None,
+    )
+}
+
+fn commit_delete_replicated_after_presync(
+    engine: &crate::Engine,
+    handle: &Arc<TableHandle>,
+    table: &str,
+    staged: &[StagedDelete],
+    txid: u64,
+    schema_version: u64,
+    layout_generation: u64,
+    now_ns: i64,
+    total_newly: u64,
+    cancel: Option<&CancelToken>,
+    deferred_guard_handle: Option<&Arc<TableHandle>>,
 ) -> Result<QueryResult> {
     use crate::partition::{current_layout_desc, live_generation_name};
     use crate::repl::DeletePartitionCommit;
@@ -2533,6 +2918,15 @@ fn commit_delete_replicated(
                     s.date
                 )));
             }
+            // advice-382b race A (manual-WAL twin): a concurrent
+            // UPDATE flip since the scan also fails the recheck.
+            let current_upd = crate::partition::UpdatedPointer::read_from(&s.part_root)?;
+            if current_upd.map(|p| p.txid) != s.prev_updated_txid {
+                return Err(Error::SchemaChanged(format!(
+                    "table {table:?} partition {} changed during DELETE; retry the statement",
+                    s.date
+                )));
+            }
         }
         Ok(())
     };
@@ -2552,36 +2946,14 @@ fn commit_delete_replicated(
         })
         .collect();
 
-    // #382 step 1: fsync the live columns (and record the
-    // in-memory watermark) NOW, under the delete guard the caller already
-    // holds and before any repl-lock/barrier wait, so the apply —
-    // which runs under `repl_write_lock` — can skip its own column
-    // sync (see `apply_delete_commit`). Shipping the bitmap chunks
+    // Presync already ran (see presync_delete_replicated): on the
+    // early-guard path under the caller's delete guard, on the
+    // deferred path before it was taken. Shipping the bitmap chunks
     // and logging the marker happen afterwards; a layout change in
     // between is caught by the recheck inside the chunked commit
     // (and the watermark's generation/layout terms then simply do
     // not cover the retried statement). Followers never pre-sync:
     // they have no watermark and sync at apply as before.
-    for s in staged {
-        handle.flush_disk_date(s.date)?;
-    }
-    // Partitions side by side: the guard hold must not grow with one
-    // journal-commit wait per column file on a busy disk (#382).
-    crate::partition::fan_out(
-        crate::partition::PARTITION_WIDTH,
-        staged.iter().collect(),
-        |s: &StagedDelete| {
-            crate::partition::presync_live_partition(
-                &s.part_root,
-                handle.schema(),
-                &s.pointer.gen_name,
-                &s.pointer.layout,
-                s.pointer.snapshot_end,
-            )
-        },
-    )?;
-    #[cfg(any(test, feature = "fault-inject"))]
-    crate::partition::run_post_presync_hook();
     commit_delete_chunked(
         engine,
         table,
@@ -2590,6 +2962,7 @@ fn commit_delete_replicated(
         now_ns,
         &partitions,
         None,
+        deferred_guard_handle,
         cancel,
         recheck,
     )?;
@@ -2620,14 +2993,24 @@ pub(super) fn execute_delete_using(
     let source_handle = engine.lookup_table(source_table)?;
     let cancel_owned = stats.cancel_token.clone();
     let cancel = cancel_owned.as_deref();
-    let _delete_lock = handle.delete_guard(cancel)?;
-    // Held across the statement EXCEPT around inner execute_update/
+    let mut _delete_lock = Some(handle.delete_guard(cancel)?);
+    // Both guards are held across the statement EXCEPT around inner
     // execute_delete calls: those wait for background seals to
-    // settle, and a seal publish needs this very guard — holding it
+    // settle, and a seal publish needs the commit guard — holding it
     // across would deadlock (seal publish <-> settle wait). The
-    // delete guard stays held throughout, fencing same-table
-    // writers; a seal landing in the gap surfaces as a retryable
-    // SchemaChanged from the inner statement's layout recheck.
+    // delete guard is dropped around inner calls for the same
+    // reason commit is (#382 round 15): held across the loop, its
+    // watchdog-tracked hold spans every inner row's fsyncs and
+    // grows linearly with matched rows (measured: probe blocked
+    // 5.4 s at 100 rows, 58.6 s at 1,000 rows under a 5 ms fsync
+    // shim). Statement-level writer serialization is unchanged —
+    // the dispatch WriterUpdate lock (entry.rs) is held for the
+    // whole statement either way — and a seal landing in the gap
+    // surfaces as a retryable SchemaChanged from the inner
+    // statement's layout recheck, as it already could in the
+    // commit-guard gap. Atomicity contract (unchanged): per-row
+    // commits — rows applied before an error stay committed; the
+    // statement is NOT all-or-nothing.
     let mut _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
     let source_names: Vec<String> = source_handle
@@ -2669,6 +3052,7 @@ pub(super) fn execute_delete_using(
             item.expr.collect_columns(&mut referenced_cols);
         }
         _commit_guard = None; // seal-settle deadlock — see decl comment
+        _delete_lock = None; // per-row watchdog hold bound — see decl comment
         let result = execute_delete(
             engine,
             table,
@@ -2680,6 +3064,7 @@ pub(super) fn execute_delete_using(
             stats,
             false,
         );
+        _delete_lock = Some(handle.delete_guard(cancel)?);
         _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
         let result = result?;
         let (affected, rows) = rows_affected_and_rows(result)?;
