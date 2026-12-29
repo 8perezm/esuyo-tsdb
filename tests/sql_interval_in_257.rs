@@ -861,6 +861,31 @@ fn interval_in_explain_analyze_scans_one_partition() {
 }
 
 #[test]
+fn interval_in_compound_overflow_is_clean_error() {
+    // #528: a compound duration literal far beyond the i128 range must
+    // surface as a clean SQL error, never a panic or a wrapped range
+    // that silently matches the wrong rows.
+    let e = engine();
+    let big = "9223372036854775807w".repeat(40_000);
+    let sql = format!("SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11;{big}'");
+    let err = e
+        .execute(&sql)
+        .expect_err("too-large compound duration must error");
+    assert!(
+        err.to_string().contains("too large"),
+        "expected a too-large range error, got: {err}"
+    );
+    // The engine is unharmed afterwards.
+    assert_eq!(
+        count(
+            &e,
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11;1d'"
+        ),
+        6
+    );
+}
+
+#[test]
 fn splice_bare_on_matches_qualified() {
     // The merged #255 SPLICE JOIN shares the multi-column
     // bare-column expansion with ASOF/LT (one code path).

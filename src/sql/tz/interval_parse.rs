@@ -141,6 +141,17 @@ fn spill_interval(acc: &IntervalAcc) -> Option<PgInterval> {
     })
 }
 
+/// One ISO-8601 time field in nanoseconds, range-checked before the
+/// float-to-int cast so a huge field is refused instead of saturating
+/// the cast and wrapping into an accepted value (#528; mirrors the
+/// bound `add_field` applies).
+fn iso_ns(x: f64) -> Option<i64> {
+    if !x.is_finite() || x.abs() >= 9.0e18 {
+        return None;
+    }
+    Some(x.round() as i64)
+}
+
 /// ISO 8601 duration (`P1Y2M3DT4H5M6.789S`, `P1W`, optional leading
 /// sign), as PostgreSQL accepts.
 fn parse_iso8601(s: &str) -> Option<PgInterval> {
@@ -190,9 +201,15 @@ fn parse_iso8601(s: &str) -> Option<PgInterval> {
             (false, 'm') => acc.months += sv,
             (false, 'w') => acc.days += sv * 7.0,
             (false, 'd') => acc.days += sv,
-            (true, 'h') => acc.ns = acc.ns.checked_add((sv * 3600.0 * SEC).round() as i64)?,
-            (true, 'm') => acc.ns = acc.ns.checked_add((sv * 60.0 * SEC).round() as i64)?,
-            (true, 's') => acc.ns = acc.ns.checked_add((sv * SEC).round() as i64)?,
+            (true, 'h') => {
+                acc.ns = acc.ns.checked_add(iso_ns(sv * 3600.0 * SEC)?)?;
+            }
+            (true, 'm') => {
+                acc.ns = acc.ns.checked_add(iso_ns(sv * 60.0 * SEC)?)?;
+            }
+            (true, 's') => {
+                acc.ns = acc.ns.checked_add(iso_ns(sv * SEC)?)?;
+            }
             _ => return None,
         }
         any = true;
@@ -386,7 +403,10 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
     let mut later_explicit = false;
     let mut unsigned_months = 0.0f64;
     let mut unsigned_days = 0.0f64;
-    let mut unsigned_ns = 0i64;
+    // i128 (#528): unsigned contributions can be cancelled out of the
+    // total by later explicit-negative fields and then repeated, so
+    // their running sum is not bounded by the i64 total.
+    let mut unsigned_ns = 0i128;
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -462,7 +482,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             if field_idx > 0 && !explicit_sign {
                 unsigned_months += acc.months - before.0;
                 unsigned_days += acc.days - before.1;
-                unsigned_ns += acc.ns - before.2;
+                unsigned_ns += i128::from(acc.ns) - i128::from(before.2);
             }
             field_idx += 1;
             continue;
@@ -474,7 +494,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         if field_idx > 0 && !explicit_sign {
             unsigned_months += acc.months - before.0;
             unsigned_days += acc.days - before.1;
-            unsigned_ns += acc.ns - before.2;
+            unsigned_ns += i128::from(acc.ns) - i128::from(before.2);
         }
         field_idx += 1;
     }
@@ -485,7 +505,8 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
     {
         acc.months -= 2.0 * unsigned_months;
         acc.days -= 2.0 * unsigned_days;
-        acc.ns = acc.ns.checked_sub(unsigned_ns.checked_mul(2)?)?;
+        let adj = i128::from(acc.ns).checked_sub(unsigned_ns.checked_mul(2)?)?;
+        acc.ns = i64::try_from(adj).ok()?;
     }
     if saw_any {
         spill_interval(&acc).map(finish)
