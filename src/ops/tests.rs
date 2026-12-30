@@ -265,6 +265,64 @@ fn readiness_rules() {
 }
 
 #[test]
+fn readiness_quorum_gate_602() {
+    use Role::*;
+    // Fresh multi-voter leader: ready; stale leader (#602: both
+    // followers gone, state still "leader"): not ready.
+    assert!(readiness_with_quorum_fresh(
+        Some(Leader),
+        true,
+        "leader",
+        false,
+        true
+    ));
+    assert!(!readiness_with_quorum_fresh(
+        Some(Leader),
+        true,
+        "leader",
+        false,
+        false
+    ));
+    // The gate never makes a follower / non-raft / failed node
+    // ready, and never blocks a follower.
+    assert!(readiness_with_quorum_fresh(
+        Some(Replica),
+        true,
+        "follower",
+        false,
+        false
+    ));
+    assert!(!readiness_with_quorum_fresh(
+        Some(Replica),
+        true,
+        "candidate",
+        false,
+        true
+    ));
+    assert!(readiness_with_quorum_fresh(
+        Some(Standalone),
+        false,
+        "",
+        false,
+        false
+    ));
+    assert!(!readiness_with_quorum_fresh(
+        Some(Fenced),
+        true,
+        "leader",
+        false,
+        true
+    ));
+    assert!(!readiness_with_quorum_fresh(
+        Some(Leader),
+        true,
+        "leader",
+        true,
+        true
+    ));
+}
+
+#[test]
 fn metrics_addr_loopback_rules() {
     let loopback: SocketAddr = "127.0.0.1:9187".parse().unwrap();
     let wildcard: SocketAddr = "0.0.0.0:9187".parse().unwrap();

@@ -134,6 +134,10 @@ fn spec_err(code: &'static str, msg: impl Into<String>) -> CopySpecError {
 struct SpecCursor<'a> {
     b: &'a [u8],
     pub(super) pos: usize,
+    /// Spelling (original case) of the word most recently returned by
+    /// `word()`, for PostgreSQL-style `syntax error at or near "X"`
+    /// messages, which quote the token as written.
+    last_word_raw: String,
 }
 
 impl<'a> SpecCursor<'a> {
@@ -141,6 +145,7 @@ impl<'a> SpecCursor<'a> {
         SpecCursor {
             b: sql.as_bytes(),
             pos: 0,
+            last_word_raw: String::new(),
         }
     }
     pub(super) fn peek(&self) -> Option<u8> {
@@ -195,6 +200,7 @@ impl<'a> SpecCursor<'a> {
                 }
                 let raw = std::str::from_utf8(&self.b[start..raw_end]).ok()?;
                 self.pos = raw_end + 1;
+                self.last_word_raw = raw.to_string();
                 Some(raw.replace("\"\"", "\""))
             }
             c if c.is_ascii_alphabetic() || c == b'_' => {
@@ -206,11 +212,9 @@ impl<'a> SpecCursor<'a> {
                         break;
                     }
                 }
-                Some(
-                    std::str::from_utf8(&self.b[start..self.pos])
-                        .ok()?
-                        .to_ascii_lowercase(),
-                )
+                let raw = std::str::from_utf8(&self.b[start..self.pos]).ok()?;
+                self.last_word_raw = raw.to_string();
+                Some(raw.to_ascii_lowercase())
             }
             _ => None,
         }
@@ -511,6 +515,10 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
     let mut delimiter_set = false;
     let mut null_set = false;
     let mut escape_set = false;
+    // A bare old-style format option (CSV/BINARY) ends PostgreSQL's
+    // grammar for a following option group: `... BINARY WITH (...)`
+    // is a syntax error at WITH (42601, probed on PG 18.7).
+    let mut bare_format_seen = false;
 
     // Option list: optional WITH/WITHOUT, then either a parenthesised
     // comma list or old-style bare options.
@@ -519,6 +527,9 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
         match cur.peek() {
             None | Some(b';') => break,
             Some(b'(') => {
+                if bare_format_seen {
+                    return Err(spec_err("42601", "syntax error at or near \"(\""));
+                }
                 cur.pos += 1;
                 loop {
                     cur.skip_ws();
@@ -540,11 +551,19 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
                         &mut delimiter_set,
                         &mut null_set,
                         &mut escape_set,
+                        &mut bare_format_seen,
                     )?;
                 }
             }
             Some(_) => {
                 if cur.word_is("with") {
+                    if bare_format_seen {
+                        let tok = cur.last_word_raw.clone();
+                        return Err(spec_err(
+                            "42601",
+                            format!("syntax error at or near \"{tok}\""),
+                        ));
+                    }
                     continue;
                 }
                 if cur.word_is("without") {
@@ -559,6 +578,7 @@ pub(crate) fn parse_copy_spec(sql: &str) -> Result<CopySpec, CopySpecError> {
                     &mut delimiter_set,
                     &mut null_set,
                     &mut escape_set,
+                    &mut bare_format_seen,
                 )?;
             }
         }
@@ -744,6 +764,7 @@ fn parse_one_option(
     delimiter_set: &mut bool,
     null_set: &mut bool,
     escape_set: &mut bool,
+    bare_format_seen: &mut bool,
 ) -> Result<(), CopySpecError> {
     let opt = cur
         .word()
@@ -757,15 +778,33 @@ fn parse_one_option(
                 "csv" => CopyFormat::Csv,
                 "binary" => CopyFormat::Binary,
                 other => {
+                    // PG 18.7: 22023 `COPY format "bogus" not recognized`.
                     return Err(spec_err(
-                        "42601",
-                        format!("unrecognized COPY format \"{other}\""),
-                    ))
+                        "22023",
+                        format!("COPY format \"{other}\" not recognized"),
+                    ));
                 }
             };
         }
         "csv" => {
             spec.format = CopyFormat::Csv;
+            *bare_format_seen = true;
+        }
+        // Legacy bare spelling (`COPY t FROM STDIN BINARY`), sent by
+        // pgx's CopyFrom (#604). PostgreSQL's grammar has CSV and
+        // BINARY as old-style options, but not TEXT: a bare TEXT is a
+        // syntax error, matching oracle-probed PG 18.7 (`syntax error
+        // at or near "TEXT"`, 42601).
+        "binary" => {
+            spec.format = CopyFormat::Binary;
+            *bare_format_seen = true;
+        }
+        "text" => {
+            let tok = cur.last_word_raw.clone();
+            return Err(spec_err(
+                "42601",
+                format!("syntax error at or near \"{tok}\""),
+            ));
         }
         "header" => {
             spec.header = true;

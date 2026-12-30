@@ -702,8 +702,10 @@ fn interp_temporal_pair(a: &Value, b: &Value, frac: f64) -> Option<Value> {
         (Value::Date(x), Value::Date(y)) => Value::Timestamp(li(*x, *y)),
         (Value::Time(x), Value::Time(y)) => Value::Time(li(*x, *y)),
         (Value::Interval(x), Value::Interval(y)) => Value::Interval(crate::sql::tz::PgInterval {
-            months: ((x.months as f64) + frac * ((y.months - x.months) as f64)).round() as i64,
-            days: ((x.days as f64) + frac * ((y.days - x.days) as f64)).round() as i64,
+            // Difference in f64: `y - x` in i64 would overflow (panic)
+            // for opposite-extreme fields (#548 audit).
+            months: ((x.months as f64) + frac * (y.months as f64 - x.months as f64)).round() as i64,
+            days: ((x.days as f64) + frac * (y.days as f64 - x.days as f64)).round() as i64,
             ns: li(x.ns, y.ns),
         }),
         _ => return None,

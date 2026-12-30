@@ -60,7 +60,7 @@
 //! replay: rule 6 forbids certification then).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -911,9 +911,34 @@ pub(crate) fn verify_boot_cut_prefix(
     storage: &Path,
     schema: &[ColumnDef],
 ) -> Result<()> {
+    verify_boot_cut_prefix_guarded(cut, storage, schema, &HashSet::new())
+}
+
+/// `verify_boot_cut_prefix` with pending var-merge publishes
+/// (#543) exempted: `pending_blob_names` holds encoded `~var` blob
+/// file names whose live bytes are the NEW blob of a committed
+/// segment publish that crashed between the blob rename and the
+/// offsets rename (fully validated durable `.varmerge-*` marker:
+/// txid segment present, pre-publish offsets layout, length
+/// arithmetic, new-blob CRC and segment window all verified; see
+/// `partition::recover`). Their
+/// certified-prefix divergence is the legal pending state the
+/// segment redo finishes and verifies against the segment bytes,
+/// so the prefix CRC and the offsets-implied length check skip
+/// exactly those files. Every other column keeps the strict
+/// check — a mismatch there still refuses.
+pub(crate) fn verify_boot_cut_prefix_guarded(
+    cut: &BootCut,
+    storage: &Path,
+    schema: &[ColumnDef],
+    pending_blob_names: &HashSet<String>,
+) -> Result<()> {
     debug_assert!(cut.strict);
     let manifest = &cut.manifest;
     for col in &manifest.columns {
+        if pending_blob_names.contains(col.name.as_str()) {
+            continue;
+        }
         // `col.name` is already the on-disk file name (#576): join it
         // directly — re-escaping double-escapes VarBlob names.
         let file_path = storage.join(&col.name);
@@ -949,6 +974,9 @@ pub(crate) fn verify_boot_cut_prefix(
         let blob_name = crate::types::FileStem::from_encoded(&var_blob_file_name(
             &crate::types::column_file_name(&def.name),
         ));
+        if pending_blob_names.contains(blob_name.as_str()) {
+            continue;
+        }
         let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
             continue;
         };
