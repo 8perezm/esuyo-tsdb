@@ -692,6 +692,22 @@ fn wal_retention_never_deletes_past_persisted_synced_234() {
 /// (measured 7x insert slowdown in the #591 harness before this
 /// throttle). Deletion below the last certified floor still
 /// works in both sweeps.
+/// Issue #668: the throttle interval is 10 s of wall clock
+/// (`RETENTION_SYNC_INTERVAL_MS`), so this test must not spend
+/// that budget between its sweeps. The original version appended
+/// 400 more records between sweep 1 and sweep 2; under suite
+/// load those appends (plus sweep 1's own sync) could take more
+/// than 10 s, the interval legitimately expired, sweep 2
+/// re-synced, and the assertion failed on a working throttle.
+/// Now all 800 records are appended up front and only the
+/// *applied* watermark moves between the sweeps — one in-memory
+/// setter, no append work — so the interval cannot be consumed
+/// by test work between the claim in sweep 1 and the claim
+/// check in sweep 2. The claim logic itself is pinned
+/// deterministically (virtual timestamps, no host-speed
+/// dependence at all) in the
+/// `retention_sync_claim_throttle_virtual_clock_668` unit test
+/// in `src/repl/state.rs`.
 #[test]
 fn wal_retention_sync_is_throttled_591() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -707,18 +723,25 @@ fn wal_retention_sync_is_throttled_591() {
     state.set_role(Role::Leader).expect("leader");
     let wal = Arc::new(Wal::open(root.join("wal"), cfg(1024, WalSync::Batch)).expect("wal"));
     state.attach_wal(Arc::clone(&wal));
+    // All appends up front (#668): the applied watermark is what
+    // races the synced floor between the sweeps, not new records.
     let mut last = 0u64;
-    for i in 0..400u64 {
+    let mut applied1 = 0u64;
+    for i in 0..800u64 {
         last = wal.append(append_kind(i), 1).expect("append").seq;
+        if i == 399 {
+            applied1 = last;
+        }
     }
-    state.set_applied(last).expect("set applied");
+    state.set_applied(applied1).expect("set applied");
     state.persist_state().expect("persist applied");
     assert_eq!(
         state.persisted_synced_seq(),
         0,
         "precondition: synced lags at 0"
     );
-    // Sweep 1: claims the sync slot, certifies, deletes.
+    // Sweep 1: claims the sync slot, certifies up to applied1,
+    // deletes below that floor.
     state.apply_retention().expect("retention sweep 1");
     let synced1 = state.persisted_synced_seq();
     let first1 = wal.first_seq();
@@ -730,19 +753,33 @@ fn wal_retention_sync_is_throttled_591() {
         first1 > 1,
         "first sweep must delete below the certified floor"
     );
-    // Fresh appends race the synced floor again, then an immediate
-    // second sweep: throttled — no re-sync, no new deletion.
-    for i in 400..800u64 {
-        last = wal.append(append_kind(i), 1).expect("append more").seq;
-    }
+    // Preconditions for sweep 2 to actually reach the throttle
+    // claim: the WAL is still over budget (records past applied1
+    // remain) and the synced floor still lags the last seq, so
+    // the binding floor is the data-sync floor sweep 1 certified.
+    let total_before_sweep2: u64 = wal.segment_infos().iter().map(|(_, _, l)| *l).sum();
+    assert!(
+        total_before_sweep2 > 2048,
+        "precondition: WAL still over budget before sweep 2 (total={total_before_sweep2})"
+    );
+    assert!(
+        synced1 < last,
+        "precondition: synced floor lags last seq (synced={synced1} last={last})"
+    );
+    // Move only the applied watermark (one in-memory setter, no
+    // appends), then sweep 2 immediately: throttled — no re-sync.
+    let t_after_sweep1 = std::time::Instant::now();
     state.set_applied(last).expect("set applied 2");
     state
         .apply_retention()
         .expect("retention sweep 2 (immediate)");
+    let gap = t_after_sweep1.elapsed();
     assert_eq!(
         state.persisted_synced_seq(),
         synced1,
-        "second immediate sweep re-synced the whole tree (throttle missing)"
+        "second immediate sweep re-synced the whole tree (throttle missing); \
+         gap since sweep 1 returned {gap:?} (10s interval; deterministic pin: \
+         retention_sync_claim_throttle_virtual_clock_668 unit test)"
     );
     // Expectation corrected 2026-12-29 after the first run failed
     // here (first_seq 385 -> 401 with synced unchanged): sweep 1
@@ -759,7 +796,7 @@ fn wal_retention_sync_is_throttled_591() {
         wal.first_seq()
     );
     let _ = first1;
-    eprintln!("wal_retention_sync_is_throttled_591 cases examined: N=2");
+    eprintln!("wal_retention_sync_is_throttled_591 cases examined: N=2 gap_since_sweep1={gap:?}");
     wal.close().expect("close wal");
 }
 
