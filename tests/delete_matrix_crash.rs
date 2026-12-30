@@ -415,6 +415,9 @@ async fn replicated_delete_restart_exact_rows_on_leader_and_follower() {
     // Restart the follower from its own WAL/tree, then the leader: replay
     // must reproduce the same exact row set on both.
     fnode.shutdown();
+    // #617: release the writer claim before drop/reopen (detached
+    // net tasks may still hold Arc<Engine> clones).
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
     let (follower2, fstate2) = repl(rdir.path(), Role::Replica, "follower");
@@ -435,6 +438,9 @@ async fn replicated_delete_restart_exact_rows_on_leader_and_follower() {
     fnode2.shutdown();
     drop(follower2);
     drop(fstate2);
+    // #617: release the writer claim before drop/reopen (detached
+    // net tasks may still hold Arc<Engine> clones).
+    leader.abandon_replication();
     drop(leader);
     drop(lstate);
     let (leader2, _lstate2) = repl(ldir.path(), Role::Leader, "leader");

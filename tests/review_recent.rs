@@ -1394,6 +1394,7 @@ mod copy_tail {
         );
 
         // Restart the replica from the installed tree.
+        replica.abandon_replication();
         drop(replica);
         drop(rstate);
         let (replica2, _rstate2) = repl_engine(rdir.path(), Role::Replica, "replica-snap");

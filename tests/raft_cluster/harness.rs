@@ -280,6 +280,14 @@ impl Cluster {
             let node = &mut self.nodes[idx];
             let old_engine = node.engine.take();
             let old_state = node.state.take();
+            // #617: a cold restart simulates process death, but
+            // detached raft/net tasks may still hold `Arc<Engine>`
+            // after `kill`, keeping the writer claim owned and
+            // refusing the reopen. Abandon the claim (the slot is
+            // in-process only; a real new process starts clean).
+            if let Some(e) = &old_engine {
+                e.abandon_replication();
+            }
             drop(old_engine);
             drop(old_state);
         }

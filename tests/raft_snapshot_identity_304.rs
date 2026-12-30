@@ -242,6 +242,12 @@ impl Cluster {
         if let Some(h) = self.nodes[idx].node_handle.take() {
             h.shutdown();
         }
+        // #617: release the writer claim before drop/reopen (detached
+        // net/raft tasks may still hold Arc<Engine> clones; aborting
+        // them does not join them).
+        if let Some(engine) = &self.nodes[idx].engine {
+            engine.abandon_replication();
+        }
         let _ = self.nodes[idx].engine.take();
         let _ = self.nodes[idx].state.take();
         tokio::time::sleep(Duration::from_millis(100)).await;

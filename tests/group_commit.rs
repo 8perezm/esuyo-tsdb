@@ -1224,6 +1224,9 @@ fn concurrent_date_rollover_tombstone_matches_follower_bytes_and_restart() {
         );
     }
     drop(follower);
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    leader.abandon_replication();
     drop(leader);
     drop(lstate);
 
@@ -1370,6 +1373,9 @@ fn bg_vacuum_publish_never_splits_reservation_and_apply() {
         );
     }
     drop(follower);
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    leader.abandon_replication();
     drop(leader);
     drop(lstate);
 

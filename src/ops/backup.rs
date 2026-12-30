@@ -2343,7 +2343,19 @@ pub fn restore_backup_until_allow_corrupt(
         // the recovered position instead of seq 0.
         let _ = fs::remove_dir_all(dest.join("wal"));
         let _ = fs::remove_file(dest.join(".repl_state"));
-        let _ = fs::remove_file(dest.join(".repl_state.tmp"));
+        // #561: persist tmp names are unique per persist
+        // (`.repl_state.tmp.{pid}.{seq}`); remove any leftovers.
+        if let Ok(rd) = fs::read_dir(dest) {
+            for entry in rd.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".repl_state.tmp")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
         // #405 step 405-3: the recovered tree's live BASE header
         // is the exact identity of the last replayed frame —
         // `(until_seq, last_term, last_leader)`, never invented.

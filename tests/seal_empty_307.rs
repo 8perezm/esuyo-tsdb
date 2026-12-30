@@ -710,6 +710,9 @@ mod raft {
             };
             {
                 let node = &mut self.nodes[idx];
+                if let Some(e) = &node.engine {
+                    e.abandon_replication();
+                }
                 node.engine = None;
                 node.state = None;
             }
