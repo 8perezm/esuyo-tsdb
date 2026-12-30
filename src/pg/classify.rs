@@ -1057,6 +1057,14 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
         // operators can tell media corruption from engine bugs.
         EngineError::CorruptColumnFile(_) => "XX001",
         EngineError::CorruptLog(_) => "XX002",
+        // #600: a `CLUSTER BY` column that is not SYMBOL is a user
+        // datatype mismatch (42804), not an internal error. The
+        // expected-Symbol shape is exactly the CLUSTER BY validation
+        // sites; other column type mismatches stay XX000.
+        EngineError::ColumnTypeMismatch {
+            expected: crate::types::ColumnType::Symbol,
+            ..
+        } => "42804",
         _ => "XX000",
     };
     err_info(code, e.to_string())

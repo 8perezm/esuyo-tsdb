@@ -28,16 +28,113 @@ pub(super) fn named_wall_candidates(tz: chrono_tz::Tz, wall_ns: i64) -> Vec<i64>
 // Calendar helpers in a zone
 // ---------------------------------------------------------------------------
 
+/// PostgreSQL `timestamptz_trunc_internal` splits units at the day:
+/// sub-day units (hour and smaller) keep the source instant's zone
+/// offset (`redotz` stays false in PG, so the truncated wall reading
+/// is converted back with the offset in effect at the source
+/// instant, even when that instant does not round-trip — e.g. the
+/// exact Chatham fall-back transition instant, #659), while day-and-
+/// larger units re-determine the offset for the truncated wall
+/// time with `DetermineTimeZoneOffset` (see [`pg_determine_instant`]),
+/// whose result can be a second-occurrence instant after the
+/// source (e.g. a midnight fall-back day start).
+fn trunc_is_subday(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "hour"
+            | "hours"
+            | "minute"
+            | "minutes"
+            | "second"
+            | "seconds"
+            | "millisecond"
+            | "milliseconds"
+            | "microsecond"
+            | "microseconds"
+    )
+}
+
+/// First DST-transition instant strictly after `t_ns`, if the zone
+/// has one within the search horizon. Named zones use the blob
+/// transition table while it lasts; the footer era and POSIX zones
+/// fall back to a coarse scan for the first offset change (PG
+/// assumes transitions are never closer than 48 h, and the scan
+/// only runs on the slow path).
+fn next_boundary_after(zone: &Zone, t_ns: i64) -> Option<i64> {
+    match zone {
+        Zone::Fixed(_) => None,
+        Zone::Named(tz) => {
+            if let Some(bz) = blob_zone_for(*tz) {
+                let sec = t_ns.div_euclid(1_000_000_000);
+                let i = bz.transitions.partition_point(|(e, _)| *e <= sec);
+                if i < bz.transitions.len() {
+                    // Transition epochs are second-aligned and fit
+                    // the i64 nanosecond range by construction.
+                    return Some(bz.transitions[i].0.saturating_mul(1_000_000_000));
+                }
+            }
+            scan_next_boundary(zone, t_ns)
+        }
+        Zone::Posix(_) => scan_next_boundary(zone, t_ns),
+    }
+}
+
+fn scan_next_boundary(zone: &Zone, t_ns: i64) -> Option<i64> {
+    let off0 = zone.offset_at(t_ns);
+    let step: i64 = 43_200_000_000_000; // 12 h
+    let mut prev = t_ns;
+    for _ in 0..1_600 {
+        let cur = prev.saturating_add(step);
+        if zone.offset_at(cur) != off0 {
+            // First instant in (prev, cur] carrying the new offset.
+            let (mut lo, mut hi) = (prev, cur);
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if zone.offset_at(mid) == off0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(hi);
+        }
+        prev = cur;
+    }
+    None
+}
+
+/// PostgreSQL `DetermineTimeZoneOffset` for a truncated wall
+/// reading: anchor 24 h before the wall time (taken as a UTC
+/// epoch), find the next DST boundary after that anchor, and pick
+/// the before/after offset by PG's candidate comparison (both
+/// candidates before the boundary -> before; both at/after ->
+/// after; otherwise the ambiguous/gap rule: spring-forward picks
+/// before, fall-back picks after). Returns the imputed instant.
+fn pg_determine_instant(zone: &Zone, wall_ns: i64) -> i128 {
+    let mytime = i128::from(wall_ns);
+    let prev_ns = wall_ns.saturating_sub(DAY_NS);
+    let before_off = zone.offset_at(prev_ns);
+    let Some(boundary) = next_boundary_after(zone, prev_ns) else {
+        return mytime - i128::from(before_off) * 1_000_000_000;
+    };
+    let after_off = zone.offset_at(boundary);
+    let bnd = i128::from(boundary);
+    let beforetime = mytime - i128::from(before_off) * 1_000_000_000;
+    let aftertime = mytime - i128::from(after_off) * 1_000_000_000;
+    if beforetime < bnd && aftertime < bnd {
+        beforetime
+    } else if beforetime > bnd && aftertime >= bnd {
+        aftertime
+    } else if beforetime > aftertime {
+        beforetime
+    } else {
+        aftertime
+    }
+}
+
 /// `date_trunc(unit, instant)` in `zone`: convert to the zone wall
-/// clock, truncate there, convert back with PostgreSQL's rules.
-///
-/// The truncated wall time can be ambiguous (inside a fall-back
-/// overlap): the result is the occurrence PostgreSQL picks — the
-/// latest candidate instant that is not after the source instant
-/// (so `01:30 EST` truncates the hour to `01:00 EST` = 06:00 UTC,
-/// not to the EDT occurrence at 05:00 UTC). Inside a spring-forward
-/// gap no candidate exists and the fold=0 (pre-transition offset)
-/// reading applies, exactly like `wall_to_utc`.
+/// clock, truncate there, convert back with PostgreSQL's rules
+/// (see [`trunc_is_subday`]).
 pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i64> {
     if let Some(v) = date_trunc_in_zone_fast(unit, instant_ns, zone)? {
         return Ok(v);
@@ -64,6 +161,19 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i6
         || trunc_pre <= i128::from(i64::MIN)
         || trunc_pre > i128::from(i64::MAX)
     {
+        // Sub-day units convert back with the source instant's
+        // offset in PG (`redotz` false), exactly as in-range; only
+        // the range check on the converted-back instant applies.
+        if trunc_is_subday(unit) {
+            let cand128 = trunc_pre - i128::from(zone.offset_at(instant_ns)) * 1_000_000_000;
+            if cand128 <= i128::from(i64::MIN) || cand128 > i128::from(i64::MAX) {
+                return Err(Error::TypeError(format!(
+                    "timestamp out of range: date_trunc({unit:?}, {})",
+                    crate::sql::value::format_timestamp_ns(instant_ns)
+                )));
+            }
+            return Ok(cand128 as i64);
+        }
         // Resolve the truncated wall reading exactly, in i128:
         // sample the offsets in effect around it (the instant's own
         // offset first, then the usual wall probes, clamped into
@@ -123,31 +233,27 @@ pub fn date_trunc_in_zone(unit: &str, instant_ns: i64, zone: &Zone) -> Result<i6
         return Ok(cand128 as i64);
     }
     let trunc = date_trunc_ns(unit, wall)?;
-    let mut best: Option<i64> = None;
-    for cand in zone.wall_candidates(trunc) {
-        if cand <= instant_ns {
-            best = Some(match best {
-                Some(b) => b.max(cand),
-                None => cand,
-            });
-        }
-    }
-    let out = match best {
-        Some(b) => b,
-        None => zone.wall_to_utc(trunc),
+    // PostgreSQL conversion back (see `trunc_is_subday`): sub-day
+    // units reuse the source instant's offset with no round-trip
+    // check; day-and-larger units use `DetermineTimeZoneOffset` on
+    // the truncated wall reading, whose result may even be a
+    // second-occurrence instant after the source (#659 class). A
+    // converted-back instant at/below i64::MIN (the NULL sentinel)
+    // or above i64::MAX is the same out-of-range outcome
+    // `date_trunc_ns` reports for a plain timestamp (22008), never
+    // a clamped edge instant.
+    let out128 = if trunc_is_subday(unit) {
+        i128::from(trunc) - i128::from(zone.offset_at(instant_ns)) * 1_000_000_000
+    } else {
+        pg_determine_instant(zone, trunc)
     };
-    // Wall candidates saturate at i64::MIN when the truncated wall
-    // reading converts back below the representable instant range;
-    // that is the same out-of-range outcome `date_trunc_ns` reports
-    // for a plain timestamp (22008), never the MIN sentinel (NULL)
-    // or a clamped edge instant.
-    if out == i64::MIN {
+    if out128 <= i128::from(i64::MIN) || out128 > i128::from(i64::MAX) {
         return Err(Error::TypeError(format!(
             "timestamp out of range: date_trunc({unit:?}, {})",
             crate::sql::value::format_timestamp_ns(instant_ns)
         )));
     }
-    Ok(out)
+    Ok(out128 as i64)
 }
 
 /// Multi-week ISO bucket start of `instant_ns` in `zone`: the
@@ -322,12 +428,27 @@ pub fn date_trunc_in_zone_fast(unit: &str, instant_ns: i64, zone: &Zone) -> Resu
                 return Ok(None);
             }
             let trunc = trunc128 as i64;
-            let off_ns = i64::from(zone.offset_at(instant_ns)) * 1_000_000_000;
+            let off = zone.offset_at(instant_ns);
+            let off_ns = i64::from(off) * 1_000_000_000;
             let cand = trunc.saturating_sub(off_ns);
             if cand == i64::MIN {
                 return Ok(None);
             }
             if cand <= instant_ns && zone.utc_to_wall(cand) == trunc {
+                // Day-and-larger units re-determine the offset in
+                // PG: the source-offset candidate is also PG's
+                // answer only when no transition lies within the
+                // determination window around it (a fall-back
+                // midnight day-start resolves to the second
+                // occurrence even for a first-occurrence source).
+                // Defer every transition-proximate shape to the
+                // full `pg_determine_instant` path.
+                if !trunc_is_subday(unit)
+                    && (zone.offset_at(cand.saturating_sub(2 * DAY_NS)) != off
+                        || zone.offset_at(cand.saturating_add(2 * DAY_NS)) != off)
+                {
+                    return Ok(None);
+                }
                 Ok(Some(cand))
             } else {
                 Ok(None)

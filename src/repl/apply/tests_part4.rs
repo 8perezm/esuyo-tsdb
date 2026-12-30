@@ -697,6 +697,17 @@ fn tiered_seal_publish_clamps_seal_watermark_498() {
     // Release the publish; it lands the sealed generation.
     crate::bg_seal::release_pause();
     crate::bg_seal::wait_all_settled(&root);
+    // #525: the settle signal is the contract — by the time a waiter
+    // wakes from it, a successful settle must ALREADY have released
+    // its seal-watermark clamp. Releasing after signalling left a
+    // window (widened under full-lib parallel load) in which this
+    // checkpoint below still saw the clamp held and stayed at
+    // seal_synced=3 despite the publish having landed.
+    assert_eq!(
+        state.lowest_pending_seal_seq(),
+        None,
+        "settled seal must have released its watermark clamp before signalling done (#525)"
+    );
     let layout = handle
         .current_layout_desc_for_date(date)
         .expect("layout after seal");

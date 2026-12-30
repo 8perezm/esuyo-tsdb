@@ -6,10 +6,24 @@ pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const SERVER_VERSION: &str = "16.0 (esuyo-tsdb 0.1)";
 
 /// Handle to a running server started with [`start`].
+/// One in-flight connection handler: its task plus a cloned
+/// socket handle so shutdown can close the connection from the
+/// outside, letting the handler observe EOF and exit.
+pub(super) struct HandlerRecord {
+    id: u64,
+    handle: tokio::task::JoinHandle<()>,
+    /// `dup` of the connection socket (Unix): shutting it down
+    /// from `ServerHandle::shutdown` makes the handler's read
+    /// observe EOF. `None` on non-Unix or if the dup failed (the
+    /// bounded drain then relies on the handler exiting itself).
+    socket: Option<std::net::TcpStream>,
+}
+
 pub struct ServerHandle {
     addr: SocketAddr,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+    handlers: Option<Arc<std::sync::Mutex<Vec<HandlerRecord>>>>,
 }
 
 impl ServerHandle {
@@ -18,14 +32,43 @@ impl ServerHandle {
         self.addr
     }
 
-    /// Stop accepting new connections and wait for the accept loop to end.
-    /// In-flight connection tasks are detached (they finish on their own).
+    /// Stop accepting new connections, wait for the accept loop to
+    /// end, then drain in-flight connection handlers: their
+    /// sockets are closed so idle handlers observe EOF and exit,
+    /// and each handler is awaited (bounded total wait, then
+    /// aborted). Handler tasks hold an `Arc<Engine>` clone; if
+    /// shutdown merely detached them, that clone could outlive
+    /// shutdown unpredictably and the engine (and its replication
+    /// writer claim) would stay alive after the caller dropped
+    /// its own handle - a following in-process reopen of the same
+    /// root then refused as a second writer (#516 round 2,
+    /// `move_cold_dml_339`). Draining makes drop-then-reopen
+    /// deterministic without weakening any lock.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(task) = self.task.take() {
             let _ = task.await;
+        }
+        if let Some(handlers) = self.handlers.take() {
+            let pending: Vec<HandlerRecord> =
+                std::mem::take(&mut *handlers.lock().unwrap_or_else(|p| p.into_inner()));
+            for record in &pending {
+                if let Some(socket) = &record.socket {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            for record in pending {
+                let abort = record.handle.abort_handle();
+                if tokio::time::timeout_at(deadline, record.handle)
+                    .await
+                    .is_err()
+                {
+                    abort.abort();
+                }
+            }
         }
     }
 }
@@ -48,6 +91,7 @@ pub async fn start(engine: Arc<Engine>, mut config: PgConfig) -> std::io::Result
     crate::sql::pg_funcs::mark_started(in_recovery, addr.port());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let semaphore = Arc::new(Semaphore::new(inner.config.max_connections.max(1)));
+    let handlers = Arc::clone(&inner.handlers);
     let task = tokio::spawn(async move {
         accept_loop(listener, inner, semaphore, shutdown_rx).await;
         Ok(())
@@ -56,6 +100,7 @@ pub async fn start(engine: Arc<Engine>, mut config: PgConfig) -> std::io::Result
         addr,
         shutdown_tx: Some(shutdown_tx),
         task: Some(task),
+        handlers: Some(handlers),
     })
 }
 
@@ -75,6 +120,10 @@ where
 // ---------------------------------------------------------------------------
 
 pub(super) struct ServerInner {
+    /// In-flight connection handlers (task + closable socket clone),
+    /// registered by the accept loop and drained by
+    /// `ServerHandle::shutdown` (see there).
+    pub(super) handlers: Arc<std::sync::Mutex<Vec<HandlerRecord>>>,
     pub(super) engine: Arc<Engine>,
     pub(super) config: PgConfig,
     pub(super) manager: Arc<ConnectionManager>,
@@ -188,6 +237,7 @@ impl ServerInner {
             ),
         };
         Ok(Arc::new(ServerInner {
+            handlers: Arc::new(std::sync::Mutex::new(Vec::new())),
             engine,
             config,
             manager,
@@ -470,6 +520,7 @@ async fn accept_loop(
             .saturating_add(1024),
     );
     let total_sem = Arc::new(Semaphore::new(total_cap));
+    let mut next_handler_id: u64 = 1;
     loop {
         let accepted = tokio::select! {
             _ = &mut shutdown_rx => break,
@@ -491,11 +542,49 @@ async fn accept_loop(
                         }
                         let inner_clone = inner.clone();
                         let conn_guard = inner.engine.metrics_registry().connection_guard();
-                        tokio::spawn(async move {
+                        // A cloned socket handle lets `shutdown`
+                        // close this connection from outside so the
+                        // handler exits promptly during the drain.
+                        #[cfg(unix)]
+                        let socket_clone = {
+                            use std::os::unix::io::{AsRawFd, FromRawFd};
+                            let fd = unsafe { libc::dup(stream.as_raw_fd()) };
+                            if fd >= 0 {
+                                Some(unsafe { std::net::TcpStream::from_raw_fd(fd) })
+                            } else {
+                                None
+                            }
+                        };
+                        #[cfg(not(unix))]
+                        let socket_clone: Option<std::net::TcpStream> = None;
+                        let handler_id = next_handler_id;
+                        next_handler_id += 1;
+                        let cleanup_inner = Arc::clone(&inner_clone);
+                        let handle = tokio::spawn(async move {
                             let _total_permit = total_permit;
                             let _conn_guard = conn_guard;
                             handle_connection(stream, inner_clone, Some(permit)).await;
+                            // Drop this handler's registry record
+                            // (and with it the dup'd socket clone):
+                            // a lingering clone would keep the
+                            // connection open after the handler
+                            // exits, so clients would never see EOF.
+                            let mut handlers = cleanup_inner
+                                .handlers
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            handlers.retain(|r| r.id != handler_id);
                         });
+                        {
+                            let mut handlers =
+                                inner.handlers.lock().unwrap_or_else(|p| p.into_inner());
+                            handlers.retain(|r| !r.handle.is_finished());
+                            handlers.push(HandlerRecord {
+                                id: handler_id,
+                                handle,
+                                socket: socket_clone,
+                            });
+                        }
                     }
                     Err(_) => {
                         if inner.config.log_queries {
