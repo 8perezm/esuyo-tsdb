@@ -238,7 +238,13 @@ impl Cluster {
         };
         {
             let node = &mut self.nodes[idx];
-            drop(node.engine.take());
+            let old_engine = node.engine.take();
+            // #617: cold restart = process death; detached tasks may
+            // still hold the old `Arc<Engine>` and its writer claim.
+            if let Some(e) = &old_engine {
+                e.abandon_replication();
+            }
+            drop(old_engine);
             drop(node.state.take());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -272,7 +278,13 @@ impl Cluster {
         assert!(applied_now > 0, "victim must have applied records");
         {
             let node = &mut self.nodes[idx];
-            drop(node.engine.take());
+            let old_engine = node.engine.take();
+            // #617: cold restart = process death; detached tasks may
+            // still hold the old `Arc<Engine>` and its writer claim.
+            if let Some(e) = &old_engine {
+                e.abandon_replication();
+            }
+            drop(old_engine);
             drop(node.state.take());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

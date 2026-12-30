@@ -1018,6 +1018,9 @@ async fn raft_snapshot_purge_and_cold_restart_preserve_empty_table() {
     runtime.shutdown().await;
     node_handle.shutdown();
     drop(runtime);
+    // #617: release the writer claim before drop/reopen (detached
+    // net tasks may still hold Arc<Engine> clones).
+    engine.abandon_replication();
     drop(engine);
     drop(state);
     // Poll for the actual state (#244b) instead of a fixed 400ms
