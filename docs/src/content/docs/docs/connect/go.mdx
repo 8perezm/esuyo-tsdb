@@ -92,19 +92,17 @@ See [transactions](/docs/write/transactions/) for how they work.
 
 ## Bulk loading
 
-Load with `COPY` in CSV format through `PgConn().CopyFrom`:
+Load in bulk with `CopyFrom`, which sends the rows in PostgreSQL's
+binary `COPY` format:
 
 ```go
-var data bytes.Buffer
-writer := csv.NewWriter(&data)
+rows := make([][]interface{}, 100_000)
 start := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 for i := range 100_000 {
-	at := start.Add(time.Duration(i) * time.Second)
-	writer.Write([]string{at.Format("2006-01-02 15:04:05.999999"), "boiler", "70"})
+	rows[i] = []interface{}{start.Add(time.Duration(i) * time.Second), "boiler", 70.0}
 }
-writer.Flush()
-tag, err := conn.PgConn().CopyFrom(ctx, &data,
-	"COPY readings (ts, sensor, temperature) FROM STDIN WITH (FORMAT csv)")
+tag, err := conn.CopyFrom(ctx, pgx.Identifier{"readings"},
+	[]string{"ts", "sensor", "temperature"}, pgx.CopyFromRows(rows))
 ```
 
 For smaller batches of rows, use a `pgx.Batch` of inserts.

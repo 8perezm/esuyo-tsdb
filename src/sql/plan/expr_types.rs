@@ -236,11 +236,10 @@ pub(super) fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
         SqlType::TimestampTz => {
             Value::TimestampTz(parse_timestamptz_ns(t, super::super::tz::current_zone())?)
         }
-        SqlType::Interval => {
-            Value::Interval(super::super::tz::parse_interval_full(t).ok_or_else(|| {
-                Error::TypeError(format!("invalid input syntax for type interval: {s:?}"))
-            })?)
-        }
+        SqlType::Interval => Value::Interval(
+            super::super::tz::parse_interval_full(t)
+                .ok_or_else(|| super::super::tz::interval_text_error(t))?,
+        ),
         _ => return Ok(expr),
     };
     Ok(Expr::Literal(v))

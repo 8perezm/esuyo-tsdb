@@ -2357,15 +2357,23 @@ pub(crate) fn apply_extra(
                     .and_then(|w| w.checked_add(days))
                     .ok_or_else(|| Error::Overflow("make_interval days overflow".into()))?;
                 // PostgreSQL stores interval time at microsecond
-                // resolution (rounded).
-                let total_us = ((hours * 3600 + mins * 60) as f64 + secs) * 1_000_000.0;
+                // resolution (rounded). Checked (#548 audit): huge
+                // hour/minute arguments must overflow cleanly.
+                let whole_secs = hours
+                    .checked_mul(3600)
+                    .and_then(|h| h.checked_add(mins.checked_mul(60)?))
+                    .ok_or_else(|| Error::Overflow("make_interval time overflow".into()))?;
+                let total_us = (whole_secs as f64 + secs) * 1_000_000.0;
                 if !total_us.is_finite() || total_us.abs() > (i64::MAX / 1000) as f64 {
                     return Err(Error::Overflow("make_interval time overflow".into()));
                 }
+                let ns = (total_us.round() as i64)
+                    .checked_mul(1000)
+                    .ok_or_else(|| Error::Overflow("make_interval time overflow".into()))?;
                 Value::Interval(super::tz::PgInterval {
                     months: total_months,
                     days: total_days,
-                    ns: (total_us.round() as i64) * 1000,
+                    ns,
                 })
             }
         }

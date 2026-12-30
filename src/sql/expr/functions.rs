@@ -670,11 +670,9 @@ pub fn apply_function_scalar(
             if let (ScalarRef::Interval(ia), ScalarRef::Interval(ib)) = (a, b) {
                 // age(interval, interval): symbolic component
                 // difference, justified like PostgreSQL.
-                let diff = PgInterval {
-                    months: ia.months - ib.months,
-                    days: ia.days - ib.days,
-                    ns: ia.ns - ib.ns,
-                };
+                let diff = ia
+                    .checked_sub(ib)
+                    .ok_or_else(|| overflow_err("interval overflowed"))?;
                 return Ok(Value::Interval(tz::justify_interval(diff)));
             }
             // The planner resolved the overload and wrapped both
