@@ -2592,6 +2592,28 @@ mod tests {
             is_skipped_rel(seg, &HashSet::new()),
             "no open txs: segment skipped"
         );
+        // #588/#615: root transient temps are excluded by name
+        // (never deleted from the live source), while the committed
+        // catalogs themselves are snapshot data and stay included.
+        for tmp in [
+            ".roles.tmp",
+            ".roles.bak.tmp",
+            ".repl_state.tmp.424242.0",
+            ".repl_state.tmp.424242.1",
+        ] {
+            assert!(
+                is_skipped_rel(Path::new(tmp), &open),
+                "root residue {tmp} skipped"
+            );
+        }
+        assert!(
+            !is_skipped_rel(Path::new(".roles"), &open),
+            "committed .roles included"
+        );
+        assert!(
+            !is_skipped_rel(Path::new("2026.12.11/trades/.roles.tmp"), &open),
+            "nested look-alike not covered by the root-name proof"
+        );
     }
 
     /// Task 10 / §14.1: a fenced follower (layout diverged from the log)

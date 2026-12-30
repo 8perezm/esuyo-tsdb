@@ -1,5 +1,117 @@
 use super::*;
 
+/// #588/#615: root-level transient temps (`.roles.tmp`,
+/// `.roles.bak.tmp`, `.repl_state.tmp.<pid>.<seq>`) are writer
+/// staging files, never data. `collect_tree` excludes exactly the
+/// root-level names (the writers only stage at the root); a nested
+/// look-alike stays listed so verify still flags stray files in
+/// subdirectories, and the committed `.roles` stays listed.
+#[test]
+fn collect_tree_excludes_root_transient_tmps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let live = root.join("2026.12.11/t");
+    std::fs::create_dir_all(&live).unwrap();
+    for name in [
+        ".roles.tmp",
+        ".roles.bak.tmp",
+        ".repl_state.tmp.424242.0",
+        ".repl_state.tmp.424242.1",
+    ] {
+        std::fs::write(root.join(name), b"torn").unwrap();
+    }
+    std::fs::write(root.join(".roles"), b"catalog").unwrap();
+    std::fs::write(root.join("keep.me"), b"keep").unwrap();
+    std::fs::write(live.join(".schema"), b"ts:timestamp\n").unwrap();
+    std::fs::write(live.join(".roles.tmp"), b"nested stray").unwrap();
+    let (_dirs, files) = backup_tree::collect_tree(root).expect("collect");
+    for name in [
+        ".roles.tmp",
+        ".roles.bak.tmp",
+        ".repl_state.tmp.424242.0",
+        ".repl_state.tmp.424242.1",
+    ] {
+        assert!(
+            !files.iter().any(|f| f == name),
+            "root residue {name} listed: {files:?}"
+        );
+    }
+    assert!(
+        files.iter().any(|f| f == ".roles"),
+        ".roles listed: {files:?}"
+    );
+    assert!(
+        files.iter().any(|f| f == "keep.me"),
+        "keep.me listed: {files:?}"
+    );
+    assert!(
+        files.iter().any(|f| f == "2026.12.11/t/.roles.tmp"),
+        "nested look-alike must stay listed (root-only proof): {files:?}"
+    );
+    eprintln!("tmpres-588 collect_tree cases examined: N=4 root tmps excluded");
+}
+
+/// #588/#615 restore side: a backup taken by an older build can
+/// *list* a root transient temp in its manifest. Verify must still
+/// pass it exactly as before (the manifest is the backup's truth),
+/// but restore must not plant the staging file in the restored
+/// tree — the destination is locked for the whole restore, so no
+/// live writer can own the name there.
+#[test]
+fn restore_omits_manifest_listed_root_tmps_verify_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("data");
+    fs::create_dir_all(&src).unwrap();
+    write_tree(&src);
+    let backup = tmp.path().join("backup");
+    backup_data_dir(&src, &backup).unwrap();
+
+    // Craft the old-build shape: residue files physically present
+    // AND listed in the manifest with correct hashes.
+    let mut manifest = read_manifest(&backup).unwrap();
+    for name in [".roles.tmp", ".repl_state.tmp.424242.0"] {
+        let p = backup.join(BACKUP_DATA_DIR).join(name);
+        fs::write(&p, b"torn-residue").unwrap();
+        let (size, crc, sha) = file_crc(&p).unwrap();
+        manifest.files.push(ManifestEntry {
+            rel: name.to_string(),
+            size,
+            crc,
+            mtime_ms: 0,
+            sha256: sha,
+            referenced: false,
+        });
+        manifest.total_bytes += size;
+    }
+    manifest.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    write_manifest(&backup, &manifest).unwrap();
+
+    // Verify behaves as before: the crafted backup is internally
+    // consistent, so plain verify still passes it.
+    let report = verify_backup(&backup).expect("verify crafted backup unchanged");
+    assert_eq!(report.files, manifest.files.len());
+
+    let restored = tmp.path().join("restored");
+    let rreport = restore_backup(&backup, &restored).expect("restore crafted backup");
+    assert_eq!(
+        rreport.files,
+        manifest.files.len(),
+        "report counts as before"
+    );
+    for name in [".roles.tmp", ".repl_state.tmp.424242.0"] {
+        assert!(
+            !restored.join(name).exists(),
+            "restore planted residue {name} in the destination"
+        );
+    }
+    // Every real file still landed byte-identical.
+    assert_eq!(
+        fs::read(restored.join("sym")).unwrap(),
+        fs::read(src.join("sym")).unwrap()
+    );
+    eprintln!("tmpres-588 restore cases examined: N=2 manifest tmps omitted");
+}
+
 /// Round 2 (#248 review F5): backup tree walks must exclude
 /// `.drop-trash-*` generations entirely, so a background reaper
 /// deleting deferred trash can never race a backup/verify walk
