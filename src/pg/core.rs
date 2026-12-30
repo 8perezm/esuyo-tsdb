@@ -1136,8 +1136,11 @@ where
     // #596: an `AND CHAIN` ending of an aborted block also starts
     // a fresh block, so it needs the same pre-clear (pgwire would
     // otherwise map its TransactionStart from the Error snapshot
-    // back to Error).
-    if (matches!(classify(sql), SessionCmd::RollbackToSavepoint(_)) || stmt_and_chain(sql))
+    // back to Error). #623: END AND CHAIN chains exactly like
+    // COMMIT AND CHAIN in PostgreSQL, so it pre-clears too.
+    if (matches!(classify(sql), SessionCmd::RollbackToSavepoint(_))
+        || stmt_and_chain(sql)
+        || stmt_end_and_chain(sql))
         && client.transaction_status() == TransactionStatus::Error
     {
         client.set_transaction_status(TransactionStatus::Transaction);
