@@ -2994,6 +2994,71 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
         .await;
     assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
 
+    // #654 round 3 (B2): a failed INSERT must not poison the name
+    // either. PostgreSQL rejects `INSERT INTO <missing>` at Parse
+    // time (42P01) and an unknown INSERT target column at 42703, so
+    // a corrected re-Parse of the same name is accepted with no
+    // Close (the backend's lazy Parse accepts both, so the gateway
+    // probe — a backend Describe, which prepares — must now fail
+    // for these definitions too).
+    let _msgs = raw
+        .roundtrip(&[
+            parse_frame("i", "INSERT INTO no_such_table_xyz VALUES (1)", &[]),
+            sync_frame(),
+        ])
+        .await;
+    raw_parse_ok(&mut raw, "i", "SELECT 1").await;
+    raw_bind_count(&mut raw, "i", "1").await;
+
+    // Same with the failed INSERT actually executed (Bind+Execute).
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("i2", "INSERT INTO no_such_table_xyz VALUES (1)", &[]),
+            bind_frame("", "i2", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P01"), "{msgs:?}");
+    raw_parse_ok(&mut raw, "i2", "SELECT 1").await;
+    raw_bind_count(&mut raw, "i2", "1").await;
+
+    // Unknown INSERT target column: dead original, corrected re-Parse.
+    let _msgs = raw
+        .roundtrip(&[
+            parse_frame("ic", "INSERT INTO e1 (badcol_xyz) VALUES (1)", &[]),
+            sync_frame(),
+        ])
+        .await;
+    raw_parse_ok(&mut raw, "ic", "SELECT 1").await;
+    raw_bind_count(&mut raw, "ic", "1").await;
+
+    // UPDATE into a missing table: same dead-original treatment.
+    let _msgs = raw
+        .roundtrip(&[
+            parse_frame("iu", "UPDATE no_such_table_xyz SET id = 1", &[]),
+            sync_frame(),
+        ])
+        .await;
+    raw_parse_ok(&mut raw, "iu", "SELECT 1").await;
+    raw_bind_count(&mut raw, "iu", "1").await;
+
+    // A valid INSERT still executes and its name stays live (42P05
+    // on a duplicate re-Parse, as in PostgreSQL).
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("iv", "INSERT INTO e1 VALUES (7)", &[]),
+            bind_frame("", "iv", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "valid insert exec: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("iv", "SELECT 1", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+
     // Inside an aborted transaction PostgreSQL answers 25P02 to
     // Parse (not 42P05, and the name is not poisoned afterwards).
     let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
@@ -3012,6 +3077,85 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
     assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
     raw_parse_ok(&mut raw, "f", "SELECT 3").await;
     raw_bind_count(&mut raw, "f", "3").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_aborted_tx_single_parse_does_not_poison_name() {
+    // #654 round 3 (B3), minimal leader sequence on a fresh session:
+    // BEGIN, abort, ONE named Parse in the aborted tx (25P02),
+    // ROLLBACK, re-Parse the same name — PostgreSQL accepts the new
+    // definition (the aborted Parse created nothing). Round 2
+    // registered the aborted Parse optimistically, so the
+    // post-ROLLBACK probe replayed it, described it Live, and
+    // answered 42P05 with the stale definition forever.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame("CREATE TABLE t3 (id LONG)")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create t3: {msgs:?}");
+    raw_set_consistency(&mut raw, "leader").await;
+
+    // A genuinely live original, for the pre-existing-name check.
+    raw_parse_ok(&mut raw, "live", "SELECT 1").await;
+
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("SELECT badcol FROM t3")]).await;
+    assert!(error_code(&msgs).is_some(), "abort tx: {msgs:?}");
+
+    // Single Parse in the aborted tx: 25P02, name not created.
+    let msgs = raw
+        .roundtrip(&[parse_frame("f6", "SELECT 1", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    assert!(
+        !msgs.iter().any(|(t, _)| *t == b'1'),
+        "aborted Parse must not ParseComplete: {msgs:?}"
+    );
+
+    // Pipelined double Parse in the aborted tx: still one 25P02.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("f7", "SELECT 1", &[]),
+            parse_frame("f7", "SELECT 2", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    assert!(
+        !msgs.iter().any(|(t, _)| *t == b'1'),
+        "aborted Parses must not ParseComplete: {msgs:?}"
+    );
+
+    // Duplicate Parse of the live original in the aborted tx also
+    // answers 25P02 (not 42P05), and the original survives.
+    let msgs = raw
+        .roundtrip(&[parse_frame("live", "SELECT 2", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
+
+    // Both aborted-tx names are free again; the live original is not.
+    raw_parse_ok(&mut raw, "f6", "SELECT 3").await;
+    raw_bind_count(&mut raw, "f6", "3").await;
+    raw_parse_ok(&mut raw, "f7", "SELECT 3").await;
+    raw_bind_count(&mut raw, "f7", "3").await;
+    let msgs = raw
+        .roundtrip(&[parse_frame("live", "SELECT 9", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    raw_bind_count(&mut raw, "live", "1").await;
 
     gw.shutdown().await;
     cluster.proxy.shutdown().await;

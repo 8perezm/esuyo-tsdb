@@ -178,6 +178,23 @@ fn batch_listen_cmd(msgs: &[FrontendMsg]) -> Option<ListenCmd> {
     found
 }
 
+/// Whether one SQL statement is a transaction-end command
+/// (`COMMIT`/`END`/`ROLLBACK [TO SAVEPOINT]`): PostgreSQL (and the
+/// backend's `on_parse`) still accepts those inside an aborted
+/// transaction block, so a named Parse of one is registrable there
+/// (#654 round 3).
+fn is_tx_end_sql(sql: &str) -> bool {
+    let s = strip_leading_comments(sql);
+    let first = s
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(';');
+    first.eq_ignore_ascii_case("COMMIT")
+        || first.eq_ignore_ascii_case("END")
+        || first.eq_ignore_ascii_case("ROLLBACK")
+}
+
 /// Whether one SQL statement is an UNLISTEN (of any channel or `*`).
 fn is_unlisten_sql(sql: &str) -> bool {
     let s = strip_leading_comments(sql);
@@ -1908,6 +1925,24 @@ impl Session {
                         // not a duplicate; the unnamed Parse replaces
                         // freely, as in PostgreSQL.)
                         let dup_named = !name.is_empty() && self.statements.contains_key(&name);
+                        // #654 round 3 (B3): a named Parse issued
+                        // while the session transaction is aborted
+                        // is rejected 25P02 by PostgreSQL (and the
+                        // backend), so it creates no statement and
+                        // must not enter the logical registry —
+                        // registering it poisoned the name after
+                        // ROLLBACK (the post-rollback probe then
+                        // replayed the never-landed definition,
+                        // described it Live, and answered 42P05
+                        // forever). Names already registered keep
+                        // their duplicate treatment above/below (the
+                        // forwarded batch answers 25P02 there, as
+                        // PostgreSQL does); tx-end commands stay
+                        // registrable, matching the backend gate.
+                        let suppress_insert = self.tx_status == b'E'
+                            && !name.is_empty()
+                            && !dup_named
+                            && !is_tx_end_sql(&query);
                         if dup_named {
                             plan.parse_occurrences.push(None);
                             plan.dup_named_parses.insert(name.clone());
@@ -1926,7 +1961,10 @@ impl Session {
                         if !name.is_empty() {
                             parsed_in_batch.insert(name.clone());
                         }
-                        if !dup_named {
+                        if suppress_insert {
+                            plan.parse_occurrences.push(None);
+                        }
+                        if !dup_named && !suppress_insert {
                             if virtual_kind.is_none()
                                 && (matches!(class, Class::Session)
                                     || (query.len() < 512
@@ -2698,7 +2736,7 @@ impl Session {
                 .await
             {
                 Ok(()) => break 'ensure_stage,
-                Err(StatementStateError::DeadDup { name, .. }) => {
+                Err(StatementStateError::DeadDup { name, code }) => {
                     // The replayed original of a duplicate was
                     // rejected (never landed): resync the same
                     // backend session, forget the original,
@@ -2712,6 +2750,19 @@ impl Session {
                             forwarded: false,
                             sent: false,
                         };
+                    }
+                    if code == "25P02" {
+                        // #654 round 3: the replay was rejected by
+                        // the aborted-transaction state, not because
+                        // the original is dead — it may be genuinely
+                        // live (PostgreSQL answers the forwarded
+                        // batch 25P02 and keeps it). Never
+                        // reclassify on 25P02: drop only this
+                        // attempt's ensure obligation for the name
+                        // and retry the ensure stage; the probe
+                        // below likewise keeps 25P02 duplicates.
+                        plan.preexisting_dup_parses.remove(&name);
+                        continue 'ensure_stage;
                     }
                     self.reclassify_dead_dup(&name, msgs, plan, &mut dead_dup_names);
                     plan.preexisting_dup_parses.remove(&name);
@@ -2899,6 +2950,13 @@ impl Session {
         // occurrences at/after this count never landed on the
         // backend and are rolled back below on error.
         let mut parse_completes_seen = 0usize;
+        // Position (among the batch's P/B/D/E/C messages) of the
+        // message whose processing produced the first ErrorResponse,
+        // counted in terminal responses seen before it (#654 round
+        // 3): Parses after it were skipped in backend error-skip
+        // state and never landed, so their plan-time registrations
+        // are rolled back below.
+        let mut first_error_pos: Option<usize> = None;
         let mut saw_not_leader = false;
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
@@ -2975,6 +3033,9 @@ impl Session {
                                 continue;
                             }
                             b'E' => {
+                                if first_error_pos.is_none() {
+                                    first_error_pos = Some(terminals);
+                                }
                                 self.attempt_saw_error = true;
                                 // Phase 7f Bug #23: a 25006 (read-only
                                 // replica / not leader) means this
@@ -3141,6 +3202,45 @@ impl Session {
                             && self.statements.get(name).is_some_and(|r| r.hash == *hash)
                         {
                             self.statements.remove(name);
+                        }
+                    }
+                    // #654 round 3: also roll back plan-time
+                    // registrations for Parses positioned AFTER the
+                    // batch's first error: the backend discarded
+                    // them in error-skip state, so they never landed
+                    // (and were never confirmed live) — keeping them
+                    // poisoned the name exactly as in B3. The Parse
+                    // AT the error position was attempted, so it
+                    // stays registered (Bind still replays it and
+                    // surfaces the real error, per the round-2
+                    // rule above); doubtful cases keep main's
+                    // behaviour.
+                    if let Some(err_pos) = first_error_pos {
+                        let mut pbdec_pos = 0usize;
+                        let mut parse_positions: Vec<Option<usize>> =
+                            Vec::with_capacity(plan.parse_occurrences.len());
+                        for m in msgs {
+                            match m.tag {
+                                b'P' => {
+                                    parse_positions.push(Some(pbdec_pos));
+                                    pbdec_pos += 1;
+                                }
+                                b'B' | b'D' | b'E' | b'C' => {
+                                    pbdec_pos += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        for (occ, pos) in plan.parse_occurrences.iter().zip(parse_positions.iter())
+                        {
+                            let (Some((name, hash)), Some(pos)) = (occ, pos) else {
+                                continue;
+                            };
+                            if *pos > err_pos
+                                && self.statements.get(name).is_some_and(|r| r.hash == *hash)
+                            {
+                                self.statements.remove(name);
+                            }
                         }
                     }
                 } else {

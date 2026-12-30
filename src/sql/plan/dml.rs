@@ -90,6 +90,32 @@ pub(super) fn plan_insert(
         }
         target_columns = Some(cols);
     }
+    // PostgreSQL resolves the INSERT target (and any explicit column
+    // list) at Parse time: a missing table is 42P01 and an unknown
+    // target column is 42703. The executor
+    // resolves the same target (`resolve_target_indexes`), but
+    // planning must fail the same way so Describe/prepare agree —
+    // the gateway's duplicate-Parse liveness probe is a backend
+    // Describe('S') (#654 round 3, B2: `INSERT INTO <missing>`
+    // described OK, poisoning the name after the failed Execute).
+    // UPDATE/DELETE planning already looks its target up this way.
+    let target_handle = engine.lookup_table(&table)?;
+    if let Some(cols) = &target_columns {
+        let schema = target_handle.schema();
+        let mut seen: Vec<usize> = Vec::with_capacity(cols.len());
+        for col in cols {
+            let idx = schema
+                .iter()
+                .position(|c| c.name == *col || c.name.eq_ignore_ascii_case(col))
+                .ok_or_else(|| Error::UnknownColumn(col.clone()))?;
+            if seen.contains(&idx) {
+                return Err(Error::TypeError(format!(
+                    "column {col:?} listed twice in INSERT"
+                )));
+            }
+            seen.push(idx);
+        }
+    }
     // sqlparser represents `INSERT INTO t DEFAULT VALUES` with no source
     // query at all. It is the only INSERT shape without a source that gets
     // past the checks above (SET/OVERWRITE/etc. are rejected earlier), so

@@ -412,6 +412,74 @@ async fn raw_parse_in_aborted_tx_25p02_and_name_reusable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn raw_describe_insert_validates_target() {
+    // #654 round 3 (B2, direct server): backend Describe('S') prepares
+    // the stored definition, so — like PostgreSQL's Parse-time
+    // analysis — an INSERT into a missing table answers 42P01 and an
+    // INSERT with an unknown target column answers 42703, while a
+    // valid INSERT describes NoData. The gateway's duplicate-Parse
+    // liveness probe relies on this: previously the missing-table
+    // INSERT described OK and poisoned the name after its failed
+    // Execute.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    for (name, sql, code) in [
+        (
+            "bad_t",
+            "INSERT INTO no_such_table_xyz VALUES (1)",
+            Some("42P01"),
+        ),
+        (
+            "bad_c",
+            "INSERT INTO trades (badcol_xyz) VALUES (1)",
+            Some("42703"),
+        ),
+        (
+            "ok_ins",
+            "INSERT INTO trades VALUES ('2026-12-11 14:00:00', 'X', 1.0, 1, true)",
+            None,
+        ),
+        (
+            "bad_u",
+            "UPDATE no_such_table_xyz SET px = 1",
+            Some("42P01"),
+        ),
+        ("bad_d", "DELETE FROM no_such_table_xyz", Some("42P01")),
+    ] {
+        let mut wire = parse_msg(name, sql, &[]);
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write parse");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(count_kind(&msgs, b'1'), 1, "lazy parse {name}: {msgs:?}");
+
+        let mut wire = describe_msg(b'S', name);
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write describe");
+        let msgs = read_until_ready(&mut stream).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            code,
+            "describe {name}: {msgs:?}"
+        );
+        if code.is_some() {
+            assert_eq!(
+                count_kind(&msgs, b't'),
+                0,
+                "no ParameterDescription on describe error {name}: {msgs:?}"
+            );
+        } else {
+            assert_eq!(
+                count_kind(&msgs, b'n'),
+                1,
+                "valid INSERT describes NoData {name}: {msgs:?}"
+            );
+        }
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn raw_binary_parameters_and_results() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
     let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
