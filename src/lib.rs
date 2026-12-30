@@ -208,11 +208,12 @@ pub use types::{
 };
 pub use uuid::{Uuid, UUID_NULL};
 
-/// Semantic version of this build (`X.Y.Z`, issue #196): computed by
-/// `build.rs` from the latest `X.Y.0` git tag plus the commit count
-/// since it (`X.Y.Z+<short sha>` past a tag, `-dirty` for a dirty
-/// tracked tree), falling back to the `Cargo.toml` version when no
-/// git metadata is usable. This is the one source of truth for the
+/// Semantic version of this build (`X.Y.Z`, issues #196/#637):
+/// computed by `build.rs` from the latest plain `X.Y.Z` git tag —
+/// exactly that tag on the tag, `X.Y.Z-dev.<ahead>+<short sha>`
+/// past it, `-dirty` for a dirty tracked tree — falling back to the
+/// `Cargo.toml` version when no git metadata is usable. This is the
+/// one source of truth for the
 /// binaries' `--version`, their startup log line and the admin
 /// `status` output. It is deliberately NOT the PostgreSQL-compatible
 /// `server_version` / `server_version_num` protocol parameters,

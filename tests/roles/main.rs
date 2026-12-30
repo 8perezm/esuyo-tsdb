@@ -18,6 +18,7 @@ use esuyo_tsdb::pg::{start as pg_start, AuthMode, PgConfig, ServerHandle};
 use esuyo_tsdb::{Engine, Error, QueryResult};
 mod crud;
 mod grants;
+mod malformed616;
 mod rounds23;
 mod rounds5;
 mod schema_late;

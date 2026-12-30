@@ -1,0 +1,116 @@
+# Cuts a GitHub release from main: a plain X.Y.Z tag, generated
+# notes, and a Linux x86_64 download (built on Ubuntu 22.04 for an
+# older glibc). Version logic lives in scripts/release-version.sh
+# and packaging in scripts/package-release.sh; this workflow does no
+# versioning of its own. The release is created only after the build
+# and packaging succeeded. Re-runs are harmless: an existing release
+# is left as-is and only missing assets are uploaded.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - id: version
+        env:
+          RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: bash scripts/release-version.sh
+
+      - name: Install the pinned Rust toolchain and a C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc perl
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          toolchain=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      # The local tag makes build.rs report exactly the release
+      # version in the shipped binary; for a new version this tag
+      # exists only on the runner until the release step below
+      # creates it on GitHub (after the build succeeded).
+      - name: Build esuyo-server and esuyo-gateway
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          CREATE_TAG: ${{ steps.version.outputs.create_tag }}
+          RUSTFLAGS: -C target-cpu=x86-64
+        run: |
+          if [ "$CREATE_TAG" = "true" ]; then
+            git tag "$VERSION" HEAD
+          fi
+          cargo build --release --locked --bin esuyo-server --bin esuyo-gateway
+          ./target/release/esuyo-server --version
+          ./target/release/esuyo-gateway --version
+          test "$(./target/release/esuyo-server --version)" = "esuyo-server $VERSION"
+          test "$(./target/release/esuyo-gateway --version)" = "esuyo-gateway $VERSION"
+          ldd ./target/release/esuyo-server ./target/release/esuyo-gateway
+
+      - name: Package the download and finish the notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSET_DIR: ${{ runner.temp }}/assets
+          RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          bash scripts/package-release.sh "$VERSION" . target/release "$ASSET_DIR"
+          {
+            printf '\n## Download\n\n'
+            printf 'Linux x86_64: `esuyo-%s-linux-x86_64.tar.gz` (with `.sha256`).\n' "$VERSION"
+            printf 'Built on Ubuntu 22.04 (glibc 2.35) with the generic x86-64 CPU baseline (no `target-cpu=native`).\n'
+            printf 'Contains `esuyo-server`, `esuyo-gateway`, `LICENSE` and `README.md`.\n'
+          } >> "$RELEASE_NOTES_FILE"
+
+      - name: Create the release (or fill in missing assets on a re-run)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CREATE_TAG: ${{ steps.version.outputs.create_tag }}
+          ASSET_DIR: ${{ runner.temp }}/assets
+          RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          tarball="$ASSET_DIR/esuyo-$VERSION-linux-x86_64.tar.gz"
+          checksum="$tarball.sha256"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists; uploading only missing assets."
+            existing=$(gh release view "$VERSION" --json assets --jq '.assets[].name')
+            for f in "$tarball" "$checksum"; do
+              if printf '%s\n' "$existing" | grep -qxF "$(basename "$f")"; then
+                echo "Asset $(basename "$f") already present; skipping."
+              else
+                gh release upload "$VERSION" "$f"
+              fi
+            done
+          elif [ "$CREATE_TAG" = "true" ]; then
+            gh release create "$VERSION" "$tarball" "$checksum" \
+              --title "Esuyo $VERSION" \
+              --notes-file "$RELEASE_NOTES_FILE" \
+              --target "${{ github.sha }}"
+          else
+            gh release create "$VERSION" "$tarball" "$checksum" \
+              --title "Esuyo $VERSION" \
+              --notes-file "$RELEASE_NOTES_FILE"
+          fi
