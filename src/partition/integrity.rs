@@ -264,18 +264,29 @@ pub(crate) fn body_content_crc(
 // * actual >  recorded → the recorded prefix must CRC-match (the
 //   uncheckpointed tail belongs to length reconciliation + WAL
 //   replay, exactly as before);
-// * actual <  recorded → stale sidecar from a truncate (rollback /
-//   F4 heal / torn-append reconciliation shortened the files after
-//   the sidecar was written): skipped until the next checkpoint
-//   rewrites it.
+// * actual <  recorded → checkpointed bytes lost after
+//   certification: hard corruption at every gate EXCEPT recovery
+//   (#536). The one legitimate producer is an engine cut
+//   (rollback / heal / torn-append reconciliation) that crashed
+//   between the file sync and its trusted sidecar rewrite; boot
+//   recovery reconciles row counts across all columns, cuts to
+//   the proven count and completes the rewrite itself, so only
+//   the recovery gate tolerates the shape (see
+//   `PartitionChecksumReport::recovery_corruption`).
 //
-// A missing sidecar = pre-F3 directory: unverified, opens exactly
-// as before (additive file, no format bump). A malformed sidecar
-// (bad trailer CRC / unparseable line) is itself corruption:
-// recovery refuses loudly — delete the sidecar to fall back to
-// unverified recovery. The tombstone `.del-*.bm` files are out of
-// scope v1: they already carry length+CRC in the `.deleted`
-// pointer and are validated on load.
+// A missing sidecar = never checkpointed / pre-F3 directory:
+// unverified, opens exactly as before (additive file, no format
+// bump) — files written without sidecars by design (fresh
+// generations before their first certify, compressed generations)
+// stay readable. A malformed sidecar (bad trailer CRC /
+// unparseable line) is itself corruption: every gate refuses
+// loudly — delete the sidecar to fall back to unverified recovery.
+// A present sidecar with no entry for a file that appeared after
+// it was written (ALTER-new column pre-stamp shapes, lazily
+// created `~var` blobs) likewise stays unverified: the file was
+// never published under this sidecar. The tombstone
+// `.del-*.bm` files are out of scope v1: they already carry
+// length+CRC in the `.deleted` pointer and are validated on load.
 // ---------------------------------------------------------------------
 
 /// Column-checksum sidecar file inside a partition storage directory.
@@ -334,9 +345,10 @@ pub enum ColumnChecksumStatus {
         recorded_crc: u32,
         computed_crc: u32,
     },
-    /// File is shorter than the sidecar recorded (a truncate landed
-    /// after the sidecar was written); verification skipped until
-    /// the next checkpoint rewrites it.
+    /// File is shorter than the sidecar recorded (checkpointed
+    /// bytes lost, or an engine cut whose trusted sidecar rewrite
+    /// never landed): hard corruption at every strict gate (#536);
+    /// only boot recovery tolerates-and-completes it.
     ShorterThanRecorded { recorded_len: u64, actual_len: u64 },
     /// No sidecar entry covers this file (no sidecar yet, or the
     /// column was added by ALTER after the sidecar was written).
@@ -432,9 +444,91 @@ pub struct PartitionChecksumReport {
 }
 
 impl PartitionChecksumReport {
-    /// First hard-corruption verdict, if any (malformed sidecar or a
-    /// CRC mismatch): the message recovery refuses boot with.
+    /// First hard-corruption verdict, if any (malformed sidecar, a
+    /// CRC mismatch, or — #536 — a file the sidecar recorded bytes
+    /// for now missing or shorter than recorded): the message the
+    /// scan/open, presync and supersession gates refuse with.
+    /// `admin verify-data` and the backup source checks already
+    /// treated those last two shapes as corruption; aligning this
+    /// verdict closes the fail-open at live open/scan.
+    ///
+    /// Deliberately NOT corruption here (published-without-sidecar
+    /// shapes a healthy tree legitimately carries — see the F3
+    /// block comment): an absent sidecar, a present sidecar with
+    /// no entry for a file that appeared after it was written
+    /// (`Unverified`), a file longer than recorded with a matching
+    /// prefix (`OkPrefix`: appends since the checkpoint), and the
+    /// synthetic `MissingFile { recorded_len: 0 }` for a raw column
+    /// with no entry at all (recovery's missing-file logic owns
+    /// that shape). Recovery's pre-truncation gate uses
+    /// [`Self::recovery_corruption`] instead, which additionally
+    /// tolerates the stale-short shape its row reconciliation and
+    /// trusted sidecar completion exist to finish.
     pub fn corruption(&self) -> Option<String> {
+        if let ChecksumsSidecarState::Corrupt(detail) = &self.sidecar {
+            return Some(format!(
+                "{}: checksum sidecar corrupt: {detail}",
+                self.storage.display()
+            ));
+        }
+        if let Some(issue) = &self.manifest_issue {
+            return Some(issue.clone());
+        }
+        for (name, status) in &self.columns {
+            match status {
+                ColumnChecksumStatus::Mismatch {
+                    recorded_len,
+                    recorded_crc,
+                    computed_crc,
+                } => {
+                    return Some(format!(
+                        "{}: column file checksum mismatch over {recorded_len} bytes \
+                         (recorded crc {recorded_crc:#010x}, computed {computed_crc:#010x}) \
+                         — bit rot or torn write in checkpointed data",
+                        self.storage.join(name).display()
+                    ));
+                }
+                ColumnChecksumStatus::ShorterThanRecorded {
+                    recorded_len,
+                    actual_len,
+                } => {
+                    return Some(format!(
+                        "{}: shorter than recorded in .checksums \
+                         ({actual_len} < {recorded_len} bytes) — checkpointed bytes lost \
+                         after certification (#536; recovery's stale-short completion \
+                         is the only tolerated shape, at boot only)",
+                        self.storage.join(name).display()
+                    ));
+                }
+                ColumnChecksumStatus::MissingFile { recorded_len } if *recorded_len > 0 => {
+                    return Some(format!(
+                        "{}: recorded in .checksums ({recorded_len} bytes) but missing \
+                         from the partition (#536)",
+                        self.storage.join(name).display()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Recovery-gate form of [`Self::corruption`]: malformed
+    /// sidecar, strict-manifest issue and CRC mismatch refuse boot
+    /// before any truncation (unchanged F3 discipline), but a
+    /// recorded file that is now shorter — or missing beside an
+    /// otherwise empty partition — does NOT refuse here. That
+    /// stale-short shape is exactly the crash window between an
+    /// engine cut's file sync and its trusted sidecar rewrite:
+    /// recovery's row-count reconciliation proves the surviving
+    /// row count across every column, cuts to it, and completes
+    /// the sidecar rewrite itself (`recover_partition_dir`), so
+    /// refusing here would brick a healthy tree that crashed in
+    /// that window. A recorded file missing beside nonempty
+    /// columns still refuses in that same reconciliation. Every
+    /// non-recovery consumer (live open/scan verdict, presync,
+    /// supersession checks) uses the strict [`Self::corruption`].
+    pub fn recovery_corruption(&self) -> Option<String> {
         if let ChecksumsSidecarState::Corrupt(detail) = &self.sidecar {
             return Some(format!(
                 "{}: checksum sidecar corrupt: {detail}",
@@ -674,13 +768,35 @@ fn verify_sidecar_file(
     }
 }
 
-/// Recovery gate: hard-refuse (`CorruptColumnFile`) when the
-/// sidecar is malformed or a checkpointed column file's bytes no
-/// longer match it. Unverified / prefix-only / shorter-than-recorded
-/// states are not corruption (see the F3 block comment above).
+/// Strict gate: hard-refuse (`CorruptColumnFile`) when the
+/// sidecar is malformed, a checkpointed column file's bytes no
+/// longer match it, or a file the sidecar recorded bytes for is
+/// missing/shorter than recorded (#536). Absent-sidecar /
+/// no-entry (`Unverified`) and prefix-verified append tail
+/// (`OkPrefix`) states are not corruption (see the F3 block
+/// comment above).
 pub(crate) fn verify_partition_checksums(storage: &Path, schema: &[ColumnDef]) -> Result<()> {
     let report = verify_partition_checksums_report(storage, schema)?;
     match report.corruption() {
+        Some(msg) => Err(Error::CorruptColumnFile(msg)),
+        None => Ok(()),
+    }
+}
+
+/// Recovery gate (`recover_partition_dir`, before any truncation):
+/// like [`verify_partition_checksums`] but tolerates the
+/// stale-short / recorded-missing shapes recovery's row-count
+/// reconciliation completes (#536 exception — see
+/// [`PartitionChecksumReport::recovery_corruption`]). Malformed
+/// sidecar, strict-manifest and CRC-mismatch refusals are
+/// identical, so checkpointed bytes are still verified before
+/// recovery modifies anything.
+pub(crate) fn verify_partition_checksums_recovery(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Result<()> {
+    let report = verify_partition_checksums_report(storage, schema)?;
+    match report.recovery_corruption() {
         Some(msg) => Err(Error::CorruptColumnFile(msg)),
         None => Ok(()),
     }

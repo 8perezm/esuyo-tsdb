@@ -1649,7 +1649,7 @@ pub(crate) fn read_cluster_config(root: &Path, table: &str) -> Option<String> {
 /// recreate the same generation name with different bytes (#562).
 /// `(dev, ino)` alone is NOT reuse-proof: ext4 (and other
 /// filesystems) hand a just-freed inode number straight back to
-/// the next mkdir, measured deterministic on dev-02's disk
+/// the next mkdir, measured deterministic on a bench host's disk
 /// (same ino three recreations running, differing birth times).
 /// Birth time is allocated per inode object, so a recreated
 /// directory that reuses the number still differs in

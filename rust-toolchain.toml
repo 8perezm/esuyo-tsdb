@@ -1,5 +1,5 @@
-# Pinned Rust toolchain (#191): the exact version used on dev-02, the
-# laptop, dev-03 and in CI. Bump deliberately (see the developer note in
+# Pinned Rust toolchain (#191): the exact version used on the bench
+# hosts and in CI. Bump deliberately (see the developer note in
 # the private repo, orchestration/rust-toolchain-bump.md); never replace
 # this with a channel name such as "stable".
 [toolchain]

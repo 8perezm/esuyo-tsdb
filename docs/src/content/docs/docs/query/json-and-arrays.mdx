@@ -10,9 +10,9 @@ text.
 ```sql
 CREATE TABLE events (ts TIMESTAMP, user_name SYMBOL, action SYMBOL, payload TEXT);
 INSERT INTO events VALUES
-  ('2026-12-11 09:00:00', 'ana', 'login', '{"ip":"10.0.0.1","tags":["web","mfa"]}'),
-  ('2026-12-11 09:05:00', 'ben', 'login', '{"ip":"10.0.0.2","tags":["mobile"]}'),
-  ('2026-12-11 09:10:00', 'ana', 'buy', '{"ip":"10.0.0.1","total":42.5}');
+  ('2026-12-11 09:00:00', 'ana', 'login', '{"ip":"192.0.2.1","tags":["web","mfa"]}'),
+  ('2026-12-11 09:05:00', 'ben', 'login', '{"ip":"192.0.2.2","tags":["mobile"]}'),
+  ('2026-12-11 09:10:00', 'ana', 'buy', '{"ip":"192.0.2.1","total":42.5}');
 ```
 
 ## Build JSON
@@ -83,11 +83,11 @@ FROM events ORDER BY ts;
 ```
 
 ```text title="Result"
- user_name |    ip    | first_tag | total
------------+----------+-----------+-------
- ana       | 10.0.0.1 | web       |
- ben       | 10.0.0.2 | mobile    |
- ana       | 10.0.0.1 |           |  42.5
+ user_name |     ip    | first_tag | total
+-----------+-----------+-----------+-------
+ ana       | 192.0.2.1 | web       |
+ ben       | 192.0.2.2 | mobile    |
+ ana       | 192.0.2.1 |           |  42.5
 (3 rows)
 ```
 
@@ -96,7 +96,7 @@ the result.
 
 ```sql
 SELECT ts, user_name FROM events
-WHERE json_extract_path_text(payload::json, 'ip') = '10.0.0.1'
+WHERE json_extract_path_text(payload::json, 'ip') = '192.0.2.1'
 ORDER BY ts;
 ```
 

@@ -2,25 +2,25 @@
 
 ## Setup
 
-* Host: benchmark laptop `agent@192.168.5.56` (8 threads, 62 GiB, NVMe).
-  Read timings used `~/bench/run/quiet` and `scripts/perf_hunt.py`
+* Host: a benchmark laptop (8 threads, 62 GiB, NVMe).
+  Read timings used `<bench-dir>/run/quiet` and `scripts/perf_hunt.py`
   (3 runs each; min/median reported; SHA-256 digest of the canonical
   result rows). The host was shared with other workers' non-slot
   processes throughout round 3 (loadavg ~6.2-8.3); noise caveats are
   stated with the affected numbers. No system settings changed; no
   other host contacted.
 * Datasets: private copies of the 50M-row trades + 25M-row quotes
-  dataset at `~/bench/wt-perf-round3/data/before` and `data/after`
+  dataset at `<bench-dir>/wt-perf-round3/data/before` and `data/after`
   (6.6 GiB each, 100 symbols, five days). The shared source data was
   not modified. Release build outputs are under
-  `~/bench/wt-perf-round3/target/release`.
+  `<bench-dir>/wt-perf-round3/target/release`.
 * Writes (Part A): `bench/unique_write_bench.py` on a fresh data dir
   per binary, 5M rows COPY into `t(a LONG, v DOUBLE)` with one UNIQUE
   index on `a` created on the empty table; 100k single-row INSERT
   statements per case; five duplicate probes against key 12345.
-  Before = `~/bench/perf-sanity/old-server` (verified to support
-  `CREATE UNIQUE INDEX`; earlier `~/bench/review/esuyo-server` and
-  `~/bench/wt-perf-hunt/before-bin` lack that statement and were not
+  Before = `<bench-dir>/perf-sanity/old-server` (verified to support
+  `CREATE UNIQUE INDEX`; earlier `<bench-dir>/review/esuyo-server` and
+  `<bench-dir>/wt-perf-hunt/before-bin` lack that statement and were not
   used). After = `target/release/esuyo-server` built from the final
   worktree code.
 * Reads (Part B): same `scripts/perf_hunt.py` suite filtered to
@@ -200,7 +200,7 @@ Gate results on the laptop:
 * Cleanup: own timing/test processes were stopped/killed by their own
   PIDs; remote `run_final.sh`, `run_after*.sh`, logs and the private
   `data/{before,after}` copies/target dir remain under
-  `~/bench/wt-perf-round3` (directory removal is blocked by tool
+  `<bench-dir>/wt-perf-round3` (directory removal is blocked by tool
   permissions); the remote-only b2f/a2f skip patch in
-  `~/bench/wt-perf-round3/src/bench/unique_write_bench.py` is not in
+  `<bench-dir>/wt-perf-round3/src/bench/unique_write_bench.py` is not in
   the local worktree. No commits were made.

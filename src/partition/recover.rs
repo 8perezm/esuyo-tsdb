@@ -1427,7 +1427,15 @@ fn recover_partition_dir_inner(
     // checkpointed state (bit rot), refused loudly with the live
     // files still untouched. No sidecar (pre-F3 directory) reads
     // as unverified and recovery proceeds exactly as before.
-    verify_partition_checksums(&storage, schema)?;
+    // #536: recovery uses its own gate form — malformed sidecar,
+    // strict-manifest and CRC-mismatch refusals are identical,
+    // but a recorded file now shorter/missing does not refuse
+    // here: that stale-short shape is an engine cut that crashed
+    // before its trusted sidecar rewrite, which the row-count
+    // reconciliation + completion below finishes (a recorded file
+    // missing beside nonempty columns still refuses there). Live
+    // open/scan and every other strict consumer refuse the shape.
+    verify_partition_checksums_recovery(&storage, schema)?;
     // #388: remember whether a sidecar exists before recovery
     // truncates anything, so a recovery cut can rewrite it
     // (trusted) below instead of leaving a stale longer sidecar
@@ -1532,7 +1540,7 @@ fn recover_partition_dir_inner(
     }
     // #388: recovery itself just truncated/quarantined bytes
     // whose checkpointed prefix it verified above
-    // (`verify_partition_checksums` gate). Rewrite an existing
+    // (`verify_partition_checksums_recovery` gate). Rewrite an existing
     // sidecar from the surviving bytes now, under that trusted
     // provenance, so the next checkpoint verifies against the
     // post-recovery lengths instead of refusing the shrinkage
@@ -1542,8 +1550,8 @@ fn recover_partition_dir_inner(
     // engine cut that landed but crashed before its own sidecar
     // rewrite (heal phase C: files already shorter than the
     // recorded sidecar, nothing left for recovery to cut): the
-    // stale-short shape is exactly the F3 "skipped until the
-    // next checkpoint rewrites it" state, and completing it
+    // stale-short shape is exactly the #536 recovery-only
+    // exception state, and completing it
     // here — after the gate above, with all column lengths
     // reconciled — is idempotent with the heal completion,
     // instead of the replay-end checkpoint refusing to open.
