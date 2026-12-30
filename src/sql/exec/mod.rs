@@ -234,6 +234,7 @@ use self::agg_state::acc_at;
 use self::agg_state::finalize_acc;
 use self::agg_state::fresh_acc;
 use self::agg_state::kern_count_first_last;
+use self::agg_state::kern_count_first_last_filtered;
 use self::agg_state::kern_count_star;
 use self::agg_state::kern_minmax_b;
 use self::agg_state::kern_minmax_f;
