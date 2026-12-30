@@ -350,7 +350,12 @@ fn interval_precision_of(s: &str) -> IntervalPrecision {
 /// year-month, or anything the shared timestamp parser accepts
 /// (date, date-time with `T`/space separator, fractional seconds,
 /// numeric offsets, trailing `Z`). Returns the start instant (UTC
-/// ns) and the literal's precision.
+/// ns) and the literal's precision. The offset APPLIES here: this
+/// dialect range is defined over UTC instants, so the start is read
+/// as timestamptz (`09:00+01:00` = 08:00 UTC), NOT as a plain
+/// timestamp wall reading (#603 changed the plain parser to ignore
+/// offsets; using it here silently shifted ranges — merge check
+/// mg113, `sql_interval_in_257`).
 fn parse_interval_start(s: &str) -> std::result::Result<(i64, IntervalPrecision), Error> {
     let bad_date = || {
         Error::Parse(format!(
@@ -386,7 +391,7 @@ fn parse_interval_start(s: &str) -> std::result::Result<(i64, IntervalPrecision)
             IntervalPrecision::Month,
         ));
     }
-    let ns = parse_timestamp_ns(s).map_err(|_| bad_date())?;
+    let ns = crate::sql::value::parse_timestamp_ns_applying_offset(s).map_err(|_| bad_date())?;
     Ok((ns, interval_precision_of(s)))
 }
 

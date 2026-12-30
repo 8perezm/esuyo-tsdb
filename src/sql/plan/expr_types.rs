@@ -246,6 +246,55 @@ pub(super) fn coerce_text_literal(expr: Expr, target: SqlType) -> Result<Expr> {
     Ok(Expr::Literal(v))
 }
 
+/// PostgreSQL overload resolution for the timestamp/timestamptz
+/// function pairs (`age`, `date_bin`, `generate_series`, …), decided
+/// ONCE here in the planner (#650–#652): any timestamptz argument
+/// selects the timestamptz overload (`timestamp -> timestamptz` is
+/// an implicit cast, the reverse is assignment-only in `pg_cast`,
+/// PG 18.7-verified); else any typed plain timestamp selects the
+/// plain overload; else (DATE, untyped text, NULL) timestamptz,
+/// whose cast wins for those types.
+pub(crate) fn resolve_temporal_ty(tys: &[SqlType]) -> SqlType {
+    if tys.contains(&SqlType::TimestampTz) {
+        SqlType::TimestampTz
+    } else if tys.contains(&SqlType::Timestamp) {
+        SqlType::Timestamp
+    } else {
+        SqlType::TimestampTz
+    }
+}
+
+/// Wrap one temporal argument so the evaluator only ever sees the
+/// resolved type: untyped text literals coerce at plan time, any
+/// other mismatched temporal/text type gets an `Expr::Cast` (whose
+/// session-zone rules in `cast_expr_scalar` match PostgreSQL's
+/// implicit casts, including the DST-gap wall→instant→wall round
+/// trip). NULL, TIME and INTERVAL arguments pass through untouched.
+pub(super) fn wrap_temporal_arg(expr: Expr, target: SqlType) -> Result<Expr> {
+    let ty = expr.ty();
+    if ty == target || matches!(ty, SqlType::Null | SqlType::Time | SqlType::Interval) {
+        return Ok(expr);
+    }
+    if matches!(
+        ty,
+        SqlType::Timestamp
+            | SqlType::TimestampTz
+            | SqlType::Date
+            | SqlType::Text
+            | SqlType::Symbol
+            | SqlType::TypedText(_, _)
+    ) {
+        if matches!(expr, Expr::Literal(Value::Text(_))) {
+            return coerce_text_literal(expr, target);
+        }
+        return Ok(Expr::Cast {
+            expr: Box::new(expr),
+            target,
+        });
+    }
+    Ok(expr)
+}
+
 /// Coerce whichever side of a comparison is a text literal to the
 /// other side's numeric/bool type (see [`coerce_text_literal`]).
 pub(super) fn coerce_comparison_pair(left: Expr, right: Expr) -> Result<(Expr, Expr)> {

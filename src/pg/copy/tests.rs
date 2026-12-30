@@ -771,6 +771,44 @@ fn csv_space_timestamp_loads_and_count_error_carries_line_context() {
     assert_eq!(row_count(&engine, "fuzz_t"), 3);
 }
 
+/// #603: COPY text and COPY csv into a plain `TIMESTAMP` column
+/// store the wall clock as written -- the zone offset in the
+/// field is ignored (PostgreSQL), exactly like the SQL literal
+/// and cast paths, so the same text stores the same value.
+#[test]
+fn copy_text_and_csv_timestamp_offset_ignored() {
+    let engine = fuzz_engine();
+    let mut text_state = make_state(engine.clone(), "COPY fuzz_t FROM STDIN", 100);
+    text_state.feed(
+        &engine,
+        b"2024-01-15 12:00:00+05:30\tA\t1.5\t7\n2024-01-15 12:00:00\tB\t2.5\t8\n",
+    );
+    assert_eq!(text_state.finish(&engine), 2);
+    assert!(text_state.error.is_none(), "{:?}", text_state.error);
+    let mut csv_state = make_state(
+        engine.clone(),
+        "COPY fuzz_t FROM STDIN WITH (FORMAT csv)",
+        100,
+    );
+    csv_state.feed(
+        &engine,
+        b"2024-01-15 00:30:00+05:30,C,3.5,9\n2024-01-15 12:00:00-05,D,4.5,10\n",
+    );
+    assert_eq!(csv_state.finish(&engine), 2);
+    assert!(csv_state.error.is_none(), "{:?}", csv_state.error);
+    let rows = text_rows(&engine, "SELECT ts FROM fuzz_t ORDER BY qty");
+    let got: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_deref()).collect();
+    assert_eq!(
+        got,
+        vec![
+            Some("2024-01-15 12:00:00"),
+            Some("2024-01-15 12:00:00"),
+            Some("2024-01-15 00:30:00"),
+            Some("2024-01-15 12:00:00"),
+        ]
+    );
+}
+
 /// PostgreSQL CSV quote handling (oracle-probed): a quote char
 /// anywhere in a field toggles quoted mode. Mid-field quotes are
 /// removed (`a"b"c` -> `abc`, `a""b` -> `ab`), a quoted field's

@@ -218,6 +218,76 @@ ORDER BY ts;
 (1 row)
 ```
 
+## Timestamps with an offset
+
+A time can carry a numeric offset such as `+05:30` or `-0500`, a `Z`, or a
+named zone such as `UTC`. The ending may be attached to the time, separated
+by a space, or attached to a date alone (`2026-12-11+05:30`). What happens to
+it depends on the type the value is read as.
+
+Read as a plain `TIMESTAMP`, the written wall-clock time is kept. Read as a
+`TIMESTAMPTZ`, the offset is applied and the result is the instant, shown in
+the session zone:
+
+```sql
+SELECT TIMESTAMP '2024-01-15 12:00:00+05:30' AS plain_ts,
+       TIMESTAMPTZ '2024-01-15 12:00:00+05:30' AS with_zone;
+```
+
+```text title="Result"
+     plain_ts      |        with_zone
+-------------------+------------------------
+ 2024-01-15 12:00:00 | 2024-01-15 06:30:00+00
+(1 row)
+```
+
+Filters follow the column type. `readings.ts` is a `TIMESTAMP`, so a
+comparison keeps the written time and finds the matching row:
+
+```sql
+SELECT ts, temperature FROM readings
+WHERE ts = '2026-12-11 13:45:00+05:30' ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-11 13:45:00 |        74.5
+(1 row)
+```
+
+In an interval range, the start is read as an instant, so its offset sets
+where the range begins:
+
+```sql
+SELECT ts, temperature FROM readings
+WHERE ts IN '2026-12-11T05:30:00+05:30;1h' ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-11 00:00:00 |          73
+(1 row)
+```
+
+With a `TIMESTAMPTZ` value, `AT TIME ZONE` and `timezone()` show the instant
+in the named zone, and `date_trunc` with a zone rounds in that zone. The
+12:00 at `+05:30` is 06:30 UTC, and the start of its day in Kolkata:
+
+```sql
+SELECT TIMESTAMPTZ '2024-01-15 12:00:00+05:30' AT TIME ZONE 'Asia/Kolkata' AS kolkata,
+       timezone('UTC', TIMESTAMPTZ '2024-01-15 12:00:00+05:30') AS utc,
+       date_trunc('day', TIMESTAMPTZ '2024-01-15 12:00:00+05:30', 'Asia/Kolkata') AS day_start;
+```
+
+```text title="Result"
+       kolkata       |         utc         |       day_start
+---------------------+---------------------+------------------------
+ 2024-01-15 12:00:00 | 2024-01-15 06:30:00 | 2024-01-14 18:30:00+00
+(1 row)
+```
+
 ## The session zone
 
 `SET TIME ZONE` changes how `TIMESTAMPTZ` values are shown and how text without
