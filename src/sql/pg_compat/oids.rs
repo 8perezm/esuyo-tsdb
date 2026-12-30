@@ -358,6 +358,12 @@ pub(super) fn data_type_param_oid(dt: &sast::DataType) -> Option<u32> {
         // resolves from names (`CAST($1 AS regclass)` with
         // 'pg_catalog.pg_class', SQLAlchemy dialect reflection).
         "OID" => return Some(26),
+        // `oid[]`: the generic path below maps the element through its
+        // Long storage type and would report int8[] (1016); PostgreSQL
+        // reports _oid (1028) — the OID asyncpg's codec registry keys
+        // its built-in oid[] codec on, so reporting 1016 for the
+        // introspection bind made asyncpg loop on missing codecs (#665).
+        "OID[]" => return Some(1028),
         "REGCLASS" => return Some(2205),
         "REGPROC" => return Some(24),
         "REGTYPE" => return Some(2206),
