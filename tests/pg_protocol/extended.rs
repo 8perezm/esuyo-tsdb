@@ -368,6 +368,50 @@ async fn raw_deallocate_all_keeps_suspended_portal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn raw_parse_in_aborted_tx_25p02_and_name_reusable() {
+    // #654 round 2 (B1, direct server): PostgreSQL rejects Parse
+    // inside an aborted transaction block with 25P02, and the
+    // rejected Parse does not leave the name stored — after
+    // ROLLBACK the same name parses and executes normally.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    let msgs = raw_simple(&mut stream, "BEGIN").await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    let msgs = raw_simple(&mut stream, "SELECT badcol FROM trades").await;
+    assert!(error_code(&msgs).is_some(), "abort tx: {msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'E'));
+
+    let mut wire = parse_msg("s", "SELECT 1", &[]);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write");
+    let msgs = read_until_ready(&mut stream).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    assert_eq!(count_kind(&msgs, b'1'), 0, "no ParseComplete: {msgs:?}");
+
+    let msgs = raw_simple(&mut stream, "ROLLBACK").await;
+    assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
+
+    let mut wire = parse_msg("s", "SELECT 1", &[]);
+    wire.extend(bind_msg("", "s", &[], &[], &[]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "reparse after rollback: {msgs:?}"
+    );
+    let rows: Vec<String> = msgs
+        .iter()
+        .filter(|(k, _)| *k == b'D')
+        .map(|(_, p)| decode_text_row(p)[0].clone().unwrap())
+        .collect();
+    assert_eq!(rows, vec!["1".to_string()]);
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn raw_binary_parameters_and_results() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
     let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;

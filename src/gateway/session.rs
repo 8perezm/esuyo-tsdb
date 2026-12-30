@@ -25,6 +25,7 @@ use tokio::net::TcpStream;
 
 use super::backend::{
     filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
+    StatementProbe,
 };
 use super::classify::{
     classify_one, detect_virtual, extract_hint, session_authorization_target, split_statements,
@@ -228,7 +229,7 @@ fn listen_pin_is_stale(infos: &[NodeInfo], pin: usize) -> bool {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct BatchPlan {
     decision: RouteDecision,
     /// LISTEN / UNLISTEN * effect of this batch, if any.
@@ -274,6 +275,16 @@ struct BatchPlan {
     /// the duplicate answers 42P05 instead of a virtual
     /// ParseComplete.
     dup_virtual_parse: bool,
+    /// Every Parse occurrence in this batch, in order (#654 round
+    /// 2): `Some((name, hash))` when the occurrence inserted the
+    /// name into the logical registry at plan time, `None` for a
+    /// duplicate occurrence (which inserts nothing). A per-attempt
+    /// clone may upgrade a duplicate occurrence to `Some` when the
+    /// original is proved dead (replay rejected, or backend
+    /// Describe fails); upgraded occurrences that never reach a
+    /// ParseComplete are rolled back out of the registry on error
+    /// (see `attempt_on_node_inner`).
+    parse_occurrences: Vec<Option<(String, u64)>>,
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1898,6 +1909,7 @@ impl Session {
                         // freely, as in PostgreSQL.)
                         let dup_named = !name.is_empty() && self.statements.contains_key(&name);
                         if dup_named {
+                            plan.parse_occurrences.push(None);
                             plan.dup_named_parses.insert(name.clone());
                             if !parsed_in_batch.contains(&name) {
                                 plan.preexisting_dup_parses.insert(name.clone());
@@ -1923,11 +1935,13 @@ impl Session {
                                 self.record_session_set(&query);
                             }
                             let invalidation = stmt_invalidation(&query);
+                            let qhash = hash_str(&query);
+                            plan.parse_occurrences.push(Some((name.clone(), qhash)));
                             self.statements.insert(
                                 name.clone(),
                                 RecordedStmt {
                                     frame: msg.raw.clone(),
-                                    hash: hash_str(&query),
+                                    hash: qhash,
                                     class,
                                     hint,
                                     virtual_kind,
@@ -1943,6 +1957,7 @@ impl Session {
                             plan.hint = hint;
                         }
                     } else {
+                        plan.parse_occurrences.push(None);
                         plan.decision = RouteDecision::LeaderBound;
                     }
                 }
@@ -2422,6 +2437,71 @@ enum AttemptOutcome {
 }
 
 impl Session {
+    /// #654 round 2: forget a duplicate's original definition
+    /// (proved not live: its replay was rejected, or backend
+    /// Describe prepares it with an error) and register this
+    /// batch's definition under the name instead, mirroring
+    /// `plan_batch`'s insert for a fresh Parse. The name is added
+    /// to `dead` so the scrub closes the physical remnant and the
+    /// occurrence is upgraded for rollback bookkeeping.
+    fn reclassify_dead_dup(
+        &mut self,
+        name: &str,
+        msgs: &[FrontendMsg],
+        plan: &mut BatchPlan,
+        dead: &mut HashSet<String>,
+    ) {
+        dead.insert(name.to_string());
+        let mut occ_idx: Option<usize> = None;
+        let mut found: Option<FrontendMsg> = None;
+        let mut idx = 0usize;
+        for m in msgs {
+            if m.tag == b'P' {
+                if let Some((n, _)) = parse_parse(&m.payload) {
+                    if n == name && occ_idx.is_none() {
+                        occ_idx = Some(idx);
+                        found = Some(m.clone());
+                    }
+                }
+                idx += 1;
+            }
+        }
+        let (Some(fd), Some(oi)) = (found, occ_idx) else {
+            return;
+        };
+        self.statements.remove(name);
+        if let Some((pname, query)) = parse_parse(&fd.payload) {
+            let class = classify_one(&query);
+            let hint = extract_hint(&query);
+            let virtual_kind = detect_virtual(&query);
+            if virtual_kind.is_none()
+                && (matches!(class, Class::Session)
+                    || (query.len() < 512 && query.to_ascii_lowercase().contains("set_config")))
+            {
+                self.record_session_set(&query);
+            }
+            let invalidation = stmt_invalidation(&query);
+            let qhash = hash_str(&query);
+            self.statements.insert(
+                pname.clone(),
+                RecordedStmt {
+                    frame: fd.raw.clone(),
+                    hash: qhash,
+                    class,
+                    hint,
+                    virtual_kind,
+                    sql: query,
+                },
+            );
+            if let Some(eff) = invalidation {
+                self.apply_stmt_invalidation(&eff);
+            }
+            if oi < plan.parse_occurrences.len() {
+                plan.parse_occurrences[oi] = Some((pname, qhash));
+            }
+        }
+    }
+
     /// Ensure every statement this batch references without parsing
     /// it (Bind targets and Describe-statement targets) exists on
     /// `conn` with the recorded definition. Stale definitions force
@@ -2499,7 +2579,21 @@ impl Session {
                     .await
                     .map_err(|e| match e {
                         ReplayError::Rejected { code, message } => {
-                            StatementStateError::Rejected { code, message }
+                            // #654 round 2: a rejected replay of a
+                            // duplicate's original definition proves
+                            // the original never landed (syntax
+                            // error or aborted transaction) — signal
+                            // DeadDup so the attempt resyncs the
+                            // connection and reclassifies the name
+                            // instead of failing the batch.
+                            if plan.preexisting_dup_parses.contains(&stmt) {
+                                StatementStateError::DeadDup {
+                                    name: stmt.clone(),
+                                    code,
+                                }
+                            } else {
+                                StatementStateError::Rejected { code, message }
+                            }
                         }
                         ReplayError::Transport => StatementStateError::Transport,
                     })?;
@@ -2571,6 +2665,13 @@ impl Session {
         R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
+        // Per-attempt plan clone (#654 round 2): the liveness probe
+        // below may reclassify a duplicate occurrence on this
+        // attempt (original proved dead); a retry of the same client
+        // batch on another node must re-probe from the original
+        // plan, not inherit this attempt's reclassification.
+        let mut plan_owned = plan.clone();
+        let plan = &mut plan_owned;
         let spec = match self.cluster.node_spec(node) {
             Some(s) => s,
             None => {
@@ -2590,70 +2691,118 @@ impl Session {
                 };
             }
         };
-        match self
-            .ensure_batch_statements(node, &mut conn, msgs, plan)
-            .await
-        {
-            Ok(()) => {}
-            Err(StatementStateError::Stale) => {
-                // This backend holds a different definition under a
-                // reused name: reconnect with a clean statement store
-                // and replay the recorded definitions.
-                self.discard_backend(node, conn).await;
-                self.backend_stmt_hashes.remove(&node);
-                match self.get_backend(node).await {
-                    Ok(mut fresh) => {
-                        match self
-                            .ensure_batch_statements(node, &mut fresh, msgs, plan)
-                            .await
-                        {
-                            Ok(()) => {
-                                conn = fresh;
-                            }
-                            Err(StatementStateError::Rejected { code, message }) => {
-                                self.discard_backend(node, fresh).await;
-                                return AttemptOutcome::ReplayFailed { code, message };
-                            }
-                            Err(_) => {
-                                self.cluster.mark_unhealthy(node).await;
-                                self.discard_backend(node, fresh).await;
-                                self.backend_stmt_hashes.remove(&node);
-                                return AttemptOutcome::TransportFailed {
-                                    forwarded: false,
-                                    sent: false,
-                                };
-                            }
-                        }
-                    }
-                    Err(_) => {
+        let mut dead_dup_names: HashSet<String> = HashSet::new();
+        'ensure_stage: loop {
+            match self
+                .ensure_batch_statements(node, &mut conn, msgs, plan)
+                .await
+            {
+                Ok(()) => break 'ensure_stage,
+                Err(StatementStateError::DeadDup { name, .. }) => {
+                    // The replayed original of a duplicate was
+                    // rejected (never landed): resync the same
+                    // backend session, forget the original,
+                    // register this batch's definition, and retry
+                    // the ensure stage without that name.
+                    if conn.sync_drain().await.is_err() {
                         self.cluster.mark_unhealthy(node).await;
+                        self.discard_backend(node, conn).await;
+                        self.backend_stmt_hashes.remove(&node);
                         return AttemptOutcome::TransportFailed {
                             forwarded: false,
                             sent: false,
                         };
                     }
+                    self.reclassify_dead_dup(&name, msgs, plan, &mut dead_dup_names);
+                    plan.preexisting_dup_parses.remove(&name);
+                    continue 'ensure_stage;
+                }
+                Err(StatementStateError::Stale) => {
+                    // This backend holds a different definition
+                    // under a reused name: reconnect with a clean
+                    // statement store and replay again.
+                    self.discard_backend(node, conn).await;
+                    self.backend_stmt_hashes.remove(&node);
+                    match self.get_backend(node).await {
+                        Ok(fresh) => {
+                            conn = fresh;
+                            continue 'ensure_stage;
+                        }
+                        Err(_) => {
+                            self.cluster.mark_unhealthy(node).await;
+                            return AttemptOutcome::TransportFailed {
+                                forwarded: false,
+                                sent: false,
+                            };
+                        }
+                    }
+                }
+                Err(StatementStateError::Transport) => {
+                    self.cluster.mark_unhealthy(node).await;
+                    self.discard_backend(node, conn).await;
+                    self.backend_stmt_hashes.remove(&node);
+                    return AttemptOutcome::TransportFailed {
+                        forwarded: false,
+                        sent: false,
+                    };
+                }
+                Err(StatementStateError::Rejected { code, message }) => {
+                    // The replayed Parse itself was rejected with a
+                    // SQL error. The backend is alive but left in
+                    // extended-protocol error-skip state; discard
+                    // the connection (which also forgets its
+                    // statement hashes) without marking the node
+                    // unhealthy, and let the caller retry the
+                    // never-sent batch on the leader.
+                    self.discard_backend(node, conn).await;
+                    return AttemptOutcome::ReplayFailed { code, message };
                 }
             }
-            Err(StatementStateError::Transport) => {
-                self.cluster.mark_unhealthy(node).await;
-                self.discard_backend(node, conn).await;
-                self.backend_stmt_hashes.remove(&node);
-                return AttemptOutcome::TransportFailed {
-                    forwarded: false,
-                    sent: false,
-                };
+        }
+        // #654 round 2 (blocker B1): a registry entry is only a
+        // duplicate for 42P05 purposes when the original statement
+        // is really live. Backends store a Parse lazily (syntax
+        // only), so a name whose definition never validated
+        // (`SELECT badcol`, a failed Bind/Execute, ...) sits in the
+        // registry and on the backend without being a live
+        // PostgreSQL prepared statement: PostgreSQL rejected that
+        // first Parse (`42703`/`42P01` at Parse time) and accepts a
+        // corrected re-Parse of the same name with no Close. Probe
+        // each pre-existing duplicate with an internal Describe on
+        // this backend (which prepares the stored definition): on
+        // an error other than 25P02 (aborted transaction, where the
+        // forwarded batch itself answers 25P02 and the original
+        // may be genuinely live) the original is dead — forget it,
+        // register the new definition, and scrub the name below so
+        // the forwarded Parse recreates it. A runtime execution
+        // failure of a valid definition probes Live (Describe
+        // prepares fine) and keeps the 42P05 treatment, as in
+        // PostgreSQL.
+        let mut probe_failed = false;
+        let preexisting_dups: Vec<String> = plan.preexisting_dup_parses.iter().cloned().collect();
+        for name in &preexisting_dups {
+            match conn.probe_statement_live(name).await {
+                Ok(StatementProbe::Live) => {}
+                Ok(StatementProbe::Dead(code)) => {
+                    if code == "25P02" {
+                        continue;
+                    }
+                    self.reclassify_dead_dup(name, msgs, plan, &mut dead_dup_names);
+                }
+                Err(_) => {
+                    probe_failed = true;
+                    break;
+                }
             }
-            Err(StatementStateError::Rejected { code, message }) => {
-                // The replayed Parse itself was rejected with a
-                // SQL error. The backend is alive but left in
-                // extended-protocol error-skip state; discard the
-                // connection (which
-                // also forgets its statement hashes) without marking
-                // the node unhealthy, and let the caller retry the
-                // never-sent batch on the leader.
-                self.discard_backend(node, conn).await;
-                return AttemptOutcome::ReplayFailed { code, message };
-            }
+        }
+        if probe_failed {
+            self.cluster.mark_unhealthy(node).await;
+            self.discard_backend(node, conn).await;
+            self.backend_stmt_hashes.remove(&node);
+            return AttemptOutcome::TransportFailed {
+                forwarded: false,
+                sent: false,
+            };
         }
         // #634 follow-up: scrub same-named statements before a
         // forwarded named Parse reaches this backend. Backends
@@ -2678,7 +2827,8 @@ impl Session {
             if m.tag == b'P' {
                 if let Some((name, _)) = parse_parse(&m.payload) {
                     if !name.is_empty()
-                        && !plan.dup_named_parses.contains(&name)
+                        && (!plan.dup_named_parses.contains(&name)
+                            || dead_dup_names.contains(&name))
                         && conn.close_statement(&name).await.is_err()
                     {
                         scrub_failed = true;
@@ -2745,6 +2895,10 @@ impl Session {
             .to_ascii_lowercase()
             .contains("subscribe");
         let mut forwarded = false;
+        // ParseCompletes relayed for this batch (#654 round 2):
+        // occurrences at/after this count never landed on the
+        // backend and are rolled back below on error.
+        let mut parse_completes_seen = 0usize;
         let mut saw_not_leader = false;
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
@@ -2834,6 +2988,9 @@ impl Session {
                                 {
                                     saw_not_leader = true;
                                 }
+                            }
+                            b'1' => {
+                                parse_completes_seen += 1;
                             }
                             b'Z' => {
                                 if !payload.is_empty() {
@@ -2961,7 +3118,32 @@ impl Session {
                 // later Bind-only batch skipped the replay and hit
                 // E26000.) On any error nothing is committed; a
                 // later Bind replays the recorded definition.
-                if !self.attempt_saw_error {
+                if self.attempt_saw_error {
+                    // #654 round 2: roll back only names this
+                    // attempt reclassified as dead duplicates
+                    // (probe/DeadDup above) whose upgraded Parse
+                    // never got a ParseComplete (e.g. rejected
+                    // 25P02 inside an aborted transaction): the
+                    // new definition is not live either, so the
+                    // name must be free again. Names inserted at
+                    // plan time stay registered even when their
+                    // Parse failed, so a later Bind still replays
+                    // the recorded definition and surfaces the
+                    // real parse error (existing behaviour).
+                    for occ in plan
+                        .parse_occurrences
+                        .iter()
+                        .skip(parse_completes_seen)
+                        .flatten()
+                    {
+                        let (name, hash) = occ;
+                        if dead_dup_names.contains(name)
+                            && self.statements.get(name).is_some_and(|r| r.hash == *hash)
+                        {
+                            self.statements.remove(name);
+                        }
+                    }
+                } else {
                     for m in msgs {
                         if m.tag == b'P' {
                             if let Some((name, query)) = parse_parse(&m.payload) {
@@ -3600,6 +3782,15 @@ enum StatementStateError {
     Rejected {
         code: String,
         message: String,
+    },
+    /// #654 round 2: the replayed original definition of a
+    /// pre-existing duplicate was rejected by the backend — the
+    /// original never landed, so it is not a live statement for
+    /// 42P05 purposes. The connection is in error-skip state and
+    /// must be resynced (Sync) before reuse on this attempt.
+    DeadDup {
+        name: String,
+        code: String,
     },
 }
 

@@ -2937,6 +2937,82 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
     assert!(error_code(&msgs).is_none(), "unnamed 2: {msgs:?}");
     assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
 
+    // #654 round 2 (B1): a name whose Parse never became a live
+    // statement must not poison a corrected re-Parse. PostgreSQL
+    // rejects the bad Parse (`42703` at Parse time) and accepts
+    // the next Parse of the same name with no Close; the esuyo
+    // backend is lazy (ParseComplete, error at Bind/Execute), so
+    // the gateway must reconcile: names from Parses that never
+    // completed are rolled back, and a duplicate whose original
+    // fails backend Describe (prepare) is treated as dead.
+    let msgs = raw
+        .roundtrip(&[query_frame("CREATE TABLE e1 (id LONG)")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create e1: {msgs:?}");
+
+    // Failed Parse (lazy) then corrected re-Parse, no Close.
+    let _msgs = raw
+        .roundtrip(&[parse_frame("e", "SELECT badcol FROM e1", &[]), sync_frame()])
+        .await;
+    raw_parse_ok(&mut raw, "e", "SELECT 1").await;
+    raw_bind_count(&mut raw, "e", "1").await;
+
+    // Failed Execute of the bad definition, then re-Parse.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("x", "SELECT badcol FROM e1", &[]),
+            bind_frame("", "x", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42703"), "{msgs:?}");
+    raw_parse_ok(&mut raw, "x", "SELECT 1").await;
+    raw_bind_count(&mut raw, "x", "1").await;
+
+    // Syntax-error Parse (backend rejects at Parse) then corrected.
+    let msgs = raw
+        .roundtrip(&[parse_frame("y", "SELEC 1", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42601"), "{msgs:?}");
+    raw_parse_ok(&mut raw, "y", "SELECT 1").await;
+    raw_bind_count(&mut raw, "y", "1").await;
+
+    // A valid definition whose execution fails at runtime is still
+    // live in PostgreSQL: re-Parse stays 42P05.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("z", "SELECT 1/0", &[]),
+            bind_frame("", "z", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_some(), "div0 exec must fail: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("z", "SELECT 2", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+
+    // Inside an aborted transaction PostgreSQL answers 25P02 to
+    // Parse (not 42P05, and the name is not poisoned afterwards).
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("SELECT badcol FROM e1")]).await;
+    assert!(error_code(&msgs).is_some(), "abort tx: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("f", "SELECT 1", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("f", "SELECT 2", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
+    raw_parse_ok(&mut raw, "f", "SELECT 3").await;
+    raw_bind_count(&mut raw, "f", "3").await;
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
