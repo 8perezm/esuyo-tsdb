@@ -1655,6 +1655,30 @@ fn binary_array_param_decodes_to_array_text() {
 }
 
 #[test]
+fn binary_oid_and_oid_array_params_decode() {
+    // #665: asyncpg binds its codec-introspection type list as a binary
+    // oid[] (elem OID 26, 4-byte unsigned elements). The element decode
+    // fell through to the UTF-8 text arm and was rejected.
+    assert_eq!(
+        decode_binary(26, &1007u32.to_be_bytes()).ok(),
+        Some(Value::Long(1007))
+    );
+    assert!(decode_binary(26, &[1, 2]).is_err());
+    let mut bytes: Vec<u8> = Vec::new();
+    for v in [1i32, 0, 26, 2, 1] {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    for elem in [1007u32, 23] {
+        bytes.extend_from_slice(&4i32.to_be_bytes());
+        bytes.extend_from_slice(&elem.to_be_bytes());
+    }
+    assert_eq!(
+        decode_binary(1028, &bytes).ok(),
+        Some(Value::Text("{1007,23}".to_string()))
+    );
+}
+
+#[test]
 fn binary_param_round_trips() {
     assert_eq!(
         decode_binary(20, &42i64.to_be_bytes()).ok(),

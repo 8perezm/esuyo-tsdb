@@ -116,6 +116,22 @@ impl crate::Engine {
         // for asyncpg/pgjdbc (pgjdbc sends OID 0
         // slots and relies on inference for DATE/TIMESTAMP encoding).
         infer_param_types(&stmt, self, &mut hints);
+        // asyncpg's codec-introspection query (#665) cannot be planned
+        // (correlated CASE subqueries + recursive CTE over pg_type), but
+        // its result shape is fixed: answer Describe from the recognised
+        // query's known columns and let the execute hook answer the rows.
+        // Recognition is marker-based and requires the single `$1::oid[]`
+        // bind, so no other statement changes shape.
+        if param_count == 1 && is_asyncpg_intro_query(sql) {
+            return Ok(Prepared {
+                param_count,
+                // The bind is `$1::oid[]`: PostgreSQL reports 1028 for it
+                // regardless of what the generic ANY/cast inference
+                // guessed from the surrounding shape.
+                param_types: vec![Some(1028)],
+                result_columns: asyncpg_intro_result_columns(),
+            });
+        }
         // Plan with dummy literals; unknown-typed slots are tried as
         // NULL, then Long, Text and Timestamp so both `WHERE ts > $1`
         // and `LIMIT $1` plan successfully. Later modes (4, 5) retry
@@ -399,6 +415,13 @@ impl crate::Engine {
         let hints: Vec<Option<u32>> = (0..param_count)
             .map(|i| param_oids.get(i).copied().flatten())
             .collect();
+        // asyncpg codec introspection (#665): answer the recognised
+        // recursive-CTE query directly from the virtual pg_type catalog
+        // (see `asyncpg_intro`); every other statement substitutes and
+        // plans as before.
+        if param_count == 1 && is_asyncpg_intro_query(sql) {
+            return asyncpg_intro_execute(self, &params[0]);
+        }
         substitute_params(&mut stmt, params, &hints)?;
         rewrite_statement_maybe(self, &mut stmt, sql)?;
         // N4b: the extended protocol has its own parse/execute path, so the
@@ -1575,7 +1598,7 @@ pub(super) struct UserInfo {
     pub(super) populated: bool,
 }
 
-fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
+pub(super) fn gather_users(engine: &crate::Engine, with_stats: bool) -> Vec<UserInfo> {
     let snapshot: Vec<(String, std::sync::Arc<TableHandle>)> = {
         let catalog = match engine.catalog().read() {
             Ok(g) => g,

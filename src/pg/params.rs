@@ -294,6 +294,18 @@ pub(super) fn decode_binary(oid: u32, bytes: &[u8]) -> Result<Value, ErrorInfo> 
             arr.copy_from_slice(bytes);
             Ok(Value::Long(i32::from_be_bytes(arr) as i64))
         }
+        // oid (26): 4-byte unsigned — the element type of the oid[]
+        // parameter asyncpg binds for its codec-introspection query
+        // (#665); without this arm the raw bytes fell through to the
+        // UTF-8 text decode and were rejected as invalid text.
+        26 => {
+            if bytes.len() != 4 {
+                return Err(param_error("invalid binary oid length".to_string()));
+            }
+            let mut arr = [0u8; 4];
+            arr.copy_from_slice(bytes);
+            Ok(Value::Long(u32::from_be_bytes(arr) as i64))
+        }
         20 => {
             if bytes.len() != 8 {
                 return Err(param_error("invalid binary int8 length".to_string()));

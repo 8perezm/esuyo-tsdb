@@ -2310,3 +2310,253 @@ fn execute_in_any_limit_params_605() {
     }
     assert!(e.execute("SELECT a FROM t LIMIT 2::text").is_err());
 }
+
+/// asyncpg 0.32's `INTRO_LOOKUP_TYPES` introspection query (what asyncpg
+/// sends, with `$1::oid[]`, when a parameter/result type has no built-in
+/// codec). Kept verbatim in markers and structure; whitespace condensed.
+const ASYNCPG_INTRO_SQL: &str = r##"
+WITH RECURSIVE typeinfo_tree(
+    oid, ns, name, kind, basetype, elemtype, elemdelim,
+    range_subtype, attrtypoids, attrnames, depth)
+AS (
+    SELECT ti.oid, ti.ns, ti.name, ti.kind, ti.basetype,
+        ti.elemtype, ti.elemdelim, ti.range_subtype,
+        ti.attrtypoids, ti.attrnames, 0
+    FROM (
+        SELECT
+            t.oid AS oid, ns.nspname AS ns, t.typname AS name,
+            t.typtype AS kind,
+            (CASE WHEN t.typtype = 'd' THEN
+                (WITH RECURSIVE typebases(oid, depth) AS (
+                    SELECT t2.typbasetype AS oid, 0 AS depth
+                    FROM pg_type t2 WHERE t2.oid = t.oid
+                    UNION ALL
+                    SELECT t2.typbasetype AS oid, tb.depth + 1 AS depth
+                    FROM pg_type t2, typebases tb
+                    WHERE tb.oid = t2.oid AND t2.typbasetype != 0
+               ) SELECT oid FROM typebases ORDER BY depth DESC LIMIT 1)
+               ELSE NULL
+            END) AS basetype,
+            t.typelem AS elemtype,
+            elem_t.typdelim AS elemdelim,
+            COALESCE(range_t.rngsubtype, multirange_t.rngsubtype) AS range_subtype,
+            (CASE WHEN t.typtype = 'c' THEN
+                (SELECT array_agg(ia.atttypid ORDER BY ia.attnum)
+                FROM pg_attribute ia INNER JOIN pg_class c ON (ia.attrelid = c.oid)
+                WHERE ia.attnum > 0 AND NOT ia.attisdropped AND c.reltype = t.oid)
+                ELSE NULL
+            END) AS attrtypoids,
+            (CASE WHEN t.typtype = 'c' THEN
+                (SELECT array_agg(ia.attname::text ORDER BY ia.attnum)
+                FROM pg_attribute ia INNER JOIN pg_class c ON (ia.attrelid = c.oid)
+                WHERE ia.attnum > 0 AND NOT ia.attisdropped AND c.reltype = t.oid)
+                ELSE NULL
+            END) AS attrnames
+        FROM pg_catalog.pg_type AS t
+            INNER JOIN pg_catalog.pg_namespace ns ON (ns.oid = t.typnamespace)
+            LEFT JOIN pg_type elem_t ON (t.typlen = -1 AND t.typelem != 0 AND t.typelem = elem_t.oid)
+            LEFT JOIN pg_range range_t ON (t.oid = range_t.rngtypid)
+            LEFT JOIN pg_range multirange_t ON (t.oid = multirange_t.rngmultitypid)
+    ) AS ti
+    WHERE ti.oid = any($1::oid[])
+    UNION ALL
+    SELECT ti.oid, ti.ns, ti.name, ti.kind, ti.basetype,
+        ti.elemtype, ti.elemdelim, ti.range_subtype,
+        ti.attrtypoids, ti.attrnames, tt.depth + 1
+    FROM (SELECT t.oid AS oid FROM pg_catalog.pg_type t) ti, typeinfo_tree tt
+    WHERE (tt.elemtype IS NOT NULL AND ti.oid = tt.elemtype)
+        OR (tt.attrtypoids IS NOT NULL AND ti.oid = any(tt.attrtypoids))
+        OR (tt.range_subtype IS NOT NULL AND ti.oid = tt.range_subtype)
+        OR (tt.basetype IS NOT NULL AND ti.oid = tt.basetype)
+)
+SELECT DISTINCT *,
+    basetype::regtype::text AS basetype_name,
+    elemtype::regtype::text AS elemtype_name,
+    range_subtype::regtype::text AS range_subtype_name
+FROM typeinfo_tree
+ORDER BY depth DESC
+"##;
+
+#[test]
+fn asyncpg_intro_query_665() {
+    // Recognition gates on the asyncpg markers only.
+    assert!(is_asyncpg_intro_query(ASYNCPG_INTRO_SQL));
+    assert!(!is_asyncpg_intro_query(
+        "SELECT typname FROM pg_type WHERE oid = 1007"
+    ));
+
+    let e = crate::Engine::in_memory();
+    e.execute("CREATE TABLE t (ts TIMESTAMP, a INT, b BIGINT, x TEXT, y TIMESTAMP)")
+        .expect("create");
+    e.execute(
+        "INSERT INTO t VALUES \
+         ('2026-01-01 10:00:00', 1, 2, 'x', '2026-01-01 10:00:00'), \
+         ('2026-01-02 10:00:00', 2, 3, 'y', '2026-01-02 10:00:00')",
+    )
+    .expect("insert");
+
+    // Describe: one oid[] parameter and PostgreSQL's result shapes.
+    let p = e
+        .prepare_typed(ASYNCPG_INTRO_SQL, &[])
+        .expect("intro prepares (was: correlated subqueries)");
+    assert_eq!(p.param_count, 1);
+    assert_eq!(p.param_types, vec![Some(1028)]);
+    let names: Vec<&str> = p.result_columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "oid",
+            "ns",
+            "name",
+            "kind",
+            "basetype",
+            "elemtype",
+            "elemdelim",
+            "range_subtype",
+            "attrtypoids",
+            "attrnames",
+            "depth",
+            "basetype_name",
+            "elemtype_name",
+            "range_subtype_name",
+        ]
+    );
+    // The cast bind itself reports _oid (1028), not int8[] (1016):
+    // asyncpg's codec registry only has a built-in codec for 1028, so
+    // the 1016 report looped its introspection forever (#665).
+    let pcast = e.prepare("SELECT $1::oid[]").expect("oid[] cast prepares");
+    assert_eq!(pcast.param_types, vec![Some(1028)]);
+    assert_eq!(p.result_columns[4].ty, SqlType::TypedText(26, -1)); // basetype
+    assert_eq!(p.result_columns[3].ty, SqlType::TypedText(18, -1)); // kind
+    assert_eq!(p.result_columns[8].ty, SqlType::Array(1028)); // attrtypoids
+    assert_eq!(p.result_columns[10].ty, SqlType::Int); // depth
+
+    // Execute for the four ANY element families (int/bigint/text/ts arrays).
+    let rows_of_params = |sql: &str, params: &[Value], hints: &[Option<u32>]| match e
+        .execute_params_typed(sql, params, hints)
+    {
+        Ok(QueryResult::Rows(rs)) => rs.rows().to_vec(),
+        other => panic!("{sql}: {other:?}"),
+    };
+    let rows = rows_of_params(
+        ASYNCPG_INTRO_SQL,
+        &[Value::Text("{1007,1016,1009,1115}".to_string())],
+        &[Some(1028)],
+    );
+    let find = |oid: i64, depth: i64| {
+        rows.iter()
+            .find(|r| r[0] == Value::Long(oid) && r[10] == Value::Long(depth))
+            .unwrap_or_else(|| panic!("no row oid={oid} depth={depth} in {rows:?}"))
+            .clone()
+    };
+    // depth DESC across the whole result.
+    let depths: Vec<i64> = rows
+        .iter()
+        .map(|r| match &r[10] {
+            Value::Long(d) => *d,
+            other => panic!("depth cell {other:?}"),
+        })
+        .collect();
+    assert!(
+        depths.windows(2).all(|w| w[0] >= w[1]),
+        "depths not DESC: {depths:?}"
+    );
+    // _int4 at depth 0: PostgreSQL 18.7 row shape.
+    let r = find(1007, 0);
+    assert_eq!(r[1].to_text().as_deref(), Some("pg_catalog")); // ns
+    assert_eq!(r[2].to_text().as_deref(), Some("_int4")); // name
+    assert_eq!(r[3].to_text().as_deref(), Some("b")); // kind
+    assert_eq!(r[4], Value::Null); // basetype
+    assert_eq!(r[5], Value::Long(23)); // elemtype
+    assert_eq!(r[6].to_text().as_deref(), Some(",")); // elemdelim
+    assert_eq!(r[7], Value::Null); // range_subtype
+    assert_eq!(r[8], Value::Null); // attrtypoids
+    assert_eq!(r[9], Value::Null); // attrnames
+    assert_eq!(r[11], Value::Null); // basetype_name
+    assert_eq!(r[12].to_text().as_deref(), Some("integer")); // elemtype_name
+    assert_eq!(r[13], Value::Null); // range_subtype_name
+                                    // Its element int4 at depth 1, with no elemdelim and '-' regtype name.
+    let r = find(23, 1);
+    assert_eq!(r[2].to_text().as_deref(), Some("int4"));
+    assert_eq!(r[5], Value::Long(0));
+    assert_eq!(r[6], Value::Null);
+    assert_eq!(r[12].to_text().as_deref(), Some("-"));
+    // The other array families resolve their element names.
+    assert_eq!(
+        find(1016, 0)[12].to_text().as_deref(),
+        Some("bigint"),
+        "bigint[] elemtype_name"
+    );
+    assert_eq!(
+        find(1009, 0)[12].to_text().as_deref(),
+        Some("text"),
+        "text[] elemtype_name"
+    );
+    assert_eq!(
+        find(1115, 0)[12].to_text().as_deref(),
+        Some("timestamp without time zone"),
+        "timestamp[] elemtype_name"
+    );
+    assert_eq!(find(1114, 1)[2].to_text().as_deref(), Some("timestamp"));
+
+    // Unknown OID, empty array and NULL bind return no rows (as in PG).
+    for param in [
+        Value::Text("{999999}".to_string()),
+        Value::Text("{}".to_string()),
+        Value::Null,
+    ] {
+        let got = rows_of_params(ASYNCPG_INTRO_SQL, &[param], &[Some(1028)]);
+        assert!(got.is_empty(), "expected no rows, got {got:?}");
+    }
+    // Negative control: the same query without the typebases marker is
+    // NOT recognised and still fails in the planner (unchanged behaviour
+    // for every non-asyncpg statement shape).
+    let renamed = ASYNCPG_INTRO_SQL.replace("typebases", "bases_walk");
+    assert!(!is_asyncpg_intro_query(&renamed));
+    assert!(
+        e.execute_params_typed(
+            &renamed,
+            &[Value::Text("{1007}".to_string())],
+            &[Some(1028)],
+        )
+        .is_err(),
+        "unrecognised recursive-CASE query must still be refused"
+    );
+
+    // End to end: `= ANY($1)` with a list per element type (the asyncpg
+    // statement that needed this introspection in the first place).
+    let any_rows = |sql: &str, text: &str, oid: u32| {
+        rows_of_params(sql, &[Value::Text(text.to_string())], &[Some(oid)])
+    };
+    let got = any_rows(
+        "SELECT a FROM t WHERE a = ANY($1) ORDER BY a",
+        "{1,2}",
+        1007,
+    );
+    assert_eq!(
+        got,
+        vec![vec![Value::Long(1)], vec![Value::Long(2)]],
+        "int ANY: {got:?}"
+    );
+    let got = any_rows("SELECT b FROM t WHERE b = ANY($1) ORDER BY b", "{3}", 1016);
+    assert_eq!(got, vec![vec![Value::Long(3)]], "bigint ANY: {got:?}");
+    let got = any_rows("SELECT x FROM t WHERE x = ANY($1) ORDER BY x", "{y}", 1009);
+    assert_eq!(
+        got[0][0].to_text().as_deref(),
+        Some("y"),
+        "text ANY: {got:?}"
+    );
+    let got = any_rows(
+        "SELECT y FROM t WHERE y = ANY($1)",
+        "{2026-01-02 10:00:00}",
+        1115,
+    );
+    assert_eq!(got.len(), 1, "timestamp ANY: {got:?}");
+    assert!(
+        got[0][0]
+            .to_text()
+            .unwrap_or_default()
+            .starts_with("2026-01-02"),
+        "timestamp ANY value: {got:?}"
+    );
+}
