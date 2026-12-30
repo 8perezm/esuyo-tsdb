@@ -1,6 +1,7 @@
 # Pinned Rust toolchain (#191): the exact version used on dev-02, the
-# laptop, dev-03 and in CI. Bump deliberately (see the developer note in
-# the private repo, orchestration/rust-toolchain-bump.md); never replace
+# laptop, dev-03 and by the GitHub release workflow. Bump deliberately
+# (see the developer note in the private repo,
+# orchestration/rust-toolchain-bump.md); never replace
 # this with a channel name such as "stable".
 [toolchain]
 channel = "1.100.1"
