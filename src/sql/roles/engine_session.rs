@@ -155,10 +155,6 @@ impl crate::Engine {
         self.backend().root().map(|r| r.join(".roles"))
     }
 
-    fn roles_bak_file(&self) -> Option<std::path::PathBuf> {
-        self.backend().root().map(|r| r.join(".roles.bak"))
-    }
-
     fn path_with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
         let mut os = path.as_os_str().to_owned();
         os.push(suffix);
@@ -169,105 +165,72 @@ impl crate::Engine {
     /// snapshot swap; a missing file means the empty catalog).
     ///
     /// Issue #616 — fail closed, never fail open: a present-but-
-    /// malformed `.roles` (bad line, checksum mismatch from a
-    /// truncated/torn/edited file, invalid UTF-8, unreadable) must
-    /// NOT start an empty catalog (that silently drops every role
-    /// and grant once the WAL records are compacted away). Instead:
-    /// recover from `<root>/.roles.bak` when it strict-parses — it
-    /// is the same-version copy written in the same proven unit as
-    /// `.roles`, so recovery cannot lose an acked mutation (a
-    /// persist interrupted before its directory sync was never
-    /// acked, and `.roles` then still holds the previous version
-    /// or the new copy in both files) — and rewrite `.roles` from
-    /// it on writer opens; otherwise refuse to open with a clear
-    /// message. A torn `.roles.tmp`/`.roles.bak.tmp` leftover is
-    /// ignored: the rename publish means `.roles` is always a
-    /// complete fsynced file, so a power cut mid-persist still boots.
+    /// malformed `.roles` must NOT start an empty catalog (that
+    /// silently drops every role and grant once the WAL records
+    /// are compacted away). Issue #649 shaped the recovery source:
+    /// `.roles` is a single file (see `serialize_file`) whose two
+    /// slots always carry the same generation, published by one
+    /// rename — so a recovered slot is provably the generation the
+    /// file holds, never a stale copy from between two renames.
+    /// A file with no valid slot refuses to open; a file recovered
+    /// from one slot is rewritten whole on writer opens. A torn
+    /// `.roles.tmp` leftover is ignored: the rename publish means
+    /// `.roles` is always a complete fsynced generation, so a
+    /// power cut mid-persist still boots. (A round-1 `.roles.bak`
+    /// left beside `.roles` is never read.)
     pub(crate) fn load_roles(&self) -> Result<()> {
         let Some(path) = self.roles_dir_file() else {
             self.install_loaded_roles(RoleCatalog::default());
             return Ok(());
         };
-        let bak_path = self
-            .roles_bak_file()
-            .expect("bak path exists wherever .roles does");
-        enum Probe {
-            Missing,
-            Ok(Box<RoleCatalog>),
-            Bad(String),
-        }
-        fn probe(path: &std::path::Path) -> Probe {
-            match std::fs::read(path) {
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Ok(text) => match RoleCatalog::parse_file(&text) {
-                        Some(cat) => Probe::Ok(Box::new(cat)),
-                        None => Probe::Bad("malformed catalog or checksum mismatch".to_string()),
-                    },
-                    Err(e) => Probe::Bad(format!("invalid UTF-8: {e}")),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Probe::Missing,
-                Err(e) => Probe::Bad(format!("unreadable: {e}")),
-            }
-        }
         let refuse = |why: String| {
             Error::CorruptLog(format!(
                 "refusing to start: {} ({why}); starting with an empty role catalog \
                  would silently lose every role and grant. Recovery: restore a \
-                 verified .roles or .roles.bak from a backup, snapshot or replica, \
-                 or remove both files only if you intend to discard all roles \
-                 and grants",
+                 verified .roles from a backup, snapshot or replica, or remove \
+                 .roles only if you intend to discard all roles and grants",
                 path.display()
             ))
         };
-        let (cat, recovered, why) = match probe(&path) {
-            Probe::Ok(cat) => (*cat, false, String::new()),
-            Probe::Missing => match probe(&bak_path) {
-                // No .roles ever persisted and no backup copy: the
-                // normal pre-roles case.
-                Probe::Missing => {
-                    let cat = RoleCatalog {
-                        next_oid: 11,
-                        ..Default::default()
-                    };
-                    (cat, false, String::new())
-                }
-                Probe::Ok(cat) => (*cat, true, ".roles is missing".to_string()),
-                Probe::Bad(e) => {
-                    return Err(refuse(format!(
-                        ".roles is missing and .roles.bak is unusable ({e})"
-                    )));
-                }
+        let text = match std::fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => return Err(refuse(format!("invalid UTF-8: {e}"))),
             },
-            Probe::Bad(e) => match probe(&bak_path) {
-                Probe::Ok(cat) => (*cat, true, e),
-                Probe::Missing => {
-                    return Err(refuse(format!(
-                        "malformed .roles ({e}) and no verified .roles.bak exists"
-                    )));
-                }
-                Probe::Bad(be) => {
-                    return Err(refuse(format!(
-                        "malformed .roles ({e}) and .roles.bak is also unusable ({be})"
-                    )));
-                }
-            },
+            // Missing file is the normal pre-roles case (no role
+            // mutation has ever persisted one in this directory).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cat = RoleCatalog {
+                    next_oid: 11,
+                    ..Default::default()
+                };
+                self.install_loaded_roles(cat);
+                return Ok(());
+            }
+            Err(e) => return Err(refuse(format!("unreadable: {e}"))),
         };
-        if recovered {
+        let Some(cat) = RoleCatalog::parse_file(&text) else {
+            return Err(refuse(
+                "no valid checksum slot (malformed, truncated or torn file)".to_string(),
+            ));
+        };
+        let whole = RoleCatalog::file_is_whole(&text);
+        if !whole {
             crate::log_line!(
-                "warning: recovered role catalog VERSION {} from verified .roles.bak \
-                 ({why}); {}",
+                "warning: recovered role catalog VERSION {} from a valid .roles slot \
+                 (file is damaged: missing/invalid END trailer or duplicate slot); {}",
                 cat.version,
                 if self.is_read_only() {
                     ".roles will be rewritten on the next catalog persist"
                 } else {
-                    "rewriting .roles from the backup copy"
+                    "rewriting .roles whole from the recovered slot"
                 }
             );
         }
         self.install_loaded_roles(cat.clone());
-        if recovered && !self.is_read_only() {
-            // Repair the primary from the verified copy so the next
-            // open is clean (and both files match again).
+        if !whole && !self.is_read_only() {
+            // Repair the file from the recovered slot so the next
+            // open is clean.
             self.write_roles_file(&cat)?;
         }
         Ok(())
@@ -275,7 +238,7 @@ impl crate::Engine {
 
     /// Install a catalog loaded from disk: live in memory, and its
     /// version marked durable (`persisted_version`) because the
-    /// verified file (`.roles` or `.roles.bak`) already holds it.
+    /// verified `.roles` file already holds it.
     fn install_loaded_roles(&self, cat: RoleCatalog) {
         let version = cat.version;
         *self.roles.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cat);
@@ -323,15 +286,17 @@ impl crate::Engine {
     /// engines keep the catalog in RAM only. Does not touch
     /// `persisted_version` — callers update it after success.
     ///
-    /// Issue #616: the same serialized bytes are published to BOTH
-    /// `.roles` and `.roles.bak` (the verified recovery copy
-    /// `load_roles` falls back to) as ONE proven unit: both temps
-    /// are fsynced, both renames land, then the single parent-dir
-    /// sync proves both entries (still exactly one root sync per
-    /// persist — see the #430 step test). A power cut before the
-    /// sync leaves only complete fsynced files (old or new in
-    /// each slot) and was never acked; after it, both slots hold
-    /// the acked version byte-identically.
+    /// Issue #616/#649: the durable file carries two identical
+    /// checksum-framed slots (`serialize_file`) and is published by
+    /// ONE temp-write + fsync + rename + parent-dir sync (exactly
+    /// one root sync per persist — see the #430 step test). Every
+    /// cut point is therefore generation-atomic: before the rename
+    /// the old generation stands; its entry may also revert to the
+    /// old generation if power is lost before the dir sync, which
+    /// is safe because the persist has not returned (not acked);
+    /// after the sync returns, both slots hold the acked version
+    /// and no recovery path can yield an older one. There is no
+    /// second file and no second rename to lag behind.
     fn write_roles_file(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
@@ -369,30 +334,19 @@ impl crate::Engine {
                     }
                 }
             }
-            let bak_path = Self::path_with_suffix(&path, ".bak");
-            let text = cat.serialize();
+            let text = cat.serialize_file();
             Self::write_roles_tmp_file(&Self::path_with_suffix(&path, ".tmp"), &text)?;
-            Self::write_roles_tmp_file(&Self::path_with_suffix(&bak_path, ".tmp"), &text)?;
-            // Register the `.bak` entry unproven BEFORE its rename,
-            // like `.roles` below: the one parent sync proves both.
-            crate::partition::mark_entry_unproven(&bak_path);
             std::fs::rename(Self::path_with_suffix(&path, ".tmp"), &path)?;
-            std::fs::rename(Self::path_with_suffix(&bak_path, ".tmp"), &bak_path)?;
             if let Some(parent) = path.parent() {
                 // #430: the rename publish + this root sync are one
                 // proven unit for the `.roles` file entry: register
                 // before syncing so a failed sync leaves the file
                 // unproven for the next persist (which re-syncs
                 // unconditionally and clears the mark). No file
-                // rollback: the renames already published this
-                // catalog over the previous files, so removing them
-                // would lose more than the failed sync does. The
-                // same sync proves the `.roles.bak` entry (same
-                // parent dir), cleared only after it succeeds.
+                // rollback: the rename already published this
+                // catalog over the previous file, so removing it
+                // would lose more than the failed sync does.
                 crate::partition::prove_entry_unit(&path, &[parent.to_path_buf()], || {})?;
-                crate::partition::clear_entry_unproven(&bak_path);
-            } else {
-                crate::partition::clear_entry_unproven(&bak_path);
             }
         }
         Ok(())

@@ -1,9 +1,10 @@
-//! #616: a malformed `<root>/.roles` must never fail open to an empty
-//! role catalog. Recovery is allowed only from the verified
-//! same-version copy `<root>/.roles.bak` (written in the same proven
-//! unit as `.roles`); with no verified source, `Engine::open` must
-//! refuse loudly. A torn `.roles.tmp` leftover (power cut mid-persist)
-//! must still boot on the intact `.roles`.
+//! #616/#649: a malformed `<root>/.roles` must never fail open to an
+//! empty catalog, and recovery must never resurrect a superseded
+//! catalog. Round 2 design: `.roles` is ONE file published by ONE
+//! rename, carrying two checksum-verified slots of the SAME catalog
+//! version — there is no second file that can lag a version behind
+//! after a power cut between writes/renames/syncs. A leftover
+//! `.roles.bak` (round-1 design) is never read.
 
 use super::*;
 
@@ -35,125 +36,254 @@ fn assert_alice616_intact(e: &Engine, ctx: &str) {
     );
 }
 
-fn roles_bak(root: &std::path::Path) -> std::path::PathBuf {
-    root.join(".roles.bak")
-}
-
 fn open_err_616(root: &std::path::Path) -> Error {
     match Engine::open(root) {
-        Ok(_) => {
-            panic!("#616: Engine::open must refuse a malformed .roles with no verified source")
-        }
+        Ok(_) => panic!("#616: Engine::open must refuse a .roles with no valid slot"),
         Err(e) => e,
     }
 }
 
+/// Byte offset just after the first slot's payload (start of the
+/// second `SLOT` header line), or None if the file shape differs.
+fn second_slot_offset(text: &str) -> Option<usize> {
+    let first = text.find("\nSLOT\t")?;
+    text[first + 1..]
+        .find("\nSLOT\t")
+        .map(|p| first + 1 + p + 1)
+}
+
 #[test]
-fn malformed_roles_main_recovers_from_verified_bak_616() {
+fn slot1_damaged_recovers_exact_version_649() {
+    // Truncate away slot 2 + END trailer: slot 1 alone must recover
+    // the exact (latest) catalog, grants included.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     seed_disk_616(root);
-    let bak = roles_bak(root);
-    assert!(bak.is_file(), "#616: .roles.bak verified copy must exist");
-    assert_eq!(
-        std::fs::read(root.join(".roles")).unwrap(),
-        std::fs::read(&bak).unwrap(),
-        "#616: .roles.bak must be the same-version copy of .roles"
-    );
-    std::fs::write(root.join(".roles"), GARBAGE_616).unwrap();
+    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let cut = second_slot_offset(&text).expect("two-slot .roles shape");
+    std::fs::write(root.join(".roles"), &text[..cut]).unwrap();
     let e = Engine::open(root).unwrap();
-    assert_alice616_intact(&e, "bak recovery");
-    // Recovery repairs the primary so the next open is clean, and a
-    // later mutation keeps main and bak byte-identical again.
-    e.execute("CREATE ROLE bob616 LOGIN PASSWORD 'Str0ng!Passw0rd'")
-        .unwrap();
+    assert_alice616_intact(&e, "slot1-truncated recovery");
     drop(e);
-    assert_eq!(
-        std::fs::read(root.join(".roles")).unwrap(),
-        std::fs::read(&bak).unwrap(),
-        "#616: after a post-recovery mutation .roles/.roles.bak match"
-    );
-    let e = Engine::open(root).unwrap();
+    // Writer open repairs the file whole again.
+    let healed = std::fs::read_to_string(root.join(".roles")).unwrap();
     assert!(
-        e.role_can_login("alice616"),
-        "alice616 after repair+mutation"
+        healed.contains("\nEND\t"),
+        "#649: recovered file rewritten whole"
     );
-    assert!(e.role_can_login("bob616"), "bob616 after repair+mutation");
-    eprintln!("malformed-616 cases examined: N=1 bak-recovery");
-}
-
-#[test]
-fn missing_roles_main_recovers_from_verified_bak_616() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    seed_disk_616(root);
-    std::fs::remove_file(root.join(".roles")).unwrap();
     let e = Engine::open(root).unwrap();
-    assert_alice616_intact(&e, "missing-main bak recovery");
-    eprintln!("malformed-616 cases examined: N=1 missing-main-recovery");
+    assert_alice616_intact(&e, "post-repair open");
+    eprintln!("malformed-616 cases examined: N=1 slot1-truncated-recovery");
 }
 
 #[test]
-fn malformed_roles_without_bak_refuses_open_616() {
+fn slot0_damaged_recovers_slot1_same_version_649() {
+    // Flip one payload byte in slot 1 (its checksum then fails):
+    // slot 2 carries the identical version and must recover it.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     seed_disk_616(root);
-    let _ = std::fs::remove_file(roles_bak(root));
+    let mut text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let at = text.find("alice616").expect("role row in slot payload");
+    text.replace_range(at..at + 1, "x");
+    std::fs::write(root.join(".roles"), &text).unwrap();
+    let e = Engine::open(root).unwrap();
+    assert_alice616_intact(&e, "slot0-damaged recovery");
+    assert!(
+        !e.role_can_login("xlice616"),
+        "damaged slot must not be trusted"
+    );
+    eprintln!("malformed-616 cases examined: N=1 slot0-damaged-recovery");
+}
+
+#[test]
+fn stale_bak_leftover_never_resurrects_revoked_grant_649() {
+    // The reviewer p3 shape (#649): a pre-REVOKE `.roles.bak` left
+    // beside a post-REVOKE `.roles`. Round-2 load never reads
+    // `.roles.bak`; corrupting `.roles` afterwards must REFUSE,
+    // never recover the stale copy and resurrect the grant.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_disk_616(root);
+    let pre_revoke = std::fs::read(root.join(".roles")).unwrap();
+    {
+        let e = Engine::open(root).unwrap();
+        e.execute("REVOKE SELECT ON t FROM alice616").unwrap();
+    }
+    // Stale round-1 style backup file (grant still present).
+    std::fs::write(root.join(".roles.bak"), &pre_revoke).unwrap();
+    // Intact post-revoke main still boots with the revoke enforced.
+    let e = Engine::open(root).unwrap();
+    assert!(e.role_can_login("alice616"));
+    assert!(
+        e.execute_as_user("SELECT a FROM t", 16101, "alice616")
+            .is_err(),
+        "#649: revoke must be enforced from intact .roles"
+    );
+    drop(e);
+    // Now damage .roles (the #616 fault): refusal, no resurrection.
     std::fs::write(root.join(".roles"), GARBAGE_616).unwrap();
     let err = open_err_616(root);
-    let msg = err.to_string();
     assert!(
-        msg.contains(".roles") && msg.contains("refusing"),
-        "#616: refusal must name .roles and the refusal, got: {msg}"
+        err.to_string().contains(".roles") && err.to_string().contains("refusing"),
+        "#649: damaged .roles must refuse (stale .bak ignored), got: {err}"
     );
-    eprintln!("malformed-616 cases examined: N=1 refuse-no-verified-source");
+    eprintln!("malformed-616 cases examined: N=1 stale-bak-no-resurrection");
+}
+
+/// One catalog mutation exercised at every publish cut point.
+/// `pre`/`post` are the exact `.roles` bytes before/after the
+/// mutation (single rename publish). Cuts: before the rename
+/// (`pre` bytes), after rename+sync (`post` bytes), and post bytes
+/// with the duplicate slot destroyed (must still recover `post` —
+/// never fall back to `pre`).
+fn cut_point_case_649(
+    name: &str,
+    mutate: fn(&Engine),
+    assert_pre: &dyn Fn(&Engine),
+    assert_post: &dyn Fn(&Engine),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    {
+        let e = Engine::open(root).unwrap();
+        e.execute("CREATE TABLE t (a LONG, b TEXT)").unwrap();
+        e.execute("CREATE ROLE alice616 LOGIN PASSWORD 'Str0ng!Passw0rd'")
+            .unwrap();
+        e.execute("GRANT SELECT ON t TO alice616").unwrap();
+    }
+    let pre = std::fs::read(root.join(".roles")).unwrap();
+    {
+        let e = Engine::open(root).unwrap();
+        mutate(&e);
+    }
+    let post = std::fs::read(root.join(".roles")).unwrap();
+    assert_ne!(pre, post, "{name}: mutation must change .roles");
+
+    // Cut before the rename: pre bytes are the last acked state.
+    std::fs::write(root.join(".roles"), &pre).unwrap();
+    let e = Engine::open(root).unwrap();
+    assert_pre(&e);
+    drop(e);
+
+    // Cut after rename + dir sync: post bytes are the durable state.
+    std::fs::write(root.join(".roles"), &post).unwrap();
+    let e = Engine::open(root).unwrap();
+    assert_post(&e);
+    drop(e);
+
+    // Post bytes with slot 2 destroyed: recovery must yield post,
+    // never the pre-revoke/pre-drop/pre-password-change catalog.
+    let post_text = String::from_utf8(post).unwrap();
+    let cut = second_slot_offset(&post_text).expect("two-slot .roles shape");
+    std::fs::write(root.join(".roles"), &post_text[..cut]).unwrap();
+    let e = Engine::open(root).unwrap();
+    assert_post(&e);
+    drop(e);
+    eprintln!("malformed-616 cases examined: N=3 cut-points-{name}");
 }
 
 #[test]
-fn truncated_roles_at_line_boundary_refuses_without_bak_616() {
-    // A file cut at a line boundary parses as a *smaller* catalog in
-    // the old format; only the checksum trailer detects it.
+fn revoke_cut_points_never_resurrect_649() {
+    cut_point_case_649(
+        "revoke",
+        |e| {
+            e.execute("REVOKE SELECT ON t FROM alice616").unwrap();
+        },
+        &|e| {
+            e.execute_as_user("SELECT a FROM t", 16101, "alice616")
+                .expect("pre cut: grant present (revoke not yet published)");
+        },
+        &|e| {
+            assert!(
+                e.execute_as_user("SELECT a FROM t", 16101, "alice616")
+                    .is_err(),
+                "post cut: revoked SELECT must stay revoked"
+            );
+        },
+    );
+}
+
+#[test]
+fn drop_role_cut_points_never_resurrect_649() {
+    cut_point_case_649(
+        "drop-role",
+        |e| {
+            // DROP ROLE refuses while the role holds privileges, so
+            // the mutation under test is REVOKE + DROP as one step
+            // from the pre bytes to the post bytes.
+            e.execute("REVOKE SELECT ON t FROM alice616").unwrap();
+            e.execute("DROP ROLE alice616").unwrap();
+        },
+        &|e| {
+            assert!(e.role_can_login("alice616"), "pre cut: role present");
+        },
+        &|e| {
+            assert!(
+                !e.role_can_login("alice616"),
+                "post cut: dropped role must stay dropped"
+            );
+        },
+    );
+}
+
+#[test]
+fn password_change_cut_points_never_resurrect_649() {
+    cut_point_case_649(
+        "password-change",
+        |e| {
+            e.execute("ALTER ROLE alice616 PASSWORD 'Newpass!Passw0rd2'")
+                .unwrap();
+        },
+        &|e| {
+            assert!(
+                e.verify_role_cleartext("alice616", b"Str0ng!Passw0rd"),
+                "pre cut: old password still verifies"
+            );
+        },
+        &|e| {
+            assert!(
+                e.verify_role_cleartext("alice616", b"Newpass!Passw0rd2"),
+                "post cut: new password verifies"
+            );
+            assert!(
+                !e.verify_role_cleartext("alice616", b"Str0ng!Passw0rd"),
+                "post cut: old password must stay dead"
+            );
+        },
+    );
+}
+
+#[test]
+fn malformed_roles_whole_file_refuses_open_616() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     seed_disk_616(root);
-    let _ = std::fs::remove_file(roles_bak(root));
+    std::fs::write(root.join(".roles"), GARBAGE_616).unwrap();
+    let err = open_err_616(root);
+    assert!(
+        err.to_string().contains(".roles") && err.to_string().contains("refusing"),
+        "#616: refusal must name .roles and the refusal, got: {err}"
+    );
+    eprintln!("malformed-616 cases examined: N=1 refuse-whole-file");
+}
+
+#[test]
+fn truncated_roles_at_line_boundary_refuses_616() {
+    // Cut inside slot 1's payload: no complete valid slot exists.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_disk_616(root);
     let text = std::fs::read_to_string(root.join(".roles")).unwrap();
-    let cut: String = text.lines().take(3).map(|l| format!("{l}\n")).collect();
-    std::fs::write(root.join(".roles"), cut).unwrap();
+    let first_slot = text.find("\nSLOT\t").expect("slot header");
+    let payload_start = text[first_slot..].find('\n').unwrap() + first_slot + 1;
+    std::fs::write(root.join(".roles"), &text[..payload_start + 40]).unwrap();
     let err = open_err_616(root);
     assert!(
         err.to_string().contains(".roles"),
-        "#616: line-boundary truncation must refuse, got: {err}"
+        "#616: mid-slot truncation must refuse, got: {err}"
     );
-    eprintln!("malformed-616 cases examined: N=1 truncated-line-boundary");
-}
-
-#[test]
-fn truncated_roles_recovers_from_bak_616() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    seed_disk_616(root);
-    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
-    let half = &text[..text.len() / 2];
-    std::fs::write(root.join(".roles"), half).unwrap();
-    let e = Engine::open(root).unwrap();
-    assert_alice616_intact(&e, "truncated-main bak recovery");
-    eprintln!("malformed-616 cases examined: N=1 truncated-recovery");
-}
-
-#[test]
-fn both_roles_files_malformed_refuses_open_616() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    seed_disk_616(root);
-    std::fs::write(root.join(".roles"), GARBAGE_616).unwrap();
-    std::fs::write(roles_bak(root), "not a catalog\n").unwrap();
-    let err = open_err_616(root);
-    assert!(
-        err.to_string().contains(".roles"),
-        "#616: both files malformed must refuse, got: {err}"
-    );
-    eprintln!("malformed-616 cases examined: N=1 both-malformed");
+    eprintln!("malformed-616 cases examined: N=1 truncated-mid-slot");
 }
 
 #[test]
@@ -165,14 +295,13 @@ fn torn_roles_tmp_leftover_still_boots_616() {
     seed_disk_616(root);
     let text = std::fs::read_to_string(root.join(".roles")).unwrap();
     std::fs::write(root.join(".roles.tmp"), &text[..text.len() / 2]).unwrap();
-    std::fs::write(root.join(".roles.bak.tmp"), "torn").unwrap();
     let e = Engine::open(root).unwrap();
     assert_alice616_intact(&e, "torn-tmp boot");
     eprintln!("malformed-616 cases examined: N=1 torn-tmp-boots");
 }
 
 #[test]
-fn fresh_dir_without_roles_files_still_opens_616() {
+fn fresh_dir_without_roles_file_still_opens_616() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::open(dir.path()).unwrap();
     e.execute("CREATE TABLE t (a LONG)").unwrap();
@@ -180,5 +309,11 @@ fn fresh_dir_without_roles_files_still_opens_616() {
     e.execute("CREATE ROLE alice616 LOGIN PASSWORD 'Str0ng!Passw0rd'")
         .unwrap();
     assert!(e.role_can_login("alice616"));
+    // The published file carries two identical slots.
+    let text = std::fs::read_to_string(dir.path().join(".roles")).unwrap();
+    assert!(
+        second_slot_offset(&text).is_some(),
+        "#649: two-slot .roles shape"
+    );
     eprintln!("malformed-616 cases examined: N=1 fresh-open");
 }
