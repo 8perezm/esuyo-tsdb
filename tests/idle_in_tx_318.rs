@@ -948,6 +948,199 @@ async fn alter_role_timeout_long_and_multiword_values_refused() {
     handle.shutdown().await;
 }
 
+/// #551 + #545 (PG 18.7 oracle, probed on dev-03): `ALTER ROLE ... SET`
+/// of a start-only GUC (`port` postmaster; `max_index_keys`,
+/// `server_version`, ... internal) must refuse `55P02` in the SET /
+/// TO DEFAULT / RESET forms, never accept-and-ignore; a missing role
+/// refuses `42704` first; `RESET ALL` still succeeds. An unquoted
+/// `<number><unit>` timeout value (`= 5s`, `TO 5s`) and a doubled `=`
+/// refuse `42601` (trailing junk / syntax error), as in PostgreSQL,
+/// while quoted `'5s'` and bare numerics still apply. Syntax errors
+/// precede the `55P02` refusal, and a stored good timeout survives
+/// every refusal.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::await_holding_lock)]
+async fn alter_role_set_start_only_and_unquoted_timeout_refused() {
+    let _guard = serial_guard();
+    let (addr, handle) = start_server(0, 0).await;
+    let mut a = raw_connect(addr).await;
+
+    async fn show_on(addr: SocketAddr, name: &str) -> String {
+        let mut c = raw_connect(addr).await;
+        let msgs = raw_simple(&mut c, &format!("SHOW {name}")).await;
+        assert_eq!(error_code(&msgs), None, "SHOW {name}: {msgs:?}");
+        data_rows(&msgs)[0][0].clone()
+    }
+    async fn expect_err(a: &mut TcpStream, sql: &str, code: &str, needle: &str) {
+        let msgs = raw_simple(a, sql).await;
+        let fields =
+            error_fields(&msgs).unwrap_or_else(|| panic!("{code} expected for {sql:?}: {msgs:?}"));
+        assert_eq!(
+            fields.get(&b'C').map(String::as_str),
+            Some(code),
+            "{sql:?}: {fields:?}"
+        );
+        assert!(
+            fields.get(&b'M').is_some_and(|m| m.contains(needle)),
+            "{sql:?}: expected {needle:?} in {fields:?}"
+        );
+    }
+    async fn expect_ok(a: &mut TcpStream, sql: &str) {
+        let msgs = raw_simple(a, sql).await;
+        assert_eq!(error_code(&msgs), None, "{sql:?}: {msgs:?}");
+    }
+
+    // Seed a good stored timeout; every refusal below must keep it.
+    expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout = '5s'").await;
+    assert_eq!(show_on(addr, "statement_timeout").await, "5s", "seeded");
+
+    // #551: start-only names refuse 55P02 in every single-name form.
+    let restart = "parameter \"port\" cannot be changed without restarting the server";
+    for sql in [
+        "ALTER ROLE esuyo SET port = '9999'",
+        "ALTER ROLE esuyo SET port = 9999",
+        "ALTER ROLE esuyo SET port TO '9999'",
+        "ALTER ROLE esuyo SET port TO DEFAULT",
+        "ALTER ROLE esuyo SET port = DEFAULT",
+        "ALTER ROLE esuyo RESET port",
+        "ALTER ROLE esuyo SET \"port\" = '9999'",
+        "ALTER ROLE esuyo RESET \"port\"",
+    ] {
+        expect_err(&mut a, sql, "55P02", restart).await;
+    }
+    for name in [
+        "max_index_keys",
+        "server_version",
+        "server_version_num",
+        "server_encoding",
+        "integer_datetimes",
+        "in_hot_standby",
+        "is_superuser",
+    ] {
+        let msg = format!("parameter \"{name}\" cannot be changed");
+        for sql in [
+            format!("ALTER ROLE esuyo SET {name} = '9'"),
+            format!("ALTER ROLE esuyo SET {name} TO DEFAULT"),
+            format!("ALTER ROLE esuyo RESET {name}"),
+        ] {
+            expect_err(&mut a, &sql, "55P02", &msg).await;
+        }
+    }
+    // A missing role refuses 42704 before the 55P02 check (PG order).
+    expect_err(
+        &mut a,
+        "ALTER ROLE nosuchrole551 SET port = '9999'",
+        "42704",
+        "role \"nosuchrole551\" does not exist",
+    )
+    .await;
+    expect_err(
+        &mut a,
+        "ALTER ROLE nosuchrole551 RESET port",
+        "42704",
+        "role \"nosuchrole551\" does not exist",
+    )
+    .await;
+
+    // #545: unquoted number+unit and doubled `=` refuse 42601 for
+    // every stored timeout GUC.
+    for name in [
+        "statement_timeout",
+        "lock_timeout",
+        "deadlock_timeout",
+        "client_connection_check_interval",
+        "transaction_timeout",
+        "idle_in_transaction_session_timeout",
+        "idle_session_timeout",
+    ] {
+        expect_err(
+            &mut a,
+            &format!("ALTER ROLE esuyo SET {name} = 5s"),
+            "42601",
+            "trailing junk after numeric literal at or near \"5s\"",
+        )
+        .await;
+        expect_err(
+            &mut a,
+            &format!("ALTER ROLE esuyo SET {name} TO 5s"),
+            "42601",
+            "trailing junk after numeric literal at or near \"5s\"",
+        )
+        .await;
+        expect_err(
+            &mut a,
+            &format!("ALTER ROLE esuyo SET {name} = = '5s'"),
+            "42601",
+            "syntax error at or near \"=\"",
+        )
+        .await;
+    }
+
+    // Syntax errors precede the 55P02 refusal (PG parses first).
+    expect_err(
+        &mut a,
+        "ALTER ROLE esuyo SET port = 5s",
+        "42601",
+        "trailing junk after numeric literal at or near \"5s\"",
+    )
+    .await;
+    expect_err(
+        &mut a,
+        "ALTER ROLE esuyo SET port = = '9999'",
+        "42601",
+        "syntax error at or near \"=\"",
+    )
+    .await;
+    expect_err(
+        &mut a,
+        "ALTER ROLE esuyo SET port = '9999' extra",
+        "42601",
+        "syntax error at or near \"extra\"",
+    )
+    .await;
+    expect_err(
+        &mut a,
+        "ALTER ROLE esuyo RESET port extra",
+        "42601",
+        "syntax error at or near \"extra\"",
+    )
+    .await;
+    expect_err(
+        &mut a,
+        "ALTER ROLE esuyo SET statement_timeout '5s'",
+        "42601",
+        "5s",
+    )
+    .await;
+    expect_err(
+        &mut a,
+        "ALTER ROLE esuyo SET statement_timeout",
+        "42601",
+        "syntax error at end of input",
+    )
+    .await;
+
+    // Nothing refused above stored or seeded anything.
+    assert_eq!(
+        show_on(addr, "statement_timeout").await,
+        "5s",
+        "stored timeout must survive every refusal"
+    );
+
+    // Positive controls: quoted and bare-numeric values still apply,
+    // TO DEFAULT / RESET clear, and RESET ALL still succeeds.
+    expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout = 5").await;
+    expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout = .5").await;
+    expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout TO '5s'").await;
+    assert_eq!(show_on(addr, "statement_timeout").await, "5s");
+    expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout TO DEFAULT").await;
+    assert_eq!(show_on(addr, "statement_timeout").await, "0");
+    expect_ok(&mut a, "ALTER ROLE esuyo SET statement_timeout = '5s'").await;
+    expect_ok(&mut a, "ALTER ROLE esuyo RESET ALL").await;
+    assert_eq!(show_on(addr, "statement_timeout").await, "0", "RESET ALL");
+    handle.shutdown().await;
+}
+
 /// Round 2 (F1): `statement_timeout` (and the other honoured integer-ms
 /// timeout GUCs) must never be accepted and then ignored. Bad values
 /// are rejected at SET with 22023 (previous value kept, PG 16.16/18.7
