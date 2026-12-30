@@ -2108,7 +2108,16 @@ pub(crate) fn apply_extra(
             if arg(args, 0).is_null() {
                 Value::Null
             } else {
-                Value::Date(start_of_day_ns(ts_arg(arg(args, 0))?))
+                // date(timestamptz) is the session-zone calendar
+                // day; date(timestamp/date/text) keeps the written
+                // day (#638 class).
+                let ns = ts_arg(arg(args, 0))?;
+                let day_ns = if matches!(arg_tys.first(), Some(SqlType::TimestampTz)) {
+                    start_of_day_ns(super::tz::current_zone().utc_to_wall(ns))
+                } else {
+                    start_of_day_ns(ns)
+                };
+                Value::Date(day_ns)
             }
         }
         "time_bucket" => {
@@ -2144,6 +2153,15 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
+                // The planner resolved the overload and wrapped both
+                // temporal arguments to it (#650–#652): in timestamptz
+                // mode they are already instants (typed timestamp/date
+                // went through the session-zone cast), in plain mode
+                // they already are wall readings. Just bin them.
+                debug_assert!(arg_tys
+                    .get(1..3)
+                    .map(|pair| pair[0] == pair[1] || pair.contains(&SqlType::Null))
+                    .unwrap_or(true));
                 let ts = ts_arg(arg(args, 1))? as i128;
                 let origin = ts_arg(arg(args, 2))? as i128;
                 checked_timestamp(origin + (ts - origin).div_euclid(stride) * stride, name)?

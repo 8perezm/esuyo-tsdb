@@ -1739,27 +1739,32 @@ fn text_param_inference() {
     assert_eq!(infer_text_value("AAPL"), Value::Text("AAPL".into()));
     assert_eq!(infer_text_value("42"), Value::Long(42));
     assert_eq!(infer_text_value("true"), Value::Bool(true));
-    assert!(matches!(
+    // #650 (round 4): OID 0 time text is NOT pre-typed. PostgreSQL
+    // keeps it `unknown` and resolves the type from context at plan
+    // time; the old Timestamp/TimestampTz inference here fed the
+    // wrong overload in `age`/`date_bin`. Typed OIDs below still work.
+    assert_eq!(
         infer_text_value("2026-12-11 10:00:00"),
-        Value::Timestamp(_)
-    ));
-    // Defect #8: text carrying an explicit offset/`Z` (what
-    // drivers send for aware datetimes) infers timestamptz so
-    // the value keeps its type end-to-end.
-    assert!(matches!(
-        infer_text_value("2024-01-15 12:00:00+05:30"),
-        Value::TimestampTz(_)
-    ));
-    assert!(matches!(
-        infer_text_value("2024-01-15T12:00:00Z"),
-        Value::TimestampTz(_)
-    ));
+        Value::Text("2026-12-11 10:00:00".into())
+    );
     assert_eq!(
         infer_text_value("2024-01-15 12:00:00+05:30"),
-        Value::TimestampTz(
-            crate::sql::value::parse_timestamp_ns("2024-01-15 12:00:00+05:30")
-                .expect("aware text parses")
-        )
+        Value::Text("2024-01-15 12:00:00+05:30".into())
+    );
+    assert_eq!(
+        infer_text_value("2024-01-15T12:00:00Z"),
+        Value::Text("2024-01-15T12:00:00Z".into())
+    );
+    // Typed text params: OID 1114 (timestamp) ignores the offset
+    // per PostgreSQL; OID 1184 (timestamptz) applies it.
+    let wall = crate::sql::value::parse_timestamp_ns("2024-01-15 12:00:00").expect("wall");
+    assert_eq!(
+        decode_text(Some(1114), "2024-01-15 12:00:00+05:30").ok(),
+        Some(Value::Timestamp(wall))
+    );
+    assert_eq!(
+        decode_text(Some(1184), "2024-01-15 12:00:00+05:30").ok(),
+        Some(Value::TimestampTz(wall - (5 * 3600 + 1800) * 1_000_000_000))
     );
     assert_eq!(decode_text(Some(23), "7").ok(), Some(Value::Long(7)));
     assert!(decode_text(Some(23), "nope").is_err());
