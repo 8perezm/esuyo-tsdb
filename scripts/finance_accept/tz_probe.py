@@ -8,8 +8,9 @@ import psycopg
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_acceptance as R  # noqa: E402
 
-s = R.Server("/home/agent/bench/fa/bin/esuyo-server",
-             "/home/agent/bench/fa/data/small", 19810)
+_bench = Path.home() / "bench" / "fa"
+s = R.Server(str(_bench / "bin" / "esuyo-server"),
+             str(_bench / "data" / "small"), 19810)
 s.start()
 QUERIES = [
     "SELECT TIMESTAMP '2026-03-06 09:30:00' AT TIME ZONE 'America/New_York'",

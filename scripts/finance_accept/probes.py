@@ -57,8 +57,9 @@ QUERIES = [
 
 
 def main():
-    s = R.Server("/home/agent/bench/fa/bin/esuyo-server",
-                 "/home/agent/bench/fa/data/small", 19810)
+    _bench = Path.home() / "bench" / "fa"
+    s = R.Server(str(_bench / "bin" / "esuyo-server"),
+                 str(_bench / "data" / "small"), 19810)
     s.start()
     try:
         c = psycopg.connect(s.dsn, autocommit=True)

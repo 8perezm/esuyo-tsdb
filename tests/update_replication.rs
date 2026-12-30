@@ -129,7 +129,7 @@ async fn follower_matches_after_update_restart_and_catchup() {
     let after = lstate.applied_seq();
     wait_seq(&fstate, after, "follower (update)");
     assert_eq!(snapshot(&leader), snapshot(&follower));
-    // Durability ordering (slowcpu1, dev-03 failure): the follower
+    // Durability ordering (failure seen on a slow host): the follower
     // interned 'Z9' while applying, and the patch files reference its
     // code. The dictionary line must already be in the `sym` FILE
     // before the apply publishes — checked here while the follower
