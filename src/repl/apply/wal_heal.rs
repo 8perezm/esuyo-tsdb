@@ -570,6 +570,15 @@ impl crate::Engine {
             return Ok(0);
         }
         let mut applied = state.applied_seq();
+        // #613 follow-up: the persisted high-water mark before any
+        // floor clamp/rewind below. Restored at the end of replay
+        // (see the `set_applied` block) so the in-memory rewind
+        // cannot move the watermark backwards past evidence a
+        // previous boot persisted — e.g. a snapshot follower whose
+        // retained WAL ends at the snapshot base while the
+        // persisted applied already covers an applied tail record
+        // the local WAL no longer holds (`snapshot_two_phase`).
+        let boot_applied = applied;
         // A seal/vacuum/close record whose background publish had
         // not landed when the data watermark checkpointed past it
         // must replay even though `applied_seq` already covers it:
@@ -636,6 +645,10 @@ impl crate::Engine {
         // (table, CREATE epoch) during this replay, so a persistent
         // gap fails loudly instead of looping.
         let mut healed_generations: std::collections::HashSet<(String, u64)> = Default::default();
+        // Set only by the startup-heal rewind below, which
+        // intentionally replays a damaged generation from its
+        // CREATE: the high-water restore must not override it.
+        let mut heal_rewound = false;
         'restart: loop {
             let mut restart = false;
             'replay: loop {
@@ -715,6 +728,7 @@ impl crate::Engine {
                                 self.clear_tx_registry();
                                 self.load_replay_scope()?;
                                 applied = rewind_to;
+                                heal_rewound = true;
                                 restart = true;
                                 break 'replay;
                             }
@@ -772,8 +786,20 @@ impl crate::Engine {
         if state.is_write_allowed() {
             self.abort_open_txs()?;
         }
-        if applied > state.applied_seq() {
-            state.set_applied(applied)?;
+        // #613 follow-up: never end replay below the persisted
+        // boot high-water mark (the #613 rewind above is in-memory
+        // scratch for the apply guards, not a watermark rollback):
+        // when the retained WAL ends below `boot_applied` (snapshot
+        // base shape), the loop's last record is not the high-water
+        // mark — the persisted value is. The startup-heal path is
+        // the one intentional exception.
+        let target = if heal_rewound {
+            applied
+        } else {
+            applied.max(boot_applied)
+        };
+        if target > state.applied_seq() {
+            state.set_applied(target)?;
         }
         // End of replay: certification resumes for the bytes replay
         // itself wrote/verified (rule 6), still subject to the

@@ -1997,3 +1997,127 @@ fn boot_replays_appends_between_synced_and_applied_613() {
     }
     eprintln!("boot_replays_appends_between_synced_and_applied_613 cases examined: N={cases}");
 }
+
+/// #613 follow-up (mg103 merge check): boot replay of the
+/// `(synced, applied]` window must not resurrect rows deleted by a
+/// NEWER tombstone pointer already on disk. Re-applying the older
+/// `DeleteCommit` in the window flips `.deleted` back to its own
+/// bitmap, un-deleting the intervening rows (`px=10 resurrected`
+/// in `review_delete_manual`). A superseded delete commit whose
+/// on-disk pointer already names a newer txid must land as a no-op.
+#[test]
+fn boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613() {
+    use crate::QueryResult;
+
+    fn open613d(root: &std::path::Path) -> (Arc<Engine>, Arc<ReplState>) {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "powerloss-613d".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        (engine, state)
+    }
+    fn px613d(engine: &Engine) -> Vec<f64> {
+        match engine.execute("SELECT px FROM t ORDER BY ts").expect("select") {
+            QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .iter()
+                .map(|r| r[0].as_deref().expect("px present").parse::<f64>().expect("px text"))
+                .collect(),
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let part = root.join("2026.12.11").join("t");
+    {
+        let (engine, state) = open613d(&root);
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00', 10.0), \
+                 ('2026-12-11 10:00:01', 20.0), \
+                 ('2026-12-11 10:00:02', 30.0), \
+                 ('2026-12-11 10:00:03', 40.0)",
+            )
+            .expect("insert");
+        engine.checkpoint_applied().expect("checkpoint inserts");
+        let synced1 = state.persisted_synced_seq();
+        // Baseline tombstone (row 2) inside the (synced, applied]
+        // window after the lazy persist below.
+        engine
+            .execute("DELETE FROM t WHERE px = 30.0")
+            .expect("baseline delete");
+        state.persist_state().expect("lazy persist");
+        assert!(
+            state.persisted_applied_seq() > synced1 && state.persisted_synced_seq() == synced1,
+            "delete record must sit in (synced, applied]: applied {} synced {}",
+            state.persisted_applied_seq(),
+            state.persisted_synced_seq()
+        );
+        assert_eq!(px613d(&engine), vec![10.0, 20.0, 40.0], "baseline delete live");
+        // Intervening tombstone lands on disk only (rows 0 and 2),
+        // preserving every other pointer field — the shape the
+        // manual-DELETE review test builds.
+        let pointer_path = part.join(".deleted");
+        let text = std::fs::read_to_string(&pointer_path).expect("read .deleted");
+        let f: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(f.len(), 11, "pointer line fields: {text:?}");
+        let old_txid: u64 = f[1].parse().expect("txid");
+        let new_txid = old_txid + 777_000;
+        let bitmap = [0b0000_0101u8];
+        assert_eq!(
+            f[9].parse::<u64>().expect("bitmap_len"),
+            bitmap.len() as u64,
+            "test bitmap length must match the live pointer's"
+        );
+        std::fs::write(part.join(format!(".del-{new_txid}.bm")), bitmap)
+            .expect("write intervening bitmap");
+        let line = format!(
+            "v1 {} {} {} {} {} {} {} {} {} {:08x}\n",
+            new_txid,
+            f[2],
+            f[3],
+            f[4],
+            f[5],
+            f[6],
+            f[7],
+            2,
+            bitmap.len(),
+            crate::ops::crc32c(&bitmap)
+        );
+        let tmp = part.join(".deleted.tmp");
+        std::fs::write(&tmp, line).expect("write .deleted.tmp");
+        std::fs::rename(&tmp, &pointer_path).expect("flip .deleted");
+    }
+    // Reboot: the window replay re-applies the baseline delete;
+    // it must not flip the pointer back over the intervening
+    // tombstone.
+    let (engine, _state) = open613d(&root);
+    assert_eq!(
+        px613d(&engine),
+        vec![20.0, 40.0],
+        "px=10 resurrected by window delete re-apply"
+    );
+    eprintln!("boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613: N=1");
+}
