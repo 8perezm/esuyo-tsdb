@@ -533,6 +533,28 @@ fn weighted_typed_ok(def: &AggregateDef) -> bool {
     true
 }
 
+/// Dispatch count/first/last to the plain kernel when the
+/// aggregate carries no FILTER flag operand, and to its FILTERed
+/// twin otherwise. The unfiltered call instantiates exactly
+/// main's `kern_count_first_last` — no flag predicate enters its
+/// hot loop (#626).
+macro_rules! kern_fl {
+    (
+        $is_null:expr, $extra:expr, $func:expr, $flag_ok:expr, $accs:expr, $di:expr,
+        $stride:expr, $gids:expr, $mask:expr, $len:expr, $fl_ts:expr
+    ) => {
+        if $extra.is_none() {
+            kern_count_first_last(
+                $func, $is_null, $accs, $di, $stride, $gids, $mask, $len, $fl_ts,
+            )
+        } else {
+            kern_count_first_last_filtered(
+                $func, $is_null, $flag_ok, $accs, $di, $stride, $gids, $mask, $len, $fl_ts,
+            )
+        }
+    };
+}
+
 pub(super) fn apply_kernel(
     def: &AggregateDef,
     arg: Option<&ArgCol<'_>>,
@@ -579,108 +601,148 @@ pub(super) fn apply_kernel(
             )),
         },
         AggFunc::Count if def.star => kern_count_star(accs, di, stride, gids, mask, len),
-        AggFunc::Count | AggFunc::First | AggFunc::Last => match arg {
-            Some(ArgCol::I(c)) => kern_count_first_last(
-                def.func,
-                |i| c.get(i).is_none(),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::F(c)) => kern_count_first_last(
-                def.func,
-                |i| c.get(i).is_none(),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::B(c)) => kern_count_first_last(
-                def.func,
-                |i| c.get(i).is_none(),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::Sym(s)) => kern_count_first_last(
-                def.func,
-                |i| s.get(i).is_none_or(|&x| x == SYMBOL_NULL),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::Text(s)) => kern_count_first_last(
-                def.func,
-                |i| s.get(i).is_none_or(|o| o.is_none()),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::Num8(s, _)) => kern_count_first_last(
-                def.func,
-                |i| s.get(i).is_none_or(|&x| x == NUMERIC8_NULL),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::Num16(s, _)) => kern_count_first_last(
-                def.func,
-                |i| s.get(i).is_none_or(|&x| x == NUMERIC16_NULL),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::NumDec(s)) => kern_count_first_last(
-                def.func,
-                |i| s.get(i).is_none_or(|o| o.is_none()),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            Some(ArgCol::Any(v)) => kern_count_first_last(
-                def.func,
-                |i| v.get_scalar(i, dict).is_null(),
-                accs,
-                di,
-                stride,
-                gids,
-                mask,
-                len,
-                fl_ts,
-            ),
-            None => Err(internal_err("aggregate argument missing")),
-        },
+        AggFunc::Count | AggFunc::First | AggFunc::Last => {
+            // FILTER flag operand (first/last carry `FILTER (WHERE
+            // p)` as a trailing boolean): a row whose flag is not
+            // TRUE never competes, unlike a genuine NULL value
+            // (#293/#598). No flag operand means every row competes.
+            // A constant-NULL flag arrives as `ArgCol::I` (arg_col
+            // tries i64_col before bool_col, and i64_col claims
+            // `Vector::Const(Value::Null)`); like every other
+            // non-boolean flag shape it never reads TRUE (#621).
+            let flag_ok = |i: usize| -> bool {
+                match extra {
+                    None => true,
+                    Some(ArgCol::B(c)) => matches!(c.get(i), Some(true)),
+                    Some(ArgCol::Any(v)) => matches!(v.get_value(i, dict), Value::Bool(true)),
+                    Some(_) => false,
+                }
+            };
+            match arg {
+                Some(ArgCol::I(c)) => kern_fl!(
+                    |i| c.get(i).is_none(),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                Some(ArgCol::F(c)) => kern_fl!(
+                    |i| c.get(i).is_none(),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                Some(ArgCol::B(c)) => kern_fl!(
+                    |i| c.get(i).is_none(),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                Some(ArgCol::Sym(s)) => kern_fl!(
+                    |i| s.get(i).is_none_or(|&x| x == SYMBOL_NULL),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                Some(ArgCol::Text(s)) => kern_fl!(
+                    |i| s.get(i).is_none_or(|o| o.is_none()),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                Some(ArgCol::Num8(s, _)) => {
+                    kern_fl!(
+                        |i| s.get(i).is_none_or(|&x| x == NUMERIC8_NULL),
+                        extra,
+                        def.func,
+                        flag_ok,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                        fl_ts
+                    )
+                }
+                Some(ArgCol::Num16(s, _)) => {
+                    kern_fl!(
+                        |i| s.get(i).is_none_or(|&x| x == NUMERIC16_NULL),
+                        extra,
+                        def.func,
+                        flag_ok,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                        fl_ts
+                    )
+                }
+                Some(ArgCol::NumDec(s)) => kern_fl!(
+                    |i| s.get(i).is_none_or(|o| o.is_none()),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                Some(ArgCol::Any(v)) => kern_fl!(
+                    |i| v.get_scalar(i, dict).is_null(),
+                    extra,
+                    def.func,
+                    flag_ok,
+                    accs,
+                    di,
+                    stride,
+                    gids,
+                    mask,
+                    len,
+                    fl_ts
+                ),
+                None => Err(internal_err("aggregate argument missing")),
+            }
+        }
         AggFunc::Sum | AggFunc::Avg => {
             let is_avg = def.func == AggFunc::Avg;
             if matches!(accs.get(di), Some(Acc::SumNum(..) | Acc::AvgNum(..))) {
@@ -1102,16 +1164,10 @@ pub(super) fn agg_mode(plan: &SelectPlan) -> AggMode {
     if plan.aggregates.iter().any(|d| d.distinct) {
         return AggMode::Generic;
     }
-    // first()/last() with a FILTER flag operand must run on the
-    // generic kernel, which honours the flag (the typed
-    // first/last kernel has no flag input).
-    if plan
-        .aggregates
-        .iter()
-        .any(|d| matches!(d.func, AggFunc::First | AggFunc::Last) && !d.extra_args.is_empty())
-    {
-        return AggMode::Generic;
-    }
+    // first()/last() with a FILTER flag operand stay on the typed
+    // path: `apply_kernel` folds the flag into the first/last
+    // kernel's row test, so a rejected row never competes (issue
+    // #598) while unfiltered first/last keep the typed speed.
     // Median/array_agg/string_agg and ordered-set percentiles collect
     // values per group in the generic path. Weighted aggregates use the
     // typed columnar kernels when both operands are eligible plain

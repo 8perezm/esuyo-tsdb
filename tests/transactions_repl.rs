@@ -535,13 +535,13 @@ async fn manual_replica_applies_disk_tx_dml_atomically() {
     leader_node.shutdown();
 }
 
-/// slowcpu1 regression: a disk TxDmlCommit whose ONLY effect is an
+/// slow-host regression: a disk TxDmlCommit whose ONLY effect is an
 /// UPDATE to a symbol the follower has never interned. Planning the
 /// apply interns the new symbol (buffered in the dictionary writer);
 /// the patch files reference its code, so the dictionary line must be
 /// flushed to the `sym` file before the patch/pointer writes publish.
 /// Checked while the follower engine is still alive: without the
-/// flush the file lacks the entry deterministically (the dev-03
+/// flush the file lacks the entry deterministically (the slow-host
 /// "restart lost the update" NULL-symbol failure), regardless of
 /// shutdown/drop timing. The tx deliberately contains no INSERT:
 /// `apply_append` would flush the dictionary incidentally and mask

@@ -19,7 +19,7 @@ import time
 
 import psycopg
 
-BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", r"C:\Users\miguel\.cargo\target")) / "release"  # Phase 7b: ESUYO_TARGET overrides cargo target dir (default legacy shared target)
+BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", str(pathlib.Path.home() / ".cargo" / "target"))) / "release"  # ESUYO_TARGET overrides the cargo target dir (default: ~/.cargo/target)
 EXE = str(BIN_DIR / "esuyo-server.exe")
 GW_EXE = str(BIN_DIR / "esuyo-gateway.exe")
 

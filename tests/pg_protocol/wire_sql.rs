@@ -682,7 +682,7 @@ async fn fuzz_garbage_connections_do_not_panic_server() {
     }
 
     // The server is still alive and serving afterwards. The
-    // alive-check is a condition wait with a deadline (slowcpu1):
+    // alive-check is a condition wait with a deadline (slow host):
     // under load the accept backlog / connection tasks may still be
     // draining the 200 slammed connections when the first reconnect
     // lands, so a single-shot connect/query can fail transiently on

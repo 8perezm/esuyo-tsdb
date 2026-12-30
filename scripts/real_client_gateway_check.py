@@ -12,6 +12,8 @@ killed by PID in the finally guard. Client tool paths are verified
 first; the run aborts if any is missing.
 
 Usage:  python scripts/real_client_gateway_check.py [--raft]
+        (set ESUYO_CLIENTS_DIR to the clients directory holding venv/, jdk/
+        and jar/; ESUYO_TARGET overrides the cargo target dir)
 
 --raft runs the identical client checks against a 3-node Raft
 cluster (automatic election, no --role/--follow) behind the gateway.
@@ -26,14 +28,14 @@ import time
 import psycopg
 
 CLIENTS = pathlib.Path(
-    r"C:\Users\miguel\AppData\Local\Temp\claude\s\531631825656\scratchpad\clients"
+    os.environ.get("ESUYO_CLIENTS_DIR", str(pathlib.Path.home() / ".esuyo-clients"))
 )
 VENV_PY = CLIENTS / "venv" / "Scripts" / "python.exe"
 JAVA_BIN = CLIENTS / "jdk" / "jdk-21.0.13.1+2" / "bin" / "java.exe"
 JAVAC_BIN = CLIENTS / "jdk" / "jdk-21.0.13.1+2" / "bin" / "javac.exe"
 JAR = CLIENTS / "jar" / "postgresql-42.7.4.jar"
 
-BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", r"C:\Users\miguel\.cargo\target")) / "release"  # Phase 7b: ESUYO_TARGET overrides cargo target dir (default legacy shared target)
+BIN_DIR = pathlib.Path(os.environ.get("ESUYO_TARGET", str(pathlib.Path.home() / ".cargo" / "target"))) / "release"  # ESUYO_TARGET overrides the cargo target dir (default: ~/.cargo/target)
 EXE = str(BIN_DIR / "esuyo-server.exe")
 GW_EXE = str(BIN_DIR / "esuyo-gateway.exe")
 

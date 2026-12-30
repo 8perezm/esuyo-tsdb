@@ -47,6 +47,10 @@ impl crate::Engine {
             return Ok(());
         };
         self.refresh_sync_roots(&state);
+        // #613 certification barrier (sampled again at the sync
+        // walk below on the disk path; the pre-walk sample here
+        // covers the no-root/mem path, where nothing is synced).
+        let mut mark_barrier = state.applied_seq_now();
         if let Some(root) = self.root() {
             // #392 S5 + #397 Step 1b §5.1 step 3: fsync the tier trees
             // BEFORE any manifest rename certifies tier-resident
@@ -69,6 +73,22 @@ impl crate::Engine {
             let cand_lsn = state
                 .durable_applied_seq()
                 .min(state.pending_seal_cap().unwrap_or(u64::MAX));
+            // #613 barrier: certification below may advance the
+            // synced watermark at most to the applied seq sampled
+            // HERE, before the scoped sync walks the tree. Records
+            // applied after this sample (concurrent writers while
+            // an unlocked caller — e.g. a tier MOVE — runs this
+            // checkpoint: the scoped pass drops the repl guard
+            // before its fsync loops) can land after their file's
+            // fsync in the loop yet before `mark_synced`, which
+            // would certify column bytes that were never synced.
+            // Records at/below the barrier had their writes flushed
+            // before `applied_seq` advanced to it, hence before
+            // the walk below stamps them dirty and syncs them.
+            // Under-lock callers see barrier == applied and this
+            // is byte-identical to the old uncapped `mark_synced`.
+            let barrier = state.applied_seq_now();
+            mark_barrier = barrier;
             // F3: refresh each DIRTY partition's checksum sidecar
             // BEFORE the sync + watermark below certify these bytes
             // as the checkpointed state that recovery verifies
@@ -182,7 +202,12 @@ impl crate::Engine {
         // open. After a restart the stamp map is empty, so the
         // first checkpoint certifies — and thereby fully verifies —
         // every partition.
-        state.mark_synced()
+        // #613: certify at most to this round's barrier (sampled
+        // before the sync walk), never to whatever applied
+        // reached while the syncs ran — see the barrier comment
+        // at the sample. `mark_synced_to` keeps the loaded-floor
+        // tolerance (`synced` never moves backwards).
+        state.mark_synced_to(mark_barrier)
     }
 
     /// Scoped body of [`Self::checkpoint_applied`] (unix): stat-diff

@@ -570,6 +570,15 @@ impl crate::Engine {
             return Ok(0);
         }
         let mut applied = state.applied_seq();
+        // #613 follow-up: the persisted high-water mark before any
+        // floor clamp/rewind below. Restored at the end of replay
+        // (see the `set_applied` block) so the in-memory rewind
+        // cannot move the watermark backwards past evidence a
+        // previous boot persisted — e.g. a snapshot follower whose
+        // retained WAL ends at the snapshot base while the
+        // persisted applied already covers an applied tail record
+        // the local WAL no longer holds (`snapshot_two_phase`).
+        let boot_applied = applied;
         // A seal/vacuum/close record whose background publish had
         // not landed when the data watermark checkpointed past it
         // must replay even though `applied_seq` already covers it:
@@ -592,6 +601,25 @@ impl crate::Engine {
         if applied_floor < applied {
             applied = applied_floor;
         }
+        // #613: `load_replay_scope` clamps the applied replay
+        // floor to the synced data floor (see there), so the
+        // clamp above already starts this loop at the data floor
+        // whenever persisted applied ran ahead of it. Rewind the
+        // IN-MEMORY applied watermark to the loop start as well
+        // (Raft `applied_state` precedent): window records must
+        // not read as already-applied inside the apply guards
+        // (`replay` shape-discard relaxation, stale/ghost skips),
+        // or a torn pre-ALTER/COPY landing discards silently
+        // instead of landing positionally. Fresh-window applies
+        // advance it record by record; the end-of-replay
+        // `set_applied` below restores the high-water mark.
+        // The persisted file is untouched (rewind is in-memory
+        // only and recomputes identically next boot).
+        let data_floor = state.replay_floor();
+        if data_floor < applied {
+            applied = data_floor;
+        }
+        state.rewind_applied_in_memory(applied);
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
         // covers a lazily-persisted applied_seq (see
@@ -617,6 +645,10 @@ impl crate::Engine {
         // (table, CREATE epoch) during this replay, so a persistent
         // gap fails loudly instead of looping.
         let mut healed_generations: std::collections::HashSet<(String, u64)> = Default::default();
+        // Set only by the startup-heal rewind below, which
+        // intentionally replays a damaged generation from its
+        // CREATE: the high-water restore must not override it.
+        let mut heal_rewound = false;
         'restart: loop {
             let mut restart = false;
             'replay: loop {
@@ -696,6 +728,7 @@ impl crate::Engine {
                                 self.clear_tx_registry();
                                 self.load_replay_scope()?;
                                 applied = rewind_to;
+                                heal_rewound = true;
                                 restart = true;
                                 break 'replay;
                             }
@@ -753,8 +786,20 @@ impl crate::Engine {
         if state.is_write_allowed() {
             self.abort_open_txs()?;
         }
-        if applied > state.applied_seq() {
-            state.set_applied(applied)?;
+        // #613 follow-up: never end replay below the persisted
+        // boot high-water mark (the #613 rewind above is in-memory
+        // scratch for the apply guards, not a watermark rollback):
+        // when the retained WAL ends below `boot_applied` (snapshot
+        // base shape), the loop's last record is not the high-water
+        // mark — the persisted value is. The startup-heal path is
+        // the one intentional exception.
+        let target = if heal_rewound {
+            applied
+        } else {
+            applied.max(boot_applied)
+        };
+        if target > state.applied_seq() {
+            state.set_applied(target)?;
         }
         // End of replay: certification resumes for the bytes replay
         // itself wrote/verified (rule 6), still subject to the

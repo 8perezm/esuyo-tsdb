@@ -1199,24 +1199,27 @@ fn pending_blob_names(
     pending_cols.iter().map(|c| format!("{c}~var")).collect()
 }
 
-/// `verify_partition_checksums` with pending var-merge publishes
-/// (#543) exempted: a checkpoint sidecar describing the pre-publish
-/// blob legitimately mismatches the new blob of a publish that
-/// crashed mid-pair. Exemption is per-column — every mismatching
-/// file must be a pending column's blob, the sidecar itself must
-/// parse, and any strict-manifest issue is still re-verified
-/// per-column by the guarded boot-cut prefix check in the caller
-/// (a mismatch on any other file refuses there).
+/// Recovery checksum gate (`verify_partition_checksums_recovery`,
+/// #536 — stale-short/recorded-missing tolerated for boot recovery
+/// to complete, malformed sidecar / strict-manifest / CRC mismatch
+/// refused) with pending var-merge publishes (#543) additionally
+/// exempted: a checkpoint sidecar describing the pre-publish blob
+/// legitimately mismatches the new blob of a publish that crashed
+/// mid-pair. Exemption is per-column — every mismatching file must
+/// be a pending column's blob, the sidecar itself must parse, and
+/// any strict-manifest issue is still re-verified per-column by
+/// the guarded boot-cut prefix check in the caller (a mismatch on
+/// any other file refuses there).
 fn verify_partition_checksums_pending_aware(
     storage: &Path,
     schema: &[ColumnDef],
     pending_cols: &std::collections::HashSet<String>,
 ) -> Result<()> {
     if pending_cols.is_empty() {
-        return verify_partition_checksums(storage, schema);
+        return verify_partition_checksums_recovery(storage, schema);
     }
     let report = verify_partition_checksums_report(storage, schema)?;
-    let Some(corruption) = report.corruption() else {
+    let Some(corruption) = report.recovery_corruption() else {
         return Ok(());
     };
     if matches!(report.sidecar, ChecksumsSidecarState::Corrupt(_)) {
@@ -1528,6 +1531,12 @@ fn recover_partition_dir_inner(
     // checkpointed state (bit rot), refused loudly with the live
     // files still untouched. No sidecar (pre-F3 directory) reads
     // as unverified and recovery proceeds exactly as before.
+    // #536: the recovery gate form tolerates the stale-short /
+    // recorded-missing shape (an engine cut that crashed before
+    // its trusted sidecar rewrite — row-count reconciliation +
+    // completion below finishes it; live open/scan and every other
+    // strict consumer refuse the shape). #543: pending-aware form
+    // additionally exempts exactly a pending publish's blob.
     verify_partition_checksums_pending_aware(&storage, schema, &pending_cols)?;
     // #388: remember whether a sidecar exists before recovery
     // truncates anything, so a recovery cut can rewrite it
@@ -1644,7 +1653,7 @@ fn recover_partition_dir_inner(
     }
     // #388: recovery itself just truncated/quarantined bytes
     // whose checkpointed prefix it verified above
-    // (`verify_partition_checksums` gate). Rewrite an existing
+    // (`verify_partition_checksums_recovery` gate). Rewrite an existing
     // sidecar from the surviving bytes now, under that trusted
     // provenance, so the next checkpoint verifies against the
     // post-recovery lengths instead of refusing the shrinkage
@@ -1654,8 +1663,8 @@ fn recover_partition_dir_inner(
     // engine cut that landed but crashed before its own sidecar
     // rewrite (heal phase C: files already shorter than the
     // recorded sidecar, nothing left for recovery to cut): the
-    // stale-short shape is exactly the F3 "skipped until the
-    // next checkpoint rewrites it" state, and completing it
+    // stale-short shape is exactly the #536 recovery-only
+    // exception state, and completing it
     // here — after the gate above, with all column lengths
     // reconciled — is idempotent with the heal completion,
     // instead of the replay-end checkpoint refusing to open.

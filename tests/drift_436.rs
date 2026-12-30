@@ -549,7 +549,7 @@ fn asof_tail_big_postwhere_examined_bounded() {
 
 #[test]
 fn asof_unsealed_postwhere_late_decline_exact_fallback() {
-    // Round 3 (`unsealed_post`, reviewer NO-GO +4.151% on dev-03):
+    // Round 3 (`unsealed_post`, reviewer NO-GO +4.151% on a bench host):
     // NOTHING is sealed, so appends auto-seal the early quotes
     // partitions (parted body + 2000-row tail each) while the final
     // partition stays unsealed and over the direct path's
@@ -565,7 +565,7 @@ fn asof_unsealed_postwhere_late_decline_exact_fallback() {
     // Path assertion: the materialised fallback ran over the whole
     // left side (`materialised_join_rows == left rows`); the direct
     // path leaves that counter at zero. (Timing proof is the
-    // dev-03 ABBA block in the round-3 report; this test pins the
+    // bench-host ABBA block in the round-3 report; this test pins the
     // exact-answers + fallback-selection contract.)
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = Engine::open(dir.path()).expect("open disk engine");
