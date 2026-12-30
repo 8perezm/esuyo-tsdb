@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-use super::value::{days_from_civil, parse_timestamp_ns, split_ns_pub, Value, NS_PER_DAY};
+use super::value::{days_from_civil, split_ns_pub, Value, NS_PER_DAY};
 mod cursor;
 mod extracts;
 mod interval;
