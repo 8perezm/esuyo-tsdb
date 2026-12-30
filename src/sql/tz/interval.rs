@@ -744,56 +744,68 @@ pub fn date_trunc_interval(unit: &str, iv: PgInterval) -> Result<PgInterval> {
 }
 
 /// PostgreSQL `age(a, b)`: the symbolic difference `a - b` as an
-/// interval, computed field-wise (in UTC/calendar terms) with
-/// borrowing from the next larger field. When `a < b` the result is
-/// the negation of `age(b, a)`.
-pub fn age_interval(a_ns: i64, b_ns: i64) -> PgInterval {
-    let (negate, hi, lo) = if a_ns < b_ns {
-        (true, b_ns, a_ns)
-    } else {
-        (false, a_ns, b_ns)
-    };
-    let (mut hy, hmo, hd, hh, hm, hs, hsub) = crate::sql::value::split_ns_pub(hi);
-    let (ly, lmo_u, ld_u, lh, lm, ls, lsub) = crate::sql::value::split_ns_pub(lo);
-    let lmo = i64::from(lmo_u);
-    let ld = i64::from(ld_u);
-    let (mut ah, mut am, mut asec, mut asub) = (hh, hm, hs, hsub);
-    let (mut ady, mut amo) = (i64::from(hd), i64::from(hmo));
-    if asub < lsub {
-        asub += 1_000_000_000;
-        am -= 1;
+/// interval, field-wise over the wall readings `a_ns`/`b_ns` with
+/// borrowing from the next larger field, exactly as PG's
+/// `timestamp_age`/`timestamptz_age`: form the field differences,
+/// negate every field when `a` is the earlier *instant*
+/// (`a_before_b`; for timestamptz inputs PG compares instants, not
+/// wall readings — the two orders differ inside a fall-back fold,
+/// where the first-occurrence wall reading precedes the source's
+/// wall reading but its instant does not), propagate negative
+/// fields upward (the day borrow takes the length of `a`'s month
+/// when `a_before_b`, else `b`'s month), then restore the sign.
+pub fn age_interval(a_ns: i64, b_ns: i64, a_before_b: bool) -> PgInterval {
+    let (ay, amo_u, ad, ah, am, asec, asub) = crate::sql::value::split_ns_pub(a_ns);
+    let (by, bmo_u, bd, bh, bm, bsec, bsub) = crate::sql::value::split_ns_pub(b_ns);
+    let sgn: i64 = if a_before_b { -1 } else { 1 };
+    let mut usec = sgn * (asub - bsub);
+    let mut sec = sgn * (asec - bsec);
+    let mut min = sgn * (am - bm);
+    let mut hour = sgn * (ah - bh);
+    let mut mday = sgn * (i64::from(ad) - i64::from(bd));
+    let mut mon = sgn * (i64::from(amo_u) - i64::from(bmo_u));
+    let mut year = sgn * (ay - by);
+    while usec < 0 {
+        usec += 1_000_000_000;
+        sec -= 1;
     }
-    if asec < ls {
-        asec += 60;
-        am -= 1;
+    while sec < 0 {
+        sec += 60;
+        min -= 1;
     }
-    if am < lm {
-        am += 60;
-        ah -= 1;
+    while min < 0 {
+        min += 60;
+        hour -= 1;
     }
-    if ah < lh {
-        ah += 24;
-        ady -= 1;
+    while hour < 0 {
+        hour += 24;
+        mday -= 1;
     }
-    if ady < ld {
-        // Borrow one month: PostgreSQL borrows the length of the
-        // *earlier* date's month (`timestamp_age` in PG's timestamp.c),
-        // which keeps the day component non-negative at month ends.
-        ady += days_in_month(ly, lmo);
-        amo -= 1;
+    while mday < 0 {
+        if a_before_b {
+            mday += days_in_month(ay, i64::from(amo_u));
+        } else {
+            mday += days_in_month(by, i64::from(bmo_u));
+        }
+        mon -= 1;
     }
-    if amo < lmo {
-        amo += 12;
-        hy -= 1;
+    while mon < 0 {
+        mon += 12;
+        year -= 1;
     }
-    let months = (hy - ly) * 12 + (amo - lmo);
-    let days = ady - ld;
-    let ns = ((ah - lh) * 3600 + (am - lm) * 60 + (asec - ls)) * 1_000_000_000 + (asub - lsub);
-    let out = PgInterval { months, days, ns };
-    if negate {
-        out.negated()
-    } else {
-        out
+    if a_before_b {
+        usec = -usec;
+        sec = -sec;
+        min = -min;
+        hour = -hour;
+        mday = -mday;
+        mon = -mon;
+        year = -year;
+    }
+    PgInterval {
+        months: year * 12 + mon,
+        days: mday,
+        ns: (hour * 3600 + min * 60 + sec) * 1_000_000_000 + usec,
     }
 }
 
