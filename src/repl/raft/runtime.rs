@@ -282,10 +282,31 @@ impl RaftRuntime {
     /// cancelled with its runtime). Metrics then stay frozen at their
     /// last value, possibly still saying "leader", so blocking retry
     /// loops must check this or they never end.
-    pub(super) fn core_stopped(&self) -> bool {
+    pub(crate) fn core_stopped(&self) -> bool {
         let metrics = self.raft.metrics();
         let stopped = metrics.has_changed().is_err() || metrics.borrow().running_state.is_err();
         stopped
+    }
+
+    /// Why blocking waits on this node must end now, if they must:
+    /// the failed-stop reason when this node fail-stopped, else the
+    /// stopped core when the Raft task is gone (#539). `None` while
+    /// the core is running. Blocking waits check this between
+    /// slices so a dead core ends them at once instead of at the
+    /// caller's timeout (#526 pattern, applied to the remaining
+    /// waits in #539).
+    pub(crate) fn core_stop_reason(&self) -> Option<String> {
+        if self.is_failed() {
+            return Some(format!(
+                "raft core stopped (failed-stop: {})",
+                self.failed_reason()
+                    .unwrap_or_else(|| "unknown".to_string())
+            ));
+        }
+        if self.core_stopped() {
+            return Some("raft core stopped".to_string());
+        }
+        None
     }
 
     pub fn lock_write_gate(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -437,6 +458,15 @@ impl RaftRuntime {
         let mut inner = self.lock_pipeline_inner();
         loop {
             check()?;
+            // #539: a stopped core ends the reservation at once
+            // instead of parking on the barrier/poison waits below
+            // or (seeded fast path) reserving into a dead pipeline.
+            if let Some(reason) = self.core_stop_reason() {
+                let in_flight = inner.total_in_flight();
+                return Err(Error::NotLeader(format!(
+                    "{reason}; pipeline reservation aborted with {in_flight} append(s) in flight"
+                )));
+            }
             if inner.barrier {
                 inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
                 continue;
@@ -610,6 +640,17 @@ impl RaftRuntime {
             while inner.total_in_flight() > 0 {
                 inner = self.wait_pipeline_inner_timed(inner, Duration::from_millis(200));
                 check()?;
+                // #539: a stopped core will never drain the
+                // in-flight appends, so end the barrier at once
+                // (the guard/submit lock drop with this return; the
+                // barrier flag is not set yet) instead of parking
+                // until the statement cancel token fires.
+                if let Some(reason) = self.core_stop_reason() {
+                    let in_flight = inner.total_in_flight();
+                    return Err(Error::NotLeader(format!(
+                        "{reason}; DDL barrier drain aborted with {in_flight} append(s) in flight"
+                    )));
+                }
             }
             inner.barrier = true;
         }
