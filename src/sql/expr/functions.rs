@@ -2550,6 +2550,23 @@ pub fn apply_function_scalar(
             if rhs.is_null() {
                 return Ok(Value::Null);
             }
+            // `?`/`?|`/`?&` take a text (array) right operand only;
+            // a numeric/bool/etc. operand is 42883, not a text
+            // coercion (the plan check refuses it first; this covers
+            // scalar paths planned without argument types).
+            if !matches!(rhs, ScalarRef::Text(_) | ScalarRef::Symbol(_)) {
+                let op = if name == "__json_exists" {
+                    "?"
+                } else if name == "__json_exists_any" {
+                    "?|"
+                } else {
+                    "?&"
+                };
+                return Err(Error::UndefinedFunction(format!(
+                    "operator does not exist: jsonb {op} {}",
+                    scalar_kind(rhs)
+                )));
+            }
             let root = super::super::json_value::parse_json(&text)?;
             if name == "__json_exists" {
                 let key = match scalar_to_text_string(rhs, dict) {

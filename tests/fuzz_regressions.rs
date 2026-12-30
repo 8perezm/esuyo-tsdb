@@ -2237,3 +2237,165 @@ fn signed_zero_literal_and_grouping() {
         some("5")
     );
 }
+
+/// fuzzres-35 residuals (PostgreSQL 18.7): sin/cos/tan of ±Inf and
+/// asin/acos outside [-1, 1] are 22003, not NaN or a type error.
+#[test]
+fn r35_trig_infinity_and_range_errors() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT sin('Infinity'::float8)",
+        "SELECT sin('-Infinity'::float8)",
+        "SELECT cos('Infinity'::float8)",
+        "SELECT cos('-Infinity'::float8)",
+        "SELECT tan('Infinity'::float8)",
+        "SELECT tan(-'Infinity'::float8)",
+        "SELECT asin(2.0::float8)",
+        "SELECT asin('Infinity'::float8)",
+        "SELECT acos(2.0::float8)",
+        "SELECT acos('-Infinity'::float8)",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::Overflow(ref m)) if m.contains("input is out of range")),
+            "{sql} must error Overflow(22003), got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // NaN propagates; finite edges stay finite.
+    for sql in [
+        "SELECT sin('NaN'::float8)",
+        "SELECT cos('NaN'::float8)",
+        "SELECT tan('NaN'::float8)",
+        "SELECT asin('NaN'::float8)",
+        "SELECT acos('NaN'::float8)",
+    ] {
+        assert!(
+            matches!(one_value(&engine, sql), Value::Float(x) if x.is_nan()),
+            "{sql} must be NaN"
+        );
+    }
+    assert_eq!(
+        one_value(&engine, "SELECT sin(0.0::float8)"),
+        Value::Float(0.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT atan('Infinity'::float8)"),
+        Value::Float(x) if (x - std::f64::consts::FRAC_PI_2).abs() < 1e-15
+    ));
+    // Column path: an infinite stored value errors the same way.
+    ok(&engine, "CREATE TABLE tt (id INT, f DOUBLE PRECISION)");
+    ok(
+        &engine,
+        "INSERT INTO tt VALUES (1, 'Infinity'::double precision), (2, 0.0)",
+    );
+    assert!(matches!(
+        engine.execute("SELECT sin(f) FROM tt WHERE id = 1"),
+        Err(Error::Overflow(_))
+    ));
+    // A finite-only table evaluates normally. (Filtering the Inf
+    // row out with WHERE still errors on this chunk path: scalar
+    // functions here evaluate over the whole chunk before the
+    // predicate — a pre-existing residual, see the fuzzres-35
+    // report.)
+    ok(&engine, "CREATE TABLE tf (id INT, f DOUBLE PRECISION)");
+    ok(&engine, "INSERT INTO tf VALUES (1, 0.0), (2, 1.0)");
+    assert_eq!(
+        one_value(&engine, "SELECT sin(f) FROM tf WHERE id = 1"),
+        Value::Float(0.0)
+    );
+}
+
+/// fuzzres-35 residuals (PostgreSQL 18.7): jsonb `?` on a scalar
+/// string document tests equality with the string; a non-text right
+/// operand is 42883, not a coercion to text.
+#[test]
+fn r35_jsonb_exists_scalar_and_rhs_type() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        ("SELECT '\"a\"'::jsonb ? 'a'", "t"),
+        ("SELECT '\"a\"'::jsonb ? 'b'", "f"),
+        ("SELECT '1'::jsonb ? '1'", "f"),
+        ("SELECT 'true'::jsonb ? 'true'", "f"),
+        ("SELECT 'null'::jsonb ? 'null'", "f"),
+        ("SELECT '{\"a\":1}'::jsonb ? 'a'", "t"),
+        ("SELECT '[\"x\"]'::jsonb ? 'x'", "t"),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+    for sql in [
+        "SELECT '{\"a\":1}'::jsonb ? 1",
+        "SELECT '{\"a\":1}'::jsonb ? 1::bigint",
+        "SELECT '{\"a\":1}'::jsonb ? true",
+        "SELECT '{\"a\":1}'::jsonb ?| 1",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::UndefinedFunction(_))),
+            "{sql} must error UndefinedFunction(42883), got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Column path: scalar-string jsonb column, and an integer column
+    // as the right operand.
+    ok(&engine, "CREATE TABLE jj (id INT, n INT, j JSONB)");
+    ok(
+        &engine,
+        "INSERT INTO jj VALUES (1, 7, '\"a\"'), (2, 8, '{\"a\":1}')",
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, j ? 'a' FROM jj ORDER BY id"),
+        vec![vec![some("1"), some("t")], vec![some("2"), some("t")]]
+    );
+    assert!(
+        matches!(
+            engine.execute("SELECT j ? n FROM jj WHERE id = 2"),
+            Err(Error::UndefinedFunction(_))
+        ),
+        "integer rhs column must error, got {:?}",
+        engine.execute("SELECT j ? n FROM jj WHERE id = 2")
+    );
+    // NULL right operand stays NULL (untyped and text-typed nulls).
+    assert_eq!(
+        one_value(&engine, "SELECT '{\"a\":1}'::jsonb ? NULL::text"),
+        Value::Null
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT '{\"a\":1}'::jsonb ?| NULL::text[]"),
+        Value::Null
+    );
+}
+
+/// fuzzres-35 residuals (PostgreSQL 18.7): div/mod have no
+/// float8/real overloads (42883); integer and numeric forms work.
+#[test]
+fn r35_div_mod_float_overloads_error() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT div(5.0::float8, 2.0::float8)",
+        "SELECT div(5, 2.0::float8)",
+        "SELECT div(5.0::float8, 2)",
+        "SELECT div(5::real, 2::real)",
+        "SELECT mod(5.0::float8, 2.0::float8)",
+        "SELECT mod(5::real, 2::real)",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::UndefinedFunction(_))),
+            "{sql} must error UndefinedFunction(42883), got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Valid neighbours: integer and numeric (untyped decimal
+    // literals are numeric in PostgreSQL).
+    assert_eq!(one_value(&engine, "SELECT div(5, 2)"), Value::Long(2));
+    assert_eq!(one_value(&engine, "SELECT div(-7, 3)"), Value::Long(-2));
+    assert_eq!(one_text(&engine, "SELECT div(7.5, 2.0)::text"), some("3"));
+    assert_eq!(one_text(&engine, "SELECT mod(7.5, 2.0)::text"), some("1.5"));
+    assert_eq!(
+        one_text(&engine, "SELECT div(5::numeric, 2::numeric)::text"),
+        some("2")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT mod(5::numeric, 2::numeric)::text"),
+        some("1")
+    );
+    assert_eq!(one_value(&engine, "SELECT div(NULL, 2)"), Value::Null);
+}
