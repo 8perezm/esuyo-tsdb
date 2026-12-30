@@ -855,6 +855,11 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     };
                     if non_null {
                         let zone = tz::parse_zone_explicit(zone_name)?;
+                        // The planner resolved the input type
+                        // (#650–#652): plain-timestamp inputs are wall
+                        // readings, everything else reaching the plain
+                        // result is a timestamptz instant (DATE/untyped
+                        // inputs were cast at plan time).
                         let convert = |ns: i64| -> i64 {
                             if *ty == SqlType::TimestampTz {
                                 zone.wall_to_utc(ns)
