@@ -139,6 +139,8 @@ fn disk_cluster_config_survives_reopen_and_files_are_deterministic() {
         }
         digests.push(bytes);
     }
+    // Round 4 (issue #560): .parted stamps are dictionary-derived
+    // (replicated content), so full byte-identity holds again.
     assert_eq!(digests[0], digests[1]);
 }
 
