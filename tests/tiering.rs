@@ -1,7 +1,7 @@
 //! Storage tiering (hot/warm/cold directory tiers): crash-safe
 //! two-phase partition moves, node-local placement, policy mover,
 //! introspection, backup/snapshot collapse, and replication
-//! isolation. See `docs/USER-GUIDE.md` (tiering) and `src/tiering.rs`.
+//! isolation. See <https://tsdb.esuyo.com/docs/run/storage-tiers/> (tiering) and `src/tiering.rs`.
 //!
 //! Fault-injection crash tests arm the thread-local tier fault
 //! checkpoints around a `MOVE`, drop the engine (simulating kill -9:

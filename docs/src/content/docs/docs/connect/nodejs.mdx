@@ -1,0 +1,150 @@
+---
+title: Node.js and TypeScript
+description: Use esuyo tsdb from JavaScript and TypeScript with the pg package.
+---
+import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
+import javascript from '../../../../../examples/nodejs/quickstart.js?raw';
+import typescript from '../../../../../examples/nodejs/quickstart.ts?raw';
+import tsconfig from '../../../../../examples/nodejs/tsconfig.json?raw';
+
+Use [`pg`](https://node-postgres.com/) (node-postgres). It connects with its
+default settings, but set up timestamps as shown below.
+
+## Install
+
+<Tabs syncKey="node">
+<TabItem label="JavaScript">
+
+```sh
+npm install pg
+```
+
+</TabItem>
+<TabItem label="TypeScript">
+
+```sh
+npm install pg
+npm install -D typescript @types/pg @types/node
+```
+
+</TabItem>
+</Tabs>
+
+The programs are ES modules: put `"type": "module"` in your `package.json`.
+
+## A complete program
+
+<Tabs syncKey="node">
+<TabItem label="JavaScript">
+
+<Code code={javascript} lang="js" title="quickstart.js" />
+
+```sh
+export ESUYO_PASSWORD='Change-this-1!'
+node quickstart.js
+```
+
+</TabItem>
+<TabItem label="TypeScript">
+
+<Code code={typescript} lang="ts" title="quickstart.ts" />
+
+<Code code={tsconfig} lang="json" title="tsconfig.json" />
+
+Type-check it, then run it. Node.js 26 runs a TypeScript file directly.
+
+```sh
+export ESUYO_PASSWORD='Change-this-1!'
+npx tsc
+node quickstart.ts
+```
+
+</TabItem>
+</Tabs>
+
+```text title="Output"
+inserted 5 rows
+hourly average:
+  2026-12-11T10:00:00.000Z boiler 72.5
+  2026-12-11T10:00:00.000Z freezer -18
+  2026-12-11T11:00:00.000Z boiler 74
+  2026-12-11T11:00:00.000Z freezer -19
+boiler since 10:15:
+  2026-12-11T10:20:00.000Z 73.5
+  2026-12-11T11:10:00.000Z 74
+expected error 42P01 table not found: "missing_table"
+```
+
+## Timestamps and time zones
+
+`TIMESTAMP` values are UTC. By default `pg` reads and writes them in the local
+time of your machine, so keep these two lines in your application:
+
+```js
+pg.types.setTypeParser(pg.types.builtins.TIMESTAMP, (text) => new Date(text.replace(" ", "T") + "Z"));
+pg.defaults.parseInputDatesAsUTC = true;
+```
+
+`TIMESTAMPTZ` values are correct without them. A `Date` holds milliseconds; to
+see more digits, select `ts::text`.
+
+## Other types
+
+| Column type         | JavaScript value                |
+| ------------------- | ------------------------------- |
+| `SYMBOL`, `VARCHAR` | `string`                        |
+| `DOUBLE`, `INT`     | `number`                        |
+| `LONG`, `DECIMAL`   | `string`                        |
+| `BOOLEAN`           | `boolean`                       |
+| `JSONB`             | parsed object                   |
+| `DATE`              | `Date` at local midnight        |
+
+`count(*)` is a `LONG`, so it arrives as a string. Write `count(*)::int` when
+the number is small enough for a JavaScript `number`.
+
+## Transactions and pooling
+
+`pg.Pool` is built in. Use `pool.query` for single statements. A transaction
+needs one connection from the pool:
+
+```js
+const pool = new pg.Pool({ user: "esuyo", password: process.env.ESUYO_PASSWORD, database: "esuyo", max: 10 });
+
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  await client.query("INSERT INTO readings VALUES ($1, $2, $3)",
+    [new Date("2026-12-11T12:00:00Z"), "boiler", 75]);
+  await client.query("COMMIT");
+} catch (error) {
+  await client.query("ROLLBACK");
+  throw error;
+} finally {
+  client.release();
+}
+```
+
+Call `await pool.end()` when your program stops.
+
+See [transactions](/docs/write/transactions/) for how they work.
+
+## Bulk loading
+
+Add `pg-copy-streams` to use `COPY`:
+
+```sh
+npm install pg-copy-streams
+```
+
+```js
+import { createReadStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { from as copyFrom } from "pg-copy-streams";
+
+const sink = client.query(copyFrom("COPY readings FROM STDIN WITH (FORMAT csv, HEADER true)"));
+await pipeline(createReadStream("readings.csv"), sink);
+console.log(sink.rowCount);
+```
+
+Here `client` is a connected `pg.Client` or a connection from the pool. See
+[COPY](/docs/write/copy/).

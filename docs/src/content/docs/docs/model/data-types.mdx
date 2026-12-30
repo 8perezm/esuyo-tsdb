@@ -1,0 +1,101 @@
+---
+title: Choosing data types
+description: Which column type to use for times, names, text, numbers, money and IDs.
+---
+
+This page helps you pick a type for each column. The full list of types and
+their spellings is in the [data types reference](/docs/reference/data-types/).
+
+| Your value | Use |
+|---|---|
+| When something happened | `TIMESTAMP` or `TIMESTAMPTZ` |
+| A name that repeats: sensor, status, country | `SYMBOL` |
+| Free text: messages, URLs, notes | `TEXT` |
+| A measurement | `DOUBLE` |
+| Money and other exact decimals | `NUMERIC(p,s)` |
+| A count or a whole number | `BIGINT` (or `LONG`) |
+| A generated row number | `BIGSERIAL` |
+| A unique ID made by your application | `UUID` |
+| Yes or no | `BOOLEAN` |
+| A calendar day | `DATE` |
+| A JSON document | `JSONB` |
+
+## An example table
+
+```sql
+CREATE TABLE orders (
+  ts       TIMESTAMP,
+  order_id UUID,
+  customer SYMBOL,
+  quantity BIGINT,
+  price    NUMERIC(12,2),
+  paid     BOOLEAN,
+  note     TEXT,
+  details  JSONB
+);
+INSERT INTO orders VALUES
+  ('2026-12-11 10:00:00', '6f1c1c2e-9a1b-4c7d-8e21-0b6a2f4d9c10', 'ACME',
+   3, 19.999, true, 'leave at the door', '{"channel": "web"}');
+SELECT customer, quantity, price, details->>'channel' AS channel FROM orders;
+```
+
+```text title="Result"
+ customer | quantity | price | channel
+----------+----------+-------+---------
+ ACME     |        3 | 20.00 | web
+(1 row)
+```
+
+`price` was rounded to two decimal places, the scale of `NUMERIC(12,2)`.
+
+## Times
+
+The first `TIMESTAMP` or `TIMESTAMPTZ` column is the
+[time column](/docs/model/tables/#the-time-column) of the table.
+
+- `TIMESTAMP` stores the date and time you give it. A value with an offset, such
+  as `2026-12-11T10:00:00+01:00`, is converted to UTC. Keep all your writers on
+  one convention, preferably UTC.
+- `TIMESTAMPTZ` is an instant, shown in the session's time zone.
+
+Timestamps reach your client with microsecond precision.
+
+## Names and text
+
+`SYMBOL` suits a limited set of values that appear on many rows. `TEXT` suits
+values that are mostly different. See [Symbols](/docs/model/symbols/).
+
+## Numbers
+
+`DOUBLE` is binary floating point, so sums of decimals can differ in the last
+digits. `NUMERIC` is exact.
+
+```sql
+SELECT 0.1::double + 0.2::double AS as_double, 0.1 + 0.2 AS as_numeric;
+```
+
+```text title="Result"
+      as_double      | as_numeric
+---------------------+------------
+ 0.30000000000000004 |        0.3
+(1 row)
+```
+
+`SMALLINT`, `INTEGER` and `REAL` take less space than `BIGINT` and `DOUBLE`. A
+value that does not fit a column is an error:
+
+```sql
+CREATE TABLE counts (n INTEGER);
+```
+
+```sql
+-- expect-error
+INSERT INTO counts VALUES (3000000000);
+```
+
+## Missing values
+
+Columns accept `NULL` unless you add `NOT NULL`.
+
+Arrays such as `BIGINT[]` and `TEXT[]` are column types too; see
+[JSON and arrays](/docs/query/json-and-arrays/).

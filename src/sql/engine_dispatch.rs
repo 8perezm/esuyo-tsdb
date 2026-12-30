@@ -114,17 +114,20 @@ impl Engine {
             }))
         };
         if word.eq_ignore_ascii_case("set") {
-            let (w, after) = first(rest);
+            // Comments between tokens are whitespace (#582).
+            let (w, after) = first(session_guc::skip_ws_and_comments(rest));
             let mut is_local = false;
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
                 is_local = w.eq_ignore_ascii_case("local");
                 rest = after;
             }
-            let (w1, after1) = first(rest);
-            if w1.eq_ignore_ascii_case("is_superuser") {
-                return Err(crate::error::Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            let (w1, after1) = first(session_guc::skip_ws_and_comments(rest));
+            // Quoted identifier spellings fold to the same name
+            // (#559): `SET "port"` tokenizes here as `"port"`.
+            let w1_name = session_guc::guc_name_token(w1).0;
+            if let Some(msg) = session_guc::immutable_setting_message(&w1_name) {
+                // Embedded SET of a start-only GUC (55P02, #550).
+                return Err(crate::error::Error::ParameterCannotBeChanged(msg));
             }
             // Round 2 (F1): embedded `SET` of an integer-ms timeout
             // GUC validates/canonicalises with the shared PG grammar
@@ -211,15 +214,17 @@ impl Engine {
             return tag("SET");
         }
         if word.eq_ignore_ascii_case("reset") {
-            let (w, after) = first(rest);
+            let (w, after) = first(session_guc::skip_ws_and_comments(rest));
             if w.eq_ignore_ascii_case("session") || w.eq_ignore_ascii_case("local") {
                 rest = after;
             }
-            let (w1, after1) = first(rest);
-            if w1.eq_ignore_ascii_case("is_superuser") {
-                return Err(crate::error::Error::ParameterCannotBeChanged(
-                    "parameter \"is_superuser\" cannot be changed".into(),
-                ));
+            let (w1, after1) = first(session_guc::skip_ws_and_comments(rest));
+            let w1_name = session_guc::guc_name_token(w1).0;
+            if let Some(msg) = session_guc::immutable_setting_message(&w1_name) {
+                // Embedded single-name RESET of a start-only GUC
+                // refuses like SET (55P02); RESET ALL below is
+                // unaffected (`all` is not an immutable name).
+                return Err(crate::error::Error::ParameterCannotBeChanged(msg));
             }
             let is_tz = w1.eq_ignore_ascii_case("timezone")
                 || (w1.eq_ignore_ascii_case("time")
@@ -425,7 +430,7 @@ impl Engine {
     /// normal planner (which rejects the unknown function) instead
     /// of silently swallowing the other columns. Returns BOOLEAN:
     /// `true` when `applied_seq >= seq` was reached within the
-    /// timeout, `false` on timeout (see `docs/REPLICATION.md`).
+    /// timeout, `false` on timeout (see <https://tsdb.esuyo.com/docs/run/replication/>).
     ///
     /// The wait polls `applied_seq` so a cancellation token (wire
     /// CancelRequest / statement deadline) aborts it promptly with
@@ -811,6 +816,18 @@ impl Engine {
                 rate_limit_mb_s: backup.rate_limit_mb_s,
                 allow_corrupt: backup.allow_corrupt,
             };
+            // #620: BACKUP writes a full database copy to a
+            // client-chosen server path, so it takes the same
+            // authority rule as server-side COPY files, on top of
+            // the plan privilege check every sibling branch above
+            // already runs. The server-path check keys on the
+            // executing session's live identity (current role after
+            // SET ROLE / SET SESSION AUTHORIZATION FLOOR), so a
+            // gateway client forwarded over the bootstrap backend
+            // login cannot borrow that login's superuser status.
+            self.check_plan_privileges(&plan)?;
+            let sid = sequences::current_session_id();
+            self.check_server_path_privilege(sid, "run BACKUP")?;
             let result = exec::execute_plan(self, &plan, &dict, now_ns, &mut stats)?;
             return Ok((result, stats));
         }

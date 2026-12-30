@@ -1,0 +1,190 @@
+---
+title: Aggregates
+description: Counts and averages, weighted averages, percentiles, statistics and conditional aggregates.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+Aggregates reduce many rows to one value, for the whole table, for each
+`GROUP BY` group, or for each [time bucket](/docs/query/bars/). `count`,
+`sum`, `avg`, `min` and `max` work as usual. This page shows the others.
+
+```sql
+CREATE TABLE requests (ts TIMESTAMP, service SYMBOL, ms DOUBLE, bytes LONG, status INT);
+INSERT INTO requests VALUES
+  ('2026-12-11 10:00:00', 'api', 10, 100, 200),
+  ('2026-12-11 10:01:00', 'api', 20, 200, 200),
+  ('2026-12-11 10:02:00', 'api', 30, 300, 500),
+  ('2026-12-11 10:03:00', 'api', 40, 400, 200),
+  ('2026-12-11 10:00:00', 'web', 100, 1000, 200),
+  ('2026-12-11 10:01:00', 'web', 300, 3000, 404),
+  ('2026-12-11 10:04:00', 'web', 500, 5000, 200);
+```
+
+## First, last and extremes
+
+`first` and `last` take the value at the earliest and latest time.
+`max_by(value, key)` and `min_by` return the value from the row with the largest
+or smallest key.
+
+```sql
+SELECT service, count(*) AS n, first(ms), last(ms),
+       max_by(ts, ms) AS slowest_at, mode(status) AS usual_status
+FROM requests GROUP BY service ORDER BY service;
+```
+
+```text title="Result"
+ service | n | first | last |     slowest_at      | usual_status
+---------+---+-------+------+---------------------+--------------
+ api     | 4 |    10 |   40 | 2026-12-11 10:03:00 |          200
+ web     | 3 |   100 |  500 | 2026-12-11 10:04:00 |          200
+(2 rows)
+```
+
+## Percentiles and median
+
+`percentile_cont` interpolates between values. `percentile_disc` returns a value
+that is in the data.
+
+```sql
+SELECT service,
+       median(ms) AS median,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY ms) AS p95,
+       percentile_disc(0.95) WITHIN GROUP (ORDER BY ms) AS p95_row
+FROM requests GROUP BY service ORDER BY service;
+```
+
+```text title="Result"
+ service | median | p95  | p95_row
+---------+--------+------+---------
+ api     |     25 | 38.5 |      40
+ web     |    300 |  480 |     500
+(2 rows)
+```
+
+## Weighted averages
+
+There are two orders of arguments. `wavg(weight, value)` takes the weight first.
+`vwap(price, size)` takes the weight second, as is usual for volume-weighted
+prices. `weighted_sum(weight, value)` is the sum without the division.
+
+```sql
+SELECT service,
+       wavg(bytes, ms) AS wavg,
+       vwap(ms, bytes) AS vwap,
+       weighted_sum(bytes, ms) AS total
+FROM requests GROUP BY service ORDER BY service;
+```
+
+```text title="Result"
+ service |       wavg        |       vwap        |  total
+---------+-------------------+-------------------+---------
+ api     |                30 |                30 |   30000
+ web     | 388.8888888888889 | 388.8888888888889 | 3500000
+(2 rows)
+```
+
+`twap(ts, value)` weights each value by how long it lasted, until the next row.
+The last value therefore has no weight.
+
+```sql
+SELECT service, avg(ms), twap(ts, ms) FROM requests
+GROUP BY service ORDER BY service;
+```
+
+```text title="Result"
+ service | avg | twap
+---------+-----+------
+ api     |  25 |   20
+ web     | 300 |  250
+(2 rows)
+```
+
+## Conditional aggregates
+
+`FILTER` passes only some rows to one aggregate. `count_if` counts rows where a
+condition is true, and `bool_and` and `bool_or` combine conditions.
+
+```sql
+SELECT service,
+       count(*) FILTER (WHERE status >= 400) AS errors,
+       avg(ms) FILTER (WHERE status = 200) AS ok_ms,
+       count_if(ms > 25) AS slow,
+       bool_or(status = 500) AS had_500
+FROM requests GROUP BY service ORDER BY service;
+```
+
+```text title="Result"
+ service | errors |       ok_ms        | slow | had_500
+---------+--------+--------------------+------+---------
+ api     |      1 | 23.333333333333332 |    2 | t
+ web     |      1 |                300 |    3 | f
+(2 rows)
+```
+
+## Statistics
+
+```sql
+SELECT service,
+       round(stddev_samp(ms)::numeric, 2) AS stddev,
+       round(var_pop(ms)::numeric, 2) AS variance,
+       round(corr(ms, bytes)::numeric, 3) AS corr,
+       regr_slope(bytes, ms) AS bytes_per_ms
+FROM requests GROUP BY service ORDER BY service;
+```
+
+```text title="Result"
+ service | stddev | variance | corr  | bytes_per_ms
+---------+--------+----------+-------+--------------
+ api     |  12.91 |   125.00 | 1.000 |           10
+ web     | 200.00 | 26666.67 | 1.000 |           10
+(2 rows)
+```
+
+Also available: `stddev_pop`, `var_samp`, `covar_samp`, `covar_pop`,
+`regr_intercept`, `regr_r2`, `skewness`, `kurtosis`, `product`, `bit_and` and
+`bit_or`. The `regr_` functions take the dependent value first: `regr_slope(y, x)`.
+
+## Filter groups
+
+`HAVING` filters after grouping.
+
+```sql
+SELECT service, avg(ms) FROM requests
+GROUP BY service
+HAVING avg(ms) > 100
+ORDER BY service;
+```
+
+```text title="Result"
+ service | avg
+---------+-----
+ web     | 300
+(1 row)
+```
+
+## Aggregates over time
+
+Every aggregate here works with `SAMPLE BY`.
+
+```sql
+SELECT ts, count(*) AS n, median(ms), count_if(status >= 400) AS errors
+FROM requests SAMPLE BY 2m ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | n | median | errors
+---------------------+---+--------+--------
+ 2026-12-11 10:00:00 | 4 |     60 |      1
+ 2026-12-11 10:02:00 | 2 |     35 |      1
+ 2026-12-11 10:04:00 | 1 |    500 |      0
+(3 rows)
+```
+
+<Aside title="How it behaves">
+Aggregates skip `NULL` values. Floating-point sums give the same answer whatever
+order the rows are in. Use `NUMERIC` columns when you need exact decimal totals,
+for example money.
+</Aside>
+
+To keep every row and add a running or moving value beside it, use
+[window functions](/docs/query/window-functions/).

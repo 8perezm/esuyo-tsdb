@@ -151,10 +151,12 @@ where
     let (pid, _) = client.pid_and_secret_key();
     let addr = client.socket_addr();
     let metadata = client.metadata();
+    // Display only (pg_stat_activity): an absent identity stays
+    // absent (#631) instead of impersonating the bootstrap user.
     let user = metadata
         .get(pgwire::api::METADATA_USER)
         .cloned()
-        .unwrap_or_else(|| "esuyo".to_string());
+        .unwrap_or_default();
     let app = metadata
         .get("application_name")
         .cloned()
@@ -189,6 +191,48 @@ pub(super) struct SessionState {
     /// from this set (#167). Entries for statements since replaced,
     /// Closed or Deallocated are harmless stale names.
     pub(super) prepared_names: std::collections::HashSet<String>,
+    /// Names of every portal currently live in the portal store
+    /// (named, unnamed/default and DECLARE cursor portals), in
+    /// creation order (#622). The store exposes no listing, so
+    /// transaction-end cleanup removes portals by tracked name.
+    pub(super) portal_names: Vec<String>,
+    /// THE lifetime rule for wire-layer cached state (round 3,
+    /// #622/#632/#633; measured against PostgreSQL 18.7):
+    ///
+    /// - **Portals and DECLARE cursors are owned by the
+    ///   (sub)transaction that created them.** They die when that
+    ///   (sub)transaction ends by ANY path (COMMIT, ROLLBACK,
+    ///   failed COMMIT publish, ROLLBACK TO SAVEPOINT, implicit
+    ///   segment end, disconnect). The one exception: WITH HOLD
+    ///   cursor portals/cursors are re-owned by the session at a
+    ///   successful top-level COMMIT. This journal records every
+    ///   portal/cursor created (or rebound) while a block is
+    ///   open, tagged with the epoch (subtransaction id) that
+    ///   owns it, so endings destroy by epoch membership — never
+    ///   by position/length, which Close/DEALLOCATE removals
+    ///   would desynchronise (#633).
+    /// - **Prepared statements are session-owned.** A `Parse`d
+    ///   statement survives every transaction and subtransaction
+    ///   ending, whatever its kind and however the ending went
+    ///   (measured: SELECT/INSERT/SET/COMMIT/... all Describe
+    ///   cleanly after ROLLBACK, ROLLBACK TO and a 40001 failed
+    ///   COMMIT on PG 18.7). Only Close('S')/DEALLOCATE/
+    ///   DISCARD ALL/session end destroy them. Data safety does
+    ///   not need statement destruction: a surviving statement
+    ///   can only run through a fresh Bind, whose portal is
+    ///   owned by the new transaction (#632: drivers cache
+    ///   prepared COMMIT across a failed publish and retry it).
+    /// - RELEASE SAVEPOINT merges the subtransaction upward:
+    ///   its journal entries are retagged to the parent epoch,
+    ///   so a later ROLLBACK TO an outer savepoint still
+    ///   destroys them. Same-name SAVEPOINT replacement does
+    ///   the same for the replaced savepoint's epoch.
+    pub(super) tx_journal: Vec<TxOwnedEntry>,
+    /// Epoch (subtransaction id) per live savepoint, parallel to
+    /// `savepoint_params`. Epoch 0 is the top-level block.
+    pub(super) savepoint_epochs: Vec<u64>,
+    /// Monotonic source of savepoint epoch ids for this session.
+    pub(super) next_subxact: u64,
     /// Unique per-connection sequence session (0 is reserved for embedded
     /// callers that have no pgwire session). Also keys the engine's
     /// explicit-transaction staging buffer for this connection.
@@ -346,6 +390,22 @@ pub(super) fn end_tx_params(session: &std::sync::Mutex<SessionState>, restore: b
         guard.tx_params_snapshot = None;
     }
     guard.savepoint_params.clear();
+    guard.savepoint_epochs.clear();
+}
+
+/// One portal/cursor owned by a (sub)transaction epoch (#633):
+/// see the lifetime rule on `SessionState::tx_journal`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TxOwnedKind {
+    Portal,
+    Cursor,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TxOwnedEntry {
+    pub(super) kind: TxOwnedKind,
+    pub(super) name: String,
+    pub(super) epoch: u64,
 }
 
 impl Drop for SessionState {
@@ -407,11 +467,19 @@ where
         let mut state = SessionState::default();
         state.seq_session_id = NEXT_SEQUENCE_SESSION.fetch_add(1, Ordering::Relaxed);
         state.engine = Some(Arc::clone(engine));
+        // #631: absent identity never defaults to the bootstrap
+        // superuser. A connection that reaches statement handling
+        // without a startup user (refused at startup by
+        // EnumStartupHandler; this is the defence-in-depth second
+        // layer for any other route) registers as the empty,
+        // unprivileged identity "" — not a catalog role and not
+        // the bootstrap user, so identity_for_session yields
+        // superuser=false and server-path authority is refused.
         let user = client
             .metadata()
             .get(pgwire::api::METADATA_USER)
             .cloned()
-            .unwrap_or_else(|| engine.bootstrap_user());
+            .unwrap_or_default();
         state.auth_user = user.clone();
         engine.register_role_session(state.seq_session_id, &user);
         // Startup timezone/styles: seed from the
@@ -448,6 +516,16 @@ where
         // mirror a seeded lock_timeout there (wire SET mirrors too).
         if let Some(v) = state.params.get("lock_timeout").cloned() {
             engine.session_guc_set(state.seq_session_id, "lock_timeout", &v, false);
+        }
+        // #547: seed the bound listen port (recorded at server start
+        // from the bound listener address) into both stores, so
+        // SHOW, current_setting() and pg_settings report the one
+        // bound value. SET/RESET of `port` refuse (55P02), and
+        // RESET ALL falls back to the same recorded value.
+        if let Some(p) = crate::sql::pg_funcs::listen_port() {
+            let v = p.to_string();
+            engine.session_guc_set(state.seq_session_id, "port", &v, false);
+            state.params.insert("port".to_string(), v);
         }
         // #513 (merged with #354 above; round 2: the ONE resolution
         // function): ALTER ROLE ... SET of the esuyo limits seeds
@@ -677,12 +755,14 @@ where
 /// verbatim. Accepted: every PG 18.7 user/superuser-settable GUC
 /// (`PG_USER_SETTABLE_NAMES`), the special-GUC/long-form names main
 /// accepted (`names` from SET NAMES, `role`, `session_authorization`,
-/// `authorization` from SET SESSION AUTHORIZATION), the names this
-/// server reports via SHOW (internal/postmaster context in PG), and
-/// exactly the three settable `esuyo_*` knobs — other `esuyo_*` names
+/// `authorization` from SET SESSION AUTHORIZATION), and exactly
+/// the three settable `esuyo_*` knobs — other `esuyo_*` names
 /// (read-only status values, startup-only knobs like
 /// `esuyo_repl_insecure_loopback`) are rejected like any unknown
-/// name. Names arrive lower-cased from `parse_set`.
+/// name. Start-only names this server reports via SHOW (PG
+/// internal/postmaster context, e.g. `port`) are NOT accepted
+/// here; `validate_set_names` refuses them with 55P02 (#550).
+/// Names arrive lower-cased from `parse_set`.
 pub(super) fn accepted_set_name(name: &str) -> bool {
     if name.contains('.') {
         return true;
@@ -696,15 +776,8 @@ pub(super) fn accepted_set_name(name: &str) -> bool {
             | "esuyo_query_memory_limit"
             | "esuyo_result_memory_limit"
             | "esuyo_timestamp_precision"
-            | "in_hot_standby"
-            | "integer_datetimes"
-            | "max_index_keys"
             | "names"
-            | "port"
             | "role"
-            | "server_encoding"
-            | "server_version"
-            | "server_version_num"
             | "session_authorization"
     )
 }
@@ -716,13 +789,11 @@ pub(super) fn accepted_set_name(name: &str) -> bool {
 /// not (e.g. `SET esuyo_repl_insecure_loopback = on`).
 pub(super) fn validate_set_names(pairs: &[(String, String)]) -> std::result::Result<(), ErrorInfo> {
     for (name, _) in pairs {
-        if name == "is_superuser" {
-            // Read-only GUC (PostgreSQL 55P02), maintained by the
-            // server from the session role identity.
-            return Err(err_info(
-                "55P02",
-                "parameter \"is_superuser\" cannot be changed".to_string(),
-            ));
+        if let Some(msg) = crate::sql::session_guc::immutable_setting_message(name) {
+            // Start-only GUC (PostgreSQL 55P02): postmaster names
+            // cannot be changed without restarting the server,
+            // internal ones cannot be changed at all (#550).
+            return Err(err_info("55P02", msg));
         }
         if !accepted_set_name(name) {
             return Err(err_info(

@@ -5,7 +5,7 @@
 //! tokio. All engine work runs on the blocking thread pool via
 //! `tokio::task::spawn_blocking` against a shared `Arc<Engine>`.
 //!
-//! Deviations from a real PostgreSQL backend (also in `docs/PROTOCOL.md`):
+//! Deviations from a real PostgreSQL backend (also in <https://tsdb.esuyo.com/docs/reference/postgresql-compatibility/>):
 //! no TLS, timestamps truncated to microseconds on
 //! the wire (binary format is i64 microseconds since 2000-01-01 UTC),
 //! `CancelRequest` and `statement_timeout` cancel statements
@@ -80,7 +80,9 @@ use pgwire::error::{
 
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 
-use pgwire::messages::extendedquery::{Bind, BindComplete, Execute, Flush, Parse, ParseComplete};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Close, CloseComplete, Execute, Flush, Parse, ParseComplete,
+};
 
 use pgwire::messages::response::{
     GssEncResponse, NoticeResponse, NotificationResponse, ReadyForQuery, SslResponse,
@@ -182,6 +184,8 @@ use self::classify::parse_result_memory_limit_value;
 pub(crate) use self::classify::parse_startup_options;
 use self::classify::split_top_level;
 pub(crate) use self::classify::startup_pair_refusal;
+use self::classify::stmt_and_chain;
+use self::classify::stmt_end_and_chain;
 use self::classify::strip_leading_comments;
 use self::classify::take_parse_complete_markers;
 use self::copy_resp::copy_from_file_response;
@@ -195,6 +199,7 @@ use self::core::await_blocking_with_grace;
 use self::core::build_writer_lane;
 use self::core::canonical_show_value;
 use self::core::canonicalise_timeout_pairs;
+use self::core::cleanup_after_tx_end;
 use self::core::clear_aborted_for_rollback_to;
 use self::core::cursor_name_token;
 use self::core::cursor_window_sql;
@@ -211,8 +216,16 @@ use self::core::implicit_tx_rollback;
 use self::core::invalid_input;
 use self::core::is_unnamed_portal;
 use self::core::is_write_statement;
+use self::core::journal_drain_epochs;
+use self::core::journal_forget;
+use self::core::journal_new_savepoint_epoch;
+use self::core::journal_retag_epochs;
 use self::core::mark_extended_error;
+use self::core::note_cursor_declared;
+use self::core::note_portal_created;
+use self::core::note_statement_name;
 use self::core::pump_notifications_for_client;
+use self::core::reconcile_tx_status_after_error;
 use self::core::run_engine_blocking;
 use self::core::run_engine_blocking_typed_lane;
 use self::core::savepoint_name_token;
@@ -332,3 +345,5 @@ use self::session::EsuyoParamProvider;
 use self::session::RoleConnReservation;
 use self::session::SessionCmd;
 use self::session::SessionState;
+use self::session::TxOwnedEntry;
+use self::session::TxOwnedKind;

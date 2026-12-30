@@ -1,0 +1,107 @@
+---
+title: Update and delete
+description: Change and remove rows with UPDATE, DELETE and TRUNCATE, and reclaim the space.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`UPDATE` and `DELETE` work as in PostgreSQL.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES
+  ('2026-12-11 10:00:00', 'boiler', 71.5),
+  ('2026-12-11 10:10:00', 'boiler', 72.0),
+  ('2026-12-11 10:10:00', 'freezer', -18.0),
+  ('2026-12-12 09:00:00', 'freezer', -19.0);
+```
+
+## Update rows
+
+```sql
+UPDATE readings SET temperature = temperature + 0.5
+WHERE sensor = 'boiler'
+RETURNING ts, temperature;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-11 10:00:00 |          72
+ 2026-12-11 10:10:00 |        72.5
+(2 rows)
+```
+
+You can update any column except the
+[time column](/docs/model/tables/#the-time-column) and the columns of a
+primary key. To change those, delete the row and insert it again.
+
+## Delete rows
+
+```sql
+DELETE FROM readings WHERE ts < '2026-12-11 10:05:00';
+SELECT * FROM readings ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | sensor  | temperature
+---------------------+---------+-------------
+ 2026-12-11 10:10:00 | boiler  |        72.5
+ 2026-12-11 10:10:00 | freezer |         -18
+ 2026-12-12 09:00:00 | freezer |         -19
+(3 rows)
+```
+
+## Use another table
+
+`UPDATE ... FROM` and `DELETE ... USING` take one other table.
+
+```sql
+CREATE TABLE offsets (sensor SYMBOL, offset_c DOUBLE);
+INSERT INTO offsets VALUES ('freezer', 1.0);
+
+UPDATE readings SET temperature = readings.temperature + offsets.offset_c
+FROM offsets WHERE readings.sensor = offsets.sensor;
+
+DELETE FROM offsets USING readings
+WHERE offsets.sensor = readings.sensor AND readings.temperature < -100;
+
+SELECT sensor, temperature FROM readings ORDER BY ts, sensor;
+```
+
+```text title="Result"
+ sensor  | temperature
+---------+-------------
+ boiler  |        72.5
+ freezer |         -17
+ freezer |         -18
+(3 rows)
+```
+
+## Remove everything
+
+`TRUNCATE` empties a table. Add `RESTART IDENTITY` to start its serial columns
+from 1 again.
+
+```sql
+TRUNCATE TABLE offsets;
+```
+
+## Reclaim space
+
+`VACUUM` gives the disk space of deleted rows back. Inserts keep working while it
+runs.
+
+```sql
+VACUUM TABLE readings;
+```
+
+To remove old days on a schedule, see
+[Storage tiers](/docs/run/storage-tiers/).
+
+<Aside title="How it behaves">
+- One `UPDATE` or `DELETE` changes all of its rows or none.
+- It applies to the rows that existed when it started.
+- Two updates or deletes on the same table run one after the other. Inside a
+  [transaction](/docs/write/transactions/), the second waits until the first
+  transaction ends.
+</Aside>

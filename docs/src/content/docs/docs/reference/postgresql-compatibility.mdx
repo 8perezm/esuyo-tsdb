@@ -1,0 +1,104 @@
+---
+title: PostgreSQL compatibility
+description: Which PostgreSQL clients, syntax and behaviour carry over to esuyo tsdb, and where behaviour differs.
+---
+
+esuyo tsdb speaks the PostgreSQL wire protocol and much of its SQL. It is its
+own database, not a PostgreSQL extension, so check this page when you move an
+application or connect a tool. The server reports version `16.0`.
+
+## Connections and drivers
+
+| Feature | In esuyo tsdb |
+|---|---|
+| `psql`, psycopg, pgjdbc, Npgsql, Node.js and Go drivers | work; see [Connect](/docs/connect/) |
+| Simple and extended query protocol, `$1` parameters | work |
+| `COPY` in text, CSV and binary | works |
+| Cursors, inside a transaction | work |
+| Password login | SCRAM-SHA-256, MD5 and clear text |
+| Encryption | connect with `sslmode=disable` on a private network, or use a TLS proxy |
+| Databases | one, `esuyo` |
+| Schemas | tables live in `public` |
+
+## SQL that carries over
+
+Joins, subqueries, `LATERAL` subqueries, common table expressions including
+`RECURSIVE`, window functions, `GROUPING SETS`, `ROLLUP`, `CUBE`, `FILTER`,
+`DISTINCT ON`, set operations, `RETURNING`, `ON CONFLICT`, views, materialized
+views, sequences, SQL functions, roles with `GRANT` and `REVOKE`, `LISTEN` and
+`NOTIFY`, and `FOR UPDATE` work as you expect.
+
+```sql
+CREATE TABLE accounts (id LONG PRIMARY KEY, name TEXT, balance NUMERIC(12,2));
+INSERT INTO accounts VALUES (1, 'north', 10) ;
+INSERT INTO accounts VALUES (1, 'north', 5)
+  ON CONFLICT (id) DO UPDATE SET balance = accounts.balance + excluded.balance
+  RETURNING balance;
+```
+
+```text title="Result"
+ balance
+---------
+   15.00
+(1 row)
+```
+
+## Moving an application
+
+| If you use | In esuyo tsdb |
+|---|---|
+| `MERGE` | `INSERT ... ON CONFLICT` |
+| Triggers and stored procedures | SQL functions, or application code |
+| Foreign keys | check references in your application |
+| `ENUM` | `SYMBOL`, with a `CHECK` constraint if you want a fixed list |
+| `INTERVAL` columns | a number of seconds |
+| Temporary tables | an ordinary table that you drop afterwards |
+| SQL `PREPARE` and `EXECUTE` | your driver's prepared statements |
+| Array element access | `unnest` |
+
+## Transactions
+
+| Topic | Behaviour |
+|---|---|
+| Isolation | read committed |
+| `SAVEPOINT` | works |
+| Schema changes | applied at once; run them outside transactions |
+| Several statements in one query | run as one transaction, except that schema changes commit at once |
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = 0;
+ROLLBACK;
+SELECT balance FROM accounts;
+```
+
+```text title="Result"
+ balance
+---------
+   15.00
+(1 row)
+```
+
+## Values and types
+
+| Topic | Behaviour |
+|---|---|
+| Timestamps | stored in nanoseconds, from 1677 to 2262; shown with six decimals by default |
+| `stddev`, `variance` | return `double precision` |
+| `upper`, `lower` | apply Unicode case rules |
+| Integer division, NULL ordering, quoted names, row order | as in PostgreSQL |
+
+Errors carry PostgreSQL's five-character codes. See
+[Error codes](/docs/reference/error-codes/) for the full list.
+
+## Catalogs and tools
+
+The common `pg_catalog` and `information_schema` views are there, so `\d`,
+database browsers and ORMs can list your tables. See
+[Catalog views](/docs/reference/catalog-views/).
+
+## Additions for time series
+
+`SAMPLE BY`, `LATEST ON`, `ASOF JOIN`, `LT JOIN`, `SPLICE JOIN`, `WINDOW JOIN`,
+the `SYMBOL` type and moving window functions come on top of PostgreSQL's SQL. See
+[SQL statements](/docs/reference/sql-statements/).

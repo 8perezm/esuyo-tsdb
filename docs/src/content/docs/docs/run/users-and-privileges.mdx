@@ -1,0 +1,128 @@
+---
+title: Users and privileges
+description: Create users and roles and grant access to tables.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+The user you start the server with (`esuyo` by default) is a superuser. Create a
+separate user with only the access it needs for each application.
+
+## Create users and grant access
+
+```sql
+CREATE TABLE orders (ts TIMESTAMP, customer SYMBOL, amount DOUBLE);
+
+CREATE ROLE reporting NOLOGIN;
+GRANT SELECT ON orders TO reporting;
+
+CREATE ROLE dashboard LOGIN PASSWORD 'Dash-board-pass1';
+GRANT reporting TO dashboard;
+
+CREATE ROLE ingest LOGIN PASSWORD 'Ingest-writer-1!' CONNECTION LIMIT 8;
+GRANT SELECT, INSERT ON orders TO ingest;
+```
+
+`reporting` is a group: it cannot log in, and its members get its privileges.
+Connected as `dashboard`, reading `orders` works and everything else is refused:
+
+```text
+INSERT INTO orders VALUES (now(), 'ACME', 1);
+ERROR:  permission denied for table orders
+
+CREATE TABLE mine (ts TIMESTAMP);
+ERROR:  permission denied for schema public
+
+DROP TABLE orders;
+ERROR:  must be owner of table orders
+```
+
+## Passwords
+
+A role password needs at least 12 characters, with a letter, a digit and a
+symbol.
+
+```sql
+-- expect-error
+CREATE ROLE intern LOGIN PASSWORD 'short';
+ALTER ROLE dashboard PASSWORD 'Dash-board-pass2';
+```
+
+Roles can change their own password. Other options of `CREATE ROLE` and
+`ALTER ROLE` include `NOLOGIN`, `SUPERUSER`, `CREATEROLE`, `CONNECTION LIMIT`
+and `VALID UNTIL`.
+
+## Privileges
+
+Table privileges are `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE`.
+`SELECT` and `UPDATE` can also name columns. A view needs its own grant.
+
+```sql
+CREATE VIEW big_orders AS SELECT * FROM orders WHERE amount > 100;
+GRANT SELECT ON big_orders TO reporting;
+GRANT SELECT (ts, amount) ON orders TO PUBLIC;
+```
+
+`GRANT ... ON ALL TABLES IN SCHEMA public` covers tables that exist now. For
+tables created later, use `ALTER DEFAULT PRIVILEGES`. To let a role create
+tables, run `GRANT CREATE ON SCHEMA public TO` that role.
+
+## Server paths
+
+Statements that read or write a path on the server's machine need your
+session's current role to be a superuser:
+
+- `COPY ... FROM 'file'` and `COPY ... TO 'file'`, including
+  `COPY (query) TO 'file'`
+- `BACKUP TO 'dir'`
+
+Table privileges do not substitute for this. `INSERT` and `SELECT` still govern
+`COPY ... FROM STDIN`, `COPY ... TO STDOUT` and a client's `\copy`; they never
+reach a server file. For server-side `COPY`, the server also needs
+`--copy-dir` (see [Command line](/docs/reference/command-line/)).
+
+It is the current role that counts, after any `SET ROLE` or
+`SET SESSION AUTHORIZATION`. A superuser who switches to a non-superuser role
+loses server-path access until the current role is a superuser again. Creating
+a role named `pg_read_server_files` or `pg_write_server_files` grants nothing:
+only being a superuser counts here.
+
+Through the [gateway](/docs/run/gateway/), your own login counts in the same
+way. The gateway's backend login to the nodes does not lend its authority to
+your session, so a non-superuser client is refused for these statements and a
+superuser client can use them.
+
+Always connect with a user name. A connection that arrives with no user name,
+or an empty one, is refused in every authentication mode; it is never treated
+as the administrator account.
+
+## Remove access
+
+Grants and revokes apply from the next statement of every session. Revoke a
+role's privileges before you drop it.
+
+```sql
+REVOKE reporting FROM dashboard;
+REVOKE ALL ON orders FROM ingest;
+DROP ROLE ingest;
+```
+
+Dropping a role also ends its open sessions.
+
+## See who has what
+
+```sql
+SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname;
+```
+
+In `psql`, `\du` lists roles and `\dp` lists privileges.
+
+<Aside type="tip" title="Roles and grants are carried with your data">
+An online or offline [backup](/docs/run/backup-and-restore/), a replica, and a
+server whose old log files have been removed all carry the same roles and
+grants. A restored or promoted server starts with the same users. Keep your
+`CREATE ROLE` and `GRANT` statements in a file as your record of who should
+have what.
+</Aside>
+
+Through the [gateway](/docs/run/gateway/), roles log in with their own
+passwords and keep their privileges.

@@ -682,6 +682,19 @@ impl crate::Engine {
             // bytes. Boot recovery deferred this pointer to exactly
             // this replay; skipping here would leave it dangling.
             let previous = DeletedPointer::read_from(&part_root)?;
+            // #613 follow-up (mg103 merge check): a pointer naming a
+            // NEWER txid supersedes this commit. Seq-ordered live
+            // apply never sees this (the previous txid is always
+            // older), but boot replay of the (synced, applied]
+            // window re-applies this older commit over state that
+            // already carries the newer tombstone — flipping the
+            // pointer back would resurrect the intervening rows
+            // (`review_delete_manual` shape). Delete bitmaps are
+            // cumulative, so the newer pointer already includes
+            // this commit's bits: land as a no-op.
+            if previous.as_ref().is_some_and(|p| p.txid > txid) {
+                continue;
+            }
             if previous.as_ref().is_some_and(|p| {
                 p.txid == txid
                     && p.layout == part.layout
@@ -977,6 +990,15 @@ impl crate::Engine {
             let previous = UpdatedPointer::read_from(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("read .updated in {}", part_root.display()))
             })?;
+            // #613 follow-up (DeleteCommit twin): a pointer naming
+            // a NEWER txid supersedes this commit — successor
+            // patches are merged over the predecessor overlay, so
+            // the newer pointer already carries this commit's
+            // values. Boot window re-apply must not flip old values
+            // back over them.
+            if previous.as_ref().is_some_and(|p| p.txid > txid) {
+                continue;
+            }
             // #509: duplicate-skip only when the patch payload is
             // actually present; a lost patch rename (pointer kept,
             // staging gone) falls through to re-publish from the

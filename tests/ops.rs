@@ -1,4 +1,4 @@
-//! Operability surface tests (see `docs/OPERATIONS.md`):
+//! Operability surface tests (see <https://tsdb.esuyo.com/docs/run/health-and-metrics/>):
 //! metrics registry + HTTP endpoints over the engine and the pg
 //! frontend, the binary flags end-to-end, gateway readiness, and
 //! backup/restore byte-identity + corruption detection.
@@ -20,7 +20,7 @@ use tokio_postgres::{Client, Config, NoTls};
 
 use esuyo_tsdb::ops::{
     backup_data_dir, engine_snapshot, restore_backup, start_metrics_server, verify_backup,
-    SnapshotProvider,
+    BackupReport, SnapshotProvider,
 };
 use esuyo_tsdb::pg::{start, AuthMode, PgConfig};
 use esuyo_tsdb::Engine;
@@ -206,6 +206,34 @@ fn wait_data_dir_unlocked(dir: &Path) {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+        }
+    }
+}
+
+/// Back up a stopped dir, re-waiting/retrying ONLY the
+/// locked-transient (#398 reopened, mg88): after an engine drop
+/// or a child kill, the previous holder's flock release can
+/// still be in flight under FULL-suite load (a SIGKILLed server
+/// child holds the lock until the kernel schedules its teardown
+/// and reaps it; a lingering in-process holder can likewise be
+/// past its last scheduled slice). `wait_data_dir_unlocked`
+/// alone does not close the window — it can succeed by SHARING
+/// a lingering in-process lock, and a fresh cross-process holder
+/// can appear between the probe drop and the backup's own lock
+/// attempt — so the backup call itself retries the transient.
+/// Any other error (incl. the length audit) is returned
+/// verbatim at once; success is required by callers via unwrap.
+fn backup_when_unlocked(data: &Path, dest: &Path) -> Result<BackupReport, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        wait_data_dir_unlocked(data);
+        match backup_data_dir(data, dest) {
+            Ok(report) => return Ok(report),
+            Err(e) if e.to_string().contains("is locked by another process") && attempt < 20 => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
         }
     }
 }
@@ -484,7 +512,7 @@ fn backup_restore_roundtrip_query_identical_and_corruption_detected() {
     assert!(!before.is_empty(), "data dir must contain files");
 
     let backup = tmp.path().join("backup");
-    let report = backup_data_dir(&data, &backup).unwrap();
+    let report = backup_when_unlocked(&data, &backup).unwrap();
     assert_eq!(report.files, before.len());
     assert!(verify_backup(&backup).is_ok());
 
@@ -556,7 +584,7 @@ fn offline_backup_refuses_unequal_column_lengths() {
 
     // Negative control: the healthy tree backs up fine (N=2 backups).
     let healthy = tmp.path().join("backup-healthy");
-    backup_data_dir(&data, &healthy).unwrap();
+    backup_when_unlocked(&data, &healthy).unwrap();
 
     // Force the sidecar-less (never-checkpointed) state: with a
     // sidecar present, recorded lengths already refuse truncations
@@ -1078,7 +1106,7 @@ fn running_server_lock_blocks_backup_and_restore() {
     }
     wait_data_dir_unlocked(&data);
     let backup = tmp.path().join("backup");
-    backup_data_dir(&data, &backup).unwrap();
+    backup_when_unlocked(&data, &backup).unwrap();
     let backup_tree = tree_map(&backup.join("data"));
 
     // Start a real server process holding the data-dir lock.
@@ -1171,6 +1199,17 @@ fn running_server_lock_blocks_backup_and_restore() {
     assert_eq!(tree_map(&other), backup_tree);
 
     child.kill();
+    // #398: assert the reap explicitly (ChildGuard::kill waits,
+    // but make the stopped-server precondition checkable rather
+    // than implicit in a destructor-style helper), then wait for
+    // the lock itself, before backing up the stopped dir. (The
+    // lock fd is CLOEXEC — verified via /proc fdinfo flags
+    // 02100002 on dev-02 — so no spawn inherits it; a lingering
+    // holder here can only be a not-yet-exited process or a
+    // not-yet-released in-process guard, both transient.)
+    let exited = wait_exit(&mut child.0, Duration::from_secs(30));
+    assert!(exited.is_some(), "server child must exit after kill");
+    wait_data_dir_unlocked(&data);
 
     // Once the server stops, backup succeeds again.
     let stopped_backup = tmp.path().join("stopped-backup");

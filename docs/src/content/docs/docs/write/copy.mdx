@@ -1,0 +1,163 @@
+---
+title: Copy
+description: Load and export data in bulk with COPY, using CSV files from your computer or the server.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+`COPY` moves many rows at once, into a table or out of it. It reads and writes
+CSV, tab-separated text and the PostgreSQL binary format, and works with `psql`
+and PostgreSQL drivers.
+
+A `COPY` into a table stores **all of its rows or none**. Other sessions see no
+rows until the whole load has finished.
+
+## Load a CSV file from your computer
+
+In `psql`, `\copy` reads a file on your computer and sends it to the server.
+Given this `readings.csv`:
+
+```text title="readings.csv"
+ts,sensor,temperature
+2026-12-11 10:00:00,boiler,71.5
+2026-12-11 10:10:00,boiler,72.0
+2026-12-11 10:10:00,freezer,-18.0
+```
+
+create the table and load it:
+
+```text
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+\copy readings FROM 'readings.csv' WITH (FORMAT csv, HEADER match)
+COPY 3
+```
+
+`HEADER match` checks that the names in the first line are your column names, in
+order. `HEADER` alone skips the first line without checking.
+
+To load files whose columns are in another order, or that lack some, list the
+columns in the order of the file:
+
+```text
+\copy readings (sensor, ts, temperature) FROM 'other.csv' WITH (FORMAT csv, HEADER)
+```
+
+You can also pipe the data in:
+
+```sh
+psql -h 127.0.0.1 -U esuyo -d esuyo \
+  -c "\copy readings FROM pstdin WITH (FORMAT csv, HEADER match)" < readings.csv
+```
+
+Drivers use `COPY ... FROM STDIN` through their own copy functions. See the
+[client guides](/docs/connect/).
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `FORMAT` | `text` (the default, tab-separated), `csv` or `binary` |
+| `HEADER` | The first line holds column names |
+| `DELIMITER` | The character between fields, such as `'\|'` |
+| `NULL` | The text that means `NULL`, such as `'NA'` |
+| `QUOTE`, `ESCAPE` | CSV quoting characters |
+
+In CSV, an empty field is `NULL` and `""` is an empty string. The files must be
+UTF-8.
+
+## When a row is bad
+
+The error names the line and, where it can, the column. Nothing is loaded, so
+you can fix the file and run the same command again.
+
+```text
+ERROR:  line 2: column "x": type error: invalid long literal: "bad"
+CONTEXT:  COPY c, line 2, column x: "2026-12-11 10:00:00,a,bad"
+```
+
+Constraints apply too: a `NOT NULL`, `CHECK` or unique violation rejects the
+whole load.
+
+<Aside type="tip">
+- Load tables that have a [primary key](/docs/model/keys-and-constraints/) with
+  `INSERT ... ON CONFLICT`.
+- Keep CSV data in its own file and load it with `\copy`.
+- Add a unique index if the same file could be loaded twice.
+</Aside>
+
+## Export
+
+`\copy ... TO` writes a file on your computer. Use a table name, or a query in
+parentheses:
+
+```text
+\copy readings TO 'all.csv' WITH (FORMAT csv, HEADER)
+\copy (SELECT * FROM readings WHERE sensor = 'boiler') TO 'boiler.csv' WITH (FORMAT csv, HEADER)
+```
+
+`COPY readings TO STDOUT` sends the rows to your client.
+
+## Files on the server
+
+`COPY` can also read and write files on the server's machine. This is off until
+you start the server with a directory for those files (Linux only):
+
+```sh
+mkdir import
+./target/release/esuyo-server --data-dir ./db --password-file ./db.password \
+    --copy-dir ./import
+```
+
+The directory must already exist and be separate from the data directory. Paths
+are relative to it, and nothing outside it can be reached.
+
+Only a superuser can use these server files; table privileges on their own are
+not enough. It is your session's current role that counts, after any
+`SET ROLE`. After `SET ROLE` to a role that is not a superuser, server-side
+`COPY` is refused until you `RESET ROLE`, even when that role holds the table
+privileges. A grant on its own is enough for the client forms:
+`COPY ... FROM STDIN` needs `INSERT`, and `COPY ... TO STDOUT`, `\copy` and the
+driver copy functions follow their table privileges, with no superuser needed.
+Server files are the exception: a table grant never reaches a file on the
+server, and creating a role named `pg_read_server_files` or
+`pg_write_server_files` grants nothing. See
+[Users and privileges](/docs/run/users-and-privileges/).
+Through the [gateway](/docs/run/gateway/), the same rule follows your login,
+not the gateway's backend login.
+
+```sql
+CREATE TABLE stock (ts TIMESTAMP, item SYMBOL, quantity BIGINT);
+INSERT INTO stock VALUES
+  ('2026-12-11 10:00:00', 'bolt', 500),
+  ('2026-12-11 11:00:00', 'nut', 200);
+
+COPY stock TO 'stock.csv' WITH (FORMAT csv, HEADER);
+COPY stock FROM 'stock.csv' WITH (FORMAT csv, HEADER match);
+SELECT item, count(*) FROM stock GROUP BY item ORDER BY item;
+```
+
+```text title="Result"
+ item | count
+------+-------
+ bolt |     2
+ nut  |     2
+(2 rows)
+```
+
+`COPY ... TO` does not replace an existing file unless you add `OVERWRITE`:
+
+```sql
+-- expect-error
+COPY stock TO 'stock.csv' WITH (FORMAT csv);
+```
+
+```sql
+COPY stock TO 'stock.csv' WITH (FORMAT csv, HEADER, OVERWRITE);
+```
+
+Run a server-side `COPY ... FROM` outside a
+[transaction](/docs/write/transactions/) block. For files larger than 1 GiB,
+raise `--copy-file-max-bytes`.
+
+Superusers share this folder with each other. Use it for files that your
+superusers may read and replace, and keep other files for your applications
+on your own machines, moved with `\copy` or a driver copy function.

@@ -649,13 +649,24 @@ pub fn set_epoch_marker_fault(armed: bool) {
 /// Arm the one-shot checkpoint-sync delay on the calling thread.
 #[cfg(any(test, feature = "fault-inject"))]
 pub fn set_checkpoint_sync_delay_ms(ms: u64) {
+    if ms > 0 {
+        CHECKPOINT_SYNC_DELAY_REACHED.store(false, Ordering::SeqCst);
+    }
     CHECKPOINT_SYNC_DELAY_MS.with(|c| c.set(ms));
+}
+
+/// Whether the checkpoint-sync delay hook has been entered since it
+/// was last armed (#564 event evidence, replacing a fixed sleep).
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn checkpoint_sync_delay_reached() -> bool {
+    CHECKPOINT_SYNC_DELAY_REACHED.load(Ordering::SeqCst)
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 pub(super) fn checkpoint_sync_delay_hook() {
     let ms = CHECKPOINT_SYNC_DELAY_MS.with(|c| c.take());
     if ms > 0 {
+        CHECKPOINT_SYNC_DELAY_REACHED.store(true, Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 }

@@ -1,0 +1,129 @@
+---
+title: Window joins
+description: Aggregate the rows of another table inside a time window around each row.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+A window join answers questions about what happened **around** each event: the
+average bid in the minute around a trade, the number of errors before a restart,
+the highest temperature before an alarm. It keeps every left row and aggregates
+the right rows whose time falls in a window around it.
+
+```sql
+CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, price DOUBLE);
+INSERT INTO trades VALUES
+  ('2026-12-11 09:31:00', 'ACME', 101.0),
+  ('2026-12-11 09:35:00', 'ACME', 102.5);
+
+CREATE TABLE quotes (ts TIMESTAMP, sym SYMBOL, bid DOUBLE, bid_size LONG);
+INSERT INTO quotes VALUES
+  ('2026-12-11 09:29:00', 'ACME', 99.0, 100),
+  ('2026-12-11 09:30:30', 'ACME', 100.0, 200),
+  ('2026-12-11 09:31:00', 'ACME', 101.0, 300),
+  ('2026-12-11 09:31:45', 'ACME', 102.0, 400),
+  ('2026-12-11 09:33:00', 'ACME', 103.0, 500);
+```
+
+## Only the rows in the window
+
+`ON` holds the equality columns. `RANGE BETWEEN` sets the window around each left
+row, and both ends are included. Add `WJ1` to use only the rows inside it.
+
+```sql
+SELECT t.ts, t.price,
+       count(q.bid) AS quotes, min(q.bid) AS low, max(q.bid) AS high,
+       avg(q.bid) AS avg_bid
+FROM trades t
+WINDOW JOIN quotes q ON (t.sym = q.sym)
+  RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING WJ1
+ORDER BY t.ts;
+```
+
+```text title="Result"
+         ts          | price | quotes | low | high | avg_bid
+---------------------+-------+--------+-----+------+---------
+ 2026-12-11 09:31:00 |   101 |      3 | 100 |  102 |     101
+ 2026-12-11 09:35:00 | 102.5 |      0 |     |      |
+(2 rows)
+```
+
+The second trade has no quote within a minute, so its count is 0 and the other
+aggregates are `NULL`.
+
+## Include the quote already in force
+
+Without `WJ1`, the window also holds one extra row: the newest match before the
+window starts. For prices this is usually what you want, because that quote was
+still valid when the window opened.
+
+```sql
+SELECT t.ts, count(q.bid) AS quotes, first(q.bid) AS first_bid,
+       last(q.bid) AS last_bid, avg(q.bid) AS avg_bid
+FROM trades t
+WINDOW JOIN quotes q ON (t.sym = q.sym)
+  RANGE BETWEEN 1m PRECEDING AND 1m FOLLOWING
+ORDER BY t.ts;
+```
+
+```text title="Result"
+         ts          | quotes | first_bid | last_bid | avg_bid
+---------------------+--------+-----------+----------+---------
+ 2026-12-11 09:31:00 |      4 |        99 |      102 |   100.5
+ 2026-12-11 09:35:00 |      1 |       103 |      103 |     103
+(2 rows)
+```
+
+<Aside title="How it behaves">
+The default includes that earlier row in every aggregate, so `count` can be one
+more than you expect and `sum` of sizes counts it too. Use `WJ1` for counts and
+totals of what happened inside the window.
+</Aside>
+
+## Look backwards or forwards only
+
+A bound can be an interval with `PRECEDING` or `FOLLOWING`, `CURRENT ROW`, or
+`UNBOUNDED`. This sums the quoted size in the two minutes up to each trade.
+
+```sql
+SELECT t.ts, sum(q.bid_size) AS size, sum(q.bid * q.bid_size) / sum(q.bid_size) AS vwap
+FROM trades t
+WINDOW JOIN quotes q ON (t.sym = q.sym)
+  RANGE BETWEEN 2m PRECEDING AND CURRENT ROW WJ1
+ORDER BY t.ts;
+```
+
+```text title="Result"
+         ts          | size |        vwap
+---------------------+------+--------------------
+ 2026-12-11 09:31:00 |  600 | 100.33333333333333
+ 2026-12-11 09:35:00 |  500 |                103
+(2 rows)
+```
+
+## Rules for the query
+
+- Inside aggregates, use columns of the right table only.
+- Each `WHERE` condition must use one table. A condition on the right table
+  removes rows before the window is filled.
+- To group the output or run a window function over it, put the join in
+  parentheses and query it.
+
+```sql
+SELECT count(*) AS trades, sum(quotes) AS quotes FROM (
+  SELECT t.ts, count(q.bid) AS quotes
+  FROM trades t
+  WINDOW JOIN quotes q ON (t.sym = q.sym)
+    RANGE BETWEEN 5m PRECEDING AND CURRENT ROW WJ1
+  WHERE t.price > 100 AND q.bid_size >= 200
+) AS w;
+```
+
+```text title="Result"
+ trades | quotes
+--------+--------
+      2 |      6
+(1 row)
+```
+
+For one row per trade rather than an aggregate, use an
+[as-of join](/docs/query/as-of-joins/).

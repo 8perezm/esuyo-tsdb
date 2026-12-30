@@ -570,6 +570,15 @@ impl crate::Engine {
             return Ok(0);
         }
         let mut applied = state.applied_seq();
+        // #613 follow-up: the persisted high-water mark before any
+        // floor clamp/rewind below. Restored at the end of replay
+        // (see the `set_applied` block) so the in-memory rewind
+        // cannot move the watermark backwards past evidence a
+        // previous boot persisted — e.g. a snapshot follower whose
+        // retained WAL ends at the snapshot base while the
+        // persisted applied already covers an applied tail record
+        // the local WAL no longer holds (`snapshot_two_phase`).
+        let boot_applied = applied;
         // A seal/vacuum/close record whose background publish had
         // not landed when the data watermark checkpointed past it
         // must replay even though `applied_seq` already covers it:
@@ -592,6 +601,25 @@ impl crate::Engine {
         if applied_floor < applied {
             applied = applied_floor;
         }
+        // #613: `load_replay_scope` clamps the applied replay
+        // floor to the synced data floor (see there), so the
+        // clamp above already starts this loop at the data floor
+        // whenever persisted applied ran ahead of it. Rewind the
+        // IN-MEMORY applied watermark to the loop start as well
+        // (Raft `applied_state` precedent): window records must
+        // not read as already-applied inside the apply guards
+        // (`replay` shape-discard relaxation, stale/ghost skips),
+        // or a torn pre-ALTER/COPY landing discards silently
+        // instead of landing positionally. Fresh-window applies
+        // advance it record by record; the end-of-replay
+        // `set_applied` below restores the high-water mark.
+        // The persisted file is untouched (rewind is in-memory
+        // only and recomputes identically next boot).
+        let data_floor = state.replay_floor();
+        if data_floor < applied {
+            applied = data_floor;
+        }
+        state.rewind_applied_in_memory(applied);
         // Snapshot base / compacted prefix: if the retained WAL starts
         // beyond the persisted applied seq, adopt the base. This also
         // covers a lazily-persisted applied_seq (see
@@ -617,6 +645,10 @@ impl crate::Engine {
         // (table, CREATE epoch) during this replay, so a persistent
         // gap fails loudly instead of looping.
         let mut healed_generations: std::collections::HashSet<(String, u64)> = Default::default();
+        // Set only by the startup-heal rewind below, which
+        // intentionally replays a damaged generation from its
+        // CREATE: the high-water restore must not override it.
+        let mut heal_rewound = false;
         'restart: loop {
             let mut restart = false;
             'replay: loop {
@@ -696,6 +728,7 @@ impl crate::Engine {
                                 self.clear_tx_registry();
                                 self.load_replay_scope()?;
                                 applied = rewind_to;
+                                heal_rewound = true;
                                 restart = true;
                                 break 'replay;
                             }
@@ -753,8 +786,20 @@ impl crate::Engine {
         if state.is_write_allowed() {
             self.abort_open_txs()?;
         }
-        if applied > state.applied_seq() {
-            state.set_applied(applied)?;
+        // #613 follow-up: never end replay below the persisted
+        // boot high-water mark (the #613 rewind above is in-memory
+        // scratch for the apply guards, not a watermark rollback):
+        // when the retained WAL ends below `boot_applied` (snapshot
+        // base shape), the loop's last record is not the high-water
+        // mark — the persisted value is. The startup-heal path is
+        // the one intentional exception.
+        let target = if heal_rewound {
+            applied
+        } else {
+            applied.max(boot_applied)
+        };
+        if target > state.applied_seq() {
+            state.set_applied(target)?;
         }
         // End of replay: certification resumes for the bytes replay
         // itself wrote/verified (rule 6), still subject to the
@@ -1365,15 +1410,62 @@ impl crate::Engine {
             // the previous incarnation drained on shutdown, so
             // cutting below the seeded published-looking physical
             // count strands no mapping.
-            match handle.truncate_partition_date_at_boot(date, proven_rows) {
+            // #556/mg78: cutting a marked published-copy generation
+            // to the log-proven 0 in place leaves an emptied husk;
+            // the replayed COPY would then flip a FRESH gen-N
+            // beside it and node file sets would diverge from
+            // peers that never rewound. Remove the marked husk
+            // generation instead (boot-only: this incarnation
+            // serves no readers yet): the replay re-flips a fresh
+            // gen-000001 exactly like peers. Publishes never reuse
+            // a generation name (#578). Manifest-covered
+            // partitions keep the certified-restore path below.
+            let mut husk_cleared = false;
+            if proven_rows == 0 && !manifest_covered {
+                if let Some(part_path) = part_path_for(&table, date, &handle) {
+                    let _ = handle.drop_partition_writer(date);
+                    match crate::partition::remove_live_marked_generation(&part_path) {
+                        Ok(true) => {
+                            husk_cleared = true;
+                            handle.invalidate_date_bg(date);
+                            crate::log_line!(
+                                "[repl] startup heal: table {table:?} partition {date}: \
+                                 removed marked published-copy generation husk \
+                                 ({physical} surplus rows belonged to entries absent \
+                                 from the surviving log and will re-land iff the \
+                                 leader replicates them)"
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => crate::log_line!(
+                            "[repl] startup heal: table {table:?} partition {date}: \
+                             marked husk removal failed ({e}); truncating in place"
+                        ),
+                    }
+                }
+            }
+            match if husk_cleared {
+                // The removal already cut the bytes; this call
+                // resets the visible watermark to the actual
+                // post-removal physical count (0 — every column
+                // missing under the legacy root is the allowed
+                // interrupted-creation shape), so no stale
+                // visible>physical watermark survives the husk
+                // removal (startup_heal torn-edge cases).
+                handle.truncate_partition_date_at_boot(date, 0)
+            } else {
+                handle.truncate_partition_date_at_boot(date, proven_rows)
+            } {
                 Ok(actual) => {
-                    crate::log_line!(
-                        "[repl] startup heal: table {table:?} partition {date}: truncated \
-                         {physical} physical rows to the log-proven {proven_rows} \
-                         ({actual} rows remain; surplus rows belonged to entries absent \
-                         from the surviving log and will re-land iff the leader \
-                         replicates them)"
-                    );
+                    if !husk_cleared {
+                        crate::log_line!(
+                            "[repl] startup heal: table {table:?} partition {date}: truncated \
+                             {physical} physical rows to the log-proven {proven_rows} \
+                             ({actual} rows remain; surplus rows belonged to entries absent \
+                             from the surviving log and will re-land iff the leader \
+                             replicates them)"
+                        );
+                    }
                     // #459 §5.2 step 3: restore the certified
                     // overlay pointers (or remove uncertified ones
                     // the manifest certifies none of) + `.closed` /

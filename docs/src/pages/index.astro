@@ -1,0 +1,379 @@
+---
+// Product page, served at /tsdb.
+import '@fontsource-variable/inter';
+import '@fontsource-variable/space-grotesk';
+import '@fontsource-variable/jetbrains-mono';
+import '../styles/tokens.css';
+import '../styles/product.css';
+import { Code } from 'astro:components';
+import ThemeProvider from '../components/ThemeProvider.astro';
+import codeTheme from '../styles/code-theme.mjs';
+import { GITHUB_URL } from '../site.mjs';
+// Real results, produced by scripts/gen_showcase.py. Times are seconds after 09:30.
+import data from '../data/showcase.json';
+import headFont from '@fontsource-variable/space-grotesk/files/space-grotesk-latin-wght-normal.woff2?url';
+import textFont from '@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const docs = `${base}/docs/`;
+const home = new URL(`${base}/`, Astro.site).href;
+const title = 'esuyo tsdb: time-series database with SQL';
+const description = 'An open source time-series database for prices, sensor readings and events. Query it in SQL with the PostgreSQL client you already use.';
+const structured = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    { '@type': 'WebSite', name: 'esuyo tsdb', url: home, inLanguage: 'en' },
+    {
+      '@type': 'SoftwareApplication',
+      name: 'esuyo tsdb',
+      description,
+      url: home,
+      image: `${home}og.png`,
+      applicationCategory: 'DeveloperApplication',
+      operatingSystem: 'Linux',
+      license: 'https://www.apache.org/licenses/LICENSE-2.0',
+      offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' },
+    },
+  ],
+};
+const intervals = Object.keys(data.bars);
+const chart = JSON.stringify({ bars: data.bars, ticks: data.inputs.ticks });
+
+const clock = (s: number, withSeconds = false) => {
+  const t = 9.5 * 3600 + s;
+  const part = (n: number) => String(Math.floor(n)).padStart(2, '0');
+  return `${part(t / 3600)}:${part((t % 3600) / 60)}${withSeconds ? `:${part(t % 60)}` : ''}`;
+};
+// Keep a label only when it has room after the previous one.
+const spaced = (xs: number[], gap: number) => {
+  let last = -Infinity;
+  return xs.map((x) => (x - last >= gap ? ((last = x), true) : false));
+};
+
+// As-of join: each trade is tied to the quote the database matched it with.
+const asof = data.queries.asof.rows as (number | null)[][];
+const quotes = data.inputs.quotes as number[][];
+const ax = (s: number) => 24 + (s / 45) * 632;
+const quoteLabels = spaced(quotes.map((q) => ax(q[0])), 50);
+const tradeLabels = spaced(asof.map((t) => ax(t[0]!)), 50);
+
+// Latest values: every reading on its device's line, the returned one marked.
+const latest = data.queries.latest.rows as [string, number, number][];
+const readings = data.inputs.readings as [number, string, number][];
+const lx = (s: number) => 112 + (s / 3600) * 440;
+const ly = (i: number) => 34 + i * 54;
+
+// Moving average.
+const moving = data.queries.moving.rows as number[][];
+const top = Math.max(...moving.map((m) => m[1]));
+const mx = (s: number) => 44 + (s / 3600) * 616;
+const my = (v: number) => 268 - (v / top) * 250;
+const average = moving.map((m, i) => `${i ? 'L' : 'M'}${mx(m[0]).toFixed(1)} ${my(m[2]).toFixed(1)}`).join('');
+
+// Illustration of daily partitions.
+const days = Array.from({ length: 30 }, (_, i) => ({
+  size: i === 29 ? 42 : Math.round(66 + 20 * Math.sin(i * 1.7) + 12 * Math.sin(i * 0.6)),
+  kind: i === 29 ? 'today' : i > 15 ? 'recent' : 'older',
+}));
+
+const operations = [
+  ['Online backup', 'Back up while the server keeps working, in full or only what changed.'],
+  ['Point-in-time recovery', 'Restore to the moment before something went wrong.'],
+  ['Users and roles', 'Give each application its own login and privileges.'],
+  ['Materialized views', 'Store a summary and read it like a table.'],
+  ['Transactions', 'Commit several changes together, or none of them.'],
+  ['Health and metrics', 'Endpoints your monitoring can watch.'],
+];
+
+// The time-series keywords are not in the standard SQL grammar.
+const timeKeywords = [{
+  postprocess: (html: string) => html.replace(/\b(ASOF|LATEST|SAMPLE)\b/g, '<b class="kw">$1</b>'),
+}];
+const python = `import psycopg
+
+conn = psycopg.connect(
+    "host=127.0.0.1 port=5432 dbname=esuyo "
+    "user=esuyo password=Change-this-1!")
+
+for row in conn.execute("""
+        SELECT device, ts, temperature FROM readings
+        LATEST ON ts PARTITION BY device"""):
+    print(row)`;
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{title}</title>
+  <meta name="description" content={description} />
+  <link rel="canonical" href={home} />
+  <link rel="sitemap" href={`${base}/sitemap-index.xml`} />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="esuyo tsdb" />
+  <meta property="og:title" content={title} />
+  <meta property="og:description" content={description} />
+  <meta property="og:url" content={home} />
+  <meta property="og:image" content={`${home}og.png`} />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="esuyo tsdb: SQL for things that happen over time" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="preload" as="font" type="font/woff2" href={headFont} crossorigin />
+  <link rel="preload" as="font" type="font/woff2" href={textFont} crossorigin />
+  <script is:inline type="application/ld+json" set:html={JSON.stringify(structured).replace(/</g, '\\u003c')} />
+  <link rel="icon" type="image/svg+xml" href={`${base}/favicon.svg`} />
+  <ThemeProvider />
+</head>
+<body>
+  <div class="field hero">
+    <header>
+      <a class="mark" href={`${base}/`}><i></i>esuyo tsdb</a>
+      <nav>
+        <a href={docs}>Docs</a>
+        <a href={`${docs}install/`}>Install</a>
+        {GITHUB_URL && <a href={GITHUB_URL}>GitHub</a>}
+        <button class="theme" type="button" aria-label="Switch between light and dark theme">
+          <svg class="moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /></svg>
+          <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></svg>
+        </button>
+      </nav>
+    </header>
+
+    <div class="wrap">
+      <h1>SQL for things that happen over&nbsp;time</h1>
+      <div class="intro">
+        <div>
+          <p>esuyo tsdb is a time-series database. Store prices, readings or events as they arrive, and query them with the PostgreSQL client you already use.</p>
+          <p class="open">Every feature is included and open source: clustering, replication, backups and access control.</p>
+        </div>
+        <div class="actions">
+          <a class="btn solid" href={`${docs}quick-start/`}>Quick start</a>
+          <a class="btn" href={docs}>Read the docs</a>
+        </div>
+      </div>
+      <div class="ask">
+        <code>FROM trades SAMPLE BY</code>
+        <div role="group" aria-label="Interval">
+          {intervals.map((i) => <button type="button" data-interval={i} aria-pressed={i === '1m' ? 'true' : 'false'}>{i}</button>)}
+        </div>
+        <output id="readout"></output>
+      </div>
+    </div>
+    <canvas id="chart" data-chart={chart} role="img" aria-label="An hour of sample trades, drawn as price bars at the chosen interval"></canvas>
+  </div>
+
+  <main>
+    <section class="wrap question">
+      <div>
+        <h2>What was the quote when each trade happened?</h2>
+        <p>An as-of join looks back from every trade to the latest quote before it. The two trades at the start came before any quote, so they keep an empty one.</p>
+        <Code code={data.queries.asof.sql} lang="sql" theme={codeTheme} transformers={timeKeywords} />
+      </div>
+      <figure><svg viewBox="0 0 680 320" role="img" aria-label="Each trade linked to the quote it was matched with">
+        <text class="lane" x="24" y="26">quotes (bid)</text>
+        <text class="lane" x="24" y="312">trades (price)</text>
+        <line class="axis" x1="24" x2="656" y1="90" y2="90" /><line class="axis" x1="24" x2="656" y1="246" y2="246" />
+        {asof.map((t) => t[2] !== null && (
+          <path class="link" d={`M${ax(t[0]!)} 246C${ax(t[0]!)} 170 ${ax(t[2])} 170 ${ax(t[2])} 90`} />
+        ))}
+        {quotes.map((q, i) => <g><rect class="quote" x={ax(q[0]) - 5} y="85" width="10" height="10" transform={`rotate(45 ${ax(q[0])} 90)`} />{quoteLabels[i] && <text x={ax(q[0])} y="66" text-anchor="middle">{q[1].toFixed(2)}</text>}</g>)}
+        {asof.map((t, i) => <g><circle class={t[2] === null ? 'trade none' : 'trade'} cx={ax(t[0]!)} cy="246" r="6" />{tradeLabels[i] && <text x={ax(t[0]!)} y="277" text-anchor="middle">{t[1]!.toFixed(2)}</text>}</g>)}
+      </svg></figure>
+    </section>
+
+    <section class="wrap question">
+      <div>
+        <h2>What does every device say right now?</h2>
+        <p>Devices report on their own schedule. One clause returns the newest row for each of them.</p>
+        <Code code={data.queries.latest.sql} lang="sql" theme={codeTheme} transformers={timeKeywords} />
+      </div>
+      <figure class="fit"><svg viewBox="0 0 680 300" role="img" aria-label="Readings from five devices with the newest value of each">
+        {latest.map(([device, ts, value], i) => (
+          <g>
+            <text x="0" y={ly(i) + 5}>{device}</text>
+            <line class="axis" x1="112" x2="552" y1={ly(i)} y2={ly(i)} />
+            {readings.filter((r) => r[1] === device && r[0] !== ts).map((r) => <circle class="past" cx={lx(r[0])} cy={ly(i)} r="4" />)}
+            <line class="pull" x1={lx(ts)} x2="586" y1={ly(i)} y2={ly(i)} />
+            <circle class="now" cx={lx(ts)} cy={ly(i)} r="8" />
+            <text class="big" x="676" y={ly(i) + 9} text-anchor="end">{value.toFixed(1)}°</text>
+          </g>
+        ))}
+        {[0, 1800, 3600].map((s) => <text class="tick" x={lx(s)} y="294" text-anchor="middle">{clock(s)}</text>)}
+      </svg></figure>
+    </section>
+
+    <section class="wrap question">
+      <div>
+        <h2>Is the service slowing down?</h2>
+        <p>Single requests are noisy. A window function averages the last 25, and the slow spell stands out.</p>
+        <Code code={data.queries.moving.sql} lang="sql" theme={codeTheme} transformers={timeKeywords} />
+      </div>
+      <figure><svg viewBox="0 0 680 300" role="img" aria-label="Response times with their moving average">
+        {[0, 50, 100].map((v) => <g><line class="axis" x1="44" x2="660" y1={my(v)} y2={my(v)} /><text class="tick" x="36" y={my(v) + 4} text-anchor="end">{v}</text></g>)}
+        {moving.map((m) => <circle class="dot" cx={mx(m[0]).toFixed(1)} cy={my(m[1]).toFixed(1)} r="2" />)}
+        <path class="average" d={average} />
+        {[0, 1200, 2400, 3600].map((s) => <text class="tick" x={mx(s)} y="294" text-anchor="middle">{clock(s)}</text>)}
+      </svg></figure>
+    </section>
+
+    <section class="night">
+      <div class="wrap">
+        <h2>Every day gets its own place on disk</h2>
+        <div class="days" aria-hidden="true">{days.map((d) => <i class={d.kind} style={`height:${d.size}%`}></i>)}</div>
+        <dl class="ages">
+          <div class="older"><dt>Older days</dt><dd>Move them to cheaper storage and keep querying them.</dd></div>
+          <div class="recent"><dt>Recent days</dt><dd>Cluster them by key, so each device or symbol sits together.</dd></div>
+          <div class="today"><dt>Today</dt><dd>New rows land here, inserted by your application or loaded with COPY.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="wrap running">
+      <div class="included">
+        <h2>Every feature is included</h2>
+        <p>The whole database is open source under the Apache 2.0 license.</p>
+      </div>
+      <div>
+        <h3>Lose a server, keep the database</h3>
+        <p>Servers in a cluster hold the same data and elect a leader. When the leader stops, the others elect a new one.</p>
+        <div class="cluster">
+          <div class="nodes"><span class="leader"><b>1</b><small></small></span><span><b>2</b><small></small></span><span><b>3</b><small></small></span></div>
+          <button class="btn" type="button" id="stop">Stop the leader</button>
+          <p class="hint">An illustration of an election, not a live cluster.</p>
+        </div>
+      </div>
+      <dl class="operations">{operations.map(([t, d]) => <div><dt>{t}</dt><dd>{d}</dd></div>)}</dl>
+    </section>
+
+    <section class="wrap question connect">
+      <div>
+        <h2>Your client already works</h2>
+        <p>esuyo tsdb speaks the PostgreSQL protocol. It has been tested with psql and clients for Python, Java, Node.js, TypeScript, Go and C#.</p>
+      </div>
+      <div>
+        <Code code={python} lang="python" theme={codeTheme} />
+        <Code code="psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo" lang="bash" theme={codeTheme} />
+      </div>
+    </section>
+  </main>
+
+  <div class="field close"><div class="wrap">
+    <h2>One program, one table, first&nbsp;query</h2>
+    <div class="actions"><a class="btn solid" href={`${docs}install/`}>Install on Linux</a><a class="btn" href={`${docs}quick-start/`}>See the quick start</a></div>
+  </div></div>
+  <footer class="wrap"><span>esuyo tsdb</span><span>Apache 2.0</span><a href={docs}>Docs</a>{GITHUB_URL && <a href={GITHUB_URL}>GitHub</a>}</footer>
+
+  <script>
+    const root = document.documentElement;
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    // Hero chart: bars for the chosen interval over the trades they came from.
+    type Bar = [number, number, number, number, number];
+    const canvas = document.querySelector<HTMLCanvasElement>('#chart')!;
+    const readout = document.querySelector<HTMLOutputElement>('#readout')!;
+    const data: { bars: Record<string, Bar[]>; ticks: [number, number][] } = JSON.parse(canvas.dataset.chart!);
+    const prices = data.ticks.map((t) => t[1]);
+    const low = Math.min(...prices), high = Math.max(...prices);
+    let interval = '1m', grow = still ? 1 : 0, hover = -1, frame = 0;
+
+    const clock = (s: number) => new Date((9.5 * 3600 + s) * 1000).toISOString().slice(11, 19);
+
+    function draw() {
+      const w = canvas.clientWidth, h = canvas.clientHeight, dpr = devicePixelRatio || 1;
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+      }
+      const g = canvas.getContext('2d')!, css = getComputedStyle(canvas);
+      const ink = css.getPropertyValue('--ink').trim(), field = css.getPropertyValue('--field').trim();
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, w, h);
+      const x = (s: number) => (s / 3600) * w;
+      const y = (p: number) => 14 + (1 - (p - low) / (high - low)) * (h - 60);
+      g.fillStyle = g.strokeStyle = ink;
+
+      g.font = `500 12px 'JetBrains Mono Variable', monospace`;
+      const every = w < 700 ? 1200 : 600;
+      for (let s = every; s < 3600; s += every) {
+        g.globalAlpha = 0.16; g.fillRect(Math.round(x(s)), 0, 1, h - 28);
+        g.globalAlpha = 0.75; g.textAlign = 'center'; g.fillText(clock(s).slice(0, 5), x(s), h - 10);
+      }
+      g.globalAlpha = 0.3;
+      for (const [s, p] of data.ticks) { g.beginPath(); g.arc(x(s), y(p), 1.7, 0, 7); g.fill(); }
+
+      const bars = data.bars[interval], slot = w / bars.length, body = Math.max(2, Math.min(slot * 0.62, 90));
+      g.lineWidth = slot > 40 ? 2.5 : slot > 9 ? 1.75 : 1;
+      bars.forEach(([s, open, hi, lo, close], i) => {
+        // Bars open from left to right, each from its own middle.
+        const t = Math.max(0, Math.min(1, grow * 2 - i / bars.length));
+        if (!t) return;
+        const ease = 1 - (1 - t) ** 3, mid = (open + close) / 2;
+        const at = (p: number) => y(mid + (p - mid) * ease);
+        const cx = x(s) + slot / 2, y1 = at(Math.max(open, close)), y2 = at(Math.min(open, close));
+        g.globalAlpha = hover < 0 || hover === i ? 1 : 0.35;
+        g.beginPath(); g.moveTo(cx, at(hi)); g.lineTo(cx, at(lo)); g.stroke();
+        // Rising bars are hollow, falling bars are solid.
+        g.fillStyle = close >= open ? field : ink;
+        g.beginPath(); g.rect(cx - body / 2, y1, body, Math.max(1.5, y2 - y1)); g.fill(); g.stroke();
+        g.fillStyle = ink;
+      });
+      g.globalAlpha = 1;
+
+      if (hover >= 0) {
+        const b = bars[hover];
+        readout.textContent = `${clock(b[0])}  open ${b[1].toFixed(2)}  high ${b[2].toFixed(2)}  low ${b[3].toFixed(2)}  close ${b[4].toFixed(2)}`;
+      } else {
+        readout.textContent = `${data.ticks.length.toLocaleString('en')} trades become ${bars.length} bars`;
+      }
+    }
+    function play() {
+      cancelAnimationFrame(frame);
+      if (still) { grow = 1; draw(); return; }
+      const begin = performance.now();
+      const run = (now: number) => {
+        grow = Math.min(1, Math.max(0, now - begin) / 900);
+        draw();
+        if (grow < 1) frame = requestAnimationFrame(run);
+      };
+      frame = requestAnimationFrame(run);
+    }
+    document.querySelectorAll<HTMLButtonElement>('[data-interval]').forEach((button, _, all) => {
+      button.onclick = () => {
+        interval = button.dataset.interval!; hover = -1;
+        all.forEach((b) => b.setAttribute('aria-pressed', String(b === button)));
+        play();
+      };
+    });
+    canvas.onpointermove = (e) => {
+      const n = data.bars[interval].length;
+      hover = Math.max(0, Math.min(n - 1, Math.floor((e.offsetX / canvas.clientWidth) * n)));
+      draw();
+    };
+    canvas.onpointerleave = () => { hover = -1; draw(); };
+    addEventListener('resize', draw);
+    document.fonts.ready.then(draw);
+    play();
+
+    document.querySelector<HTMLButtonElement>('button.theme')!.onclick = () => {
+      const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
+      root.dataset.theme = next;
+      try { localStorage.setItem('starlight-theme', next); } catch (e) {}
+      draw();
+    };
+
+    // Cluster illustration: stop the leader, elect the next server, bring the first one back.
+    const nodes = [...document.querySelectorAll<HTMLElement>('.nodes span')];
+    const stop = document.querySelector<HTMLButtonElement>('#stop')!;
+    const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    stop.onclick = async () => {
+      const old = nodes.findIndex((n) => n.classList.contains('leader'));
+      stop.disabled = true;
+      nodes[old].className = 'down'; stop.textContent = 'Electing a new leader';
+      await wait(1300);
+      nodes[(old + 1) % 3].className = 'leader'; stop.textContent = `Server ${((old + 1) % 3) + 1} leads`;
+      await wait(1700);
+      nodes[old].className = ''; stop.textContent = 'Stop the leader'; stop.disabled = false;
+    };
+  </script>
+</body>
+</html>

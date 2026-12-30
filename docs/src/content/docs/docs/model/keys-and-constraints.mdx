@@ -1,0 +1,119 @@
+---
+title: Keys and constraints
+description: Primary keys, unique and check constraints, defaults, generated columns and upserts.
+---
+
+Constraints stop bad rows from being stored. A statement that breaks one fails
+and stores none of its rows.
+
+## Primary key
+
+A primary key makes a column, or a set of columns, unique across the whole table.
+Every row needs a value in its key columns, and the values stay fixed.
+
+```sql
+CREATE TABLE devices (id BIGINT PRIMARY KEY, name SYMBOL, firmware TEXT);
+INSERT INTO devices VALUES (1, 'boiler', '1.0'), (2, 'freezer', '1.0');
+```
+
+```sql
+-- expect-error
+INSERT INTO devices VALUES (3, 'pump', '1.0'), (1, 'fan', '1.0');
+```
+
+The second statement stored nothing, not even the row with `id` 3.
+
+For time-series data, the key usually includes the time column:
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, value DOUBLE,
+                       PRIMARY KEY (sensor, ts));
+INSERT INTO readings VALUES ('2026-12-11 10:00:00', 'boiler', 71.5);
+```
+
+Key columns can be booleans, integers, text, `SYMBOL`, `TIMESTAMP`, `NUMERIC`
+or `UUID`.
+
+## Upsert
+
+`ON CONFLICT` says what to do when a row with the same key exists: `DO NOTHING`
+skips the new row, and `DO UPDATE` changes the stored one. `EXCLUDED` is the row
+you tried to insert.
+
+```sql
+INSERT INTO readings VALUES ('2026-12-11 10:00:00', 'boiler', 72.0)
+ON CONFLICT (sensor, ts) DO UPDATE SET value = EXCLUDED.value;
+
+INSERT INTO devices VALUES (1, 'boiler', '9.9'), (3, 'pump', '1.0')
+ON CONFLICT (id) DO NOTHING;
+
+SELECT * FROM devices ORDER BY id;
+```
+
+```text title="Result"
+ id |  name   | firmware
+----+---------+----------
+  1 | boiler  | 1.0
+  2 | freezer | 1.0
+  3 | pump    | 1.0
+(3 rows)
+```
+
+## Unique, not null and check
+
+```sql
+CREATE TABLE trades (
+  ts       TIMESTAMP,
+  trade_id TEXT UNIQUE,
+  symbol   SYMBOL NOT NULL,
+  price    DOUBLE CHECK (price > 0),
+  quantity BIGINT,
+  CONSTRAINT quantity_not_zero CHECK (quantity <> 0)
+);
+```
+
+```sql
+-- expect-error
+INSERT INTO trades VALUES ('2026-12-11 10:00:00', 't1', 'ACME', -5.0, 10);
+```
+
+Rows with a `NULL` in a unique column do not conflict with each other. A `CHECK`
+accepts a row when its condition is `NULL`.
+
+## Defaults, serial and generated columns
+
+```sql
+CREATE TABLE jobs (
+  ts      TIMESTAMP DEFAULT now(),
+  id      BIGSERIAL,
+  state   SYMBOL DEFAULT 'new',
+  seconds BIGINT,
+  minutes BIGINT GENERATED ALWAYS AS (seconds / 60) STORED
+);
+INSERT INTO jobs (seconds) VALUES (300), (900);
+SELECT id, state, seconds, minutes FROM jobs ORDER BY id;
+```
+
+```text title="Result"
+ id | state | seconds | minutes
+----+-------+---------+---------
+  1 | new   |     300 |       5
+  2 | new   |     900 |      15
+(2 rows)
+```
+
+Each serial number is given out once, so numbers are unique but can have gaps. In
+a cluster with [automatic failover](/docs/run/automatic-failover/), create the
+ids in your application, for example as `UUID`.
+
+## Add or remove later
+
+```sql
+ALTER TABLE trades ADD CONSTRAINT quantity_limit CHECK (quantity < 1000000);
+ALTER TABLE trades DROP CONSTRAINT quantity_limit;
+```
+
+Adding a constraint checks the rows that are already there, and fails if one
+breaks it.
+
+Load tables that have a primary key with `INSERT ... ON CONFLICT`.

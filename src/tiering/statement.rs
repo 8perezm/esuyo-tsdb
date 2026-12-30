@@ -35,7 +35,7 @@ pub fn date_minus_days(date: Date, days: i64) -> Date {
 // ---------------------------------------------------------------------
 // SQL surface parsing (executed by the engine-level interceptor).
 
-/// A parsed tiering statement (see `docs/USER-GUIDE.md` tiering section).
+/// A parsed tiering statement (see <https://tsdb.esuyo.com/docs/run/storage-tiers/> tiering section).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TierStatement {
     /// `MOVE PARTITION '<date>' TO TIER <name>`

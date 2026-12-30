@@ -1,0 +1,65 @@
+---
+title: Memory limits
+description: Stop one large query from using all the server's memory.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+Sorting, grouping, window functions and joins can need a lot of memory. The
+server has a budget for each statement and one for all running statements. A
+statement that goes over is stopped, and the server and other sessions keep working.
+
+## Defaults
+
+| Limit | Flag | Environment variable | Default |
+|---|---|---|---|
+| One statement | `--query-memory-limit-bytes` | `ESUYO_QUERY_MEMORY_LIMIT_BYTES` | 1/8 of physical memory, at most 4 GiB |
+| All statements together | `--total-memory-limit-bytes` | `ESUYO_TOTAL_MEMORY_LIMIT_BYTES` | 1/4 of physical memory, at most 4 GiB |
+
+Flags take bytes. `0` turns a limit off.
+
+```sh
+esuyo-server --data-dir ./db --password-file ./db.password \
+    --query-memory-limit-bytes 2000000000 --total-memory-limit-bytes 6000000000
+```
+
+## When a query is too large
+
+The error has code `53200`. This is a server started with a limit of 20000000
+bytes, sorting 400,000 rows:
+
+```text
+ERROR:  53200: result would exceed the per-statement memory limit: query requires at least 25600000 bytes of memory, exceeding the per-query limit of 20000000 bytes
+```
+
+To make it fit:
+
+- Narrow the time range with a [time filter](/docs/query/time-filters/).
+- Add `LIMIT` to an `ORDER BY`. On the same server,
+  `SELECT v FROM ticks ORDER BY v DESC LIMIT 2` succeeds.
+- Select only the columns you need.
+- Summarize with [bars](/docs/query/bars/) instead of returning raw rows.
+
+`count(*)`, `max` and similar totals over the same 400,000 rows also succeed.
+
+## Change the limit for one session
+
+```sql
+SET esuyo_query_memory_limit = '256mb';
+SHOW esuyo_query_memory_limit;
+```
+
+```text title="Result"
+ esuyo_query_memory_limit
+--------------------------
+ 256mb
+(1 row)
+```
+
+`RESET esuyo_query_memory_limit` returns to the server's value. Every user can lower
+the limit for a session; a superuser can also raise it or set it to `0`.
+
+<Aside type="tip">
+Leave free memory on the machine for the rest of the server, and give applications
+an ordinary [role](/docs/run/users-and-privileges/), so that their limit is
+fixed.
+</Aside>

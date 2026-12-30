@@ -17,7 +17,7 @@ pub struct TableHandle {
     pub(super) cluster_by: Option<String>,
     /// PRIMARY KEY column names, in key order (empty = unkeyed table).
     /// Keyed-table uniqueness/upsert design: see `src/sql/keyed.rs`
-    /// and `docs/USER-GUIDE.md`. Persisted on disk as the stable
+    /// and <https://tsdb.esuyo.com/docs/model/data-types/>. Persisted on disk as the stable
     /// column ids in the table-level `<root>/<table>.primarykey`
     /// file (beside `<table>.cluster`) and in the WAL `CreateTable`
     /// payload (trailing ids, keyed tables only); loaded at

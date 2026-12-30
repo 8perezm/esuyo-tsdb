@@ -1,0 +1,180 @@
+---
+title: JSON and arrays
+description: Build JSON and arrays from query results, read JSON values and work with array functions.
+---
+
+You can return JSON and arrays straight from a query, so your application gets
+nested data without assembling it itself. You can also read values out of JSON
+text.
+
+```sql
+CREATE TABLE events (ts TIMESTAMP, user_name SYMBOL, action SYMBOL, payload TEXT);
+INSERT INTO events VALUES
+  ('2026-12-11 09:00:00', 'ana', 'login', '{"ip":"10.0.0.1","tags":["web","mfa"]}'),
+  ('2026-12-11 09:05:00', 'ben', 'login', '{"ip":"10.0.0.2","tags":["mobile"]}'),
+  ('2026-12-11 09:10:00', 'ana', 'buy', '{"ip":"10.0.0.1","total":42.5}');
+```
+
+## Build JSON
+
+`to_json` converts a value, and `json_build_object` makes an object from name and
+value pairs.
+
+```sql
+SELECT json_build_object('user', user_name, 'action', action, 'at', to_json(ts)) AS doc
+FROM events ORDER BY ts;
+```
+
+```text title="Result"
+                                doc
+--------------------------------------------------------------------
+ {"user" : "ana", "action" : "login", "at" : "2026-12-11T09:00:00"}
+ {"user" : "ben", "action" : "login", "at" : "2026-12-11T09:05:00"}
+ {"user" : "ana", "action" : "buy", "at" : "2026-12-11T09:10:00"}
+(3 rows)
+```
+
+## Collect rows
+
+`json_agg` makes an array from many rows, and `json_object_agg` makes one object.
+Both work with `GROUP BY`, `FILTER` and `DISTINCT`.
+
+```sql
+SELECT user_name,
+       json_agg(action) AS actions,
+       json_object_agg(action, ts) AS last_seen
+FROM (SELECT * FROM events ORDER BY ts) AS e
+GROUP BY user_name ORDER BY user_name;
+```
+
+```text title="Result"
+ user_name |     actions      |                             last_seen
+-----------+------------------+--------------------------------------------------------------------
+ ana       | ["login", "buy"] | { "login" : "2026-12-11T09:00:00", "buy" : "2026-12-11T09:10:00" }
+ ben       | ["login"]        | { "login" : "2026-12-11T09:05:00" }
+(2 rows)
+```
+
+`jsonb_agg` and `jsonb_object_agg` produce the `jsonb` form, which sorts object
+keys and keeps the last of duplicate keys.
+
+```sql
+SELECT '{ "b": 2, "a": 1, "a": 3 }'::json AS as_json,
+       '{ "b": 2, "a": 1, "a": 3 }'::jsonb AS as_jsonb;
+```
+
+```text title="Result"
+          as_json           |     as_jsonb
+----------------------------+------------------
+ { "b": 2, "a": 1, "a": 3 } | {"a": 3, "b": 2}
+(1 row)
+```
+
+## Read JSON
+
+Cast text to `json`, then use `->` for a JSON value and `->>` for text.
+
+```sql
+SELECT user_name,
+       payload::json ->> 'ip' AS ip,
+       payload::json -> 'tags' ->> 0 AS first_tag,
+       (payload::json ->> 'total')::DOUBLE AS total
+FROM events ORDER BY ts;
+```
+
+```text title="Result"
+ user_name |    ip    | first_tag | total
+-----------+----------+-----------+-------
+ ana       | 10.0.0.1 | web       |
+ ben       | 10.0.0.2 | mobile    |
+ ana       | 10.0.0.1 |           |  42.5
+(3 rows)
+```
+
+`json_extract_path_text` does the same with a list of keys, and you can filter on
+the result.
+
+```sql
+SELECT ts, user_name FROM events
+WHERE json_extract_path_text(payload::json, 'ip') = '10.0.0.1'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | user_name
+---------------------+-----------
+ 2026-12-11 09:00:00 | ana
+ 2026-12-11 09:10:00 | ana
+(2 rows)
+```
+
+## Arrays
+
+`array_agg` collects values and keeps `NULL`s. `string_agg` joins them into one
+string and skips `NULL`s.
+
+```sql
+SELECT user_name,
+       array_agg(DISTINCT action) AS actions,
+       string_agg(action, ', ') AS history
+FROM (SELECT * FROM events ORDER BY ts) AS e
+GROUP BY user_name ORDER BY user_name;
+```
+
+```text title="Result"
+ user_name |   actions   |  history
+-----------+-------------+------------
+ ana       | {login,buy} | login, buy
+ ben       | {login}     | login
+(2 rows)
+```
+
+```sql
+SELECT string_to_array('red,green,blue', ',') AS parts,
+       array_to_string(ARRAY['a', 'b'], '-') AS joined,
+       cardinality(ARRAY[1, 2, 3]) AS size,
+       array_position(ARRAY['x', 'y'], 'y') AS position,
+       array_append(ARRAY[1, 2], 3) AS appended;
+```
+
+```text title="Result"
+      parts       | joined | size | position | appended
+------------------+--------+------+----------+----------
+ {red,green,blue} | a-b    |    3 |        2 | {1,2,3}
+(1 row)
+```
+
+`unnest` turns an array into rows, and `= ANY` tests membership.
+
+```sql
+SELECT u FROM unnest(ARRAY[10, 20, 30]) AS t(u) ORDER BY u;
+```
+
+```text title="Result"
+ u
+----
+ 10
+ 20
+ 30
+(3 rows)
+```
+
+```sql
+SELECT ts, user_name FROM events
+WHERE action = ANY(ARRAY['buy', 'refund']);
+```
+
+```text title="Result"
+         ts          | user_name
+---------------------+-----------
+ 2026-12-11 09:10:00 | ana
+(1 row)
+```
+
+## In your program
+
+Result columns are typed as `json`, `jsonb` or array, so drivers such as
+psycopg return dictionaries and lists. See [Python](/docs/connect/python/).
+
+To control the order, sort the rows in a subquery, as the examples above do. If the order matters and the table is large, sort on the
+outer query too.

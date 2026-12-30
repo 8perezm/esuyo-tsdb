@@ -1,0 +1,86 @@
+---
+title: Automatic failover
+description: A three-node cluster that elects a new leader by itself.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+In a cluster of three nodes, a write succeeds when at least two have flushed it
+to disk. If the leader stops, the other two elect a new one. The cluster uses the
+Raft protocol.
+
+## Start three nodes
+
+All nodes share a [cluster secret](/docs/run/replication/) and the same list
+of peers: `id=sql-address@cluster-address`. This example runs all three on one
+machine.
+
+```sh
+PEERS="--raft-peer 1=127.0.0.1:5432@127.0.0.1:5433 \
+  --raft-peer 2=127.0.0.1:5442@127.0.0.1:5443 \
+  --raft-peer 3=127.0.0.1:5452@127.0.0.1:5453"
+
+esuyo-server --data-dir ./node1/db --listen 127.0.0.1:5432 --raft-id 1 $PEERS \
+    --password-file ./db.password --cluster-secret-file ./cluster.secret
+esuyo-server --data-dir ./node2/db --listen 127.0.0.1:5442 --raft-id 2 $PEERS \
+    --password-file ./db.password --cluster-secret-file ./cluster.secret
+esuyo-server --data-dir ./node3/db --listen 127.0.0.1:5452 --raft-id 3 $PEERS \
+    --password-file ./db.password --cluster-secret-file ./cluster.secret
+```
+
+Run each server in its own terminal or service. In real use put one node on each
+machine, on a private network, with its real address in `--listen` and in the
+peer list. Admin commands use the cluster port too, so open it
+only to the nodes, the gateway and administrators.
+
+Give each node a data folder one level down, such as `node1/db`: the cluster also
+writes a file next to it.
+
+Within a few seconds one node answers `leader` to `SHOW esuyo_role` and the
+others answer `replica`. Put the [gateway](/docs/run/gateway/) in front so
+that applications always reach the leader.
+
+A node that is not the leader refuses writes and names the leader:
+
+```text
+ERROR:  not leader: node 2 is not the raft leader (state=Follower); current leader 1 at 127.0.0.1:5433
+```
+
+## When the leader stops
+
+In a test on one machine, the leader was killed and a write was sent through the
+gateway at once. It succeeded on the new leader after about 2 seconds:
+
+```text
+[gateway] leader changed: 127.0.0.1:5432@127.0.0.1:5433 -> none (term 0)
+[gateway] leader changed: none -> 127.0.0.1:5452@127.0.0.1:5453 (term 2)
+```
+
+When the old leader is started again, it rejoins as a follower and catches up.
+
+Check the cluster from any node's cluster address:
+
+```sh
+esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file cluster.secret status
+```
+
+It reports `raft_state`, `leader_id`, `applied_seq` and, on the leader, how far
+each peer has come.
+
+## Retries
+
+The cluster takes writes while two of its three nodes are running. Make your
+application retry with a growing delay for at least a minute around restarts and
+failovers. Give rows an id and use `ON CONFLICT`, as shown in
+[Durability](/docs/run/durability/), so that a repeated write is stored once.
+
+## Keep backups
+
+A cluster copies every change, including mistakes. Take
+[online backups](/docs/run/backup-and-restore/) from any node with
+`--addr` set to its SQL address.
+
+<Aside type="tip">
+Run `COMPRESS` at a quiet time. After maintenance, check with `status` that all
+nodes reach the same `applied_seq`, and monitor
+[`/ready` and latency](/docs/run/health-and-metrics/).
+</Aside>

@@ -47,6 +47,59 @@ pub(super) fn first_word(s: &str) -> (String, &str) {
     (s[..end].to_ascii_uppercase(), &s[end..])
 }
 
+/// Whether `sql` is a `COMMIT`/`ROLLBACK` statement with the
+/// `AND CHAIN` suffix (comments are whitespace between tokens;
+/// `AND NO CHAIN` is not chaining, and `END` takes no chain
+/// suffix in PostgreSQL).
+pub(super) fn stmt_and_chain(sql: &str) -> bool {
+    // Collect the folded word tokens (comments skipped between
+    // them) and match the exact shapes `COMMIT|ROLLBACK
+    // [WORK|TRANSACTION] AND CHAIN`.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = crate::sql::session_guc::skip_ws_and_comments(sql);
+    loop {
+        let (w, after) = first_word(cur);
+        if w.is_empty() {
+            break;
+        }
+        tokens.push(w);
+        cur = crate::sql::session_guc::skip_ws_and_comments(after);
+    }
+    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["COMMIT" | "ROLLBACK", "AND", "CHAIN"]
+            | [
+                "COMMIT" | "ROLLBACK",
+                "WORK" | "TRANSACTION",
+                "AND",
+                "CHAIN"
+            ]
+    )
+}
+
+/// #623: whether `sql` is `END [WORK|TRANSACTION] AND CHAIN` —
+/// the chained form PostgreSQL's grammar gives only to COMMIT
+/// and ROLLBACK, so END with this suffix is an error there
+/// (25P01 outside a transaction block, 42601 inside one).
+pub(super) fn stmt_end_and_chain(sql: &str) -> bool {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = crate::sql::session_guc::skip_ws_and_comments(sql);
+    loop {
+        let (w, after) = first_word(cur);
+        if w.is_empty() {
+            break;
+        }
+        tokens.push(w);
+        cur = crate::sql::session_guc::skip_ws_and_comments(after);
+    }
+    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["END", "AND", "CHAIN"] | ["END", "WORK" | "TRANSACTION", "AND", "CHAIN"]
+    )
+}
+
 pub(super) fn next_token(s: &str) -> (String, &str) {
     let trimmed = s.trim_start();
     let mut end = 0usize;
@@ -195,18 +248,22 @@ fn parse_notify(rest: &str) -> Option<(String, String)> {
 fn parse_set(rest: &str) -> Vec<(String, String)> {
     let mut s = rest;
     for _ in 0..2 {
-        let (word, after) = first_word(s.trim_start());
+        // Comments between tokens are whitespace (#582), also
+        // before the LOCAL/SESSION keywords.
+        let skipped = crate::sql::session_guc::skip_ws_and_comments(s);
+        let (word, after) = first_word(skipped);
         if word == "LOCAL" || word == "SESSION" {
             s = after;
         } else {
             break;
         }
     }
-    let (name, after_name) = next_token(s);
+    // Quoted names tokenize by their contents (#559), then fold.
+    let (name, after_name) = crate::sql::session_guc::guc_name_token(s);
     if name.is_empty() {
         return Vec::new();
     }
-    let mut value_part = after_name.trim_start();
+    let mut value_part = crate::sql::session_guc::skip_ws_and_comments(after_name);
     if let Some(stripped) = value_part.strip_prefix('=') {
         value_part = stripped;
     } else {
@@ -215,6 +272,7 @@ fn parse_set(rest: &str) -> Vec<(String, String)> {
             value_part = after;
         }
     }
+    let value_part = crate::sql::session_guc::skip_ws_and_comments(value_part);
     vec![(name.to_ascii_lowercase(), unquote_value(value_part))]
 }
 
@@ -327,6 +385,9 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
     let (word, rest) = first_word(s);
     match word.as_str() {
         "SET" => {
+            // Comments after the keyword are whitespace (#582):
+            // every token check below sees through them.
+            let rest = crate::sql::session_guc::skip_ws_and_comments(rest);
             // `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
             // `SET SESSION AUTHORIZATION`: engine-owned identity.
             {
@@ -419,14 +480,17 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
         "RESET" => {
             let mut r = rest.trim_start();
             for _ in 0..2 {
-                let (w, after) = first_word(r);
+                // Comments before LOCAL/SESSION/a name are
+                // whitespace (#582).
+                let skipped = crate::sql::session_guc::skip_ws_and_comments(r);
+                let (w, after) = first_word(skipped);
                 if w == "LOCAL" || w == "SESSION" {
                     r = after.trim_start();
                 } else {
                     break;
                 }
             }
-            let (name, after_name) = next_token(r);
+            let (name, after_name) = crate::sql::session_guc::guc_name_token(r);
             if name.eq_ignore_ascii_case("TIME") {
                 let (w2, _) = next_token(after_name);
                 if w2.eq_ignore_ascii_case("ZONE") {
@@ -445,7 +509,7 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
             }
         }
         "SHOW" => {
-            let (name, _) = next_token(rest);
+            let (name, _) = crate::sql::session_guc::guc_name_token(rest);
             // H3: `SHOW TIERS` is an engine-level tiering statement,
             // not an unknown GUC.
             if name.eq_ignore_ascii_case("TIERS") {
@@ -462,7 +526,8 @@ pub(super) fn classify(sql: &str) -> SessionCmd {
             // `SHOW TIME ZONE` is the long form of `SHOW timezone`.
             if name.eq_ignore_ascii_case("TIME") {
                 let (_, after_name) = next_token(rest);
-                let (w2, _) = next_token(after_name);
+                let skipped = crate::sql::session_guc::skip_ws_and_comments(after_name);
+                let (w2, _) = next_token(skipped);
                 if w2.eq_ignore_ascii_case("ZONE") {
                     return SessionCmd::Show("timezone".to_string());
                 }
@@ -1107,9 +1172,6 @@ fn startup_name_known(lower: &str) -> bool {
                 | "esuyo_role"
                 | "esuyo_status"
                 | "esuyo_term"
-                | "port"
-                | "server_encoding"
-                | "integer_datetimes"
         )
 }
 
@@ -1131,8 +1193,8 @@ fn startup_custom_name_valid(lower: &str) -> bool {
 /// packet parameters (`direct = true`, which additionally allow
 /// the protocol parameter names `user`/`database`/`options`/
 /// `replication`). The checks, in order, mirror PostgreSQL 18.7
-/// (#512, oracle-measured): the read-only `is_superuser` /
-/// `server_version` cannot be changed (`55P02`); a dotted custom
+/// (#512, oracle-measured): start-only (postmaster/internal)
+/// names cannot be changed (`55P02`, #550); a dotted custom
 /// name defines a placeholder; any other unknown name is
 /// `42704 unrecognized configuration parameter`; a known timeout
 /// or esuyo limit GUC with a bad value is `22023` in the SET
@@ -1144,11 +1206,8 @@ pub(crate) fn startup_pair_refusal(
     direct: bool,
 ) -> Option<(String, String)> {
     let lower = name.to_ascii_lowercase();
-    if lower == "is_superuser" || lower == "server_version" {
-        return Some((
-            "55P02".to_string(),
-            format!("parameter \"{lower}\" cannot be changed"),
-        ));
+    if let Some(msg) = crate::sql::session_guc::immutable_setting_message(&lower) {
+        return Some(("55P02".to_string(), msg));
     }
     if lower.contains('.') {
         if startup_custom_name_valid(&lower) {

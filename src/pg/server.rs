@@ -45,7 +45,7 @@ pub async fn start(engine: Arc<Engine>, mut config: PgConfig) -> std::io::Result
         .replication_state()
         .map(|s| matches!(s.role(), crate::repl::Role::Replica))
         .unwrap_or(false);
-    crate::sql::pg_funcs::mark_started(in_recovery);
+    crate::sql::pg_funcs::mark_started(in_recovery, addr.port());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let semaphore = Arc::new(Semaphore::new(inner.config.max_connections.max(1)));
     let task = tokio::spawn(async move {

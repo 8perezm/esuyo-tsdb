@@ -1,0 +1,144 @@
+---
+title: Error codes
+description: The SQLSTATE codes a client can receive, what causes each one, and whether to retry.
+---
+
+Every error carries a five-character SQLSTATE and a message. Check the code in
+your program, not the message text. After an error the connection stays usable,
+except where the table says the server closes it.
+
+```sql
+CREATE TABLE venues (id LONG PRIMARY KEY, name TEXT);
+INSERT INTO venues VALUES (1, 'north');
+```
+
+```sql
+-- expect-error
+INSERT INTO venues VALUES (1, 'south');
+```
+
+This fails with `23505`. Drivers expose the code, for example as
+`e.sqlstate` in psycopg or `getSQLState()` in JDBC. In `psql`, run
+`\set VERBOSITY verbose` to see it.
+
+## Can you retry?
+
+| Code | Retry | Why |
+|---|---|---|
+| `40001` "schema changed" | yes | nothing was applied |
+| `40001` "outcome unknown" | check first | the write may or may not have been committed |
+| `40P01`, `55P03` | yes | deadlock or lock not available |
+| `25006`, `57P03` | yes, after a pause | the write was refused; there may be an election under way |
+| `53300` | yes, after a pause | too many connections |
+| `08006` | check first | the connection to a server was lost; a write may have run |
+| `57014` | yes | the statement was stopped before it was applied; a write already being committed completes instead of failing |
+| `XX000` "ack-mode ... timeout" | check first | the write is stored on the leader but not confirmed by enough replicas |
+| `53100`, `53200`, `58030` | after fixing the cause | disk, memory or storage problem |
+| most `22`, `23` and `42` codes | no | fix the data or the statement |
+
+When the answer is "check first", read the data before you send the write
+again, or make the write safe to repeat with a primary key and `ON CONFLICT`.
+
+## Connection and login
+
+| Code | Cause | What to do |
+|---|---|---|
+| `28P01` | wrong user name or password | check the credentials |
+| `28000` | login not allowed, for example an unknown role | check the role |
+| `53300` | too many connections, or a role's connection limit | pool connections, or raise the limit |
+| `08P01` | message that does not follow the protocol | check the driver |
+| `08006` | gateway lost its server connection or a `LISTEN` subscription | reconnect; for `LISTEN`, send `UNLISTEN *` and listen again |
+| `57P03` | gateway has no suitable server | retry shortly |
+| `25P03` | idle in a transaction too long; connection closed | reconnect |
+| `57P05` | session idle too long; connection closed | reconnect |
+
+## Statements
+
+| Code | Cause |
+|---|---|
+| `42601` | syntax error |
+| `0A000` | unknown function or statement |
+| `42P01` | table, view or sequence does not exist |
+| `42703` | column does not exist |
+| `42P07` | table already exists |
+| `42701` | duplicate column |
+| `42710` | role or other object already exists |
+| `42704` | role, setting or other object does not exist |
+| `42804` | wrong data type, including an ungrouped column |
+| `42846` | that cast is not possible |
+| `42883` | no operator for those types, such as `timestamp + integer` |
+| `42803` | aggregate or window function used where it is not allowed |
+| `42809` | wrong kind of object, such as inserting into a materialized view |
+| `42P10` | `ON CONFLICT` columns match no unique constraint |
+| `42P17`, `42P19`, `42P20` | invalid definition, recursion or window frame |
+| `21000` | a subquery returned more than one row, or a row was updated twice |
+| `54000` | statement or notification payload too large |
+| `54001` | statement nested too deeply, or recursion limit reached |
+
+## Data
+
+| Code | Cause |
+|---|---|
+| `22003` | number out of range, or a reserved value |
+| `22007` | badly written date or time |
+| `22008` | date or time field out of range |
+| `22012` | division by zero |
+| `22023` | invalid parameter or setting value, or unknown time zone |
+| `22P02` | badly written number, boolean, JSON or other literal |
+| `22P04` | badly formed `COPY` data |
+| `22021` | `COPY` data that is not valid UTF-8 |
+| `2201E`, `2201F` | logarithm or power outside its range |
+| `2202H` | `TABLESAMPLE` percentage outside 0 to 100 |
+
+## Constraints
+
+| Code | Cause |
+|---|---|
+| `23502` | NULL in a `NOT NULL` column |
+| `23505` | duplicate primary key or unique value |
+| `23514` | `CHECK` constraint failed |
+| `428C9` | value given for a generated column |
+| `2BP01` | other objects depend on the one you are changing or dropping |
+
+```sql
+CREATE TABLE stock (ts TIMESTAMP, qty LONG NOT NULL CHECK (qty >= 0));
+```
+
+```sql
+-- expect-error
+INSERT INTO stock VALUES ('2026-12-11', -1);
+```
+
+## Transactions, cursors and permissions
+
+| Code | Cause | What to do |
+|---|---|---|
+| `25P02` | an earlier statement in the transaction failed | `ROLLBACK`, or roll back to a savepoint |
+| `25P01` | needs a transaction, such as `DECLARE` | run `BEGIN` first |
+| `25001` | cannot run inside a transaction | run it on its own |
+| `3B001` | no such savepoint | check the name |
+| `34000` | no such cursor | check the name |
+| `26000` | no such prepared statement | prepare it again |
+| `40001` | schema changed or outcome unknown | see the retry table |
+| `40P01` | deadlock | run the transaction again |
+| `55P03` | lock not available (`NOWAIT`) | try again later |
+| `42501` | permission denied | ask for the privilege |
+| `0LP01` | role membership that would form a loop | change the grant |
+| `55P02` | setting that cannot be changed | remove the `SET` |
+
+## Server state and resources
+
+| Code | Cause | What to do |
+|---|---|---|
+| `25006` | write sent to a replica or a node that is not the leader | send it to the leader or use the [gateway](/docs/run/gateway/) |
+| `57014` | statement cancelled or timed out; also sent to a terminated connection | retry, or raise `statement_timeout` |
+| `53100` | disk full or quota reached | free space |
+| `53200` | memory limit reached | narrow the query, or see [Memory limits](/docs/run/memory-limits/) |
+| `53400` | primary key index limit reached | reduce the number of keys |
+| `55000` | not ready for this: unrefreshed materialized view, closed partition, `currval` before `nextval` | follow the message |
+| `58000` | file error in server-side `COPY` | check the path and permissions |
+| `58030` | a storage tier is missing or unreadable | restore the disk or folder |
+| `XX000` | other server error | read the message and the server log |
+| `XX001`, `XX002` | damaged data file or log | stop writing and [restore from a backup](/docs/run/backup-and-restore/) |
+
+`01000` is a notice about a statement that succeeded.

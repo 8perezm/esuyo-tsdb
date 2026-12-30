@@ -1,5 +1,5 @@
 //! Secondary indexes (`CREATE [UNIQUE] INDEX`, see
-//! `docs/USER-GUIDE.md`, "Indexes").
+//! <https://tsdb.esuyo.com/docs/model/indexes/>, "Indexes").
 //!
 //! An index definition is a small immutable record ([`IndexDef`])
 //! kept in the engine registry, persisted as canonical SQL text in

@@ -127,18 +127,23 @@ pub use ops::{MetricsRegistry, MetricsSnapshot, StatementKind};
 pub use partition::Partition;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use partition::{
-    set_deferred_sync_fault, set_post_presync_hook, set_slow_fsync_ms, set_staging_sync_fault,
-    set_sync_dir_fault, set_sync_dir_fault_for_root, set_sync_live_delay_ms, set_writer_sync_fault,
+    max_concurrent_sync_intervals, record_sync_intervals, set_deferred_sync_fault,
+    set_post_presync_hook, set_slow_fsync_ms, set_staging_sync_fault, set_sync_dir_fault,
+    set_sync_dir_fault_for_root, set_sync_interval_recording, set_sync_live_delay_ms,
+    set_writer_sync_fault, take_sync_intervals,
 };
 pub use partition::{
     verify_data_dir, verify_partition_checksums_report, ChecksumsSidecarState,
     ColumnChecksumStatus, PartitionChecksumReport, CHECKSUMS_FILE,
 };
 #[cfg(any(test, feature = "fault-inject"))]
-pub use repl::apply::{set_checkpoint_sync_delay_ms, set_epoch_marker_fault};
+pub use repl::apply::{
+    checkpoint_sync_delay_reached, set_checkpoint_sync_delay_ms, set_epoch_marker_fault,
+};
 pub use repl::{
     AckMode, DeletePartitionCommit, LogRecord, RaftStatusInfo, RecordKind, ReplConfig, ReplMode,
     ReplState, Role, UpdateColumnPatch, UpdatePartitionCommit, Wal, WalConfig, WalSync,
+    DEFAULT_WAL_RETAIN_BYTES,
 };
 #[cfg(any(test, feature = "fault-inject"))]
 pub use schema_alter::set_alter_fault;
@@ -203,11 +208,12 @@ pub use types::{
 };
 pub use uuid::{Uuid, UUID_NULL};
 
-/// Semantic version of this build (`X.Y.Z`, issue #196): computed by
-/// `build.rs` from the latest `X.Y.0` git tag plus the commit count
-/// since it (`X.Y.Z+<short sha>` past a tag, `-dirty` for a dirty
-/// tracked tree), falling back to the `Cargo.toml` version when no
-/// git metadata is usable. This is the one source of truth for the
+/// Semantic version of this build (`X.Y.Z`, issues #196/#637):
+/// computed by `build.rs` from the latest plain `X.Y.Z` git tag —
+/// exactly that tag on the tag, `X.Y.Z-dev.<ahead>+<short sha>`
+/// past it, `-dirty` for a dirty tracked tree — falling back to the
+/// `Cargo.toml` version when no git metadata is usable. This is the
+/// one source of truth for the
 /// binaries' `--version`, their startup log line and the admin
 /// `status` output. It is deliberately NOT the PostgreSQL-compatible
 /// `server_version` / `server_version_num` protocol parameters,

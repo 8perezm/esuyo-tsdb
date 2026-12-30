@@ -16,7 +16,7 @@
 //! key (issue #293); an empty group returns NULL except for
 //! `count_if`/`regr_count` (0).
 //!
-//! Conventions (also documented in docs/USER-GUIDE.md):
+//! Conventions (also documented in <https://tsdb.esuyo.com/docs/query/aggregates/>):
 //! * `bool_and`/`every` = true iff every non-NULL input is true;
 //!   `bool_or` = true iff at least one non-NULL input is true.
 //! * `max_by(v, k)` / `min_by(v, k)` return `v` from the row with the

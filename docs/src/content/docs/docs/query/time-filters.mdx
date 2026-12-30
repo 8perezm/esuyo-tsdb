@@ -1,0 +1,252 @@
+---
+title: Time filters and time zones
+description: Select rows by day, month or time range, work with date functions and convert between time zones.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+Most queries on time-series data start by choosing a time range. You can write
+the range with ordinary comparisons or as a short interval literal, and convert
+times between zones as you go.
+
+The examples use a few readings spread over three weeks.
+
+```sql
+CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE);
+INSERT INTO readings VALUES
+  ('2026-11-30 23:00:00', 'boiler', 70.0),
+  ('2026-12-01 08:00:00', 'boiler', 71.5),
+  ('2026-12-10 09:15:00', 'boiler', 72.0),
+  ('2026-12-11 00:00:00', 'boiler', 73.0),
+  ('2026-12-11 13:45:00', 'boiler', 74.5),
+  ('2026-12-12 00:00:00', 'boiler', 75.0);
+```
+
+## A time range
+
+`>=` and `<` give a range that includes its start and not its end.
+
+```sql
+SELECT ts, temperature FROM readings
+WHERE ts >= '2026-12-10' AND ts < '2026-12-12'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-10 09:15:00 |          72
+ 2026-12-11 00:00:00 |          73
+ 2026-12-11 13:45:00 |        74.5
+(3 rows)
+```
+
+## Interval literals
+
+`ts IN '...'` selects a whole day, month or year without writing both ends.
+
+```sql
+SELECT ts, temperature FROM readings WHERE ts IN '2026-12-11' ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-11 00:00:00 |          73
+ 2026-12-11 13:45:00 |        74.5
+(2 rows)
+```
+
+Add `;` and a duration to make the range longer. This is two days starting on
+10 December.
+
+```sql
+SELECT count(*) FROM readings WHERE ts IN '2026-12-10;2d';
+```
+
+```text title="Result"
+ count
+-------
+     3
+(1 row)
+```
+
+The range starts at the literal and ends before the start plus the duration.
+You can also give a time of day as the start.
+
+```sql
+SELECT ts, temperature FROM readings
+WHERE ts IN '2026-12-11 00:00:00;14h'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-11 00:00:00 |          73
+ 2026-12-11 13:45:00 |        74.5
+(2 rows)
+```
+
+| Literal | Selects |
+| --- | --- |
+| `'2026'` | the year |
+| `'2026-12'` | the month |
+| `'2026-12-11'` | the day |
+| `'2026-12-11T09:00'` | one minute |
+| `'2026-12-11;2d'` | two days from 11 December |
+| `'2026-12-11T09:00:00;1h30m'` | 90 minutes from 09:00 |
+
+Duration units are `s`, `m`, `h`, `d`, `w`, `M` (month) and `y` (year).
+`NOT IN` selects everything outside the range.
+
+```sql
+SELECT count(*) FROM readings WHERE ts NOT IN '2026-12';
+```
+
+```text title="Result"
+ count
+-------
+     1
+(1 row)
+```
+
+<Aside title="How it behaves">
+With a month or year as the start and a duration after `;`, the end is not
+simply start plus duration: `'2026-12;1M'` stops before 31 January 2027, not
+before 1 January. Give a full date as the start when you need an exact length.
+</Aside>
+
+## Relative to now
+
+`now()` returns the current UTC time, so you can ask for recent rows.
+
+```sql
+SELECT count(*) FROM readings WHERE ts > now() - interval '1 hour';
+```
+
+## Date functions
+
+`extract` reads one field, `date_trunc` rounds down to a unit, `time_bucket`
+rounds down to any width, and `to_char` formats a time as text.
+
+```sql
+SELECT ts,
+       extract(hour FROM ts) AS hour,
+       extract(dow FROM ts) AS dow,
+       date_trunc('month', ts) AS month,
+       time_bucket('6 hours', ts) AS slot,
+       to_char(ts, 'Dy DD Mon HH24:MI') AS label
+FROM readings WHERE ts IN '2026-12-10;2d' ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | hour | dow |        month        |        slot         |      label
+---------------------+------+-----+---------------------+---------------------+------------------
+ 2026-12-10 09:15:00 |    9 |   4 | 2026-12-01 00:00:00 | 2026-12-10 06:00:00 | Thu 10 Dec 09:15
+ 2026-12-11 00:00:00 |    0 |   5 | 2026-12-01 00:00:00 | 2026-12-11 00:00:00 | Fri 11 Dec 00:00
+ 2026-12-11 13:45:00 |   13 |   5 | 2026-12-01 00:00:00 | 2026-12-11 12:00:00 | Fri 11 Dec 13:45
+(3 rows)
+```
+
+`dow` counts from 0 for Sunday. You can add and subtract intervals, and
+subtracting two times gives an interval.
+
+```sql
+SELECT ts,
+       ts + interval '1 day 2 hours' AS later,
+       ts - TIMESTAMP '2026-12-01' AS since_dec_1
+FROM readings WHERE ts IN '2026-12-11' ORDER BY ts;
+```
+
+```text title="Result"
+         ts          |        later        |   since_dec_1
+---------------------+---------------------+------------------
+ 2026-12-11 00:00:00 | 2026-12-12 02:00:00 | 10 days
+ 2026-12-11 13:45:00 | 2026-12-12 15:45:00 | 10 days 13:45:00
+(2 rows)
+```
+
+## Time zones
+
+A `TIMESTAMP` column holds UTC time. To get local wall-clock time, first say
+that the value is UTC, then name the zone you want.
+
+```sql
+SELECT ts AS utc,
+       ts AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York' AS new_york,
+       ts AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Kolkata' AS kolkata
+FROM readings WHERE ts IN '2026-12-11' ORDER BY ts;
+```
+
+```text title="Result"
+         utc         |      new_york       |       kolkata
+---------------------+---------------------+---------------------
+ 2026-12-11 00:00:00 | 2026-12-10 19:00:00 | 2026-12-11 05:30:00
+ 2026-12-11 13:45:00 | 2026-12-11 08:45:00 | 2026-12-11 19:15:00
+(2 rows)
+```
+
+Used on a plain `TIMESTAMP`, `AT TIME ZONE` goes the other way: it reads the
+value as local time in that zone and returns the instant.
+
+```sql
+SELECT TIMESTAMP '2026-03-06 09:30:00' AT TIME ZONE 'America/New_York' AS before_dst,
+       TIMESTAMP '2026-03-09 09:30:00' AT TIME ZONE 'America/New_York' AS after_dst;
+```
+
+```text title="Result"
+       before_dst       |       after_dst
+------------------------+------------------------
+ 2026-03-06 14:30:00+00 | 2026-03-09 13:30:00+00
+(1 row)
+```
+
+This is handy for filtering on local hours. The range below is 09:00 to 17:00
+in New York on 11 December.
+
+```sql
+SELECT ts, temperature FROM readings
+WHERE ts AT TIME ZONE 'UTC' >= TIMESTAMP '2026-12-11 08:00:00' AT TIME ZONE 'America/New_York'
+  AND ts AT TIME ZONE 'UTC' <  TIMESTAMP '2026-12-11 17:00:00' AT TIME ZONE 'America/New_York'
+ORDER BY ts;
+```
+
+```text title="Result"
+         ts          | temperature
+---------------------+-------------
+ 2026-12-11 13:45:00 |        74.5
+(1 row)
+```
+
+## The session zone
+
+`SET TIME ZONE` changes how `TIMESTAMPTZ` values are shown and how text without
+an offset is read. It does not change what is stored.
+
+```sql
+SET TIME ZONE 'America/New_York';
+SELECT ts AS utc, ts AT TIME ZONE 'UTC' AS shown
+FROM readings WHERE ts IN '2026-12-11' ORDER BY ts;
+```
+
+```text title="Result"
+         utc         |         shown
+---------------------+------------------------
+ 2026-12-11 00:00:00 | 2026-12-10 19:00:00-05
+ 2026-12-11 13:45:00 | 2026-12-11 08:45:00-05
+(2 rows)
+```
+
+```sql
+RESET TIME ZONE;
+SHOW TIME ZONE;
+```
+
+```text title="Result"
+ timezone
+----------
+ UTC
+(1 row)
+```
+
+To group by local days or hours, see [Bars](/docs/query/bars/).

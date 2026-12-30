@@ -72,7 +72,7 @@ impl AckMode {
 /// (Phases 5a/5b leader/replica over the ordered WAL log) or Raft
 /// (Phase 6, Openraft consensus). The modes are never mixed on one
 /// data dir: startup refuses a dir persisted in the other mode with
-/// data in it (see `docs/RAFT.md`).
+/// data in it (see <https://tsdb.esuyo.com/docs/run/automatic-failover/>).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReplMode {
     #[default]
@@ -112,16 +112,49 @@ pub struct RaftStatusInfo {
     pub read_mode: String,
 }
 
+/// Default WAL retention budget (#591): with the default 64 MiB
+/// segment this keeps roughly the four newest sealed segments.
+/// Retention never deletes a record below the floors in
+/// `retention_floor_cap` (persisted applied/synced/seal watermarks,
+/// open transactions, pending seal publishes, the damaged-skip
+/// fence), and the on-disk purge is crash-ordered (fsynced BASE
+/// header before any unlink), so bounding by default cannot lose
+/// a record recovery still needs. Operators who need the full log
+/// (e.g. long PITR archive gaps served from the live WAL dir, or a
+/// manual follower that must catch up purely from the stream for
+/// weeks) set `--wal-retain-bytes 0` explicitly; a follower that
+/// falls behind the retained head resyncs from a snapshot instead.
+pub const DEFAULT_WAL_RETAIN_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Minimum interval between whole-tree data syncs performed by
+/// the retention sweep to unfreeze its floor (#591): the sync
+/// verifies and fsyncs the entire tree on the writer thread, so
+/// it runs at most once per interval regardless of sweep cadence.
+/// 10 s bounds the WAL overshoot past the retention budget to
+/// roughly ten seconds of writes while keeping steady-state
+/// insert cost flat (the detached checkpoint worker certifies
+/// off-thread in between).
+const RETENTION_SYNC_INTERVAL_MS: u64 = 10_000;
+
 #[derive(Debug, Clone)]
 pub struct ReplConfig {
     /// Manual vs Raft discipline for this node (default Manual).
     pub mode: ReplMode,
     pub wal_sync: WalSync,
     pub wal_segment_bytes: u64,
-    /// Retain at most this many bytes of sealed WAL segments (0 = unlimited).
+    /// Retain at most this many bytes of sealed WAL segments
+    /// (0 = unlimited, explicit opt-out only; default
+    /// [`DEFAULT_WAL_RETAIN_BYTES`], #591).
     pub wal_retain_bytes: u64,
     /// Retain at least this many sealed segments (0 = no minimum).
     pub wal_retain_segments: usize,
+    /// Continuous WAL archive directory (`--archive-wal`, #591):
+    /// while set, retention never purges a sealed segment whose
+    /// archived copy is not yet complete in this directory (file
+    /// length equals the segment's valid length), so PITR can
+    /// never lose a segment to the purge before the archiver
+    /// copied it. `None` disables archiving and the floor.
+    pub wal_archive_dir: Option<PathBuf>,
     pub ack_mode: AckMode,
     pub ack_timeout_ms: u64,
     pub node_id: String,
@@ -141,8 +174,9 @@ impl Default for ReplConfig {
             mode: ReplMode::Manual,
             wal_sync: WalSync::Batch,
             wal_segment_bytes: 64 * 1024 * 1024,
-            wal_retain_bytes: 0,
+            wal_retain_bytes: DEFAULT_WAL_RETAIN_BYTES,
             wal_retain_segments: 0,
+            wal_archive_dir: None,
             ack_mode: AckMode::Local,
             ack_timeout_ms: 5_000,
             node_id: default_node_id(),
@@ -220,6 +254,16 @@ struct Inner {
     /// is the engine's `.damaged-skip-fence` marker, re-applied at
     /// boot (see `sql::Engine::init_replication_inner`).
     damaged_skip_floor: u64,
+    /// Set by the engine at init for in-memory engines (#591):
+    /// their WAL is the ONLY store (every restart replays from
+    /// seq 1 via `force_set_applied_persisted(0)`), so the
+    /// automatic retention sweep and the manual-mode retention
+    /// cap must never purge anything — a purged `CreateTable`
+    /// segment would silently vanish on restart. In memory only;
+    /// re-set by every mem-engine init. Raft mode ignores it (its
+    /// purge is snapshot-driven and snapshot install resets the
+    /// WAL wholesale).
+    mem_replay_from_first: bool,
     /// Every record up to here is known to be on disk (see
     /// [`ReplState::mark_synced`]). Unlike the persisted
     /// `applied_seq`, an open transaction does not hold it back.
@@ -369,6 +413,17 @@ struct Inner {
     /// barrier cross-check; distinct from the durable `synced_seq`
     /// watermark above, which this machinery never touches).
     pipeline_last_submitted_seq: u64,
+    /// #561/#617 writer-claim fence (advisor design): `retired`
+    /// is set under this mutex when the owning engine's claim is
+    /// released (claim drop, incl. field-drop before `<root>/.lock`
+    /// release), so every later persist on this instance fails
+    /// with an error instead of writing — detached threads of the
+    /// dropped engine cannot rename stale state over a successor.
+    /// `claim_writer` clears it, so drop-then-reopen with the same
+    /// `Arc` persists again. `claim_id` is the live claim token
+    /// (0 = engine-less); the per-root slot compares against it.
+    retired: bool,
+    claim_id: u64,
 }
 
 impl std::fmt::Debug for ReplState {
@@ -384,10 +439,89 @@ impl std::fmt::Debug for ReplState {
     }
 }
 
+/// #561/#617 per-root writer slot (advisor design): at most one
+/// engine claim may write a root's `.repl_state`. `write_seq`
+/// bumps on every successful persist so a stale instance (built
+/// before a claimed owner's last write) is refused even after the
+/// owner releases; `ever_claimed` arms that stale check (before
+/// the first claim, engine-less instances persist freely — the
+/// Q3 concurrent bare-state shape). Lock order: inner, then slot.
+#[derive(Default)]
+struct RootWriteSlot {
+    owner_claim: u64,
+    write_seq: u64,
+    ever_claimed: bool,
+}
+
+fn root_write_slots() -> &'static Mutex<std::collections::HashMap<PathBuf, RootWriteSlot>> {
+    static SLOTS: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, RootWriteSlot>>> =
+        std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Slot key for `root`: canonical when it exists; otherwise the
+/// canonical parent plus the file name (so relative/absolute/
+/// symlink spellings of a not-yet-created root share one slot) —
+/// deliberately WITHOUT creating the root: creating it before
+/// `Database::open` would break snapshot-sibling restore in
+/// `reconcile_snapshot_root` (empty root + sibling = refusal).
+fn write_slot_key(root: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(root) {
+        return canon;
+    }
+    let parent = root.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent = parent.unwrap_or_else(|| Path::new("."));
+    if let Ok(canon_parent) = fs::canonicalize(parent) {
+        if let Some(name) = root.file_name() {
+            return canon_parent.join(name);
+        }
+    }
+    std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+fn slot_write_seq(root: &Path) -> u64 {
+    if root.as_os_str().is_empty() || !root.exists() {
+        return 0;
+    }
+    let key = write_slot_key(root);
+    let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+    slots.entry(key).or_default().write_seq
+}
+
+/// Exclusive right for one engine to persist `state`'s root
+/// (#617). Held as the first field of `Engine`, so its drop
+/// (retire + release) runs before the backend drops the
+/// `<root>/.lock` guard. Dropping a failed open's local claim
+/// releases the same way, so a retry with the same `Arc` works.
+pub(crate) struct WriterClaim {
+    id: u64,
+    state: Arc<ReplState>,
+}
+
+impl WriterClaim {
+    /// Retire + release now (test-only abandon hook; the stored
+    /// claim's later drop is a no-op for a superseded id).
+    pub(crate) fn release(&self) {
+        self.state.release_claim(self.id);
+    }
+}
+
+impl Drop for WriterClaim {
+    fn drop(&mut self) {
+        self.state.release_claim(self.id);
+    }
+}
+
 pub struct ReplState {
     root: PathBuf, // empty for in-memory
     config: ReplConfig,
     inner: Mutex<Inner>,
+    /// Slot `write_seq` as of this instance's load, advanced to
+    /// the slot's value on each of its own successful persists.
+    seen_write_seq: std::sync::atomic::AtomicU64,
+    /// Cached `write_slot_key(root)` from construction, so a
+    /// persist needs no `canonicalize` syscall.
+    slot_key: PathBuf,
     raft_info: RwLock<RaftStatusInfo>,
     changed: Condvar,
     /// Pipeline apply-turn condvar, split from `changed`: turn
@@ -484,6 +618,16 @@ pub struct ReplState {
     /// Last wall-clock ms a retention sweep ran (throttle for
     /// `maybe_apply_retention` on the leader write path).
     last_retention_ms: std::sync::atomic::AtomicU64,
+    /// Last wall-clock ms a retention sweep synced the data tree
+    /// to unfreeze its floor (#591 throttle): that sync verifies
+    /// and fsyncs the whole tree on the writer thread, so at most
+    /// one runs per `RETENTION_SYNC_INTERVAL_MS` no matter how
+    /// often the 1/s sweep finds the sync floor binding. Between
+    /// syncs the sweep still deletes everything below the last
+    /// certified floor (the detached checkpoint worker keeps
+    /// advancing it off-thread), so the WAL overshoots its budget
+    /// by at most roughly one interval of writes.
+    last_retention_sync_ms: std::sync::atomic::AtomicU64,
     /// Extra filesystem roots a checkpoint must fsync before it may
     /// certify `synced_seq` (#392 S5): tier roots outside the engine
     /// root. Column files for tier-resident partitions live under
@@ -634,6 +778,7 @@ impl ReplState {
             last_write_seq: 0,
             blocked_before_seq: 0,
             damaged_skip_floor: 0,
+            mem_replay_from_first: false,
             synced_seq: 0,
             replay_floor: 0,
             seal_synced_seq: 0,
@@ -660,14 +805,26 @@ impl ReplState {
             pipeline_entries: BTreeMap::new(),
             pipeline_in_flight: 0,
             pipeline_last_submitted_seq: 0,
+            retired: false,
+            claim_id: 0,
         };
         if !config.node_id.trim().is_empty() {
             inner.node_id = config.node_id.clone();
         }
+        // #617: record the slot write_seq at load (0 if the root
+        // does not exist yet) — the stale-successor baseline.
+        let seen_write_seq = slot_write_seq(&root);
+        let slot_key = if root.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            write_slot_key(&root)
+        };
         let state = Arc::new(ReplState {
             root: root.clone(),
             config: config.clone(),
             inner: Mutex::new(inner),
+            seen_write_seq: std::sync::atomic::AtomicU64::new(seen_write_seq),
+            slot_key,
             raft_info: RwLock::new(RaftStatusInfo::default()),
             changed: Condvar::new(),
             turn_changed: Condvar::new(),
@@ -686,6 +843,7 @@ impl ReplState {
             snapshot_gate: RwLock::new(()),
             serves_replicas: Default::default(),
             last_retention_ms: std::sync::atomic::AtomicU64::new(0),
+            last_retention_sync_ms: std::sync::atomic::AtomicU64::new(0),
             sync_roots: RwLock::new(Vec::new()),
             tier_registry: RwLock::new(None),
         });
@@ -1038,6 +1196,23 @@ impl ReplState {
     // retires the pair from certification entirely in Step 1c.)
 
     fn persist_locked(&self, g: &Inner) -> Result<()> {
+        // #561/#617 writer-claim fence: a retired instance (its
+        // engine's claim was released — see `WriterClaim`) must
+        // never write `.repl_state` again, and the failure is an
+        // error, never a silent Ok: callers that treat Ok as
+        // durable (promote, set_role/bump_term, mark_synced_to,
+        // acked-floor persist) must see the refusal. The check
+        // rides the caller's inner-lock guard, atomic against
+        // `release_claim` setting the flag under the same mutex.
+        // Every in-process writer funnels through here; the only
+        // direct writers outside are offline seeding of a
+        // non-live restore tree under `<dest>/.lock`
+        // (`ops::backup::write_seeded_repl_state`).
+        if g.retired {
+            return Err(Error::Repl(
+                "replication state is retired (its engine was dropped); persist refused".into(),
+            ));
+        }
         let durable_applied = Self::durable(g);
         let persisted_synced = g.synced_seq;
         let persisted_seal = g.seal_synced_seq;
@@ -1053,7 +1228,51 @@ impl ReplState {
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
-        let tmp = self.root.join(".repl_state.tmp");
+        // #617 slot fence, held across check+write+rename (lock
+        // order inner -> slot): refuse when another claim owns
+        // the root, or — once the root was ever claimed — when
+        // another instance wrote since this one loaded (stale
+        // successor). Before the first claim ever, engine-less
+        // instances persist freely (Q3 shape).
+        let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = match slots.get_mut(&self.slot_key) {
+            Some(s) => s,
+            None => slots.entry(self.slot_key.clone()).or_default(),
+        };
+        if slot.owner_claim != 0 && slot.owner_claim != g.claim_id {
+            return Err(Error::Repl(format!(
+                "replication root {} is owned by another writer engine; persist refused",
+                self.root.display()
+            )));
+        }
+        if slot.ever_claimed
+            && self
+                .seen_write_seq
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != slot.write_seq
+        {
+            return Err(Error::Repl(format!(
+                "replication state for {} is stale (another instance wrote \
+                 since this one loaded); persist refused",
+                self.root.display()
+            )));
+        }
+        // #561: a unique tmp name per persist. Two `ReplState`
+        // instances on one root can persist concurrently — a
+        // dropped predecessor's detached checkpoint/bg threads
+        // hold `Arc<ReplState>` and finish their persist while the
+        // successor's `set_role` runs (in-process reopen). The old
+        // shared `.repl_state.tmp` let the first rename consume
+        // the other's tmp file (`rename` → ENOENT at the second
+        // persist) and could interleave the two writes. The
+        // pid+counter suffix keeps every persist's rename source
+        // private; the rename onto `.repl_state` stays atomic.
+        static PERSIST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = self.root.join(format!(
+            ".repl_state.tmp.{}.{}",
+            std::process::id(),
+            PERSIST_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let mut epochs = String::new();
         for (name, (seq, id)) in &g.name_epoch {
             epochs.push_str(&format!(
@@ -1100,7 +1319,10 @@ impl ReplState {
             lineage_line,
             epochs
         );
-        {
+        // #561: the tmp name is unique to this persist (above), so
+        // a failed write/sync must remove it here instead of
+        // leaving it for the next persist to overwrite.
+        let written: Result<()> = (|| {
             let mut opts = OpenOptions::new();
             opts.create(true).write(true).truncate(true);
             #[cfg(unix)]
@@ -1124,6 +1346,11 @@ impl ReplState {
             );
             f.write_all(with_trailer.as_bytes())?;
             f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
         fs::rename(&tmp, self.state_path())?;
         // F-04: journal the rename before reporting the marker
@@ -1144,6 +1371,11 @@ impl ReplState {
             .store(persisted_synced, std::sync::atomic::Ordering::Relaxed);
         self.persisted_seal_synced_mirror
             .store(persisted_seal, std::sync::atomic::Ordering::Relaxed);
+        // #617: publish this write to the slot (still under the
+        // slot lock) so stale instances refuse from now on.
+        slot.write_seq += 1;
+        self.seen_write_seq
+            .store(slot.write_seq, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1403,7 +1635,11 @@ impl ReplState {
     /// restart must still replay), the open-transaction blocked
     /// seq, and the lowest pending seal publish seq. Retention,
     /// manual `compact` and the Raft purge all clamp through
-    /// here so no deletion path can outrun the data sync.
+    /// here so no deletion path can outrun the data sync. Two
+    /// #591 floors join them: the in-memory-engine pin (cap 1 —
+    /// the WAL is that engine's only store) and, while continuous
+    /// archiving is configured, the first sealed segment not yet
+    /// completely archived (PITR must never gap).
     pub fn retention_floor_cap(&self) -> u64 {
         // #397 Step 2a remainder (§5.2 step 6): the data-sync and
         // seal-sync components also accept the startup-derived
@@ -1440,7 +1676,49 @@ impl ReplState {
         if let Some(p) = self.lowest_pending_seal_seq() {
             cap = cap.min(p);
         }
+        // #591: an in-memory engine's WAL is its only store and
+        // every restart replays from seq 1, so manual-mode
+        // retention must never purge (cap pinned at 1). Raft mode
+        // ignores the pin: its purge is snapshot-driven and a
+        // snapshot install resets the WAL wholesale.
+        if self.lock_inner().mem_replay_from_first && !self.is_raft_mode() {
+            cap = cap.min(1);
+        }
+        // #591: while continuous WAL archiving is configured, never
+        // purge at or past the first sealed segment whose archived
+        // copy is not yet complete — PITR replays from the archive
+        // (`base_seq+1..=until`), and a segment purged before the
+        // archiver copied it would leave a gap the restore can only
+        // refuse. "Complete" is the archiver's own predicate: the
+        // archived file's length equals the segment's valid length
+        // (`segment_infos` file_len). The active segment counts
+        // too (its archive copy lags its growth); it is never
+        // unlinked regardless, and capping at its first seq still
+        // frees every archived sealed segment before it. Every
+        // deletion path that clamps through here (retention sweep,
+        // admin compact, Raft purge) inherits the floor.
+        if let Some(archive_dir) = &self.config.wal_archive_dir {
+            if let Some(wal) = self.wal() {
+                for (first, _last, len) in wal.segment_infos() {
+                    let archived = std::fs::metadata(archive_dir.join(format!("{first:020}.seg")))
+                        .ok()
+                        .map(|m| m.len());
+                    if archived != Some(len) {
+                        cap = cap.min(first);
+                    }
+                }
+            }
+        }
         cap
+    }
+
+    /// Mark this state as backing an in-memory engine (#591): its
+    /// WAL is the only store and restarts replay from seq 1, so
+    /// manual-mode retention must never purge (see
+    /// `retention_floor_cap` and `apply_retention`). Called by the
+    /// engine's mem-engine init branch.
+    pub(crate) fn note_mem_replay_from_first(&self) {
+        self.lock_inner().mem_replay_from_first = true;
     }
 
     /// Sync the data tree and certify records up to `upto` as
@@ -1971,6 +2249,10 @@ impl ReplState {
     /// floor — so the Raft re-delivery bound in `applied_state`
     /// clamps by the seal watermark instead; see
     /// `RaftSM::applied_state`.)
+    // #613: production certification goes through
+    // `mark_synced_to(barrier)` (sampled before the sync walk);
+    // the uncapped shorthand remains for tests.
+    #[allow(dead_code)]
     pub(crate) fn mark_synced(&self) -> Result<()> {
         self.mark_synced_to(u64::MAX)
     }
@@ -2331,6 +2613,82 @@ impl ReplState {
     pub(crate) fn serves_replicas(&self) -> bool {
         self.serves_replicas
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Claim exclusive persist ownership of this instance's root
+    /// for one engine (#617): refused when another claim owns the
+    /// root (including a live claim by this same `Arc` — a second
+    /// replicated engine on one root is unsupported) or when this
+    /// instance is stale (another instance wrote since it loaded,
+    /// once the root was ever claimed). On success the instance's
+    /// retired flag is cleared, so drop-then-reopen with the same
+    /// `Arc` persists again. Taking the inner mutex first waits
+    /// out any in-flight persist. Lock order: inner, then slot.
+    pub(crate) fn claim_writer(self: &Arc<Self>) -> Result<WriterClaim> {
+        if self.root.as_os_str().is_empty() {
+            return Err(Error::Repl(
+                "empty-root replication state cannot claim a writer slot".into(),
+            ));
+        }
+        static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut g = self.lock_inner();
+        let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = slots.entry(self.slot_key.clone()).or_default();
+        if slot.owner_claim != 0 {
+            return Err(Error::Repl(format!(
+                "replication root {} already has a writer engine; refusing a \
+                 second replicated engine on one root",
+                self.root.display()
+            )));
+        }
+        if slot.ever_claimed
+            && self
+                .seen_write_seq
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != slot.write_seq
+        {
+            return Err(Error::Repl(format!(
+                "replication state for {} is stale (another instance wrote \
+                 since this one loaded); refusing writer claim",
+                self.root.display()
+            )));
+        }
+        let id = CLAIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        slot.owner_claim = id;
+        slot.ever_claimed = true;
+        g.claim_id = id;
+        g.retired = false;
+        self.seen_write_seq
+            .store(slot.write_seq, std::sync::atomic::Ordering::Relaxed);
+        drop(slots);
+        drop(g);
+        Ok(WriterClaim {
+            id,
+            state: Arc::clone(self),
+        })
+    }
+
+    /// Release claim `id`: retire this instance (waiting out any
+    /// in-flight persist via the inner mutex) and clear the slot
+    /// owner — only when `id` is still the current claim, so a
+    /// stale `WriterClaim` drop after `abandon` + re-claim by the
+    /// same `Arc` cannot retire the live successor claim.
+    pub(crate) fn release_claim(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        {
+            let mut g = self.lock_inner();
+            if g.claim_id == id {
+                g.claim_id = 0;
+                g.retired = true;
+            }
+        }
+        let mut slots = root_write_slots().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = slots.entry(self.slot_key.clone()).or_default();
+        if slot.owner_claim == id {
+            slot.owner_claim = 0;
+        }
     }
 
     /// Fsync the current in-memory state to `.repl_state`.
@@ -3030,6 +3388,16 @@ impl ReplState {
             Some(w) => w,
             None => return Ok(()),
         };
+        // #591: an in-memory engine's WAL is its only store and
+        // restarts replay from seq 1 — purging here would silently
+        // drop early records (up to whole tables) across a restart.
+        // Skip the sweep entirely (also avoids a whole-tree sync
+        // attempt per sweep); `retention_floor_cap` pins the same
+        // floor for the admin-compact path. Raft mode ignores the
+        // pin (snapshot-driven purge, wholesale WAL reset).
+        if self.lock_inner().mem_replay_from_first && !self.is_raft_mode() {
+            return Ok(());
+        }
         let retain_bytes = self.config.wal_retain_bytes;
         // #213: the startup tx scan resumes at *persisted*
         // `applied_seq + 1`, but the persisted value advances only
@@ -3100,24 +3468,67 @@ impl ReplState {
         Ok(())
     }
 
+    /// Claim the next retention data-sync slot (#591): at most one
+    /// whole-tree sync per `RETENTION_SYNC_INTERVAL_MS`, whoever
+    /// asks. The 1/s write-path sweep otherwise re-verifies and
+    /// fsyncs the entire data tree every second while over budget
+    /// (the applied seq races the synced floor between sweeps),
+    /// stalling writers — measured 7x insert slowdown in the #591
+    /// harness steady state over the default budget. Between
+    /// claimed syncs the sweep still deletes below the last
+    /// certified floor, and the detached checkpoint worker keeps
+    /// certifying off-thread, so progress continues at a bounded
+    /// overshoot of roughly one interval of writes past the
+    /// budget. A failed sync still consumes the slot (retry next
+    /// interval), matching the checkpoint worker's drop-and-retry.
+    fn claim_retention_sync(&self) -> bool {
+        let now = now_ms() as u64;
+        loop {
+            let last = self
+                .last_retention_sync_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) < RETENTION_SYNC_INTERVAL_MS {
+                return false;
+            }
+            if self
+                .last_retention_sync_ms
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
     /// Delete WAL strictly below `before`, clamped to
     /// `retention_floor_cap` (issue #234). When the persisted
     /// data-sync (or seal-sync) floor is what binds below
     /// `before`, sync the data tree first and re-read the cap, so
-    /// retention stays bounded by roughly one sweep interval of
-    /// writes past the budget instead of stalling at the last
-    /// periodic checkpoint. A failed sync keeps the old clamp —
-    /// deletion then makes partial (or no) progress this sweep
-    /// and the next sweep retries. When an open transaction or a
-    /// pending seal publish binds strictly below the sync floor,
-    /// no sync is attempted (it could not raise the cap).
+    /// retention stays bounded past the budget instead of
+    /// stalling at the last periodic checkpoint — but at most one
+    /// such sync per `RETENTION_SYNC_INTERVAL_MS` (#591: the sync
+    /// runs on the writer thread). A failed or throttled sync
+    /// keeps the old clamp — deletion then makes partial (or no)
+    /// progress this sweep and a later sweep retries. When an
+    /// open transaction or a pending seal publish binds strictly
+    /// below the sync floor, no sync is attempted (it could not
+    /// raise the cap).
     fn retention_compact(&self, wal: &Wal, before: u64) -> Result<()> {
         let mut cap = self.retention_floor_cap();
         let sync_floor = self
             .persisted_synced_seq()
             .saturating_add(1)
             .min(self.persisted_seal_synced_seq().saturating_add(1));
-        if before > cap && sync_floor <= cap && self.sync_data_for_retention() {
+        if before > cap
+            && sync_floor <= cap
+            && self.claim_retention_sync()
+            && self.sync_data_for_retention()
+        {
             cap = self.retention_floor_cap();
         }
         wal.compact_before(before.min(cap))
@@ -3811,5 +4222,297 @@ mod tests {
         state3
             .wait_pipeline_turn(5)
             .expect("turn granted when predecessor applied");
+    }
+
+    /// #561: two `ReplState` instances on one root persist
+    /// concurrently all the time in-process — a dropped
+    /// predecessor's detached checkpoint/bg threads hold their
+    /// `Arc<ReplState>` and finish a persist while the successor's
+    /// `set_role` runs (the `checkpoint_manifest_397` r4 ENOENT at
+    /// `rename(".repl_state.tmp")`). Every persist from either
+    /// instance must succeed: the tmp name is private per persist,
+    /// so no rename can consume another persist's tmp file.
+    /// Pre-fix this fails with `Io(NotFound)` from the rename
+    /// (measured 5/12 whole-file runs on dev-02, disk TMPDIR).
+    #[test]
+    fn concurrent_persists_two_states_one_root_never_enoent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
+        let b = ReplState::new(root.clone(), ReplConfig::default()).expect("state b");
+        const PER_THREAD: usize = 300;
+        let mut handles = Vec::new();
+        for state in [&a, &a, &b, &b] {
+            let state = std::sync::Arc::clone(state);
+            handles.push(std::thread::spawn(move || {
+                let mut errors = Vec::new();
+                for _ in 0..PER_THREAD {
+                    if let Err(e) = state.persist_state() {
+                        errors.push(format!("{e:?}"));
+                    }
+                }
+                errors
+            }));
+        }
+        let mut total_errors = 0usize;
+        for h in handles {
+            let errors = h.join().expect("persist thread panicked");
+            total_errors += errors.len();
+            assert!(
+                errors.is_empty(),
+                "concurrent persists on one root must not fail (#561): {} of \
+                 {PER_THREAD} failed, first: {:?}",
+                errors.len(),
+                errors.first()
+            );
+        }
+        eprintln!(
+            "concurrent_persists_two_states_one_root cases examined: \
+             N={} persists (2 states x 2 threads x {PER_THREAD}), errors=0",
+            4 * PER_THREAD
+        );
+        assert_eq!(total_errors, 0);
+    }
+
+    fn state_file_text(root: &std::path::Path) -> String {
+        std::fs::read_to_string(root.join(".repl_state")).expect(".repl_state readable")
+    }
+
+    fn state_file_u64(root: &std::path::Path, key: &str) -> u64 {
+        state_file_text(root)
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{key}=")))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// #561/#617 writer claim: an instance retired by its
+    /// engine's claim release (claim field drops first in
+    /// `Engine`, before `<root>/.lock`) fails every later persist
+    /// with an error — never a silent Ok — and cannot move
+    /// term/role/floors backwards over a successor's persisted
+    /// state. Reviewer probe shape (PROBE_ROLE): B bumps term to
+    /// 2 and fences; retired A's persist landing last must
+    /// refuse, leaving B's state exact.
+    #[test]
+    fn closed_instance_persist_fails_and_never_regresses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
+        a.set_role(Role::Leader).expect("a leader");
+        // Engine A claimed the root, then dropped: the claim's
+        // drop retires A and releases the slot.
+        let claim_a = a.claim_writer().expect("a claims writer slot");
+        drop(claim_a);
+        // Retired arm alone: no successor has claimed or written
+        // yet (owner free, seen == write_seq), so only the retired
+        // flag can refuse this persist.
+        assert!(
+            a.persist_state().is_err(),
+            "retired persist must refuse before any successor writes"
+        );
+        // Successor B opens the same root, claims, advances state.
+        let b = ReplState::new(root.clone(), ReplConfig::default()).expect("state b");
+        let _claim_b = b.claim_writer().expect("b claims writer slot");
+        let t2 = b.bump_term().expect("bump term");
+        b.set_role(Role::Fenced).expect("b fenced");
+        b.set_applied(1094).expect("b applied");
+        b.persist_state().expect("b persist");
+        let want = state_file_text(&root);
+        assert_eq!(
+            state_file_u64(&root, "term"),
+            t2,
+            "B term persisted: {want}"
+        );
+        assert!(want.contains("role=fenced"), "B fence persisted: {want}");
+        assert_eq!(
+            state_file_u64(&root, "applied_seq"),
+            1094,
+            "B applied persisted: {want}"
+        );
+        // A's detached threads finish late: every persist class
+        // refuses loudly (error, not Ok) and the file is untouched.
+        assert!(a.persist_state().is_err(), "closed persist_state must Err");
+        assert!(
+            a.set_role(Role::Leader).is_err(),
+            "closed set_role must Err"
+        );
+        assert!(a.bump_term().is_err(), "closed bump_term must Err");
+        let after = state_file_text(&root);
+        assert_eq!(after, want, "closed persist must not touch .repl_state");
+        drop(b);
+        let c = ReplState::new(root.clone(), ReplConfig::default()).expect("reopen");
+        assert_eq!(c.term(), t2, "term must not regress on reopen");
+        assert_eq!(c.role(), Role::Fenced, "fence must survive reopen");
+        assert_eq!(c.persisted_applied_seq(), 1094);
+        eprintln!(
+            "closed_instance_persist cases examined: \
+             N=4 (persist_state/set_role/bump_term refuse, reopen exact)"
+        );
+    }
+
+    /// #617 writer claim: a second claim is refused (same `Arc`
+    /// and separate instance alike); a successor built before the
+    /// owner's last write is stale after the owner releases
+    /// (claim and persists refused, file unchanged); dropping
+    /// the claim then re-claiming the SAME `Arc` persists again.
+    #[test]
+    fn writer_claim_exclusive_stale_and_same_arc_reclaim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        std::fs::create_dir_all(&root).expect("root");
+        let a = ReplState::new(root.clone(), ReplConfig::default()).expect("state a");
+        a.set_role(Role::Leader).expect("a leader");
+        let claim_a = a.claim_writer().expect("a claims");
+        // Same Arc, second engine: refused while claim lives.
+        assert!(
+            a.claim_writer().is_err(),
+            "second claim by same Arc must refuse while owned"
+        );
+        // Separate instance on the owned root: claim + persist refused.
+        let other = ReplState::new(root.clone(), ReplConfig::default()).expect("other");
+        assert!(
+            other.claim_writer().is_err(),
+            "second engine claim on owned root must refuse"
+        );
+        assert!(
+            other.set_role(Role::Fenced).is_err(),
+            "non-owner persist must refuse while owned"
+        );
+        // Stale successor: built while A lives, A writes after its
+        // load, A releases — successor is stale.
+        let stale = ReplState::new(root.clone(), ReplConfig::default()).expect("stale");
+        a.set_applied(500).expect("a applied 500");
+        a.persist_state().expect("a persists as owner");
+        let want = state_file_text(&root);
+        drop(claim_a);
+        assert!(
+            stale.claim_writer().is_err(),
+            "stale successor claim must refuse after owner wrote"
+        );
+        assert!(
+            stale.persist_state().is_err(),
+            "stale successor persist must refuse"
+        );
+        assert_eq!(
+            state_file_text(&root),
+            want,
+            "refused stale writes must not touch .repl_state"
+        );
+        // Same-Arc reclaim after drop: retired clears on claim.
+        let claim_a2 = a.claim_writer().expect("same Arc reclaim after drop");
+        a.set_role(Role::Fenced)
+            .expect("reclaimed Arc persists again");
+        assert!(state_file_text(&root).contains("role=fenced"));
+        drop(claim_a2);
+        eprintln!(
+            "writer_claim cases examined: \
+             N=4 (same-Arc second claim, other-owner refuse, stale refuse, reclaim)"
+        );
+    }
+
+    /// #561 lifecycle: the fence is closed-vs-open, not field-max:
+    /// a live instance may legitimately persist DOWN moves —
+    /// snapshot-install floor resets, snapshot-base identity,
+    /// role transitions (unfence) — while a closed instance may
+    /// not persist at all. Each case asserts the file really
+    /// moved down on the live instance.
+    #[test]
+    fn newest_instance_legit_down_persists_are_allowed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let b = ReplState::new(root.clone(), ReplConfig::default()).expect("state b");
+        b.set_applied(1094).expect("applied 1094");
+        b.persist_state().expect("persist 1094");
+        assert_eq!(state_file_u64(&root, "applied_seq"), 1094);
+        // Case 1: snapshot-install style force-down of applied.
+        b.force_set_applied_for_snapshot_install(50)
+            .expect("force applied down (snapshot install)");
+        assert_eq!(
+            state_file_u64(&root, "applied_seq"),
+            50,
+            "owner force-down must persist"
+        );
+        // Case 2: snapshot base identity recorded (and re-recorded
+        // at a lower seq by a later install).
+        b.set_snapshot_base(80, 3, Some(0xA11CE))
+            .expect("snap base 80");
+        assert_eq!(state_file_u64(&root, "snap_base_seq"), 80);
+        b.set_snapshot_base(50, 2, Some(0xB0B))
+            .expect("snap base down to 50");
+        assert_eq!(
+            state_file_u64(&root, "snap_base_seq"),
+            50,
+            "owner snap-base down must persist"
+        );
+        // Case 3: role transition down/up (fence, then unfence) on
+        // the owner persists in both directions.
+        b.set_role(Role::Fenced).expect("fence");
+        assert!(state_file_text(&root).contains("role=fenced"));
+        b.set_role(Role::Leader).expect("unfence");
+        assert!(
+            state_file_text(&root).contains("role=leader"),
+            "owner unfence must persist"
+        );
+        // Case 4: recovery rewind lowers every watermark at once
+        // (`rewind_applied_for_recovery`, damaged-generation heal).
+        b.rewind_applied_for_recovery(10).expect("rewind to 10");
+        assert_eq!(
+            state_file_u64(&root, "applied_seq"),
+            10,
+            "owner recovery rewind must persist"
+        );
+        assert_eq!(state_file_u64(&root, "synced_seq"), 10);
+        eprintln!(
+            "newest_instance_legit_down cases examined: \
+             N=4 (force-down applied, snap-base down, unfence, recovery rewind)"
+        );
+    }
+
+    /// #588/#609: SIGKILL-leftover `.repl_state.tmp.*` files are
+    /// swept by the fresh `<root>/.lock` holder at engine open —
+    /// never by `ReplState::new` (which runs before the lock in
+    /// server startup and must delete nothing) — leaving
+    /// `.repl_state` itself untouched.
+    #[test]
+    fn fresh_engine_open_sweeps_persist_tmp_leftovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let first = ReplState::new(root.clone(), ReplConfig::default()).expect("state 1");
+        first.set_role(Role::Leader).expect("leader");
+        let want = state_file_text(&root);
+        drop(first);
+        for i in 0..3 {
+            std::fs::write(
+                root.join(format!(".repl_state.tmp.{}.{}", std::process::id(), i)),
+                "mode=manual\n",
+            )
+            .expect("leftover tmp");
+        }
+        // Constructing a bare state must NOT sweep (#609).
+        let _bare = ReplState::new(root.clone(), ReplConfig::default()).expect("bare state");
+        let still: Vec<String> = std::fs::read_dir(&root)
+            .expect("read root")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".repl_state.tmp"))
+            .collect();
+        assert_eq!(still.len(), 3, "bare ReplState::new must sweep nothing");
+        drop(_bare);
+        // Engine open takes the fresh writer lock and sweeps.
+        let _engine = crate::Engine::open(&root).expect("engine open sweeps");
+        let leftovers: Vec<String> = std::fs::read_dir(&root)
+            .expect("read root")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".repl_state.tmp"))
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new(), "sweep removes leftovers");
+        assert_eq!(
+            state_file_text(&root),
+            want,
+            "sweep must not touch .repl_state"
+        );
+        eprintln!("startup_sweeps_persist_tmp cases examined: N=3 leftovers swept");
     }
 }

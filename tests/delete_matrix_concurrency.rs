@@ -565,6 +565,9 @@ async fn promotion_after_delete_keeps_exact_rows() {
     .expect("promote rpc");
     assert!(reply.contains("promoted"), "promote reply: {reply}");
     rnode.shutdown();
+    // #617: release the writer claim before drop/reopen as leader
+    // (detached net tasks may still hold Arc<Engine> clones).
+    replica.abandon_replication();
     drop(replica);
     drop(rstate);
     let (promoted, _pstate) = repl(rdir.path(), Role::Leader, "replica");

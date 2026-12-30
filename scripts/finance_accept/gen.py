@@ -24,7 +24,7 @@ Output modes (both deterministic for a given --seed):
 Timestamps are UTC. The session is 09:30-16:00 America/New_York, so the
 stored UTC session is 13:30-20:00 in EST and 13:00-19:30 in EDT. Timestamps
 carry microsecond precision in CSV (the wire protocol truncates to us;
-see docs/EXAMPLES-FINANCE.md).
+see <https://tsdb.esuyo.com/docs/query/bars/>).
 
 Requires numpy + pandas.
 """

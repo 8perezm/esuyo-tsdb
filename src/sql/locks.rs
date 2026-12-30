@@ -2,7 +2,7 @@
 //! `FOR SHARE` / `FOR NO KEY UPDATE` / `FOR KEY SHARE` and the
 //! locking-clause forms of `UPDATE`/`DELETE`.
 //!
-//! Guarantee (documented in `docs/USER-GUIDE.md`): locks are taken
+//! Guarantee (documented in <https://tsdb.esuyo.com/docs/write/transactions/>): locks are taken
 //! per *table*, not per row — this engine's storage is columnar
 //! segments without stable per-row identities, and its writer
 //! paths are already serialised per statement. A lock requested

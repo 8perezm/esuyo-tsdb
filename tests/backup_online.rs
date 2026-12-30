@@ -2695,3 +2695,249 @@ async fn txdml3_commit_with_pending_seal_standalone() {
         txdml3_one_kind(false, kind).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #601: roles/grants (and the other root-level catalogs that ride
+// the role catalog: sequence definitions, per-role GUCs, object
+// owners/default privileges) must survive every path that drops the
+// WAL records that created them: online backup + restore, PITR from
+// an online base, snapshot install, and admin compact + restart.
+// ---------------------------------------------------------------------------
+
+fn repl_leader_sized(root: &Path, wal_segment_bytes: u64) -> (Arc<Engine>, Arc<ReplState>) {
+    let cfg = ReplConfig {
+        mode: ReplMode::Manual,
+        node_id: "leader-601".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_segment_bytes,
+        ..Default::default()
+    };
+    let state = ReplState::new(root.to_path_buf(), cfg).expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Engine::open_with_options(
+        root,
+        EngineOptions {
+            replication: Some(Arc::clone(&state)),
+            ..Default::default()
+        },
+    )
+    .expect("engine");
+    (Arc::new(engine), state)
+}
+
+/// Build the #601 fixture on a manual leader: table + row, two roles
+/// with a membership and a table grant, a standalone sequence
+/// advanced once, a view and a function. Returns nothing; assertions
+/// about the carried state live in [`assert_601_state_carried`].
+fn build_601_fixture(leader: &Engine) {
+    ok(leader, "CREATE TABLE rt (ts TIMESTAMP, a INT)");
+    ok(
+        leader,
+        "INSERT INTO rt VALUES ('2026-12-11 10:00:00', 1), \
+         ('2026-12-11 11:00:00', 2)",
+    );
+    ok(leader, "CREATE ROLE analyst601 NOLOGIN");
+    ok(
+        leader,
+        "CREATE ROLE alice601 LOGIN PASSWORD 'Str0ng!Passw0rd'",
+    );
+    ok(leader, "GRANT analyst601 TO alice601");
+    ok(leader, "GRANT SELECT ON rt TO analyst601");
+    ok(leader, "ALTER ROLE alice601 SET statement_timeout = '5s'");
+    ok(leader, "CREATE SEQUENCE seq601 START WITH 10");
+    let first = text_rows(leader, "SELECT nextval('seq601')");
+    assert_eq!(first[0][0].as_deref(), Some("10"), "seq601 first value");
+    ok(leader, "CREATE VIEW v601 AS SELECT a FROM rt");
+    ok(
+        leader,
+        "CREATE FUNCTION f601(x LONG) RETURNS LONG AS $$ x * 2 $$",
+    );
+}
+
+/// The carried-state oracle: roles, membership-derived grant, the
+/// standalone sequence (definition + advanced high-water), the view
+/// and the function all answer on `engine`.
+fn assert_601_state_carried(engine: &Engine, ctx: &str) {
+    let names: Vec<String> = text_rows(engine, "SELECT rolname FROM pg_roles ORDER BY rolname")
+        .iter()
+        .filter_map(|r| r.first().cloned().flatten())
+        .collect();
+    for want in ["alice601", "analyst601"] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "{ctx}: pg_roles missing {want}: {names:?}"
+        );
+    }
+    // Membership + grant chain: alice601 inherits analyst601's SELECT.
+    let r = engine
+        .execute_as_user(
+            "SELECT has_table_privilege('rt', 'SELECT')",
+            9601,
+            "alice601",
+        )
+        .unwrap_or_else(|e| panic!("{ctx}: has_table_privilege as alice601: {e}"));
+    let rows = match r {
+        QueryResult::Rows(rs) => rs.to_text_rows(),
+        other => panic!("{ctx}: expected rows, got {other:?}"),
+    };
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("t"),
+        "{ctx}: alice601 must hold SELECT on rt via analyst601 membership: {rows:?}"
+    );
+    // Per-role GUC defaults live in the same durable catalog file.
+    let root = engine.root().expect("disk engine root");
+    let roles_text = fs::read_to_string(root.join(".roles"))
+        .unwrap_or_else(|e| panic!("{ctx}: .roles readable at restored root: {e}"));
+    assert!(
+        roles_text.contains("ROLEGUC\talice601\tstatement_timeout\t5s"),
+        "{ctx}: per-role GUC missing from carried .roles:\n{roles_text}"
+    );
+    // Standalone sequence definition survived and did not restart:
+    // the leader handed out 10, so the next value is past the
+    // reserved block, never 10 again.
+    let next = text_rows(engine, "SELECT nextval('seq601')")[0][0]
+        .clone()
+        .expect("nextval value");
+    let next_val: i64 = next.parse().expect("nextval is numeric");
+    assert!(
+        next_val > 10,
+        "{ctx}: seq601 restarted after restore (nextval={next_val})"
+    );
+    // View and function definitions survived. (Row count varies by
+    // path: the compact/PITR fixtures insert past the base rows.)
+    let vrows = text_rows(engine, "SELECT a FROM v601 ORDER BY a");
+    assert!(
+        vrows.len() >= 2,
+        "{ctx}: view v601 must return the base rows: {vrows:?}"
+    );
+    let frows = text_rows(engine, "SELECT f601(21)");
+    assert_eq!(
+        frows[0][0].as_deref(),
+        Some("42"),
+        "{ctx}: function f601: {frows:?}"
+    );
+}
+
+#[test]
+fn online_backup_restore_carries_roles_grants_sequence_view_function_601() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader(&data);
+    build_601_fixture(&leader);
+
+    let backup = tmp.path().join("backup");
+    backup_online(&leader, &backup, &opts_default()).expect("online backup");
+    verify_backup(&backup).expect("verify online backup");
+    drop(state);
+    drop(leader);
+
+    // The backup's data tree must physically carry the durable
+    // catalog file (online backups ship no WAL to replay it from).
+    let roles_in_backup = backup.join(BACKUP_DATA_DIR).join(".roles");
+    assert!(
+        roles_in_backup.is_file(),
+        ".roles missing from online backup tree at {}",
+        roles_in_backup.display()
+    );
+
+    let restored = tmp.path().join("restored");
+    restore_backup(&backup, &restored).expect("restore online backup");
+    let engine = Engine::open(&restored).expect("open restored");
+    assert_601_state_carried(&engine, "online restore");
+    eprintln!("online-backup-601 cases examined: N=1 backup+restore+carry-oracle");
+}
+
+#[test]
+fn pitr_from_online_base_carries_roles_601() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader(&data);
+    build_601_fixture(&leader);
+
+    let backup = tmp.path().join("backup");
+    let report = backup_online(&leader, &backup, &opts_default()).expect("base backup");
+    let base_seq = report.wal_seq.expect("base wal_seq");
+    // Post-base writes only; the role records are <= base_seq, so
+    // PITR replay (base_seq+1..) cannot recreate them — they must
+    // come from the base backup's files.
+    for i in 0..5 {
+        ok(
+            &leader,
+            &format!("INSERT INTO rt VALUES ('2026-12-12 10:0{i}:00', {i})"),
+        );
+    }
+    let after_seq = state.applied_seq();
+    assert!(after_seq > base_seq);
+    let archive = tmp.path().join("wal-archive");
+    archive_wal_segments(&data.join("wal"), &archive).expect("archive wal");
+    drop(state);
+    drop(leader);
+
+    let pitr = tmp.path().join("pitr");
+    restore_backup_until(&backup, &pitr, &archive, after_seq).expect("pitr restore");
+    let engine = Engine::open(&pitr).expect("open pitr");
+    assert_601_state_carried(&engine, "pitr");
+    assert_eq!(
+        text_rows(&engine, "SELECT COUNT(*) FROM rt")[0][0].as_deref(),
+        Some("7"),
+        "pitr rows at until_seq"
+    );
+    eprintln!("pitr-601 cases examined: N=1 base+archive+replay+carry-oracle");
+}
+
+#[test]
+fn compact_then_restart_keeps_roles_601() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let (leader, state) = repl_leader_sized(&data, 4096);
+    build_601_fixture(&leader);
+    // The leader's durable catalog file must already hold the
+    // fixture (pre-fix it stayed empty/absent: the optimistic
+    // install's WAL apply was an equal-version no-op that never
+    // persisted).
+    let roles_file = data.join(".roles");
+    assert!(
+        roles_file.is_file(),
+        ".roles must be persisted on the leader after CREATE ROLE \
+         (missing at {})",
+        roles_file.display()
+    );
+    // Rotate many small WAL segments past the role records, then
+    // compact exactly like `admin compact` (persist the applied
+    // floor, then compact_before(applied+1) via the WAL primitive).
+    for batch in 0..200 {
+        let mut values = String::new();
+        for i in 0..20 {
+            if i > 0 {
+                values.push_str(", ");
+            }
+            values.push_str(&format!(
+                "('2026-12-13 10:{:02}:{:02}', {})",
+                batch % 60,
+                i,
+                batch * 20 + i
+            ));
+        }
+        ok(&leader, &format!("INSERT INTO rt VALUES {values}"));
+    }
+    let _ = state.persist_state();
+    let before = state.applied_seq() + 1;
+    let wal = state.wal().expect("leader wal");
+    wal.compact_before(before).expect("compact");
+    let first = wal.first_seq();
+    assert!(
+        first > 20,
+        "compact must delete the segments holding the early role \
+         records (first_seq={first})"
+    );
+    drop(wal);
+    drop(state);
+    drop(leader);
+
+    // Restart on the compacted tree: WAL replay starts past the
+    // role records, so the catalog must come from `.roles`.
+    let (reopened, _state2) = repl_leader_sized(&data, 4096);
+    assert_601_state_carried(&reopened, "compact+restart");
+    eprintln!("compact-601 cases examined: N=1 compact+restart+carry-oracle");
+}

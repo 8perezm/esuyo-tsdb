@@ -30,7 +30,7 @@ server = ["dep:pgwire", "dep:tokio", "dep:tokio-util", "dep:async-trait", "dep:f
 # Without it, `admin backup --online` fails with a clear
 # build-feature error and the rest of the server builds/runs as-is.
 pg-client = ["dep:tokio-postgres"]
-# Test-only WAL fault-injection hooks (off by default; see docs/RAFT.md).
+# Test-only WAL fault-injection hooks (off by default; see <https://tsdb.esuyo.com/docs/run/automatic-failover/>).
 fault-inject = []
 
 [dependencies]

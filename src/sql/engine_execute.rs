@@ -110,7 +110,7 @@ impl Engine {
     /// calling thread within one chunk of the cancel — instead of
     /// running to completion. A write cancelled *before* it is
     /// logged/proposed applies nothing; once past that point it is
-    /// not cancellable and completes (see `docs/PROTOCOL.md`).
+    /// not cancellable and completes (see <https://tsdb.esuyo.com/docs/write/transactions/>).
     pub fn execute_with_cancel(&self, sql: &str, token: Arc<CancelToken>) -> Result<QueryResult> {
         Ok(self.execute_with_stats_token(sql, Some(token))?.0)
     }

@@ -385,26 +385,39 @@ async fn replicated_delete_restart_exact_rows_on_leader_and_follower() {
     let before = exact_rows(&leader);
     assert_eq!(exact_rows(&follower), before);
 
-    let deleted = match run(&leader, "DELETE FROM t WHERE sym = 'A'") {
-        QueryResult::Command { rows_affected, .. } => rows_affected,
-        other => panic!("unexpected DELETE {other:?}"),
-    };
-    assert_eq!(deleted, 4);
-    let seq = lstate.applied_seq();
-    assert!(
-        fstate.wait_for_seq(seq, Duration::from_secs(20)),
-        "follower did not apply the DELETE"
-    );
+    // Hold FAULT_LOCK across the DELETE and the follower's apply of it:
+    // the delete fault point armed by
+    // `replicated_apply_fault_before_publish_replays_committed_delete`
+    // is a process-global one-shot, so an unserialised DELETE here (or
+    // the follower apply on its background thread) can consume a fault
+    // armed for that test — which then reports the statement succeeded
+    // and poisons FAULT_LOCK for every sibling test sharing it.
     let expected: Vec<String> = before
         .into_iter()
         .filter(|r| !r.contains("\"A\""))
         .collect();
-    assert_eq!(exact_rows(&leader), expected);
-    assert_eq!(exact_rows(&follower), expected, "follower rows differ");
+    {
+        let _g = FAULT_LOCK.lock().expect("fault lock");
+        let deleted = match run(&leader, "DELETE FROM t WHERE sym = 'A'") {
+            QueryResult::Command { rows_affected, .. } => rows_affected,
+            other => panic!("unexpected DELETE {other:?}"),
+        };
+        assert_eq!(deleted, 4);
+        let seq = lstate.applied_seq();
+        assert!(
+            fstate.wait_for_seq(seq, Duration::from_secs(20)),
+            "follower did not apply the DELETE"
+        );
+        assert_eq!(exact_rows(&leader), expected);
+        assert_eq!(exact_rows(&follower), expected, "follower rows differ");
+    }
 
     // Restart the follower from its own WAL/tree, then the leader: replay
     // must reproduce the same exact row set on both.
     fnode.shutdown();
+    // #617: release the writer claim before drop/reopen (detached
+    // net tasks may still hold Arc<Engine> clones).
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
     let (follower2, fstate2) = repl(rdir.path(), Role::Replica, "follower");
@@ -425,6 +438,9 @@ async fn replicated_delete_restart_exact_rows_on_leader_and_follower() {
     fnode2.shutdown();
     drop(follower2);
     drop(fstate2);
+    // #617: release the writer claim before drop/reopen (detached
+    // net tasks may still hold Arc<Engine> clones).
+    leader.abandon_replication();
     drop(leader);
     drop(lstate);
     let (leader2, _lstate2) = repl(ldir.path(), Role::Leader, "leader");

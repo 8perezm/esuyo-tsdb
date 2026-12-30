@@ -1,0 +1,183 @@
+---
+title: Backup and restore
+description: Full and incremental online backups, checked restores and point-in-time recovery.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+You can back up a running server without stopping writes. A backup is a folder
+on the **server's** disk. Copy it to another machine, or point it at a mounted
+disk, so that it survives the loss of the server.
+
+<Aside type="tip" title="Backups include your users">
+An online or offline backup includes your roles and grants, and a restored
+server starts with the same users. Keep your `CREATE ROLE` and `GRANT`
+statements in a script as your record of who should have what.
+</Aside>
+
+Use these commands to copy a running server's data, not `cp` or `rsync`.
+
+## Full backup
+
+```sh
+esuyo-server admin backup --online /backups/full \
+    --addr 127.0.0.1:5432 --password-file ./db.password
+```
+
+```text
+BACKUP-ONLINE dest=/backups/full wal_seq=2 term=1 files=13 bytes=485 manifest_sha256=7ba242892b16...
+```
+
+The destination must not exist or must be empty. Use an absolute path. An
+online backup needs a superuser: for `admin backup --online` that is the
+`--user` you log in with, and in SQL it is your session's current role (after
+any `SET ROLE`). The same backup in SQL is `BACKUP TO '/backups/full'`. Through
+the [gateway](/docs/run/gateway/), your own client role counts, not the
+gateway's backend login to the node, so a non-superuser client is refused
+before the destination is created. See
+[Users and privileges](/docs/run/users-and-privileges/).
+
+The backup is the data as it was at one moment, at log position `wal_seq`.
+Writes that arrive after it are not included.
+
+## Incremental backup
+
+An incremental backup copies only the files that changed since an earlier one:
+
+```sh
+esuyo-server admin backup --online /backups/inc1 \
+    --incremental-from /backups/full --password-file ./db.password
+```
+
+```text
+BACKUP-ONLINE dest=/backups/inc1 wal_seq=3 term=1 files=13 bytes=505 manifest_sha256=0d6a0b216dbc...
+```
+
+It needs its parent. Keep the whole chain: if you delete `/backups/full`, you
+cannot restore `/backups/inc1`.
+
+## Check a backup
+
+```sh
+esuyo-server admin verify /backups/inc1 --deep
+```
+
+```text
+VERIFY-DEEP files=13 bytes=505 src=/backups/inc1 kind=incremental wal_seq=3 term=1 integrity=sha256 manifest_sha256=0d6a0b216dbc...
+```
+
+`--deep` restores into a temporary folder and compares row counts and contents.
+A damaged file makes `verify` exit with an error that names it. Save the
+`manifest_sha256` value somewhere else to detect a replaced backup.
+
+## Restore
+
+Restore into a new or empty folder:
+
+```sh
+esuyo-server admin restore /backups/inc1 /var/lib/esuyo/restored
+esuyo-server admin verify-data /var/lib/esuyo/restored
+```
+
+```text
+RESTORE files=13 bytes=505 dest=/var/lib/esuyo/restored applied_seq=3 manifest_sha256=0d6a0b216dbc...
+VERIFY-DATA partitions=3 corrupt=0 unprotected=3 root=/var/lib/esuyo/restored
+```
+
+`corrupt=0` is what you need. `unprotected` counts days that have no checksum
+file yet, which is normal right after a restore.
+
+Then start a server on another port and check your rows:
+
+```sh
+esuyo-server --data-dir /var/lib/esuyo/restored --listen 127.0.0.1:5442 \
+    --password-file ./db.password
+psql -h 127.0.0.1 -p 5442 -U esuyo -d esuyo \
+    -c 'SELECT count(*), min(ts), max(ts) FROM readings'
+```
+
+```text
+ count |         min         |         max
+-------+---------------------+---------------------
+     4 | 2026-12-11 10:00:00 | 2026-12-12 11:00:00
+(1 row)
+```
+
+Practise this before you need it.
+
+## Point-in-time recovery
+
+To undo a mistake, such as a wrong `DELETE`, you need a backup from before it
+and an archive of the write-ahead log. Start the server with `--archive-wal`:
+
+```sh
+esuyo-server --data-dir /var/lib/esuyo/db --password-file ./db.password \
+    --archive-wal /backups/wal-archive
+```
+
+The log is copied to the archive once a second. Put the archive on another disk.
+
+How far back you can replay depends on the log you still hold. Replay reads
+every position after the backup's position, so each of those files must still
+be in the archive, or in the live log folder you point `--wal-dir` at. By
+default the live log keeps the newest 256 MiB of sealed log files
+(`--wal-retain-bytes`); set a larger value, or `0` for no cap, to keep more
+live log. With `--archive-wal`, a sealed file stays in the live log until its
+archive copy is complete, and the archive keeps its copies for as long as you
+keep the folder. Take a new full backup regularly, and replay from the newest
+backup that your archive reaches.
+
+A moment is named by its **log position**, not by a time. Read it before a risky
+change:
+
+```sql
+SHOW esuyo_applied_seq;
+```
+
+Your monitoring can also record it over time: it is the
+`esuyo_replication_applied_seq` [metric](/docs/run/health-and-metrics/).
+
+For example, the position is `3` and `readings` has four rows. Then this runs by
+mistake:
+
+```text
+DELETE FROM readings WHERE sensor = 'boiler';
+DELETE 3
+```
+
+Restore the backup and replay the archived log up to position 3:
+
+```sh
+esuyo-server admin restore /backups/full /var/lib/esuyo/recovered \
+    --until 3 --wal-dir /backups/wal-archive
+```
+
+Start a server on `/var/lib/esuyo/recovered`. All four rows are there:
+
+```text
+         ts          | sensor  | temperature
+---------------------+---------+-------------
+ 2026-12-11 10:00:00 | boiler  |        71.5
+ 2026-12-11 11:00:00 | freezer |         -18
+ 2026-12-12 10:00:00 | boiler  |          72
+ 2026-12-12 11:00:00 | boiler  |          73
+(4 rows)
+```
+
+The recovered folder does not contain anything written after position 3. Copy
+what you still need from the old server before you retire it. Give the recovered
+server a new, empty archive folder and take a new full backup.
+
+If the archive does not reach the position you ask for, the restore stops with
+`archive gap` and creates nothing.
+
+## Offline backup
+
+Stop the server, then run:
+
+```sh
+esuyo-server admin backup /var/lib/esuyo/db /backups/offline
+```
+
+It copies the whole folder, including roles and grants. It refuses to run while
+a server is using the folder. Restore and verify it in the same way. An offline
+backup cannot be the starting point for `--until`.

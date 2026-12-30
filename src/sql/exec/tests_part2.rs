@@ -1985,27 +1985,50 @@ fn copy_multi_partition_syncs_side_by_side_382() {
             ])
             .expect("push row");
     }
-    crate::set_slow_fsync_ms(100);
-    let started = std::time::Instant::now();
+    // #564: assert OVERLAP of the hooked-sync entry windows, not a
+    // wall-clock bound. On a loaded shared host the real fsyncs
+    // take seconds even when perfectly parallel (recorded 5.167 s
+    // land failures on both trees), so an elapsed bound flakes;
+    // serial syncs can never overlap, side-by-side syncs must.
+    // Why-line: before = elapsed < 1200 ms per phase; after =
+    // max concurrent sync-entry intervals >= 3 per phase, because
+    // concurrency is the property the stall broke, not host speed.
+    crate::set_slow_fsync_ms(300);
+    crate::set_sync_interval_recording(true);
+    let _ = crate::take_sync_intervals();
     let landed = tx.land(&engine, &handle, builder.take_partitions(), None);
-    let land_elapsed = started.elapsed();
+    let land_intervals = crate::take_sync_intervals();
     landed.expect("copy land");
-    let started = std::time::Instant::now();
     let synced = tx.fsync_segment_files(&engine, &handle);
-    let seg_elapsed = started.elapsed();
+    let seg_intervals = crate::take_sync_intervals();
     synced.expect("segment fsyncs");
     let committed = tx.commit(&engine, &handle, None);
+    crate::set_sync_interval_recording(false);
     crate::set_slow_fsync_ms(0);
     committed.expect("copy commit");
-    assert!(
-        land_elapsed < Duration::from_millis(1200),
-        "COPY land over 6 partitions took {land_elapsed:?} with 100 ms injected \
-         per sync (serial fdatasyncs alone would be 1.8 s)"
+    let land_overlap = crate::max_concurrent_sync_intervals(&land_intervals);
+    let seg_overlap = crate::max_concurrent_sync_intervals(&seg_intervals);
+    eprintln!(
+        "copy_multi_partition_syncs_side_by_side_382 N_land={} land_overlap={} \
+         N_seg={} seg_overlap={} (serial syncs overlap=1)",
+        land_intervals.len(),
+        land_overlap,
+        seg_intervals.len(),
+        seg_overlap
     );
     assert!(
-        seg_elapsed < Duration::from_millis(1200),
-        "COPY segment fsyncs over 6 partitions took {seg_elapsed:?} with \
-         100 ms injected per sync (serial would be 2.4 s)"
+        land_overlap >= 3,
+        "COPY land fdatasyncs over 6 partitions never ran side by side: \
+         max concurrent sync entries {land_overlap} from {} intervals \
+         (serial would be 1)",
+        land_intervals.len()
+    );
+    assert!(
+        seg_overlap >= 3,
+        "COPY segment fsyncs over 6 partitions never ran side by side: \
+         max concurrent sync entries {seg_overlap} from {} intervals \
+         (serial would be 1)",
+        seg_intervals.len()
     );
     assert_eq!(copytx_test_count(&engine), 12, "seed + copied rows landed");
     drop(engine);
@@ -2055,17 +2078,32 @@ fn copy_new_partitions_publish_side_by_side_382() {
         .expect("copy land");
     tx.fsync_segment_files(&engine, &handle)
         .expect("segment fsyncs");
-    crate::set_slow_fsync_ms(100);
-    let started = std::time::Instant::now();
+    // #564: overlap evidence instead of a wall-clock bound (see
+    // copy_multi_partition_syncs_side_by_side_382). Why-line:
+    // before = commit elapsed < 2500 ms; after = max concurrent
+    // sync-entry intervals >= 3 during commit, because a loaded
+    // host stretches even parallel publishes past any fixed bound.
+    crate::set_slow_fsync_ms(300);
+    crate::set_sync_interval_recording(true);
+    let _ = crate::take_sync_intervals();
     let committed = tx.commit(&engine, &handle, None);
+    let commit_intervals = crate::take_sync_intervals();
+    crate::set_sync_interval_recording(false);
     crate::set_slow_fsync_ms(0);
-    let commit_elapsed = started.elapsed();
     committed.expect("copy commit");
+    let commit_overlap = crate::max_concurrent_sync_intervals(&commit_intervals);
+    eprintln!(
+        "copy_new_partitions_publish_side_by_side_382 N={} commit_overlap={} \
+         (serial publishes overlap=1)",
+        commit_intervals.len(),
+        commit_overlap
+    );
     assert!(
-        commit_elapsed < Duration::from_millis(2500),
-        "COPY commit creating 16 new partitions took {commit_elapsed:?} with \
-         100 ms injected per hooked sync (serial NewPartition publishes \
-         alone would be >= 4.8 s)"
+        commit_overlap >= 3,
+        "COPY commit creating 16 new partitions never published side by \
+         side: max concurrent sync entries {commit_overlap} from {} \
+         intervals (serial would be 1)",
+        commit_intervals.len()
     );
     let count_new = |engine: &crate::Engine| match engine.execute("SELECT count(*) FROM ctnew").expect("count") {
         QueryResult::Rows(rs) => match &rs.rows()[0][0] {

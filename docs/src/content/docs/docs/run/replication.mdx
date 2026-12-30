@@ -1,0 +1,128 @@
+---
+title: Replication
+description: A leader with read-only replicas, and manual failover.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+A leader takes writes and sends them to replicas. Replicas answer reads and are
+ready to take over. You decide when to fail over. For automatic failover use a
+[three-node cluster](/docs/run/automatic-failover/).
+
+## Secure the replication port
+
+Every node shares a secret. Create it once and copy it to each node:
+
+```sh
+(umask 077; openssl rand -hex 32 > cluster.secret)
+```
+
+<Aside title="Protect this port">
+Admin commands such as `promote` use this port too. Keep the secret private, put
+the nodes on a private network or a VPN, and open the port only to your database
+hosts. Every message between nodes is authenticated.
+</Aside>
+
+## Start a leader and a replica
+
+```sh
+esuyo-server --data-dir ./leader --listen 127.0.0.1:5432 --password-file ./db.password \
+    --cluster-secret-file ./cluster.secret --role leader --repl-listen 127.0.0.1:5433
+```
+
+```sh
+esuyo-server --data-dir ./replica --listen 127.0.0.1:5442 --password-file ./db.password \
+    --cluster-secret-file ./cluster.secret --follow 127.0.0.1:5433 --repl-listen 127.0.0.1:5443
+```
+
+On separate hosts, use their private addresses instead of `127.0.0.1`.
+
+Write on the leader:
+
+```text
+CREATE TABLE trades (ts TIMESTAMP, id LONG, sym SYMBOL, px DOUBLE, PRIMARY KEY (id));
+INSERT INTO trades VALUES ('2026-12-11 10:00:00', 1, 'ACME', 10.5);
+```
+
+Read on the replica (port 5442):
+
+```text
+SELECT * FROM trades;
+         ts          | id | sym  |  px
+---------------------+----+------+------
+ 2026-12-11 10:00:00 |  1 | ACME | 10.5
+(1 row)
+```
+
+A replica refuses writes:
+
+```text
+ERROR:  read-only replica: writes rejected: role=replica leader=127.0.0.1:5433
+```
+
+## Wait for a replica on each write
+
+By default the leader replies as soon as it has stored the write itself. Add
+`--ack-mode replicas=1` to make each commit wait until a replica has flushed it
+too, so that it is on two disks. Give the flag to every node, so
+that it still applies after a failover.
+
+If no replica answers within `--ack-timeout-ms` (default 5000), you get:
+
+```text
+ERROR:  replication error: ack-mode replicas=1 timeout after 2000ms waiting for seq 7; the record is logged and applied locally but was not acknowledged by enough replicas
+```
+
+The write **is stored on the leader** and reaches replicas when they return. Do
+not run it again without checking. See
+[Durability](/docs/run/durability/).
+
+## Check the nodes
+
+```sh
+esuyo-server admin --addr 127.0.0.1:5433 --cluster-secret-file cluster.secret status
+```
+
+The output includes:
+
+```text
+role=leader
+term=1
+applied_seq=6
+last_write_seq=6
+ack_mode=replicas=1
+replica_count=1
+```
+
+## Fail over
+
+1. Stop the old leader, and check that it has stopped.
+2. Check `status` on each replica. Choose the one with the highest
+   `applied_seq`.
+3. Promote it:
+
+```sh
+esuyo-server admin --addr 127.0.0.1:5443 --cluster-secret-file cluster.secret promote
+```
+
+```text
+promoted term=2
+```
+
+4. Point your applications at it, or use the [gateway](/docs/run/gateway/).
+5. Restart every other replica with `--follow` set to the new leader.
+6. Bring the old leader back as a replica:
+
+```sh
+esuyo-server --data-dir ./leader --listen 127.0.0.1:5432 --password-file ./db.password \
+    --cluster-secret-file ./cluster.secret --role replica \
+    --follow 127.0.0.1:5443 --repl-listen 127.0.0.1:5433
+```
+
+With `replicas=1`, the new leader confirms writes once another replica has
+connected.
+
+<Aside type="tip">
+With `--ack-mode replicas=1` and two replicas, promoting the one with the highest
+`applied_seq` keeps every confirmed write. A replica carries the same roles
+and grants as the leader, so a promoted replica starts with the same users.
+</Aside>
