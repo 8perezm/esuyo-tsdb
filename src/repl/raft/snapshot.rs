@@ -36,12 +36,80 @@ impl Drop for FileSnapshotFile {
         if self.delete_on_drop {
             let _ = std::fs::remove_file(&self.path);
         }
+        unpin_snapshot_package(&self.path);
+    }
+}
+
+/// Live snapshot-package pins (#557): exact paths of package
+/// files some handle still uses — a builder's in-flight package,
+/// a snapshot handed to Openraft/the sender (which opens it by
+/// path at stream start, so unlinking it before that open breaks
+/// the stream), or an installer reading its received package.
+/// Every `FileSnapshotFile` pins its path from creation to drop
+/// (clones share the one `Arc`, so one pin per file, released
+/// only when the last handle drops), and the sweeps below skip
+/// pinned files. Openraft spawns builds detached while the SM
+/// worker installs concurrently (#557), so the install-side
+/// sweep's empty keeper list alone cannot be trusted: a build's
+/// freshly renamed + recorded + cached package is pinned by its
+/// handles until the last user drops them. A path whose last
+/// user is gone is unpinned, so the next sweep reclaims it in
+/// normal operation; a crash loses the in-process registry with
+/// the process, and the startup sweep reclaims whatever the
+/// runtime sweeps left pinned. The registry is a leaf lock
+/// (never held across file IO or other locks).
+static SNAPSHOT_PACKAGE_PINS: std::sync::LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pin_snapshot_package(path: &Path) {
+    let mut pins = crate::lock(&*SNAPSHOT_PACKAGE_PINS);
+    *pins.entry(path.to_path_buf()).or_insert(0) += 1;
+}
+
+fn unpin_snapshot_package(path: &Path) {
+    let mut pins = crate::lock(&*SNAPSHOT_PACKAGE_PINS);
+    if let Some(count) = pins.get_mut(path) {
+        *count -= 1;
+        if *count == 0 {
+            pins.remove(path);
+        }
+    }
+}
+
+fn snapshot_package_pinned(path: &Path) -> bool {
+    crate::lock(&*SNAPSHOT_PACKAGE_PINS).contains_key(path)
+}
+
+/// RAII pin for the windows where a package file is about to be
+/// used but its `FileSnapshotFile` handle does not exist yet:
+/// the builder between renaming the package onto its persisted
+/// name and creating the persisted handle, and the persisted
+/// fast path between choosing a file and creating its handle.
+/// Dropping the guard releases the pin; span must overlap the
+/// handle's own pin so there is never an unpinned instant.
+pub(super) struct SnapshotPackagePin {
+    path: PathBuf,
+}
+
+impl SnapshotPackagePin {
+    pub(super) fn new(path: &Path) -> Self {
+        pin_snapshot_package(path);
+        SnapshotPackagePin {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for SnapshotPackagePin {
+    fn drop(&mut self) {
+        unpin_snapshot_package(&self.path);
     }
 }
 
 impl FileSnapshotData {
     /// Take ownership of an existing package file (leader-built).
     fn from_file(path: PathBuf, len: u64) -> Self {
+        pin_snapshot_package(&path);
         FileSnapshotData {
             inner: Arc::new(FileSnapshotFile {
                 path,
@@ -54,6 +122,7 @@ impl FileSnapshotData {
     /// Handle for a persisted on-disk package (#281): dropping it
     /// never unlinks the file (see `delete_on_drop`).
     fn from_persisted_file(path: PathBuf, len: u64) -> Self {
+        pin_snapshot_package(&path);
         FileSnapshotData {
             inner: Arc::new(FileSnapshotFile {
                 path,
@@ -106,6 +175,11 @@ impl FileSnapshotData {
             inner.len = len;
         } else {
             let path = self.inner.path.clone();
+            // The replacement handle pins the path anew; the
+            // forgotten handle's pin is never released (the
+            // pre-existing leak of forgetting it), which only
+            // ever keeps this receive path pinned longer.
+            pin_snapshot_package(&path);
             let delete_on_drop = self.inner.delete_on_drop;
             let old = std::mem::replace(
                 &mut self.inner,
@@ -701,6 +775,15 @@ impl SnapshotBuilderImpl {
             if named == current {
                 (pkg_data, true)
             } else {
+                // #557: pin the persisted name BEFORE the rename
+                // makes the file visible under it, so a concurrent
+                // install-side sweep can never unlink the package
+                // in the rename -> meta-record -> cache-publish
+                // window. The persisted handle created below pins
+                // the same path again, and this guard is dropped
+                // only after that handle exists (overlap, never a
+                // gap); on rename failure the guard drops here.
+                let pre_pin = SnapshotPackagePin::new(&named);
                 match std::fs::rename(&current, &named) {
                     // #304: the renamed file is THE persisted
                     // package the recorded identity names; its
@@ -708,11 +791,13 @@ impl SnapshotBuilderImpl {
                     // replacement would otherwise delete the
                     // recorded package). Superseded persisted
                     // packages are removed by the startup sweep.
-                    Ok(()) => (
-                        FileSnapshotData::from_persisted_file(named, pkg_data.len()),
-                        true,
-                    ),
+                    Ok(()) => {
+                        let handle = FileSnapshotData::from_persisted_file(named, pkg_data.len());
+                        drop(pre_pin);
+                        (handle, true)
+                    }
                     Err(e) => {
+                        drop(pre_pin);
                         crate::log_line!(
                             "esuyo-server: raft snapshot package rename to \
                              {} failed ({e}); keeping transient name (#281)",
@@ -1246,7 +1331,8 @@ pub(super) fn sweep_snapshot_packages(root: &Path, meta: &RaftMeta, cluster_tag:
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if entry.file_name().to_string_lossy().ends_with(".tmp") {
+        if entry.file_name().to_string_lossy().ends_with(".tmp") && !snapshot_package_pinned(&path)
+        {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -1281,6 +1367,16 @@ pub(super) fn sweep_snapshot_packages(root: &Path, meta: &RaftMeta, cluster_tag:
                 path.display()
             );
             kept = Some(path);
+            continue;
+        }
+        // #557: never unlink a package a live handle still uses
+        // (in a fresh process after a crash no handles exist, so
+        // stale packages are still reclaimed here).
+        if snapshot_package_pinned(&path) {
+            crate::log_line!(
+                "esuyo-server: raft snapshot package sweep kept pinned {} (#557)",
+                path.display()
+            );
             continue;
         }
         let _ = std::fs::remove_file(&path);
@@ -1328,15 +1424,18 @@ fn is_persisted_snapshot_pkg_name(name: &str) -> bool {
 /// churn, VACUUM unaffected because the growth was never in the
 /// column files).
 ///
-/// Safety: a snapshot stream holds its package file open by fd for
-/// the whole transfer, so unlinking a superseded package cannot
-/// corrupt an in-flight stream; a stream that has not opened the
-/// file yet opens by path and fails once, after which Openraft
-/// retries from the snapshot cached by the build that ran this
-/// sweep. Callers run this only AFTER the new identity is durable
-/// in the meta (build) or the install has completed (install), so
-/// a crash mid-sweep at worst leaves files the startup sweep
-/// reclaims again. Best-effort: failures are logged, never fatal.
+/// Safety (#557): a package whose handle is still alive — a
+/// builder's in-flight package, a snapshot handed to a sender
+/// that has not opened it by path yet, an installer's package —
+/// is pinned (see `SNAPSHOT_PACKAGE_PINS`) and never unlinked
+/// here; once the last handle drops, a later sweep reclaims it
+/// (bounded lag: at most the still-referenced previous package
+/// survives one extra sweep cycle). A stream that already holds
+/// the file open by fd is likewise safe on POSIX. Callers run
+/// this only AFTER the new identity is durable in the meta
+/// (build) or the install has completed (install), so a crash
+/// mid-sweep at worst leaves files the startup sweep reclaims
+/// again. Best-effort: failures are logged, never fatal.
 pub(super) fn sweep_superseded_snapshot_packages(root: &Path, keep_pkg_ids: &[String]) {
     let dir = root.join(".snapshots");
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1349,6 +1448,14 @@ pub(super) fn sweep_superseded_snapshot_packages(root: &Path, keep_pkg_ids: &[St
         }
         let stem = name.strip_suffix(".pkg").unwrap_or(&name);
         if keep_pkg_ids.iter().any(|id| id == stem) {
+            continue;
+        }
+        if snapshot_package_pinned(&entry.path()) {
+            crate::log_line!(
+                "esuyo-server: raft snapshot package sweep (runtime, #541) \
+                 kept pinned {} (#557)",
+                entry.path().display()
+            );
             continue;
         }
         match std::fs::remove_file(entry.path()) {
@@ -1389,6 +1496,11 @@ fn try_load_persisted_snapshot(
     meta: &RaftMeta,
     cluster_tag: Option<&str>,
 ) -> Option<Snapshot<TypeConfig>> {
+    // #557: pin for the whole load, from choosing the file until
+    // the returned handle pins it itself (created at the end of
+    // this function, before this guard drops), so no sweep can
+    // unlink the package between validation and publication.
+    let _pin = SnapshotPackagePin::new(path);
     if let Err(e) = validate_package_file(path) {
         crate::log_line!(
             "esuyo-server: raft snapshot persisted package {} rejected: \
