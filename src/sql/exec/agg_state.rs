@@ -1711,7 +1711,68 @@ pub(super) fn kern_count_star(
     Ok(())
 }
 
-pub(super) fn kern_count_first_last<F: Fn(usize) -> bool, G: Fn(usize) -> bool>(
+pub(super) fn kern_count_first_last<F: Fn(usize) -> bool>(
+    func: AggFunc,
+    is_null: F,
+    accs: &mut [Acc],
+    di: usize,
+    stride: usize,
+    gids: Option<&[u32]>,
+    mask: &MaskPred<'_>,
+    len: usize,
+    fl_ts: Option<&[i64]>,
+) -> Result<()> {
+    for i in 0..len {
+        // COUNT skips NULL arguments; first()/last() do not: the
+        // extremal row wins even when its value is NULL (#293).
+        if !kept(mask, i) || (func == AggFunc::Count && is_null(i)) {
+            continue;
+        }
+        match acc_at(accs, gid_at(gids, i) * stride + di)? {
+            Acc::Count(n) if func == AggFunc::Count => *n += 1,
+            Acc::FirstIdx(slot) if func == AggFunc::First => {
+                // Comparison mode (`fl_ts` present): keep the row
+                // with the earliest timestamp; equal timestamps keep
+                // the incumbent (earliest stored, `i` ascending here
+                // is storage order). Positional mode: first wins.
+                let replace = match (*slot, fl_ts) {
+                    (None, _) => true,
+                    (Some(best), Some(ts)) => {
+                        ts.get(i).copied().unwrap_or(i64::MIN)
+                            < ts.get(best).copied().unwrap_or(i64::MAX)
+                    }
+                    (Some(_), None) => false,
+                };
+                if replace {
+                    *slot = Some(i);
+                }
+            }
+            Acc::LastIdx(slot) if func == AggFunc::Last => {
+                // Comparison mode: latest timestamp wins, equal
+                // timestamps take the later-stored row (`>=`).
+                let replace = match (*slot, fl_ts) {
+                    (_, None) => true,
+                    (None, Some(_)) => true,
+                    (Some(best), Some(ts)) => {
+                        ts.get(i).copied().unwrap_or(i64::MIN)
+                            >= ts.get(best).copied().unwrap_or(i64::MIN)
+                    }
+                };
+                if replace {
+                    *slot = Some(i);
+                }
+            }
+            _ => return Err(internal_err("count/first/last accumulator mismatch")),
+        }
+    }
+    Ok(())
+}
+
+/// FILTERed twin of [`kern_count_first_last`]: identical except
+/// rows whose FILTER flag is not TRUE never compete (#598/#621).
+/// Kept separate so the unfiltered kernel above compiles exactly
+/// as on main — no flag predicate in its hot loop (#626).
+pub(super) fn kern_count_first_last_filtered<F: Fn(usize) -> bool, G: Fn(usize) -> bool>(
     func: AggFunc,
     is_null: F,
     flag_ok: G,
@@ -1727,18 +1788,13 @@ pub(super) fn kern_count_first_last<F: Fn(usize) -> bool, G: Fn(usize) -> bool>(
         // COUNT skips NULL arguments; first()/last() do not: the
         // extremal row wins even when its value is NULL (#293).
         // A row rejected by a FILTER flag never competes at all
-        // (#598): `flag_ok` is the constant-true predicate for
-        // unfiltered aggregates.
+        // (#598).
         if !kept(mask, i) || !flag_ok(i) || (func == AggFunc::Count && is_null(i)) {
             continue;
         }
         match acc_at(accs, gid_at(gids, i) * stride + di)? {
             Acc::Count(n) if func == AggFunc::Count => *n += 1,
             Acc::FirstIdx(slot) if func == AggFunc::First => {
-                // Comparison mode (`fl_ts` present): keep the row
-                // with the earliest timestamp; equal timestamps keep
-                // the incumbent (earliest stored, `i` ascending here
-                // is storage order). Positional mode: first wins.
                 let replace = match (*slot, fl_ts) {
                     (None, _) => true,
                     (Some(best), Some(ts)) => {

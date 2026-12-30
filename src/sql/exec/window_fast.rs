@@ -20,12 +20,6 @@ pub(super) fn compute_window_column_fast(
     if n > u32::MAX as usize {
         return None;
     }
-    // FILTERed first/last value windows ride the flag on `arg2`;
-    // the typed kernels have no flag input, so decline to the
-    // generic kernel which honours it (issue #598).
-    if matches!(def.func, WindowFunc::FirstValue | WindowFunc::LastValue) && def.arg2.is_some() {
-        return None;
-    }
     // Partition key: none or one plain column.
     let part_col_idx: Option<usize> = match def.partition_by.len() {
         0 => None,

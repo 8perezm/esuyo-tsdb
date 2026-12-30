@@ -533,6 +533,28 @@ fn weighted_typed_ok(def: &AggregateDef) -> bool {
     true
 }
 
+/// Dispatch count/first/last to the plain kernel when the
+/// aggregate carries no FILTER flag operand, and to its FILTERed
+/// twin otherwise. The unfiltered call instantiates exactly
+/// main's `kern_count_first_last` — no flag predicate enters its
+/// hot loop (#626).
+macro_rules! kern_fl {
+    (
+        $is_null:expr, $extra:expr, $func:expr, $flag_ok:expr, $accs:expr, $di:expr,
+        $stride:expr, $gids:expr, $mask:expr, $len:expr, $fl_ts:expr
+    ) => {
+        if $extra.is_none() {
+            kern_count_first_last(
+                $func, $is_null, $accs, $di, $stride, $gids, $mask, $len, $fl_ts,
+            )
+        } else {
+            kern_count_first_last_filtered(
+                $func, $is_null, $flag_ok, $accs, $di, $stride, $gids, $mask, $len, $fl_ts,
+            )
+        }
+    };
+}
+
 pub(super) fn apply_kernel(
     def: &AggregateDef,
     arg: Option<&ArgCol<'_>>,
@@ -597,9 +619,10 @@ pub(super) fn apply_kernel(
                 }
             };
             match arg {
-                Some(ArgCol::I(c)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::I(c)) => kern_fl!(
                     |i| c.get(i).is_none(),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -607,11 +630,12 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
-                Some(ArgCol::F(c)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::F(c)) => kern_fl!(
                     |i| c.get(i).is_none(),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -619,11 +643,12 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
-                Some(ArgCol::B(c)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::B(c)) => kern_fl!(
                     |i| c.get(i).is_none(),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -631,11 +656,12 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
-                Some(ArgCol::Sym(s)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::Sym(s)) => kern_fl!(
                     |i| s.get(i).is_none_or(|&x| x == SYMBOL_NULL),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -643,11 +669,12 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
-                Some(ArgCol::Text(s)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::Text(s)) => kern_fl!(
                     |i| s.get(i).is_none_or(|o| o.is_none()),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -655,35 +682,42 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
-                Some(ArgCol::Num8(s, _)) => kern_count_first_last(
-                    def.func,
-                    |i| s.get(i).is_none_or(|&x| x == NUMERIC8_NULL),
-                    flag_ok,
-                    accs,
-                    di,
-                    stride,
-                    gids,
-                    mask,
-                    len,
-                    fl_ts,
-                ),
-                Some(ArgCol::Num16(s, _)) => kern_count_first_last(
-                    def.func,
-                    |i| s.get(i).is_none_or(|&x| x == NUMERIC16_NULL),
-                    flag_ok,
-                    accs,
-                    di,
-                    stride,
-                    gids,
-                    mask,
-                    len,
-                    fl_ts,
-                ),
-                Some(ArgCol::NumDec(s)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::Num8(s, _)) => {
+                    kern_fl!(
+                        |i| s.get(i).is_none_or(|&x| x == NUMERIC8_NULL),
+                        extra,
+                        def.func,
+                        flag_ok,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                        fl_ts
+                    )
+                }
+                Some(ArgCol::Num16(s, _)) => {
+                    kern_fl!(
+                        |i| s.get(i).is_none_or(|&x| x == NUMERIC16_NULL),
+                        extra,
+                        def.func,
+                        flag_ok,
+                        accs,
+                        di,
+                        stride,
+                        gids,
+                        mask,
+                        len,
+                        fl_ts
+                    )
+                }
+                Some(ArgCol::NumDec(s)) => kern_fl!(
                     |i| s.get(i).is_none_or(|o| o.is_none()),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -691,11 +725,12 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
-                Some(ArgCol::Any(v)) => kern_count_first_last(
-                    def.func,
+                Some(ArgCol::Any(v)) => kern_fl!(
                     |i| v.get_scalar(i, dict).is_null(),
+                    extra,
+                    def.func,
                     flag_ok,
                     accs,
                     di,
@@ -703,7 +738,7 @@ pub(super) fn apply_kernel(
                     gids,
                     mask,
                     len,
-                    fl_ts,
+                    fl_ts
                 ),
                 None => Err(internal_err("aggregate argument missing")),
             }
