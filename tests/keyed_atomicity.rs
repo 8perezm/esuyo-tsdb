@@ -179,6 +179,9 @@ async fn replicated_upsert_and_ctas_atomic_at_each_boundary() {
     // ---- Leader restart: WAL replay reproduces the whole upsert
     // and CTAS publish; the rebuilt index rejects duplicates.
     leader_node.shutdown();
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    leader.abandon_replication();
     drop(leader);
     drop(lstate);
     let (leader2, _lstate2) = repl_engine(ldir.path(), Role::Leader, "leader");

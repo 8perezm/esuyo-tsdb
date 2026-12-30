@@ -104,7 +104,9 @@ DELETE FROM venues WHERE id = 1 RETURNING *;
 
 `COPY t [(cols)] FROM STDIN | TO STDOUT | FROM 'file' | TO 'file' [WITH (...)]`
 loads or exports rows in text, CSV or binary format. `COPY (query) TO ...`
-exports a query result. File paths need the server's `--copy-dir` flag.
+exports a query result. A file path needs the server's `--copy-dir` flag and a
+superuser current role; `FROM STDIN` and `TO STDOUT` follow table privileges
+alone. See [Users and privileges](/docs/run/users-and-privileges/).
 
 ```sql
 COPY trades TO STDOUT WITH (FORMAT csv, HEADER);
@@ -377,7 +379,7 @@ DROP ROLE reporter;
 | `MOVE PARTITIONS OLDER THAN INTERVAL '30 days' TO TIER name [TABLE t]` | move by age |
 | `SET TIER POLICY tier AFTER '30 days', ...` | move old days automatically |
 | `SHOW TIERS` | where each day is stored |
-| `BACKUP TO 'dir' [INCREMENTAL FROM 'dir'] [RATE LIMIT mb_per_s]` | back up a running server |
+| `BACKUP TO 'dir' [INCREMENTAL FROM 'dir'] [RATE LIMIT mb_per_s]` | back up a running server; needs a superuser current role |
 
 ```sql
 VACUUM trades;

@@ -123,6 +123,6 @@ connected.
 
 <Aside type="tip">
 With `--ack-mode replicas=1` and two replicas, promoting the one with the highest
-`applied_seq` keeps every confirmed write. When you add a replica, run your script
-of users and grants again if you later promote it.
+`applied_seq` keeps every confirmed write. A replica carries the same roles
+and grants as the leader, so a promoted replica starts with the same users.
 </Aside>
