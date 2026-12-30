@@ -863,6 +863,7 @@ fn snapshot_clone_gets_fresh_overlay_caches() {
         patch_count: 0,
         file_len: 0,
         crc32c: 0,
+        seq: 0,
     };
     let state = Arc::new(UpdatedState::from_validated(&pointer, Vec::new()));
     part.set_updated_state(Some(state));

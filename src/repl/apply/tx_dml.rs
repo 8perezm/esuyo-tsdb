@@ -543,8 +543,7 @@ impl crate::Engine {
         record_seq: u64,
     ) -> Result<()> {
         use crate::partition::{
-            current_layout_desc, deleted_bitmap_file_name, live_generation_name, DeletedBitmap,
-            DeletedPointer, DeletedState,
+            current_layout_desc, live_generation_name, DeletedBitmap, DeletedPointer, DeletedState,
         };
 
         // A re-applied commit whose table name was reset later is
@@ -682,17 +681,23 @@ impl crate::Engine {
             // bytes. Boot recovery deferred this pointer to exactly
             // this replay; skipping here would leave it dangling.
             let previous = DeletedPointer::read_from(&part_root)?;
-            // #613 follow-up (mg103 merge check): a pointer naming a
-            // NEWER txid supersedes this commit. Seq-ordered live
-            // apply never sees this (the previous txid is always
-            // older), but boot replay of the (synced, applied]
-            // window re-applies this older commit over state that
-            // already carries the newer tombstone — flipping the
-            // pointer back would resurrect the intervening rows
-            // (`review_delete_manual` shape). Delete bitmaps are
-            // cumulative, so the newer pointer already includes
-            // this commit's bits: land as a no-op.
-            if previous.as_ref().is_some_and(|p| p.txid > txid) {
+            // #613 follow-up, corrected by #676: a pointer written
+            // by a LATER log record supersedes this commit. Boot
+            // replay of the (synced, applied] window re-applies this
+            // older commit over state that already carries the newer
+            // tombstone — flipping the pointer back would resurrect
+            // the intervening rows (`review_delete_manual` shape).
+            // Delete bitmaps are cumulative, so the newer pointer
+            // already includes this commit's bits: land as a no-op.
+            // Ordering is by LOG POSITION (the producing record's
+            // seq, stored in the pointer), never by txid: `new_tx_id`
+            // is seeded per process, so a later commit routinely
+            // carries a smaller txid than its predecessor, and the
+            // old txid comparison silently dropped acked deletes
+            // (#676). Strictly greater only: at equal seq the
+            // duplicate check below decides (payload present =
+            // skip, payload lost = rebuild, #509).
+            if record_seq > 0 && previous.as_ref().is_some_and(|p| p.seq > record_seq) {
                 continue;
             }
             if previous.as_ref().is_some_and(|p| {
@@ -704,7 +709,7 @@ impl crate::Engine {
             }
 
             let gen = live_generation_name(&part_root);
-            let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
+            let (mut pointer, bitmap_bytes) = if part.bitmap.is_empty() {
                 (
                     DeletedPointer::for_whole_partition(txid, gen, part.layout, part.snapshot_end),
                     Vec::new(),
@@ -722,6 +727,9 @@ impl crate::Engine {
                     part.bitmap.clone(),
                 )
             };
+            // #676: stamp the producing record's log position so a
+            // later replay can tell this pointer from an older one.
+            pointer.seq = record_seq;
             plans.push((part.date, part_root, pointer, bitmap_bytes, previous));
         }
 
@@ -836,7 +844,9 @@ impl crate::Engine {
         if !targets.is_empty() {
             handle.publish_deleted_batch_at(&targets, record_seq);
             for (part_root, prev_txid) in superseded {
-                let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
+                // #676: never unlink a payload the live pointer
+                // still names (guarded re-read under the writer guard).
+                crate::partition::remove_deleted_bitmap_if_unreferenced(&part_root, prev_txid);
             }
         } else if !partitions.is_empty() {
             // Fully-duplicate delete: nothing to publish, but the
@@ -990,13 +1000,15 @@ impl crate::Engine {
             let previous = UpdatedPointer::read_from(&part_root).map_err(|e| {
                 crate::error::with_ctx(e, format!("read .updated in {}", part_root.display()))
             })?;
-            // #613 follow-up (DeleteCommit twin): a pointer naming
-            // a NEWER txid supersedes this commit — successor
-            // patches are merged over the predecessor overlay, so
-            // the newer pointer already carries this commit's
-            // values. Boot window re-apply must not flip old values
-            // back over them.
-            if previous.as_ref().is_some_and(|p| p.txid > txid) {
+            // #613 follow-up (DeleteCommit twin), corrected by
+            // #676: a pointer written by a LATER log record
+            // supersedes this commit — successor patches are merged
+            // over the predecessor overlay, so the newer pointer
+            // already carries this commit's values. Boot window
+            // re-apply must not flip old values back over them.
+            // Ordering is by log position (`pointer.seq`), never
+            // by txid (see `apply_delete_commit`).
+            if record_seq > 0 && previous.as_ref().is_some_and(|p| p.seq > record_seq) {
                 continue;
             }
             // #509: duplicate-skip only when the patch payload is
@@ -1068,7 +1080,7 @@ impl crate::Engine {
             }
             // Pointer is derived from the encoded image (length/CRC).
             let bytes = encode_updated_patches(&patches);
-            let pointer = UpdatedPointer::from_patches(
+            let mut pointer = UpdatedPointer::from_patches(
                 txid,
                 gen,
                 part.layout,
@@ -1076,6 +1088,8 @@ impl crate::Engine {
                 &patches,
                 &bytes,
             );
+            // #676: stamp the producing record's log position.
+            pointer.seq = record_seq;
             plans.push((part.date, part_root, pointer, patches, previous));
         }
 
@@ -1189,7 +1203,9 @@ impl crate::Engine {
         if !targets.is_empty() {
             handle.publish_updated_batch_at(&targets, record_seq);
             for (part_root, prev_txid) in superseded {
-                let _ = std::fs::remove_file(part_root.join(updated_patch_file_name(prev_txid)));
+                // #676: never unlink a payload the live pointer
+                // still names.
+                crate::partition::remove_updated_patch_if_unreferenced(&part_root, prev_txid);
             }
         } else if !partitions.is_empty() {
             handle.publish_updated_batch_at(&[], record_seq);
@@ -1208,9 +1224,8 @@ impl crate::Engine {
     /// poison-skipped exactly like the other commit kinds.
     pub(crate) fn apply_tx_dml_commit(&self, commit: &TxDmlCommit, record_seq: u64) -> Result<()> {
         use crate::partition::{
-            current_layout_desc, deleted_bitmap_file_name, encode_updated_patches,
-            live_generation_name, updated_patch_file_name, DeletedBitmap, DeletedPointer,
-            DeletedState, UpdatedColumnPatch, UpdatedPointer, UpdatedState,
+            current_layout_desc, encode_updated_patches, live_generation_name, DeletedBitmap,
+            DeletedPointer, DeletedState, UpdatedColumnPatch, UpdatedPointer, UpdatedState,
         };
 
         let root = self.root().ok_or_else(|| {
@@ -1318,6 +1333,12 @@ impl crate::Engine {
                     )));
                 }
                 let previous = DeletedPointer::read_from(&part_root)?;
+                // #676: a pointer from a later log record wins
+                // (boot-window replay must not flip back over it);
+                // order by log position, never by txid.
+                if record_seq > 0 && previous.as_ref().is_some_and(|p| p.seq > record_seq) {
+                    continue;
+                }
                 // #509: duplicate-skip only with the payload present;
                 // a pointer whose bitmap rename was lost falls through
                 // to re-publish from the TxCommit record bytes (see
@@ -1330,7 +1351,7 @@ impl crate::Engine {
                     continue;
                 }
                 let gen_name = live_generation_name(&part_root);
-                let (pointer, bitmap_bytes) = if part.bitmap.is_empty() {
+                let (mut pointer, bitmap_bytes) = if part.bitmap.is_empty() {
                     (
                         DeletedPointer::for_whole_partition(
                             commit.txid,
@@ -1354,6 +1375,8 @@ impl crate::Engine {
                         part.bitmap.clone(),
                     )
                 };
+                // #676: stamp the producing record's log position.
+                pointer.seq = record_seq;
                 deletes.push(DelPlan {
                     date: part.date,
                     part_root,
@@ -1395,6 +1418,11 @@ impl crate::Engine {
                     )));
                 }
                 let previous = UpdatedPointer::read_from(&part_root)?;
+                // #676: later-log-record pointer wins (see the
+                // delete twin above).
+                if record_seq > 0 && previous.as_ref().is_some_and(|p| p.seq > record_seq) {
+                    continue;
+                }
                 // #509: duplicate-skip only with the patch present;
                 // see the delete twin above.
                 if previous.as_ref().is_some_and(|p| {
@@ -1465,7 +1493,7 @@ impl crate::Engine {
                     ));
                 }
                 let bytes = encode_updated_patches(&patches);
-                let pointer = UpdatedPointer::from_patches(
+                let mut pointer = UpdatedPointer::from_patches(
                     commit.txid,
                     gen_name,
                     part.layout,
@@ -1473,6 +1501,8 @@ impl crate::Engine {
                     &patches,
                     &bytes,
                 );
+                // #676: stamp the producing record's log position.
+                pointer.seq = record_seq;
                 updates.push(UpdPlan {
                     date: part.date,
                     part_root,
@@ -1715,10 +1745,12 @@ impl crate::Engine {
                 record_seq,
             );
             for (part_root, prev_txid) in superseded_del {
-                let _ = std::fs::remove_file(part_root.join(deleted_bitmap_file_name(prev_txid)));
+                // #676: never unlink a payload the live pointer
+                // still names.
+                crate::partition::remove_deleted_bitmap_if_unreferenced(&part_root, prev_txid);
             }
             for (part_root, prev_txid) in superseded_upd {
-                let _ = std::fs::remove_file(part_root.join(updated_patch_file_name(prev_txid)));
+                crate::partition::remove_updated_patch_if_unreferenced(&part_root, prev_txid);
             }
         }
         Ok(())

@@ -959,6 +959,7 @@ mod tests {
             deleted_count: 2,
             bitmap_len: 1,
             crc32c: crc,
+            seq: 0,
         };
         ptr.write_atomic(&root).expect("write pointer");
 
@@ -1018,6 +1019,7 @@ mod tests {
             deleted_count: 1,
             bitmap_len: 1,
             crc32c: crc,
+            seq: 0,
         }
         .write_atomic(&root)
         .expect("write pointer");
@@ -1084,6 +1086,7 @@ mod tests {
             deleted_count: 1,
             bitmap_len: 1,
             crc32c: crc,
+            seq: 0,
         }
         .write_atomic(&root)
         .expect("pointer");

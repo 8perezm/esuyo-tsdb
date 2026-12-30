@@ -359,6 +359,7 @@ fn journal_decode_delete_record(payload: &[u8]) -> Option<DeleteCommitRecord> {
                 deleted_count,
                 bitmap_len,
                 crc32c,
+                seq: 0,
             },
         });
     }
@@ -959,6 +960,7 @@ fn journal_decode_update_record(payload: &[u8]) -> Option<UpdateCommitRecord> {
                 patch_count,
                 file_len,
                 crc32c,
+                seq: 0,
             },
         });
     }
