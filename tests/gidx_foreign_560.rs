@@ -474,3 +474,128 @@ fn tampered_offsets_gidx_falls_back_to_rebuild() {
         "hash-mismatched stamped gidx must be rebuilt (builds={builds})"
     );
 }
+
+/// Round 3 (issue #560 review NO-GO): a `.gidx` from a *different
+/// data root* at the same relative path (`2026.01.02/t/.../sym.gidx`)
+/// with identical offsets must not pass the stamp. Root A interns
+/// AAA first (AAA=0 → [0,1]); root B interns BBB first (BBB=0,
+/// AAA=1 → AAA=[0,1], BBB=[2,3]). Both offsets tables are
+/// `[0, 2, 4, 4]`, so the round-2 stamp+hash collide; the
+/// per-database identity in the round-3 stamp must separate them.
+#[test]
+fn cross_root_foreign_gidx_is_rejected_not_served() {
+    let date = Date::new(2026, 1, 2).expect("date");
+    // Root A.
+    let root_a = tempfile::tempdir().expect("rootA");
+    let gidx_a;
+    let storage_a;
+    {
+        let db = Database::open(root_a.path()).expect("open A");
+        let mut table = db.create_table("t", schema()).expect("create A");
+        append_syms(&mut table, date, &["AAA", "AAA", "BBB", "BBB"]);
+        table.close_partition(date).expect("close A");
+        let part = table.partition(date).expect("partition A");
+        let gi = part.group_index("sym").expect("group_index A");
+        storage_a = part.storage_dir().to_path_buf();
+        gidx_a = std::fs::read(esuyo_tsdb::GroupIndex::file_path(&storage_a, "sym"))
+            .expect("read A gidx");
+        drop(gi);
+        drop(part);
+    }
+    // Root B: BBB interned first, so AAA has id 1 with rows [0,1].
+    let root_b = tempfile::tempdir().expect("rootB");
+    let aaa_b;
+    let storage_b;
+    {
+        let db = Database::open(root_b.path()).expect("open B");
+        let mut table = db.create_table("t", schema()).expect("create B");
+        table.intern_symbol("BBB").expect("intern BBB first");
+        append_syms(&mut table, date, &["AAA", "AAA", "BBB", "BBB"]);
+        aaa_b = table.intern_symbol("AAA").expect("intern AAA");
+        table.close_partition(date).expect("close B");
+        let part = table.partition(date).expect("partition B");
+        let gi = part.group_index("sym").expect("group_index B");
+        assert_eq!(gi.positions(aaa_b), &[0, 1], "setup B AAA rows");
+        storage_b = part.storage_dir().to_path_buf();
+        drop(gi);
+        drop(part);
+    }
+    // Direct stamp evidence: A's stamp must not match B's directory.
+    let loaded_a = esuyo_tsdb::GroupIndex::load(&storage_a, "sym", 4).expect("load A gidx bytes");
+    assert!(
+        !loaded_a.stamp_matches(&storage_b, "sym"),
+        "cross-root stamp must differ (per-database identity)"
+    );
+    drop(loaded_a);
+    // Plant A's index over B's at the same relative path.
+    std::fs::write(
+        esuyo_tsdb::GroupIndex::file_path(&storage_b, "sym"),
+        &gidx_a,
+    )
+    .expect("plant cross-root gidx");
+    let _ = std::fs::remove_file(storage_b.join(".checksums"));
+
+    let db = Database::open(root_b.path()).expect("reopen B");
+    let table = db.table("t").expect("table B");
+    let part = table.partition(date).expect("partition B");
+    let gi = part.group_index("sym").expect("group_index B");
+    let builds = part.group_index_build_count();
+    eprintln!(
+        "PROBE560 cross_root_gidx builds={builds} pos_aaa={:?} expected=[0, 1]",
+        gi.positions(aaa_b)
+    );
+    assert_eq!(
+        gi.positions(aaa_b),
+        &[0, 1],
+        "cross-root foreign gidx must not serve (review NO-GO: 0 rows for AAA)"
+    );
+    assert!(
+        builds >= 1,
+        "cross-root foreign gidx must be rebuilt (builds={builds})"
+    );
+}
+
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in std::fs::read_dir(src).expect("read_dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_all(&path, &target);
+        } else {
+            std::fs::copy(&path, &target).expect("copy file");
+        }
+    }
+}
+
+/// Round 3 (issue #560): a whole-tree copy of a database (the
+/// backup/restore and snapshot shape) carries `.esuyo-db-id` with
+/// the data, so its stamped indexes stay fast-path valid at the
+/// new root — builds=0, correct rows.
+#[test]
+fn whole_db_copy_keeps_stamped_index_valid() {
+    let (dir, date, aaa, bbb, _gidx_path) = stamped_gidx_setup();
+    let copy_root = tempfile::tempdir().expect("copy root");
+    copy_dir_all(dir.path(), copy_root.path());
+    assert!(
+        copy_root.path().join(".esuyo-db-id").exists(),
+        "identity file must travel with a whole-tree copy"
+    );
+    let db = Database::open(copy_root.path()).expect("open copy");
+    let table = db.table("t").expect("table in copy");
+    let part = table.partition(date).expect("partition in copy");
+    let gi = part.group_index("sym").expect("group_index in copy");
+    let builds = part.group_index_build_count();
+    eprintln!(
+        "PROBE560 whole_copy builds={builds} pos_aaa={:?} pos_bbb={:?}",
+        gi.positions(aaa),
+        gi.positions(bbb)
+    );
+    assert_eq!(gi.positions(aaa), &[0, 1]);
+    assert_eq!(gi.positions(bbb), &[2, 3]);
+    assert_eq!(
+        builds, 0,
+        "copied database identity must keep the stamped index valid"
+    );
+}

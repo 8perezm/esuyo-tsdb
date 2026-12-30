@@ -426,21 +426,110 @@ fn stamp_mix(mut h: u64, v: u64) -> u64 {
     h
 }
 
+/// File name of the random per-database identity at a data root
+/// (issue #560 round 3): 32 lowercase hex chars (16 random bytes)
+/// minted once by [`ensure_db_identity`] at `Database` open and
+/// mixed into every derived-index stamp (see
+/// [`derived_index_stamp`]). It is ordinary root data: whole-tree
+/// copies, backups and replication snapshots carry it with the
+/// data, so legitimate copies keep their indexes' stamps while a
+/// `.gidx` planted from a *different* database at the same
+/// relative path (`<rootB>/2026.01.02/t/gen-000001/sym.gidx`
+/// byte-copied from rootA) is rejected. Round-2 stamps (path-only)
+/// never match the round-3 computation (the identity is always
+/// mixed, with a distinct sentinel when no identity file exists),
+/// so pre-existing stamped indexes take the slice-validation
+/// fallback once and are re-stamped.
+pub(crate) const DB_ID_FILE_NAME: &str = ".esuyo-db-id";
+
+/// Parse the identity file at `root`, if present and well-formed
+/// (32 hex chars, non-zero).
+fn read_db_id_at(root: &Path) -> Option<[u8; 16]> {
+    let text = std::fs::read_to_string(root.join(DB_ID_FILE_NAME)).ok()?;
+    let text = text.trim();
+    if text.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (slot, pair) in id.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    if id == [0u8; 16] {
+        return None;
+    }
+    Some(id)
+}
+
+/// The database identity governing `dir`: the nearest
+/// `.esuyo-db-id` at `dir` itself or any ancestor (storage dirs
+/// nest as `<root>/<date>/<table>[/gen-N]`, staging dirs likewise,
+/// so the owning root is found by walking up). `None` when no
+/// ancestor carries one (bare directories outside a `Database`,
+/// e.g. direct unit-test saves): stamps then mix a sentinel
+/// identity, which never collides with a minted one.
+pub(crate) fn db_identity_for_dir(dir: &Path) -> Option<[u8; 16]> {
+    for ancestor in dir.ancestors() {
+        if let Some(id) = read_db_id_at(ancestor) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Ensure `root` carries a database identity, minting one when
+/// absent (or malformed). Best-effort by design: every failure
+/// path returns `None` and stamps fall back to the sentinel,
+/// which is safe (fallback validation) rather than wrong. The
+/// create is `create_new` so concurrent openers converge on one
+/// identity; the loser re-reads the winner's file. Called from
+/// `Database` open (writer mode only) for the hot root and each
+/// tier root; read-only opens never write.
+pub(crate) fn ensure_db_identity(root: &Path) -> Option<[u8; 16]> {
+    if let Some(id) = read_db_id_at(root) {
+        return Some(id);
+    }
+    let uuid = crate::uuid::Uuid::gen_random().ok()?;
+    let id: [u8; 16] = *uuid.as_bytes();
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let path = root.join(DB_ID_FILE_NAME);
+    use std::io::Write as _;
+    let mut created = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path);
+    if created.is_err() {
+        // Lost a create race (or a malformed file pre-exists):
+        // keep a well-formed winner, otherwise rewrite ours.
+        if let Some(existing) = read_db_id_at(root) {
+            return Some(existing);
+        }
+        created = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path);
+    }
+    let mut f = created.ok()?;
+    let _ = writeln!(f, "{hex}");
+    let _ = f.sync_all();
+    read_db_id_at(root)
+}
+
 /// Writer-side identity stamp for derived index files (issue #560
-/// round 2): a hash of the storage directory's identity —
-/// `(date, table, generation, column)` — stamped into the file
-/// header at save time and compared in O(1) at load. A `.gidx` /
-/// `.parted` copied from another partition or another generation
-/// carries a different stamp and is rejected without reading the
-/// column slice; the expensive slice validation remains only as
-/// the fallback for unstamped (pre-stamp) files. The generation
-/// component is the trailing `gen-<seq>` number when the last path
-/// component carries one (live `gen-000003`, staging
+/// rounds 2–3): a hash of `(database identity, date, table,
+/// generation, column)` stamped into the file header at save time
+/// and compared in O(1) at load. A `.gidx` / `.parted` copied from
+/// another partition, another generation, or another database
+/// (same relative path, different root) carries a different stamp
+/// and is rejected without reading the column slice; the expensive
+/// slice validation remains only as the fallback for
+/// unstamped/mismatched files. The generation component is the
+/// trailing `gen-<seq>` number when the last path component
+/// carries one (live `gen-000003`, staging
 /// `.seal-tmp-gen-000003`, `.vacuum-tmp-gen-000003` all map to the
 /// same key), so files saved into a staging directory stamp
-/// identically to the generation they publish into. Root moves
-/// (snapshot/restore to a different data root) preserve the last
-/// components, so legitimate copies keep their stamp.
+/// identically to the generation they publish into. Whole-tree
+/// copies and restores carry the identity file with the data, so
+/// legitimate copies keep their stamp at any root.
 pub(crate) fn derived_index_stamp(dir: &Path, col: &str) -> u64 {
     let comps: Vec<String> = dir
         .components()
@@ -478,6 +567,22 @@ pub(crate) fn derived_index_stamp(dir: &Path, col: &str) -> u64 {
             h = stamp_mix(h, b as u64);
         }
         h = stamp_mix(h, 0xff);
+    }
+    // Round 3: bind the owning database (issue #560 review NO-GO:
+    // same relative path under a different root hashed identically
+    // under the round-2 path-only stamp). The marker distinguishes
+    // "minted identity" from "no identity file" (sentinel), and
+    // both from the round-2 computation, which mixed neither.
+    match db_identity_for_dir(dir) {
+        Some(id) => {
+            h = stamp_mix(h, 0xdb01);
+            for &b in &id {
+                h = stamp_mix(h, b as u64);
+            }
+        }
+        None => {
+            h = stamp_mix(h, 0xdb00);
+        }
     }
     if h == 0 {
         1
@@ -1809,6 +1914,70 @@ mod tests {
         let empty = GroupIndex::build(&[]).expect("build empty");
         assert!(empty.validate_against_blocked(&[], 2));
         assert!(!empty.validate_against_blocked(&[0], 2));
+    }
+
+    /// Issue #560 round 3 (review NO-GO): the stamp binds the
+    /// random per-database identity (`.esuyo-db-id` at the data
+    /// root), so the same relative path under two different roots
+    /// stamps differently, while a whole-tree copy carrying the
+    /// identity file keeps the stamp. `ensure_db_identity` is
+    /// stable across calls and repairs a malformed file.
+    #[test]
+    fn db_identity_binds_stamp_across_roots() {
+        let root_a = tempfile::tempdir().expect("rootA");
+        let root_b = tempfile::tempdir().expect("rootB");
+        let suffix = "2026.01.02/t/gen-000001";
+        // Explicit identities (deterministic): A != B.
+        std::fs::write(
+            root_a.path().join(DB_ID_FILE_NAME),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        )
+        .expect("write id A");
+        std::fs::write(
+            root_b.path().join(DB_ID_FILE_NAME),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        )
+        .expect("write id B");
+        let dir_a = root_a.path().join(suffix);
+        let dir_b = root_b.path().join(suffix);
+        let stamp_a = derived_index_stamp(&dir_a, "sym");
+        assert_eq!(stamp_a, derived_index_stamp(&dir_a, "sym"), "stable");
+        assert_ne!(
+            stamp_a,
+            derived_index_stamp(&dir_b, "sym"),
+            "same relative path, different database must stamp differently"
+        );
+        // Whole-copy carry: give B A's identity file (as a tree
+        // copy/backup/restore does) and the stamps converge.
+        std::fs::copy(
+            root_a.path().join(DB_ID_FILE_NAME),
+            root_b.path().join(DB_ID_FILE_NAME),
+        )
+        .expect("copy id file");
+        assert_eq!(
+            stamp_a,
+            derived_index_stamp(&dir_b, "sym"),
+            "copied identity file must carry the stamp"
+        );
+        // No identity anywhere: sentinel stamp differs from minted.
+        let root_c = tempfile::tempdir().expect("rootC");
+        assert_ne!(
+            derived_index_stamp(&root_c.path().join(suffix), "sym"),
+            stamp_a,
+            "sentinel (no identity) must not collide with a minted identity"
+        );
+        // ensure_db_identity: mints once, then stable.
+        let id1 = ensure_db_identity(root_c.path()).expect("mint");
+        let id2 = ensure_db_identity(root_c.path()).expect("re-read");
+        assert_eq!(id1, id2, "identity must be stable across calls");
+        assert_ne!(id1, [0u8; 16]);
+        // Malformed file is repaired with a well-formed identity.
+        let root_d = tempfile::tempdir().expect("rootD");
+        std::fs::write(root_d.path().join(DB_ID_FILE_NAME), "garbage\n").expect("write garbage");
+        assert!(read_db_id_at(root_d.path()).is_none());
+        let id3 = ensure_db_identity(root_d.path()).expect("repair");
+        assert_ne!(id3, [0u8; 16]);
+        assert_eq!(read_db_id_at(root_d.path()), Some(id3));
     }
 
     /// Issue #560 round 2: the writer-side identity stamp is stable
