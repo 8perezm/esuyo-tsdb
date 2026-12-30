@@ -89,11 +89,45 @@ pub fn bool_to_stored(v: Option<bool>) -> u8 {
 /// column file can collide with a generated blob name (design §5.4).
 pub const VAR_BLOB_SUFFIX: &str = "~var";
 
-/// Maximum byte length of an encoded file stem: the filesystem
-/// NAME_MAX (255). Names whose escaped stem exceeds this are
-/// rejected at DDL time ([`validate_name`]) with a clear SQL error
-/// instead of an IO failure at first write.
-pub const MAX_FILE_STEM_LEN: usize = 255;
+/// Filesystem NAME_MAX: the longest single path component (bytes)
+/// the filesystem accepts.
+pub const NAME_MAX_LEN: usize = 255;
+
+/// Longest overhead any derived file name adds around an encoded
+/// stem (issue #581). A legal stem is not the whole story: the
+/// engine derives further file names from it — segment files
+/// (`.seg-<txid>--<stem>`, plus `~var` for a variable blob),
+/// var-merge markers (`.varmerge-<txid>--<stem>.redo`), compressed
+/// containers (temp `<stem>.cz-tmp-<pid>-<nonce>`), table durable
+/// records (`<stem>.durable.tmp-<pid>-<counter>`), recovery
+/// quarantine files (`<stem>~var.quarantine-<pid>-<stamp>`), index
+/// and schema sidecars (`.gidx.tmp`, `.parted.tmp`, `.sidx.tmp`,
+/// `.primarykey.tmp`, `.cluster.alter-tmp`, `.tid`/`.tdict`/`.tgi`,
+/// `.cz`), DROP markers and trash generations (`.drop-<stem>`,
+/// `.drop-<stem>.tmp`, `.drop-trash-<stem>-<pid>-<counter>`; these
+/// used to hex-encode the name at 2x expansion — #581 round 2 —
+/// and now use the bounded stem, 44 bytes overhead at type
+/// maxima), constraint sidecars (`.constraints.tmp`), var-merge
+/// offset staging (`.varmerge-<txid>--<stem>`), alter rollback
+/// staging (`<stem>.cluster.rollback-tmp`), and repair staging
+/// (`.repair-<stem>.tmp`). Dynamic
+/// numbers are bounded by their types: txid / nonce / counters are
+/// `u64` (at most 20 decimal digits), a pid is `u32` (at most 10),
+/// and the quarantine stamp is epoch milliseconds (at most 20
+/// digits in the `u64` millisecond range). The widest case is the
+/// quarantine file of a variable blob:
+///
+/// `~var` (4) + `.quarantine-` (12) + pid (10) + `-` (1) +
+/// stamp (20) = 47 bytes.
+pub const MAX_DERIVED_NAME_OVERHEAD: usize = 47;
+
+/// Maximum byte length of an encoded file stem: NAME_MAX minus the
+/// longest derived-name overhead above, so EVERY file name derived
+/// from the stem fits NAME_MAX. Names whose escaped stem exceeds
+/// this are rejected at DDL time ([`validate_name`]) with a clear
+/// SQL error instead of an IO failure part-way through a later
+/// create / alter / seal / compress / index / recovery operation.
+pub const MAX_FILE_STEM_LEN: usize = NAME_MAX_LEN - MAX_DERIVED_NAME_OVERHEAD;
 
 /// An encoded on-disk file stem for a SQL identifier (column, index,
 /// or table descriptor stem), and the on-disk *file name* type used
@@ -113,6 +147,9 @@ pub const MAX_FILE_STEM_LEN: usize = 255;
 /// (`.gidx`, `.parted`, `.sidx`, `.tid`, `.tdict`, `.tgi`, `.cz`,
 /// `~var` blobs, `.tmp` staging), so a derived name can never equal
 /// a column file name. Names without `.`/`%` map to themselves.
+/// [`validate_name`] bounds the escaped stem to
+/// [`MAX_FILE_STEM_LEN`], leaving room for the widest derived name
+/// ([`MAX_DERIVED_NAME_OVERHEAD`], issue #581).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileStem(String);
 
@@ -955,9 +992,11 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name.starts_with('.') || name.ends_with('.') {
         return Err(invalid());
     }
-    // The escaped file stem must fit the filesystem NAME_MAX;
-    // reject here (clear SQL error at CREATE/ALTER) rather than
-    // failing with an OS io error at first write.
+    // The escaped file stem must leave room for every derived file
+    // name built from it (NAME_MAX minus the longest derived
+    // overhead, #581); reject here (clear SQL error at
+    // CREATE/ALTER/RENAME) rather than failing part-way through a
+    // later seal/compress/recovery with an OS io error.
     if FileStem::from_identifier(name).as_str().len() > MAX_FILE_STEM_LEN {
         return Err(Error::NameTooLong(name.to_string()));
     }
@@ -3482,10 +3521,125 @@ mod tests {
             err.contains("too long"),
             "over-limit escaped name must produce a clear length error, got: {err}"
         );
-        // 250 undotted chars fit (stem 250 <= 255) and stay legal.
-        assert!(validate_name(&"a".repeat(250)).is_ok());
-        // 256 undotted chars exceed NAME_MAX even without escaping.
-        assert!(validate_name(&"a".repeat(256)).is_err());
+        // #581: the bound is NAME_MAX minus the longest derived
+        // suffix, not NAME_MAX itself. A 250-char undotted name was
+        // accepted before and then failed part-way through derived
+        // file creation; it is now rejected up front.
+        assert!(validate_name(&"a".repeat(250)).is_err());
+        // Exactly at the bound stays legal; one byte over does not.
+        assert_eq!(MAX_FILE_STEM_LEN, 208);
+        assert!(validate_name(&"a".repeat(MAX_FILE_STEM_LEN)).is_ok());
+        assert!(validate_name(&"a".repeat(MAX_FILE_STEM_LEN + 1)).is_err());
+        // The bound is on the escaped stem: dots expand 1 -> 3 bytes.
+        // 160 letters + 16 dots escape to 160 + 48 = 208 bytes.
+        let mut at_bound = "a".repeat(144);
+        for _ in 0..16 {
+            at_bound.push_str(".a");
+        }
+        assert_eq!(FileStem::from_identifier(&at_bound).len(), 208);
+        assert!(
+            validate_name(&at_bound).is_ok(),
+            "escaped stem at bound is legal"
+        );
+        let over_bound = format!("{at_bound}a");
+        assert_eq!(FileStem::from_identifier(&over_bound).len(), 209);
+        assert!(
+            validate_name(&over_bound).is_err(),
+            "escaped stem over bound is rejected"
+        );
+    }
+
+    #[test]
+    fn maximal_stem_leaves_room_for_every_derived_name_581() {
+        // #581 negative-control guard: with a stem at the maximum
+        // legal length, EVERY derived file name shape the engine
+        // builds from a stem must still fit NAME_MAX (255), with
+        // dynamic numbers at their type maxima (txid/nonce/counter
+        // u64 = 20 digits, pid u32 = 10, epoch-millis stamp in the
+        // u64 range = 20). If a wider derived shape is ever added,
+        // MAX_DERIVED_NAME_OVERHEAD must grow with it.
+        let stem = "a".repeat(MAX_FILE_STEM_LEN);
+        let derived = [
+            // `.seg-{txid}--{stem}` (+ `~var` blob half)
+            format!(".seg-{txid}--{stem}", txid = u64::MAX),
+            format!(".seg-{txid}--{stem}~var", txid = u64::MAX),
+            // `.varmerge-{txid}--{stem}.redo` marker and the
+            // `partition/segment.rs` offset-staging twin (no `.redo`)
+            format!(".varmerge-{txid}--{stem}.redo", txid = u64::MAX),
+            format!(".varmerge-{txid}--{stem}", txid = u64::MAX),
+            // DROP marker / trash generation / marker staging
+            // (#581 round 2: escaped stem, not hex — at type maxima
+            // the trash shape is 12+208+1+10+1+20 = 252 bytes)
+            format!(".drop-{stem}"),
+            format!(".drop-{stem}.tmp"),
+            format!(".drop-trash-{stem}-{pid}-{n}", pid = u32::MAX, n = u64::MAX),
+            // table constraint sidecar + staging
+            format!("{stem}.constraints"),
+            format!("{stem}.constraints.tmp"),
+            // schema-alter rollback staging on a `.cluster` file
+            format!("{stem}.cluster.rollback-tmp"),
+            // compressed container staging: with_extension("cz-tmp-{pid}-{nonce}") on `{stem}.cz`
+            format!(
+                "{stem}.cz-tmp-{pid}-{nonce}",
+                pid = u32::MAX,
+                nonce = u64::MAX
+            ),
+            // table durable record staging via write_atomic_file
+            format!("{stem}.durable.tmp-{pid}-{n}", pid = u32::MAX, n = u64::MAX),
+            // recovery quarantine of a variable blob (the widest shape)
+            format!(
+                "{stem}~var.quarantine-{pid}-{stamp}",
+                pid = u32::MAX,
+                stamp = u64::MAX
+            ),
+            // repair staging of a variable blob
+            format!(".repair-{stem}~var.tmp"),
+            // static suffixes / staging names
+            format!("{stem}.gidx"),
+            format!("{stem}.gidx.tmp"),
+            format!("{stem}.parted"),
+            format!("{stem}.parted.tmp"),
+            format!("{stem}.sidx"),
+            format!("{stem}.sidx.tmp"),
+            format!("{stem}.tid"),
+            format!("{stem}.tdict"),
+            format!("{stem}.tgi"),
+            format!("{stem}.cz"),
+            format!("{stem}~var"),
+            format!("{stem}.cluster"),
+            format!("{stem}.cluster.tmp"),
+            format!("{stem}.cluster.alter-tmp"),
+            format!("{stem}.primarykey"),
+            format!("{stem}.primarykey.tmp"),
+            format!("{stem}.durable"),
+            // index/view/matview definition files use the RAW name
+            // (never longer than the escaped stem) + suffix + `.tmp`
+            format!("{stem}.sql.tmp"),
+            format!("{stem}.meta.tmp"),
+        ];
+        for name in &derived {
+            assert!(
+                name.len() <= NAME_MAX_LEN,
+                "derived name exceeds NAME_MAX ({} > {NAME_MAX_LEN}): {}",
+                name.len(),
+                &name[..name.len().min(80)]
+            );
+        }
+        // The widest documented shape (quarantined ~var blob) uses
+        // the full overhead budget exactly.
+        let widest = format!(
+            "{stem}~var.quarantine-{pid}-{stamp}",
+            pid = u32::MAX,
+            stamp = u64::MAX
+        );
+        assert_eq!(widest.len(), NAME_MAX_LEN);
+        assert_eq!(MAX_DERIVED_NAME_OVERHEAD, 47);
+        // View names bypass `validate_name` but `store_view` refuses
+        // raw names whose `.sql.tmp` staging file would exceed
+        // NAME_MAX (#581 round 2), so the widest legal view file is
+        // exactly 255 bytes.
+        let widest_view = format!("{}.sql.tmp", "v".repeat(NAME_MAX_LEN - ".sql.tmp".len()));
+        assert_eq!(widest_view.len(), NAME_MAX_LEN);
     }
 
     #[test]

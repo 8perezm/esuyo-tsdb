@@ -2047,13 +2047,28 @@ fn escaped_name_too_long_is_a_clear_sql_error() {
         alter_err.contains("too long") && !alter_err.contains("os error"),
         "ALTER ADD with over-limit escaped name must fail clearly, got: {alter_err}"
     );
-    // A 250-char undotted name fits (stem 250 <= 255) and keeps working.
-    let plain = "a".repeat(250);
+    // #581: a 250-char undotted name no longer slips through — the
+    // escaped stem must leave room for derived suffixes
+    // (NAME_MAX 255 - longest derived overhead 47 = 208), so 250 is
+    // rejected up front with the same clear length error.
+    let over = "a".repeat(250);
+    let over_err = engine
+        .execute(&format!(
+            "CREATE TABLE over_t2 (ts TIMESTAMP, \"{over}\" LONG)"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        over_err.contains("too long") && !over_err.contains("os error"),
+        "250-byte undotted name must fail with a clear name-length error, got: {over_err}"
+    );
+    // A name exactly at the 208-byte bound fits and keeps working.
+    let plain = "a".repeat(208);
     engine
         .execute(&format!(
             "CREATE TABLE plain_t (ts TIMESTAMP, \"{plain}\" LONG)"
         ))
-        .expect("250-byte undotted name still works");
+        .expect("208-byte undotted name still works");
     assert!(
         find_file(&root, &plain).is_some(),
         "plain column file exists"
@@ -2062,6 +2077,129 @@ fn escaped_name_too_long_is_a_clear_sql_error() {
     assert!(
         reports.iter().all(|(_, r)| r.is_clean()),
         "tree must verify clean after rejected DDL: {reports:?}"
+    );
+}
+
+/// #581: a column whose escaped stem is exactly at the bound
+/// (255 - longest derived overhead = 208 bytes) must survive every
+/// operation that derives file names from it — insert (segment +
+/// `~var` blob files), ALTER ADD/RENAME COLUMN, SEAL (sidecars),
+/// COMPRESS (`.cz` staging) — and an over-bound rename or index
+/// name must be refused atomically with a clear length error, not
+/// an OS error part-way through.
+#[test]
+fn boundary_named_text_column_survives_derived_operations_581() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    let col = "a".repeat(208);
+    engine
+        .execute(&format!(
+            "CREATE TABLE bound_t (ts TIMESTAMP, sym SYMBOL, \"{col}\" TEXT, v LONG) \
+             CLUSTER BY (sym)"
+        ))
+        .expect("create at-bound text column");
+    engine
+        .execute(
+            "INSERT INTO bound_t VALUES ('2026-12-10 10:00:00', 'S0', 'hello', 7), \
+             ('2026-12-10 10:00:01', 'S1', 'world', 8), \
+             ('2026-12-11 10:00:00', 'S0', 'again', 9)",
+        )
+        .expect("insert exercises segment + blob naming");
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\", v FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string()), Some("7".to_string())],
+            vec![Some("world".to_string()), Some("8".to_string())],
+            vec![Some("again".to_string()), Some("9".to_string())],
+        ]
+    );
+    engine
+        .execute("ALTER TABLE bound_t ADD COLUMN extra LONG DEFAULT 5")
+        .expect("alter add");
+    engine
+        .execute("CREATE INDEX ix_bound ON bound_t (v)")
+        .expect("create index");
+    engine
+        .execute("SEAL TABLE bound_t FOR DATE '2026-12-10'")
+        .expect("seal exercises sidecar naming");
+    // COMPRESS refuses the newest still-open partition by design;
+    // compress the sealed older date instead.
+    engine
+        .execute("COMPRESS TABLE bound_t FOR DATE '2026-12-10'")
+        .expect("compress exercises .cz staging naming");
+    let renamed = "b".repeat(208);
+    engine
+        .execute(&format!(
+            "ALTER TABLE bound_t RENAME COLUMN extra TO \"{renamed}\""
+        ))
+        .expect("rename column to at-bound name");
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\", \"{renamed}\" FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string()), Some("5".to_string())],
+            vec![Some("world".to_string()), Some("5".to_string())],
+            vec![Some("again".to_string()), Some("5".to_string())],
+        ],
+        "values survive seal + compress + rename"
+    );
+    // Over-bound rename: refused atomically, old name still works.
+    let over = "c".repeat(209);
+    let rename_err = engine
+        .execute(&format!(
+            "ALTER TABLE bound_t RENAME COLUMN \"{col}\" TO \"{over}\""
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rename_err.contains("too long") && !rename_err.contains("os error"),
+        "over-bound rename must fail with a clear name-length error, got: {rename_err}"
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\" FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string())],
+            vec![Some("world".to_string())],
+            vec![Some("again".to_string())]
+        ],
+        "refused rename left the column untouched"
+    );
+    // Over-bound index name: refused at CREATE INDEX.
+    let index_err = engine
+        .execute(&format!("CREATE INDEX \"{over}\" ON bound_t (v)"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        index_err.contains("too long") && !index_err.contains("os error"),
+        "over-bound index name must fail clearly, got: {index_err}"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "tree must verify clean after seal/compress/rename: {reports:?}"
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen");
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\" FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string())],
+            vec![Some("world".to_string())],
+            vec![Some("again".to_string())]
+        ],
+        "at-bound column survives reopen"
     );
 }
 
