@@ -2874,23 +2874,39 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
     let addr = gw.local_addr();
     let mut raw = RawClient::connect(addr).await;
 
-    // First Parse on the leader, duplicate under eventual routing
-    // (may land on a backend that never saw "dup").
+    // First Parse on the leader. A duplicate under eventual routing
+    // (may land on a backend that never saw "dup") is ACCEPTED while
+    // the original was only prepared, never executed (#654 round 4
+    // narrowing: as main). Executing the new definition confirms
+    // it; the next duplicate then answers 42P05 on any backend and
+    // the executed definition survives.
     raw_set_consistency(&mut raw, "leader").await;
     raw_parse_ok(&mut raw, "dup", "SELECT 1").await;
     raw_set_consistency(&mut raw, "eventual").await;
     let msgs = raw
         .roundtrip(&[parse_frame("dup", "SELECT 2", &[]), sync_frame()])
         .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "never-executed duplicate must be accepted (main behaviour): {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|(t, _)| *t == b'1'),
+        "accepted duplicate must ParseComplete: {msgs:?}"
+    );
+    // Execute the accepted definition: now the name is proven live.
+    raw_bind_count(&mut raw, "dup", "2").await;
+    let msgs = raw
+        .roundtrip(&[parse_frame("dup", "SELECT 3", &[]), sync_frame()])
+        .await;
     assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
     assert!(
         !msgs.iter().any(|(t, _)| *t == b'1'),
-        "duplicate Parse must not ParseComplete: {msgs:?}"
+        "confirmed duplicate must not ParseComplete: {msgs:?}"
     );
-    // The original definition still binds and executes.
-    raw_bind_count(&mut raw, "dup", "1").await;
+    raw_bind_count(&mut raw, "dup", "2").await;
     raw_set_consistency(&mut raw, "leader").await;
-    raw_bind_count(&mut raw, "dup", "1").await;
+    raw_bind_count(&mut raw, "dup", "2").await;
 
     // Same-batch duplicate: first Parse completes, second is 42P05.
     let msgs = raw
@@ -2937,14 +2953,12 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
     assert!(error_code(&msgs).is_none(), "unnamed 2: {msgs:?}");
     assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
 
-    // #654 round 2 (B1): a name whose Parse never became a live
-    // statement must not poison a corrected re-Parse. PostgreSQL
-    // rejects the bad Parse (`42703` at Parse time) and accepts
-    // the next Parse of the same name with no Close; the esuyo
-    // backend is lazy (ParseComplete, error at Bind/Execute), so
-    // the gateway must reconcile: names from Parses that never
-    // completed are rolled back, and a duplicate whose original
-    // fails backend Describe (prepare) is treated as dead.
+    // #654 round 4: a name that never EXECUTED successfully must
+    // not poison a corrected re-Parse. PostgreSQL rejects the bad
+    // Parse (`42703` at Parse time) and accepts the next Parse of
+    // the same name with no Close; the esuyo backend is lazy
+    // (ParseComplete, error at Bind/Execute), so the gateway only
+    // refuses duplicates of executed definitions.
     let msgs = raw
         .roundtrip(&[query_frame("CREATE TABLE e1 (id LONG)")])
         .await;
@@ -2978,8 +2992,10 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
     raw_parse_ok(&mut raw, "y", "SELECT 1").await;
     raw_bind_count(&mut raw, "y", "1").await;
 
-    // A valid definition whose execution fails at runtime is still
-    // live in PostgreSQL: re-Parse stays 42P05.
+    // A definition whose execution fails at runtime never
+    // confirms: the corrected re-Parse is accepted (#654 round 4
+    // narrowing — PostgreSQL would refuse it, main accepted it,
+    // and only executed names are refused now).
     let msgs = raw
         .roundtrip(&[
             parse_frame("z", "SELECT 1/0", &[]),
@@ -2989,18 +3005,12 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
         ])
         .await;
     assert!(error_code(&msgs).is_some(), "div0 exec must fail: {msgs:?}");
-    let msgs = raw
-        .roundtrip(&[parse_frame("z", "SELECT 2", &[]), sync_frame()])
-        .await;
-    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    raw_parse_ok(&mut raw, "z", "SELECT 2").await;
+    raw_bind_count(&mut raw, "z", "2").await;
 
-    // #654 round 3 (B2): a failed INSERT must not poison the name
-    // either. PostgreSQL rejects `INSERT INTO <missing>` at Parse
-    // time (42P01) and an unknown INSERT target column at 42703, so
-    // a corrected re-Parse of the same name is accepted with no
-    // Close (the backend's lazy Parse accepts both, so the gateway
-    // probe — a backend Describe, which prepares — must now fail
-    // for these definitions too).
+    // #654: a failed INSERT must not poison the name either. The
+    // corrected re-Parse is accepted because the INSERT never
+    // executed successfully (round 4: no Describe probe needed).
     let _msgs = raw
         .roundtrip(&[
             parse_frame("i", "INSERT INTO no_such_table_xyz VALUES (1)", &[]),
@@ -3059,20 +3069,21 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
         .await;
     assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
 
-    // Inside an aborted transaction PostgreSQL answers 25P02 to
-    // Parse (not 42P05, and the name is not poisoned afterwards).
+    // Inside an aborted transaction a never-executed name stays
+    // free: Parses there are lazily accepted by the backend (the
+    // round-2 direct-server 25P02 Parse gate was removed in round
+    // 4), nothing executes, and after ROLLBACK the corrected
+    // re-Parse is accepted.
     let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
     assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
     let msgs = raw.roundtrip(&[query_frame("SELECT badcol FROM e1")]).await;
     assert!(error_code(&msgs).is_some(), "abort tx: {msgs:?}");
-    let msgs = raw
+    let _msgs = raw
         .roundtrip(&[parse_frame("f", "SELECT 1", &[]), sync_frame()])
         .await;
-    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
-    let msgs = raw
+    let _msgs = raw
         .roundtrip(&[parse_frame("f", "SELECT 2", &[]), sync_frame()])
         .await;
-    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
     let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
     assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
     raw_parse_ok(&mut raw, "f", "SELECT 3").await;
@@ -3084,13 +3095,13 @@ async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gateway_aborted_tx_single_parse_does_not_poison_name() {
-    // #654 round 3 (B3), minimal leader sequence on a fresh session:
-    // BEGIN, abort, ONE named Parse in the aborted tx (25P02),
-    // ROLLBACK, re-Parse the same name — PostgreSQL accepts the new
-    // definition (the aborted Parse created nothing). Round 2
-    // registered the aborted Parse optimistically, so the
-    // post-ROLLBACK probe replayed it, described it Live, and
-    // answered 42P05 with the stale definition forever.
+    // #654, minimal leader sequence on a fresh session: BEGIN,
+    // abort, named Parses in the aborted tx, ROLLBACK, re-Parse —
+    // accepted (nothing executed there, so nothing is confirmed).
+    // A confirmed (executed) original duplicated inside the aborted
+    // tx answers 42P05 (direct-server Parse gate removed in round
+    // 4; PostgreSQL answers 25P02 there — accepted narrowing) and
+    // survives ROLLBACK.
     let cluster = Cluster3::start().await;
     let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
         .await
@@ -3104,25 +3115,24 @@ async fn gateway_aborted_tx_single_parse_does_not_poison_name() {
     assert!(error_code(&msgs).is_none(), "create t3: {msgs:?}");
     raw_set_consistency(&mut raw, "leader").await;
 
-    // A genuinely live original, for the pre-existing-name check.
+    // A confirmed (executed) original, for the pre-existing-name
+    // check.
     raw_parse_ok(&mut raw, "live", "SELECT 1").await;
+    raw_bind_count(&mut raw, "live", "1").await;
 
     let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
     assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
     let msgs = raw.roundtrip(&[query_frame("SELECT badcol FROM t3")]).await;
     assert!(error_code(&msgs).is_some(), "abort tx: {msgs:?}");
 
-    // Single Parse in the aborted tx: 25P02, name not created.
-    let msgs = raw
+    // Single Parse in the aborted tx: lazily accepted, executes
+    // nothing, confirms nothing.
+    let _msgs = raw
         .roundtrip(&[parse_frame("f6", "SELECT 1", &[]), sync_frame()])
         .await;
-    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
-    assert!(
-        !msgs.iter().any(|(t, _)| *t == b'1'),
-        "aborted Parse must not ParseComplete: {msgs:?}"
-    );
 
-    // Pipelined double Parse in the aborted tx: still one 25P02.
+    // Pipelined double Parse in the aborted tx: the backend
+    // answers the same-batch duplicate with its own 42P05.
     let msgs = raw
         .roundtrip(&[
             parse_frame("f7", "SELECT 1", &[]),
@@ -3130,18 +3140,15 @@ async fn gateway_aborted_tx_single_parse_does_not_poison_name() {
             sync_frame(),
         ])
         .await;
-    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
-    assert!(
-        !msgs.iter().any(|(t, _)| *t == b'1'),
-        "aborted Parses must not ParseComplete: {msgs:?}"
-    );
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
 
-    // Duplicate Parse of the live original in the aborted tx also
-    // answers 25P02 (not 42P05), and the original survives.
+    // Duplicate Parse of the confirmed original in the aborted tx
+    // answers 42P05 (round-4 narrowing; PG answers 25P02), and the
+    // original survives.
     let msgs = raw
         .roundtrip(&[parse_frame("live", "SELECT 2", &[]), sync_frame()])
         .await;
-    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
 
     let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
     assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
@@ -3156,6 +3163,726 @@ async fn gateway_aborted_tx_single_parse_does_not_poison_name() {
         .await;
     assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
     raw_bind_count(&mut raw, "live", "1").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_never_executed_name_accepts_corrected_reparse() {
+    // #654 round 4 invariant (advice test list): for every BAD
+    // original that never executed successfully — syntax error,
+    // missing table/column, parse-time constant/type errors
+    // (R32/R35-R38/R40), runtime error, Bind parameter error —
+    // the corrected re-Parse of the same name succeeds. Variants:
+    // separate batches for the whole table; pipelined,
+    // Flush-terminated and eventual cross-node for representatives;
+    // plus Parse-only, Parse+Describe-only, parse-after-error in a
+    // pipeline, aborted-tx, and gateway-refused (42501) originals.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE t4 (id LONG); INSERT INTO t4 VALUES (1)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    raw_set_consistency(&mut raw, "leader").await;
+
+    let bads: &[(&str, &str)] = &[
+        ("syntax", "SELEC 1"),
+        ("missing_table", "SELECT * FROM no_such_xyz"),
+        ("missing_col", "SELECT badcol FROM t4"),
+        ("cast", "SELECT 'not_an_int'::int"),
+        (
+            "insert_cast_col",
+            "INSERT INTO t4 (id) VALUES ('not_an_int')",
+        ),
+        ("insert_cast", "INSERT INTO t4 VALUES ('not_an_int')"),
+        (
+            "insert_multi_cast",
+            "INSERT INTO t4 (id) VALUES (2), ('not_an_int')",
+        ),
+        ("update_cast", "UPDATE t4 SET id = 'not_an_int'"),
+        ("op_cast", "SELECT 1 + 'not_an_int'::int"),
+        ("div0", "SELECT 1/0"),
+    ];
+    for (i, (label, bad)) in bads.iter().enumerate() {
+        let name = format!("bad{i}");
+        let _msgs = raw
+            .roundtrip(&[parse_frame(&name, bad, &[]), sync_frame()])
+            .await;
+        let msgs = raw
+            .roundtrip(&[
+                bind_frame("", &name, &[], &[], &[]),
+                execute_frame("", 0),
+                sync_frame(),
+            ])
+            .await;
+        assert!(
+            error_code(&msgs).is_some(),
+            "{label} ({bad}) must fail at Bind/Execute: {msgs:?}"
+        );
+        raw_parse_ok(&mut raw, &name, "SELECT 1").await;
+        raw_bind_count(&mut raw, &name, "1").await;
+    }
+
+    // Bind parameter-count error: the statement never executed.
+    let _msgs = raw
+        .roundtrip(&[parse_frame("badbind", "SELECT $1::int", &[]), sync_frame()])
+        .await;
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("", "badbind", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_some(), "bind param error: {msgs:?}");
+    raw_parse_ok(&mut raw, "badbind", "SELECT 1").await;
+    raw_bind_count(&mut raw, "badbind", "1").await;
+
+    // Parse only, never executed (valid definition, narrowing).
+    raw_parse_ok(&mut raw, "ponly", "SELECT 9").await;
+    raw_parse_ok(&mut raw, "ponly", "SELECT 1").await;
+    raw_bind_count(&mut raw, "ponly", "1").await;
+
+    // Parse + Describe only (Describe success proves nothing).
+    raw_parse_ok(&mut raw, "donly", "SELECT 9").await;
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'S', "donly"), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "describe only: {msgs:?}");
+    raw_parse_ok(&mut raw, "donly", "SELECT 1").await;
+    raw_bind_count(&mut raw, "donly", "1").await;
+
+    // Parse after an earlier error in the same pipeline: the
+    // second Parse never landed, corrected re-Parse accepted.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("pipe1", "SELEC 1", &[]),
+            parse_frame("pipe2", "SELECT 9", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42601"), "{msgs:?}");
+    raw_parse_ok(&mut raw, "pipe2", "SELECT 1").await;
+    raw_bind_count(&mut raw, "pipe2", "1").await;
+
+    // Gateway-refused batch (42501 identity violation): never
+    // reaches a backend, never executes, name stays free.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("gw4", "SET SESSION AUTHORIZATION mallory", &[]),
+            bind_frame("", "gw4", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42501"), "{msgs:?}");
+    raw_parse_ok(&mut raw, "gw4", "SELECT 1").await;
+    raw_bind_count(&mut raw, "gw4", "1").await;
+
+    // Pipelined variant (representatives): BAD Parse+Bind+Exec in
+    // one batch fails; corrected Parse+Bind+Exec succeeds.
+    for (i, bad) in [
+        "SELEC 1",
+        "SELECT 'not_an_int'::int",
+        "SELECT * FROM no_such_xyz",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let name = format!("ppipe{i}");
+        let msgs = raw
+            .roundtrip(&[
+                parse_frame(&name, bad, &[]),
+                bind_frame("", &name, &[], &[], &[]),
+                execute_frame("", 0),
+                sync_frame(),
+            ])
+            .await;
+        assert!(error_code(&msgs).is_some(), "{bad} pipelined: {msgs:?}");
+        let msgs = raw
+            .roundtrip(&[
+                parse_frame(&name, "SELECT 1", &[]),
+                bind_frame("", &name, &[], &[], &[]),
+                execute_frame("", 0),
+                sync_frame(),
+            ])
+            .await;
+        assert!(error_code(&msgs).is_none(), "{bad} corrected: {msgs:?}");
+        assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("1"));
+    }
+
+    // Flush-terminated variant: BAD execute at Flush errors with
+    // no ReadyForQuery; Sync resyncs; corrected re-Parse accepted.
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let name = "flushbad";
+        let mut blob = Vec::new();
+        for f in [
+            parse_frame(name, "SELECT 'not_an_int'::int", &[]),
+            bind_frame("", name, &[], &[], &[]),
+            execute_frame("", 0),
+            frame(b'H', &[]),
+        ] {
+            blob.extend_from_slice(&f);
+        }
+        raw.write.write_all(&blob).await.expect("raw write");
+        raw.write.flush().await.expect("raw flush");
+        let mut saw_error = false;
+        loop {
+            let (tag, _) = tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+                .await
+                .expect("flush read timeout")
+                .expect("raw connection closed");
+            if tag == b'E' {
+                saw_error = true;
+                break;
+            }
+            if tag == b'C' {
+                break;
+            }
+        }
+        assert!(saw_error, "flush-terminated bad execute must error");
+        let msgs = raw.roundtrip(&[sync_frame()]).await;
+        assert!(error_code(&msgs).is_none(), "resync: {msgs:?}");
+        raw_parse_ok(&mut raw, name, "SELECT 1").await;
+        raw_bind_count(&mut raw, name, "1").await;
+    }
+
+    // Eventual cross-node variant: BAD on the leader, corrected
+    // re-Parse under eventual consistency (may land elsewhere).
+    let _msgs = raw
+        .roundtrip(&[
+            parse_frame("xnode", "SELECT 'not_an_int'::int", &[]),
+            bind_frame("", "xnode", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    raw_set_consistency(&mut raw, "eventual").await;
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("xnode", "SELECT 1", &[]),
+            bind_frame("", "xnode", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "eventual corrected: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("1"));
+    raw_set_consistency(&mut raw, "leader").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_confirmed_name_refuses_duplicates_everywhere() {
+    // #654 round 4 refusal list: execute then dup (separate batch,
+    // cross-node, same batch with Execute between, after a
+    // suspended portal, after COMMIT and after ROLLBACK of the
+    // executing transaction) — always 42P05, original survives.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE t5 (id LONG); INSERT INTO t5 VALUES (1), (2), (3)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    raw_set_consistency(&mut raw, "leader").await;
+
+    // Execute on leader, duplicate under eventual (another node).
+    raw_parse_ok(&mut raw, "r1", "SELECT 10").await;
+    raw_bind_count(&mut raw, "r1", "10").await;
+    raw_set_consistency(&mut raw, "eventual").await;
+    let msgs = raw
+        .roundtrip(&[parse_frame("r1", "SELECT 99", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    raw_bind_count(&mut raw, "r1", "10").await;
+    raw_set_consistency(&mut raw, "leader").await;
+
+    // Same batch with Execute between the two Parses.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("r2", "SELECT 20", &[]),
+            bind_frame("", "r2", &[], &[], &[]),
+            execute_frame("", 0),
+            parse_frame("r2", "SELECT 99", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("20"), "{msgs:?}");
+    raw_bind_count(&mut raw, "r2", "20").await;
+
+    // After a suspended portal (partial Execute confirms; portal
+    // needs an explicit transaction to live across batches).
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    raw_parse_ok(&mut raw, "r3", "SELECT id FROM t5 ORDER BY id").await;
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("p3", "r3", &[], &[], &[]),
+            execute_frame("p3", 1),
+            sync_frame(),
+        ])
+        .await;
+    assert!(
+        msgs.iter().any(|(t, _)| *t == b's'),
+        "portal must suspend: {msgs:?}"
+    );
+    // The suspended portal streams its rest first (a duplicate
+    // Parse error would abort this transaction block).
+    let msgs = raw.roundtrip(&[execute_frame("p3", 0), sync_frame()]).await;
+    let rest: Vec<String> = data_rows(&msgs)
+        .iter()
+        .filter_map(|r| r[0].clone())
+        .collect();
+    assert_eq!(rest, vec!["2".to_string(), "3".to_string()], "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("r3", "SELECT 99", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+
+    // After COMMIT of the executing transaction.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    raw_parse_ok(&mut raw, "r4", "SELECT 40").await;
+    raw_bind_count(&mut raw, "r4", "40").await;
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("r4", "SELECT 99", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    raw_bind_count(&mut raw, "r4", "40").await;
+
+    // After ROLLBACK of the executing transaction.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    raw_parse_ok(&mut raw, "r5", "SELECT 50").await;
+    raw_bind_count(&mut raw, "r5", "50").await;
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("r5", "SELECT 99", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    raw_bind_count(&mut raw, "r5", "50").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_deallocate_and_discard_forget_confirmed_names() {
+    // #654 round 4 forget list: after Close S, DEALLOCATE (n, N,
+    // "n", PREPARE n, ALL) or DISCARD ALL — as simple Query, as
+    // extended Parse+Execute, or as an Execute of a DEALLOCATE
+    // prepared in an earlier batch in the same batch as the
+    // duplicate — the duplicate is accepted again.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+    raw_set_consistency(&mut raw, "leader").await;
+
+    // Forms 0..=8 executed in their own batch(es) between the
+    // confirming Execute and the duplicate Parse.
+    for i in 0..9usize {
+        let name = format!("fg{i}");
+        raw_parse_ok(&mut raw, &name, "SELECT 41").await;
+        raw_bind_count(&mut raw, &name, "41").await;
+        let msgs = match i {
+            0 => {
+                raw.roundtrip(&[close_frame(b'S', &name), sync_frame()])
+                    .await
+            }
+            1 => {
+                raw.roundtrip(&[query_frame(&format!("DEALLOCATE {name}"))])
+                    .await
+            }
+            2 => {
+                raw.roundtrip(&[query_frame(&format!(
+                    "DEALLOCATE {}",
+                    name.to_ascii_uppercase()
+                ))])
+                .await
+            }
+            3 => {
+                raw.roundtrip(&[query_frame(&format!("DEALLOCATE \"{name}\""))])
+                    .await
+            }
+            4 => {
+                raw.roundtrip(&[query_frame(&format!("DEALLOCATE PREPARE {name}"))])
+                    .await
+            }
+            5 => raw.roundtrip(&[query_frame("DEALLOCATE ALL")]).await,
+            6 => raw.roundtrip(&[query_frame("DISCARD ALL")]).await,
+            7 => {
+                let fd = format!("fd{i}");
+                raw.roundtrip(&[
+                    parse_frame(&fd, &format!("DEALLOCATE {name}"), &[]),
+                    bind_frame("", &fd, &[], &[], &[]),
+                    execute_frame("", 0),
+                    sync_frame(),
+                ])
+                .await
+            }
+            _ => {
+                let fd = format!("fd{i}");
+                raw.roundtrip(&[
+                    parse_frame(&fd, "DISCARD ALL", &[]),
+                    bind_frame("", &fd, &[], &[], &[]),
+                    execute_frame("", 0),
+                    sync_frame(),
+                ])
+                .await
+            }
+        };
+        if i == 2 {
+            // Backend DEALLOCATE does not fold FG2 -> fg2 (26000,
+            // pre-existing backend behaviour); the gateway's
+            // conservative clear-all still forgets the name, which
+            // is exactly what the duplicate below proves.
+            assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+        } else {
+            assert!(error_code(&msgs).is_none(), "forget form {i}: {msgs:?}");
+        }
+        raw_parse_ok(&mut raw, &name, "SELECT 42").await;
+        raw_bind_count(&mut raw, &name, "42").await;
+    }
+
+    // Earlier-batch prepared DEALLOCATE Executed in the SAME batch
+    // as the duplicate (wire order: Execute first) — accepted.
+    raw_parse_ok(&mut raw, "fg9", "SELECT 41").await;
+    raw_bind_count(&mut raw, "fg9", "41").await;
+    let _msgs = raw
+        .roundtrip(&[parse_frame("fd9", "DEALLOCATE fg9", &[]), sync_frame()])
+        .await;
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("", "fd9", &[], &[], &[]),
+            execute_frame("", 0),
+            parse_frame("fg9", "SELECT 42", &[]),
+            bind_frame("p9", "fg9", &[], &[], &[]),
+            execute_frame("p9", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "same-batch forget: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("42"), "{msgs:?}");
+
+    // Wire order reversed: duplicate Parse BEFORE the DEALLOCATE
+    // Parse+Execute in the same batch — still refused 42P05 (the
+    // backend sees the duplicate Parse first).
+    raw_parse_ok(&mut raw, "fg10", "SELECT 41").await;
+    raw_bind_count(&mut raw, "fg10", "41").await;
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("fg10", "SELECT 42", &[]),
+            parse_frame("fd10", "DEALLOCATE fg10", &[]),
+            bind_frame("", "fd10", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_stale_portal_execute_does_not_confirm_new_definition() {
+    // #654 round 4 stale portal: Bind old, Close S, Parse bad,
+    // Execute the old portal (runs the OLD definition) — the new
+    // (bad) registry definition must not be confirmed by that
+    // success, so the corrected re-Parse is still accepted.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame("CREATE TABLE tsp (id LONG)")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    raw_set_consistency(&mut raw, "leader").await;
+
+    // Explicit transaction: the bound portal must live across
+    // batches (an autocommit Sync would destroy it).
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    raw_parse_ok(&mut raw, "sp", "SELECT 11").await;
+    let msgs = raw
+        .roundtrip(&[bind_frame("pp", "sp", &[], &[], &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "bind pp: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[close_frame(b'S', "sp"), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "close sp: {msgs:?}");
+    let _msgs = raw
+        .roundtrip(&[
+            parse_frame("sp", "SELECT badcol FROM tsp", &[]),
+            sync_frame(),
+        ])
+        .await;
+
+    // Execute the stale portal: runs the old SELECT 11 definition.
+    let msgs = raw.roundtrip(&[execute_frame("pp", 0), sync_frame()]).await;
+    assert!(error_code(&msgs).is_none(), "stale portal exec: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("11"), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+
+    raw_parse_ok(&mut raw, "sp", "SELECT 12").await;
+    raw_bind_count(&mut raw, "sp", "12").await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_fuzz_confirmed_invariant() {
+    // #654 round 4 fuzz (closes the class): seeded random
+    // sequences over 3 names. Model mirrors the design: a name is
+    // confirmed iff its current definition executed successfully
+    // since its last forget (Close removes it; DEALLOCATE ALL /
+    // DISCARD ALL forget all). Assert: the gateway answers 42P05
+    // to a Parse only when the model says confirmed — and, for
+    // separate-batch Parses, exactly then.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame("CREATE TABLE tfz (id LONG)")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    raw_set_consistency(&mut raw, "leader").await;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Def {
+        Good(u32),
+        Bad,
+    }
+    let names = ["fz0", "fz1", "fz2"];
+    let mut model: std::collections::HashMap<String, (Def, bool)> =
+        std::collections::HashMap::new();
+    let mut in_tx = false;
+    let mut state: u64 = 0x6540_2026_1229;
+    let mut rng = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+
+    for step in 0..300u32 {
+        let op = rng() % 8;
+        let ni = (rng() % 3) as usize;
+        let name = names[ni];
+        match op {
+            0 | 1 => {
+                // Separate-batch Parse (good alternate or bad).
+                let def = if op == 1 {
+                    Def::Bad
+                } else {
+                    Def::Good(10 + ni as u32 * 10 + (rng() % 2) * 100)
+                };
+                let sql = match def {
+                    Def::Good(v) => format!("SELECT {v}"),
+                    Def::Bad => "SELECT badcol FROM tfz".to_string(),
+                };
+                let confirmed = model.get(name).is_some_and(|(_, c)| *c);
+                let msgs = raw
+                    .roundtrip(&[parse_frame(name, &sql, &[]), sync_frame()])
+                    .await;
+                if confirmed {
+                    assert_eq!(
+                        error_code(&msgs).as_deref(),
+                        Some("42P05"),
+                        "step {step} parse {name}={sql:?} must refuse (model confirmed): {msgs:?}"
+                    );
+                } else {
+                    assert!(
+                        error_code(&msgs).is_none(),
+                        "step {step} parse {name}={sql:?} must accept (model unconfirmed): {msgs:?}"
+                    );
+                    model.insert(name.to_string(), (def, false));
+                }
+            }
+            2 | 3 => {
+                // Pipelined Parse+Bind+Execute (good or bad).
+                let def = if op == 3 {
+                    Def::Bad
+                } else {
+                    Def::Good(10 + ni as u32 * 10 + (rng() % 2) * 100)
+                };
+                let sql = match def {
+                    Def::Good(v) => format!("SELECT {v}"),
+                    Def::Bad => "SELECT badcol FROM tfz".to_string(),
+                };
+                let confirmed = model.get(name).is_some_and(|(_, c)| *c);
+                let msgs = raw
+                    .roundtrip(&[
+                        parse_frame(name, &sql, &[]),
+                        bind_frame("", name, &[], &[], &[]),
+                        execute_frame("", 0),
+                        sync_frame(),
+                    ])
+                    .await;
+                if confirmed {
+                    assert_eq!(
+                        error_code(&msgs).as_deref(),
+                        Some("42P05"),
+                        "step {step} pipelined dup {name} must refuse: {msgs:?}"
+                    );
+                } else {
+                    model.insert(name.to_string(), (def, false));
+                    match def {
+                        Def::Good(v) => {
+                            assert!(
+                                error_code(&msgs).is_none(),
+                                "step {step} good exec {name}: {msgs:?}"
+                            );
+                            let expect = v.to_string();
+                            assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some(expect.as_str()));
+                            model.insert(name.to_string(), (def, true));
+                        }
+                        Def::Bad => {
+                            assert!(
+                                error_code(&msgs).is_some(),
+                                "step {step} bad exec {name} must fail: {msgs:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            4 => {
+                // Bind+Execute of the current definition.
+                match model.get(name).copied() {
+                    None => {
+                        // Never parsed: parse a good definition.
+                        let sql = "SELECT 77";
+                        let msgs = raw
+                            .roundtrip(&[parse_frame(name, sql, &[]), sync_frame()])
+                            .await;
+                        assert!(error_code(&msgs).is_none(), "step {step}: {msgs:?}");
+                        model.insert(name.to_string(), (Def::Good(77), false));
+                    }
+                    Some((def, _)) => {
+                        let msgs = raw
+                            .roundtrip(&[
+                                bind_frame("", name, &[], &[], &[]),
+                                execute_frame("", 0),
+                                sync_frame(),
+                            ])
+                            .await;
+                        match def {
+                            Def::Good(v) => {
+                                assert!(
+                                    error_code(&msgs).is_none(),
+                                    "step {step} re-exec good {name}: {msgs:?}"
+                                );
+                                let expect = v.to_string();
+                                assert_eq!(
+                                    data_rows(&msgs)[0][0].as_deref(),
+                                    Some(expect.as_str())
+                                );
+                                model.insert(name.to_string(), (def, true));
+                            }
+                            Def::Bad => {
+                                assert!(
+                                    error_code(&msgs).is_some(),
+                                    "step {step} re-exec bad {name} must fail: {msgs:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            5 => {
+                let msgs = raw
+                    .roundtrip(&[close_frame(b'S', name), sync_frame()])
+                    .await;
+                assert!(error_code(&msgs).is_none(), "step {step} close: {msgs:?}");
+                model.remove(name);
+            }
+            6 => {
+                // DEALLOCATE ALL / DISCARD ALL: forget everything.
+                // (DISCARD ALL is refused inside a tx block.)
+                let sql = if !in_tx && rng() % 2 == 0 {
+                    "DISCARD ALL"
+                } else {
+                    "DEALLOCATE ALL"
+                };
+                let msgs = raw.roundtrip(&[query_frame(sql)]).await;
+                assert!(error_code(&msgs).is_none(), "step {step} {sql}: {msgs:?}");
+                model.clear();
+            }
+            _ => {
+                if in_tx {
+                    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+                    assert!(
+                        error_code(&msgs).is_none(),
+                        "step {step} rollback: {msgs:?}"
+                    );
+                    in_tx = false;
+                } else {
+                    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+                    assert!(error_code(&msgs).is_none(), "step {step} begin: {msgs:?}");
+                    in_tx = true;
+                }
+            }
+        }
+        // A failed batch inside a transaction aborts it: probe
+        // with a harmless SELECT (25P02 iff aborted) and roll back
+        // before the next op so the model stays in lockstep.
+        if in_tx {
+            let msgs = raw.roundtrip(&[query_frame("SELECT 1")]).await;
+            if error_code(&msgs).as_deref() == Some("25P02") {
+                let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+                assert!(
+                    error_code(&msgs).is_none(),
+                    "step {step} cleanup rollback: {msgs:?}"
+                );
+                in_tx = false;
+            }
+        }
+    }
 
     gw.shutdown().await;
     cluster.proxy.shutdown().await;

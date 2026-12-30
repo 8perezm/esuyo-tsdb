@@ -39,15 +39,6 @@ pub enum ReplayError {
     Rejected { code: String, message: String },
 }
 
-/// Result of [`BackendConn::probe_statement_live`]: `Live` =
-/// Describe answered normally; `Dead(code)` = the backend answered
-/// an ErrorResponse carrying SQLSTATE `code`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StatementProbe {
-    Live,
-    Dead(String),
-}
-
 impl From<GwError> for ReplayError {
     fn from(_e: GwError) -> Self {
         ReplayError::Transport
@@ -542,101 +533,6 @@ impl BackendConn {
                     let (code, msg) = parse_error_fields(&payload);
                     return Err(ReplayError::Rejected { code, message: msg });
                 }
-                b'S' => {
-                    if let Some((k, v)) = proto::parse_parameter_status(&payload) {
-                        self.params.insert(k, v);
-                    }
-                }
-                b'N' => {}
-                _ => return Err(ReplayError::Transport),
-            }
-        }
-    }
-
-    /// Probe whether a named statement physically present on this
-    /// backend is really live (#654 round 2): `Describe('S', name)`
-    /// prepares the statement on the backend, so a definition that
-    /// only ever passed the lazy Parse syntax check (e.g.
-    /// `SELECT badcol`) answers an ErrorResponse here while a
-    /// genuinely prepared statement answers ParameterDescription +
-    /// RowDescription/NoData. On error the backend is in
-    /// error-skip state, so a Sync is sent and drained before
-    /// returning `Dead(code)` with the connection reusable.
-    pub async fn probe_statement_live(
-        &mut self,
-        name: &str,
-    ) -> Result<StatementProbe, ReplayError> {
-        let mut payload = Vec::with_capacity(name.len() + 2);
-        payload.push(b'S');
-        payload.extend_from_slice(name.as_bytes());
-        payload.push(0);
-        self.write_frame(b'D', &payload).await?;
-        self.write_frame(b'H', &[]).await?;
-        let mut dead: Option<String> = None;
-        loop {
-            let frame = tokio::time::timeout(
-                Duration::from_secs(15),
-                proto::read_frame(&mut self.read, self.max_frame),
-            )
-            .await
-            .map_err(|_| ReplayError::Transport)??;
-            let (tag, payload) = match frame {
-                Some(f) => f,
-                None => return Err(ReplayError::Transport),
-            };
-            match tag {
-                b't' | b'Z' => {
-                    if dead.is_some() {
-                        return Ok(StatementProbe::Dead(dead.take().unwrap()));
-                    }
-                    if tag == b'Z' {
-                        return Ok(StatementProbe::Live);
-                    }
-                }
-                b'T' | b'n' => {
-                    if dead.is_none() {
-                        return Ok(StatementProbe::Live);
-                    }
-                }
-                b'E' => {
-                    if dead.is_none() {
-                        let (code, _) = parse_error_fields(&payload);
-                        dead = Some(code);
-                        // Resync: the backend waits for Sync after
-                        // an error; drain ReadyForQuery.
-                        self.write_frame(b'S', &[]).await?;
-                    }
-                }
-                b'S' => {
-                    if let Some((k, v)) = proto::parse_parameter_status(&payload) {
-                        self.params.insert(k, v);
-                    }
-                }
-                b'N' => {}
-                _ => return Err(ReplayError::Transport),
-            }
-        }
-    }
-
-    /// Resync a backend left in extended-protocol error-skip state
-    /// by a rejected internal Parse/Describe: send Sync and drain
-    /// frames until ReadyForQuery, leaving the connection reusable
-    /// (same backend session, transaction state preserved).
-    pub async fn sync_drain(&mut self) -> Result<(), ReplayError> {
-        self.write_frame(b'S', &[]).await?;
-        loop {
-            let frame = tokio::time::timeout(
-                Duration::from_secs(15),
-                proto::read_frame(&mut self.read, self.max_frame),
-            )
-            .await
-            .map_err(|_| ReplayError::Transport)??;
-            let (tag, payload) = match frame {
-                Some(f) => f,
-                None => return Err(ReplayError::Transport),
-            };
-            match tag {
-                b'Z' => return Ok(()),
                 b'S' => {
                     if let Some((k, v)) = proto::parse_parameter_status(&payload) {
                         self.params.insert(k, v);

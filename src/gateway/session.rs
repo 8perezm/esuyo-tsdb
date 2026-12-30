@@ -25,7 +25,6 @@ use tokio::net::TcpStream;
 
 use super::backend::{
     filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
-    StatementProbe,
 };
 use super::classify::{
     classify_one, detect_virtual, extract_hint, session_authorization_target, split_statements,
@@ -102,11 +101,22 @@ struct RecordedStmt {
     hint: Option<Hint>,
     virtual_kind: Option<VirtualQuery>,
     hash: u64,
+    /// #654 round 4: true only after this definition executed
+    /// successfully on a backend (the sole proof of liveness for
+    /// 42P05 purposes). Cleared conservatively by any
+    /// DEALLOCATE/DISCARD (see `plan_batch`).
+    confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
 struct PortalInfo {
     statement: String,
+    /// Hash of the statement definition at Bind time (#654 round
+    /// 4): an Execute confirms only the definition it actually ran.
+    stmt_hash: u64,
+    /// SQL of the definition at Bind time (for DEALLOCATE/DISCARD
+    /// detection at Execute, even if the registry has moved on).
+    sql: String,
     node: Option<usize>,
     suspended: bool,
 }
@@ -178,21 +188,20 @@ fn batch_listen_cmd(msgs: &[FrontendMsg]) -> Option<ListenCmd> {
     found
 }
 
-/// Whether one SQL statement is a transaction-end command
-/// (`COMMIT`/`END`/`ROLLBACK [TO SAVEPOINT]`): PostgreSQL (and the
-/// backend's `on_parse`) still accepts those inside an aborted
-/// transaction block, so a named Parse of one is registrable there
-/// (#654 round 3).
-fn is_tx_end_sql(sql: &str) -> bool {
+/// Whether one SQL statement starts with `DEALLOCATE` or `DISCARD`
+/// (#654 round 4): seeing one — as a simple Query piece, a Parse,
+/// or an Execute of an already-prepared statement — conservatively
+/// forgets every confirmed name, in wire order. Any name/form
+/// counts, so no name-folding or quoting mismatch can leave a
+/// stale `confirmed` flag behind.
+fn is_dealloc_discard_sql(sql: &str) -> bool {
     let s = strip_leading_comments(sql);
     let first = s
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim_end_matches(';');
-    first.eq_ignore_ascii_case("COMMIT")
-        || first.eq_ignore_ascii_case("END")
-        || first.eq_ignore_ascii_case("ROLLBACK")
+    first.eq_ignore_ascii_case("DEALLOCATE") || first.eq_ignore_ascii_case("DISCARD")
 }
 
 /// Whether one SQL statement is an UNLISTEN (of any channel or `*`).
@@ -274,11 +283,11 @@ struct BatchPlan {
     /// user (refused at the gateway with 42501; the gateway owns
     /// client identity). Holds the offending target label.
     identity_violation: Option<String>,
-    /// Named Parses in this batch that duplicate a statement already
-    /// in the logical registry at their Parse point (#654): the
-    /// backend scrub must NOT close them away, so the backend
-    /// answers PostgreSQL's 42P05 and the original definition
-    /// survives (the registry keeps the original entry).
+    /// Named Parses in this batch that duplicate a CONFIRMED
+    /// (successfully executed) statement at their Parse point
+    /// (#654): the backend scrub must NOT close them away, so the
+    /// backend answers PostgreSQL's 42P05 and the original
+    /// definition survives (the registry keeps the original entry).
     dup_named_parses: HashSet<String>,
     /// Subset of `dup_named_parses` whose original definition
     /// predates this batch (not parsed earlier in the same batch):
@@ -286,22 +295,17 @@ struct BatchPlan {
     /// batch is forwarded, or a backend that never saw the first
     /// Parse would wrongly accept the duplicate.
     preexisting_dup_parses: HashSet<String>,
-    /// A duplicate named Parse involving a gateway-virtual
-    /// statement (either definition): the batch must reach a
-    /// backend (where the original was replayed physically) so
-    /// the duplicate answers 42P05 instead of a virtual
-    /// ParseComplete.
-    dup_virtual_parse: bool,
-    /// Every Parse occurrence in this batch, in order (#654 round
-    /// 2): `Some((name, hash))` when the occurrence inserted the
-    /// name into the logical registry at plan time, `None` for a
-    /// duplicate occurrence (which inserts nothing). A per-attempt
-    /// clone may upgrade a duplicate occurrence to `Some` when the
-    /// original is proved dead (replay rejected, or backend
-    /// Describe fails); upgraded occurrences that never reach a
-    /// ParseComplete are rolled back out of the registry on error
-    /// (see `attempt_on_node_inner`).
-    parse_occurrences: Vec<Option<(String, u64)>>,
+    /// (name, portal stmt_hash) pairs executed by this batch whose
+    /// statement was not yet confirmed at plan time (#654 round
+    /// 4): on a fully successful attempt each is confirmed iff the
+    /// registry hash still matches. Any error confirms nothing.
+    confirm: Vec<(String, u64)>,
+    /// DEALLOCATE/DISCARD executions in this batch, in wire order:
+    /// `(message index, target)` with `None` target = ALL/DISCARD.
+    /// The pre-forward scrub must not pre-close a name an earlier
+    /// DEALLOCATE in the same batch will remove (the backend
+    /// answers 26000 for a DEALLOCATE of a missing name).
+    dealloc_executes: Vec<(usize, Option<String>)>,
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1874,6 +1878,17 @@ impl Session {
         self.session_sets.push(trimmed.to_string());
     }
 
+    /// #654 round 4 (advice step 5): forget everything — clear
+    /// every `confirmed` flag and this batch's pending confirms.
+    /// Conservative by design: forgetting too much only costs
+    /// behaving as main (accept), never a wrong refusal.
+    fn clear_all_confirmed(&mut self, plan: &mut BatchPlan) {
+        for rec in self.statements.values_mut() {
+            rec.confirmed = false;
+        }
+        plan.confirm.clear();
+    }
+
     /// Apply a DEALLOCATE/DISCARD effect to the client-visible
     /// statement registry (plan time, mirroring Close handling).
     fn apply_stmt_invalidation(&mut self, eff: &StmtInvalidation) {
@@ -1902,7 +1917,7 @@ impl Session {
         // the first insert is what put the name in the registry.
         let mut parsed_in_batch: HashSet<String> = HashSet::new();
 
-        for msg in msgs {
+        for (msg_idx, msg) in msgs.iter().enumerate() {
             match msg.tag {
                 b'P' => {
                     plan.has_parse = true;
@@ -1913,58 +1928,35 @@ impl Session {
                         }
                         let hint = extract_hint(&query);
                         let virtual_kind = detect_virtual(&query);
-                        // #654: a named Parse duplicating a live logical
-                        // statement is rejected 42P05 by PostgreSQL and
-                        // the original definition survives. Record the
-                        // duplicate for the scrub gate, and keep the
-                        // ORIGINAL registry entry: no overwrite, no
-                        // session-set recording and no invalidation
-                        // effect from the rejected query. (A Close
-                        // earlier in this batch removes the name from
-                        // the registry first, so Close-then-Parse is
-                        // not a duplicate; the unnamed Parse replaces
-                        // freely, as in PostgreSQL.)
-                        let dup_named = !name.is_empty() && self.statements.contains_key(&name);
-                        // #654 round 3 (B3): a named Parse issued
-                        // while the session transaction is aborted
-                        // is rejected 25P02 by PostgreSQL (and the
-                        // backend), so it creates no statement and
-                        // must not enter the logical registry —
-                        // registering it poisoned the name after
-                        // ROLLBACK (the post-rollback probe then
-                        // replayed the never-landed definition,
-                        // described it Live, and answered 42P05
-                        // forever). Names already registered keep
-                        // their duplicate treatment above/below (the
-                        // forwarded batch answers 25P02 there, as
-                        // PostgreSQL does); tx-end commands stay
-                        // registrable, matching the backend gate.
-                        let suppress_insert = self.tx_status == b'E'
-                            && !name.is_empty()
-                            && !dup_named
-                            && !is_tx_end_sql(&query);
-                        if dup_named {
-                            plan.parse_occurrences.push(None);
+                        // #654 round 4: refuse (42P05) only a name
+                        // PROVEN live — one whose current definition
+                        // executed successfully (`confirmed`). Every
+                        // other named Parse behaves exactly as main:
+                        // overwrite the registry entry, scrub, forward.
+                        // A same-batch duplicate (Parse s … Parse s
+                        // with no intervening Close/DEALLOCATE) keeps
+                        // the first entry; the backend answers 42P05
+                        // on the forwarded second Parse, as on main.
+                        // (A Close earlier in this batch removes the
+                        // name from the registry first, so
+                        // Close-then-Parse is not a duplicate; the
+                        // unnamed Parse replaces freely.)
+                        let confirmed_dup = !name.is_empty()
+                            && self.statements.get(&name).is_some_and(|r| r.confirmed);
+                        let same_batch_dup = !name.is_empty()
+                            && !confirmed_dup
+                            && parsed_in_batch.contains(&name)
+                            && self.statements.contains_key(&name);
+                        if confirmed_dup {
                             plan.dup_named_parses.insert(name.clone());
                             if !parsed_in_batch.contains(&name) {
                                 plan.preexisting_dup_parses.insert(name.clone());
-                            }
-                            let orig_virtual = self
-                                .statements
-                                .get(&name)
-                                .and_then(|r| r.virtual_kind.clone())
-                                .is_some();
-                            if orig_virtual || virtual_kind.is_some() {
-                                plan.dup_virtual_parse = true;
                             }
                         }
                         if !name.is_empty() {
                             parsed_in_batch.insert(name.clone());
                         }
-                        if suppress_insert {
-                            plan.parse_occurrences.push(None);
-                        }
-                        if !dup_named && !suppress_insert {
+                        if !confirmed_dup && !same_batch_dup {
                             if virtual_kind.is_none()
                                 && (matches!(class, Class::Session)
                                     || (query.len() < 512
@@ -1974,7 +1966,6 @@ impl Session {
                             }
                             let invalidation = stmt_invalidation(&query);
                             let qhash = hash_str(&query);
-                            plan.parse_occurrences.push(Some((name.clone(), qhash)));
                             self.statements.insert(
                                 name.clone(),
                                 RecordedStmt {
@@ -1983,11 +1974,32 @@ impl Session {
                                     class,
                                     hint,
                                     virtual_kind,
-                                    sql: query,
+                                    sql: query.clone(),
+                                    confirmed: false,
                                 },
                             );
                             if let Some(eff) = invalidation {
                                 self.apply_stmt_invalidation(&eff);
+                            }
+                            // Advice step 5: a DEALLOCATE/DISCARD
+                            // Parse forgets every confirmed name (at
+                            // its plan point, in wire order).
+                            if is_dealloc_discard_sql(&query) {
+                                self.clear_all_confirmed(&mut plan);
+                                parsed_in_batch.clear();
+                                if !name.is_empty() {
+                                    parsed_in_batch.insert(name.clone());
+                                }
+                            }
+                        } else if is_dealloc_discard_sql(&query) && !confirmed_dup {
+                            // A rejected same-batch duplicate never
+                            // executes its DEALLOCATE; clearing is
+                            // still the safe direction (fewer
+                            // refusals), so do it anyway.
+                            self.clear_all_confirmed(&mut plan);
+                            parsed_in_batch.clear();
+                            if !name.is_empty() {
+                                parsed_in_batch.insert(name.clone());
                             }
                         }
                         plan.decision = combine(plan.decision, class);
@@ -1995,13 +2007,16 @@ impl Session {
                             plan.hint = hint;
                         }
                     } else {
-                        plan.parse_occurrences.push(None);
                         plan.decision = RouteDecision::LeaderBound;
                     }
                 }
                 b'B' => {
                     if let Some((portal, stmt)) = parse_bind(&msg.payload) {
+                        let mut stmt_hash = 0u64;
+                        let mut stmt_sql = String::new();
                         if let Some(rec) = self.statements.get(&stmt) {
+                            stmt_hash = rec.hash;
+                            stmt_sql = rec.sql.clone();
                             if matches!(rec.class, Class::Write | Class::Begin { read_only: false })
                             {
                                 saw_write = true;
@@ -2023,6 +2038,8 @@ impl Session {
                             portal,
                             PortalInfo {
                                 statement: stmt,
+                                stmt_hash,
+                                sql: stmt_sql,
                                 node: None,
                                 suspended: false,
                             },
@@ -2074,6 +2091,44 @@ impl Session {
                                 plan.portal_pin = p.node;
                             }
                         }
+                        // #654 round 4: an Execute of a
+                        // DEALLOCATE/DISCARD prepared earlier forgets
+                        // every confirmed name (advice step 5, in
+                        // wire order); any other Execute of a named,
+                        // non-virtual, not-yet-confirmed statement
+                        // earns a pending confirm (advice step 2),
+                        // applied only on a fully successful attempt.
+                        {
+                            let (portal_hash, portal_sql) = self
+                                .portals
+                                .get(&portal)
+                                .map(|p| (p.stmt_hash, p.sql.clone()))
+                                .unwrap_or((0, String::new()));
+                            let executed_sql = if portal_sql.is_empty() {
+                                self.statements
+                                    .get(&stmt_name)
+                                    .map(|r| r.sql.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                portal_sql
+                            };
+                            if is_dealloc_discard_sql(&executed_sql) {
+                                self.clear_all_confirmed(&mut plan);
+                                parsed_in_batch.clear();
+                                let target = match stmt_invalidation(&executed_sql) {
+                                    Some(StmtInvalidation::Name(n)) => Some(n.to_ascii_lowercase()),
+                                    _ => None,
+                                };
+                                plan.dealloc_executes.push((msg_idx, target));
+                            } else if !stmt_name.is_empty()
+                                && self
+                                    .statements
+                                    .get(&stmt_name)
+                                    .is_some_and(|r| !r.confirmed && r.virtual_kind.is_none())
+                            {
+                                plan.confirm.push((stmt_name.clone(), portal_hash));
+                            }
+                        }
                         match self.statements.get(&stmt_name) {
                             Some(rec) => {
                                 if plan.identity_violation.is_none() {
@@ -2105,6 +2160,7 @@ impl Session {
                         match kind {
                             b'S' => {
                                 self.statements.remove(&name);
+                                parsed_in_batch.remove(&name);
                             }
                             b'P' => {
                                 self.portals.remove(&name);
@@ -2148,6 +2204,15 @@ impl Session {
                         }
                         if let Some(eff) = stmt_invalidation(piece) {
                             self.apply_stmt_invalidation(&eff);
+                        }
+                        if is_dealloc_discard_sql(piece) {
+                            self.clear_all_confirmed(&mut plan);
+                            parsed_in_batch.clear();
+                            let target = match stmt_invalidation(piece) {
+                                Some(StmtInvalidation::Name(n)) => Some(n.to_ascii_lowercase()),
+                                _ => None,
+                            };
+                            plan.dealloc_executes.push((msg_idx, target));
                         }
                         plan.decision = combine(plan.decision, c);
                     }
@@ -2475,71 +2540,6 @@ enum AttemptOutcome {
 }
 
 impl Session {
-    /// #654 round 2: forget a duplicate's original definition
-    /// (proved not live: its replay was rejected, or backend
-    /// Describe prepares it with an error) and register this
-    /// batch's definition under the name instead, mirroring
-    /// `plan_batch`'s insert for a fresh Parse. The name is added
-    /// to `dead` so the scrub closes the physical remnant and the
-    /// occurrence is upgraded for rollback bookkeeping.
-    fn reclassify_dead_dup(
-        &mut self,
-        name: &str,
-        msgs: &[FrontendMsg],
-        plan: &mut BatchPlan,
-        dead: &mut HashSet<String>,
-    ) {
-        dead.insert(name.to_string());
-        let mut occ_idx: Option<usize> = None;
-        let mut found: Option<FrontendMsg> = None;
-        let mut idx = 0usize;
-        for m in msgs {
-            if m.tag == b'P' {
-                if let Some((n, _)) = parse_parse(&m.payload) {
-                    if n == name && occ_idx.is_none() {
-                        occ_idx = Some(idx);
-                        found = Some(m.clone());
-                    }
-                }
-                idx += 1;
-            }
-        }
-        let (Some(fd), Some(oi)) = (found, occ_idx) else {
-            return;
-        };
-        self.statements.remove(name);
-        if let Some((pname, query)) = parse_parse(&fd.payload) {
-            let class = classify_one(&query);
-            let hint = extract_hint(&query);
-            let virtual_kind = detect_virtual(&query);
-            if virtual_kind.is_none()
-                && (matches!(class, Class::Session)
-                    || (query.len() < 512 && query.to_ascii_lowercase().contains("set_config")))
-            {
-                self.record_session_set(&query);
-            }
-            let invalidation = stmt_invalidation(&query);
-            let qhash = hash_str(&query);
-            self.statements.insert(
-                pname.clone(),
-                RecordedStmt {
-                    frame: fd.raw.clone(),
-                    hash: qhash,
-                    class,
-                    hint,
-                    virtual_kind,
-                    sql: query,
-                },
-            );
-            if let Some(eff) = invalidation {
-                self.apply_stmt_invalidation(&eff);
-            }
-            if oi < plan.parse_occurrences.len() {
-                plan.parse_occurrences[oi] = Some((pname, qhash));
-            }
-        }
-    }
-
     /// Ensure every statement this batch references without parsing
     /// it (Bind targets and Describe-statement targets) exists on
     /// `conn` with the recorded definition. Stale definitions force
@@ -2617,21 +2617,7 @@ impl Session {
                     .await
                     .map_err(|e| match e {
                         ReplayError::Rejected { code, message } => {
-                            // #654 round 2: a rejected replay of a
-                            // duplicate's original definition proves
-                            // the original never landed (syntax
-                            // error or aborted transaction) — signal
-                            // DeadDup so the attempt resyncs the
-                            // connection and reclassifies the name
-                            // instead of failing the batch.
-                            if plan.preexisting_dup_parses.contains(&stmt) {
-                                StatementStateError::DeadDup {
-                                    name: stmt.clone(),
-                                    code,
-                                }
-                            } else {
-                                StatementStateError::Rejected { code, message }
-                            }
+                            StatementStateError::Rejected { code, message }
                         }
                         ReplayError::Transport => StatementStateError::Transport,
                     })?;
@@ -2703,13 +2689,6 @@ impl Session {
         R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        // Per-attempt plan clone (#654 round 2): the liveness probe
-        // below may reclassify a duplicate occurrence on this
-        // attempt (original proved dead); a retry of the same client
-        // batch on another node must re-probe from the original
-        // plan, not inherit this attempt's reclassification.
-        let mut plan_owned = plan.clone();
-        let plan = &mut plan_owned;
         let spec = match self.cluster.node_spec(node) {
             Some(s) => s,
             None => {
@@ -2729,131 +2708,70 @@ impl Session {
                 };
             }
         };
-        let mut dead_dup_names: HashSet<String> = HashSet::new();
-        'ensure_stage: loop {
-            match self
-                .ensure_batch_statements(node, &mut conn, msgs, plan)
-                .await
-            {
-                Ok(()) => break 'ensure_stage,
-                Err(StatementStateError::DeadDup { name, code }) => {
-                    // The replayed original of a duplicate was
-                    // rejected (never landed): resync the same
-                    // backend session, forget the original,
-                    // register this batch's definition, and retry
-                    // the ensure stage without that name.
-                    if conn.sync_drain().await.is_err() {
+        match self
+            .ensure_batch_statements(node, &mut conn, msgs, plan)
+            .await
+        {
+            Ok(()) => {}
+            Err(StatementStateError::Stale) => {
+                // This backend holds a different definition
+                // under a reused name: reconnect with a clean
+                // statement store and replay again.
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+                match self.get_backend(node).await {
+                    Ok(mut fresh) => {
+                        match self
+                            .ensure_batch_statements(node, &mut fresh, msgs, plan)
+                            .await
+                        {
+                            Ok(()) => {
+                                conn = fresh;
+                            }
+                            Err(StatementStateError::Rejected { code, message }) => {
+                                self.discard_backend(node, fresh).await;
+                                return AttemptOutcome::ReplayFailed { code, message };
+                            }
+                            Err(_) => {
+                                self.cluster.mark_unhealthy(node).await;
+                                self.discard_backend(node, fresh).await;
+                                self.backend_stmt_hashes.remove(&node);
+                                return AttemptOutcome::TransportFailed {
+                                    forwarded: false,
+                                    sent: false,
+                                };
+                            }
+                        }
+                    }
+                    Err(_) => {
                         self.cluster.mark_unhealthy(node).await;
-                        self.discard_backend(node, conn).await;
-                        self.backend_stmt_hashes.remove(&node);
                         return AttemptOutcome::TransportFailed {
                             forwarded: false,
                             sent: false,
                         };
                     }
-                    if code == "25P02" {
-                        // #654 round 3: the replay was rejected by
-                        // the aborted-transaction state, not because
-                        // the original is dead — it may be genuinely
-                        // live (PostgreSQL answers the forwarded
-                        // batch 25P02 and keeps it). Never
-                        // reclassify on 25P02: drop only this
-                        // attempt's ensure obligation for the name
-                        // and retry the ensure stage; the probe
-                        // below likewise keeps 25P02 duplicates.
-                        plan.preexisting_dup_parses.remove(&name);
-                        continue 'ensure_stage;
-                    }
-                    self.reclassify_dead_dup(&name, msgs, plan, &mut dead_dup_names);
-                    plan.preexisting_dup_parses.remove(&name);
-                    continue 'ensure_stage;
-                }
-                Err(StatementStateError::Stale) => {
-                    // This backend holds a different definition
-                    // under a reused name: reconnect with a clean
-                    // statement store and replay again.
-                    self.discard_backend(node, conn).await;
-                    self.backend_stmt_hashes.remove(&node);
-                    match self.get_backend(node).await {
-                        Ok(fresh) => {
-                            conn = fresh;
-                            continue 'ensure_stage;
-                        }
-                        Err(_) => {
-                            self.cluster.mark_unhealthy(node).await;
-                            return AttemptOutcome::TransportFailed {
-                                forwarded: false,
-                                sent: false,
-                            };
-                        }
-                    }
-                }
-                Err(StatementStateError::Transport) => {
-                    self.cluster.mark_unhealthy(node).await;
-                    self.discard_backend(node, conn).await;
-                    self.backend_stmt_hashes.remove(&node);
-                    return AttemptOutcome::TransportFailed {
-                        forwarded: false,
-                        sent: false,
-                    };
-                }
-                Err(StatementStateError::Rejected { code, message }) => {
-                    // The replayed Parse itself was rejected with a
-                    // SQL error. The backend is alive but left in
-                    // extended-protocol error-skip state; discard
-                    // the connection (which also forgets its
-                    // statement hashes) without marking the node
-                    // unhealthy, and let the caller retry the
-                    // never-sent batch on the leader.
-                    self.discard_backend(node, conn).await;
-                    return AttemptOutcome::ReplayFailed { code, message };
                 }
             }
-        }
-        // #654 round 2 (blocker B1): a registry entry is only a
-        // duplicate for 42P05 purposes when the original statement
-        // is really live. Backends store a Parse lazily (syntax
-        // only), so a name whose definition never validated
-        // (`SELECT badcol`, a failed Bind/Execute, ...) sits in the
-        // registry and on the backend without being a live
-        // PostgreSQL prepared statement: PostgreSQL rejected that
-        // first Parse (`42703`/`42P01` at Parse time) and accepts a
-        // corrected re-Parse of the same name with no Close. Probe
-        // each pre-existing duplicate with an internal Describe on
-        // this backend (which prepares the stored definition): on
-        // an error other than 25P02 (aborted transaction, where the
-        // forwarded batch itself answers 25P02 and the original
-        // may be genuinely live) the original is dead — forget it,
-        // register the new definition, and scrub the name below so
-        // the forwarded Parse recreates it. A runtime execution
-        // failure of a valid definition probes Live (Describe
-        // prepares fine) and keeps the 42P05 treatment, as in
-        // PostgreSQL.
-        let mut probe_failed = false;
-        let preexisting_dups: Vec<String> = plan.preexisting_dup_parses.iter().cloned().collect();
-        for name in &preexisting_dups {
-            match conn.probe_statement_live(name).await {
-                Ok(StatementProbe::Live) => {}
-                Ok(StatementProbe::Dead(code)) => {
-                    if code == "25P02" {
-                        continue;
-                    }
-                    self.reclassify_dead_dup(name, msgs, plan, &mut dead_dup_names);
-                }
-                Err(_) => {
-                    probe_failed = true;
-                    break;
-                }
+            Err(StatementStateError::Transport) => {
+                self.cluster.mark_unhealthy(node).await;
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+                return AttemptOutcome::TransportFailed {
+                    forwarded: false,
+                    sent: false,
+                };
             }
-        }
-        if probe_failed {
-            self.cluster.mark_unhealthy(node).await;
-            self.discard_backend(node, conn).await;
-            self.backend_stmt_hashes.remove(&node);
-            return AttemptOutcome::TransportFailed {
-                forwarded: false,
-                sent: false,
-            };
+            Err(StatementStateError::Rejected { code, message }) => {
+                // The replayed Parse itself was rejected with a
+                // SQL error. The backend is alive but left in
+                // extended-protocol error-skip state; discard
+                // the connection (which also forgets its
+                // statement hashes) without marking the node
+                // unhealthy, and let the caller retry the
+                // never-sent batch on the leader.
+                self.discard_backend(node, conn).await;
+                return AttemptOutcome::ReplayFailed { code, message };
+            }
         }
         // #634 follow-up: scrub same-named statements before a
         // forwarded named Parse reaches this backend. Backends
@@ -2865,21 +2783,40 @@ impl Session {
         // statement instead of failing it. Unnamed Parses replace
         // freely and are never scrubbed.
         //
-        // #654 exception: a client-originated duplicate named Parse
-        // (already in the logical registry at plan time) is NOT
-        // scrubbed: the logical session, not the physical backend,
-        // decides, and PostgreSQL rejects the duplicate with
-        // 42P05 leaving the original definition in place. The
+        // #654 exception: a duplicate of a CONFIRMED name is NOT
+        // scrubbed: the logical session decides, and PostgreSQL
+        // rejects the duplicate with 42P05 leaving the original
+        // definition in place. The
         // internal replay scrub in `BackendConn::ensure_statement`
         // is unchanged, so Bind-replay/DEALLOCATE healing on
         // another backend still overwrites freely.
         let mut scrub_failed = false;
-        for m in msgs.iter() {
+        // Names an earlier DEALLOCATE/DISCARD in this same batch
+        // will remove: pre-closing them would make that DEALLOCATE
+        // answer 26000 (missing name) and abort the pipeline.
+        let mut dealloc_all = false;
+        let mut dealloc_names: HashSet<String> = HashSet::new();
+        let mut dealloc_idx = 0usize;
+        for (idx, m) in msgs.iter().enumerate() {
+            while dealloc_idx < plan.dealloc_executes.len()
+                && plan.dealloc_executes[dealloc_idx].0 < idx
+            {
+                match &plan.dealloc_executes[dealloc_idx].1 {
+                    Some(n) => {
+                        dealloc_names.insert(n.clone());
+                    }
+                    None => {
+                        dealloc_all = true;
+                    }
+                }
+                dealloc_idx += 1;
+            }
             if m.tag == b'P' {
                 if let Some((name, _)) = parse_parse(&m.payload) {
                     if !name.is_empty()
-                        && (!plan.dup_named_parses.contains(&name)
-                            || dead_dup_names.contains(&name))
+                        && !plan.dup_named_parses.contains(&name)
+                        && !dealloc_all
+                        && !dealloc_names.contains(&name.to_ascii_lowercase())
                         && conn.close_statement(&name).await.is_err()
                     {
                         scrub_failed = true;
@@ -2946,17 +2883,6 @@ impl Session {
             .to_ascii_lowercase()
             .contains("subscribe");
         let mut forwarded = false;
-        // ParseCompletes relayed for this batch (#654 round 2):
-        // occurrences at/after this count never landed on the
-        // backend and are rolled back below on error.
-        let mut parse_completes_seen = 0usize;
-        // Position (among the batch's P/B/D/E/C messages) of the
-        // message whose processing produced the first ErrorResponse,
-        // counted in terminal responses seen before it (#654 round
-        // 3): Parses after it were skipped in backend error-skip
-        // state and never landed, so their plan-time registrations
-        // are rolled back below.
-        let mut first_error_pos: Option<usize> = None;
         let mut saw_not_leader = false;
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
@@ -3033,9 +2959,6 @@ impl Session {
                                 continue;
                             }
                             b'E' => {
-                                if first_error_pos.is_none() {
-                                    first_error_pos = Some(terminals);
-                                }
                                 self.attempt_saw_error = true;
                                 // Phase 7f Bug #23: a 25006 (read-only
                                 // replica / not leader) means this
@@ -3049,9 +2972,6 @@ impl Session {
                                 {
                                     saw_not_leader = true;
                                 }
-                            }
-                            b'1' => {
-                                parse_completes_seen += 1;
                             }
                             b'Z' => {
                                 if !payload.is_empty() {
@@ -3179,71 +3099,7 @@ impl Session {
                 // later Bind-only batch skipped the replay and hit
                 // E26000.) On any error nothing is committed; a
                 // later Bind replays the recorded definition.
-                if self.attempt_saw_error {
-                    // #654 round 2: roll back only names this
-                    // attempt reclassified as dead duplicates
-                    // (probe/DeadDup above) whose upgraded Parse
-                    // never got a ParseComplete (e.g. rejected
-                    // 25P02 inside an aborted transaction): the
-                    // new definition is not live either, so the
-                    // name must be free again. Names inserted at
-                    // plan time stay registered even when their
-                    // Parse failed, so a later Bind still replays
-                    // the recorded definition and surfaces the
-                    // real parse error (existing behaviour).
-                    for occ in plan
-                        .parse_occurrences
-                        .iter()
-                        .skip(parse_completes_seen)
-                        .flatten()
-                    {
-                        let (name, hash) = occ;
-                        if dead_dup_names.contains(name)
-                            && self.statements.get(name).is_some_and(|r| r.hash == *hash)
-                        {
-                            self.statements.remove(name);
-                        }
-                    }
-                    // #654 round 3: also roll back plan-time
-                    // registrations for Parses positioned AFTER the
-                    // batch's first error: the backend discarded
-                    // them in error-skip state, so they never landed
-                    // (and were never confirmed live) — keeping them
-                    // poisoned the name exactly as in B3. The Parse
-                    // AT the error position was attempted, so it
-                    // stays registered (Bind still replays it and
-                    // surfaces the real error, per the round-2
-                    // rule above); doubtful cases keep main's
-                    // behaviour.
-                    if let Some(err_pos) = first_error_pos {
-                        let mut pbdec_pos = 0usize;
-                        let mut parse_positions: Vec<Option<usize>> =
-                            Vec::with_capacity(plan.parse_occurrences.len());
-                        for m in msgs {
-                            match m.tag {
-                                b'P' => {
-                                    parse_positions.push(Some(pbdec_pos));
-                                    pbdec_pos += 1;
-                                }
-                                b'B' | b'D' | b'E' | b'C' => {
-                                    pbdec_pos += 1;
-                                }
-                                _ => {}
-                            }
-                        }
-                        for (occ, pos) in plan.parse_occurrences.iter().zip(parse_positions.iter())
-                        {
-                            let (Some((name, hash)), Some(pos)) = (occ, pos) else {
-                                continue;
-                            };
-                            if *pos > err_pos
-                                && self.statements.get(name).is_some_and(|r| r.hash == *hash)
-                            {
-                                self.statements.remove(name);
-                            }
-                        }
-                    }
-                } else {
+                if !self.attempt_saw_error {
                     for m in msgs {
                         if m.tag == b'P' {
                             if let Some((name, query)) = parse_parse(&m.payload) {
@@ -3251,6 +3107,17 @@ impl Session {
                                     .entry(node)
                                     .or_default()
                                     .insert(name, hash_str(&query));
+                            }
+                        }
+                    }
+                    // #654 round 4 (advice step 3): confirm the
+                    // statements this batch executed, iff the
+                    // registry still holds the definition the
+                    // portal ran. Any error above confirms nothing.
+                    for (name, hash) in &plan.confirm {
+                        if let Some(rec) = self.statements.get_mut(name) {
+                            if rec.hash == *hash {
+                                rec.confirmed = true;
                             }
                         }
                     }
@@ -3483,9 +3350,7 @@ impl Session {
         }
 
         // --- gateway-virtual batches ---
-        // (#654: a duplicate named Parse involving a virtual
-        // statement goes to a backend below so it answers 42P05.)
-        if plan.virtual_batch && !plan.dup_virtual_parse {
+        if plan.virtual_batch {
             let is_simple = msgs.iter().any(|m| m.tag == b'Q');
             if is_simple {
                 if let Some(m) = msgs.iter().find(|m| m.tag == b'Q') {
@@ -3882,15 +3747,6 @@ enum StatementStateError {
     Rejected {
         code: String,
         message: String,
-    },
-    /// #654 round 2: the replayed original definition of a
-    /// pre-existing duplicate was rejected by the backend — the
-    /// original never landed, so it is not a live statement for
-    /// 42P05 purposes. The connection is in error-skip state and
-    /// must be resynced (Sync) before reuse on this attempt.
-    DeadDup {
-        name: String,
-        code: String,
     },
 }
 

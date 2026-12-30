@@ -527,29 +527,6 @@ impl ExtendedQueryHandler for Backend {
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
-        // PostgreSQL rejects Parse inside an aborted transaction
-        // block with 25P02 (same gate `on_describe` already applies);
-        // without it a Parse in an aborted block was lazily accepted
-        // and stored, poisoning the name for the gateway's duplicate
-        // check (#654 round 2, case F). Transaction-end commands
-        // stay parseable in the aborted state, as in PostgreSQL
-        // (clients end the block with an extended COMMIT/ROLLBACK).
-        if client.transaction_status() == TransactionStatus::Error
-            && !matches!(
-                classify(&message.query),
-                SessionCmd::Commit | SessionCmd::Rollback | SessionCmd::RollbackToSavepoint(_)
-            )
-        {
-            flush_deferred(&self.inner, client).await?;
-            lock_session(&session).skip_until_sync = true;
-            mark_extended_error(client, &self.inner);
-            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                SEVERITY_ERROR.to_owned(),
-                "25P02".to_owned(),
-                "current transaction is aborted, commands ignored until end of transaction block"
-                    .to_string(),
-            ))));
-        }
         // #634 (PostgreSQL 42P05): a named Parse may not redefine
         // a live prepared statement — the original survives and
         // the pipeline aborts until Sync. The unnamed Parse
