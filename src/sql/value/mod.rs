@@ -106,6 +106,7 @@ pub(crate) use self::temporal::parse_timestamp_ns_applying_offset;
 use self::temporal::parse_timestamptz_fast;
 pub(crate) use self::temporal::parse_timestamptz_ns;
 pub(crate) use self::temporal::split_ns_pub;
+#[cfg(test)]
 pub(crate) use self::temporal::text_has_zone_offset;
 pub(crate) use self::temporal::write_timestamp_ns_precision;
 pub use self::types::SqlType;

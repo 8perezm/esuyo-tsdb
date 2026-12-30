@@ -283,8 +283,14 @@ impl<'a> ExprPlanner<'a> {
                 time_zone,
                 ..
             } => {
-                let inner = self.plan(timestamp, allow_agg)?;
+                let mut inner = self.plan(timestamp, allow_agg)?;
                 let zone_expr = self.plan(time_zone, allow_agg)?;
+                // Resolve once here like `timezone()` (#650–#652):
+                // DATE/untyped inputs cast/coerce to timestamptz so
+                // the evaluator only sees resolved types.
+                if matches!(inner.ty(), SqlType::Date | SqlType::Text) {
+                    inner = wrap_temporal_arg(inner, SqlType::TimestampTz)?;
+                }
                 if !is_textish(zone_expr.ty()) {
                     return type_error(format!(
                         "AT TIME ZONE requires a text zone argument, got {}",

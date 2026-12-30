@@ -645,32 +645,17 @@ pub fn apply_function_scalar(
                     }
                     _ => tz::current_zone(),
                 };
-                // Instant per argument type (#638 class): untyped
-                // text parses as timestamptz; a DATE converts at
-                // session midnight; a plain timestamp in the
-                // 3-argument form reads in the named zone; a typed
-                // timestamptz already is the instant.
-                let raw = scalar_to_timestamp(ts)?.unwrap_or(0);
-                let ns = match ts {
-                    ScalarRef::Text(t) => parse_timestamptz_ns(t, tz::current_zone())?,
-                    _ => match arg_tys.get(1).copied() {
-                        Some(SqlType::Date) => tz::current_zone().wall_to_utc(raw),
-                        Some(SqlType::Timestamp) => zone.wall_to_utc(raw),
-                        _ => raw,
-                    },
-                };
+                // The planner already cast the input to timestamptz
+                // in the SESSION zone (#651: the named zone is only
+                // for truncating); `ts` is the instant itself.
+                debug_assert!(matches!(
+                    arg_tys.get(1).copied(),
+                    Some(SqlType::TimestampTz) | Some(SqlType::Null) | None
+                ));
+                let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
                 Ok(Value::TimestampTz(tz::date_trunc_in_zone(
                     &unit_text, ns, &zone,
                 )?))
-            } else if args.len() > 2 && !args[2].is_null() {
-                // Unreachable for typed arguments since the planner
-                // resolution above (kept for safety): an unrecognized
-                // zone is an error (22023), as in PostgreSQL, not
-                // silently ignored.
-                let name = scalar_to_text_string(args[2], dict).unwrap_or_default();
-                tz::parse_zone_explicit(&name)?;
-                let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
-                Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
             } else {
                 let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
                 Ok(Value::Timestamp(date_trunc_ns(&unit_text, ns)?))
@@ -692,38 +677,21 @@ pub fn apply_function_scalar(
                 };
                 return Ok(Value::Interval(tz::justify_interval(diff)));
             }
-            let a_ty = arg_tys.first().copied().unwrap_or(SqlType::Null);
-            let b_ty = arg_tys.get(1).copied().unwrap_or(SqlType::Null);
-            // PostgreSQL overload resolution (#628, #638): the
-            // timestamptz overload wins unless a typed plain
-            // `timestamp` argument is present (DATE/untyped/typed
-            // timestamptz pairs resolve to timestamptz).
-            let tstz_mode = a_ty == SqlType::TimestampTz
-                || b_ty == SqlType::TimestampTz
-                || (a_ty != SqlType::Timestamp && b_ty != SqlType::Timestamp);
+            // The planner resolved the overload and wrapped both
+            // arguments to one type (#650–#652): timestamptz mode
+            // arguments are instants (session-wall reading below);
+            // plain timestamp mode arguments already are wall
+            // readings. No per-type conversion here any more.
+            let tstz_mode = arg_tys.contains(&SqlType::TimestampTz);
+            debug_assert!(arg_tys.is_empty() || arg_tys[0] == arg_tys[1.min(arg_tys.len() - 1)]);
             let zone = tz::current_zone();
-            // Session-zone wall reading per argument type: typed
-            // timestamptz and (in tstz mode) untyped text are
-            // instants converted to the session wall; typed
-            // timestamp/date values already ARE wall readings.
-            let wall_arg = |s: ScalarRef<'_>, ty: SqlType| -> Result<i64> {
-                match s {
-                    ScalarRef::Text(t) if tstz_mode => {
-                        Ok(zone.utc_to_wall(parse_timestamptz_ns(t, zone.clone())?))
-                    }
-                    _ => {
-                        let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                        Ok(if tstz_mode && ty == SqlType::TimestampTz {
-                            zone.utc_to_wall(ns)
-                        } else {
-                            ns
-                        })
-                    }
-                }
+            let wall_arg = |s: ScalarRef<'_>| -> Result<i64> {
+                let ns = scalar_to_timestamp(s)?.unwrap_or(0);
+                Ok(if tstz_mode { zone.utc_to_wall(ns) } else { ns })
             };
             Ok(Value::Interval(tz::age_interval(
-                wall_arg(a, a_ty)?,
-                wall_arg(b, b_ty)?,
+                wall_arg(a)?,
+                wall_arg(b)?,
             )))
         }
         "timezone" | "__at_time_zone" => {
@@ -736,25 +704,20 @@ pub fn apply_function_scalar(
             // runs per row; `parse_zone` itself caches by name.
             let zone_name = scalar_text_cow(zone_arg, dict).unwrap_or_default();
             let zone = tz::parse_zone_explicit(&zone_name)?;
-            // A Text input reaching the plain-timestamp result was
-            // resolved as timestamptz by the planner (untyped
-            // literal): its offset converts to the instant (#627).
-            // A DATE input likewise resolved as timestamptz: its
-            // midnight wall reading converts from the session zone
-            // (#638 class).
-            let ns = match ts {
-                ScalarRef::Text(t) if ty == SqlType::Timestamp => {
-                    parse_timestamptz_ns(t, tz::current_zone())?
-                }
-                _ => {
-                    let raw = scalar_to_timestamp(ts)?.unwrap_or(0);
-                    if ty == SqlType::Timestamp && matches!(arg_tys.get(1), Some(SqlType::Date)) {
-                        tz::current_zone().wall_to_utc(raw)
-                    } else {
-                        raw
-                    }
-                }
-            };
+            // The planner resolved the input type (#650–#652):
+            // plain-timestamp inputs stay wall readings (result
+            // timestamptz); timestamptz inputs — including DATE and
+            // untyped inputs wrapped to timestamptz — are instants
+            // (result plain timestamp). No per-type conversion here.
+            debug_assert!(matches!(
+                arg_tys.get(1).copied(),
+                Some(SqlType::Timestamp)
+                    | Some(SqlType::TimestampTz)
+                    | Some(SqlType::Time)
+                    | Some(SqlType::Null)
+                    | None
+            ));
+            let ns = scalar_to_timestamp(ts)?.unwrap_or(0);
             Ok(match ty {
                 // plain timestamp -> timestamptz: read wall in zone.
                 SqlType::TimestampTz => Value::TimestampTz(zone.wall_to_utc(ns)),

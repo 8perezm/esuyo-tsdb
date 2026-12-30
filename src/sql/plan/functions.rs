@@ -2295,16 +2295,10 @@ impl<'a> ExprPlanner<'a> {
                 if !is_timestampish(arg_tys[1]) || !is_timestampish(arg_tys[2]) {
                     return type_error("date_bin source and origin must be timestamps");
                 }
-                // PostgreSQL overload resolution for untyped literals:
-                // timestamptz is preferred, unless a typed plain
-                // `timestamp` argument selects that overload (#629).
-                if arg_tys[1] == SqlType::TimestampTz || arg_tys[2] == SqlType::TimestampTz {
-                    SqlType::TimestampTz
-                } else if arg_tys[1] == SqlType::Timestamp || arg_tys[2] == SqlType::Timestamp {
-                    SqlType::Timestamp
-                } else {
-                    SqlType::TimestampTz
-                }
+                // PostgreSQL overload resolution, shared rule
+                // (`resolve_temporal_ty`, #650): timestamptz partner
+                // wins; else a typed plain timestamp; else timestamptz.
+                resolve_temporal_ty(&arg_tys[1..])
             }
             "xbar" | "bar" => {
                 arity((2, 2))?;
@@ -2487,6 +2481,51 @@ impl<'a> ExprPlanner<'a> {
                     ex
                 });
             }
+        }
+        // Temporal overload resolution (#650–#652), decided ONCE here:
+        // wrap the temporal arguments to the resolved type (untyped
+        // literals coerced, other types Cast with PostgreSQL's
+        // session-zone implicit-cast rules) so evaluators never
+        // re-derive the overload or convert per argument type.
+        match name {
+            "age" if args.len() == 2 && arg_tys[0] != SqlType::Interval => {
+                let target = resolve_temporal_ty(&arg_tys);
+                for slot in args.iter_mut() {
+                    let e = std::mem::replace(slot, Expr::Literal(Value::Null));
+                    *slot = wrap_temporal_arg(e, target)?;
+                }
+            }
+            "date_bin" if args.len() == 3 => {
+                let target = resolve_temporal_ty(&arg_tys[1..]);
+                for slot in args[1..].iter_mut() {
+                    let e = std::mem::replace(slot, Expr::Literal(Value::Null));
+                    *slot = wrap_temporal_arg(e, target)?;
+                }
+            }
+            "date_trunc" if arg_tys.len() >= 2 && arg_tys[1] != SqlType::Interval => {
+                // 3-arg form exists only as (text, timestamptz, text)
+                // in PostgreSQL: always cast the input to timestamptz
+                // in the SESSION zone; the named zone is only for
+                // truncating (#651). 2-arg DATE likewise resolves to
+                // timestamptz; typed timestamp/timestamptz keep theirs.
+                let target = if args.len() == 3 || arg_tys[1] == SqlType::Date {
+                    SqlType::TimestampTz
+                } else {
+                    arg_tys[1]
+                };
+                let e = std::mem::replace(&mut args[1], Expr::Literal(Value::Null));
+                args[1] = wrap_temporal_arg(e, target)?;
+            }
+            "timezone"
+                if args.len() == 2 && matches!(arg_tys[1], SqlType::Date | SqlType::Text) =>
+            {
+                // DATE/untyped resolve as timestamptz (preferred cast);
+                // a typed plain timestamp keeps the plain overload
+                // (its wall reads in the named zone at eval).
+                let e = std::mem::replace(&mut args[1], Expr::Literal(Value::Null));
+                args[1] = wrap_temporal_arg(e, SqlType::TimestampTz)?;
+            }
+            _ => {}
         }
         Ok(Expr::Function {
             name: name.to_string(),

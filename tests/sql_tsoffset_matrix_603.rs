@@ -281,3 +281,226 @@ fn matrix_non_utc_sessions() {
     run_matrix("Asia/Kolkata", true);
     run_matrix("America/New_York", false);
 }
+
+/// Round 4 (#650–#652, review3 NO-GO): the overload is resolved once
+/// in the planner (typed timestamptz partner wins — PG 18.7
+/// `pg_cast` has `timestamp -> timestamptz` implicit and the reverse
+/// assignment-only; an OID 0 parameter stays `unknown`/text and
+/// resolves from its partner). Cells cover UTC + Pacific/Chatham
+/// sessions, DST gap/overlap edges, plain-timestamp inputs, OID 0
+/// parameters in both positions and column paths. Every expectation
+/// oracle-verified on PostgreSQL 18.7 (2026-12-30).
+#[test]
+fn matrix_round4_zones_dst_oid0_and_columns() {
+    use esuyo_tsdb::Value;
+    // 2024-01-15 12:00:00 UTC wall reading; 06:30:00 UTC instant.
+    const WALL_NOON_NS: i64 = 1_705_320_000_000_000_000;
+    const INSTANT_0630_NS: i64 = 1_705_300_200_000_000_000;
+
+    let e = Engine::in_memory();
+    let param_one = |sql: &str, params: &[Value], hints: &[Option<u32>]| -> String {
+        match e.execute_params_typed(sql, params, hints) {
+            Ok(QueryResult::Rows(rs)) => rs.to_text_rows()[0][0]
+                .clone()
+                .unwrap_or_else(|| panic!("NULL result for {sql}")),
+            other => panic!("param statement failed: {sql}: {other:?}"),
+        }
+    };
+
+    // --- America/New_York DST edges (#652) ---
+    ok(&e, "SET TIME ZONE 'America/New_York'");
+    // Gap: plain 02:30 casts session wall -> instant -> wall (03:30 EDT).
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(TIMESTAMP '2024-03-10 02:30:00', TIMESTAMPTZ '2024-03-10 00:00:00+00')"
+        ),
+        "08:30:00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(TIMESTAMPTZ '2024-03-10 09:30:00+00', TIMESTAMP '2024-03-10 02:30:00')"
+        ),
+        "02:00:00"
+    );
+    // Overlap: ambiguous 01:30 picks the standard-time reading.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(TIMESTAMP '2024-11-03 01:30:00', TIMESTAMPTZ '2024-11-03 00:00:00+00')"
+        ),
+        "05:30:00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_bin('1 hour', TIMESTAMP '2024-03-10 02:30:00', TIMESTAMPTZ '2024-03-10 00:00:00+00')"
+        ),
+        "2024-03-10 03:00:00-04"
+    );
+    // Mixed typed pair resolves timestamptz (NOT plain timestamp):
+    // the plain side casts up implicitly in PostgreSQL.
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_bin('1 hour', TIMESTAMP '2024-01-15 12:00:00', TIMESTAMPTZ '2024-01-15 00:00:00-05')"
+        ),
+        "2024-01-15 12:00:00-05"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_bin('1 hour', TIMESTAMPTZ '2024-01-15 12:00:00-05', TIMESTAMP '2024-01-15 00:00:00')"
+        ),
+        "2024-01-15 12:00:00-05"
+    );
+
+    // --- #651: date_trunc 3-arg casts in the SESSION zone ---
+    ok(&e, "SET TIME ZONE 'Asia/Kolkata'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('hour', TIMESTAMP '2024-01-15 12:00:00', 'America/New_York')"
+        ),
+        "2024-01-15 11:30:00+05:30"
+    );
+    ok(&e, "SET TIME ZONE 'Pacific/Chatham'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('day', TIMESTAMP '2024-01-15 12:00:00+05:30', 'UTC')"
+        ),
+        "2024-01-14 13:45:00+13:45"
+    );
+    ok(
+        &e,
+        "CREATE TABLE c4 (ts TIMESTAMP, tstz TIMESTAMPTZ, d DATE)",
+    );
+    ok(
+        &e,
+        "INSERT INTO c4 VALUES ('2024-01-15 12:00:00', '2024-01-15 12:00:00+05:30', '2024-01-15')",
+    );
+    assert_eq!(
+        one(&e, "SELECT date_trunc('day', ts, 'UTC') FROM c4"),
+        "2024-01-14 13:45:00+13:45"
+    );
+    assert_eq!(
+        one(&e, "SELECT date_trunc('day', d) FROM c4"),
+        "2024-01-15 00:00:00+13:45"
+    );
+    assert_eq!(
+        one(&e, "SELECT timezone('UTC', d) FROM c4"),
+        "2024-01-14 10:15:00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_bin('1 hour', ts, TIMESTAMPTZ '2024-01-15 00:00:00-05') FROM c4"
+        ),
+        "2024-01-15 11:45:00+13:45"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('hour', ts, 'America/New_York') FROM c4"
+        ),
+        "2024-01-15 11:45:00+13:45"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(tstz, TIMESTAMPTZ '2024-01-15 00:00:00') FROM c4"
+        ),
+        "20:15:00"
+    );
+    let series: Vec<String> = rows(
+        &e,
+        "SELECT x FROM generate_series(DATE '2024-01-15', DATE '2024-01-16', interval '1 day') AS g(x)",
+    )
+    .iter()
+    .map(|r| r[0].clone().unwrap_or_default())
+    .collect();
+    assert_eq!(
+        series.join("\n"),
+        "2024-01-15 00:00:00+13:45\n2024-01-16 00:00:00+13:45"
+    );
+
+    // --- UTC session ---
+    ok(&e, "SET TIME ZONE 'UTC'");
+    assert_eq!(
+        one(
+            &e,
+            "SELECT age(TIMESTAMP '2024-01-15 12:00:00', TIMESTAMPTZ '2024-01-15 00:00:00+00')"
+        ),
+        "12:00:00"
+    );
+    assert_eq!(
+        one(
+            &e,
+            "SELECT date_trunc('hour', TIMESTAMP '2024-01-15 12:00:00', 'America/New_York')"
+        ),
+        "2024-01-15 12:00:00+00"
+    );
+    assert_eq!(
+        one(&e, "SELECT timezone('Asia/Kolkata', DATE '2024-01-15')"),
+        "2024-01-15 05:30:00"
+    );
+
+    // --- OID 0 parameters resolve from their partner (#650) ---
+    // $1 unknown aware text + typed plain timestamp partner (OID 1114
+    // value): the unknown resolves to plain timestamp, offset ignored.
+    assert_eq!(
+        param_one(
+            "SELECT age($1, $2)",
+            &[
+                Value::Text("2024-01-15 12:00:00+05:30".into()),
+                Value::Timestamp(WALL_NOON_NS),
+            ],
+            &[None, Some(1114)],
+        ),
+        "00:00:00"
+    );
+    assert_eq!(
+        param_one(
+            "SELECT age($1, $2)",
+            &[
+                Value::Timestamp(WALL_NOON_NS),
+                Value::Text("2024-01-15 12:00:00+05:30".into()),
+            ],
+            &[Some(1114), None],
+        ),
+        "00:00:00"
+    );
+    // $1 unknown aware text + typed timestamptz partner (OID 1184):
+    // resolves timestamptz, offset applied — same instant, zero age.
+    assert_eq!(
+        param_one(
+            "SELECT age($1, $2)",
+            &[
+                Value::Text("2024-01-15 12:00:00+05:30".into()),
+                Value::TimestampTz(INSTANT_0630_NS),
+            ],
+            &[None, Some(1184)],
+        ),
+        "00:00:00"
+    );
+    // date_bin origin OID 0 with typed plain-timestamp source.
+    assert_eq!(
+        param_one(
+            "SELECT date_bin('1 hour', TIMESTAMP '2024-01-15 12:00:00', $1)",
+            &[Value::Text("2024-01-15 12:00:00+05:30".into())],
+            &[None],
+        ),
+        "2024-01-15 12:00:00"
+    );
+    assert_eq!(
+        param_one(
+            "SELECT date_bin('1 hour', $1, TIMESTAMP '2024-01-15 12:00:00')",
+            &[Value::Text("2024-01-15 12:00:00+05:30".into())],
+            &[None],
+        ),
+        "2024-01-15 12:00:00"
+    );
+    ok(&e, "RESET TIME ZONE");
+}

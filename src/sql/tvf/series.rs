@@ -1,4 +1,5 @@
 use super::*;
+use crate::SqlType;
 
 /// Hard cap on rows a single TVF/SRF expansion may materialise, on top
 /// of the per-statement memory estimate in [`check_points`].
@@ -152,15 +153,28 @@ pub(super) fn gen_series(
     if args.len() != 3 {
         return Ok(None);
     }
-    // PostgreSQL overload resolution: timestamptz is preferred —
-    // a typed timestamptz bound, or DATE/untyped bounds with no
-    // typed plain timestamp bound, select it; a typed plain
-    // timestamp bound selects the timestamp overload (its text
-    // partner's offset is then ignored) (#603/#638 class).
-    let is_tz = matches!(args[0], ConstVal::TimestampTz(_))
-        || matches!(args[1], ConstVal::TimestampTz(_))
-        || (!matches!(args[0], ConstVal::Timestamp(_))
-            && !matches!(args[1], ConstVal::Timestamp(_)));
+    // PostgreSQL overload resolution via the one shared planner rule
+    // (`resolve_temporal_ty`, #650): timestamptz bound wins; else a
+    // typed plain timestamp bound selects the plain overload (its
+    // text partner's offset is then ignored); DATE/untyped bounds
+    // resolve timestamptz.
+    let bound_tys: [SqlType; 2] = [
+        match &args[0] {
+            ConstVal::TimestampTz(_) => SqlType::TimestampTz,
+            ConstVal::Timestamp(_) => SqlType::Timestamp,
+            ConstVal::Date(_) => SqlType::Date,
+            ConstVal::Null => SqlType::Null,
+            _ => SqlType::Text,
+        },
+        match &args[1] {
+            ConstVal::TimestampTz(_) => SqlType::TimestampTz,
+            ConstVal::Timestamp(_) => SqlType::Timestamp,
+            ConstVal::Date(_) => SqlType::Date,
+            ConstVal::Null => SqlType::Null,
+            _ => SqlType::Text,
+        },
+    ];
+    let is_tz = crate::sql::plan::resolve_temporal_ty(&bound_tys) == SqlType::TimestampTz;
     let ts_args_ok = matches!(
         args[0],
         ConstVal::Timestamp(_)

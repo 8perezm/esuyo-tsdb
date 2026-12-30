@@ -2153,37 +2153,17 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let stride = parse_interval(arg(args, 0), dict)?;
-                // PostgreSQL overload resolution mirrors the planner:
-                // timestamptz preferred, unless a typed plain
-                // `timestamp` argument selects that overload (#629).
-                let ty1 = arg_tys.get(1).copied().unwrap_or(SqlType::Null);
-                let ty2 = arg_tys.get(2).copied().unwrap_or(SqlType::Null);
-                let tstz_mode = ty1 == SqlType::TimestampTz
-                    || ty2 == SqlType::TimestampTz
-                    || (ty1 != SqlType::Timestamp && ty2 != SqlType::Timestamp);
-                // In timestamptz mode every argument becomes an
-                // instant (#639): text parses as timestamptz, typed
-                // timestamptz is already an instant, and typed
-                // timestamp/date wall readings convert from the
-                // session zone (PostgreSQL's implicit casts).
-                let zone = super::tz::current_zone();
-                let parse_bin_arg = |s: ScalarRef<'_>, ty: SqlType| -> Result<i64> {
-                    match s {
-                        ScalarRef::Text(t) if tstz_mode => {
-                            super::value::parse_timestamptz_ns(t, zone.clone())
-                        }
-                        _ => {
-                            let ns = ts_arg(s)?;
-                            Ok(if tstz_mode && ty != SqlType::TimestampTz {
-                                zone.wall_to_utc(ns)
-                            } else {
-                                ns
-                            })
-                        }
-                    }
-                };
-                let ts = parse_bin_arg(arg(args, 1), ty1)? as i128;
-                let origin = parse_bin_arg(arg(args, 2), ty2)? as i128;
+                // The planner resolved the overload and wrapped both
+                // temporal arguments to it (#650–#652): in timestamptz
+                // mode they are already instants (typed timestamp/date
+                // went through the session-zone cast), in plain mode
+                // they already are wall readings. Just bin them.
+                debug_assert!(arg_tys
+                    .get(1..3)
+                    .map(|pair| pair[0] == pair[1] || pair.contains(&SqlType::Null))
+                    .unwrap_or(true));
+                let ts = ts_arg(arg(args, 1))? as i128;
+                let origin = ts_arg(arg(args, 2))? as i128;
                 checked_timestamp(origin + (ts - origin).div_euclid(stride) * stride, name)?
             }
         }
