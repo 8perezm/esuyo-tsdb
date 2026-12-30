@@ -212,6 +212,30 @@ fn stalled_peers_cases() {
     assert!(stalled_peers(true, 6200, &[(9, 0)], &frozen, now).is_empty());
 }
 
+/// #602 quorum freshness: a multi-voter leader is fresh only
+/// inside the lease bound; never-acked (`None`) is stale;
+/// off-leader and single-voter leaders are trivially fresh.
+#[test]
+fn leader_quorum_fresh_cases() {
+    // 3 voters, acked 150 ms ago, bound 1000 ms: fresh.
+    assert!(leader_quorum_fresh(true, 3, Some(150), 1000));
+    // Exactly at the bound: fresh (lease inclusive).
+    assert!(leader_quorum_fresh(true, 3, Some(1000), 1000));
+    // Partitioned past the bound (#602): stale.
+    assert!(!leader_quorum_fresh(true, 3, Some(1001), 1000));
+    assert!(!leader_quorum_fresh(true, 3, Some(20_000), 1000));
+    // Never quorum-acked this term: stale for multi-voter.
+    assert!(!leader_quorum_fresh(true, 3, None, 1000));
+    assert!(!leader_quorum_fresh(true, 2, None, 1000));
+    // Single voter: no peer ack needed, always fresh.
+    assert!(leader_quorum_fresh(true, 1, None, 1000));
+    assert!(leader_quorum_fresh(true, 1, Some(60_000), 1000));
+    assert!(leader_quorum_fresh(true, 0, None, 1000));
+    // Off-leader: freshness is meaningless, always true.
+    assert!(leader_quorum_fresh(false, 3, None, 1000));
+    assert!(leader_quorum_fresh(false, 3, Some(60_000), 1000));
+}
+
 /// F3 cooldown backoff: bound, doubling per consecutive
 /// settle-bound failure, capped at 600 s.
 #[test]

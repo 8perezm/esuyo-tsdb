@@ -899,6 +899,23 @@ pub fn readiness(role: Option<Role>, is_raft: bool, raft_state: &str, raft_faile
     true
 }
 
+/// [`readiness`] plus the #602 quorum gate: a Raft leader that has
+/// not heard from a voting majority within its lease
+/// (`leader_quorum_fresh` false), e.g. both followers killed,
+/// is not ready even though Openraft still calls it `leader`.
+/// Followers and non-Raft roles are unaffected (a follower ages
+/// into `candidate`, which [`readiness`] already refuses).
+pub fn readiness_with_quorum_fresh(
+    role: Option<Role>,
+    is_raft: bool,
+    raft_state: &str,
+    raft_failed: bool,
+    leader_quorum_fresh: bool,
+) -> bool {
+    readiness(role, is_raft, raft_state, raft_failed)
+        && !(is_raft && raft_state == "leader" && !leader_quorum_fresh)
+}
+
 /// Gateway readiness: a leader (or standalone fallback) is known.
 pub fn gateway_readiness(leader_known: bool) -> bool {
     leader_known
@@ -1139,7 +1156,13 @@ pub fn engine_snapshot(engine: &crate::Engine) -> MetricsSnapshot {
                     info.last_log_index.saturating_sub(info.commit_index)
                 };
                 snap.lag_records = Some(raft_lag);
-                snap.ready = readiness(Some(role), true, &info.raft_state, info.failed.is_some());
+                snap.ready = readiness_with_quorum_fresh(
+                    Some(role),
+                    true,
+                    &info.raft_state,
+                    info.failed.is_some(),
+                    info.leader_quorum_fresh,
+                );
             } else {
                 snap.lag_records = Some(match role {
                     Role::Leader => match state.min_replica_acked() {

@@ -1459,3 +1459,108 @@ async fn raft_delete_never_logged_behind_pending_seal_520() {
     assert_no_failed_nodes(&cluster);
     cluster.stop_all().await;
 }
+
+/// #602: a Raft leader partitioned from its majority is not
+/// ready, even though Openraft still reports it as `leader`
+/// (it only steps down on a higher term). Readiness must flip
+/// off within the lease bound after the partition, stay off
+/// while partitioned, and return after heal — without flapping
+/// while the cluster is intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_isolated_leader_not_ready_then_heals_602() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.wait_leader(Duration::from_secs(25)).await;
+    cluster.create_trades_on_leader().await;
+    // Installed heartbeats: wait until the leader first reports
+    // ready through the real snapshot path.
+    let ready_of = |idx: usize, cluster: &Cluster| {
+        let snap = esuyo_tsdb::ops::engine_snapshot(&cluster.nodes[idx].eng());
+        (snap.ready, snap.raft_state.clone())
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if ready_of(leader, &cluster).0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leader never became ready after election: {}",
+            cluster_diag(&cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // No flapping while intact: ~2 s of continuous readiness.
+    let mut intact_samples = 0usize;
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        assert!(
+            ready_of(leader, &cluster).0,
+            "intact leader flapped to not-ready: {}",
+            cluster_diag(&cluster)
+        );
+        intact_samples += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("READY602 intact leader samples N={intact_samples}");
+
+    // Partition the leader from both followers (majority lost).
+    cluster.partition(leader);
+    let mut samples = 0usize;
+    let mut saw_leader_state_while_unready = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let (ready, state) = ready_of(leader, &cluster);
+        samples += 1;
+        if !ready && state.as_deref() == Some("leader") {
+            saw_leader_state_while_unready = true;
+        }
+        if !ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "isolated leader stayed ready for 15s (N={samples}): {state:?} {}",
+            cluster_diag(&cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!(
+        "READY602 isolated leader not-ready after N={samples} samples; \
+         still-state-leader-while-unready={saw_leader_state_while_unready} \
+         info={:?}",
+        cluster.nodes[leader].st().raft_info()
+    );
+    assert!(
+        saw_leader_state_while_unready,
+        "expected the #602 shape (state=leader but not ready) at some sample"
+    );
+    assert!(
+        !cluster.nodes[leader].st().raft_info().leader_quorum_fresh,
+        "watcher must publish stale quorum freshness for the isolated leader"
+    );
+
+    // Heal: a leader (the old leader re-acking its quorum, or
+    // the majority-side new leader) must become ready again.
+    // A follower alone does not count: followers report ready
+    // as followers even mid-partition.
+    cluster.heal_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    let mut healed_samples = 0usize;
+    loop {
+        healed_samples += 1;
+        if (0..3).any(|i| {
+            let (ready, state) = ready_of(i, &cluster);
+            ready && state.as_deref() == Some("leader")
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no node ready within 25s of heal (N={healed_samples}): {}",
+            cluster_diag(&cluster)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("READY602 healed after N={healed_samples} samples");
+    cluster.stop_all().await;
+}
