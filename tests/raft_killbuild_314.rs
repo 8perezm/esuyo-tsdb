@@ -323,7 +323,11 @@ impl Cluster {
         };
         {
             let node = &mut self.nodes[idx];
-            drop(node.engine.take());
+            let old_engine = node.engine.take();
+            if let Some(e) = &old_engine {
+                e.abandon_replication();
+            }
+            drop(old_engine);
             drop(node.state.take());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

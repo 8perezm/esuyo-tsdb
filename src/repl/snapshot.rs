@@ -357,7 +357,8 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     let first_s = first.as_os_str().to_string_lossy();
     if first_s == "wal"
         || first_s == ".repl_state"
-        || first_s == ".repl_state.tmp"
+        // #561: persist tmp names carry a `.{pid}.{seq}` suffix.
+        || first_s.starts_with(".repl_state.tmp")
         || first_s == ".snapshots"
         || first_s == ".lock"
         || first_s == "snapshot.manifest"
@@ -367,6 +368,12 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
     // `.seq` is data and MUST be copied (it carries sequence high-water),
     // but its atomic-write temp file is transient and may be mid-write.
     if first_s == ".seq.tmp" {
+        return true;
+    }
+    // `.roles` atomic-write temps (primary + verified `.bak` copy,
+    // issue #616) are transient and may be mid-write/torn; like
+    // `.seq.tmp` they are never snapshot data (issue #615).
+    if first_s == ".roles.tmp" || first_s == ".roles.bak.tmp" {
         return true;
     }
     // Skip temp/diverged siblings that somehow nest inside root.

@@ -502,18 +502,71 @@ impl BackendConn {
         Ok(false)
     }
 
+    /// Close one named statement on this backend and swallow the
+    /// CloseComplete. Used to scrub a same-named statement before
+    /// a replayed/forwarded Parse recreates it: backends enforce
+    /// PostgreSQL's 42P05 for duplicate named Parses, and the
+    /// gateway's logical session (not the physical backend store)
+    /// is the authority on what the client's names mean. Closing
+    /// a name that does not exist is a harmless CloseComplete.
+    pub async fn close_statement(&mut self, name: &str) -> Result<(), ReplayError> {
+        let mut payload = Vec::with_capacity(name.len() + 2);
+        payload.push(b'S');
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        self.write_frame(b'C', &payload).await?;
+        self.write_frame(b'H', &[]).await?;
+        loop {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(15),
+                proto::read_frame(&mut self.read, self.max_frame),
+            )
+            .await
+            .map_err(|_| ReplayError::Transport)??;
+            let (tag, payload) = match frame {
+                Some(f) => f,
+                None => return Err(ReplayError::Transport),
+            };
+            match tag {
+                b'3' => return Ok(()),
+                b'E' => {
+                    let (code, msg) = parse_error_fields(&payload);
+                    return Err(ReplayError::Rejected { code, message: msg });
+                }
+                b'S' => {
+                    if let Some((k, v)) = proto::parse_parameter_status(&payload) {
+                        self.params.insert(k, v);
+                    }
+                }
+                b'N' => {}
+                _ => return Err(ReplayError::Transport),
+            }
+        }
+    }
+
     /// Ensure a recorded client `Parse` exists on this backend:
-    /// send it + Flush and swallow the ParseComplete. Always sends
-    /// the Parse (overwriting any same-named statement is harmless):
-    /// the gateway's per-backend hash map is the authority on
-    /// presence, and a connection-local name set previously
-    /// short-circuited this call after a forwarded Close had
-    /// physically removed the statement — surfacing as E26000.
+    /// scrub any same-named statement with an internal Close,
+    /// then send the Parse + Flush and swallow the ParseComplete.
+    /// The scrub keeps replay overwrite-shaped now that backends
+    /// answer 42P05 to a duplicate named Parse (#634 follow-up);
+    /// the gateway's per-backend hash map remains the authority
+    /// on presence for the skip decision at call sites.
     /// `Err(ReplayError::Rejected)` = backend answered an
     /// ErrorResponse (alive, but cannot parse it here now); the
     /// connection is left in the error-skip state, so callers
     /// discard it rather than reuse it.
     pub async fn ensure_statement(&mut self, parse_frame: &[u8]) -> Result<(), ReplayError> {
+        // Parse frame layout: tag + len + payload(name\0sql\0...).
+        if parse_frame.len() > 5 {
+            let payload = &parse_frame[5..];
+            if let Some(end) = payload.iter().position(|&b| b == 0) {
+                if let Ok(name) = std::str::from_utf8(&payload[..end]) {
+                    if !name.is_empty() {
+                        self.close_statement(name).await?;
+                    }
+                }
+            }
+        }
         self.write_raw(parse_frame).await?;
         self.write_frame(b'H', &[]).await?;
         loop {
@@ -529,6 +582,9 @@ impl BackendConn {
             };
             match tag {
                 b'1' => return Ok(()),
+                // Defensive: a CloseComplete can only arrive here
+                // if frames raced; swallow it like other noise.
+                b'3' => {}
                 b'E' => {
                     let (code, msg) = parse_error_fields(&payload);
                     return Err(ReplayError::Rejected { code, message: msg });

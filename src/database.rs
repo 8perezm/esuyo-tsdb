@@ -684,6 +684,24 @@ pub(crate) fn prepare_dir_lock_exclusive(path: &Path) -> Result<PreparedDirLock>
     }
 }
 
+/// Remove SIGKILL-leftover `.repl_state.tmp.*` persist temp files
+/// from `root` (#588). Callers must hold `<root>/.lock` freshly
+/// (exclusive in-process and cross-process) so no live persist
+/// can be mid-rename; best-effort (a vanished root is fine).
+fn sweep_repl_state_tmps(root: &Path) {
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".repl_state.tmp")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Try to take the exclusive writer lock on `<root>/.lock`, then
 /// the directory intention locks (#514 round 4).
 ///
@@ -1990,6 +2008,16 @@ impl Database {
         // registry) and stays a writer.
         let (mut guard, read_only) = acquire_root_lock_owned(&root, false, &hot_key, None)?;
         let hot_fresh = guard.is_fresh();
+        // #588/#609: sweep SIGKILL-leftover `.repl_state.tmp.*`
+        // files only when this open took the `.lock` fresh (exclusive
+        // in-process AND cross-process): no other live instance can
+        // be mid-persist then. A shared same-process guard (an
+        // earlier engine still live) or a read-only foreign-held
+        // lock must never sweep — that deleted live tmp files
+        // (#609 ENOENT). ReplState construction never sweeps.
+        if hot_fresh && !read_only {
+            sweep_repl_state_tmps(&root);
+        }
         // #514 round 4: the hot root's ancestor shared locks move
         // into the Database (see `hot_dir_ancestors`) so the
         // snapshot-install swap never drops them.
@@ -2319,6 +2347,11 @@ impl Database {
         reconcile_snapshot_root(root)?;
         create_root_synced(root)?;
         let (guard, read_only) = acquire_root_lock(root, true)?;
+        // #588: as a fresh exclusive holder here, sweep persist
+        // tmp leftovers (see the writer-open sweep in `open`).
+        if guard.is_fresh() {
+            sweep_repl_state_tmps(root);
+        }
         if read_only {
             // Unreachable with must_exclusive=true, kept for clarity.
             return Err(Error::ReadOnly(format!(

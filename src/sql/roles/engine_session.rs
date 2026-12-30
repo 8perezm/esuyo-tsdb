@@ -155,28 +155,93 @@ impl crate::Engine {
         self.backend().root().map(|r| r.join(".roles"))
     }
 
+    fn path_with_suffix(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+        let mut os = path.as_os_str().to_owned();
+        os.push(suffix);
+        std::path::PathBuf::from(os)
+    }
+
     /// Load `<root>/.roles` into memory (called at open and after a
     /// snapshot swap; a missing file means the empty catalog).
-    pub(crate) fn load_roles(&self) {
-        let snap = match self.roles_dir_file() {
-            Some(path) => match std::fs::read_to_string(&path) {
-                Ok(text) => RoleCatalog::parse(&text),
-                Err(_) => {
-                    // Missing file is the normal pre-roles case.
-                    RoleCatalog::parse("ESUYO-ROLES-V1\nNEXT\t11\nVERSION\t0\n")
-                }
-            },
-            None => None,
+    ///
+    /// Issue #616 — fail closed, never fail open: a present-but-
+    /// malformed `.roles` must NOT start an empty catalog (that
+    /// silently drops every role and grant once the WAL records
+    /// are compacted away). Issue #649 shaped the recovery source:
+    /// `.roles` is a single file (see `serialize_file`) whose two
+    /// slots always carry the same generation, published by one
+    /// rename — so a recovered slot is provably the generation the
+    /// file holds, never a stale copy from between two renames.
+    /// A file with no valid slot refuses to open; a file recovered
+    /// from one slot is rewritten whole on writer opens. A torn
+    /// `.roles.tmp` leftover is ignored: the rename publish means
+    /// `.roles` is always a complete fsynced generation, so a
+    /// power cut mid-persist still boots. (A round-1 `.roles.bak`
+    /// left beside `.roles` is never read.)
+    pub(crate) fn load_roles(&self) -> Result<()> {
+        let Some(path) = self.roles_dir_file() else {
+            self.install_loaded_roles(RoleCatalog::default());
+            return Ok(());
         };
-        let cat = snap.unwrap_or_else(|| {
+        let refuse = |why: String| {
+            Error::CorruptLog(format!(
+                "refusing to start: {} ({why}); starting with an empty role catalog \
+                 would silently lose every role and grant. Recovery: restore a \
+                 verified .roles from a backup, snapshot or replica, or remove \
+                 .roles only if you intend to discard all roles and grants",
+                path.display()
+            ))
+        };
+        let text = match std::fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => return Err(refuse(format!("invalid UTF-8: {e}"))),
+            },
+            // Missing file is the normal pre-roles case (no role
+            // mutation has ever persisted one in this directory).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let cat = RoleCatalog {
+                    next_oid: 11,
+                    ..Default::default()
+                };
+                self.install_loaded_roles(cat);
+                return Ok(());
+            }
+            Err(e) => return Err(refuse(format!("unreadable: {e}"))),
+        };
+        let Some(cat) = RoleCatalog::parse_file(&text) else {
+            return Err(refuse(
+                "no valid checksum slot (malformed, truncated or torn file)".to_string(),
+            ));
+        };
+        let whole = RoleCatalog::file_is_whole(&text);
+        if !whole {
             crate::log_line!(
-                "warning: ignoring malformed .roles file; starting with an empty role catalog"
+                "warning: recovered role catalog VERSION {} from a valid .roles slot \
+                 (file is damaged: missing/invalid END trailer or duplicate slot); {}",
+                cat.version,
+                if self.is_read_only() {
+                    ".roles will be rewritten on the next catalog persist"
+                } else {
+                    "rewriting .roles whole from the recovered slot"
+                }
             );
-            RoleCatalog::default()
-        });
+        }
+        self.install_loaded_roles(cat.clone());
+        if !whole && !self.is_read_only() {
+            // Repair the file from the recovered slot so the next
+            // open is clean.
+            self.write_roles_file(&cat)?;
+        }
+        Ok(())
+    }
+
+    /// Install a catalog loaded from disk: live in memory, and its
+    /// version marked durable (`persisted_version`) because the
+    /// verified `.roles` file already holds it.
+    fn install_loaded_roles(&self, cat: RoleCatalog) {
         let version = cat.version;
         *self.roles.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(cat);
-        // The loaded file already holds this version durably.
         let mut st = self
             .roles_commit_lock
             .lock()
@@ -190,10 +255,48 @@ impl crate::Engine {
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Write one `.roles` temp file (0600, fsynced) for the atomic
+    /// rename publish in [`Self::write_roles_file`].
+    fn write_roles_tmp_file(tmp: &std::path::Path, text: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // N5: the catalog holds password verifier material
+            // (SCRAM + MD5 inner hash); never create it
+            // group/world readable regardless of umask.
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Tighten a pre-existing tmp left by an older build.
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    }
+
     /// Physical `.roles` write (atomic temp-file + rename + fsync,
     /// like `.views/`). Callers hold `roles_file_lock`; in-memory
     /// engines keep the catalog in RAM only. Does not touch
     /// `persisted_version` — callers update it after success.
+    ///
+    /// Issue #616/#649: the durable file carries two identical
+    /// checksum-framed slots (`serialize_file`) and is published by
+    /// ONE temp-write + fsync + rename + parent-dir sync (exactly
+    /// one root sync per persist — see the #430 step test). Every
+    /// cut point is therefore generation-atomic: before the rename
+    /// the old generation stands; its entry may also revert to the
+    /// old generation if power is lost before the dir sync, which
+    /// is safe because the persist has not returned (not acked);
+    /// after the sync returns, both slots hold the acked version
+    /// and no recovery path can yield an older one. There is no
+    /// second file and no second rename to lag behind.
     fn write_roles_file(&self, cat: &RoleCatalog) -> Result<()> {
         if let Some(path) = self.roles_dir_file() {
             if let Some(parent) = path.parent() {
@@ -231,32 +334,9 @@ impl crate::Engine {
                     }
                 }
             }
-            let mut tmp_os = path.as_os_str().to_owned();
-            tmp_os.push(".tmp");
-            let tmp = std::path::PathBuf::from(tmp_os);
-            {
-                use std::io::Write as _;
-                let mut opts = std::fs::OpenOptions::new();
-                opts.create(true).write(true).truncate(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    // N5: the catalog holds password verifier material
-                    // (SCRAM + MD5 inner hash); never create it
-                    // group/world readable regardless of umask.
-                    opts.mode(0o600);
-                }
-                let mut f = opts.open(&tmp)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    // Tighten a pre-existing tmp left by an older build.
-                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                }
-                f.write_all(cat.serialize().as_bytes())?;
-                f.sync_all()?;
-            }
-            std::fs::rename(&tmp, &path)?;
+            let text = cat.serialize_file();
+            Self::write_roles_tmp_file(&Self::path_with_suffix(&path, ".tmp"), &text)?;
+            std::fs::rename(Self::path_with_suffix(&path, ".tmp"), &path)?;
             if let Some(parent) = path.parent() {
                 // #430: the rename publish + this root sync are one
                 // proven unit for the `.roles` file entry: register

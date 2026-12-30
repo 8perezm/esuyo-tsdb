@@ -2584,6 +2584,35 @@ impl Session {
                 return AttemptOutcome::ReplayFailed { code, message };
             }
         }
+        // #634 follow-up: scrub same-named statements before a
+        // forwarded named Parse reaches this backend. Backends
+        // answer PostgreSQL's 42P05 when the name already exists
+        // physically (replay churn, or a DEALLOCATE/DISCARD that
+        // was routed to a different backend than this one); the
+        // gateway's logical session is the authority, so an
+        // internal Close makes the forwarded Parse recreate the
+        // statement instead of failing it. Unnamed Parses replace
+        // freely and are never scrubbed.
+        let mut scrub_failed = false;
+        for m in msgs.iter() {
+            if m.tag == b'P' {
+                if let Some((name, _)) = parse_parse(&m.payload) {
+                    if !name.is_empty() && conn.close_statement(&name).await.is_err() {
+                        scrub_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if scrub_failed {
+            self.cluster.mark_unhealthy(node).await;
+            self.discard_backend(node, conn).await;
+            self.backend_stmt_hashes.remove(&node);
+            return AttemptOutcome::TransportFailed {
+                forwarded: false,
+                sent: false,
+            };
+        }
         // Session-state sync (Phase 7e): this backend connection may
         // predate SETs recorded since it was established. Apply the
         // missing tail, in order, before the client batch runs here —

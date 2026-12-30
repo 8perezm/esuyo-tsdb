@@ -450,6 +450,11 @@ async fn extended_portal_max_rows_matches_full_result() {
     .expect("start server");
     let mut raw = RawConn::connect(server.local_addr()).await;
 
+    // Portals are transaction-owned and die at an autocommit
+    // Sync on PostgreSQL (#622 rule, oracle-verified): the
+    // batched portal fetches below run inside an explicit block.
+    let _ = raw.simple_query("BEGIN").await;
+
     let full = raw
         .simple_query("SELECT qty, pad FROM s_portal WHERE qty >= 0")
         .await;
@@ -496,6 +501,7 @@ async fn extended_portal_max_rows_matches_full_result() {
     );
     assert_eq!(got, expected, "portal rows identical to full result");
 
+    let _ = raw.simple_query("COMMIT").await;
     server.shutdown().await;
 }
 
