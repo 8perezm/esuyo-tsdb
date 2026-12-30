@@ -285,7 +285,7 @@ pub(crate) fn interval_literal_full(expr: &sast::Expr) -> Option<crate::sql::tz:
         sast::Expr::UnaryOp {
             op: sast::UnaryOperator::Minus,
             expr: inner,
-        } => interval_literal_full(inner).map(|iv| iv.negated()),
+        } => interval_literal_full(inner).and_then(|iv| iv.checked_negated()),
         sast::Expr::UnaryOp {
             op: sast::UnaryOperator::Plus,
             expr: inner,

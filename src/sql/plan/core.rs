@@ -3232,6 +3232,18 @@ pub(super) fn plan_order_by_with(
 fn const_limit_value(ast: &AstExpr) -> Result<Option<usize>> {
     match ast {
         AstExpr::Nested(inner) => const_limit_value(inner),
+        // `LIMIT $1::int` / `LIMIT 2::bigint` (#605): parameter
+        // substitution leaves the value inside the cast, and
+        // PostgreSQL accepts an integer-cast LIMIT expression.
+        // Non-integer casts (`::text`, `::float8`) keep the error.
+        AstExpr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => match sql_type_from_data_type(data_type) {
+            Ok(SqlType::Short) | Ok(SqlType::Int) | Ok(SqlType::Long) => const_limit_value(inner),
+            _ => type_error("LIMIT/OFFSET must be an integer constant"),
+        },
         AstExpr::Value(v) => match &**v {
             sast::Value::Number(text, _) => text
                 .trim()

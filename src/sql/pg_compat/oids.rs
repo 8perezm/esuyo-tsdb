@@ -238,6 +238,66 @@ pub fn table_oid(engine: &crate::Engine, name: &str) -> i64 {
 /// Whether a client type OID is a PostgreSQL array type (the common
 /// element types; used for parameter folding in TVF arguments such as
 /// a whole-array `unnest($1)` parameter).
+/// PostgreSQL array type OID for a scalar element OID (`int4` 23 ->
+/// `_int4` 1007), for inferring `col = ANY($1)` parameter types
+/// (#605). `None` for element types with no built-in array type we
+/// model, so the slot stays unknown instead of being guessed.
+pub(super) fn array_oid_of_elem(oid: u32) -> Option<u32> {
+    Some(match oid {
+        16 => 1000,   // bool
+        17 => 1001,   // bytea
+        18 => 1002,   // char
+        19 => 1003,   // name
+        21 => 1005,   // int2
+        20 => 1016,   // int8
+        23 => 1007,   // int4
+        25 => 1009,   // text
+        26 => 1028,   // oid
+        700 => 1021,  // float4
+        701 => 1022,  // float8
+        1042 => 1014, // bpchar
+        1043 => 1015, // varchar
+        1082 => 1182, // date
+        1083 => 1183, // time
+        1114 => 1115, // timestamp
+        114 => 199,   // json
+        1184 => 1185, // timestamptz
+        1186 => 1187, // interval
+        1700 => 1231, // numeric
+        2950 => 2951, // uuid
+        3802 => 3807, // jsonb
+        _ => return None,
+    })
+}
+
+/// Scalar element OID of a PostgreSQL array type OID (inverse of
+/// [`array_oid_of_elem`] for the types we model).
+pub(super) fn elem_oid_of_array(oid: u32) -> Option<u32> {
+    Some(match oid {
+        1000 => 16,
+        1001 => 17,
+        1002 => 18,
+        1003 => 19,
+        1005 => 21,
+        1016 => 20,
+        1007 => 23,
+        1009 => 25,
+        1014 => 1042,
+        1015 => 1043,
+        1021 => 700,
+        1022 => 701,
+        1028 => 26,
+        1182 => 1082,
+        1183 => 1083,
+        1115 => 1114,
+        1185 => 1184,
+        1187 => 1186,
+        1231 => 1700,
+        2951 => 2950,
+        _ => return None,
+    })
+}
+
 pub(crate) fn is_array_oid(oid: u32) -> bool {
     matches!(
         oid,

@@ -35,7 +35,23 @@ pub(crate) fn parse_one_with_params(
 
 pub(super) fn dummy_value(oid: Option<u32>) -> Value {
     match oid {
-        Some(o) if is_array_oid(o) => Value::Text("{1}".to_string()),
+        // A valid one-element array literal for the element type:
+        // `"{1}"::timestamp[]` does not parse, which would make
+        // Describe fail for `ts = ANY($1)` once the parameter is
+        // (correctly) inferred as timestamp[] (#605).
+        Some(o) if is_array_oid(o) => {
+            let elem = match o {
+                1000 => "t",
+                1115 | 1185 => "1970-01-01 00:00:00",
+                1182 => "1970-01-01",
+                1183 => "00:00:00",
+                1187 => "0",
+                2951 => "00000000-0000-0000-0000-000000000000",
+                1009 | 1014 | 1015 => "x",
+                _ => "1",
+            };
+            Value::Text(format!("{{{elem}}}"))
+        }
         Some(OID_BOOL) => Value::Bool(false),
         Some(OID_INT2) | Some(OID_INT4) | Some(OID_INT8) | Some(OID_OID) => Value::Long(0),
         Some(OID_FLOAT4) | Some(OID_FLOAT8) => Value::Float(0.0),
@@ -206,6 +222,22 @@ pub(super) fn infer_param_types(
         }
         found
     };
+    // Scalar type of a comparison operand: a resolvable column ref
+    // (`a`), a cast (`a::int`), or either nested. `None` when the
+    // operand is anything else (placeholder, expression, ...).
+    let side_oid = |e: &sast::Expr| -> Option<u32> {
+        let mut cur = e;
+        loop {
+            match cur {
+                sast::Expr::Nested(inner) => cur = inner,
+                sast::Expr::Cast { data_type, .. } => return data_type_param_oid(data_type),
+                _ => {
+                    return column_ref_name(cur)
+                        .and_then(|(qual, name)| resolve(qual.as_deref(), &name))
+                }
+            }
+        }
+    };
     let _ = walk_statement(stmt, &mut |e: &sast::Expr| {
         // `$1::type`
         if let sast::Expr::Cast {
@@ -215,6 +247,90 @@ pub(super) fn infer_param_types(
             if let Some(slot) = placeholder_slot(expr).and_then(|i| hints.get_mut(i)) {
                 if slot.is_none() {
                     *slot = data_type_param_oid(data_type);
+                }
+            }
+        }
+        // `col IN ($1, $2)` (#605): every direct placeholder element
+        // takes the compared operand's type, as PostgreSQL reports
+        // (`a IN ($1,$2)` -> int4, int4). Cast elements keep their
+        // cast type via the Cast arm above. The symmetric
+        // `$1 IN (a, b)` takes the elements' agreed type.
+        if let sast::Expr::In {
+            expr: target,
+            target: sast::InTarget::List(elems),
+            ..
+        } = e
+        {
+            if let Some(oid) = side_oid(target) {
+                for el in elems {
+                    if let Some(slot) = placeholder_slot(el).and_then(|i| hints.get_mut(i)) {
+                        if slot.is_none() {
+                            *slot = Some(oid);
+                        }
+                    }
+                }
+            } else if let Some(i) = placeholder_slot(target) {
+                let mut agreed: Option<u32> = None;
+                let mut unanimous = true;
+                for el in elems {
+                    match side_oid(el) {
+                        Some(o) if agreed.is_none() => agreed = Some(o),
+                        Some(o) if agreed == Some(o) => {}
+                        _ => unanimous = false,
+                    }
+                }
+                if unanimous {
+                    if let Some(slot) = hints.get_mut(i) {
+                        if slot.is_none() {
+                            *slot = agreed;
+                        }
+                    }
+                }
+            }
+        }
+        // `col <cmp> ANY($1)` / `col <cmp> ALL($1)` (#605): the
+        // placeholder is an ARRAY of the other operand's type
+        // (`a = ANY($1)` -> int4[] 1007). The reversed shape
+        // `$1 <cmp> ANY(array_col)` takes the array's element type.
+        // A placeholder inside `ANY(ARRAY[$1,...])` is NOT typed:
+        // PostgreSQL resolves those params as text and rejects
+        // `int = text` (probed on 18.7), so they stay unknown.
+        if let sast::Expr::AnyOp { left, right, .. } | sast::Expr::AllOp { left, right, .. } = e {
+            if let Some(i) = placeholder_slot(right) {
+                if let Some(elem) = side_oid(left) {
+                    if let Some(slot) = hints.get_mut(i) {
+                        if slot.is_none() {
+                            *slot = array_oid_of_elem(elem);
+                        }
+                    }
+                }
+            }
+            if let Some(i) = placeholder_slot(left) {
+                if let Some(arr) = side_oid(right).filter(|o| is_array_oid(*o)) {
+                    if let Some(slot) = hints.get_mut(i) {
+                        if slot.is_none() {
+                            *slot = elem_oid_of_array(arr);
+                        }
+                    }
+                }
+            }
+        }
+        // `col BETWEEN $1 AND $2`: both bounds take the operand type
+        // (PostgreSQL reports int4, int4 for an INT column).
+        if let sast::Expr::Between {
+            expr: operand,
+            low,
+            high,
+            ..
+        } = e
+        {
+            if let Some(oid) = side_oid(operand) {
+                for bound in [low, high] {
+                    if let Some(slot) = placeholder_slot(bound).and_then(|i| hints.get_mut(i)) {
+                        if slot.is_none() {
+                            *slot = Some(oid);
+                        }
+                    }
                 }
             }
         }
@@ -249,6 +365,207 @@ pub(super) fn infer_param_types(
         }
         Ok(())
     });
+    // `LIMIT $1` / `OFFSET $1` / `FETCH FIRST $1 ROWS` (#605):
+    // PostgreSQL types these parameters int8 (a cast keeps its own
+    // type, handled inside the collector). The generic walk above
+    // cannot see the clause context, so collect limit positions
+    // with a dedicated query traversal.
+    infer_limit_param_types(stmt, hints);
+}
+
+/// Fill LIMIT/OFFSET/FETCH placeholder slots that are still
+/// unhinted: a direct placeholder takes int8 (PostgreSQL's type for
+/// the row-count parameters), a cast-wrapped one takes the cast
+/// type. An explicit client hint or cast already recorded wins.
+fn infer_limit_param_types(stmt: &sast::Statement, hints: &mut [Option<u32>]) {
+    fn slot(e: &sast::Expr, hints: &mut [Option<u32>]) {
+        let (idx, oid) = match e {
+            sast::Expr::Nested(inner) => return slot(inner, hints),
+            sast::Expr::Cast {
+                expr: inner,
+                data_type,
+                ..
+            } => match placeholder_slot(inner) {
+                Some(i) => (i, data_type_param_oid(data_type)),
+                None => return,
+            },
+            _ => match placeholder_slot(e) {
+                Some(i) => (i, Some(OID_INT8)),
+                None => return,
+            },
+        };
+        if let Some(s) = hints.get_mut(idx) {
+            if s.is_none() {
+                *s = oid;
+            }
+        }
+    }
+    // The stack holds OWNED queries (cloned subqueries, as
+    // `placeholder_count` does): references borrowed from inside
+    // the walk closure cannot escape it (lifetime invariance).
+    fn scan_expr(e: &sast::Expr, stack: &mut Vec<sast::Query>) {
+        let _ = walk_expr_read(e, &mut |x: &sast::Expr| {
+            match x {
+                sast::Expr::Subquery(q) => stack.push((**q).clone()),
+                sast::Expr::Exists { subquery, .. } => stack.push((**subquery).clone()),
+                sast::Expr::In {
+                    target: sast::InTarget::Subquery(q),
+                    ..
+                } => stack.push((**q).clone()),
+                _ => {}
+            }
+            Ok(())
+        });
+    }
+    fn factor(tf: &sast::TableFactor, stack: &mut Vec<sast::Query>) {
+        match tf {
+            sast::TableFactor::Derived { subquery, .. } => stack.push((**subquery).clone()),
+            sast::TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                factor(&table_with_joins.relation, stack);
+                for j in &table_with_joins.joins {
+                    factor(&j.relation, stack);
+                    match &j.join_operator {
+                        sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                        | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+                        | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+                        | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+                        | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => {
+                            scan_expr(e, stack)
+                        }
+                        sast::JoinOperator::AsOf {
+                            match_condition, ..
+                        } => scan_expr(match_condition, stack),
+                        _ => {}
+                    }
+                }
+            }
+            sast::TableFactor::TableFunction { expr, .. } => scan_expr(expr, stack),
+            sast::TableFactor::Function { args, .. } => {
+                for a in args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        scan_expr(e, stack);
+                    }
+                }
+            }
+            sast::TableFactor::Table {
+                args: Some(targs), ..
+            } => {
+                for a in &targs.args {
+                    if let sast::FunctionArg::Unnamed(sast::FunctionArgExpr::Expr(e)) = a {
+                        scan_expr(e, stack);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn set_expr(body: &sast::SetExpr, stack: &mut Vec<sast::Query>) {
+        match body {
+            sast::SetExpr::Select(sel) => {
+                for item in &sel.projection {
+                    match item {
+                        sast::SelectItem::UnnamedExpr(e)
+                        | sast::SelectItem::ExprWithAlias { expr: e, .. } => scan_expr(e, stack),
+                        _ => {}
+                    }
+                }
+                if let Some(e) = &sel.selection {
+                    scan_expr(e, stack);
+                }
+                for tfj in &sel.from {
+                    factor(&tfj.relation, stack);
+                    for j in &tfj.joins {
+                        factor(&j.relation, stack);
+                        match &j.join_operator {
+                            sast::JoinOperator::Inner(sast::JoinConstraint::On(e))
+                            | sast::JoinOperator::Left(sast::JoinConstraint::On(e))
+                            | sast::JoinOperator::LeftOuter(sast::JoinConstraint::On(e))
+                            | sast::JoinOperator::RightOuter(sast::JoinConstraint::On(e))
+                            | sast::JoinOperator::FullOuter(sast::JoinConstraint::On(e)) => {
+                                scan_expr(e, stack)
+                            }
+                            sast::JoinOperator::AsOf {
+                                match_condition, ..
+                            } => scan_expr(match_condition, stack),
+                            _ => {}
+                        }
+                    }
+                }
+                if let sast::GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+                    for e in exprs {
+                        scan_expr(e, stack);
+                    }
+                }
+                if let Some(e) = &sel.having {
+                    scan_expr(e, stack);
+                }
+                if let Some(e) = &sel.qualify {
+                    scan_expr(e, stack);
+                }
+            }
+            sast::SetExpr::Query(q) => stack.push((**q).clone()),
+            sast::SetExpr::SetOperation { left, right, .. } => {
+                set_expr(left, stack);
+                set_expr(right, stack);
+            }
+            sast::SetExpr::Values(values) => {
+                for row in &values.rows {
+                    for e in &row.content {
+                        scan_expr(e, stack);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn process(q: &sast::Query, stack: &mut Vec<sast::Query>, hints: &mut [Option<u32>]) {
+        if let Some(with) = &q.with {
+            for cte in &with.cte_tables {
+                stack.push((*cte.query).clone());
+            }
+        }
+        if let Some(lc) = &q.limit_clause {
+            match lc {
+                sast::LimitClause::LimitOffset { limit, offset, .. } => {
+                    if let Some(e) = limit {
+                        slot(e, hints);
+                    }
+                    if let Some(off) = offset {
+                        slot(&off.value, hints);
+                    }
+                }
+                sast::LimitClause::OffsetCommaLimit { offset, limit } => {
+                    slot(limit, hints);
+                    slot(offset, hints);
+                }
+            }
+        }
+        if let Some(fetch) = &q.fetch {
+            if let Some(qty) = &fetch.quantity {
+                slot(qty, hints);
+            }
+        }
+        set_expr(&q.body, stack);
+    }
+    let mut stack: Vec<sast::Query> = Vec::new();
+    fn stmt_query(s: &sast::Statement, stack: &mut Vec<sast::Query>, hints: &mut [Option<u32>]) {
+        match s {
+            sast::Statement::Query(q) => process(q, stack, hints),
+            sast::Statement::Insert(ins) => {
+                if let Some(src) = &ins.source {
+                    stack.push((**src).clone());
+                }
+            }
+            sast::Statement::Explain { statement, .. } => stmt_query(statement, stack, hints),
+            _ => {}
+        }
+    }
+    stmt_query(stmt, &mut stack, hints);
+    while let Some(q) = stack.pop() {
+        process(&q, &mut stack, hints);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +670,13 @@ pub(crate) fn placeholder_count(stmt: &sast::Statement) -> usize {
                     count_expr(offset, st);
                     count_expr(limit, st);
                 }
+            }
+        }
+        // `FETCH FIRST $1 ROWS ONLY`: the quantity is a parameter
+        // like LIMIT's (#605).
+        if let Some(fetch) = &q.fetch {
+            if let Some(qty) = &fetch.quantity {
+                count_expr(qty, st);
             }
         }
     }
@@ -687,6 +1011,11 @@ pub(super) fn substitute_params(
                         self.expr(offset)?;
                         self.expr(limit)?;
                     }
+                }
+            }
+            if let Some(fetch) = &mut q.fetch {
+                if let Some(qty) = &mut fetch.quantity {
+                    self.expr(qty)?;
                 }
             }
             Ok(())

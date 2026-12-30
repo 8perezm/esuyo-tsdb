@@ -455,9 +455,20 @@ pub(super) fn decode_text(oid: Option<u32>, text: &str) -> Result<Value, ErrorIn
                 .map_err(|_| bad("timestamp"))?,
         ),
         Some(1083) => Value::Time(crate::sql::value::parse_time_ns(text).map_err(|_| bad("time"))?),
-        Some(1186) => Value::Interval(
-            crate::sql::tz::parse_interval_full(text).ok_or_else(|| bad("interval"))?,
-        ),
+        Some(1186) => {
+            Value::Interval(crate::sql::tz::parse_interval_full(text).ok_or_else(|| {
+                // PostgreSQL 18.7: out-of-range interval field is
+                // 22015, malformed interval input is 22007 (#548).
+                if crate::sql::tz::interval_text_overflows(text) {
+                    err_info(
+                        "22015",
+                        format!("interval field value out of range: {text:?}"),
+                    )
+                } else {
+                    bad("interval")
+                }
+            })?)
+        }
         Some(1082) => Value::Date(
             crate::sql::value::parse_date_ns(text).map_err(|e| err_info("22007", e.to_string()))?,
         ),

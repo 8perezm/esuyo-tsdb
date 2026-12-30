@@ -60,8 +60,9 @@
 //! replay: rule 6 forbids certification then).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::manifest::{ManifestColumnKind, ManifestState, PartitionManifest};
@@ -576,6 +577,112 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     false
 }
 
+/// Identity of one `[bootcut]` informational condition (#590): the
+/// values the log line itself prints. A new publish (new live
+/// generation), a recertified manifest (new `lsn`/generation), or a
+/// moved replay floor yields a new key and is logged again; the
+/// identical condition is not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BootcutLogKey {
+    /// Which `[bootcut]` line: 1 = lags replay floor, 2 = superseded
+    /// generation, 3 = stale schema, 4 = compressed stale generation.
+    kind: u8,
+    path: PathBuf,
+    lsn: u64,
+    schema_version: u64,
+    generation: Option<String>,
+    storage: PathBuf,
+    floor: u64,
+}
+
+/// Hard cap on remembered partition paths for the `[bootcut]`
+/// log-once state (round-2 review of #590: the first cut kept one
+/// entry per distinct condition forever — one per seal, unbounded
+/// in a long-lived server). At most the last logged condition per
+/// partition path is kept, and at most this many paths; beyond it
+/// the oldest path is evicted (FIFO by first sighting) and its
+/// condition, if seen again, logs once more. Memory is therefore
+/// O(cap), never O(#partitions × #seals).
+const BOOTCUT_LOG_CAP: usize = 1024;
+
+#[derive(Default)]
+struct BootcutLogState {
+    /// Partition path -> last logged condition for that path.
+    last_by_path: HashMap<PathBuf, BootcutLogKey>,
+    /// First-sighting order of the paths in `last_by_path`
+    /// (eviction queue; mirrors the map's keys).
+    order: VecDeque<PathBuf>,
+}
+
+impl BootcutLogState {
+    /// Record `key`; true when it is not the last condition logged
+    /// for its partition path (i.e. the line should emit).
+    fn note(&mut self, key: BootcutLogKey) -> bool {
+        match self.last_by_path.get(&key.path) {
+            Some(prev) if *prev == key => false,
+            Some(_) => {
+                // New condition for a remembered path: log it and
+                // make it the path's last condition. No growth.
+                self.last_by_path.insert(key.path.clone(), key);
+                true
+            }
+            None => {
+                if self.last_by_path.len() >= BOOTCUT_LOG_CAP {
+                    while let Some(old) = self.order.pop_front() {
+                        if self.last_by_path.remove(&old).is_some() {
+                            break;
+                        }
+                    }
+                }
+                self.order.push_back(key.path.clone());
+                self.last_by_path.insert(key.path.clone(), key);
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.last_by_path.len()
+    }
+}
+
+static BOOTCUT_LOGGED: OnceLock<Mutex<BootcutLogState>> = OnceLock::new();
+
+fn bootcut_logged() -> &'static Mutex<BootcutLogState> {
+    BOOTCUT_LOGGED.get_or_init(|| Mutex::new(BootcutLogState::default()))
+}
+
+/// Emit a `[bootcut]` informational line at most once per distinct
+/// condition in this process (#590). Returns whether it emitted.
+///
+/// `prepare_boot_cut` runs on the live access paths (writer-open
+/// recovery, the partition-open strict-manifest check), not only at
+/// boot, and a superseded-generation manifest is a
+/// permanent-by-design transitional state in Stage 1: the publish
+/// that flipped the generation owns recertification (Step 2b, not
+/// yet built), the checkpoint deliberately skips partitions whose
+/// generation changed (#413), and the stale manifest's `lsn` remains
+/// valid for piece-skip either way. Nothing settles it, so an
+/// unconditional log line repeated on every statement touching the
+/// partition (~87k identical lines per server in the #316 soak).
+/// Deduping the *log* changes no classification: every caller still
+/// gets the same `Ok(None)`/cut/error verdict on every access, so
+/// genuine damage (the `Err` refusals) is reported exactly as
+/// before, and a genuinely new condition logs anew. Round 2 bound
+/// (review NO-GO on the unbounded first cut): only the last
+/// condition per partition path is retained, under a hard cap of
+/// [`BOOTCUT_LOG_CAP`] paths — repeated seals of one partition
+/// replace its entry instead of adding one, and the oldest path is
+/// evicted beyond the cap.
+fn log_bootcut_once(key: BootcutLogKey, args: std::fmt::Arguments<'_>) -> bool {
+    let first = crate::lock(bootcut_logged()).note(key);
+    if first {
+        crate::logging::emit(args);
+    }
+    first
+}
+
 /// Load `.manifest` at `path` and classify it against the resolved
 /// `storage` generation and the partition's `schema` (§5.2 steps 1–2).
 /// `Ok(None)` = no manifest; legacy recovery applies unchanged.
@@ -599,11 +706,22 @@ pub(crate) fn prepare_boot_cut(
     // record ≤ lsn is piece-skipped or floor-skipped, everything
     // above replays. Legacy recovery + guards own the lagging case.
     if manifest.lsn < replay_floor {
-        crate::log_line!(
-            "[bootcut] {}: manifest lsn {} lags replay floor {}; leaving legacy recovery",
-            path.display(),
-            manifest.lsn,
-            replay_floor
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 1,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: 0,
+                generation: None,
+                storage: PathBuf::new(),
+                floor: replay_floor,
+            },
+            format_args!(
+                "[bootcut] {}: manifest lsn {} lags replay floor {}; leaving legacy recovery",
+                path.display(),
+                manifest.lsn,
+                replay_floor
+            ),
         );
         return Ok(None);
     }
@@ -653,24 +771,46 @@ pub(crate) fn prepare_boot_cut(
         // cut can keep later records' rows and replay duplicates
         // them. Legacy recovery + the TxCommit surplus path own
         // this partition; piece-skip still uses the manifest lsn.
-        crate::log_line!(
-            "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) names a superseded \
-             generation vs live storage {}; leaving legacy recovery",
-            path.display(),
-            manifest.lsn,
-            manifest.schema_version,
-            manifest.generation,
-            storage.display()
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 2,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: manifest.schema_version,
+                generation: manifest.generation.clone(),
+                storage: storage.to_path_buf(),
+                floor: 0,
+            },
+            format_args!(
+                "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) names a superseded \
+                 generation vs live storage {}; leaving legacy recovery",
+                path.display(),
+                manifest.lsn,
+                manifest.schema_version,
+                manifest.generation,
+                storage.display()
+            ),
         );
         return Ok(None);
     } else {
-        crate::log_line!(
-            "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) is stale vs live \
-             schema; applying certified row count only",
-            path.display(),
-            manifest.lsn,
-            manifest.schema_version,
-            manifest.generation,
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 3,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: manifest.schema_version,
+                generation: manifest.generation.clone(),
+                storage: storage.to_path_buf(),
+                floor: 0,
+            },
+            format_args!(
+                "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) is stale vs live \
+                 schema; applying certified row count only",
+                path.display(),
+                manifest.lsn,
+                manifest.schema_version,
+                manifest.generation,
+            ),
         );
     }
     let target_rows = usize::try_from(manifest.rows).map_err(|_| {
@@ -771,9 +911,34 @@ pub(crate) fn verify_boot_cut_prefix(
     storage: &Path,
     schema: &[ColumnDef],
 ) -> Result<()> {
+    verify_boot_cut_prefix_guarded(cut, storage, schema, &HashSet::new())
+}
+
+/// `verify_boot_cut_prefix` with pending var-merge publishes
+/// (#543) exempted: `pending_blob_names` holds encoded `~var` blob
+/// file names whose live bytes are the NEW blob of a committed
+/// segment publish that crashed between the blob rename and the
+/// offsets rename (fully validated durable `.varmerge-*` marker:
+/// txid segment present, pre-publish offsets layout, length
+/// arithmetic, new-blob CRC and segment window all verified; see
+/// `partition::recover`). Their
+/// certified-prefix divergence is the legal pending state the
+/// segment redo finishes and verifies against the segment bytes,
+/// so the prefix CRC and the offsets-implied length check skip
+/// exactly those files. Every other column keeps the strict
+/// check — a mismatch there still refuses.
+pub(crate) fn verify_boot_cut_prefix_guarded(
+    cut: &BootCut,
+    storage: &Path,
+    schema: &[ColumnDef],
+    pending_blob_names: &HashSet<String>,
+) -> Result<()> {
     debug_assert!(cut.strict);
     let manifest = &cut.manifest;
     for col in &manifest.columns {
+        if pending_blob_names.contains(col.name.as_str()) {
+            continue;
+        }
         // `col.name` is already the on-disk file name (#576): join it
         // directly — re-escaping double-escapes VarBlob names.
         let file_path = storage.join(&col.name);
@@ -809,6 +974,9 @@ pub(crate) fn verify_boot_cut_prefix(
         let blob_name = crate::types::FileStem::from_encoded(&var_blob_file_name(
             &crate::types::column_file_name(&def.name),
         ));
+        if pending_blob_names.contains(blob_name.as_str()) {
+            continue;
+        }
         let Some(recorded) = manifest.columns.iter().find(|c| c.name == blob_name) else {
             continue;
         };
@@ -1112,9 +1280,20 @@ pub(crate) fn verify_compressed_manifest(
         None => storage == path,
     };
     if !generation_matches {
-        crate::log_line!(
-            "[bootcut] {}: compressed manifest names another generation; ignoring stale record",
-            path.display()
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 4,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: manifest.schema_version,
+                generation: manifest.generation.clone(),
+                storage: storage.to_path_buf(),
+                floor: replay_floor,
+            },
+            format_args!(
+                "[bootcut] {}: compressed manifest names another generation; ignoring stale record",
+                path.display()
+            ),
         );
         return Ok(());
     }
@@ -1416,6 +1595,135 @@ mod tests {
         assert_eq!(cached_manifest_lsn(&part_root, 7), Some((42, 3)));
         // Wrong incarnation never skips.
         assert_eq!(cached_manifest_lsn(&part_root, 8), None);
+    }
+
+    /// #590: the superseded-generation `[bootcut]` line must emit
+    /// once per distinct condition, not per access. The identical
+    /// key dedups; a new live generation or a recertified manifest
+    /// (`lsn` moved) is a new condition and emits again. Classification
+    /// (`Ok(None)` for stale generation) is unchanged — see
+    /// `stale_generation_manifest_never_cuts`.
+    #[test]
+    fn bootcut_log_once_dedups_identical_condition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_root = dir.path().join("2026.12.11").join("trades-590");
+        let mk = |lsn: u64, gen: &str, live: &str| BootcutLogKey {
+            kind: 2,
+            path: part_root.clone(),
+            lsn,
+            schema_version: 1,
+            generation: Some(gen.to_string()),
+            storage: part_root.join(live),
+            floor: 0,
+        };
+        let msg = |lsn: u64, gen: &str, live: &str| {
+            format!(
+                "[bootcut] {}: manifest (lsn={lsn}, gen={gen:?}) names a superseded generation vs live storage {}",
+                part_root.display(),
+                part_root.join(live).display()
+            )
+        };
+        assert!(
+            log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "first sighting of the condition emits"
+        );
+        assert!(
+            !log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "identical condition on the next access must not re-emit (#590)"
+        );
+        assert!(
+            log_bootcut_once(
+                mk(3, "gen-000001", "gen-000004"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000004"))
+            ),
+            "a new live generation is a new condition and emits"
+        );
+        assert!(
+            log_bootcut_once(
+                mk(9, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(9, "gen-000001", "gen-000003"))
+            ),
+            "a recertified manifest (lsn moved) is a new condition and emits"
+        );
+        // Round 2: only the last condition per partition path is
+        // retained, so returning to an earlier condition is a new
+        // sighting and emits again (bounded memory over unbounded
+        // history; see `bootcut_log_state_is_bounded`).
+        assert!(
+            log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "only the last condition per path is retained: an earlier one re-emits"
+        );
+        assert!(
+            !log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "and its repeat dedups again"
+        );
+        eprintln!("bootcut_log_once cases examined: N=6 (first, repeat, new live gen, new lsn, back-to-earlier, repeat)");
+    }
+
+    /// Round-2 review blocker (#590): the dedup state must be
+    /// bounded — at most one entry per partition path and at most
+    /// `BOOTCUT_LOG_CAP` paths overall — no matter how many distinct
+    /// seal conditions a long-lived server sees. Exercised on a
+    /// local `BootcutLogState` (not the process global) so parallel
+    /// tests cannot interfere. N = 3 + (CAP+500) + 2 note() calls.
+    #[test]
+    fn bootcut_log_state_is_bounded() {
+        let mut state = BootcutLogState::default();
+        let mk = |i: usize, live_gen: &str| BootcutLogKey {
+            kind: 2,
+            path: PathBuf::from(format!("/590-bound/part-{i}")),
+            lsn: 3,
+            schema_version: 1,
+            generation: Some("gen-000001".to_string()),
+            storage: PathBuf::from(format!("/590-bound/part-{i}/{live_gen}")),
+            floor: 0,
+        };
+        // Repeated seals of ONE path replace its entry: no growth.
+        for live in ["gen-000002", "gen-000003", "gen-000004"] {
+            assert!(state.note(mk(0, live)), "each new seal condition emits");
+        }
+        assert_eq!(
+            state.len(),
+            1,
+            "one path keeps one entry however often it seals"
+        );
+        assert!(
+            !state.note(mk(0, "gen-000004")),
+            "the last condition repeats dedup"
+        );
+        // CAP+500 further paths: retained count saturates at the cap.
+        for i in 0..BOOTCUT_LOG_CAP + 500 {
+            assert!(state.note(mk(i, "gen-000002")));
+        }
+        assert_eq!(
+            state.len(),
+            BOOTCUT_LOG_CAP,
+            "dedup state must saturate at the hard cap (round-2 blocker)"
+        );
+        // The newest path is retained (repeat dedups); an evicted
+        // oldest path re-emits once and the bound still holds.
+        assert!(!state.note(mk(BOOTCUT_LOG_CAP + 499, "gen-000002")));
+        assert!(
+            state.note(mk(0, "gen-000002")),
+            "an evicted path's condition logs once again"
+        );
+        assert_eq!(state.len(), BOOTCUT_LOG_CAP);
+        eprintln!(
+            "bootcut_log_state bound cases examined: N={}",
+            3 + 1 + (BOOTCUT_LOG_CAP + 500) + 2
+        );
     }
 
     /// Seed 3017 regression: a manifest naming a superseded

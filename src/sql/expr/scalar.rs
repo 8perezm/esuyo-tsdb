@@ -198,9 +198,9 @@ pub fn compare_scalars(
             let parse = |s: ScalarRef<'_>| -> Result<Option<PgInterval>> {
                 match s {
                     ScalarRef::Interval(iv) => Ok(Some(iv)),
-                    ScalarRef::Text(t) => tz::parse_interval_full(t).map(Some).ok_or_else(|| {
-                        Error::TypeError(format!("invalid input syntax for type interval: {t:?}"))
-                    }),
+                    ScalarRef::Text(t) => tz::parse_interval_full(t)
+                        .map(Some)
+                        .ok_or_else(|| tz::interval_text_error(t)),
                     _ => Ok(None),
                 }
             };
@@ -592,13 +592,9 @@ pub fn cast_scalar(s: ScalarRef<'_>, target: SqlType, dict: &SymSnapshot) -> Res
                 days: 0,
                 ns,
             })),
-            ScalarRef::Text(t) => {
-                tz::parse_interval_full(t)
-                    .map(Value::Interval)
-                    .ok_or_else(|| {
-                        Error::TypeError(format!("invalid input syntax for type interval: {t:?}"))
-                    })
-            }
+            ScalarRef::Text(t) => tz::parse_interval_full(t)
+                .map(Value::Interval)
+                .ok_or_else(|| tz::interval_text_error(t)),
             ScalarRef::Long(ns) => Ok(Value::Interval(PgInterval {
                 months: 0,
                 days: 0,
@@ -968,7 +964,7 @@ pub fn apply_binary_scalar(
                         .map(Value::Interval)
                         .ok_or_else(|| overflow_err("interval overflowed")),
                     BinaryOp::Minus => a
-                        .add(b.negated())
+                        .checked_sub(b)
                         .map(Value::Interval)
                         .ok_or_else(|| overflow_err("interval overflowed")),
                     _ => Err(Error::TypeError(format!(
@@ -1068,7 +1064,9 @@ pub fn apply_binary_scalar(
                 ));
             }
             let iv = if op == BinaryOp::Minus && iv(r).is_some() {
-                interval.negated()
+                interval
+                    .checked_negated()
+                    .ok_or_else(|| overflow_err("interval overflowed"))?
             } else {
                 let _ = sign;
                 interval

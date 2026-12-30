@@ -600,6 +600,13 @@ pub(super) fn apply_var_effective_rows(
     storage: &Path,
     schema: &[ColumnDef],
     row_counts: &mut [usize],
+    // Column file names (encoded stems) carrying a pending
+    // var-merge publish marker whose new blob length matches the
+    // live blob (#543): their offsets are the OLD layout by design
+    // (the blob rename landed, the offsets rename did not), so the
+    // honest-prefix cap must not shrink them — the segment redo
+    // finishes the pair from the preserved blob.
+    pending_publish_cols: &std::collections::HashSet<String>,
 ) {
     let Some(&min_rows) = row_counts.iter().min() else {
         return;
@@ -619,6 +626,9 @@ pub(super) fn apply_var_effective_rows(
     }
     for (i, column) in schema.iter().enumerate() {
         if !column.is_var_blob_storage() {
+            continue;
+        }
+        if pending_publish_cols.contains(crate::types::column_file_name(&column.name).as_str()) {
             continue;
         }
         let offsets_path = storage.join(crate::types::column_file_name(&column.name));
