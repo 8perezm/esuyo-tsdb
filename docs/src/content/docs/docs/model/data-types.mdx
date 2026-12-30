@@ -53,9 +53,9 @@ SELECT customer, quantity, price, details->>'channel' AS channel FROM orders;
 The first `TIMESTAMP` or `TIMESTAMPTZ` column is the
 [time column](/docs/model/tables/#the-time-column) of the table.
 
-- `TIMESTAMP` stores the date and time you give it. A value with an offset, such
-  as `2026-12-11T10:00:00+01:00`, is converted to UTC. Keep all your writers on
-  one convention, preferably UTC.
+- `TIMESTAMP` stores the date and time as written. A value with an offset, such
+  as `2026-12-11T10:00:00+01:00`, keeps its written wall-clock time. Use
+  `TIMESTAMPTZ` when the offset should be applied.
 - `TIMESTAMPTZ` is an instant, shown in the session's time zone.
 
 Timestamps reach your client with microsecond precision.
