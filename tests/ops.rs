@@ -1204,7 +1204,7 @@ fn running_server_lock_blocks_backup_and_restore() {
     // than implicit in a destructor-style helper), then wait for
     // the lock itself, before backing up the stopped dir. (The
     // lock fd is CLOEXEC — verified via /proc fdinfo flags
-    // 02100002 on dev-02 — so no spawn inherits it; a lingering
+    // 02100002 on a bench host — so no spawn inherits it; a lingering
     // holder here can only be a not-yet-exited process or a
     // not-yet-released in-process guard, both transient.)
     let exited = wait_exit(&mut child.0, Duration::from_secs(30));

@@ -1624,7 +1624,7 @@ impl crate::Engine {
                 superseded_del.extend(old);
             }
 
-            // F7 ordering (slowcpu1): symbols interned while planning
+            // F7 ordering (slow host): symbols interned while planning
             // this record sit in the dictionary BufWriter; the patch
             // files written below reference their codes, so the
             // dictionary must be flushed BEFORE any patch/pointer
@@ -1632,7 +1632,7 @@ impl crate::Engine {
             // gets from `flush_disk_date`. Without it a crash (or a
             // reopen while this engine is still alive) reads the
             // patch codes against a dictionary file that lacks the
-            // new entry and yields NULLs (the dev-03
+            // new entry and yields NULLs (the slow-host
             // update_replication failure).
             if !plan.updates.is_empty() {
                 self.flush_replayed_symbols()?;
