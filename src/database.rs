@@ -769,18 +769,31 @@ pub(crate) fn prepare_dir_lock_exclusive(path: &Path) -> Result<PreparedDirLock>
     }
 }
 
-/// Remove SIGKILL-leftover `.repl_state.tmp.*` persist temp files
-/// from `root` (#588). Callers must hold `<root>/.lock` freshly
-/// (exclusive in-process and cross-process) so no live persist
-/// can be mid-rename; best-effort (a vanished root is fine).
-fn sweep_repl_state_tmps(root: &Path) {
+/// Whether `name` (a root-level file name) is a transient
+/// atomic-write staging temp: a `.repl_state.tmp.<pid>.<seq>`
+/// persist temp (#588/#561, plus the legacy flat
+/// `.repl_state.tmp`) or a `.roles` persist temp (#615; the
+/// current writer uses the fixed `.roles.tmp`, `.roles.bak.tmp`
+/// is the round-1 staging name the snapshot/backup walks already
+/// exclude). These names are only ever rename sources at the
+/// data root — never committed data — so a tree walk may exclude
+/// them by name and a fresh root-lock holder may sweep them.
+/// Nested look-alikes are NOT covered: the writers stage only at
+/// the root, so only root-level names are provably staging.
+pub(crate) fn is_root_transient_tmp_name(name: &str) -> bool {
+    name.starts_with(".repl_state.tmp") || name == ".roles.tmp" || name == ".roles.bak.tmp"
+}
+
+/// Remove SIGKILL-leftover root transient temp files
+/// (see [`is_root_transient_tmp_name`]) from `root`
+/// (#588, extended to `.roles.tmp` by #615). Callers must hold
+/// `<root>/.lock` freshly (exclusive in-process and
+/// cross-process) so no live persist can be mid-rename;
+/// best-effort (a vanished root is fine).
+pub(crate) fn sweep_root_transient_tmps(root: &Path) {
     if let Ok(rd) = fs::read_dir(root) {
         for entry in rd.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".repl_state.tmp")
-            {
+            if is_root_transient_tmp_name(&entry.file_name().to_string_lossy()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -2113,15 +2126,18 @@ impl Database {
         // registry) and stays a writer.
         let (mut guard, read_only) = acquire_root_lock_owned(&root, false, &hot_key, None)?;
         let hot_fresh = guard.is_fresh();
-        // #588/#609: sweep SIGKILL-leftover `.repl_state.tmp.*`
-        // files only when this open took the `.lock` fresh (exclusive
-        // in-process AND cross-process): no other live instance can
-        // be mid-persist then. A shared same-process guard (an
-        // earlier engine still live) or a read-only foreign-held
-        // lock must never sweep — that deleted live tmp files
-        // (#609 ENOENT). ReplState construction never sweeps.
+        // #588/#609, #615: sweep SIGKILL-leftover root transient
+        // temps (`.repl_state.tmp.*`, `.roles.tmp`) only when this
+        // open took the `.lock` fresh (exclusive in-process AND
+        // cross-process): no other live instance can be
+        // mid-persist then — the roles writer, like the repl
+        // writer, is synchronous under this engine's root lock.
+        // A shared same-process guard (an earlier engine still
+        // live) or a read-only foreign-held lock must never sweep
+        // — that deleted live tmp files (#609 ENOENT).
+        // ReplState construction never sweeps.
         if hot_fresh && !read_only {
-            sweep_repl_state_tmps(&root);
+            sweep_root_transient_tmps(&root);
         }
         // #514 round 4: the hot root's ancestor shared locks move
         // into the Database (see `hot_dir_ancestors`) so the
@@ -2452,10 +2468,11 @@ impl Database {
         reconcile_snapshot_root(root)?;
         create_root_synced(root)?;
         let (guard, read_only) = acquire_root_lock(root, true)?;
-        // #588: as a fresh exclusive holder here, sweep persist
-        // tmp leftovers (see the writer-open sweep in `open`).
+        // #588/#615: as a fresh exclusive holder here, sweep
+        // persist tmp leftovers (see the writer-open sweep in
+        // `open`).
         if guard.is_fresh() {
-            sweep_repl_state_tmps(root);
+            sweep_root_transient_tmps(root);
         }
         if read_only {
             // Unreachable with must_exclusive=true, kept for clarity.

@@ -1525,6 +1525,15 @@ pub(super) fn restore_backup_inner(
         if !allow_corrupt {
             verify_restored_tree_clean(dest)?;
         }
+        // #588/#615: a backup taken by an older build may list a
+        // root transient temp (`.roles.tmp`,
+        // `.repl_state.tmp.<pid>.<seq>`) in its manifest. It copied
+        // and verified like any other file above (verify stays
+        // strict about the backup's own bytes), but it is a writer
+        // staging leftover, never data: do not plant it in the
+        // restored tree. The destination lock is held for the whole
+        // restore, so no live writer can own these names here.
+        crate::database::sweep_root_transient_tmps(dest);
         // #405 step 405-3: an online/incremental backup's restored
         // tree carries the live BASE header for its cut — the
         // exact base LogId `(wal_seq, term, base_leader)` from the
@@ -2343,19 +2352,11 @@ pub fn restore_backup_until_allow_corrupt(
         // the recovered position instead of seq 0.
         let _ = fs::remove_dir_all(dest.join("wal"));
         let _ = fs::remove_file(dest.join(".repl_state"));
-        // #561: persist tmp names are unique per persist
-        // (`.repl_state.tmp.{pid}.{seq}`); remove any leftovers.
-        if let Ok(rd) = fs::read_dir(dest) {
-            for entry in rd.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".repl_state.tmp")
-                {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
+        // #561/#588/#615: persist tmp names are unique per persist
+        // (`.repl_state.tmp.{pid}.{seq}`) or fixed staging names
+        // (`.roles.tmp`); the replay engine is dropped above, so
+        // any root leftovers are provably dead — remove them all.
+        crate::database::sweep_root_transient_tmps(dest);
         // #405 step 405-3: the recovered tree's live BASE header
         // is the exact identity of the last replayed frame —
         // `(until_seq, last_term, last_leader)`, never invented.

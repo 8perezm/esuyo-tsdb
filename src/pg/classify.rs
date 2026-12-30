@@ -49,9 +49,15 @@ pub(super) fn first_word(s: &str) -> (String, &str) {
 
 /// Whether `sql` is a `COMMIT`/`ROLLBACK` statement with the
 /// `AND CHAIN` suffix (comments are whitespace between tokens;
-/// `AND NO CHAIN` is not chaining, and `END` takes no chain
-/// suffix in PostgreSQL).
+/// `AND NO CHAIN` is not chaining). The END form is matched by
+/// `stmt_end_and_chain` (#623).
 pub(super) fn stmt_and_chain(sql: &str) -> bool {
+    // Fast path (this runs per statement in the aborted
+    // pre-clear): only COMMIT/ROLLBACK-headed sql can chain.
+    match first_word(strip_leading_comments(sql)).0.as_str() {
+        "COMMIT" | "ROLLBACK" => {}
+        _ => return false,
+    }
     // Collect the folded word tokens (comments skipped between
     // them) and match the exact shapes `COMMIT|ROLLBACK
     // [WORK|TRANSACTION] AND CHAIN`.
@@ -78,26 +84,110 @@ pub(super) fn stmt_and_chain(sql: &str) -> bool {
     )
 }
 
-/// #623: whether `sql` is `END [WORK|TRANSACTION] AND CHAIN` —
-/// the chained form PostgreSQL's grammar gives only to COMMIT
-/// and ROLLBACK, so END with this suffix is an error there
-/// (25P01 outside a transaction block, 42601 inside one).
-pub(super) fn stmt_end_and_chain(sql: &str) -> bool {
-    let mut tokens: Vec<String> = Vec::new();
+/// Word/number/punctuation tokens of `sql` with their original
+/// spelling (comments and whitespace skipped, `;` ends the
+/// statement), for the END-statement grammar check of #623.
+fn sql_word_tokens(sql: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
     let mut cur = crate::sql::session_guc::skip_ws_and_comments(sql);
     loop {
-        let (w, after) = first_word(cur);
-        if w.is_empty() {
+        if cur.is_empty() || cur.starts_with(';') {
             break;
         }
-        tokens.push(w);
-        cur = crate::sql::session_guc::skip_ws_and_comments(after);
+        let bytes = cur.as_bytes();
+        let end = if bytes[0].is_ascii_alphabetic() || bytes[0] == b'_' {
+            let mut e = 1;
+            while e < bytes.len()
+                && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_' || bytes[e] == b'$')
+            {
+                e += 1;
+            }
+            e
+        } else if bytes[0].is_ascii_digit() {
+            let mut e = 1;
+            while e < bytes.len()
+                && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'.' || bytes[e] == b'_')
+            {
+                e += 1;
+            }
+            e
+        } else {
+            cur.chars().next().map_or(1, char::len_utf8)
+        };
+        tokens.push(cur[..end].to_string());
+        cur = crate::sql::session_guc::skip_ws_and_comments(&cur[end..]);
     }
-    let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
-    matches!(
-        words.as_slice(),
-        ["END", "AND", "CHAIN"] | ["END", "WORK" | "TRANSACTION", "AND", "CHAIN"]
-    )
+    tokens
+}
+
+/// #623: one tokenization of an END-headed statement giving
+/// both whether it chains (`AND CHAIN`, as in COMMIT) and the
+/// PostgreSQL 42601 message when it does not match
+/// `END [WORK|TRANSACTION] [AND CHAIN|AND NO CHAIN]` (measured
+/// on PG 18.7: END shares COMMIT's grammar, chained forms
+/// included; any other trailing token is a syntax error at that
+/// token, a dangling AND[/NO] at end of input). `(false, None)`
+/// for non-END statements and valid plain END forms.
+pub(super) fn end_stmt_chain_and_error(sql: &str) -> (bool, Option<String>) {
+    // Fast path (Parse and the aborted pre-clear call this for
+    // every statement): only an END-headed statement can chain
+    // or fail the grammar.
+    if first_word(strip_leading_comments(sql)).0 != "END" {
+        return (false, None);
+    }
+    let toks = sql_word_tokens(sql);
+    let up: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    if up.first().map(String::as_str) != Some("END") {
+        return (false, None);
+    }
+    let at_or_near = |i: usize| format!("syntax error at or near \"{}\"", toks[i]);
+    let mut i = 1usize;
+    if i < up.len() && matches!(up[i].as_str(), "WORK" | "TRANSACTION") {
+        i += 1;
+    }
+    let mut chained = false;
+    if i < up.len() && up[i] == "AND" {
+        i += 1;
+        if i >= up.len() {
+            return (false, Some("syntax error at end of input".to_string()));
+        }
+        if up[i] == "CHAIN" {
+            chained = true;
+            i += 1;
+        } else if up[i] == "NO" {
+            i += 1;
+            if i >= up.len() {
+                return (false, Some("syntax error at end of input".to_string()));
+            }
+            if up[i] == "CHAIN" {
+                i += 1;
+            } else {
+                return (false, Some(at_or_near(i)));
+            }
+        } else {
+            return (false, Some(at_or_near(i)));
+        }
+    }
+    if i < up.len() {
+        return (false, Some(at_or_near(i)));
+    }
+    (chained, None)
+}
+
+/// #623: the PostgreSQL 42601 message for a malformed END
+/// statement, or `None` (see `end_stmt_chain_and_error`).
+pub(super) fn end_stmt_syntax_error(sql: &str) -> Option<String> {
+    end_stmt_chain_and_error(sql).1
+}
+
+/// #623: whether `sql` is `END [WORK|TRANSACTION] AND CHAIN`.
+/// PostgreSQL 18.7 gives END the same `[AND CHAIN | AND NO
+/// CHAIN]` suffix as COMMIT (so the chained END commits and
+/// chains, 25P01 outside a block) — measured against the oracle.
+pub(super) fn stmt_end_and_chain(sql: &str) -> bool {
+    // The first-word fast path inside keeps this cheap on every
+    // non-END statement (it runs in the aborted pre-clear).
+    end_stmt_chain_and_error(sql).0
 }
 
 pub(super) fn next_token(s: &str) -> (String, &str) {

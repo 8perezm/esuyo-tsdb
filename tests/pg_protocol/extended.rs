@@ -1335,32 +1335,95 @@ async fn tx_end_kills_portals_and_intx_statements_622() {
     handle.shutdown().await;
 }
 
-/// #623/#624: END AND CHAIN is an error (25P01 outside a block,
-/// 42601 inside one, both protocols), and Describe in an aborted
-/// transaction is 25P02.
+/// #623/#624/#635 (PostgreSQL 18.7 measured): END shares
+/// COMMIT's `[WORK|TRANSACTION] [AND CHAIN|AND NO CHAIN]`
+/// grammar — a chained END commits and chains inside a block
+/// (25P01 outside one), any other trailing token is a 42601
+/// syntax error — and Describe checks existence (34000 portal /
+/// 26000 statement) before the aborted-transaction 25P02.
 #[tokio::test(flavor = "multi_thread")]
 async fn end_and_chain_and_describe_aborted_623_624() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
     let mut observer = connect_ok(addr, "esuyo", None).await;
     observer_exec(&mut observer, "CREATE TABLE t623 (id LONG)").await;
 
+    fn error_message(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+        msgs.iter()
+            .find(|(kind, _)| *kind == b'E')
+            .and_then(|(_, payload)| parse_fields(payload).get(&b'M').cloned())
+    }
+
     for proto in [TxProto::Simple, TxProto::Extended] {
         let (mut stream, _) = raw_connect(addr, "esuyo").await;
-        let out = proto_exec(proto, &mut stream, "END AND CHAIN").await;
+        // Outside a block: chained END is 25P01, like COMMIT.
         assert_eq!(
-            out,
+            proto_exec(proto, &mut stream, "END AND CHAIN").await,
             tx_err("25P01", b'I'),
             "END AND CHAIN outside via {proto:?}"
         );
         assert_eq!(
+            proto_exec(proto, &mut stream, "END FOO").await,
+            tx_err("42601", b'I'),
+            "END FOO outside via {proto:?}"
+        );
+        // Inside a block a chained END commits and chains.
+        assert_eq!(
             proto_exec(proto, &mut stream, "BEGIN").await,
             tx_ok(b'T', "BEGIN")
         );
-        let out = proto_exec(proto, &mut stream, "END AND CHAIN").await;
         assert_eq!(
-            out,
+            proto_exec(proto, &mut stream, "END AND CHAIN").await,
+            tx_ok(b'T', "COMMIT"),
+            "END AND CHAIN inside chains via {proto:?}"
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "SELECT 1").await,
+            tx_ok(b'T', "SELECT 1"),
+            "still in the chained block via {proto:?}"
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "END WORK AND CHAIN").await,
+            tx_ok(b'T', "COMMIT"),
+            "END WORK AND CHAIN inside chains via {proto:?}"
+        );
+        // AND NO CHAIN is a plain END.
+        assert_eq!(
+            proto_exec(proto, &mut stream, "END AND NO CHAIN").await,
+            tx_ok(b'I', "COMMIT"),
+            "END AND NO CHAIN ends plainly via {proto:?}"
+        );
+        // Trailing junk after END is a syntax error and aborts
+        // the block.
+        assert_eq!(
+            proto_exec(proto, &mut stream, "BEGIN").await,
+            tx_ok(b'T', "BEGIN")
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "END FOO").await,
             tx_err("42601", b'E'),
-            "END AND CHAIN inside via {proto:?}"
+            "END FOO inside via {proto:?}"
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "SELECT 1").await,
+            tx_err("25P02", b'E'),
+            "block aborted by the syntax error via {proto:?}"
+        );
+        assert_eq!(
+            proto_exec(proto, &mut stream, "ROLLBACK").await,
+            tx_ok(b'I', "ROLLBACK")
+        );
+        // END AND CHAIN of an aborted block: chained rollback
+        // ending, a fresh block starts.
+        assert_eq!(
+            proto_exec(proto, &mut stream, "BEGIN").await,
+            tx_ok(b'T', "BEGIN")
+        );
+        let out = proto_exec(proto, &mut stream, "SELECT * FROM t623_nope").await;
+        assert_eq!(out.ready, Some(b'E'), "{out:?}");
+        assert_eq!(
+            proto_exec(proto, &mut stream, "END AND CHAIN").await,
+            tx_ok(b'T', "ROLLBACK"),
+            "END AND CHAIN of aborted block via {proto:?}"
         );
         assert_eq!(
             proto_exec(proto, &mut stream, "ROLLBACK").await,
@@ -1368,7 +1431,38 @@ async fn end_and_chain_and_describe_aborted_623_624() {
         );
     }
 
-    // #624: Describe(statement) in an aborted transaction.
+    // #623 message shapes (simple protocol, fresh connection).
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        let msgs = raw_simple(&mut stream, "END FOO").await;
+        assert_eq!(
+            error_message(&msgs).as_deref(),
+            Some("syntax error at or near \"FOO\""),
+            "{msgs:?}"
+        );
+        let msgs = raw_simple(&mut stream, "end foo").await;
+        assert_eq!(
+            error_message(&msgs).as_deref(),
+            Some("syntax error at or near \"foo\""),
+            "{msgs:?}"
+        );
+        let msgs = raw_simple(&mut stream, "END AND").await;
+        assert_eq!(
+            error_message(&msgs).as_deref(),
+            Some("syntax error at end of input"),
+            "{msgs:?}"
+        );
+        let msgs = raw_simple(&mut stream, "END AND CHAIN FOO").await;
+        assert_eq!(
+            error_message(&msgs).as_deref(),
+            Some("syntax error at or near \"FOO\""),
+            "{msgs:?}"
+        );
+        assert_eq!(ready_status(&msgs), Some(b'I'));
+    }
+
+    // #624/#635: Describe in an aborted transaction — existence
+    // first (34000/26000), then 25P02 for an existing target.
     let (mut stream, _) = raw_connect(addr, "esuyo").await;
     ext_parse_named(&mut stream, "keep", "SELECT 1").await;
     assert_eq!(
@@ -1381,7 +1475,32 @@ async fn end_and_chain_and_describe_aborted_623_624() {
     assert_eq!(
         error_code(&msgs).as_deref(),
         Some("25P02"),
-        "Describe in aborted tx: {msgs:?}"
+        "Describe existing statement in aborted tx: {msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), Some(b'E'));
+    // Missing targets win over the aborted check.
+    let msgs = ext_describe_stmt(&mut stream, "nope_stmt").await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("26000"),
+        "Describe missing statement in aborted tx: {msgs:?}"
+    );
+    assert_eq!(
+        error_message(&msgs).as_deref(),
+        Some("prepared statement \"nope_stmt\" does not exist"),
+        "{msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), Some(b'E'));
+    let msgs = ext_describe_portal(&mut stream, "nope_portal").await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("34000"),
+        "Describe missing portal in aborted tx: {msgs:?}"
+    );
+    assert_eq!(
+        error_message(&msgs).as_deref(),
+        Some("portal \"nope_portal\" does not exist"),
+        "{msgs:?}"
     );
     assert_eq!(ready_status(&msgs), Some(b'E'));
     assert_eq!(
@@ -1394,6 +1513,24 @@ async fn end_and_chain_and_describe_aborted_623_624() {
     assert!(
         error_code(&msgs).is_none(),
         "Describe after rollback: {msgs:?}"
+    );
+
+    // Unnamed targets on a fresh connection: PG's sent-name
+    // messages (portal "" / unnamed prepared statement).
+    let (mut stream, _) = raw_connect(addr, "esuyo").await;
+    let msgs = ext_describe_portal(&mut stream, "").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+    assert_eq!(
+        error_message(&msgs).as_deref(),
+        Some("portal \"\" does not exist"),
+        "{msgs:?}"
+    );
+    let msgs = ext_describe_stmt(&mut stream, "").await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+    assert_eq!(
+        error_message(&msgs).as_deref(),
+        Some("unnamed prepared statement does not exist"),
+        "{msgs:?}"
     );
 
     handle.shutdown().await;
