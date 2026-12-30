@@ -87,10 +87,12 @@ fn parse_timestamp_ns_inner(text: &str, apply_offset: bool) -> Result<i64> {
     if let Some(ns) = parse_timestamp_fast(text.trim()) {
         return Ok(ns);
     }
-    if !apply_offset {
+    {
         // A date-only text glued to a numeric offset
         // (`2024-03-10+05:30`): PostgreSQL reads midnight as
-        // written for `timestamp`, ignoring the offset. Mirror
+        // written for `timestamp`, ignoring the offset, and
+        // applies it for `timestamptz` (midnight at that offset =
+        // 2024-03-09 18:30 UTC; PG 18.7-verified, #662). Mirror
         // `parse_date_attached_offset_ns`'s acceptance exactly (no
         // whitespace/`T`, offset body digits/colons only, whole
         // token parses); malformed shapes fall through to the
@@ -108,12 +110,11 @@ fn parse_timestamp_ns_inner(text: &str, apply_offset: bool) -> Result<i64> {
                 .map(|(i, _)| i)
             {
                 let body = &t[i + 1..];
-                if !body.is_empty()
-                    && body.bytes().all(|b| b.is_ascii_digit() || b == b':')
-                    && parse_iso_offset_token_ns(&t[i..]).is_some()
-                {
-                    if let Ok(wall) = parse_timestamp_ns(&t[..i]) {
-                        return Ok(wall);
+                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+                    if let Some(off) = parse_iso_offset_token_ns(&t[i..]) {
+                        if let Ok(wall) = parse_timestamp_ns(&t[..i]) {
+                            return Ok(if apply_offset { wall - off } else { wall });
+                        }
                     }
                 }
             }

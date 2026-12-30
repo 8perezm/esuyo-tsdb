@@ -141,3 +141,87 @@ fn insert_default_and_comparison_paths_agree() {
         vec![row(&[Some("2024-01-15")])]
     );
 }
+
+/// #662: date-only text glued to a numeric offset, and the other
+/// literal shapes around it (date+hour, date+time, spaced offset),
+/// inside and outside casts. Every expectation PG 18.7-verified
+/// (oracle round 2026-12-30, UTC session): glued `+offset` applies
+/// for timestamptz and is ignored for timestamp/date; glued
+/// `-offset` and hour-only forms are input errors; `+25:00` and
+/// trailing `Z` after an offset stay refused.
+#[test]
+fn date_only_attached_offset_shapes_662() {
+    let e = Engine::in_memory();
+    // timestamp: offset ignored, wall midnight kept.
+    for lit in [
+        "2026-12-11+05:30",
+        "2026-12-11+02",
+        "2026-12-11+0530",
+        "2026-12-11Z",
+    ] {
+        assert_eq!(
+            one(&e, &format!("SELECT TIMESTAMP '{lit}'")),
+            "2026-12-11 00:00:00",
+            "timestamp {lit}"
+        );
+        assert_eq!(
+            one(&e, &format!("SELECT '{lit}'::date")),
+            "2026-12-11",
+            "date {lit}"
+        );
+    }
+    // timestamptz: glued and spaced offsets apply.
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2026-12-11+05:30'"),
+        "2026-12-10 18:30:00+00"
+    );
+    assert_eq!(
+        one(&e, "SELECT '2026-12-11+02'::timestamptz"),
+        "2026-12-10 22:00:00+00"
+    );
+    assert_eq!(
+        one(&e, "SELECT '2026-12-11 +05:30'::timestamptz"),
+        "2026-12-10 18:30:00+00"
+    );
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMP '2026-12-11 +05:30'"),
+        "2026-12-11 00:00:00"
+    );
+    // date+time shapes with and without offset.
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMPTZ '2026-12-11T09:30:00+0530'"),
+        "2026-12-11 04:00:00+00"
+    );
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMP '2026-12-11T09:30:00+0530'"),
+        "2026-12-11 09:30:00"
+    );
+    assert_eq!(
+        one(&e, "SELECT TIMESTAMP '2026-12-11T09:30'"),
+        "2026-12-11 09:30:00"
+    );
+    // Errors, as in PG: glued negative offset, hour-only, bad range/Z.
+    for sql in [
+        "SELECT TIMESTAMP '2026-12-11-05:30'",
+        "SELECT TIMESTAMPTZ '2026-12-11-02'",
+        "SELECT TIMESTAMP '2026-12-11T09'",
+        "SELECT TIMESTAMPTZ '2026-12-11T09+01:00'",
+        "SELECT TIMESTAMP '2026-12-11+25:00'",
+        "SELECT TIMESTAMPTZ '2026-12-11+05:30Z'",
+    ] {
+        assert!(e.execute(sql).is_err(), "expected error: {sql}");
+    }
+    // Storage: glued-offset date-only text into both column types.
+    ok(&e, "CREATE TABLE g6 (ts TIMESTAMP, at TIMESTAMPTZ)");
+    ok(
+        &e,
+        "INSERT INTO g6 VALUES ('2026-12-11+05:30', '2026-12-11+05:30')",
+    );
+    assert_eq!(
+        rows(&e, "SELECT ts, at FROM g6"),
+        vec![row(&[
+            Some("2026-12-11 00:00:00"),
+            Some("2026-12-10 18:30:00+00")
+        ])]
+    );
+}
