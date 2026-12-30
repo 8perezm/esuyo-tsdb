@@ -969,6 +969,9 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::Unsupported(msg) if msg.starts_with("date_trunc unit") => "22023",
         EngineError::Unsupported(_) => "0A000",
         EngineError::UndefinedFunction(_) => "42883",
+        // PostgreSQL 18.7: an ambiguous untyped call such as
+        // date_trunc(unknown, unknown) is 42725, #653.
+        EngineError::AmbiguousFunction(_) => "42725",
         // A rejected temporal cast from pg_cast is `cannot_coerce`
         // (42846), not a generic datatype mismatch (42804).
         EngineError::TypeError(msg)

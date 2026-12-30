@@ -1446,6 +1446,22 @@ fn engine_error_sqlstate_mapping() {
         "42883",
         "no matching operator must be refused like PostgreSQL"
     );
+    // #653: ambiguous untyped calls are 42725 in PostgreSQL 18.7,
+    // not 42883, and their message carries no operator prefix.
+    for msg in [
+        "function date_trunc(unknown, unknown) is not unique",
+        "function to_char(unknown, unknown) is not unique",
+    ] {
+        assert_eq!(
+            code_of(&EngineError::AmbiguousFunction(msg.to_string())),
+            "42725",
+            "{msg}"
+        );
+        assert_eq!(
+            EngineError::AmbiguousFunction(msg.to_string()).to_string(),
+            msg
+        );
+    }
     assert_eq!(
         code_of(&EngineError::DuplicateColumn("qty".to_string())),
         "42701"
