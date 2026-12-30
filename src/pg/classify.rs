@@ -847,6 +847,11 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
         // PostgreSQL raises 54001 (statement_too_complex) with the
         // message "stack depth limit exceeded" for over-deep input.
         EngineError::StackDepthExceeded(_) => "54001",
+        // PostgreSQL 18.7: an out-of-range interval field in a
+        // literal is `22015` (datetime_field_overflow), #548.
+        EngineError::Overflow(msg) if msg.starts_with("interval field value out of range") => {
+            "22015"
+        }
         EngineError::TableNotFound(_) => "42P01",
         EngineError::UnknownColumn(_) => "42703",
         EngineError::TableExists(_) => "42P07",
@@ -857,7 +862,12 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
                 // PostgreSQL: an interval literal beyond the
                 // representable range is `interval out of range`
                 // (22008, datetime_field_overflow), #528.
-                || (msg.starts_with("interval literal") && msg.ends_with("is too large")) =>
+                || (msg.starts_with("interval literal") && msg.ends_with("is too large"))
+                // PostgreSQL 18.7: interval arithmetic overflow
+                // (`interval_pl/mi`, unary minus, `make_interval`)
+                // is likewise `22008`, #548.
+                || msg == "interval overflowed"
+                || msg.starts_with("make_interval ") =>
         {
             "22008"
         }

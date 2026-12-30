@@ -152,6 +152,7 @@ pub use self::interval::IntervalStyle;
 pub use self::interval::IntervalStyleGuard;
 pub use self::interval_parse::parse_interval_full;
 pub use self::interval_parse::PgInterval;
+pub use self::interval_parse::{interval_text_error, interval_text_overflows};
 pub use self::parse_zone::canonical_zone_name;
 pub use self::parse_zone::parse_zone;
 pub use self::parse_zone::parse_zone_explicit;

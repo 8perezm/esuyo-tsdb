@@ -1218,7 +1218,10 @@ pub fn apply_unary_scalar(op: UnaryOp, s: ScalarRef<'_>) -> Result<Value> {
         },
         UnaryOp::Minus => match s {
             ScalarRef::Null => Ok(Value::Null),
-            ScalarRef::Interval(iv) => Ok(Value::Interval(iv.negated())),
+            ScalarRef::Interval(iv) => iv
+                .checked_negated()
+                .map(Value::Interval)
+                .ok_or_else(|| overflow_err("interval overflowed")),
             ScalarRef::Long(v) => v
                 .checked_neg()
                 .map(Value::Long)
