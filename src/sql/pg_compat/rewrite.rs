@@ -703,6 +703,9 @@ pub(crate) fn rewrite_fromless_locking_clause(sql: &str) -> String {
 /// derived table over the calling session's current channels
 /// (the function is session state, so the rows must be baked at
 /// parse time for this statement, like `generate_series`).
+/// The SELECT-list form (`SELECT pg_listening_channels()`) is
+/// set-returning in PostgreSQL, so it expands to one row per
+/// channel here too (#599); see `walk_proj` below.
 pub(crate) fn rewrite_listening_channels(
     engine: &crate::Engine,
     stmt: &mut sast::Statement,
@@ -724,6 +727,106 @@ pub(crate) fn rewrite_listening_channels(
     let Some(values_q) = parse_query_sql(&sql) else {
         return Ok(());
     };
+    fn is_listening_call(expr: &sast::Expr) -> bool {
+        let sast::Expr::Function(f) = expr else {
+            return false;
+        };
+        if f.over.is_some() || func_last_name(f) != "pg_listening_channels" {
+            return false;
+        }
+        match &f.args {
+            sast::FunctionArguments::List(list) => list.args.is_empty(),
+            _ => false,
+        }
+    }
+    // PostgreSQL evaluates a set-returning function in the target
+    // list once per output row set: `SELECT pg_listening_channels()`
+    // yields one row per listening channel (zero rows when listening
+    // to none), and combining it with a FROM clause cross-joins.
+    // Lower it exactly like the FROM form: cross-join the baked
+    // channels derived table and replace each call in the projection
+    // with a column reference. Repeated calls read the same column,
+    // which is PostgreSQL's lockstep evaluation of identical calls.
+    // Grouped/HAVING selects keep the scalar first-channel stub
+    // (mirroring `tvf::transform_proj_srf`'s guards) rather than
+    // expanding incorrectly, and an unqualified `*` would leak the
+    // derived column into the output, so those shapes are left alone.
+    fn walk_proj(sel: &mut sast::Select, template: &sast::Query) -> Result<()> {
+        let grouped = match &sel.group_by {
+            sast::GroupByExpr::Expressions(v, _) => !v.is_empty(),
+            sast::GroupByExpr::All(_) => true,
+        };
+        if grouped || sel.having.is_some() || !sel.lateral_views.is_empty() {
+            return Ok(());
+        }
+        if sel
+            .projection
+            .iter()
+            .any(|i| matches!(i, sast::SelectItem::Wildcard(_)))
+        {
+            return Ok(());
+        }
+        let mut hits = 0usize;
+        for item in &sel.projection {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            let _ = walk_expr_read(e, &mut |x: &sast::Expr| {
+                if is_listening_call(x) {
+                    hits += 1;
+                }
+                Ok(())
+            });
+        }
+        if hits == 0 {
+            return Ok(());
+        }
+        let mut existing = std::collections::HashSet::new();
+        for tfj in &sel.from {
+            corr_aliases_of_twj(tfj, &mut existing);
+        }
+        let mut alias = "__esuyo_plc".to_string();
+        let mut k = 0usize;
+        while existing.contains(&alias) {
+            k += 1;
+            alias = format!("__esuyo_plc{k}");
+        }
+        sel.from.push(sast::TableWithJoins {
+            relation: sast::TableFactor::Derived {
+                lateral: false,
+                subquery: Box::new(template.clone()),
+                alias: Some(sast::TableAlias {
+                    explicit: false,
+                    name: sast::Ident::new(alias.clone()),
+                    columns: vec![sast::TableAliasColumnDef::from_name(
+                        "pg_listening_channels",
+                    )],
+                    at: None,
+                }),
+                sample: None,
+            },
+            joins: Vec::new(),
+        });
+        for item in sel.projection.iter_mut() {
+            let e = match item {
+                sast::SelectItem::UnnamedExpr(e)
+                | sast::SelectItem::ExprWithAlias { expr: e, .. } => e,
+                _ => continue,
+            };
+            let _ = walk_expr_mut(e, &mut |x: &mut sast::Expr| {
+                if is_listening_call(x) {
+                    *x = sast::Expr::CompoundIdentifier(vec![
+                        sast::Ident::new(alias.clone()),
+                        sast::Ident::new("pg_listening_channels"),
+                    ]);
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
     fn walk_tf(tf: &mut sast::TableFactor, template: &sast::Query) -> Result<()> {
         let hit = match tf {
             sast::TableFactor::TableFunction {
@@ -773,7 +876,7 @@ pub(crate) fn rewrite_listening_channels(
                 for tfj in sel.from.iter_mut() {
                     walk_twj(tfj, template)?;
                 }
-                Ok(())
+                walk_proj(sel, template)
             }
             sast::SetExpr::Query(q) => walk_query(q, template),
             sast::SetExpr::SetOperation { left, right, .. } => {

@@ -1337,12 +1337,16 @@ where
             match name {
                 None => {
                     // DEALLOCATE ALL: every named statement parsed on
-                    // this connection (and the unnamed one) plus all
-                    // portals (#167; previously only the unnamed
-                    // statement was removed).
+                    // this connection (and the unnamed one) (#167;
+                    // previously only the unnamed statement was
+                    // removed). Portals already bound to those
+                    // statements SURVIVE (#655, PostgreSQL 18.7): a
+                    // suspended portal keeps streaming its bound
+                    // result for the rest of its transaction, so
+                    // neither the portal store nor the portal-name
+                    // tracking (transaction-end cleanup) is touched.
                     let prepared_names = {
                         let mut guard = lock_session(&session);
-                        guard.portal_names.clear();
                         std::mem::take(&mut guard.prepared_names)
                     };
                     if let Some(mem) = mem {
@@ -1350,7 +1354,6 @@ where
                             mem.rm_statement(stmt_name);
                         }
                         mem.rm_statement(pgwire::api::DEFAULT_NAME);
-                        mem.clear_portals();
                     }
                 }
                 Some(n) => {
