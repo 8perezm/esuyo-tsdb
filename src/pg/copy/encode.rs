@@ -338,7 +338,7 @@ pub(super) fn encode_field_binary_rs(
 /// folds the test away entirely — the common CSV encode path must
 /// do exactly the same work as before FORCE_QUOTE existed (the
 /// round-1 runtime-`bool` version measurably slowed text-heavy
-/// COPY TO on dev-03). NULLs never reach here (they emit the raw
+/// COPY TO on a bench host). NULLs never reach here (they emit the raw
 /// NULL string), matching PostgreSQL.
 #[inline]
 pub(super) fn encode_csv_field<const FORCE: bool>(

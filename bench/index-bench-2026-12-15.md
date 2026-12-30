@@ -1,8 +1,8 @@
 # Secondary-index benchmark — 50M-trade dataset (2026-12-15)
 
 Server: release build (`cargo build --release --all-features --bin esuyo-server`),
-bench host 192.168.5.56. Dataset: copy of `~/bench/wt-perf-hunt/data/before`
-(50M trades, 100 symbols, 6.6G) at `~/bench/wt-feat-indexes/bench-data`;
+a bench host. Dataset: copy of `<bench-dir>/wt-perf-hunt/data/before`
+(50M trades, 100 symbols, 6.6G) at `<bench-dir>/wt-feat-indexes/bench-data`;
 the source dataset was not modified. Schema: `trades(ts, sym, price, size,
 exchange)`; `sym` is clustered (`sym.parted` per-partition slices), `size` is
 the unclustered integer column. Probe values: `sym = 'SYM042'` (446,200 rows),
@@ -43,8 +43,8 @@ creation, warm = median of 7 repeats. OS page cache was warm.
 
 ## Round 2 (same day, persisted background-built sidecars)
 
-Same dataset, fresh copy at `~/bench/wt-feat-indexes/bench-data-r2`;
-release binary, measured under `~/bench/run/quiet`. `CREATE INDEX`
+Same dataset, fresh copy at `<bench-dir>/wt-feat-indexes/bench-data-r2`;
+release binary, measured under `<bench-dir>/run/quiet`. `CREATE INDEX`
 now returns in milliseconds and the entry build runs on background
 threads into per-partition sidecar files (`<index>.sidx`); the harness
 polls `EXPLAIN` until the plan reports `(ready)`.

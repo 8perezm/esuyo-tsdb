@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent re-review harness for storage tiering fix round.
 
-Runs on agent@192.168.5.56 under ~/bench only.  Ports 19428-19449.
+Runs on a Linux bench host under its bench directory only.  Ports 19428-19449.
 """
 import argparse, datetime, hashlib, json, os, pathlib, random, resource
 import shutil, signal, subprocess, sys, threading, time

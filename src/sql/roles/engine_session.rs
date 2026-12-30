@@ -177,7 +177,11 @@ impl crate::Engine {
     /// `.roles.tmp` leftover is ignored: the rename publish means
     /// `.roles` is always a complete fsynced generation, so a
     /// power cut mid-persist still boots. (A round-1 `.roles.bak`
-    /// left beside `.roles` is never read.)
+    /// left beside `.roles` is never read.) Issue #656: the file
+    /// is parsed as raw bytes slot-by-slot, so a non-UTF-8 byte in
+    /// one slot rejects only that slot — the verified duplicate
+    /// still recovers the exact generation and heals the file.
+    /// Refusal requires NO valid slot.
     pub(crate) fn load_roles(&self) -> Result<()> {
         let Some(path) = self.roles_dir_file() else {
             self.install_loaded_roles(RoleCatalog::default());
@@ -192,11 +196,11 @@ impl crate::Engine {
                 path.display()
             ))
         };
-        let text = match std::fs::read(&path) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(e) => return Err(refuse(format!("invalid UTF-8: {e}"))),
-            },
+        // Raw bytes (#656): never decode the whole file as UTF-8
+        // before slot framing — one non-UTF-8 byte in a damaged
+        // slot must reject only that slot, not the verified one.
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
             // Missing file is the normal pre-roles case (no role
             // mutation has ever persisted one in this directory).
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -209,12 +213,12 @@ impl crate::Engine {
             }
             Err(e) => return Err(refuse(format!("unreadable: {e}"))),
         };
-        let Some(cat) = RoleCatalog::parse_file(&text) else {
+        let Some(cat) = RoleCatalog::parse_file(&bytes) else {
             return Err(refuse(
                 "no valid checksum slot (malformed, truncated or torn file)".to_string(),
             ));
         };
-        let whole = RoleCatalog::file_is_whole(&text);
+        let whole = RoleCatalog::file_is_whole(&bytes);
         if !whole {
             crate::log_line!(
                 "warning: recovered role catalog VERSION {} from a valid .roles slot \

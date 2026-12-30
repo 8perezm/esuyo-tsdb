@@ -4233,7 +4233,7 @@ mod tests {
     /// instance must succeed: the tmp name is private per persist,
     /// so no rename can consume another persist's tmp file.
     /// Pre-fix this fails with `Io(NotFound)` from the rename
-    /// (measured 5/12 whole-file runs on dev-02, disk TMPDIR).
+    /// (measured 5/12 whole-file runs on a bench host, disk TMPDIR).
     #[test]
     fn concurrent_persists_two_states_one_root_never_enoent() {
         let dir = tempfile::tempdir().expect("tempdir");

@@ -341,7 +341,7 @@ fn main() {
     // script then costs one `git status` and no extra rebuild, while
     // a no-op build (nothing edited) reruns nothing. Without them a
     // clean->dirty edit would keep reporting the cached clean version
-    // (verified on dev-02, semver-196 harness phase 1 follow-up).
+    // (verified on a bench host, semver-196 harness phase 1 follow-up).
     for rel in ["src", "Cargo.toml", "build.rs"] {
         let p = manifest.join(rel);
         if p.exists() {

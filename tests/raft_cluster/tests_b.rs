@@ -1083,3 +1083,253 @@ async fn fail_stop_on_injected_fsync_failure() {
         cluster.stop_all().await;
     }
 }
+
+/// Issue #657: a write that was already ISSUED to the raft core
+/// (entry appended in the leader's log) but whose leader then loses
+/// leadership before the commit reply must surface as
+/// `OutcomeUnknown` ("it may or may not have committed; re-read
+/// before retrying"), never as a definitive `NotLeader` refusal.
+/// Pre-fix the bridge mapped OpenRaft's post-issue
+/// `ForwardToLeader` to `NotLeader`/25006 ("write was refused"),
+/// so any client retrying on 25006 (crashtest's leader-follow,
+/// the gateway's definitive-refusal retry) re-executed the
+/// statement while the first entry later committed under the new
+/// leader — duplicating every row (seed 53622 WAL: term-3 Append
+/// seq 4 committed via the term-7 noop seq 5, resent as seq 7).
+/// Also covers the happy path after the stepdown: a fresh write
+/// acks exactly once on the healed cluster.
+#[tokio::test(flavor = "multi_thread")]
+async fn issued_write_losing_leadership_is_outcome_unknown_657() {
+    let mut cluster = Cluster::start(3, RaftReadMode::ReadIndex, default_secret()).await;
+    let leader = cluster.create_trades_on_leader().await;
+    let leader_engine = cluster.nodes[leader].eng();
+    insert_batch(&leader_engine, 0, 10).expect("seed");
+    for node in &cluster.nodes {
+        wait_count(node, 10, Duration::from_secs(20)).await;
+    }
+    let last_log_index = |rt: &RaftRuntime| rt.raft_handle().metrics().borrow().last_log_index;
+
+    // Attempt loop: under light load the writer may commit+ack
+    // before the partition lands (then heal and try the next
+    // batch), and a writer scheduled only after the old leader
+    // already stepped down is refused pre-proposal (legitimate
+    // NotLeader, retry). The attempt that matters is the one
+    // where the entry was observably appended (log index moved)
+    // and leadership was then lost: THAT error must be
+    // OutcomeUnknown.
+    let mut acked_rows: i64 = 0;
+    let mut attempted_bases: Vec<i64> = Vec::new();
+    let mut saw_outcome_unknown = false;
+    // Determinism (#657 negctl): delay follower AppendEntries
+    // processing (set just before each spawn below, cleared at
+    // every heal) so the writer's entry is appended in the
+    // leader's log but cannot commit (no follower acks) while we
+    // partition and step it down.
+    for attempt in 0..4 {
+        let base = 100 + attempt * 100;
+        attempted_bases.push(base);
+        // Re-resolve the leader per attempt: a previous attempt's
+        // stepdown may have moved leadership.
+        let leader = cluster.wait_leader(Duration::from_secs(25)).await;
+        let leader_engine = cluster.nodes[leader].eng();
+        let leader_runtime = Arc::clone(
+            cluster.nodes[leader]
+                .runtime
+                .as_ref()
+                .expect("leader runtime present"),
+        );
+        let before_idx = last_log_index(&leader_runtime).unwrap_or(0);
+        // Hold the leader's replication RPCs for 20 s via its
+        // outgoing edge faults: the entry is appended in the
+        // leader's log but no AppendEntries reaches a follower
+        // (and the leader's tail-retry cannot bypass a persistent
+        // edge delay the way it bypasses one-shot response
+        // delays — #332 shape). Followers elect a successor in
+        // the window; the old leader still believes itself
+        // leader until heal discovery, so the writer's
+        // pre-proposal checks pass and the entry is issued.
+        let leader_id = cluster.nodes[leader].id;
+        for node in &cluster.nodes {
+            if node.id != leader_id {
+                cluster.nodes[leader]
+                    .faults
+                    .set_edge(leader_id, node.id, false, 20_000);
+            }
+        }
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<std::result::Result<QueryResult, Error>>();
+        let writer_engine = Arc::clone(&leader_engine);
+        let done_writer = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let res = writer_engine.execute(&insert_batch_sql(base, 5));
+            done_writer.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.send(res);
+        });
+        // Partition the leader the moment our entry is appended.
+        let mut issued = false;
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            if last_log_index(&leader_runtime).unwrap_or(0) > before_idx {
+                issued = true;
+                cluster.partition(leader);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < poll_deadline,
+                "writer thread never issued (attempt {attempt})"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        if issued {
+            // Let the followers elect a successor while the old
+            // leader is partitioned, then heal: the old leader
+            // discovers the higher term, steps down, and OpenRaft
+            // resolves the pending write as ForwardToLeader —
+            // well before the bridge write-timeout would fire.
+            // (A partitioned leader alone does not step down
+            // promptly, so partitioning and merely waiting would
+            // exercise the timeout branch instead, #657 negctl.)
+            let _new_leader = cluster
+                .wait_leader_excluding(leader, Duration::from_secs(25))
+                .await;
+            // Heal: the successor's higher-term AppendEntries
+            // reach the old leader, stepping it down and
+            // resolving the pending write as ForwardToLeader.
+            // The held entry never reached the followers (edge
+            // delay above), so it is dropped with the old
+            // leader's uncommitted tail — the outcome-unknown
+            // client must re-read and find it absent.
+            cluster.heal_all();
+        }
+        let res = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("stepdown writer did not return (anti-hang 60s)");
+        match res {
+            Ok(_) => {
+                // Committed+acked before the partition landed:
+                // heal and use the next batch for the stepdown leg.
+                eprintln!("[657] attempt {attempt} acked Ok (issued={issued})");
+                acked_rows += 5;
+                cluster.heal_all();
+                wait_count(
+                    &cluster.nodes[leader],
+                    10 + acked_rows,
+                    Duration::from_secs(20),
+                )
+                .await;
+            }
+            Err(Error::OutcomeUnknown(msg)) if msg.contains("leadership changed during write") => {
+                assert!(
+                    msg.contains("may or may not have committed"),
+                    "outcome-unknown must tell the client to re-read, got: {msg}"
+                );
+                assert!(
+                    !msg.to_lowercase().contains("not leader"),
+                    "post-issue outcome must not masquerade as a definitive \
+                     leader refusal (text-matching clients would retry and \
+                     duplicate, #657): {msg}"
+                );
+                saw_outcome_unknown = true;
+                break;
+            }
+            Err(Error::OutcomeUnknown(msg)) => {
+                // Bridge-timeout branch (slow host: stepdown took
+                // longer than the write timeout): honest outcome,
+                // but not the ForwardToLeader branch under test.
+                // Heal and try the next batch.
+                eprintln!("[657] inconclusive timeout-branch outcome: {msg}");
+                cluster.heal_all();
+                cluster.wait_leader(Duration::from_secs(25)).await;
+            }
+            Err(Error::NotLeader(msg)) if issued => {
+                panic!(
+                    "issued write that lost leadership returned definitive \
+                     NotLeader ({msg}): a retrying client duplicates the \
+                     batch when the entry commits under the new leader (#657)"
+                );
+            }
+            Err(Error::NotLeader(msg)) => {
+                // Refused before our entry was appended (writer
+                // scheduled after stepdown): legitimate, retry
+                // after healing on the (new) leader.
+                eprintln!("[657] attempt {attempt} pre-proposal NotLeader: {msg}");
+                cluster.heal_all();
+                cluster.wait_leader(Duration::from_secs(25)).await;
+            }
+            Err(e) => panic!("unexpected stepdown writer error: {e:?}"),
+        }
+    }
+    assert!(
+        saw_outcome_unknown,
+        "never observed a post-issue stepdown in 4 attempts (attempted bases {attempted_bases:?})"
+    );
+
+    // Heal and settle: the ambiguous entry either committed
+    // exactly once under the new leader or was dropped with the
+    // old leader's uncommitted tail. Never twice, never partial.
+    cluster.heal_all();
+    cluster.wait_leader(Duration::from_secs(25)).await;
+    let settle_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut stable = 0;
+    let mut prev: Option<(Vec<u64>, Vec<Option<i64>>)> = None;
+    loop {
+        let applied: Vec<u64> = cluster.nodes.iter().map(|n| n.applied()).collect();
+        let counts: Vec<Option<i64>> = cluster.nodes.iter().map(|n| try_count(&n.eng())).collect();
+        let cur = (applied.clone(), counts.clone());
+        if prev.as_ref() == Some(&cur) && applied.iter().all(|a| *a == applied[0]) {
+            stable += 1;
+            if stable >= 3 {
+                break;
+            }
+        } else {
+            stable = 0;
+        }
+        prev = Some(cur);
+        assert!(
+            std::time::Instant::now() < settle_deadline,
+            "nodes never settled after heal (applied={applied:?} counts={counts:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for node in &cluster.nodes {
+        let vals = values(&node.eng());
+        assert_eq!(
+            &vals[..10],
+            &(0..10).collect::<Vec<i64>>(),
+            "seed prefix damaged"
+        );
+        let mut present_total = 0usize;
+        for &base in &attempted_bases {
+            let n_present = vals
+                .iter()
+                .filter(|v| **v >= base && **v < base + 5)
+                .count();
+            assert!(
+                n_present == 0 || n_present == 5,
+                "ambiguous batch @{base} landed partial/duplicated \
+                 ({n_present} of 5 rows) on node {}: {vals:?}",
+                node.id
+            );
+            present_total += n_present;
+        }
+        assert_eq!(
+            vals.len(),
+            10 + present_total,
+            "stray rows on node {} (acked_rows={acked_rows}): {vals:?}",
+            node.id
+        );
+    }
+
+    // Happy path after heal: a fresh write acks exactly once.
+    cluster.insert_batch_on_leader(500, 5).await;
+    for node in &cluster.nodes {
+        let vals = values(&node.eng());
+        assert_eq!(
+            vals.iter().filter(|v| **v >= 500 && **v < 505).count(),
+            5,
+            "post-heal batch not exactly once on node {}: {vals:?}",
+            node.id
+        );
+    }
+    cluster.stop_all().await;
+}

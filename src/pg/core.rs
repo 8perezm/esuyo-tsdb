@@ -276,7 +276,7 @@ const SELECT_STREAM_CHUNK_ROWS: usize = 4096;
 
 /// PostgreSQL 18.7 GUC names settable at session level by a user or
 /// superuser, generated 2026-12-17 from `pg_settings WHERE context IN
-/// ('user','superuser') on the PG 18.7 oracle in ~/bench/tools/pgserver
+/// ('user','superuser') on the PG 18.7 oracle (bench-host pgserver
 /// (scripts/review_limits7/pg_settings_dump.py), lower-cased and sorted;
 /// the same names (original case) are in tests/pg_user_settable.txt.
 /// fix: the round-1 hand list missed 38

@@ -1811,10 +1811,14 @@ impl crate::Engine {
                             let storage = crate::partition::resolve_storage_dir(&part_root);
                             // Hard `.checksums` corruption (malformed
                             // sidecar / checkpointed bytes no longer
-                            // matching it) is never a justified
-                            // supersession. Absent/short/prefix-only
-                            // sidecars report Ok (unverified), exactly
-                            // as the recovery gate treats them.
+                            // matching it, or a recorded file now
+                            // missing/shorter — #536) is never a
+                            // justified supersession. Absent sidecars
+                            // and prefix-only (append-tail) sidecars
+                            // report Ok (unverified), exactly as the
+                            // recovery gate treats them; only boot
+                            // recovery's stale-short completion
+                            // tolerates the short shape.
                             if crate::partition::verify_partition_checksums(&storage, &schema)
                                 .is_err()
                             {
