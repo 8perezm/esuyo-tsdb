@@ -850,21 +850,19 @@ where
             // fresh block at the same session settings; a failed
             // publish starts none. PostgreSQL refuses the chained
             // form outside a block (25P01, handled below).
-            let chained = stmt_and_chain(sql);
-            // #623: END takes no AND CHAIN suffix in PostgreSQL.
-            if stmt_end_and_chain(sql) {
-                let sid0 = lock_session(&session).seq_session_id;
-                if tx_status == TransactionStatus::Idle && !inner.engine.explicit_tx_is_active(sid0)
-                {
-                    return Response::Error(Box::new(err_info(
-                        "25P01",
-                        "COMMIT AND CHAIN can only be used in transaction blocks".to_string(),
-                    )));
-                }
-                return Response::Error(Box::new(err_info(
-                    "42601",
-                    "syntax error at or near \"AND\"".to_string(),
-                )));
+            // #623: PostgreSQL 18.7 (measured) gives END the same
+            // `[WORK|TRANSACTION] [AND CHAIN|AND NO CHAIN]`
+            // grammar as COMMIT, so a chained END chains here too
+            // (25P01 outside a block, handled by the COMMIT arms
+            // below). Any other trailing token after END is a
+            // 42601 syntax error at that token.
+            let (chained, end_err) = if first_word(strip_leading_comments(sql)).0 == "END" {
+                end_stmt_chain_and_error(sql)
+            } else {
+                (stmt_and_chain(sql), None)
+            };
+            if let Some(msg) = end_err {
+                return Response::Error(Box::new(err_info("42601", msg)));
             }
             drop_cursors_at_commit(&session);
             let sid = lock_session(&session).seq_session_id;

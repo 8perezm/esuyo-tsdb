@@ -4263,6 +4263,102 @@ async fn portal_execute_and_describe_pin_to_bound_node() {
     cluster.proxy.shutdown().await;
 }
 
+/// #623/#624/#635 through the gateway (PostgreSQL 18.7 measured
+/// on the direct server): Describe of a missing portal is 34000
+/// and of a missing statement 26000 (existence beats the aborted
+/// check), Describe of an existing statement in an aborted
+/// transaction is 25P02, END AND CHAIN chains like COMMIT
+/// (25P01 outside a block), and END FOO is a 42601 syntax error.
+#[tokio::test(flavor = "multi_thread")]
+async fn pgerr_635_describe_and_end_chain_through_gateway() {
+    fn ready_byte(msgs: &[(u8, Vec<u8>)]) -> Option<u8> {
+        msgs.iter()
+            .rev()
+            .find(|(t, _)| *t == b'Z')
+            .and_then(|(_, p)| p.first().copied())
+    }
+    fn command_tag(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+        msgs.iter().find(|(t, _)| *t == b'C').map(|(_, p)| {
+            String::from_utf8_lossy(p)
+                .trim_end_matches('\0')
+                .to_string()
+        })
+    }
+
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+    raw_parse_ok(&mut raw, "keepgw", "SELECT 1").await;
+
+    // Missing portal / statement describes (idle).
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'P', "nope_gw"), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'I'), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'S', "nope_gw"), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'I'), "{msgs:?}");
+
+    // END AND CHAIN outside a block is 25P01 through the gateway.
+    let msgs = raw.roundtrip(&[query_frame("END AND CHAIN")]).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P01"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'I'), "{msgs:?}");
+
+    // Inside a block it commits and chains (still in a block).
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'T'), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("END AND CHAIN")]).await;
+    assert!(error_code(&msgs).is_none(), "END AND CHAIN: {msgs:?}");
+    assert_eq!(command_tag(&msgs).as_deref(), Some("COMMIT"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'T'), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("SELECT 1")]).await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "chained block select: {msgs:?}"
+    );
+    assert_eq!(ready_byte(&msgs), Some(b'T'), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("END AND NO CHAIN")]).await;
+    assert!(error_code(&msgs).is_none(), "END AND NO CHAIN: {msgs:?}");
+    assert_eq!(command_tag(&msgs).as_deref(), Some("COMMIT"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'I'), "{msgs:?}");
+
+    // Aborted block: existing statement describe is 25P02,
+    // missing statement describe is 26000, END FOO is 42601.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin2: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT * FROM missing_gw_635")])
+        .await;
+    assert!(error_code(&msgs).is_some(), "erroring select: {msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'S', "keepgw"), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'S', "nope_gw"), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("END FOO")]).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42601"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'I'), "{msgs:?}");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 /// Read frames until the next `ReadyForQuery`, returning their tags.
 /// Bounded, so a swallowed request fails the test instead of hanging.
 /// Asynchronous ParameterStatus (`S`) and NoticeResponse (`N`) frames
