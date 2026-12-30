@@ -559,6 +559,33 @@ fn mark_done(
     cv.notify_all();
 }
 
+/// Release this job's seal-watermark clamp share, exactly once
+/// (#492: the clamp is counted per job; the flag keeps every other
+/// settle site from releasing a second time and stealing a
+/// sibling's share).
+fn release_clamp(job: &mut Job) {
+    if job.record_seq > 0 && !job.clamp_released {
+        crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        job.clamp_released = true;
+    }
+}
+
+/// Settle `job` successfully: release its seal-watermark clamp share
+/// BEFORE signalling done (#667, the same ordering as bg_seal #525).
+/// The done signal is the settle contract every barrier waits on
+/// (`wait_all_settled`, `wait_result_settled`): a waiter woken by it
+/// must be able to checkpoint past this record at once. Releasing
+/// only afterwards in the worker-loop fallback left a window in
+/// which the settle had landed and the signal had fired but the
+/// clamp still held. Failure settles (`fail`, including the worker
+/// panic path) do NOT release: they latch first, and the clamp stays
+/// held for restart replay (#492/#404) — that decision is likewise
+/// taken before signalling.
+fn mark_done_success(job: &mut Job, outcome: Option<crate::compression::CompressOutcome>) {
+    release_clamp(job);
+    mark_done(&job.done, None, outcome);
+}
+
 /// Whether `signal` settled successfully. Only a successful settle
 /// may release the record's seal-watermark clamp.
 fn settled_ok(signal: &DoneSignal) -> bool {
@@ -589,8 +616,11 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>, tx: std::sync::mpsc::Sender<Job>) 
         // Release the clamp only on a successful settle (see
         // bg_vacuum::worker): a failed settle keeps the record
         // replayable instead of certifying past an unpublished
-        // compress. #492: exactly one release per job — `succeed`
-        // already released (and flagged) before its checkpoint.
+        // compress. #492/#667: exactly one release per job —
+        // `succeed` (and `mark_done_success` on the retired path)
+        // already released (and flagged) before signalling; this
+        // fallback only covers a successful settle that somehow
+        // bypassed those sites.
         if job.record_seq > 0 && !job.clamp_released && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
@@ -607,17 +637,21 @@ fn succeed(job: &mut Job, outcome: crate::compression::CompressOutcome) {
         // Release THIS job's clamp share before checkpointing so
         // the watermark advances past this record once every
         // sibling released (#492; bg_vacuum order). The flag keeps
-        // the worker settle from releasing a second time.
-        crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
-        job.clamp_released = true;
+        // `mark_done_success` and the worker settle from releasing
+        // a second time.
+        release_clamp(job);
         crate::bg_seal::checkpoint_after_vacuum(&job.root);
     }
     stats_add(|s| s.publishes += 1);
-    mark_done(&job.done, None, Some(outcome));
+    mark_done_success(job, Some(outcome));
 }
 
 /// Settle `job` FAILED, latching it first when a log record
-/// scheduled it.
+/// scheduled it. The latch-before-signal order is the failure
+/// half of the settle contract (#667): a woken waiter reads the
+/// latched error with the clamp still held for restart replay
+/// (never released on failure, #492/#404) — the release decision
+/// is taken before the signal on every path, success included.
 fn fail(job: &Job, msg: (std::io::ErrorKind, String)) {
     crate::bg_latch::latch(
         crate::bg_latch::Worker::Compress,
@@ -714,7 +748,7 @@ fn requeue_job(
 fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
     loop {
         if target_retired(job) {
-            mark_done(&job.done, None, None);
+            mark_done_success(job, None);
             return;
         }
         // #483/#484 round 4: certify in the worker, once, just
@@ -888,5 +922,123 @@ fn process_job(job: &mut Job, tx: &std::sync::mpsc::Sender<Job>) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #667: a successful settle must release the job's
+    /// seal-watermark clamp BEFORE signalling done (the bg_seal
+    /// #525 ordering). A waiter thread woken by the done signal
+    /// samples the clamp at wake time and must already find it
+    /// released; on the old order (the retired-path settle
+    /// signalled first, release only in the worker-loop fallback
+    /// afterwards) the sample could race the fallback — with a
+    /// delayed fallback release it deterministically still saw
+    /// the seq pending (negative control, N=1 waiter sample).
+    /// Also pins exactly-once (#492): a second settle must not
+    /// steal a sibling share.
+    #[test]
+    fn success_settle_releases_clamp_before_signal_667() {
+        use crate::repl::state::{ReplConfig, ReplMode, ReplState};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = Arc::new(
+            ReplState::new(
+                root.clone(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "bgorder667-compress".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state"),
+        );
+        crate::bg_seal::register_repl_state(root.clone(), &state);
+        let engine = Arc::new(
+            crate::Engine::open_with_options(
+                &root,
+                crate::EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+            .expect("insert");
+        crate::bg_seal::wait_all_settled(&root);
+        let handle = engine.lookup_table("t").expect("handle");
+        let table = handle.disk_table_clone().expect("disk table");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part_root = table.partition_path_bg(date).expect("partition root");
+        let desc = handle
+            .current_layout_desc_for_date(date)
+            .expect("layout desc");
+        let mut job = Job {
+            handle: Arc::clone(&handle),
+            table,
+            root: part_root.clone(),
+            date,
+            schema: handle.schema().to_vec(),
+            source_desc: desc,
+            expected_desc: desc,
+            suite: crate::compress::DEFAULT_SUITE,
+            plan_id: 0,
+            attempts: 0,
+            layout: None,
+            done: new_done(),
+            record_seq: 600_667_101,
+            clamp_released: false,
+            first_failure: None,
+        };
+        // Unique large seqs: a parallel test's latched small WAL
+        // seq would make `note_seal_published_for` a no-op via
+        // `bg_latch::holds_seq` and mask the ordering under test.
+        crate::bg_seal::note_seal_pending_for(&part_root, 600_667_101);
+        assert_eq!(
+            state.lowest_pending_seal_seq(),
+            Some(600_667_101),
+            "fixture: clamp registered for the job's record"
+        );
+        assert!(
+            !crate::bg_latch::holds_seq(&part_root, 600_667_101),
+            "fixture: no parallel latch may hold this seq"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sig = Arc::clone(&job.done);
+        let st = Arc::clone(&state);
+        let waiter = std::thread::spawn(move || {
+            settle_signal(&sig, Duration::from_millis(50));
+            let _ = tx.send(st.lowest_pending_seal_seq());
+        });
+        mark_done_success(&mut job, None);
+        let observed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("waiter must wake on the done signal");
+        waiter.join().expect("waiter thread");
+        assert_eq!(
+            observed, None,
+            "waiter woken by the done signal must find the clamp already released (#667)"
+        );
+        assert!(job.clamp_released, "settle must flag its one release");
+        // Exactly once (#492): a second settle attempt by this job
+        // must not release a fresh sibling share of another seq.
+        crate::bg_seal::note_seal_pending_for(&part_root, 600_667_102);
+        mark_done_success(&mut job, None);
+        assert_eq!(
+            state.lowest_pending_seal_seq(),
+            Some(600_667_102),
+            "second settle must not release another job's clamp share (#492)"
+        );
+        crate::bg_seal::note_seal_published_for(&part_root, 600_667_102);
+        assert_eq!(state.lowest_pending_seal_seq(), None);
+        eprintln!("bgorder667 compress: N=1 waiter sample at signal wake observed={observed:?}");
     }
 }

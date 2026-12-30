@@ -60,7 +60,7 @@ Options:
   --wal-sync <always|batch|none>  WAL fsync policy (default batch)
   --wal-dir <path>         WAL directory override (default <data-dir>/wal)
   --wal-segment-bytes <n>  WAL segment rotation size (default 67108864)
-  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; default 268435456 (256 MiB); 0 = unlimited (explicit opt-out; with --archive-wal the purge still never deletes a segment before it is archived)
+  --wal-retain-bytes <n>   Retain at most n bytes of sealed WAL segments; default 67108864 (64 MiB); 0 = unlimited (explicit opt-out; with --archive-wal the purge still never deletes a segment before it is archived)
   --wal-retain-segments <n> Retain at least n WAL segments; 0 = no minimum
   --archive-wal <dir>      Continuously archive WAL segments into <dir> (for point-in-time recovery with admin restore --until)
   --ack-mode <local|replicas=N>  Leader ack mode (default local; raft mode requires local)

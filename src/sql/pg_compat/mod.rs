@@ -27,6 +27,8 @@ use super::pg_catalog_schema::{CATALOG_COLUMNS, CATALOG_NAMES};
 use super::plan::LogicalPlan;
 
 use super::value::{format_float, format_timestamp_ns, QueryResult, SqlType, Value};
+mod asyncpg_intro;
+mod asyncpg_intro_texts;
 mod core;
 mod correlated;
 mod expand;
@@ -40,6 +42,9 @@ mod tests;
 mod virtual_defs;
 mod virtual_schema;
 mod walk;
+use self::asyncpg_intro::asyncpg_intro_execute;
+use self::asyncpg_intro::asyncpg_intro_result_columns;
+use self::asyncpg_intro::is_asyncpg_intro_query;
 use self::core::all_constraints;
 use self::core::boolean;
 use self::core::check_values_row_cap;

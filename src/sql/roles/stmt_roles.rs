@@ -15,6 +15,72 @@ pub(super) fn parse_error(msg: impl Into<String>) -> Error {
     Error::Parse(msg.into())
 }
 
+/// Whether an unquoted `ALTER ROLE ... SET` value word is a bare
+/// numeric literal in PostgreSQL's scanner sense (decimal with
+/// optional fraction/exponent, `0x`/`0b` base-0 forms, optional
+/// sign, leading-dot fraction). Used to tell a valid bare numeric
+/// (`= 5`, `= 1e3`, `= 0x10`) from trailing junk (`= 5s`).
+fn bare_numeric_literal(w: &str) -> bool {
+    let s = w.strip_prefix(['-', '+']).unwrap_or(w);
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let mut parts = hex.split('.');
+        let int = parts.next().unwrap_or_default();
+        let frac = parts.next();
+        return !int.is_empty()
+            && int.chars().all(|c| c.is_ascii_hexdigit())
+            && parts.next().is_none()
+            && frac.is_none_or(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+    if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        return !bin.is_empty() && bin.chars().all(|c| c == '0' || c == '1');
+    }
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut digits = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+            i += 1;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Whether an unquoted value word starts like a numeric literal but
+/// is not one (`5s`, `5000ms`, `5e`): PostgreSQL's scanner refuses
+/// these with `42601 trailing junk after numeric literal` (#545),
+/// even though the same text quoted is a valid timeout value.
+fn bare_numeric_junk(w: &str) -> bool {
+    let s = w.strip_prefix(['-', '+']).unwrap_or(w);
+    let starts_numeric = s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        || (s.starts_with('.') && s.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()));
+    starts_numeric && !bare_numeric_literal(w)
+}
+
 #[derive(Default)]
 pub(super) struct RoleOptions {
     pub(super) login: Option<bool>,
@@ -1107,6 +1173,13 @@ impl crate::Engine {
             // Anything else (other names, extra tokens) keeps the
             // historic accepted no-op; the esuyo names additionally
             // refuse an unknown role instead of being ignored (#513).
+            // #551: a start-only name (`port` postmaster, the internal
+            // names) instead refuses `55P02` in every single-name
+            // form (PG 18.7 oracle), after the syntax checks below —
+            // `RESET ALL` still succeeds. #545: the value must be
+            // introduced by `TO`/`=` and be a quoted string, a bare
+            // numeric literal, or an identifier; an unquoted
+            // `<number><unit>` refuses `42601` trailing junk.
             {
                 const TIMEOUT_GUCS: [&str; 7] = crate::sql::session_guc::TIMEOUT_GUCS;
                 const ESUYO_GUCS: [&str; 3] = [
@@ -1137,6 +1210,12 @@ impl crate::Engine {
                 // errors at "hour"), never an accepted no-op that
                 // silently ignores the requested timeout.
                 let mut extra_token: Option<String> = None;
+                // #545: scanner-level trailing junk (`5s` unquoted).
+                let mut trailing_junk: Option<String> = None;
+                // #551: start-only name whose single-name form passed
+                // every syntax check; refused 55P02 after them.
+                let mut immutable_msg: Option<String> = None;
+                let mut at_end_of_input = false;
                 let peek_text = |probe: &Cursor<'_>| -> String {
                     match probe.peek() {
                         Some(Tok::Word(w) | Tok::Ident(w) | Tok::Str(w)) => w.clone(),
@@ -1157,7 +1236,12 @@ impl crate::Engine {
                         }
                         return probe.at_end().then_some((stored_gucs.clone(), None));
                     }
-                    let guc = stored_gucs.iter().find(|g| **g == gname)?;
+                    let msg = crate::sql::session_guc::immutable_setting_message(&gname);
+                    let guc = stored_gucs.iter().find(|g| **g == gname).copied();
+                    // Other names keep the historic accepted no-op.
+                    if guc.is_none() && msg.is_none() {
+                        return None;
+                    }
                     if !is_set {
                         if !probe.at_end()
                             && matches!(probe.peek_word(), Some("set") | Some("reset"))
@@ -1166,15 +1250,64 @@ impl crate::Engine {
                         } else if !probe.at_end() {
                             extra_token = Some(peek_text(&probe));
                         }
-                        return probe.at_end().then_some((vec![guc], None));
+                        if probe.at_end() {
+                            if let Some(m) = msg {
+                                immutable_msg = Some(m);
+                                return None;
+                            }
+                            return Some((vec![guc.unwrap()], None));
+                        }
+                        return None;
                     }
-                    probe.eat_word("to");
-                    probe.eat_sym('=');
-                    let value = match probe.next()? {
-                        Tok::Word(w) | Tok::Ident(w) | Tok::Str(w) => w,
-                        Tok::Sym(c) => {
-                            extra_token = Some(c.to_string());
-                            return None;
+                    // The value must be introduced by TO or `=`
+                    // (PG 18.7: `SET x '5s'` is 42601 at the value;
+                    // `= = '5s'` is 42601 at the second `=`).
+                    let separated = probe.eat_word("to") || probe.eat_sym('=');
+                    if !separated {
+                        if probe.at_end() {
+                            at_end_of_input = true;
+                        } else {
+                            extra_token = Some(peek_text(&probe));
+                        }
+                        return None;
+                    }
+                    let value: String = if probe.peek() == Some(&Tok::Sym('.'))
+                        && matches!(
+                            probe.toks.get(probe.pos + 1),
+                            Some(Tok::Word(w))
+                                if w.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                        ) {
+                        // Leading-dot bare numeric (`.5`).
+                        probe.next();
+                        match probe.next() {
+                            Some(Tok::Word(w)) => {
+                                let v = format!(".{w}");
+                                if bare_numeric_junk(&v) {
+                                    trailing_junk = Some(v);
+                                    return None;
+                                }
+                                v
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        match probe.next() {
+                            None => {
+                                at_end_of_input = true;
+                                return None;
+                            }
+                            Some(Tok::Word(w)) => {
+                                if bare_numeric_junk(&w) {
+                                    trailing_junk = Some(w);
+                                    return None;
+                                }
+                                w
+                            }
+                            Some(Tok::Ident(w) | Tok::Str(w)) => w,
+                            Some(Tok::Sym(c)) => {
+                                extra_token = Some(c.to_string());
+                                return None;
+                            }
                         }
                     };
                     if !probe.at_end() && matches!(probe.peek_word(), Some("set") | Some("reset")) {
@@ -1189,12 +1322,22 @@ impl crate::Engine {
                     // validators below and refuses 22023 there, as
                     // PostgreSQL does, instead of falling through to
                     // the historic accepted no-op (#527).
+                    if let Some(m) = msg {
+                        immutable_msg = Some(m);
+                        return None;
+                    }
+                    let guc = guc.unwrap();
                     if value.eq_ignore_ascii_case("default") {
                         Some((vec![guc], None))
                     } else {
                         Some((vec![guc], Some(value)))
                     }
                 })();
+                if let Some(junk) = trailing_junk {
+                    return Err(parse_error(format!(
+                        "trailing junk after numeric literal at or near \"{junk}\""
+                    )));
+                }
                 if let Some(clause) = multi_clause {
                     return Err(parse_error(format!(
                         "syntax error at or near \"{}\"",
@@ -1203,6 +1346,18 @@ impl crate::Engine {
                 }
                 if let Some(tok) = extra_token {
                     return Err(parse_error(format!("syntax error at or near \"{tok}\"")));
+                }
+                if at_end_of_input {
+                    return Err(parse_error("syntax error at end of input"));
+                }
+                // #551: syntax is clean, so the start-only refusal
+                // applies — but a missing role refuses 42704 first
+                // (PG 18.7 oracle order).
+                if let Some(msg) = immutable_msg {
+                    if self.role_def(&name).is_none() && name != ident.bootstrap_user {
+                        return Err(Error::UndefinedRole(name.clone()));
+                    }
+                    return Err(Error::ParameterCannotBeChanged(msg));
                 }
                 if let Some((gucs, value)) = action {
                     if self.role_def(&name).is_some() || name == ident.bootstrap_user {

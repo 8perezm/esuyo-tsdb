@@ -1795,6 +1795,46 @@ fn parent_sync_fault_check() -> Result<()> {
     Ok(())
 }
 
+// Test-only pause hook fired at named points inside
+// `install_snapshot`'s root swap (#516 regression tests): point 1 =
+// after the engine/WAL are closed for the swap, point 2 = mid-swap
+// (after the exchange, or after the first rename on the fallback
+// two-rename path). The hook lets a test give a second process its
+// chance to open the root at exactly that instant. Thread-local,
+// like the other fault hooks, and absent from production builds.
+#[cfg(any(test, feature = "fault-inject"))]
+type SwapPauseHook = std::sync::Arc<dyn Fn(i64) + Send + Sync>;
+
+#[cfg(any(test, feature = "fault-inject"))]
+thread_local! {
+    static SNAPSHOT_SWAP_PAUSE_HOOK: std::cell::RefCell<Option<(i64, SwapPauseHook)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arm the snapshot-swap pause hook on the calling thread; it
+/// fires at every swap point >= `point` (1, then 2) while armed.
+/// Pass `None` to disarm.
+#[cfg(any(test, feature = "fault-inject"))]
+pub fn set_snapshot_swap_pause_hook(point: i64, hook: Option<SwapPauseHook>) {
+    SNAPSHOT_SWAP_PAUSE_HOOK.with(|h| *h.borrow_mut() = hook.map(|hk| (point, hk)));
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn snapshot_swap_pause(point: i64) {
+    let hook = SNAPSHOT_SWAP_PAUSE_HOOK.with(|h| {
+        h.borrow()
+            .as_ref()
+            .filter(|(p, _)| *p <= point)
+            .map(|(_, hk)| std::sync::Arc::clone(hk))
+    });
+    if let Some(hk) = hook {
+        hk(point);
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn snapshot_swap_pause(_point: i64) {}
+
 // Test-only fault hook for the phase-2 copy: unlink the next capped
 // source file whose relative path ends with the armed suffix, just
 // before it is opened. This deterministically reproduces the race
@@ -1875,6 +1915,48 @@ fn sync_incoming_dirs(incoming_dir: &Path) -> Result<()> {
         crate::partition::sync_dir(d)?;
     }
     Ok(())
+}
+
+/// Atomically exchange two directories with
+/// `renameat2(RENAME_EXCHANGE)` (Linux): both paths keep naming a
+/// directory at every instant - there is no path-missing window
+/// between the outgoing tree leaving the root path and the
+/// incoming tree landing on it, so a second process can never
+/// create or reconcile a fresh root inside the swap (#516).
+/// Filesystem locks held on either directory follow their inodes.
+/// Any error (older kernel, filesystem without exchange support,
+/// non-Linux platform) makes the caller fall back to the
+/// two-rename swap.
+fn rename_exchange_dirs(a: &Path, b: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ca = std::ffi::CString::new(a.as_os_str().as_bytes())
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let cb = std::ffi::CString::new(b.as_os_str().as_bytes())
+            .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let r = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                ca.as_ptr(),
+                libc::AT_FDCWD,
+                cb.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(Error::Io(std::io::Error::last_os_error()))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (a, b);
+        Err(Error::Io(std::io::Error::other(
+            "atomic directory exchange unsupported on this platform",
+        )))
+    }
 }
 
 fn rename_with_retry(from: &Path, to: &Path) -> Result<()> {
@@ -1980,15 +2062,18 @@ pub fn install_snapshot(
     // swap (F-03 secondary): receiver files are fsynced
     // individually, but their sub-directories were not.
     sync_incoming_dirs(incoming_dir)?;
-    // #514 round 4: take the exclusive directory lock on the
-    // incoming tree BEFORE any rename, and stash it for the hot
-    // guard reacquired after the swap. The lock follows the inode
-    // through `<root>.incoming-* -> <root>`, so the new tree is
-    // protected from before it lands until the engine reopens on
-    // it; the follower's ancestor shared locks (held by its
-    // Database across the swap) keep enclosing roots refused for
-    // the whole install. An unsupported filesystem falls back to
-    // the `.lock` file only, with a warning logged.
+    // #514 round 4 + #516: take the exclusive directory lock AND
+    // the exclusive `.lock` file lock on the incoming tree BEFORE
+    // any rename, and stash them for the hot guard reacquired
+    // after the swap. Both locks follow their inodes through
+    // `<root>.incoming-* -> <root>`, and the outgoing tree's pair
+    // stays held across the swap too (see `release_root_lock`),
+    // so the tree at the root path is locked - directory and
+    // `.lock` alike - at every instant of the install; the
+    // follower's ancestor shared locks (held by its Database
+    // across the swap) keep enclosing roots refused throughout.
+    // An unsupported filesystem falls back to the `.lock` file
+    // locks only, with a warning logged.
     let prepared_dir_lock = crate::database::prepare_dir_lock_exclusive(incoming_dir)?;
     engine.stash_snapshot_dir_lock(prepared_dir_lock);
     let _barrier = state.pipeline_barrier_begin()?;
@@ -2022,6 +2107,7 @@ pub fn install_snapshot(
         reopen_engine(engine, state);
         return Err(e);
     }
+    snapshot_swap_pause(1);
     let suffix = if preserve_diverged {
         format!(".diverged-{}", ts_suffix())
     } else {
@@ -2029,46 +2115,99 @@ pub fn install_snapshot(
     };
     let aside = sibling_with_suffix(&root, &suffix);
     let root_existed = root.exists();
-    if root_existed {
-        if let Err(e) = rename_with_retry(&root, &aside) {
-            reopen_engine(engine, state);
-            return Err(e);
-        }
-        // F-03: journal the first rename before proceeding. Without
-        // the parent sync, power loss can revert it independently
-        // of the second rename, leaving no root at all (startup
-        // reconciliation in `Database::open` is the backstop).
-        if let Err(e) = sync_parent_of(&aside) {
-            let _ = rename_with_retry(&aside, &root);
+    // Where the outgoing tree lives after the swap: normally the
+    // `.old-*`/`.diverged-*` aside name. If the post-exchange move
+    // to that name fails, the outgoing tree stays at the incoming
+    // path (the exchange put it there) and rollback/cleanup use
+    // that location instead.
+    let mut effective_aside = aside.clone();
+    let mut swapped = false;
+    if root_existed && rename_exchange_dirs(&root, incoming_dir).is_ok() {
+        // #516: one atomic exchange - the root path names the old
+        // tree up to the syscall and the incoming tree from it;
+        // both trees' directory + `.lock` locks (held across the
+        // swap) follow their inodes, so no second process can
+        // take the root at any instant, and a crash here leaves
+        // either tree at the root (never none, as the two-rename
+        // path could between its renames).
+        snapshot_swap_pause(2);
+        swapped = true;
+        // F-03: journal the exchange before proceeding. One
+        // parent sync covers both entries (single syscall, single
+        // parent directory).
+        if let Err(e) = sync_parent_of(&root) {
+            // Exchange back, restoring the old tree at the root.
+            let _ = rename_exchange_dirs(&root, incoming_dir);
             let _ = sync_parent_of(&root);
             reopen_engine(engine, state);
             return Err(e);
         }
+        // The outgoing tree now sits at `incoming_dir`; give it
+        // its aside name as on the two-rename path. This rename
+        // does not touch the root path, so it opens no window
+        // there even if it fails (the tree just stays put).
+        if rename_with_retry(incoming_dir, &aside).is_ok() {
+            if let Err(e) = sync_parent_of(&aside) {
+                // The aside rename landed but is not journaled:
+                // roll back exactly like the post-swap sync
+                // failure on the two-rename path below.
+                let rejected = sibling_with_suffix(&root, &format!(".rejected-{}", ts_suffix()));
+                if rename_with_retry(&root, &rejected).is_ok() {
+                    let _ = sync_parent_of(&rejected);
+                    let _ = rename_with_retry(&aside, &root);
+                    let _ = sync_parent_of(&root);
+                    let _ = fs::remove_dir_all(&rejected);
+                }
+                reopen_engine(engine, state);
+                return Err(e);
+            }
+        } else {
+            effective_aside = incoming_dir.to_path_buf();
+        }
     }
-    if let Err(e) = rename_with_retry(incoming_dir, &root) {
-        // Roll back.
+    if !swapped {
         if root_existed {
-            let _ = rename_with_retry(&aside, &root);
-            let _ = sync_parent_of(&root);
+            if let Err(e) = rename_with_retry(&root, &aside) {
+                reopen_engine(engine, state);
+                return Err(e);
+            }
+            snapshot_swap_pause(2);
+            // F-03: journal the first rename before proceeding. Without
+            // the parent sync, power loss can revert it independently
+            // of the second rename, leaving no root at all (startup
+            // reconciliation in `Database::open` is the backstop).
+            if let Err(e) = sync_parent_of(&aside) {
+                let _ = rename_with_retry(&aside, &root);
+                let _ = sync_parent_of(&root);
+                reopen_engine(engine, state);
+                return Err(e);
+            }
         }
-        reopen_engine(engine, state);
-        return Err(e);
-    }
-    if let Err(e) = sync_parent_of(&root) {
-        // The swap is not journaled: move the incoming tree aside
-        // (rejected, caller can re-download) and restore the old
-        // root before reopening.
-        let rejected = sibling_with_suffix(&root, &format!(".rejected-{}", ts_suffix()));
-        if rename_with_retry(&root, &rejected).is_ok() {
-            let _ = sync_parent_of(&rejected);
+        if let Err(e) = rename_with_retry(incoming_dir, &root) {
+            // Roll back.
             if root_existed {
                 let _ = rename_with_retry(&aside, &root);
                 let _ = sync_parent_of(&root);
             }
-            let _ = fs::remove_dir_all(&rejected);
+            reopen_engine(engine, state);
+            return Err(e);
         }
-        reopen_engine(engine, state);
-        return Err(e);
+        if let Err(e) = sync_parent_of(&root) {
+            // The swap is not journaled: move the incoming tree aside
+            // (rejected, caller can re-download) and restore the old
+            // root before reopening.
+            let rejected = sibling_with_suffix(&root, &format!(".rejected-{}", ts_suffix()));
+            if rename_with_retry(&root, &rejected).is_ok() {
+                let _ = sync_parent_of(&rejected);
+                if root_existed {
+                    let _ = rename_with_retry(&aside, &root);
+                    let _ = sync_parent_of(&root);
+                }
+                let _ = fs::remove_dir_all(&rejected);
+            }
+            reopen_engine(engine, state);
+            return Err(e);
+        }
     }
     // Reopen the WAL reset to the snapshot base and rediscover tables.
     // applied_seq is advanced only after the catalog is whole again, so
@@ -2110,11 +2249,11 @@ pub fn install_snapshot(
         // removed; the caller can re-download) and reopen on the old
         // tree. `applied_seq` was not advanced yet, so replay state
         // stays consistent with the restored root.
-        if root_existed && aside.exists() {
+        if root_existed && effective_aside.exists() {
             let rejected = sibling_with_suffix(&root, &format!(".rejected-{}", ts_suffix()));
             if rename_with_retry(&root, &rejected).is_ok() {
                 let _ = sync_parent_of(&rejected);
-                let _ = rename_with_retry(&aside, &root);
+                let _ = rename_with_retry(&effective_aside, &root);
                 let _ = sync_parent_of(&root);
                 let _ = fs::remove_dir_all(&rejected);
                 let _ = sync_parent_of(&rejected);
@@ -2250,10 +2389,10 @@ pub fn install_snapshot(
     state.clear_layout_fence(manifest.seq)?;
     // Success: remove the old root unless preserving divergence.
     if root_existed && !preserve_diverged {
-        let _ = fs::remove_dir_all(&aside);
+        let _ = fs::remove_dir_all(&effective_aside);
         // Journal the deletion so the old tree cannot resurrect as
         // a stale sibling next to the live root.
-        let _ = sync_parent_of(&aside);
+        let _ = sync_parent_of(&effective_aside);
     }
     Ok(())
 }

@@ -683,13 +683,21 @@ pub fn apply_function_scalar(
             let tstz_mode = arg_tys.contains(&SqlType::TimestampTz);
             debug_assert!(arg_tys.is_empty() || arg_tys[0] == arg_tys[1.min(arg_tys.len() - 1)]);
             let zone = tz::current_zone();
-            let wall_arg = |s: ScalarRef<'_>| -> Result<i64> {
-                let ns = scalar_to_timestamp(s)?.unwrap_or(0);
-                Ok(if tstz_mode { zone.utc_to_wall(ns) } else { ns })
+            let a_ns = scalar_to_timestamp(a)?.unwrap_or(0);
+            let b_ns = scalar_to_timestamp(b)?.unwrap_or(0);
+            // PG's age flips on the argument *instants* (for plain
+            // timestamps the wall readings are the instants); in
+            // timestamptz mode the field difference still runs over
+            // the session-zone wall readings (#652 fold case).
+            let (a_wall, b_wall) = if tstz_mode {
+                (zone.utc_to_wall(a_ns), zone.utc_to_wall(b_ns))
+            } else {
+                (a_ns, b_ns)
             };
             Ok(Value::Interval(tz::age_interval(
-                wall_arg(a)?,
-                wall_arg(b)?,
+                a_wall,
+                b_wall,
+                a_ns < b_ns,
             )))
         }
         "timezone" | "__at_time_zone" => {

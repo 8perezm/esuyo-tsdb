@@ -891,9 +891,13 @@ fn truncated_wal_head_reopens_213() {
 #[test]
 fn wal_retain_default_is_bounded_591() {
     let cfg = ReplConfig::default();
+    // Round 2 (#591): 256 MiB was never crossed in the 340-min soak
+    // (~201 MiB written, wal_first_seq stayed 1); the default is now
+    // one 64 MiB segment so the purge begins at the first rotation
+    // past the budget. Expectation change recorded in the r2 report.
     assert_eq!(
-        cfg.wal_retain_bytes, 268_435_456,
-        "default WAL retention budget must be bounded (256 MiB, #591)"
+        cfg.wal_retain_bytes, 67_108_864,
+        "default WAL retention budget must be bounded (64 MiB, #591 r2)"
     );
     assert_eq!(
         cfg.wal_retain_segments, 0,
@@ -1030,6 +1034,210 @@ fn mem_engine_wal_is_never_purged_591() {
         other => panic!("mem restart after retention sweep: {other:?}"),
     }
     eprintln!("mem_engine_wal_is_never_purged_591 cases examined: N=2");
+}
+
+/// Issue #591 round 2: the soak-316 re-check wrote ~201 MiB of WAL in
+/// 340 min at fixed live rows and `wal_first_seq` stayed 1 — not because
+/// purge was blocked (the certified floors advance under churn, proven
+/// by the seal/delete test below and the r2 runtime harness), but
+/// because the 256 MiB default budget was never crossed: at soak churn
+/// rates the first purge was ~7 h away. The default budget is now
+/// 64 MiB (one default segment), so writing just over 64 MiB must purge
+/// in-process with no restart. Negative control: on the pre-fix tree
+/// (256 MiB default) this same fixed 72 MiB volume leaves
+/// `first_seq == 1` and the byte assertion fails for the same reason
+/// the soak showed no purge.
+#[test]
+fn wal_default_retain_purges_past_budget_591_r2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    // Default retention budget (whatever `ReplConfig::default()` says);
+    // only the segment size is shrunk so the volume fits in-memory index
+    // limits. The written volume is a FIXED 72 MiB (just over the
+    // 64 MiB round-2 default), never derived from the default — deriving
+    // it from the constant would pass on the pre-fix tree too.
+    let rcfg = ReplConfig {
+        wal_segment_bytes: 8192,
+        initial_role: Some(Role::Leader),
+        ..Default::default()
+    };
+    let state = ReplState::new(root.clone(), rcfg.clone()).expect("repl state");
+    state.set_role(Role::Leader).expect("leader");
+    let wal = Arc::new(Wal::open(root.join("wal"), cfg(8192, WalSync::None)).expect("wal"));
+    state.attach_wal(Arc::clone(&wal));
+    let target = 72 * 1024 * 1024u64;
+    let mut last = 0u64;
+    let mut i = 0u64;
+    while wal.logical_bytes() <= target {
+        last = wal.append(append_kind(i), 1).expect("append").seq;
+        i += 1;
+    }
+    state.set_applied(last).expect("set applied");
+    state.apply_retention().expect("retention sweep");
+    assert!(
+        wal.first_seq() > 1,
+        "default-budget WAL not purged after {target} logical bytes \
+         (first={} last={} bytes={}) — the #591 r2 soak shape",
+        wal.first_seq(),
+        wal.last_seq(),
+        wal.logical_bytes()
+    );
+    assert!(
+        wal.logical_bytes() <= 64 * 1024 * 1024 + 2 * 8192,
+        "WAL not bounded near the 64 MiB default budget: {} bytes",
+        wal.logical_bytes()
+    );
+    wal.close().expect("close wal");
+    drop(state);
+    // Restart view: persisted floors must cover the retained head.
+    let reopened = ReplState::new(root.clone(), rcfg).expect("reopen state");
+    let wal2 = Wal::open(root.join("wal"), cfg(8192, WalSync::Batch)).expect("reopen wal");
+    assert!(
+        wal2.first_seq() <= reopened.persisted_synced_seq() + 1,
+        "restart would lose acked-but-unsynced records: first={} synced={}",
+        wal2.first_seq(),
+        reopened.persisted_synced_seq()
+    );
+    assert!(
+        wal2.first_seq() <= reopened.persisted_seal_synced_seq() + 1,
+        "restart would lose seal records: first={} seal={}",
+        wal2.first_seq(),
+        reopened.persisted_seal_synced_seq()
+    );
+    assert!(wal2.read_at(last).expect("read tail").is_some());
+    wal2.close().expect("close wal2");
+    eprintln!("wal_default_retain_purges_past_budget_591_r2 cases examined: N={i}");
+}
+
+/// Issue #591 round 2 safety under the exact soak shape: insert +
+/// ring-delete + periodic SEAL churn on a disk engine with a small
+/// retention budget must purge in-process (no restart), and every
+/// acknowledged live row must survive a reopen (the unit-level
+/// kill -9 equivalent: state was persisted by the sweep before any
+/// unlink). This guards the seal-publish interaction the first-round
+/// insert-only tests never exercised.
+#[test]
+fn wal_retention_under_seal_delete_churn_591_r2() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let mk = |root: &std::path::Path| {
+        let rcfg = ReplConfig {
+            wal_segment_bytes: 1024,
+            wal_retain_bytes: 8192,
+            wal_retain_segments: 0,
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        };
+        let state = ReplState::new(root.to_path_buf(), rcfg.clone()).expect("repl state");
+        state.set_role(Role::Leader).expect("leader");
+        let engine = Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..EngineOptions::default()
+                },
+            )
+            .expect("open engine"),
+        );
+        (engine, state, rcfg)
+    };
+    let (engine, state, rcfg) = mk(&root);
+    engine
+        .execute(
+            "CREATE TABLE w591 (id LONG, ts TIMESTAMP, sym SYMBOL, px DOUBLE) CLUSTER BY (sym)",
+        )
+        .expect("create");
+    let dates = [
+        "2026-12-01",
+        "2026-12-02",
+        "2026-12-03",
+        "2026-12-04",
+        "2026-12-05",
+    ];
+    let mut live: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+    let mut next_id = 1u64;
+    let mut model = 0i64;
+    for round in 0..40u64 {
+        let d = dates[(round % 5) as usize];
+        let ids: Vec<u64> = (0..60)
+            .map(|_| {
+                let id = next_id;
+                next_id += 1;
+                id
+            })
+            .collect();
+        let vals: Vec<String> = ids
+            .iter()
+            .map(|id| format!("({id},'{d} 01:02:03','AAPL',1.5)"))
+            .collect();
+        engine
+            .execute(&format!(
+                "INSERT INTO w591 (id,ts,sym,px) VALUES {}",
+                vals.join(",")
+            ))
+            .expect("insert batch");
+        live.extend(ids.iter().copied());
+        model += ids.len() as i64;
+        // Ring delete oldest once the live ring passes the cap.
+        let mut batch: Vec<u64> = Vec::new();
+        while live.len() > 600 && batch.len() < 120 {
+            batch.push(live.pop_front().expect("ring"));
+        }
+        if !batch.is_empty() {
+            engine
+                .execute(&format!(
+                    "DELETE FROM w591 WHERE id IN ({})",
+                    batch
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+                .expect("ring delete");
+            model -= batch.len() as i64;
+        }
+        if round % 4 == 3 {
+            engine
+                .execute(&format!(
+                    "SEAL TABLE w591 FOR DATE '{}'",
+                    dates[((round / 4) % 5) as usize]
+                ))
+                .expect("seal");
+        }
+        state.apply_retention().expect("retention sweep");
+    }
+    // Seal publishes settle asynchronously; poll the sweep until the
+    // pending-seal clamp releases and the head advances.
+    let wal = state.wal().expect("wal attached");
+    let mut advanced = false;
+    for _ in 0..100 {
+        state.apply_retention().expect("retention poll");
+        if wal.first_seq() > 1 {
+            advanced = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        advanced,
+        "WAL head never advanced under seal+delete churn (first={})",
+        wal.first_seq()
+    );
+    drop(wal);
+    drop(engine);
+    drop(state);
+    // Reopen (restart view): every acknowledged live row survives.
+    let (engine2, _state2, _rcfg2) = mk(&root);
+    match engine2.execute("SELECT COUNT(*) FROM w591") {
+        Ok(esuyo_tsdb::QueryResult::Rows(rs)) => match rs.rows().first().and_then(|r| r.first()) {
+            Some(esuyo_tsdb::Value::Long(n)) => assert_eq!(*n, model, "live rows after reopen"),
+            other => panic!("unexpected count value {other:?}"),
+        },
+        other => panic!("reopen after churn retention: {other:?}"),
+    }
+    let _ = rcfg;
+    eprintln!("wal_retention_under_seal_delete_churn_591_r2 cases examined: N=40");
 }
 
 /// Review N3: a background standby prefill must be joined and its temp

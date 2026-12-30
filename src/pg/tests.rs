@@ -1456,6 +1456,27 @@ fn engine_error_sqlstate_mapping() {
         )),
         "2BP01"
     );
+    // #600: CLUSTER BY on a non-SYMBOL column is a datatype
+    // mismatch (42804), not XX000. Other column type mismatches
+    // (internal append invariants) keep XX000.
+    assert_eq!(
+        code_of(&EngineError::ColumnTypeMismatch {
+            column: "n".to_string(),
+            expected: crate::types::ColumnType::Symbol,
+            found: crate::types::ColumnType::Int,
+        }),
+        "42804",
+        "CLUSTER BY non-SYMBOL column must not surface as XX000 (#600)"
+    );
+    assert_eq!(
+        code_of(&EngineError::ColumnTypeMismatch {
+            column: "qty".to_string(),
+            expected: crate::types::ColumnType::Long,
+            found: crate::types::ColumnType::Float,
+        }),
+        "XX000",
+        "non-CLUSTER-BY type mismatches stay internal"
+    );
     assert_eq!(
         code_of(&EngineError::PartitionClosed(
             crate::types::Date::parse("2026.12.11").expect("date")
@@ -1651,6 +1672,30 @@ fn binary_array_param_decodes_to_array_text() {
     assert_eq!(
         decode_binary(1020, &bytes).ok(),
         Some(Value::Text("{1,NULL,3}".to_string()))
+    );
+}
+
+#[test]
+fn binary_oid_and_oid_array_params_decode() {
+    // #665: asyncpg binds its codec-introspection type list as a binary
+    // oid[] (elem OID 26, 4-byte unsigned elements). The element decode
+    // fell through to the UTF-8 text arm and was rejected.
+    assert_eq!(
+        decode_binary(26, &1007u32.to_be_bytes()).ok(),
+        Some(Value::Long(1007))
+    );
+    assert!(decode_binary(26, &[1, 2]).is_err());
+    let mut bytes: Vec<u8> = Vec::new();
+    for v in [1i32, 0, 26, 2, 1] {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    for elem in [1007u32, 23] {
+        bytes.extend_from_slice(&4i32.to_be_bytes());
+        bytes.extend_from_slice(&elem.to_be_bytes());
+    }
+    assert_eq!(
+        decode_binary(1028, &bytes).ok(),
+        Some(Value::Text("{1007,23}".to_string()))
     );
 }
 

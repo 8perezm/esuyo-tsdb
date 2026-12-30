@@ -723,6 +723,33 @@ fn mark_done(
     cv.notify_all();
 }
 
+/// Release this job's seal-watermark clamp share, exactly once
+/// (#492: the clamp is counted per job; the flag keeps every other
+/// settle site from releasing a second time and stealing a
+/// sibling's share).
+fn release_clamp(job: &mut Job) {
+    if job.record_seq > 0 && !job.clamp_released {
+        crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
+        job.clamp_released = true;
+    }
+}
+
+/// Settle `job` successfully: release its seal-watermark clamp share
+/// BEFORE signalling done (#667, the same ordering as bg_seal #525).
+/// The done signal is the settle contract every barrier waits on
+/// (`wait_all_settled`, `wait_vacuum_result_settled`): a waiter woken
+/// by it must be able to checkpoint past this record at once.
+/// Releasing only afterwards in the worker-loop fallback left a
+/// window in which the publish (or deterministic no-op) had settled
+/// and the signal had fired but the clamp still held. Failure
+/// settles (`fail`, including the worker panic path) do NOT release:
+/// they latch first, and the clamp stays held for restart replay
+/// (#492/#404) — that decision is likewise taken before signalling.
+fn mark_done_success(job: &mut Job, outcome: Option<VacuumOutcome>) {
+    release_clamp(job);
+    mark_done(&job.done, None, outcome);
+}
+
 /// Whether `signal` settled successfully: done with no recorded
 /// error. Only a successful settle may release the record's
 /// seal-watermark clamp (see the worker).
@@ -780,10 +807,14 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         // checkpoint advance the seal watermark past the vacuum
         // record and retention purge its redo, diverging this
         // node's layout from the leader's silently.
-        // #492: exactly one release per job — a job that already
-        // released at its pre-checkpoint site must not release
-        // again here (the clamp is counted per job; a second
-        // release would steal a sibling's share).
+        // #492/#667: exactly one release per job — a job that already
+        // released at its pre-signal settle (`mark_done_success`, or
+        // the pre-checkpoint publish site) must not release again
+        // here (the clamp is counted per job; a second release would
+        // steal a sibling's share). This fallback only covers a
+        // successful settle that somehow bypassed those sites; the
+        // normal success paths release BEFORE the done signal so a
+        // woken waiter can certify past the record at once (#667).
         if job.record_seq > 0 && !job.clamp_released && settled_ok(&job.done) {
             crate::bg_seal::note_seal_published_for(&job.root, job.record_seq);
         }
@@ -844,7 +875,11 @@ pub(crate) fn forget_slot(part_root: &Path, date: Date) {
 }
 
 /// Settle `job` FAILED, latching it first when a log record
-/// scheduled it.
+/// scheduled it. The latch-before-signal order is the failure
+/// half of the settle contract (#667): a woken waiter reads the
+/// latched error with the clamp still held for restart replay
+/// (never released on failure, #492/#404) — the release decision
+/// is taken before the signal on every path, success included.
 fn fail(job: &Job, err: (std::io::ErrorKind, String)) {
     crate::bg_latch::latch(
         crate::bg_latch::Worker::Vacuum,
@@ -913,7 +948,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
     }
     loop {
         if target_retired(job) {
-            mark_done(&job.done, None, None);
+            mark_done_success(job, None);
             return;
         }
         // #483/#484 round 4: certify in the worker, once, just
@@ -1005,7 +1040,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         // A live UPDATE overlay is work even with zero tombstones: the
         // rewrite bakes it (UPDATE design §4.5).
         if fence_vacuum(&job.fence) == 0 && job.fence.updated.is_none() {
-            mark_done(&job.done, None, None);
+            mark_done_success(job, None);
             return;
         }
         let t0 = Instant::now();
@@ -1057,7 +1092,11 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                     s.publishes += 1;
                     s.last_publish_ms = outcome.elapsed_ms;
                 });
-                mark_done(&job.done, None, Some(outcome));
+                // #667: release-before-signal for the publish-ok
+                // subcase that took no deletions and baked no
+                // overlay (the branch above releases only when
+                // work landed); already-released jobs are a no-op.
+                mark_done_success(job, Some(outcome));
                 return;
             }
             Err(PublishError::Fence) => {
@@ -1097,7 +1136,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                     }
                     continue;
                 }
-                mark_done(&job.done, None, None);
+                mark_done_success(job, None);
                 return;
             }
             Err(PublishError::Io(kind, msg)) => {
@@ -1295,5 +1334,114 @@ mod tests {
             )),
             "failed settle must keep the clamp for restart replay"
         );
+    }
+
+    /// #667: a successful settle must release the job's
+    /// seal-watermark clamp BEFORE signalling done (the bg_seal
+    /// #525 ordering). A waiter thread woken by the done signal
+    /// samples the clamp at wake time and must already find it
+    /// released; on the old order (signal first, release only in
+    /// the worker-loop fallback afterwards) the sample could race
+    /// the fallback — with a delayed fallback release it
+    /// deterministically still saw the seq pending (negative
+    /// control, N=1 waiter sample). Also pins exactly-once (#492):
+    /// a second settle must not steal a sibling share.
+    #[test]
+    fn success_settle_releases_clamp_before_signal_667() {
+        use crate::repl::state::{ReplConfig, ReplMode, ReplState};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = Arc::new(
+            ReplState::new(
+                root.clone(),
+                ReplConfig {
+                    mode: ReplMode::Manual,
+                    node_id: "bgorder667-vacuum".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("repl state"),
+        );
+        crate::bg_seal::register_repl_state(root.clone(), &state);
+        let engine = Arc::new(
+            crate::Engine::open_with_options(
+                &root,
+                crate::EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        );
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, n LONG)")
+            .expect("create");
+        engine
+            .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1)")
+            .expect("insert");
+        let handle = engine.lookup_table("t").expect("handle");
+        let table = handle.disk_table_clone().expect("disk table");
+        let date = Date::new(2026, 12, 11).expect("date");
+        let part_root = table.partition_path_bg(date).expect("partition root");
+        let fence =
+            crate::vacuum::vacuum_fence_of(&part_root, handle.schema(), handle.schema_version())
+                .expect("fence");
+        let mut job = Job {
+            handle: Arc::clone(&handle),
+            table,
+            root: part_root.clone(),
+            date,
+            schema: handle.schema().to_vec(),
+            fence,
+            attempts: 0,
+            explicit: false,
+            layout: None,
+            done: new_done(),
+            record_seq: 600_667_001,
+            clamp_released: false,
+            first_failure: None,
+        };
+        // Unique large seqs: a parallel test's latched small WAL
+        // seq would make `note_seal_published_for` a no-op via
+        // `bg_latch::holds_seq` and mask the ordering under test.
+        crate::bg_seal::note_seal_pending_for(&part_root, 600_667_001);
+        assert_eq!(
+            state.lowest_pending_seal_seq(),
+            Some(600_667_001),
+            "fixture: clamp registered for the job's record"
+        );
+        assert!(
+            !crate::bg_latch::holds_seq(&part_root, 600_667_001),
+            "fixture: no parallel latch may hold this seq"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sig = Arc::clone(&job.done);
+        let st = Arc::clone(&state);
+        let waiter = std::thread::spawn(move || {
+            let _ = settle_signal(&sig, Duration::from_millis(50), &|| Ok(()));
+            let _ = tx.send(st.lowest_pending_seal_seq());
+        });
+        mark_done_success(&mut job, None);
+        let observed = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("waiter must wake on the done signal");
+        waiter.join().expect("waiter thread");
+        assert_eq!(
+            observed, None,
+            "waiter woken by the done signal must find the clamp already released (#667)"
+        );
+        assert!(job.clamp_released, "settle must flag its one release");
+        // Exactly once (#492): a second settle attempt by this job
+        // must not release a fresh sibling share of another seq.
+        crate::bg_seal::note_seal_pending_for(&part_root, 600_667_002);
+        mark_done_success(&mut job, None);
+        assert_eq!(
+            state.lowest_pending_seal_seq(),
+            Some(600_667_002),
+            "second settle must not release another job's clamp share (#492)"
+        );
+        crate::bg_seal::note_seal_published_for(&part_root, 600_667_002);
+        assert_eq!(state.lowest_pending_seal_seq(), None);
+        eprintln!("bgorder667 vacuum: N=1 waiter sample at signal wake observed={observed:?}");
     }
 }

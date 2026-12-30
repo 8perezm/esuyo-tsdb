@@ -93,7 +93,7 @@ pub(super) fn lex(sql: &str) -> Vec<Tok> {
                     i = bytes.len();
                 }
             }
-            b'(' | b')' | b',' | b'.' | b';' | b'*' => {
+            b'(' | b')' | b',' | b'.' | b';' | b'*' | b'=' => {
                 out.push(Tok::Sym(b as char));
                 i += 1;
             }

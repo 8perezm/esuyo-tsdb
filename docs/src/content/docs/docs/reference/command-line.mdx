@@ -75,7 +75,7 @@ See [Durability](/docs/run/durability/).
 | `--wal-sync <always\|batch\|none>` | `batch` | when the log is flushed to disk |
 | `--wal-dir <path>` | `<data-dir>/wal` | log folder |
 | `--wal-segment-bytes <n>` | `67108864` | size of one log file |
-| `--wal-retain-bytes <n>` | `268435456` (256 MiB); `0` is unlimited | cap on sealed log files |
+| `--wal-retain-bytes <n>` | `67108864` (64 MiB); `0` is unlimited | cap on sealed log files |
 | `--wal-retain-segments <n>` | `0` (no minimum) | log files always kept |
 | `--archive-wal <dir>` | off | copy log files to a folder, for point-in-time restore; retention keeps a sealed file until its archive copy is complete |
 

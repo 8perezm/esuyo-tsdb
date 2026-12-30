@@ -47,7 +47,56 @@ impl crate::Engine {
         };
         let from = state.applied_seq().saturating_add(1);
         let last = wal.last_seq();
+        // #666: a kill -9 during a snapshot install's post-swap WAL
+        // reset (`wal.reset_to`'s BASE commit point landed, the
+        // `.repl_state` persist of the snapshot seq did not) leaves
+        // exactly this shape: the WAL rests EMPTY at the snapshot
+        // base (`first_seq == base_seq + 1 == last_seq + 1`) while
+        // the persisted `applied_seq` is still the pre-install
+        // value. The retained-range scan below must not run here:
+        // `scan_from` (the WAL head) sits past `last_seq`, and the
+        // old visited check `last - scan_from + 1` underflowed —
+        // a panic in debug builds, a wrapping mismatch turned
+        // `LogGap` in release — so the node could not restart at
+        // all. The base is authoritative coverage here (the same
+        // adoption `replay_wal` makes for a compacted/snapshot
+        // head, and the install synced the whole installed tree
+        // before `reset_to`): adopt it in memory AND on disk so
+        // `.repl_state` and `wal/BASE` agree again, and restore
+        // the snapshot-base identity the manual overlap probe
+        // verifies against (exact `(seq, term)` from the BASE
+        // header; the record CRC only ever arrives with a
+        // completed install). A WAL that is NOT empty at its base
+        // keeps the scan — and its visited-count gap check —
+        // untouched below, so real holes still fail loudly.
+        let (base_seq, base_term, _base_leader) = wal.wal_base();
+        let empty_at_base = wal.first_seq() == base_seq.saturating_add(1) && last == base_seq;
+        if empty_at_base && state.applied_seq() < base_seq {
+            crate::log_line!(
+                "[repl] startup tx scan: WAL empty at base seq {base_seq} above persisted \
+                 applied_seq {}; adopting the WAL base \
+                 (interrupted snapshot install, #666)",
+                state.applied_seq()
+            );
+            state.set_applied(base_seq)?;
+            state.persist_state()?;
+            if !matches!(state.snapshot_base(), Some((seq, _, _)) if seq == base_seq) {
+                state.set_snapshot_base(base_seq, base_term, None)?;
+            }
+            return Ok(());
+        }
         if from > last {
+            // Already at the base (the completed-install half of
+            // the same window: `applied_seq` persisted, the
+            // snapshot-base identity persist did not land): restore
+            // the probe identity from the header; nothing to scan.
+            if empty_at_base
+                && base_seq > 0
+                && state.applied_seq() == base_seq
+                && !matches!(state.snapshot_base(), Some((seq, _, _)) if seq == base_seq)
+            {
+                state.set_snapshot_base(base_seq, base_term, None)?;
+            }
             return Ok(());
         }
         // #213: the retained WAL may start above `from` when an
@@ -73,6 +122,18 @@ impl crate::Engine {
                 from.saturating_sub(1),
                 wal.first_seq()
             );
+        }
+        // #666 boundary: `scan_from == last + 1` is the empty-at-
+        // base shape handled above; anything further past the end
+        // breaks the WAL invariant (`first_seq - 1 == base_seq`,
+        // empty means `first_seq == last_seq + 1`) and is a real
+        // gap, reported loudly instead of being adopted.
+        if scan_from > last.saturating_add(1) {
+            return Err(Error::LogGap(format!(
+                "raft startup tx scan head seq {scan_from} is past WAL end {last} + 1 \
+                 (first={}, base={base_seq}); refusing to adopt a broken WAL head",
+                wal.first_seq()
+            )));
         }
         // txid → scan state (table, touched dates, in-place first-touch starts)
         let mut open: HashMap<u64, WalScanOpenTx> = HashMap::new();
@@ -160,7 +221,17 @@ impl crate::Engine {
                 }
             }
         })?;
-        if visited != last - scan_from + 1 {
+        // #666: checked arithmetic, never bare subtraction — an
+        // empty scan range expects zero visited records in every
+        // build mode (debug must not panic, release must not wrap
+        // into a huge count). A real hole in a non-empty range
+        // still fails this check loudly.
+        let expected = if scan_from > last {
+            0
+        } else {
+            last - scan_from + 1
+        };
+        if visited != expected {
             return Err(Error::LogGap(format!(
                 "raft startup tx scan missing seq {} (first={}, last={last})",
                 scan_from + visited,

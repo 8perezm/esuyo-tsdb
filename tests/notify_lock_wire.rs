@@ -361,6 +361,113 @@ async fn pg_notify_payload_limit_and_catalog_functions() {
     handle.shutdown().await;
 }
 
+/// #599: `pg_listening_channels()` in the SELECT list is
+/// set-returning in PostgreSQL — one row per channel, agreeing
+/// with the FROM form. #600: `CLUSTER BY` on a non-SYMBOL column
+/// is SQLSTATE 42804, not XX000.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_listening_channels_select_list_and_cluster_by_code_599_600() {
+    let (addr, handle) = start_server(seeded_engine()).await;
+
+    // No LISTEN yet: the SELECT-list form yields zero rows (the
+    // set is empty), not one NULL row.
+    let mut nobody = raw_connect(addr).await;
+    let msgs = raw_simple(&mut nobody, "SELECT pg_listening_channels()").await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "empty select-list channels: {msgs:?}"
+    );
+    assert_eq!(
+        data_rows(&msgs).len(),
+        0,
+        "no channels listened must yield 0 rows: {:?}",
+        data_rows(&msgs)
+    );
+    drop(nobody);
+
+    let mut listener = raw_connect(addr).await;
+    raw_simple(&mut listener, "LISTEN a; LISTEN b").await;
+
+    // SELECT-list form: 2 rows (the bug returned only the first).
+    let msgs = raw_simple(&mut listener, "SELECT pg_listening_channels()").await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "select-list channels: {msgs:?}"
+    );
+    let mut rows = data_rows(&msgs);
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![vec!["a".to_string()], vec!["b".to_string()]],
+        "SELECT pg_listening_channels() must return one row per channel (#599)"
+    );
+
+    // The FROM form agrees.
+    let msgs = raw_simple(&mut listener, "SELECT * FROM pg_listening_channels()").await;
+    let mut from_rows = data_rows(&msgs);
+    from_rows.sort();
+    assert_eq!(from_rows, rows, "FROM and SELECT-list forms must agree");
+
+    // Combined with a 2-row table: PostgreSQL cross-joins the set,
+    // so 2 table rows x 2 channels = 4 rows.
+    let msgs = raw_simple(&mut listener, "SELECT sym, pg_listening_channels() FROM t").await;
+    assert!(error_code(&msgs).is_none(), "cross join form: {msgs:?}");
+    let joined = data_rows(&msgs);
+    assert_eq!(
+        joined.len(),
+        4,
+        "2 table rows x 2 channels must give 4 rows: {joined:?}"
+    );
+    let mut combos: Vec<(String, String)> = joined
+        .iter()
+        .map(|r| (r[0].clone(), r[1].clone()))
+        .collect();
+    combos.sort();
+    assert_eq!(
+        combos,
+        vec![
+            ("AAPL".to_string(), "a".to_string()),
+            ("AAPL".to_string(), "b".to_string()),
+            ("MSFT".to_string(), "a".to_string()),
+            ("MSFT".to_string(), "b".to_string()),
+        ],
+        "each table row repeats once per channel: {combos:?}"
+    );
+
+    // #600: CLUSTER BY on an INT column is a datatype mismatch.
+    let msgs = raw_simple(
+        &mut listener,
+        "CREATE TABLE cb(ts TIMESTAMP, n INT, v DOUBLE) CLUSTER BY (n)",
+    )
+    .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("42804"),
+        "CLUSTER BY (n INT) must be 42804, not XX000 (#600): {msgs:?}"
+    );
+    let fields = error_fields(&msgs).expect("error fields");
+    let message = fields.get(&b'M').cloned().unwrap_or_default();
+    assert!(
+        message.contains("\"n\"") && message.contains("symbol"),
+        "error message must name the column and the required type: {message:?}"
+    );
+
+    // The refused CREATE left no table behind, and a SYMBOL
+    // CLUSTER BY still works.
+    let msgs = raw_simple(
+        &mut listener,
+        "CREATE TABLE cb(ts TIMESTAMP, sym SYMBOL, v DOUBLE) CLUSTER BY (sym)",
+    )
+    .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "CLUSTER BY (sym SYMBOL) must succeed after the refused CREATE: {msgs:?}"
+    );
+
+    drop(listener);
+    handle.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unlisten_and_disconnect_cleanup() {
     let (addr, handle) = start_server(seeded_engine()).await;

@@ -119,7 +119,7 @@ The log is copied to the archive once a second. Put the archive on another disk.
 How far back you can replay depends on the log you still hold. Replay reads
 every position after the backup's position, so each of those files must still
 be in the archive, or in the live log folder you point `--wal-dir` at. By
-default the live log keeps the newest 256 MiB of sealed log files
+default the live log keeps the newest 64 MiB of sealed log files
 (`--wal-retain-bytes`); set a larger value, or `0` for no cap, to keep more
 live log. With `--archive-wal`, a sealed file stays in the live log until its
 archive copy is complete, and the archive keeps its copies for as long as you

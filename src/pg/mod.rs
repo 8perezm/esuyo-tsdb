@@ -175,6 +175,8 @@ use self::cancel::CancelShared;
 use self::cancel::QueryCancel;
 use self::cancel::CANCEL_GRACE;
 use self::classify::classify;
+use self::classify::end_stmt_chain_and_error;
+use self::classify::end_stmt_syntax_error;
 use self::classify::err_info;
 use self::classify::first_word;
 use self::classify::map_engine_error;
