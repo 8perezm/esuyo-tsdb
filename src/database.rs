@@ -769,18 +769,31 @@ pub(crate) fn prepare_dir_lock_exclusive(path: &Path) -> Result<PreparedDirLock>
     }
 }
 
-/// Remove SIGKILL-leftover `.repl_state.tmp.*` persist temp files
-/// from `root` (#588). Callers must hold `<root>/.lock` freshly
-/// (exclusive in-process and cross-process) so no live persist
-/// can be mid-rename; best-effort (a vanished root is fine).
-fn sweep_repl_state_tmps(root: &Path) {
+/// Whether `name` (a root-level file name) is a transient
+/// atomic-write staging temp: a `.repl_state.tmp.<pid>.<seq>`
+/// persist temp (#588/#561, plus the legacy flat
+/// `.repl_state.tmp`) or a `.roles` persist temp (#615; the
+/// current writer uses the fixed `.roles.tmp`, `.roles.bak.tmp`
+/// is the round-1 staging name the snapshot/backup walks already
+/// exclude). These names are only ever rename sources at the
+/// data root — never committed data — so a tree walk may exclude
+/// them by name and a fresh root-lock holder may sweep them.
+/// Nested look-alikes are NOT covered: the writers stage only at
+/// the root, so only root-level names are provably staging.
+pub(crate) fn is_root_transient_tmp_name(name: &str) -> bool {
+    name.starts_with(".repl_state.tmp") || name == ".roles.tmp" || name == ".roles.bak.tmp"
+}
+
+/// Remove SIGKILL-leftover root transient temp files
+/// (see [`is_root_transient_tmp_name`]) from `root`
+/// (#588, extended to `.roles.tmp` by #615). Callers must hold
+/// `<root>/.lock` freshly (exclusive in-process and
+/// cross-process) so no live persist can be mid-rename;
+/// best-effort (a vanished root is fine).
+pub(crate) fn sweep_root_transient_tmps(root: &Path) {
     if let Ok(rd) = fs::read_dir(root) {
         for entry in rd.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".repl_state.tmp")
-            {
+            if is_root_transient_tmp_name(&entry.file_name().to_string_lossy()) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -1282,31 +1295,34 @@ fn newest_snapshot_sibling(root: &Path) -> Result<Option<PathBuf>> {
     Ok(best.map(|(_, p)| p))
 }
 
-/// Hex-encoded table name in a DROP marker filename. Table names are
-/// arbitrary strings (possibly containing dots/separators from a
-/// quoted identifier); hex keeps the marker path unambiguous.
+/// Encoded file stem of the table name in a DROP marker filename
+/// (issue #581 round 2). This used to hex-encode every byte, which
+/// doubles the length: at the 208-byte name bound the marker and
+/// trash names reached 422/428 bytes and DROP TABLE of any name
+/// ≥117 bytes silently failed part-way (marker write refused,
+/// partition dirs stranded, same-name CREATE then failing with
+/// "table already exists"). The escaped stem is injective over
+/// validated names, contains no `.` or path separator, and is at
+/// most `MAX_FILE_STEM_LEN` bytes, so `.drop-<stem>` (6 overhead),
+/// `.drop-<stem>.tmp` (10) and
+/// `.drop-trash-<stem>-<pid>-<counter>` (44 at type maxima) all fit
+/// NAME_MAX.
 fn drop_marker_name(table: &str) -> String {
-    let mut out = String::with_capacity(table.len() * 2);
-    for b in table.as_bytes() {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    crate::types::column_file_name(table).into_string()
 }
 
-fn drop_name_from_marker(hex: &str) -> Option<String> {
-    if !hex.len().is_multiple_of(2) {
+/// Inverse of [`drop_marker_name`]: decode an escaped stem back to
+/// the logical table name. Only canonical stems of valid names are
+/// accepted (re-encoding must reproduce the stem exactly and the
+/// decoded name must pass `validate_name`), so a stray file that
+/// merely starts with `.drop-` is never mistaken for a marker.
+fn drop_name_from_marker(stem: &str) -> Option<String> {
+    let decoded = crate::types::decode_file_stem(stem);
+    if crate::types::column_file_name(&decoded).as_str() != stem {
         return None;
     }
-    let bytes: Option<Vec<u8>> = hex
-        .as_bytes()
-        .chunks(2)
-        .map(|c| {
-            std::str::from_utf8(c)
-                .ok()
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        })
-        .collect();
-    String::from_utf8(bytes?).ok()
+    crate::types::validate_name(&decoded).ok()?;
+    Some(decoded)
 }
 
 /// Durable marker written in the data root before a table's partition
@@ -1320,7 +1336,7 @@ pub(crate) fn drop_marker_path(root: &Path, table: &str) -> PathBuf {
 
 /// Basename prefix of a detached DROP generation: when a table is
 /// dropped, each `<date>/<table>` partition directory is first renamed
-/// to a unique `.drop-trash-<hex(table)>-<pid>-<counter>` sibling
+/// to a unique `.drop-trash-<stem(table)>-<pid>-<counter>` sibling
 /// (see [`detach_dropped_table_dirs`]). The rename atomically detaches
 /// the name — a same-name CREATE immediately gets a fresh directory
 /// and can never see the old generation's files — while readers
@@ -1432,7 +1448,7 @@ fn drop_roots(root: &Path) -> Vec<PathBuf> {
 
 /// Rename every `<date>/<table>` partition directory under `root` — in
 /// the hot root and in every persisted tier root — to a unique trash
-/// sibling (`<date>/.drop-trash-<hex(table)>-<unique>`). See
+/// sibling (`<date>/.drop-trash-<stem(table)>-<unique>`). See
 /// [`detach_dropped_table_dirs_at`] for the detach itself.
 pub(crate) fn detach_dropped_table_dirs(root: &Path, table: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut date_dirs = Vec::new();
@@ -1811,7 +1827,7 @@ fn drop_trash_reaper_loop(key: PathBuf, stop: Arc<AtomicBool>) {
     drop_trash_reaper_unregister(&key, &stop);
 }
 
-/// Resolve a pending DROP of `table` (durable `.drop-<hex>` marker
+/// Resolve a pending DROP of `table` (durable `.drop-<stem>` marker
 /// present): detach any leftover `<date>/<table>` dirs to trash,
 /// sweep trash, remove the table config files, and finally remove
 /// the marker. Returns `true` when the marker is gone (the name is
@@ -1867,10 +1883,10 @@ pub(crate) fn resolve_pending_drop(root: &Path, table: &str) -> bool {
 /// Startup resolution of interrupted table drops: first sweep any
 /// detached `.drop-trash-*` generations (best-effort — discovery skips
 /// trash names, so a stubborn leftover cannot resurrect as a table),
-/// then complete every pending `.drop-<hex>` marker (delete all
+/// then complete every pending `.drop-<stem>` marker (delete all
 /// `<date>/<table>` dirs and table config files, fsync parent dirs,
 /// then remove the marker and fsync the root) and discard stale
-/// `.drop-<hex>.tmp` temp markers. Runs before partition
+/// `.drop-<stem>.tmp` temp markers. Runs before partition
 /// discovery/recovery so a half-deleted table can never be discovered
 /// in a torn state.
 pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
@@ -1888,8 +1904,8 @@ pub(crate) fn complete_pending_drops(root: &Path) -> Result<()> {
         let Some(rest) = fname.strip_prefix(".drop-") else {
             continue;
         };
-        if let Some(hex) = rest.strip_suffix(".tmp") {
-            if drop_name_from_marker(hex).is_none() || !path.is_file() {
+        if let Some(stem) = rest.strip_suffix(".tmp") {
+            if drop_name_from_marker(stem).is_none() || !path.is_file() {
                 continue;
             }
             match fs::remove_file(&path) {
@@ -2113,15 +2129,18 @@ impl Database {
         // registry) and stays a writer.
         let (mut guard, read_only) = acquire_root_lock_owned(&root, false, &hot_key, None)?;
         let hot_fresh = guard.is_fresh();
-        // #588/#609: sweep SIGKILL-leftover `.repl_state.tmp.*`
-        // files only when this open took the `.lock` fresh (exclusive
-        // in-process AND cross-process): no other live instance can
-        // be mid-persist then. A shared same-process guard (an
-        // earlier engine still live) or a read-only foreign-held
-        // lock must never sweep — that deleted live tmp files
-        // (#609 ENOENT). ReplState construction never sweeps.
+        // #588/#609, #615: sweep SIGKILL-leftover root transient
+        // temps (`.repl_state.tmp.*`, `.roles.tmp`) only when this
+        // open took the `.lock` fresh (exclusive in-process AND
+        // cross-process): no other live instance can be
+        // mid-persist then — the roles writer, like the repl
+        // writer, is synchronous under this engine's root lock.
+        // A shared same-process guard (an earlier engine still
+        // live) or a read-only foreign-held lock must never sweep
+        // — that deleted live tmp files (#609 ENOENT).
+        // ReplState construction never sweeps.
         if hot_fresh && !read_only {
-            sweep_repl_state_tmps(&root);
+            sweep_root_transient_tmps(&root);
         }
         // #514 round 4: the hot root's ancestor shared locks move
         // into the Database (see `hot_dir_ancestors`) so the
@@ -2452,10 +2471,11 @@ impl Database {
         reconcile_snapshot_root(root)?;
         create_root_synced(root)?;
         let (guard, read_only) = acquire_root_lock(root, true)?;
-        // #588: as a fresh exclusive holder here, sweep persist
-        // tmp leftovers (see the writer-open sweep in `open`).
+        // #588/#615: as a fresh exclusive holder here, sweep
+        // persist tmp leftovers (see the writer-open sweep in
+        // `open`).
         if guard.is_fresh() {
-            sweep_repl_state_tmps(root);
+            sweep_root_transient_tmps(root);
         }
         if read_only {
             // Unreachable with must_exclusive=true, kept for clarity.
@@ -3794,6 +3814,85 @@ mod tests {
 
     fn drops_marker_gone(root: &Path, table: &str) -> bool {
         !drop_marker_path(root, table).exists()
+    }
+
+    /// #581 round 2: DROP marker/trash names are built from the
+    /// bounded escaped stem (not hex), so an interrupted DROP of a
+    /// table at the 208-byte name bound completes at startup and
+    /// the name can be recreated — before the fix the marker file
+    /// itself could not be created (422 bytes) and the dropped
+    /// table's directories were stranded forever.
+    #[test]
+    fn drop_marker_round_trip_and_interrupted_drop_at_name_bound_581() {
+        // Round-trip, including a dotted name (stem escapes the dot).
+        assert_eq!(
+            drop_name_from_marker(&drop_marker_name("a.b")).as_deref(),
+            Some("a.b")
+        );
+        assert_eq!(drop_marker_name("a.b"), "a%2Eb");
+        // Non-canonical stems are never mistaken for markers.
+        assert_eq!(drop_name_from_marker("a.b"), None);
+        assert_eq!(drop_name_from_marker(""), None);
+        assert_eq!(drop_name_from_marker(".drop-x"), None);
+
+        let long = "t".repeat(crate::types::MAX_FILE_STEM_LEN);
+        assert_eq!(
+            drop_name_from_marker(&drop_marker_name(&long)).as_deref(),
+            Some(long.as_str())
+        );
+        // Every derived DROP name fits NAME_MAX at the bound.
+        assert!(drop_marker_name(&long).len() + ".drop-".len() <= crate::types::NAME_MAX_LEN);
+        assert!(
+            drop_trash_name(&long).len() <= crate::types::NAME_MAX_LEN,
+            "trash name too long: {}",
+            drop_trash_name(&long).len()
+        );
+
+        // Interrupted DROP at the bound: durable marker + live
+        // partition dir, then a fresh open must finish the drop.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let schema = || {
+            vec![
+                ColumnDef::new("ts", ColumnType::Timestamp).expect("ts"),
+                ColumnDef::new("px", ColumnType::Float).expect("px"),
+            ]
+        };
+        {
+            let db = Database::open(&root).expect("open");
+            let mut t = db
+                .create_table(&long, schema())
+                .expect("create at-bound table");
+            t.append_columns(
+                Date::new(2026, 12, 11).expect("date"),
+                vec![
+                    ColumnData::Timestamp(vec![1_765_475_000_000_000_000]),
+                    ColumnData::Float(vec![7.0]),
+                ],
+            )
+            .expect("append");
+            t.flush().expect("flush");
+        }
+        let part_dir = root.join("2026.12.11").join(&long);
+        assert!(
+            part_dir.exists(),
+            "partition dir exists before simulated crash"
+        );
+        fs::write(drop_marker_path(&root, &long), long.as_bytes()).expect("drop marker");
+
+        let db = Database::open(&root).expect("open completes interrupted drop");
+        assert!(
+            drops_marker_gone(&root, &long),
+            "marker removed by startup completion"
+        );
+        assert!(
+            !part_dir.exists(),
+            "partition dir removed by startup completion"
+        );
+        assert!(db.table(&long).is_err(), "dropped table is gone");
+        // The name is immediately reusable.
+        db.create_table(&long, schema())
+            .expect("recreate at-bound table after drop");
     }
 
     /// Issue #240: a detached DROP generation left under a

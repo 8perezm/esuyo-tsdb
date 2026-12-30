@@ -73,16 +73,19 @@ pub(super) fn collect_tree(root: &Path) -> OpsResult<(Vec<String>, Vec<String>)>
             if dir == root && ft.is_file() && is_root_lock_file(&path) {
                 continue;
             }
-            // #588: SIGKILL-residue persist tmp files
-            // (`.repl_state.tmp.<pid>.<seq>`) are transient rename
-            // sources, not data: excluding them here (as the online
-            // snapshot path already does) keeps offline backups
-            // clean even when no startup sweep has run yet.
+            // #588/#615: SIGKILL-residue root persist temps
+            // (`.repl_state.tmp.<pid>.<seq>`, `.roles.tmp`) are
+            // transient rename sources, not data: excluding them
+            // here (as the online snapshot path already does)
+            // keeps offline backups clean even when no startup
+            // sweep has run yet. Root level only — the writers
+            // stage only at the root (see
+            // `is_root_transient_tmp_name`).
             if dir == root
                 && ft.is_file()
                 && path
                     .file_name()
-                    .map(|n| n.to_string_lossy().starts_with(".repl_state.tmp"))
+                    .map(|n| crate::database::is_root_transient_tmp_name(&n.to_string_lossy()))
                     .unwrap_or(false)
             {
                 continue;

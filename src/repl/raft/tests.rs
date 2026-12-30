@@ -783,6 +783,108 @@ fn runtime_snapshot_sweep_deletes_only_superseded_persisted() {
     sweep_superseded_snapshot_packages(&dir.path().join("nope"), &[]);
 }
 
+/// #557: a runtime sweep must never unlink a persisted package
+/// while a builder/sender still holds its handle. The install-side
+/// sweep passes no keepers (`install_snapshot` in sm.rs), so on
+/// the pre-fix tree it deletes the package a concurrent build has
+/// just renamed, recorded and cached — and a sender that opens
+/// the package by path afterwards (`send_snapshot_stream`) then
+/// fails. Once every handle is dropped the package is stale and
+/// the next sweep reclaims it (and a crash leaves it to the
+/// startup sweep).
+#[tokio::test]
+async fn runtime_sweep_keeps_package_while_builder_sender_handle_alive_557() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).expect("root");
+    let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+    let builder = on_demand_test_builder(&engine, &state, &meta, &faults);
+    let cache = Arc::clone(&builder.cache);
+    let built = builder
+        .build_snapshot_single_flight()
+        .await
+        .expect("initial build");
+    let pkg = root
+        .join(".snapshots")
+        .join(format!("{}.pkg", built.meta.snapshot_id));
+    assert!(pkg.exists(), "built persisted package present before sweep");
+    // A sender holds this clone and has not opened the file yet:
+    // the sender opens by path at stream start (network.rs).
+    let sender = (*built.snapshot).clone();
+    // The install-side sweep: no keepers.
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(
+        pkg.exists(),
+        "persisted package with live builder/sender handles must \
+         survive the install-side sweep (#557)"
+    );
+    let opened = std::fs::File::open(sender.path())
+        .expect("sender opens the pinned package by path after the sweep");
+    assert_eq!(
+        opened.metadata().expect("package metadata").len(),
+        sender.len(),
+        "opened package is the sender's package"
+    );
+    drop(opened);
+    // Drop every handle (sender clone, build result, cache entry,
+    // builder): the package is now stale, so a later sweep must
+    // reclaim it rather than leaking it forever.
+    drop(sender);
+    drop(built);
+    match cache.write() {
+        Ok(mut g) => *g = None,
+        Err(p) => *p.into_inner() = None,
+    }
+    drop(builder);
+    drop(cache);
+    // The detached build task may still hold a clone for a few
+    // microseconds after filling its cell; sweep until it drops
+    // (bounded), exactly as the next build/install sweep would.
+    let mut reclaimed = false;
+    for _ in 0..500 {
+        sweep_superseded_snapshot_packages(&root, &[]);
+        if !pkg.exists() {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        reclaimed,
+        "stale package reclaimed by a later sweep once handles dropped"
+    );
+}
+
+/// #557: the RAII pin covers the windows where a package is in
+/// use before its handle exists (builder rename -> publish,
+/// persisted fast-path load). Both the runtime sweep and the
+/// startup sweep skip a pinned package and delete an unpinned
+/// one; in a fresh process (after a crash) no pins exist, so the
+/// startup sweep still reclaims every stale package.
+#[test]
+fn runtime_and_startup_sweeps_honour_live_package_pin_557() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let snap_dir = root.join(".snapshots");
+    std::fs::create_dir_all(&snap_dir).expect("snap dir");
+    let pinned = snap_dir.join("raft-4999-1-4242-aabbccdd.pkg");
+    let stale = snap_dir.join("raft-7499-1-4242-33445566.pkg");
+    std::fs::write(&pinned, b"x").expect("write pinned pkg");
+    std::fs::write(&stale, b"x").expect("write stale pkg");
+    let pin = SnapshotPackagePin::new(&pinned);
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(pinned.exists(), "pinned package survives runtime sweep");
+    assert!(!stale.exists(), "unpinned stale package deleted");
+    sweep_snapshot_packages(&root, &RaftMeta::default(), None);
+    assert!(pinned.exists(), "pinned package survives startup sweep");
+    drop(pin);
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(
+        !pinned.exists(),
+        "package deleted by next sweep once the pin drops"
+    );
+}
+
 fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
     let path = root.join(".repl_state");
     let text = std::fs::read_to_string(&path).expect(".repl_state exists");

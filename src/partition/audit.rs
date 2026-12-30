@@ -1221,6 +1221,12 @@ fn parted_and_coverage_issues(
     let mut slot: usize = 0;
     let mut parted_flagged = false;
     let mut coverage_flagged = false;
+    // Issue #560: when a `.gidx` sits beside this column, collect the
+    // ids so the grouped index can be checked against the slice it
+    // claims to describe (a foreign-generation `.gidx` with the same
+    // row count is a permutation-valid file serving wrong rows).
+    let has_gidx = crate::attributes::GroupIndex::file_path(storage, &def.name).is_file();
+    let mut ids: Vec<u32> = Vec::new();
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -1229,6 +1235,9 @@ fn parted_and_coverage_issues(
         };
         for chunk in buf[..n].as_chunks::<4>().0 {
             let id = u32::from_le_bytes(*chunk);
+            if has_gidx {
+                ids.push(id);
+            }
             if id != crate::types::SYMBOL_NULL && !coverage_flagged {
                 match dict_len {
                     Some(len) if (id as usize) >= len => {
@@ -1282,6 +1291,17 @@ fn parted_and_coverage_issues(
                 pi.body_rows(),
                 col = def.name
             ));
+        }
+    }
+    if has_gidx {
+        if let Some(gi) = crate::attributes::GroupIndex::load(storage, &def.name, ids.len()) {
+            if !gi.validate_against(&ids) {
+                issues.push(format!(
+                    "grouped index for {col:?} does not match the column slice \
+                     (foreign or damaged .gidx must never serve rows)",
+                    col = def.name
+                ));
+            }
         }
     }
 }

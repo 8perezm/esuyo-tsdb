@@ -17,10 +17,14 @@ pub enum Error {
     #[error("invalid table or column name: {0:?}")]
     InvalidName(String),
 
-    /// A table or column name whose escaped on-disk file stem exceeds the filesystem NAME_MAX (255 bytes).
+    /// A table or column name whose escaped on-disk file stem, plus the
+    /// longest derived file suffix the engine appends to it, would
+    /// exceed the filesystem NAME_MAX (255 bytes) — see
+    /// `MAX_FILE_STEM_LEN` (208 bytes) in `types.rs` (#581).
     #[error(
-        "table or column name too long: {0:?} (escaped file name exceeds 255 bytes; \
-         shorten the name or remove dots)"
+        "table or column name too long: {0:?} (escaped file name exceeds 208 bytes, \
+         the limit that leaves room for derived file suffixes within \
+         NAME_MAX; shorten the name or remove dots)"
     )]
     NameTooLong(String),
 

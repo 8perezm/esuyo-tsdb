@@ -527,6 +527,30 @@ impl ExtendedQueryHandler for Backend {
         if lock_session(&session).skip_until_sync {
             return Ok(());
         }
+        // #623: PostgreSQL parses at Parse time, so an END
+        // statement with trailing junk (`END FOO`, `END AND`)
+        // fails here with 42601 and no statement is stored —
+        // before the duplicate-name check, as in PG's
+        // exec_parse_message. The same check in `do_query`
+        // covers the simple protocol.
+        if let Some(msg) = end_stmt_syntax_error(&message.query) {
+            let flush_result = flush_deferred(&self.inner, client).await;
+            {
+                let mut g = lock_session(&session);
+                g.skip_until_sync = true;
+                g.deferred_no_data.clear();
+                g.deferred_parse_complete_after.clear();
+            }
+            mark_extended_error(client, &self.inner);
+            return Err(match flush_result {
+                Err(flush_err) => flush_err,
+                Ok(_) => PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "42601".to_owned(),
+                    msg,
+                ))),
+            });
+        }
         // #634 (PostgreSQL 42P05): a named Parse may not redefine
         // a live prepared statement — the original survives and
         // the pipeline aborts until Sync. The unnamed Parse
@@ -1025,10 +1049,49 @@ impl ExtendedQueryHandler for Backend {
             let session = session_state(client, &self.inner.engine);
             pump_notifications_at_ext_start(client, &self.inner, &session).await?;
         }
-        // #624: Describe is rejected in the aborted state, as
-        // PostgreSQL rejects it with 25P02 (the pipeline-skip
-        // check above already consumed Describe after an error
-        // in the same cycle, silently).
+        // #635/#624 (PostgreSQL 18.7 measured): the existence
+        // check comes first — a missing portal is 34000 (the
+        // same answer Execute gives for a portal destroyed at
+        // transaction end) and a missing statement is 26000,
+        // both with PostgreSQL's messages, even in an aborted
+        // transaction. Only an EXISTING target is then rejected
+        // in the aborted state with 25P02 (#624; the pipeline-
+        // skip check above already consumed Describe after an
+        // error in the same cycle, silently). The unnamed
+        // portal's sent name is the empty string in PG's
+        // message; the unnamed statement has its own wording.
+        {
+            let sent_name = message.name.as_deref().unwrap_or("");
+            let lookup_name = if sent_name.is_empty() {
+                pgwire::api::DEFAULT_NAME
+            } else {
+                sent_name
+            };
+            if message.target_type == b'P' {
+                if client.portal_store().get_portal(lookup_name).is_none() {
+                    mark_extended_error(client, &self.inner);
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        SEVERITY_ERROR.to_owned(),
+                        "34000".to_owned(),
+                        format!("portal \"{sent_name}\" does not exist"),
+                    ))));
+                }
+            } else if message.target_type == b'S'
+                && client.portal_store().get_statement(lookup_name).is_none()
+            {
+                mark_extended_error(client, &self.inner);
+                let msg = if sent_name.is_empty() {
+                    "unnamed prepared statement does not exist".to_string()
+                } else {
+                    format!("prepared statement \"{sent_name}\" does not exist")
+                };
+                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                    SEVERITY_ERROR.to_owned(),
+                    "26000".to_owned(),
+                    msg,
+                ))));
+            }
+        }
         if client.transaction_status() == TransactionStatus::Error {
             return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
                 SEVERITY_ERROR.to_owned(),
@@ -1036,21 +1099,6 @@ impl ExtendedQueryHandler for Backend {
                 "current transaction is aborted, commands ignored until end of transaction block"
                     .to_string(),
             ))));
-        }
-        // #635: Describe of a missing portal is PostgreSQL's
-        // 34000 invalid_cursor_name, not pgwire's 26000 — the
-        // same answer Execute gives for a portal destroyed at
-        // transaction end.
-        if message.target_type == b'P' {
-            let pname = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
-            if client.portal_store().get_portal(pname).is_none() {
-                mark_extended_error(client, &self.inner);
-                return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
-                    SEVERITY_ERROR.to_owned(),
-                    "34000".to_owned(),
-                    format!("portal \"{pname}\" does not exist"),
-                ))));
-            }
         }
         // Deferred Describe(portal) (Phase 7d, Bug #16): the
         // canonical pipelined shape is Bind -> Describe -> Execute
