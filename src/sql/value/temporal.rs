@@ -68,9 +68,57 @@ pub(super) fn parse_timestamp_fast(text: &str) -> Option<i64> {
     timestamp_ns_from_parts(days, hour * 3600 + minute * 60 + second, sub_ns, 0)
 }
 
+/// Parse a `timestamp without time zone` value: PostgreSQL ignores
+/// any zone designator (numeric offset, `Z`, `UTC`/`GMT`) in this
+/// input function and stores the wall clock exactly as written
+/// (#603). `parse_timestamp_ns_applying_offset` is the timestamptz
+/// reading of the same text, where the offset converts to UTC.
 pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
+    parse_timestamp_ns_inner(text, false)
+}
+
+/// [`parse_timestamp_ns`] with the explicit zone offset applied
+/// (converted to UTC): the timestamptz reading.
+pub(crate) fn parse_timestamp_ns_applying_offset(text: &str) -> Result<i64> {
+    parse_timestamp_ns_inner(text, true)
+}
+
+fn parse_timestamp_ns_inner(text: &str, apply_offset: bool) -> Result<i64> {
     if let Some(ns) = parse_timestamp_fast(text.trim()) {
         return Ok(ns);
+    }
+    {
+        // A date-only text glued to a numeric offset
+        // (`2024-03-10+05:30`): PostgreSQL reads midnight as
+        // written for `timestamp`, ignoring the offset, and
+        // applies it for `timestamptz` (midnight at that offset =
+        // 2024-03-09 18:30 UTC; PG 18.7-verified, #662). Mirror
+        // `parse_date_attached_offset_ns`'s acceptance exactly (no
+        // whitespace/`T`, offset body digits/colons only, whole
+        // token parses); malformed shapes fall through to the
+        // general parser and are refused there.
+        let t = text.trim();
+        if !t
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'T' || b == b't')
+        {
+            if let Some(i) = t
+                .bytes()
+                .enumerate()
+                .skip(1)
+                .find(|(_, b)| *b == b'+')
+                .map(|(i, _)| i)
+            {
+                let body = &t[i + 1..];
+                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+                    if let Some(off) = parse_iso_offset_token_ns(&t[i..]) {
+                        if let Ok(wall) = parse_timestamp_ns(&t[..i]) {
+                            return Ok(if apply_offset { wall - off } else { wall });
+                        }
+                    }
+                }
+            }
+        }
     }
     // Two PostgreSQL classes: malformed text is 22007 (via the
     // `invalid input syntax` message mapped in the wire layer);
@@ -250,9 +298,11 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             }
         };
         offset_ns = offset_ns_inner;
-        // Offset-only time part (`+00`): midnight in that offset.
+        // Offset-only time part (`+00`): midnight in that offset
+        // (midnight as written when the offset is ignored).
         if time.trim().is_empty() {
-            return timestamp_ns_from_parts(days, 0, 0, offset_ns).ok_or_else(|| {
+            let applied = if apply_offset { offset_ns } else { 0 };
+            return timestamp_ns_from_parts(days, 0, 0, applied).ok_or_else(|| {
                 Error::TypeError(format!(
                     "timestamp out of range: {text:?} (supported range is 1677-09-21 to 2262-04-11)"
                 ))
@@ -306,7 +356,11 @@ pub(crate) fn parse_timestamp_ns(text: &str) -> Result<i64> {
             return Err(range());
         }
     }
-    timestamp_ns_from_parts(days, secs, sub_ns, offset_ns).ok_or_else(|| {
+    // PostgreSQL validates the offset's syntax/range above but, for
+    // `timestamp without time zone`, discards it: the stored value
+    // is the wall clock as written (#603).
+    let applied_offset = if apply_offset { offset_ns } else { 0 };
+    timestamp_ns_from_parts(days, secs, sub_ns, applied_offset).ok_or_else(|| {
         Error::TypeError(format!(
             "timestamp out of range: {text:?} (supported range is 1677-09-21 00:12:43.145224193 to 2262-04-11 23:47:16.854775807)"
         ))
@@ -724,7 +778,7 @@ pub(super) fn parse_iso_offset_token_ns(tok: &str) -> Option<i64> {
 /// while named tokens are zone names with POSIX signs
 /// (`00:00:00 UTC+3` is UTC−03, `00:00:00 America/New_York` reads
 /// the wall time in that zone). Attached numeric offsets keep the
-/// existing east reading via [`parse_timestamp_ns`].
+/// existing east reading via [`parse_timestamp_ns_applying_offset`].
 /// single-pass attached-offset classifier for the
 /// fast path. Returns true exactly when the condition held:
 /// `text_has_zone_offset(trimmed)` and the last whitespace token
@@ -1005,7 +1059,7 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
     // take it directly. Standalone tokens (`...+05:30`, `... Z`,
     // `... PST`, `... BC`) keep the full scan below unchanged.
     if attached_offset_fast(text) {
-        return parse_timestamp_ns(text);
+        return parse_timestamp_ns_applying_offset(text);
     }
     if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
         let (head, tok) = (&trimmed[..sp], trimmed[sp..].trim_start());
@@ -1016,7 +1070,7 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
                 )));
             }
             if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
-                if let Ok(wall) = parse_timestamp_ns(head) {
+                if let Ok(wall) = parse_timestamp_ns_applying_offset(head) {
                     return Ok(wall.saturating_sub(off_ns));
                 }
             } else if tok == "Z" || tok == "z" {
@@ -1044,7 +1098,7 @@ pub(crate) fn parse_timestamptz_ns(text: &str, zone: crate::sql::tz::Zone) -> Re
         }
     }
     if text_has_zone_offset(text) {
-        return parse_timestamp_ns(text);
+        return parse_timestamp_ns_applying_offset(text);
     }
     let wall = parse_timestamp_ns(text)?;
     Ok(zone.wall_to_utc(wall))

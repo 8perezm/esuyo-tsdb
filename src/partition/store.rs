@@ -313,7 +313,7 @@ pub fn set_deferred_sync_fault(on: bool) {
 /// failed dir fsync fails the operation instead of silently
 /// leaving the directory entry unjournaled. On non-Unix targets
 /// directory sync is unsupported and this degrades to best-effort
-/// (v1 is Linux-only; see `azure-pipelines.yml`).
+/// (v1 is Linux-only).
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(any(test, feature = "fault-inject"))]
     {

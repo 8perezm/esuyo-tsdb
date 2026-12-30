@@ -56,10 +56,20 @@ fn timestamp_parse_format_round_trip() {
     );
     let ns3 = parse_timestamp_ns("2026-12-11 10:20:30.5Z").expect("space + Z");
     assert_eq!(format_timestamp_ns(ns3), "2026-12-11 10:20:30.5");
+    // #603: `timestamp without time zone` input ignores the zone
+    // designator (PostgreSQL stores the wall clock as written);
+    // only the timestamptz parser converts by the offset.
     let off = parse_timestamp_ns("2026-12-11T12:00:00+02:00").expect("offset");
-    assert_eq!(format_timestamp_ns(off), "2026-12-11 10:00:00");
+    assert_eq!(format_timestamp_ns(off), "2026-12-11 12:00:00");
+    assert_eq!(
+        format_timestamp_ns(
+            parse_timestamp_ns_applying_offset("2026-12-11T12:00:00+02:00")
+                .expect("offset applied")
+        ),
+        "2026-12-11 10:00:00"
+    );
     let off2 = parse_timestamp_ns("2026-12-11T05:00:00-0500").expect("offset2");
-    assert_eq!(format_timestamp_ns(off2), "2026-12-11 10:00:00");
+    assert_eq!(format_timestamp_ns(off2), "2026-12-11 05:00:00");
     assert!(parse_timestamp_ns("2026-12-11T10:00:00+25:00").is_err());
     assert!(parse_timestamp_ns("2026-13-01").is_err());
     assert!(parse_timestamp_ns("2026-02-30").is_err());
@@ -74,6 +84,119 @@ fn timestamp_parse_format_round_trip() {
         Date::new(2026, 12, 11).expect("date")
     );
     assert_eq!(start_of_day_ns(ns2), ns);
+}
+
+/// #603 table (expected values per PostgreSQL's documented input
+/// rules for `timestamp`/`timestamptz`/`date`, verified against
+/// the PostgreSQL 18.7 oracle): a zone designator is IGNORED by
+/// `timestamp without time zone` and by `date` (the date part as
+/// written), and CONVERTED by `timestamptz`. The same text must
+/// give the plain-timestamp stored value of its offset-less wall
+/// clock on every path that funnels through `parse_timestamp_ns`.
+#[test]
+fn timestamp_without_tz_ignores_zone_designator_pg_table() {
+    let utc = crate::sql::tz::Zone::utc();
+    // (text, timestamp wall clock as written,
+    //  timestamptz instant in UTC, date as written)
+    let rows: &[(&str, &str, &str, &str)] = &[
+        (
+            "2024-01-15 12:00:00+05:30",
+            "2024-01-15 12:00:00",
+            "2024-01-15 06:30:00",
+            "2024-01-15",
+        ),
+        (
+            "2024-01-15 12:00:00-0500",
+            "2024-01-15 12:00:00",
+            "2024-01-15 17:00:00",
+            "2024-01-15",
+        ),
+        (
+            "2024-01-15T12:00:00Z",
+            "2024-01-15 12:00:00",
+            "2024-01-15 12:00:00",
+            "2024-01-15",
+        ),
+        (
+            "2024-01-15 12:00:00 +05:30",
+            "2024-01-15 12:00:00",
+            "2024-01-15 06:30:00",
+            "2024-01-15",
+        ),
+        (
+            "2024-01-15 12:00:00.5+05:30",
+            "2024-01-15 12:00:00.5",
+            "2024-01-15 06:30:00.5",
+            "2024-01-15",
+        ),
+        (
+            "2024-01-15 12:00:00 UTC",
+            "2024-01-15 12:00:00",
+            "2024-01-15 12:00:00",
+            "2024-01-15",
+        ),
+        (
+            "2024-01-15 12:00:00+00",
+            "2024-01-15 12:00:00",
+            "2024-01-15 12:00:00",
+            "2024-01-15",
+        ),
+        (
+            "2024-03-10+05:30",
+            "2024-03-10 00:00:00",
+            "2024-03-09 18:30:00",
+            "2024-03-10",
+        ),
+        (
+            "2024-03-10 +05:30",
+            "2024-03-10 00:00:00",
+            "2024-03-09 18:30:00",
+            "2024-03-10",
+        ),
+        (
+            // Near midnight: ignoring the offset keeps the written
+            // day; applying it would move the date back a day.
+            "2024-01-15 00:30:00+05:30",
+            "2024-01-15 00:30:00",
+            "2024-01-14 19:00:00",
+            "2024-01-15",
+        ),
+    ];
+    let mut checked = 0usize;
+    for (text, wall, tstz_instant, date) in rows {
+        let plain = parse_timestamp_ns(text).expect(text);
+        assert_eq!(format_timestamp_ns(plain), *wall, "{text:?} timestamp");
+        assert_eq!(
+            plain,
+            parse_timestamp_ns(wall).expect("wall text"),
+            "{text:?} must store the same value as its offset-less text"
+        );
+        assert_eq!(
+            format_timestamp_ns(parse_timestamptz_ns(text, utc.clone()).expect(text)),
+            *tstz_instant,
+            "{text:?} timestamptz"
+        );
+        assert_eq!(
+            format_date_ns(parse_date_ns(text).expect(text)),
+            *date,
+            "{text:?} date"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, rows.len());
+    // Malformed or out-of-range designators stay refused for the
+    // plain timestamp too (validation is not the same as applying).
+    for text in [
+        "2024-01-15 12:00:00+25:00",
+        "2024-01-15 12:00:00+05:30Z",
+        "2024-03-10++05:30",
+    ] {
+        assert!(parse_timestamp_ns(text).is_err(), "{text:?} timestamp");
+        assert!(
+            parse_timestamptz_ns(text, utc.clone()).is_err(),
+            "{text:?} timestamptz"
+        );
+    }
 }
 
 #[test]
@@ -97,9 +220,16 @@ fn timestamp_out_of_range_rejected_not_saturated() {
     // sentinel itself).
     assert!(parse_timestamp_ns("2262-04-11 23:47:16.854775808").is_err());
     assert!(parse_timestamp_ns("1677-09-21 00:12:43.145224192").is_err());
-    // A timezone offset that brings the instant back into range
-    // is accepted (range check applies to the UTC instant).
-    assert!(parse_timestamp_ns("2262-04-12 01:47:16.854775807+02:00").is_ok());
+    // #603: for `timestamp` the offset is ignored, so the range
+    // check applies to the wall clock as written (previously this
+    // text was accepted because the offset pulled the instant
+    // into range); the timestamptz reading still accepts it.
+    assert!(parse_timestamp_ns("2262-04-12 01:47:16.854775807+02:00").is_err());
+    assert!(parse_timestamptz_ns(
+        "2262-04-12 01:47:16.854775807+02:00",
+        crate::sql::tz::Zone::utc()
+    )
+    .is_ok());
     assert!(parse_timestamp_ns("1677-01-01 00:00:00+00:00").is_err());
 }
 
@@ -322,7 +452,7 @@ fn parse_lowercase_t_and_z_separators() {
     }
     // Lowercase separator with a numeric offset (attached and
     // spaced) and with a named zone token.
-    let off = parse_timestamp_ns("2024-03-10 12:00:00+05:30").expect("off");
+    let off = parse_timestamp_ns_applying_offset("2024-03-10 12:00:00+05:30").expect("off");
     assert_eq!(
         parse_timestamptz_ns("2024-03-10t12:00:00+05:30", utc.clone()).expect("t+off"),
         off
@@ -932,10 +1062,10 @@ fn parse_timestamptz_fuzz_vs_old() {
                         || tok.eq_ignore_ascii_case("z")
                         || tok.chars().next().is_some_and(|c| c.is_alphabetic()))
                     {
-                        return parse_timestamp_ns(text);
+                        return parse_timestamp_ns_applying_offset(text);
                     }
                 }
-                None => return parse_timestamp_ns(text),
+                None => return parse_timestamp_ns_applying_offset(text),
             }
         }
         if let Some(sp) = trimmed.rfind(|c: char| c.is_whitespace()) {
@@ -947,7 +1077,7 @@ fn parse_timestamptz_fuzz_vs_old() {
                         )));
                 }
                 if let Some(off_ns) = parse_iso_offset_token_ns(tok) {
-                    if let Ok(wall) = parse_timestamp_ns(head) {
+                    if let Ok(wall) = parse_timestamp_ns_applying_offset(head) {
                         return Ok(wall.saturating_sub(off_ns));
                     }
                 } else if tok == "Z" || tok == "z" {
@@ -965,7 +1095,7 @@ fn parse_timestamptz_fuzz_vs_old() {
             }
         }
         if text_has_zone_offset(text) {
-            return parse_timestamp_ns(text);
+            return parse_timestamp_ns_applying_offset(text);
         }
         let wall = parse_timestamp_ns(text)?;
         Ok(zone.wall_to_utc(wall))

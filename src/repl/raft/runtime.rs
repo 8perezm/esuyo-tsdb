@@ -1569,6 +1569,31 @@ pub(super) fn bridge_loop(
                                         match tokio::time::timeout_at(deadline, rx).await {
                                             Ok(Ok(Ok(resp))) => Ok(resp.log_id.index),
                                             Ok(Ok(Err(ClientWriteError::ForwardToLeader(f)))) => {
+                                                // The write was already ISSUED to
+                                                // the raft core (`client_write_ff`
+                                                // accepted it while this node was
+                                                // leader), so its entry is in the
+                                                // log and may still commit —
+                                                // directly, or indirectly when a
+                                                // later leader commits prior-term
+                                                // entries (issue #657: a term-3
+                                                // entry committed under a term-7
+                                                // noop, while the client had been
+                                                // told "not leader" and retried,
+                                                // duplicating the rows). A
+                                                // definitive NotLeader/25006 here
+                                                // ("write was refused, nothing
+                                                // applied") is therefore a lie
+                                                // that makes every retrying
+                                                // client (crashtest leader_do,
+                                                // the gateway's 25006 retry)
+                                                // duplicate the write. The only
+                                                // honest answer post-issue is
+                                                // OutcomeUnknown: the client must
+                                                // re-read before retrying.
+                                                // NotLeader stays correct only
+                                                // for pre-proposal refusals
+                                                // (`ensure_leader_for_write`).
                                                 let who = match f.leader_id {
                                                     Some(id) => match peers.get(&id) {
                                                         Some(addr) => {
@@ -1578,8 +1603,8 @@ pub(super) fn bridge_loop(
                                                     },
                                                     None => "leader unknown".to_string(),
                                                 };
-                                                Err(Error::NotLeader(format!(
-                                                    "not leader; current {who}"
+                                                Err(Error::OutcomeUnknown(format!(
+                                                    "leadership changed during write (forwarded to {who}); outcome unknown — it may or may not have committed; re-read the linearizable count before retrying"
                                                 )))
                                             }
                                             Ok(Ok(Err(

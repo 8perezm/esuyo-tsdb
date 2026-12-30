@@ -909,3 +909,80 @@ fn splice_bare_on_matches_qualified() {
     );
     assert_eq!(bare2, qualified2);
 }
+
+/// #662: date-only starts glued to a numeric offset (and the
+/// neighbouring shapes) inside INTERVAL IN. The dialect range is
+/// over UTC instants, so the start takes the timestamptz reading
+/// (PG 18.7: `2026-12-11+05:30` = 2026-12-10 18:30 UTC) — accepted,
+/// with the offset applied. Glued negative offsets, hour-only
+/// starts, out-of-range offsets and offset+Z stay errors, as in PG.
+#[test]
+fn interval_in_date_only_attached_offset_662() {
+    let e = engine();
+    // Fixture rows on 2026-12-11: 00:00, 09:00, 09:00:30, 09:30,
+    // 09:45, 10:00 (6 rows); none on 2026-12-10 evening.
+    let cases: &[(&str, i64)] = &[
+        // Day-precision range from the applied instant: [12-10 18:30, 12-11 18:30).
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11+05:30'",
+            6,
+        ),
+        // [12-10 18:30, 19:30): empty. (Offset ignored would give
+        // [00:00,01:00) and count the midnight row.)
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11+05:30;1h'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11+0530;1h'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11 +05:30;1h'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11+02;1h'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11Z;1h'",
+            1,
+        ),
+        // Date+time starts: 09:30+01:00 = 08:30 UTC; [08:30,09:30)
+        // holds the 09:00 and 09:00:30 rows.
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11T09:30:00+01:00;1h'",
+            2,
+        ),
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11T09:30+01:00;1h'",
+            2,
+        ),
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11 09:30:00+01:00;1h'",
+            2,
+        ),
+        // No-offset controls.
+        (
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11'",
+            6,
+        ),
+        (
+            // [09:30, 10:30): the 09:30, 09:45 and 10:00 rows.
+            "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11T09:30:00;1h'",
+            3,
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(count(&e, sql), *want, "{sql}");
+    }
+    for bad in [
+        "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11-05:30'",
+        "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11+25:00'",
+        "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11+05:30Z'",
+        "SELECT count(*) AS n FROM trades WHERE ts IN '2026-12-11T09+01:00;1h'",
+    ] {
+        assert!(e.execute(bad).is_err(), "expected error: {bad}");
+    }
+}

@@ -283,8 +283,14 @@ impl<'a> ExprPlanner<'a> {
                 time_zone,
                 ..
             } => {
-                let inner = self.plan(timestamp, allow_agg)?;
+                let mut inner = self.plan(timestamp, allow_agg)?;
                 let zone_expr = self.plan(time_zone, allow_agg)?;
+                // Resolve once here like `timezone()` (#650–#652):
+                // DATE/untyped inputs cast/coerce to timestamptz so
+                // the evaluator only sees resolved types.
+                if matches!(inner.ty(), SqlType::Date | SqlType::Text) {
+                    inner = wrap_temporal_arg(inner, SqlType::TimestampTz)?;
+                }
                 if !is_textish(zone_expr.ty()) {
                     return type_error(format!(
                         "AT TIME ZONE requires a text zone argument, got {}",
@@ -292,10 +298,17 @@ impl<'a> ExprPlanner<'a> {
                     ));
                 }
                 let ty = match inner.ty() {
-                    SqlType::TimestampTz => SqlType::Timestamp,
+                    // DATE resolves as timestamptz here too (the
+                    // date -> timestamptz cast is preferred over
+                    // date -> timestamp): midnight in the session
+                    // zone, then read in the named zone (#638 class).
+                    SqlType::TimestampTz | SqlType::Date => SqlType::Timestamp,
                     SqlType::Time => SqlType::Time,
-                    SqlType::Timestamp | SqlType::Date => SqlType::TimestampTz,
-                    SqlType::Text | SqlType::Null => SqlType::TimestampTz,
+                    SqlType::Timestamp => SqlType::TimestampTz,
+                    // An untyped literal resolves as timestamptz in
+                    // PostgreSQL (preferred type), so the result is a
+                    // plain timestamp and the offset converts (#627).
+                    SqlType::Text | SqlType::Null => SqlType::Timestamp,
                     other => {
                         return type_error(format!(
                             "AT TIME ZONE requires a timestamp argument, got {other}"
