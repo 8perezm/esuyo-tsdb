@@ -62,7 +62,7 @@ EXTRA = {
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--pg-bin", default=os.path.expanduser(
-        "~/bench/tools/pgserver16/root/usr/lib/postgresql/16/bin"))
+        "~/bench/tools/pgserver/usr/lib/postgresql/18/bin"))
     p.add_argument("--csv-dir", required=True)
     p.add_argument("--workdir", default=os.path.expanduser("~/bench/fa/pgdata"))
     p.add_argument("--port", type=int, default=19820)
