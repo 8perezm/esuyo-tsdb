@@ -272,6 +272,102 @@ async fn raw_portal_suspension_honours_max_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn raw_deallocate_all_keeps_suspended_portal() {
+    // #655 (PostgreSQL 18.7): DEALLOCATE ALL removes prepared
+    // statements only. A portal already bound to one, suspended
+    // mid-stream inside a transaction block, keeps streaming its
+    // bound result; the name re-Parses at once; the portal dies
+    // at COMMIT.
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
+
+    async fn roundtrip(stream: &mut TcpStream, wire: Vec<u8>) -> Vec<(u8, Vec<u8>)> {
+        stream.write_all(&wire).await.expect("write");
+        read_until_ready(stream).await
+    }
+    fn rows_of(msgs: &[(u8, Vec<u8>)]) -> Vec<String> {
+        msgs.iter()
+            .filter(|(k, _)| *k == b'D')
+            .map(|(_, p)| decode_text_row(p)[0].clone().unwrap_or_default())
+            .collect()
+    }
+
+    let msgs = raw_simple(&mut stream, "BEGIN").await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    let msgs = roundtrip(&mut stream, {
+        let mut w = parse_msg("s", "SELECT qty FROM trades ORDER BY ts", &[]);
+        w.extend(sync_msg());
+        w
+    })
+    .await;
+    assert!(error_code(&msgs).is_none(), "parse s: {msgs:?}");
+    let msgs = roundtrip(&mut stream, {
+        let mut w = bind_msg("p", "s", &[], &[], &[]);
+        w.extend(sync_msg());
+        w
+    })
+    .await;
+    assert!(error_code(&msgs).is_none(), "bind p: {msgs:?}");
+    let msgs = roundtrip(&mut stream, {
+        let mut w = execute_msg("p", 1);
+        w.extend(sync_msg());
+        w
+    })
+    .await;
+    assert!(error_code(&msgs).is_none(), "first slice: {msgs:?}");
+    assert!(
+        msgs.iter().any(|(k, _)| *k == b's'),
+        "expected PortalSuspended: {msgs:?}"
+    );
+    assert_eq!(rows_of(&msgs), vec!["100".to_string()]);
+
+    let msgs = raw_simple(&mut stream, "DEALLOCATE ALL").await;
+    assert!(error_code(&msgs).is_none(), "deallocate all: {msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'T'), "still in tx: {msgs:?}");
+
+    // The suspended portal keeps streaming its bound result.
+    let msgs = roundtrip(&mut stream, {
+        let mut w = execute_msg("p", 0);
+        w.extend(sync_msg());
+        w
+    })
+    .await;
+    assert!(error_code(&msgs).is_none(), "rest of portal: {msgs:?}");
+    assert_eq!(
+        rows_of(&msgs),
+        vec!["50".to_string(), "25".to_string(), "10".to_string()],
+        "portal must keep streaming after DEALLOCATE ALL: {msgs:?}"
+    );
+
+    // The deallocated name re-Parses cleanly in the same transaction.
+    let msgs = roundtrip(&mut stream, {
+        let mut w = parse_msg("s", "SELECT 99", &[]);
+        w.extend(bind_msg("", "s", &[], &[], &[]));
+        w.extend(execute_msg("", 0));
+        w.extend(sync_msg());
+        w
+    })
+    .await;
+    assert!(error_code(&msgs).is_none(), "reparsed s: {msgs:?}");
+    assert_eq!(rows_of(&msgs), vec!["99".to_string()]);
+
+    let msgs = raw_simple(&mut stream, "COMMIT").await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+
+    // The portal died at transaction end (portal-name tracking was
+    // not cleared by DEALLOCATE ALL, so cleanup still removed it).
+    let msgs = roundtrip(&mut stream, {
+        let mut w = execute_msg("p", 0);
+        w.extend(sync_msg());
+        w
+    })
+    .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn raw_binary_parameters_and_results() {
     let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
     let (mut stream, _msgs) = raw_connect(addr, "esuyo").await;
