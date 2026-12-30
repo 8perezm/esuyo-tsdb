@@ -60,7 +60,7 @@
 //! replay: rule 6 forbids certification then).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -595,10 +595,62 @@ struct BootcutLogKey {
     floor: u64,
 }
 
-static BOOTCUT_LOGGED: OnceLock<Mutex<HashSet<BootcutLogKey>>> = OnceLock::new();
+/// Hard cap on remembered partition paths for the `[bootcut]`
+/// log-once state (round-2 review of #590: the first cut kept one
+/// entry per distinct condition forever — one per seal, unbounded
+/// in a long-lived server). At most the last logged condition per
+/// partition path is kept, and at most this many paths; beyond it
+/// the oldest path is evicted (FIFO by first sighting) and its
+/// condition, if seen again, logs once more. Memory is therefore
+/// O(cap), never O(#partitions × #seals).
+const BOOTCUT_LOG_CAP: usize = 1024;
 
-fn bootcut_logged() -> &'static Mutex<HashSet<BootcutLogKey>> {
-    BOOTCUT_LOGGED.get_or_init(|| Mutex::new(HashSet::new()))
+#[derive(Default)]
+struct BootcutLogState {
+    /// Partition path -> last logged condition for that path.
+    last_by_path: HashMap<PathBuf, BootcutLogKey>,
+    /// First-sighting order of the paths in `last_by_path`
+    /// (eviction queue; mirrors the map's keys).
+    order: VecDeque<PathBuf>,
+}
+
+impl BootcutLogState {
+    /// Record `key`; true when it is not the last condition logged
+    /// for its partition path (i.e. the line should emit).
+    fn note(&mut self, key: BootcutLogKey) -> bool {
+        match self.last_by_path.get(&key.path) {
+            Some(prev) if *prev == key => false,
+            Some(_) => {
+                // New condition for a remembered path: log it and
+                // make it the path's last condition. No growth.
+                self.last_by_path.insert(key.path.clone(), key);
+                true
+            }
+            None => {
+                if self.last_by_path.len() >= BOOTCUT_LOG_CAP {
+                    while let Some(old) = self.order.pop_front() {
+                        if self.last_by_path.remove(&old).is_some() {
+                            break;
+                        }
+                    }
+                }
+                self.order.push_back(key.path.clone());
+                self.last_by_path.insert(key.path.clone(), key);
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.last_by_path.len()
+    }
+}
+
+static BOOTCUT_LOGGED: OnceLock<Mutex<BootcutLogState>> = OnceLock::new();
+
+fn bootcut_logged() -> &'static Mutex<BootcutLogState> {
+    BOOTCUT_LOGGED.get_or_init(|| Mutex::new(BootcutLogState::default()))
 }
 
 /// Emit a `[bootcut]` informational line at most once per distinct
@@ -617,10 +669,14 @@ fn bootcut_logged() -> &'static Mutex<HashSet<BootcutLogKey>> {
 /// Deduping the *log* changes no classification: every caller still
 /// gets the same `Ok(None)`/cut/error verdict on every access, so
 /// genuine damage (the `Err` refusals) is reported exactly as
-/// before, and a genuinely new condition logs anew. The set grows
-/// by one entry per distinct condition (one per seal at most).
+/// before, and a genuinely new condition logs anew. Round 2 bound
+/// (review NO-GO on the unbounded first cut): only the last
+/// condition per partition path is retained, under a hard cap of
+/// [`BOOTCUT_LOG_CAP`] paths — repeated seals of one partition
+/// replace its entry instead of adding one, and the oldest path is
+/// evicted beyond the cap.
 fn log_bootcut_once(key: BootcutLogKey, args: std::fmt::Arguments<'_>) -> bool {
-    let first = crate::lock(bootcut_logged()).insert(key);
+    let first = crate::lock(bootcut_logged()).note(key);
     if first {
         crate::logging::emit(args);
     }
@@ -1567,7 +1623,79 @@ mod tests {
             ),
             "a recertified manifest (lsn moved) is a new condition and emits"
         );
-        eprintln!("bootcut_log_once cases examined: N=4 (first, repeat, new live gen, new lsn)");
+        // Round 2: only the last condition per partition path is
+        // retained, so returning to an earlier condition is a new
+        // sighting and emits again (bounded memory over unbounded
+        // history; see `bootcut_log_state_is_bounded`).
+        assert!(
+            log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "only the last condition per path is retained: an earlier one re-emits"
+        );
+        assert!(
+            !log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "and its repeat dedups again"
+        );
+        eprintln!("bootcut_log_once cases examined: N=6 (first, repeat, new live gen, new lsn, back-to-earlier, repeat)");
+    }
+
+    /// Round-2 review blocker (#590): the dedup state must be
+    /// bounded — at most one entry per partition path and at most
+    /// `BOOTCUT_LOG_CAP` paths overall — no matter how many distinct
+    /// seal conditions a long-lived server sees. Exercised on a
+    /// local `BootcutLogState` (not the process global) so parallel
+    /// tests cannot interfere. N = 3 + (CAP+500) + 2 note() calls.
+    #[test]
+    fn bootcut_log_state_is_bounded() {
+        let mut state = BootcutLogState::default();
+        let mk = |i: usize, live_gen: &str| BootcutLogKey {
+            kind: 2,
+            path: PathBuf::from(format!("/590-bound/part-{i}")),
+            lsn: 3,
+            schema_version: 1,
+            generation: Some("gen-000001".to_string()),
+            storage: PathBuf::from(format!("/590-bound/part-{i}/{live_gen}")),
+            floor: 0,
+        };
+        // Repeated seals of ONE path replace its entry: no growth.
+        for live in ["gen-000002", "gen-000003", "gen-000004"] {
+            assert!(state.note(mk(0, live)), "each new seal condition emits");
+        }
+        assert_eq!(
+            state.len(),
+            1,
+            "one path keeps one entry however often it seals"
+        );
+        assert!(
+            !state.note(mk(0, "gen-000004")),
+            "the last condition repeats dedup"
+        );
+        // CAP+500 further paths: retained count saturates at the cap.
+        for i in 0..BOOTCUT_LOG_CAP + 500 {
+            assert!(state.note(mk(i, "gen-000002")));
+        }
+        assert_eq!(
+            state.len(),
+            BOOTCUT_LOG_CAP,
+            "dedup state must saturate at the hard cap (round-2 blocker)"
+        );
+        // The newest path is retained (repeat dedups); an evicted
+        // oldest path re-emits once and the bound still holds.
+        assert!(!state.note(mk(BOOTCUT_LOG_CAP + 499, "gen-000002")));
+        assert!(
+            state.note(mk(0, "gen-000002")),
+            "an evicted path's condition logs once again"
+        );
+        assert_eq!(state.len(), BOOTCUT_LOG_CAP);
+        eprintln!(
+            "bootcut_log_state bound cases examined: N={}",
+            3 + 1 + (BOOTCUT_LOG_CAP + 500) + 2
+        );
     }
 
     /// Seed 3017 regression: a manifest naming a superseded
