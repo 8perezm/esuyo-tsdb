@@ -4195,6 +4195,162 @@ fn text_sidecar_audit_certified_vs_uncertified_290() {
     assert_eq!(n, 4);
 }
 
+/// Issue #289: a sealed low-cardinality TEXT partition's `.attrs`
+/// carries a `text_dict <c1,c2>` line recording which TEXT columns
+/// have a persisted sidecar. Every line kind the writers can
+/// produce (header, `sorted`, `grouped`, `cluster`, `text_dict`,
+/// `#end` trailer) must audit clean; damaged `text_dict` forms
+/// (wrong/non-text/unknown column, duplicate or empty entries,
+/// a second line, a bare or space-separated token, a stale CRC)
+/// and unknown line kinds must still be flagged. N = 13 cases.
+#[test]
+fn attrs_text_dict_line_audits_clean_and_damaged_forms_flag_289() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = dir.path().join("2026.01.02").join("t");
+    fs::create_dir_all(&part).expect("mkdir");
+    let mk = |name: &str, ty: ColumnType, typmod: i32| ColumnDef {
+        name: name.to_string(),
+        ty,
+        id: 0,
+        default: None,
+        typmod,
+    };
+    let schema = vec![
+        mk("ts", ColumnType::Timestamp, -1),
+        mk("a", ColumnType::Symbol, crate::types::SYMBOL_TEXT_TYPMOD),
+        mk(
+            "b",
+            ColumnType::Symbol,
+            crate::types::SYMBOL_VARCHAR_TYPMOD,
+        ),
+        mk("sym", ColumnType::Symbol, -1),
+        mk("n", ColumnType::Long, -1),
+    ];
+    let render = |lines: &[&str]| -> String {
+        let mut out = String::from("# esuyo-tsdb partition attributes v1\n");
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        let crc = crc32c_fast(out.as_bytes());
+        out.push_str(&format!("#end {crc:08x}\n"));
+        out
+    };
+    let audit = |text: &str| -> Vec<String> {
+        fs::write(part.join(".attrs"), text).expect("write .attrs");
+        let (issues, _warns) = metadata_issues(&part, &part, &schema, None, None, &[]);
+        issues
+            .into_iter()
+            .filter(|i| i.contains(".attrs") || i.contains("text_dict"))
+            .collect()
+    };
+    // Every writer line kind together, with a two-column
+    // `text_dict` record: clean (pre-fix this fails with
+    // `.attrs has a malformed record line "text_dict a,b"`).
+    let mut n = 0usize;
+    n += 1;
+    let flagged = audit(&render(&[
+        "sorted ts 0",
+        "grouped sym 1",
+        "cluster sym",
+        "text_dict a,b",
+    ]));
+    assert!(
+        flagged.is_empty(),
+        "valid all-kinds .attrs with text_dict must audit clean: {flagged:?}"
+    );
+    // Single-column `text_dict`.
+    n += 1;
+    let flagged = audit(&render(&["text_dict a"]));
+    assert!(
+        flagged.is_empty(),
+        "single-column text_dict must audit clean: {flagged:?}"
+    );
+    // `text_dict` naming a non-text column.
+    n += 1;
+    let flagged = audit(&render(&["text_dict a,n"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("not a text column")),
+        "text_dict naming a LONG column must flag: {flagged:?}"
+    );
+    // `text_dict` naming a plain SYMBOL column (not text-var).
+    n += 1;
+    let flagged = audit(&render(&["text_dict sym"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("not a text column")),
+        "text_dict naming a SYMBOL column must flag: {flagged:?}"
+    );
+    // `text_dict` naming a column that does not exist.
+    n += 1;
+    let flagged = audit(&render(&["text_dict ghost"]));
+    assert!(
+        flagged
+            .iter()
+            .any(|i| i.contains("text_dict") && i.contains("not in the schema")),
+        "text_dict naming an unknown column must flag: {flagged:?}"
+    );
+    // Duplicate entry inside the one line.
+    n += 1;
+    let flagged = audit(&render(&["text_dict a,a"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("duplicate `text_dict`")),
+        "duplicate text_dict entry must flag: {flagged:?}"
+    );
+    // Empty entry (double comma).
+    n += 1;
+    let flagged = audit(&render(&["text_dict a,,b"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("empty column name")),
+        "empty text_dict entry must flag: {flagged:?}"
+    );
+    // Trailing comma (empty final entry).
+    n += 1;
+    let flagged = audit(&render(&["text_dict a,"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("empty column name")),
+        "trailing-comma text_dict must flag: {flagged:?}"
+    );
+    // A second `text_dict` record line.
+    n += 1;
+    let flagged = audit(&render(&["text_dict a", "text_dict b"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("more than one `text_dict`")),
+        "second text_dict line must flag: {flagged:?}"
+    );
+    // Bare `text_dict` with no column token.
+    n += 1;
+    let flagged = audit(&render(&["text_dict"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("malformed record line")),
+        "bare text_dict line must flag malformed: {flagged:?}"
+    );
+    // Space-separated columns (writers join with commas only).
+    n += 1;
+    let flagged = audit(&render(&["text_dict a b"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("malformed record line")),
+        "space-separated text_dict must flag malformed: {flagged:?}"
+    );
+    // Unknown record kind still malformed (control).
+    n += 1;
+    let flagged = audit(&render(&["bogus a 1"]));
+    assert!(
+        flagged.iter().any(|i| i.contains("malformed record line")),
+        "unknown .attrs record kind must flag malformed: {flagged:?}"
+    );
+    // CRC-tampered: a byte flipped after the trailer was computed.
+    n += 1;
+    let mut tampered = render(&["sorted ts 0", "text_dict a,b"]);
+    tampered = tampered.replace("text_dict a,b", "text_dict a,sym");
+    let flagged = audit(&tampered);
+    assert!(
+        flagged.iter().any(|i| i.contains("CRC mismatch")),
+        "CRC-tampered text_dict file must flag: {flagged:?}"
+    );
+    eprintln!("attrs text_dict audit cases examined: N={n}");
+    assert_eq!(n, 13);
+}
+
 /// Issue #565: a derived sidecar name that is itself a schema
 /// column file (legal quoted dotted column `"col.tid"` next to
 /// `col TEXT`) must not be audited as a sidecar; the remaining

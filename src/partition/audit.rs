@@ -558,8 +558,11 @@ fn text_sidecar_issues(storage: &Path, schema: &[ColumnDef], issues: &mut Vec<St
     }
 }
 
-/// `.attrs` audit: strict record shapes, no duplicate records, every
-/// named column must exist (cluster column must be a symbol column),
+/// `.attrs` audit: strict record shapes (`sorted`/`grouped`/
+/// `cluster`/`text_dict` — every line kind the writers produce),
+/// no duplicate records, every named column must exist (cluster
+/// column must be a symbol column; `text_dict` columns must be
+/// TEXT columns),
 /// the `#end` CRC trailer (required since issue #390 — pre-trailer
 /// files are flagged here and distrusted by the readers at open) must
 /// match, and a
@@ -593,6 +596,8 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
     let mut malformed_lines = 0usize;
     let mut seen_sorted: Vec<&str> = Vec::new();
     let mut seen_grouped: Vec<&str> = Vec::new();
+    let mut seen_text_dict: Vec<&str> = Vec::new();
+    let mut text_dict_lines = 0usize;
     let mut cluster_lines = 0usize;
     let mut trailer: Option<(usize, &str)> = None; // (byte offset of line, hex)
     let mut offset = 0usize;
@@ -641,6 +646,43 @@ fn attrs_issues(part_root: &Path, storage: &Path, schema: &[ColumnDef], issues: 
                         issues.push(format!(
                             ".attrs `grouped` record names column {col:?} which is not in the schema"
                         ));
+                    }
+                }
+                ["text_dict", cols] => {
+                    // #273/#289: the sealed-TEXT writer's record of
+                    // which TEXT columns carry a persisted sidecar.
+                    // Same discipline as `grouped`, plus the
+                    // comma-list shape: every named column must
+                    // exist, be a TEXT column, and appear once (no
+                    // empty entries from leading/trailing/doubled
+                    // commas); a second `text_dict` line is damage.
+                    text_dict_lines += 1;
+                    if text_dict_lines > 1 {
+                        issues.push(".attrs has more than one `text_dict` record".to_string());
+                    }
+                    for col in cols.split(',') {
+                        if col.is_empty() {
+                            issues.push(
+                                ".attrs `text_dict` record has an empty column name".to_string(),
+                            );
+                            continue;
+                        }
+                        if seen_text_dict.contains(&col) {
+                            issues.push(format!(
+                                ".attrs has a duplicate `text_dict` record entry for {col:?}"
+                            ));
+                            continue;
+                        }
+                        seen_text_dict.push(col);
+                        match schema.iter().find(|d| d.name == col) {
+                            Some(def) if def.is_text_var_column() => {}
+                            Some(_) => issues.push(format!(
+                                ".attrs `text_dict` record names {col:?}, which is not a text column"
+                            )),
+                            None => issues.push(format!(
+                                ".attrs `text_dict` record names column {col:?} which is not in the schema"
+                            )),
+                        }
                     }
                 }
                 ["cluster", col] => {
