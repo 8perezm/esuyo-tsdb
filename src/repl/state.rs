@@ -128,8 +128,16 @@ pub struct RaftStatusInfo {
     pub leader_quorum_fresh: bool,
 }
 
-/// Default WAL retention budget (#591): with the default 64 MiB
-/// segment this keeps roughly the four newest sealed segments.
+/// Default WAL retention budget (#591): one default (64 MiB)
+/// segment of sealed log. Round 1 kept four segments (256 MiB),
+/// but the soak-316 re-check then wrote only ~201 MiB in 340 min
+/// at fixed live rows and `wal_first_seq` stayed 1 for the whole
+/// run — the budget was simply never crossed (first purge ~7 h
+/// away at that churn rate), so a standalone node's disk grew
+/// segment by segment with no reclaim in any realistic window.
+/// At one segment the purge begins as soon as the second sealed
+/// segment rolls, and the physical bound is roughly the retained
+/// sealed log plus the active and standby preallocated segments.
 /// Retention never deletes a record below the floors in
 /// `retention_floor_cap` (persisted applied/synced/seal watermarks,
 /// open transactions, pending seal publishes, the damaged-skip
@@ -138,9 +146,10 @@ pub struct RaftStatusInfo {
 /// a record recovery still needs. Operators who need the full log
 /// (e.g. long PITR archive gaps served from the live WAL dir, or a
 /// manual follower that must catch up purely from the stream for
-/// weeks) set `--wal-retain-bytes 0` explicitly; a follower that
-/// falls behind the retained head resyncs from a snapshot instead.
-pub const DEFAULT_WAL_RETAIN_BYTES: u64 = 256 * 1024 * 1024;
+/// weeks) set `--wal-retain-bytes 0` explicitly (or a larger
+/// budget); a follower that falls behind the retained head
+/// resyncs from a snapshot instead.
+pub const DEFAULT_WAL_RETAIN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Minimum interval between whole-tree data syncs performed by
 /// the retention sweep to unfreeze its floor (#591): the sync

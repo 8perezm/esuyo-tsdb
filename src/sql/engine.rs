@@ -845,9 +845,12 @@ impl Engine {
         }
         if let Backend::Disk { db } = self.backend() {
             db.close_symbol_writer()?;
-            // The root directory itself is renamed next; the `.lock`
-            // handle pointing into it must be released first
-            // (Windows) and is reacquired in the new root on reopen.
+            // The root directory itself is renamed next. On Unix
+            // the `.lock` and directory-lock fds are stashed in
+            // the Database and held across the swap (#516: no
+            // unlocked instant for a second process); on Windows
+            // they must close first so the rename can proceed,
+            // and are reacquired in the new root on reopen.
             db.release_root_lock();
         }
         Ok(())

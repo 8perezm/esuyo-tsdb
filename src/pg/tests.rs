@@ -1456,6 +1456,27 @@ fn engine_error_sqlstate_mapping() {
         )),
         "2BP01"
     );
+    // #600: CLUSTER BY on a non-SYMBOL column is a datatype
+    // mismatch (42804), not XX000. Other column type mismatches
+    // (internal append invariants) keep XX000.
+    assert_eq!(
+        code_of(&EngineError::ColumnTypeMismatch {
+            column: "n".to_string(),
+            expected: crate::types::ColumnType::Symbol,
+            found: crate::types::ColumnType::Int,
+        }),
+        "42804",
+        "CLUSTER BY non-SYMBOL column must not surface as XX000 (#600)"
+    );
+    assert_eq!(
+        code_of(&EngineError::ColumnTypeMismatch {
+            column: "qty".to_string(),
+            expected: crate::types::ColumnType::Long,
+            found: crate::types::ColumnType::Float,
+        }),
+        "XX000",
+        "non-CLUSTER-BY type mismatches stay internal"
+    );
     assert_eq!(
         code_of(&EngineError::PartitionClosed(
             crate::types::Date::parse("2026.12.11").expect("date")
