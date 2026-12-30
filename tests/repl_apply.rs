@@ -279,6 +279,7 @@ fn kill_and_restart_replays_wal() {
         // Simulate a crash: leak the engine/state without any close/flush
         // calls. Column + WAL writes are unbuffered-to-OS on this path, so
         // a fresh open must replay exactly the acknowledged records.
+        engine.abandon_replication();
         std::mem::forget(engine);
         std::mem::forget(state);
     }
@@ -330,6 +331,7 @@ fn kill_restart_replays_create_or_replace_with_stale_persisted_applied() {
         // Crash: leak without close/flush. `.repl_state` still
         // claims only the lazily persisted watermark (0), so the
         // reopen below replays from seq 1 against on-disk schema B.
+        engine.abandon_replication();
         std::mem::forget(engine);
         std::mem::forget(state);
     }
@@ -1207,6 +1209,7 @@ fn randomized_kill_points_replay_exactly() {
         let applied_before = state.applied_seq();
         assert_eq!(count(&engine, "trades"), total_written, "phase {phase}");
         // Hard kill: leak without close (mirrors taskkill /F).
+        engine.abandon_replication();
         std::mem::forget(engine);
         std::mem::forget(state);
         kill_points += 1;

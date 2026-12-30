@@ -177,8 +177,12 @@ async fn multi_chunk_delete_converges_and_replays() {
     // own WAL and must reproduce the delete unaided.
     fnode.shutdown();
     leader_node.shutdown();
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
+    leader.abandon_replication();
     drop(leader);
     drop(lstate);
     let (leader2, lstate2) = repl_engine(ldir.path(), Role::Leader, "leader");

@@ -71,14 +71,24 @@ fn open_wal(root: &Path) -> (Arc<Engine>, Arc<ReplState>) {
 }
 
 /// Poll for the detached checkpoint worker's manifest (round-2
-/// deferred certification, see Case 1). Each iteration also writes
-/// one scratch row: the throttled checkpoint claim needs ≥1024 seqs
-/// of progress (or the 64 MiB byte bound), and a write is what
-/// drives `maybe_checkpoint_applied` on the leader path.
+/// deferred certification, see Case 1).
+///
+/// #589: drive the throttled-checkpoint claim through its 64 MiB
+/// dirty-byte bound with ONE scratch row carrying a 70 MiB symbol
+/// (symbol bytes count toward `record_checkpoint_dirty_bytes`;
+/// measured: manifest lands ~3 s after the insert) instead of
+/// ≥1024 tiny inserts whose rate collapses under host load
+/// (the old driver needed 30→600 s of budget on a saturated
+/// disk). The claim fires on that insert's pipeline finish; the
+/// poll below only waits for the detached worker.
 fn wait_manifest(engine: &Engine, root: &Path, secs: u64) -> Option<PathBuf> {
     // Poll the trades partition specifically (scratch has its own
     // manifest once checkpointed).
     let trades_manifest = root.join("2026.12.11").join("trades").join(".manifest");
+    let big = "s".repeat(70 * 1024 * 1024);
+    let _ = engine.execute(&format!(
+        "INSERT INTO scratch VALUES ('2026-12-11T10:00:00','{big}')"
+    ));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     loop {
         if trades_manifest.is_file() {
@@ -87,8 +97,7 @@ fn wait_manifest(engine: &Engine, root: &Path, secs: u64) -> Option<PathBuf> {
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        let _ = engine.execute("INSERT INTO scratch VALUES ('2026-12-11T10:00:00', 1.0)");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -120,8 +129,8 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
         )
         .expect("insert 3");
     engine
-        .execute("CREATE TABLE scratch (ts TIMESTAMP, px DOUBLE)")
-        .expect("create scratch (checkpoint-claim driver)");
+        .execute("CREATE TABLE scratch (ts TIMESTAMP, sym SYMBOL)")
+        .expect("create scratch (checkpoint-claim driver, #589)");
 
     // Case 1: a DELETE-triggered checkpoint certifies.
     // (Oracle change recorded in the Step 1b report: before Step 1b
@@ -136,7 +145,10 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
     engine
         .execute("DELETE FROM trades WHERE px = 2.5")
         .expect("delete triggers checkpoint");
-    let manifest_path = wait_manifest(&engine, &root, 30);
+    // #589: byte-bound claim driver (see `wait_manifest`); 120 s
+    // bounds a stuck detached worker with wide headroom over the
+    // measured ~3 s claim-to-manifest latency.
+    let manifest_path = wait_manifest(&engine, &root, 120);
     let manifest_path = manifest_path.expect("checkpoint must write a .manifest (Step 1b)");
     let part_root = manifest_path.parent().expect("part root").to_path_buf();
     let manifest = PartitionManifest::read_from(&part_root)
@@ -216,10 +228,14 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
         .execute("DELETE FROM trades WHERE px = 1.5")
         .expect("delete triggers second checkpoint");
     // Round-2: certification is deferred to the detached worker —
-    // poll (driving checkpoint claims with scratch writes) for the
-    // advanced manifest.
+    // poll for the advanced manifest. #589: one byte-bound claim
+    // insert (see `wait_manifest`), then poll; 120 s bound.
     let manifest2 = {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let big = "s".repeat(70 * 1024 * 1024);
+        let _ = engine.execute(&format!(
+            "INSERT INTO scratch VALUES ('2026-12-11T10:00:00','{big}')"
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
             let m = PartitionManifest::read_from(&part_root)
                 .expect("read manifest 2")
@@ -229,11 +245,10 @@ fn checkpoint_writes_manifest_matching_disk_and_advances() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "manifest lsn did not advance within 30s (stuck at {})",
+                "manifest lsn did not advance within 120s (stuck at {})",
                 m.lsn
             );
-            let _ = engine.execute("INSERT INTO scratch VALUES ('2026-12-11T10:00:00', 1.0)");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     };
     assert_eq!(manifest2.rows, 4);
@@ -804,10 +819,14 @@ fn publish_must_wait_for_barrier(
     let eng = Arc::clone(engine);
     let stmt_owned = stmt.to_string();
     let handle = std::thread::spawn(move || eng.execute(&stmt_owned));
+    // #589: 90 s park waits (was 60 s; one 60 s timeout in the
+    // #561 T1 loaded loop) — the publish worker is the single
+    // process-global bg-seal/bg-vacuum thread behind this
+    // binary's job backlog.
     let parked = if is_vacuum {
-        esuyo_tsdb::bg_vacuum::wait_pause(1, std::time::Duration::from_secs(60))
+        esuyo_tsdb::bg_vacuum::wait_pause(1, std::time::Duration::from_secs(90))
     } else {
-        esuyo_tsdb::bg_seal::wait_pause(1, std::time::Duration::from_secs(60))
+        esuyo_tsdb::bg_seal::wait_pause(1, std::time::Duration::from_secs(90))
     };
     assert!(
         parked,
@@ -1125,7 +1144,11 @@ fn assert_current_unchanged_for(root: &Path, date: &str, before: &Option<String>
 }
 
 fn assert_current_changed_within(root: &Path, date: &str, before: &Option<String>, label: &str) {
-    assert_current_changed_within_secs(root, date, before, label, 15);
+    // #589: 30 s (was 15 s; one 15 s timeout in frontier runs) —
+    // the replay publish runs on the single process-global
+    // bg-seal/bg-vacuum worker behind this binary's queued jobs.
+    // A latched (never-flipping) publish still fails this.
+    assert_current_changed_within_secs(root, date, before, label, 30);
 }
 
 fn assert_current_changed_within_secs(
@@ -1176,7 +1199,12 @@ fn barrier_certify_failure_latches_publish_483_r4() {
         std::thread::spawn(move || {
             let _ = tx.send(f());
         });
-        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        // #589: 60 s, not 30 s (measured >30 s for the compress
+        // case under loaded-loop queueing; 2× headroom) — the
+        // statement settles on the single process-global bg
+        // worker (queue + retries + requeue backoffs). A true
+        // hang (round-3 regression) still fails, at 60 s.
+        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(r) => r.map_err(|e| format!("{e}")),
             Err(e) => panic!("{label}: statement did not return promptly: {e}"),
         }
@@ -1541,8 +1569,12 @@ fn barrier_certify_failure_latches_publish_483_r4() {
         let engine2 = Arc::clone(&engine);
         let stmt =
             std::thread::spawn(move || engine2.execute("SEAL TABLE t FOR DATE '2026-12-11'"));
+        // #589: 90 s, not 30 s (measured >30 s in the loaded loop;
+        // the park happens on the single process-global bg-seal
+        // worker behind this binary's queued job backlog). A lost
+        // job/worker still fails the wait.
         assert!(
-            esuyo_tsdb::bg_seal::wait_pause(1, std::time::Duration::from_secs(30)),
+            esuyo_tsdb::bg_seal::wait_pause(1, std::time::Duration::from_secs(90)),
             "seal worker never parked after certification"
         );
         assert_eq!(
@@ -1590,7 +1622,8 @@ fn run_prompt_close(
     std::thread::spawn(move || {
         let _ = tx.send(engine.close_partition(&table, date));
     });
-    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+    // #589: 60 s like `run_prompt`.
+    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
         Ok(r) => r.map_err(|e| format!("{e}")),
         Err(e) => panic!("sync-close: close did not return promptly: {e}"),
     }

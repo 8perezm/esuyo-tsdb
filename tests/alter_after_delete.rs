@@ -444,6 +444,9 @@ async fn alter_after_delete_manual_follower() {
 
     // Follower restart from its own WAL: the carried bitmap survives.
     follower_node.shutdown();
+    // #617: cold-restart shape -- release the writer claim before
+    // drop/reopen (detached tasks may still hold Arc<Engine>).
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
     let (follower2, fstate2) = repl_engine(rdir.path(), Role::Replica, "replica");

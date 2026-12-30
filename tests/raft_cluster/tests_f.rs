@@ -93,6 +93,11 @@ async fn raft_node_reapplies_copy_over_newer_data() {
     let follower = (leader + 1) % 3;
     cluster.kill(follower).await;
     let path = cluster.nodes[follower].root.join(".repl_state");
+    // #617: cold-restart shape — release the writer claim before
+    // the reopen below (detached tasks may still hold the engine).
+    if let Some(e) = &cluster.nodes[follower].engine {
+        e.abandon_replication();
+    }
     cluster.nodes[follower].engine = None;
     cluster.nodes[follower].state = None;
     tokio::time::sleep(Duration::from_millis(200)).await;

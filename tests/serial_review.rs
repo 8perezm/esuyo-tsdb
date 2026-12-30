@@ -170,6 +170,7 @@ fn promoted_replica_keeps_high_water_across_restart() {
 
     // Cold restart on the same root, then promote. The pre-restart id must
     // never be handed out again.
+    replica.abandon_replication();
     drop(replica);
     let (promoted, pstate) = repl_engine(rdir.path(), ReplMode::Manual, Role::Replica, "replica");
     pstate.set_role(Role::Leader).expect("promote");

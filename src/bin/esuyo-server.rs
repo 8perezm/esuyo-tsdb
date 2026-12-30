@@ -2060,17 +2060,15 @@ async fn run() -> ExitCode {
             std::path::PathBuf::from(&data_dir)
         };
         match ReplState::new(root, rcfg) {
-            Ok(s) => {
-                if let Some(r) = args.role {
-                    let _ = s.set_role(r);
-                } else if args.follow.is_some() {
-                    let _ = s.set_role(Role::Replica);
-                }
-                if let Some(id) = &args.node_id {
-                    let _ = s.set_node_id(id.clone());
-                }
-                Some(s)
-            }
+            // #617 advisor follow-up: the CLI role/node_id writes
+            // (`set_role`/`set_node_id`, each a `.repl_state`
+            // rewrite) must NOT run here — they would land before
+            // `Engine::open_with_options` takes `<root>/.lock`, so
+            // a second server start on a live root could rewrite
+            // the running server's state before being refused.
+            // They are applied after engine open + the read-only
+            // refusal below instead.
+            Ok(s) => Some(s),
             Err(e) => {
                 esuyo_tsdb::log_line!("esuyo-server: cannot init replication state: {e}");
                 return ExitCode::from(1);
@@ -2153,6 +2151,20 @@ async fn run() -> ExitCode {
              by another process; stop the other server first"
         );
         return ExitCode::from(1);
+    }
+
+    // #617: now that the engine holds `<root>/.lock` (and the
+    // writer claim, for a replicated disk engine), apply the CLI
+    // role/node_id — see the note at `ReplState::new` above.
+    if let Some(s) = &repl_state {
+        if let Some(r) = args.role {
+            let _ = s.set_role(r);
+        } else if args.follow.is_some() {
+            let _ = s.set_role(Role::Replica);
+        }
+        if let Some(id) = &args.node_id {
+            let _ = s.set_node_id(id.clone());
+        }
     }
 
     // Continuous WAL archiving (--archive-wal): a detached thread

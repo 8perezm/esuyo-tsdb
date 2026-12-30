@@ -73,6 +73,20 @@ pub(super) fn collect_tree(root: &Path) -> OpsResult<(Vec<String>, Vec<String>)>
             if dir == root && ft.is_file() && is_root_lock_file(&path) {
                 continue;
             }
+            // #588: SIGKILL-residue persist tmp files
+            // (`.repl_state.tmp.<pid>.<seq>`) are transient rename
+            // sources, not data: excluding them here (as the online
+            // snapshot path already does) keeps offline backups
+            // clean even when no startup sweep has run yet.
+            if dir == root
+                && ft.is_file()
+                && path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with(".repl_state.tmp"))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             // Round 2 (#248 review F5): detached DROP generations
             // (`.drop-trash-*`) are excluded entirely — the
             // background reaper may delete one at any moment, so
