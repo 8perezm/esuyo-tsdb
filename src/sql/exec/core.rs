@@ -811,6 +811,17 @@ pub(super) fn const_timestamp_for(
     dict: &SymSnapshot,
     now_ns: i64,
 ) -> Option<i64> {
+    // A TEXT constant against a TIMESTAMPTZ column is read with
+    // PostgreSQL's timestamptz input rules directly (an explicit
+    // offset converts to the instant; no offset reads in the
+    // session zone): the plain-timestamp parse inside
+    // `const_timestamp` ignores zone designators (#603), so it
+    // cannot supply this bound.
+    if col_ty == SqlType::TimestampTz {
+        if let Some(Value::Text(t)) = const_value(expr, dict, now_ns) {
+            return parse_timestamptz_ns(&t, super::super::tz::current_zone()).ok();
+        }
+    }
     let ns = const_timestamp(expr, dict, now_ns)?;
     if ns == TIMESTAMP_NULL {
         return Some(ns);

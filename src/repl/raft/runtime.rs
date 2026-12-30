@@ -1569,6 +1569,31 @@ pub(super) fn bridge_loop(
                                         match tokio::time::timeout_at(deadline, rx).await {
                                             Ok(Ok(Ok(resp))) => Ok(resp.log_id.index),
                                             Ok(Ok(Err(ClientWriteError::ForwardToLeader(f)))) => {
+                                                // The write was already ISSUED to
+                                                // the raft core (`client_write_ff`
+                                                // accepted it while this node was
+                                                // leader), so its entry is in the
+                                                // log and may still commit —
+                                                // directly, or indirectly when a
+                                                // later leader commits prior-term
+                                                // entries (issue #657: a term-3
+                                                // entry committed under a term-7
+                                                // noop, while the client had been
+                                                // told "not leader" and retried,
+                                                // duplicating the rows). A
+                                                // definitive NotLeader/25006 here
+                                                // ("write was refused, nothing
+                                                // applied") is therefore a lie
+                                                // that makes every retrying
+                                                // client (crashtest leader_do,
+                                                // the gateway's 25006 retry)
+                                                // duplicate the write. The only
+                                                // honest answer post-issue is
+                                                // OutcomeUnknown: the client must
+                                                // re-read before retrying.
+                                                // NotLeader stays correct only
+                                                // for pre-proposal refusals
+                                                // (`ensure_leader_for_write`).
                                                 let who = match f.leader_id {
                                                     Some(id) => match peers.get(&id) {
                                                         Some(addr) => {
@@ -1578,8 +1603,8 @@ pub(super) fn bridge_loop(
                                                     },
                                                     None => "leader unknown".to_string(),
                                                 };
-                                                Err(Error::NotLeader(format!(
-                                                    "not leader; current {who}"
+                                                Err(Error::OutcomeUnknown(format!(
+                                                    "leadership changed during write (forwarded to {who}); outcome unknown — it may or may not have committed; re-read the linearizable count before retrying"
                                                 )))
                                             }
                                             Ok(Ok(Err(
@@ -1790,6 +1815,25 @@ pub(super) fn leader_replication_stalled(
         && !peers.is_empty()
         && (commit_index < last_log_index
             || peers.iter().any(|(_, matched)| *matched < commit_index))
+}
+
+/// Whether a leader may currently be considered in contact with a
+/// voting majority (#602): off-leader and single-voter leaders are
+/// trivially fresh; a multi-voter leader is fresh only when a
+/// quorum acked its AppendEntries within `max_age_ms` (the
+/// watcher passes the effective `election_timeout_max` — the
+/// leader-lease bound, past which followers are free to elect a
+/// new leader). `None` (never quorum-acked this term) is stale.
+pub(super) fn leader_quorum_fresh(
+    is_leader: bool,
+    voter_count: usize,
+    millis_since_quorum_ack: Option<u64>,
+    max_age_ms: u64,
+) -> bool {
+    if !is_leader || voter_count <= 1 {
+        return true;
+    }
+    matches!(millis_since_quorum_ack, Some(age) if age <= max_age_ms.max(1))
 }
 
 /// Per-peer watchdog (#251): peers that are owed replication
@@ -2100,6 +2144,17 @@ pub(super) async fn watcher_loop(
             openraft::ServerState::Learner => "learner",
             openraft::ServerState::Shutdown => "shutdown",
         };
+        // Quorum-contact freshness for `/ready` (#602): Openraft
+        // keeps reporting `leader` on a node partitioned from its
+        // majority, so readiness also needs the last quorum ack's
+        // age against the lease bound.
+        let voter_count = m.membership_config.voter_ids().count();
+        let quorum_fresh = leader_quorum_fresh(
+            matches!(m.state, openraft::ServerState::Leader),
+            voter_count,
+            m.millis_since_quorum_ack,
+            runtime.election_timeout_max_ms,
+        );
         let info = RaftStatusInfo {
             raft_state: raft_state.to_string(),
             leader_id: m.current_leader,
@@ -2122,6 +2177,9 @@ pub(super) async fn watcher_loop(
                 None
             },
             read_mode: read_mode_str.clone(),
+            millis_since_quorum_ack: m.millis_since_quorum_ack,
+            voter_count,
+            leader_quorum_fresh: quorum_fresh,
         };
         state.set_raft_info(info);
         if let Ok(Err(_)) = &changed {

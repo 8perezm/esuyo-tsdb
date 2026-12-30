@@ -1583,9 +1583,26 @@ impl<'a> ExprPlanner<'a> {
                         "date_trunc requires a timestamp argument, got {}",
                         arg_tys[1]
                     ));
+                } else if arg_tys[1] == SqlType::Text && arg_tys.len() == 2 {
+                    // PostgreSQL: date_trunc(unknown, unknown) is not
+                    // unique (timestamp vs timestamptz overloads).
+                    return Err(Error::UndefinedFunction(
+                        "function date_trunc(unknown, unknown) is not unique".into(),
+                    ));
                 } else if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
                     return type_error("date_trunc zone must be text");
-                } else if arg_tys[1] == SqlType::TimestampTz {
+                } else if arg_tys[1] == SqlType::TimestampTz
+                    || arg_tys[1] == SqlType::Text
+                    || arg_tys[1] == SqlType::Date
+                    || (arg_tys[1] == SqlType::Timestamp && arg_tys.len() == 3)
+                {
+                    // Timestamptz result in PostgreSQL for: a typed
+                    // timestamptz; an untyped literal in the 3-arg
+                    // form (only the timestamptz overload takes a
+                    // zone); a DATE argument (date -> timestamptz is
+                    // the preferred cast); and a plain timestamp
+                    // with an explicit zone (read in that zone, then
+                    // truncated as timestamptz).
                     SqlType::TimestampTz
                 } else {
                     SqlType::Timestamp
@@ -1597,11 +1614,15 @@ impl<'a> ExprPlanner<'a> {
                     return type_error("timezone zone must be text");
                 }
                 match arg_tys[1] {
-                    SqlType::TimestampTz => SqlType::Timestamp,
+                    // DATE resolves as timestamptz (preferred cast),
+                    // like an untyped literal (#638 class).
+                    SqlType::TimestampTz | SqlType::Date => SqlType::Timestamp,
                     SqlType::Time => SqlType::Time,
-                    SqlType::Timestamp | SqlType::Date | SqlType::Text | SqlType::Null => {
-                        SqlType::TimestampTz
-                    }
+                    SqlType::Timestamp => SqlType::TimestampTz,
+                    // Untyped literal: PostgreSQL resolves it as
+                    // timestamptz (preferred), yielding a plain
+                    // timestamp result with the offset applied (#627).
+                    SqlType::Text | SqlType::Null => SqlType::Timestamp,
                     other => {
                         return type_error(format!(
                             "timezone requires a timestamp argument, got {other}"
@@ -2274,11 +2295,10 @@ impl<'a> ExprPlanner<'a> {
                 if !is_timestampish(arg_tys[1]) || !is_timestampish(arg_tys[2]) {
                     return type_error("date_bin source and origin must be timestamps");
                 }
-                if arg_tys[1] == SqlType::TimestampTz {
-                    SqlType::TimestampTz
-                } else {
-                    SqlType::Timestamp
-                }
+                // PostgreSQL overload resolution, shared rule
+                // (`resolve_temporal_ty`, #650): timestamptz partner
+                // wins; else a typed plain timestamp; else timestamptz.
+                resolve_temporal_ty(&arg_tys[1..])
             }
             "xbar" | "bar" => {
                 arity((2, 2))?;
@@ -2299,6 +2319,13 @@ impl<'a> ExprPlanner<'a> {
             }
             "to_char" => {
                 arity((2, 2))?;
+                if arg_tys[0] == SqlType::Text {
+                    // PostgreSQL: to_char(unknown, unknown) is not
+                    // unique across its many overloads (#630).
+                    return Err(Error::UndefinedFunction(
+                        "function to_char(unknown, unknown) is not unique".into(),
+                    ));
+                }
                 // PG has to_char overloads for timestamp, interval and
                 // numeric/integer/real/double inputs.
                 let ok_first = is_timestampish(arg_tys[0])
@@ -2454,6 +2481,51 @@ impl<'a> ExprPlanner<'a> {
                     ex
                 });
             }
+        }
+        // Temporal overload resolution (#650–#652), decided ONCE here:
+        // wrap the temporal arguments to the resolved type (untyped
+        // literals coerced, other types Cast with PostgreSQL's
+        // session-zone implicit-cast rules) so evaluators never
+        // re-derive the overload or convert per argument type.
+        match name {
+            "age" if args.len() == 2 && arg_tys[0] != SqlType::Interval => {
+                let target = resolve_temporal_ty(&arg_tys);
+                for slot in args.iter_mut() {
+                    let e = std::mem::replace(slot, Expr::Literal(Value::Null));
+                    *slot = wrap_temporal_arg(e, target)?;
+                }
+            }
+            "date_bin" if args.len() == 3 => {
+                let target = resolve_temporal_ty(&arg_tys[1..]);
+                for slot in args[1..].iter_mut() {
+                    let e = std::mem::replace(slot, Expr::Literal(Value::Null));
+                    *slot = wrap_temporal_arg(e, target)?;
+                }
+            }
+            "date_trunc" if arg_tys.len() >= 2 && arg_tys[1] != SqlType::Interval => {
+                // 3-arg form exists only as (text, timestamptz, text)
+                // in PostgreSQL: always cast the input to timestamptz
+                // in the SESSION zone; the named zone is only for
+                // truncating (#651). 2-arg DATE likewise resolves to
+                // timestamptz; typed timestamp/timestamptz keep theirs.
+                let target = if args.len() == 3 || arg_tys[1] == SqlType::Date {
+                    SqlType::TimestampTz
+                } else {
+                    arg_tys[1]
+                };
+                let e = std::mem::replace(&mut args[1], Expr::Literal(Value::Null));
+                args[1] = wrap_temporal_arg(e, target)?;
+            }
+            "timezone"
+                if args.len() == 2 && matches!(arg_tys[1], SqlType::Date | SqlType::Text) =>
+            {
+                // DATE/untyped resolve as timestamptz (preferred cast);
+                // a typed plain timestamp keeps the plain overload
+                // (its wall reads in the named zone at eval).
+                let e = std::mem::replace(&mut args[1], Expr::Literal(Value::Null));
+                args[1] = wrap_temporal_arg(e, SqlType::TimestampTz)?;
+            }
+            _ => {}
         }
         Ok(Expr::Function {
             name: name.to_string(),

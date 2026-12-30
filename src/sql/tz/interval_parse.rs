@@ -23,13 +23,26 @@ impl PgInterval {
         ns: 0,
     };
 
-    /// Negate every field.
+    /// Negate every field. Saturating (#548): a field at `i64::MIN`
+    /// negates to `i64::MAX` instead of panicking. Fallible paths
+    /// (parsing, SQL arithmetic) use [`Self::checked_negated`] so the
+    /// overflow becomes a clean error, as PostgreSQL reports.
     pub fn negated(self) -> PgInterval {
         PgInterval {
-            months: -self.months,
-            days: -self.days,
-            ns: -self.ns,
+            months: self.months.saturating_neg(),
+            days: self.days.saturating_neg(),
+            ns: self.ns.saturating_neg(),
         }
+    }
+
+    /// Checked negation of every field: `None` when any field is
+    /// `i64::MIN` (its negation is not representable).
+    pub fn checked_negated(self) -> Option<PgInterval> {
+        Some(PgInterval {
+            months: self.months.checked_neg()?,
+            days: self.days.checked_neg()?,
+            ns: self.ns.checked_neg()?,
+        })
     }
 
     /// Add two intervals field-wise (PostgreSQL keeps the fields
@@ -39,6 +52,18 @@ impl PgInterval {
             months: self.months.checked_add(o.months)?,
             days: self.days.checked_add(o.days)?,
             ns: self.ns.checked_add(o.ns)?,
+        })
+    }
+
+    /// Subtract two intervals field-wise. Field-wise checked
+    /// subtraction (not add-of-negation) matches PostgreSQL's
+    /// `interval_pl/mi` and accepts e.g. `-5 - i64::MIN` per field
+    /// where the negation itself would overflow (#548).
+    pub fn checked_sub(self, o: PgInterval) -> Option<PgInterval> {
+        Some(PgInterval {
+            months: self.months.checked_sub(o.months)?,
+            days: self.days.checked_sub(o.days)?,
+            ns: self.ns.checked_sub(o.ns)?,
         })
     }
 
@@ -304,7 +329,9 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         Some(rest) => (rest.trim_end(), true),
         None => (stripped, false),
     };
-    let finish = |iv: PgInterval| if ago { iv.negated() } else { iv };
+    // `ago` negates the whole interval; a field at `i64::MIN` has
+    // no representable negation, so the literal is refused (#548).
+    let finish = |iv: PgInterval| if ago { iv.checked_negated() } else { Some(iv) };
     // ISO 8601 duration form.
     {
         let body = stripped
@@ -312,14 +339,14 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             .or_else(|| stripped.strip_prefix('+'))
             .unwrap_or(stripped);
         if body.starts_with('p') {
-            return parse_iso8601(stripped).map(finish);
+            return parse_iso8601(stripped).and_then(finish);
         }
     }
     // SQL-standard `Y-M[-D]` form (optionally followed by a time part).
     if let Some((ymd, consumed)) = parse_ymd_prefix(stripped) {
         let rest = stripped[consumed..].trim();
         if rest.is_empty() {
-            return Some(finish(ymd));
+            return finish(ymd);
         }
         let mut tail = parse_interval_full(rest)?;
         // sql_standard distribution over the tail: a leading `-`
@@ -330,13 +357,13 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             && current_interval_style() == IntervalStyle::SqlStandard
             && !rest_has_explicit_sign(rest)
         {
-            tail = tail.negated();
+            tail = tail.checked_negated()?;
         }
-        return Some(finish(PgInterval {
+        return finish(PgInterval {
             months: ymd.months.checked_add(tail.months)?,
             days: ymd.days.checked_add(tail.days)?,
             ns: ymd.ns.checked_add(tail.ns)?,
-        }));
+        });
     }
     let lowered = stripped;
     // Clock form `[days ]HH:MM:SS[.fff]`. Signs are per-component
@@ -356,6 +383,13 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             }
             None => (0, first),
         };
+        // Same magnitude bound `spill_interval` applies to days
+        // parsed through the field loop: a bare `i64::MIN` day count
+        // here used to reach `negated()` (the `ago` form and unary
+        // minus) and panic (#548; PostgreSQL refuses the literal).
+        if days <= -9_000_000_000_000_000_000 || days >= 9_000_000_000_000_000_000 {
+            return None;
+        }
         let clock_sign: i64 = if clock.starts_with('-') { -1 } else { 1 };
         let clock_body = clock.trim_start_matches(['-', '+']);
         let mut it = clock_body.split(':');
@@ -379,7 +413,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             && first.starts_with('-')
             && !clock.starts_with('-')
             && !clock.starts_with('+');
-        return Some(finish(PgInterval {
+        return finish(PgInterval {
             months: 0,
             days,
             ns: if negate_clock {
@@ -387,7 +421,7 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
             } else {
                 clock_sign.checked_mul(ns_mag)?
             },
-        }));
+        });
     }
     let bytes = lowered.as_bytes();
     let mut acc = IntervalAcc::default();
@@ -509,9 +543,42 @@ pub fn parse_interval_full(text: &str) -> Option<PgInterval> {
         acc.ns = i64::try_from(adj).ok()?;
     }
     if saw_any {
-        spill_interval(&acc).map(finish)
+        spill_interval(&acc).and_then(finish)
     } else {
         None
+    }
+}
+
+/// Whether `text` carries a numeric field at or beyond this
+/// engine's `< 9e18` field bound (see [`spill_interval`]). Used only
+/// to classify a failed parse: PostgreSQL 18.7 reports an
+/// out-of-range interval field as `22015` ("interval field value
+/// out of range"), while a merely malformed literal is `22007`
+/// (#548). Digit runs are accumulated with saturation.
+pub fn interval_text_overflows(text: &str) -> bool {
+    let mut run: u64 = 0;
+    for b in text.bytes() {
+        if b.is_ascii_digit() {
+            run = run.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+            if run >= 9_000_000_000_000_000_000 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// The clean SQL error for a refused interval literal: out-of-range
+/// fields get PostgreSQL's `22015` shape, everything else the
+/// invalid-input-syntax `22007` shape (the wire mapping lives in
+/// `pg/classify.rs`). Never a panic (#548).
+pub fn interval_text_error(text: &str) -> Error {
+    if interval_text_overflows(text) {
+        Error::Overflow(format!("interval field value out of range: {text:?}"))
+    } else {
+        Error::TypeError(format!("invalid input syntax for type interval: {text:?}"))
     }
 }
 

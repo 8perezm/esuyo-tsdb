@@ -60,18 +60,20 @@ Call `.UTC()` on a `time.Time` before you write it to a `TIMESTAMP` column.
 
 ## Lists as parameters
 
-For numbers and slices in `IN (...)` and `= ANY(...)`, add a cast to the
-placeholder:
+Numbers and slices need no cast: the server reports the parameter types
+from the query context (the column type for `IN (...)` values, the array
+type for `= ANY(...)`, and `bigint` for `LIMIT`), so pgx encodes Go values
+to match:
 
 ```go
 var count int64
 err = conn.QueryRow(ctx,
-	"SELECT count(*) FROM readings WHERE temperature = ANY($1::float8[])",
+	"SELECT count(*) FROM readings WHERE temperature = ANY($1)",
 	[]float64{70}).Scan(&count)
 ```
 
-For single values, write `IN ($1::float8, $2::float8)`. Write a `LIMIT` as a
-number in the SQL text.
+Single values work the same way (`IN ($1, $2)`), and `LIMIT $1` takes an
+integer argument.
 
 ## Transactions
 
@@ -90,19 +92,17 @@ See [transactions](/docs/write/transactions/) for how they work.
 
 ## Bulk loading
 
-Load with `COPY` in CSV format through `PgConn().CopyFrom`:
+Load in bulk with `CopyFrom`, which sends the rows in PostgreSQL's
+binary `COPY` format:
 
 ```go
-var data bytes.Buffer
-writer := csv.NewWriter(&data)
+rows := make([][]interface{}, 100_000)
 start := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 for i := range 100_000 {
-	at := start.Add(time.Duration(i) * time.Second)
-	writer.Write([]string{at.Format("2006-01-02 15:04:05.999999"), "boiler", "70"})
+	rows[i] = []interface{}{start.Add(time.Duration(i) * time.Second), "boiler", 70.0}
 }
-writer.Flush()
-tag, err := conn.PgConn().CopyFrom(ctx, &data,
-	"COPY readings (ts, sensor, temperature) FROM STDIN WITH (FORMAT csv)")
+tag, err := conn.CopyFrom(ctx, pgx.Identifier{"readings"},
+	[]string{"ts", "sensor", "temperature"}, pgx.CopyFromRows(rows))
 ```
 
 For smaller batches of rows, use a `pgx.Batch` of inserts.

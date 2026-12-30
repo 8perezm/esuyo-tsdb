@@ -223,10 +223,14 @@ fn date_trunc_three_arg_in_zone() {
             "SELECT date_trunc('day', TIMESTAMPTZ '2024-01-15 17:30:00+00')",
             "2024-01-15 00:00:00+00",
         ),
-        // Plain timestamp with explicit zone truncates the wall clock.
+        // Plain timestamp with explicit zone (#638 class, PG 18.7
+        // oracle): the wall time reads in the named zone and the
+        // result is timestamptz — NY midnight 2024-01-15 = 05:00 UTC.
+        // (Was `2024-01-15 00:00:00` plain: the pre-fix truncation
+        // discarded the zone conversion.)
         (
             "SELECT date_trunc('day', TIMESTAMP '2024-01-15 17:30:00', 'America/New_York')",
-            "2024-01-15 00:00:00",
+            "2024-01-15 05:00:00+00",
         ),
     ] {
         assert_eq!(one(&e, sql), want, "{sql}");

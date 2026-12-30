@@ -1,0 +1,144 @@
+# Benchmark regression gate, ported from the old Azure pipeline's
+# bench job. Runs on pushes to main and on pull requests, but is
+# deliberately NOT called by the Release workflow: a noisy hosted
+# runner must not block a release. Failures here are a signal for
+# human review (re-run the job; a real regression fires again).
+#
+# How noisy are shared hosted runners? The Azure job recorded the
+# same sum(px) full scan varying 422-613 ms (~1.45x) between repeats
+# on one contended machine; GitHub-hosted runners are likewise shared
+# and variable, so the gate keeps the Azure threshold, which sits
+# above that observed swing. The gate fires only when ALL hold for
+# the median of 3 full (50M-row, never --quick) runs:
+#   * `sum(px) full scan` worsens by > 1.75x vs baseline,
+#   * the same-run ratio vs the in-process naive regen+sum loop also
+#     worsens by > 1.75x (this cancels whole-machine speed/load), and
+#   * the absolute worsening is > 20 ms.
+# Smaller regressions are left to human review of the printed numbers
+# in the uploaded artifact. The compare itself is
+# scripts/bench_compare.py (unit-tested by scripts/bench_compare_test.py).
+#
+# Baseline: the medians from the last green run on main, carried in
+# the actions cache under the `bench-baseline-main-` key prefix in
+# `.bench-baseline/`. Current medians are written to
+# bench-current.json outside the cache; a save step copies them into
+# the cache only on a passing push to main, so a regressed-but-red
+# main can never normalise a regression. With no baseline (first run,
+# expired/evicted cache) compare warns, seeds bench-current.json and
+# passes; the seed becomes the baseline only via that green main run.
+#
+# Least privilege: contents: read only, no secrets. Actions are
+# pinned to full commit SHAs; the Rust toolchain is the pinned one
+# from rust-toolchain.toml, installed as in release.yml.
+name: Benchmark regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: benchmark regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Cache cargo registry and git sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      # Baseline from the last green main run: the exact key is unique
+      # per run (caches are immutable), restore-keys falls back to the
+      # most recent `bench-baseline-main-` entry.
+      - name: Restore bench baseline from last green main run
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .bench-baseline
+          key: bench-baseline-main-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bench-baseline-main-
+
+      - name: Install the pinned Rust toolchain and a C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc perl
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          toolchain=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Build bench example (release)
+        run: cargo build --release --example bench
+
+      - name: Run full bench 3 times
+        run: |
+          set -euo pipefail
+          : > bench-runs.txt
+          for i in 1 2 3; do
+            ./target/release/examples/bench | tee "bench-run-$i.txt"
+            grep -E '^\| (sum\(px\) full scan|naive regen)' "bench-run-$i.txt" >> bench-runs.txt
+          done
+
+      - name: Compare medians against baseline
+        run: python3 scripts/bench_compare.py
+
+      # Only a passing push to main promotes the current medians to
+      # the baseline for future runs. Previous steps succeeding (the
+      # default `success()` condition) plus the event/ref check is
+      # the GitHub Actions form of Azure's succeeded() + main.
+      - name: Save bench-current.json as the new baseline (green main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p .bench-baseline
+          cp bench-current.json .bench-baseline/.bench-baseline.json
+
+      - name: Save bench baseline to cache (green main only)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .bench-baseline
+          key: bench-baseline-main-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publish bench results and baseline
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            bench-runs.txt
+            bench-run-1.txt
+            bench-run-2.txt
+            bench-run-3.txt
+            bench-current.json
+            .bench-baseline/.bench-baseline.json
+          if-no-files-found: ignore

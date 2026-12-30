@@ -698,80 +698,130 @@ impl RoleCatalog {
         out
     }
 
+    /// First offset of `needle` in `haystack` (raw bytes; the
+    /// on-disk `.roles` parser never assumes UTF-8, issue #656).
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return None;
+        }
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// Last offset of `needle` in `haystack` (raw bytes).
+    fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return None;
+        }
+        haystack.windows(needle.len()).rposition(|w| w == needle)
+    }
+
     /// The slot payloads of an on-disk file whose length + SHA-256
-    /// frame verifies, in file order. Stops at the first malformed
-    /// or truncated slot header/payload.
-    #[allow(clippy::while_let_loop)] // rest is reassigned from hdr each round
-    fn file_slots(text: &str) -> Vec<&str> {
+    /// frame verifies, in file order.
+    ///
+    /// Issue #656: framing is parsed on RAW BYTES, never on a
+    /// whole-file `String`. A non-UTF-8 byte (or any other damage)
+    /// in one slot's header or payload makes only that slot's
+    /// frame unverifiable — it is rejected alone and scanning
+    /// continues at the next line-start `SLOT` header, so the
+    /// byte-exact duplicate slot still recovers the exact acked
+    /// generation. A payload is accepted only when its frame
+    /// SHA-256 over the exact payload bytes matches the header:
+    /// accidental corruption cannot forge that, and an unmodified
+    /// slot's bytes are exactly as written. (The frame SHA is
+    /// unkeyed, as before: this guards corruption, and both slots
+    /// of a published file always carry the same generation, so a
+    /// recovered slot can never be a stale copy.)
+    fn file_slots(bytes: &[u8]) -> Vec<&[u8]> {
+        const MAGIC: &[u8] = b"ESUYO-ROLES-FILE-V1\n";
+        const HDR: &[u8] = b"SLOT\t";
         let mut out = Vec::new();
-        let mut rest = match text.strip_prefix("ESUYO-ROLES-FILE-V1\n") {
-            Some(r) => r,
-            None => return out,
-        };
-        loop {
-            let Some(hdr) = rest.strip_prefix("SLOT\t") else {
+        if !bytes.starts_with(MAGIC) {
+            return out;
+        }
+        let mut search = MAGIC.len();
+        while search < bytes.len() {
+            let Some(rel) = Self::find_subslice(&bytes[search..], HDR) else {
                 break;
             };
-            let Some(nl) = hdr.find('\n') else { break };
-            let mut fields = hdr[..nl].split('\t');
-            let len: usize = match fields.next().and_then(|s| s.parse().ok()) {
-                Some(n) => n,
-                None => break,
-            };
-            let sha = match fields.next() {
-                Some(s) => s,
-                None => break,
-            };
-            let start = nl + 1;
-            let Some(payload) = hdr.get(start..start + len) else {
-                break;
-            };
-            if crate::ops::sha256_hex(payload.as_bytes()) == sha {
-                out.push(payload);
+            let hdr_start = search + rel;
+            // A slot header is line-start: right after the magic
+            // line's `\n`, or after the previous payload's `\n`.
+            if hdr_start != MAGIC.len() && bytes[hdr_start - 1] != b'\n' {
+                search = hdr_start + 1;
+                continue;
             }
-            rest = &hdr[start + len..];
+            let after = &bytes[hdr_start + HDR.len()..];
+            let Some(nl) = after.iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let mut fields = after[..nl].split(|b| *b == b'\t');
+            let len = fields
+                .next()
+                .and_then(|f| std::str::from_utf8(f).ok())
+                .and_then(|s| s.parse::<usize>().ok());
+            let sha = fields.next();
+            let payload_start = hdr_start + HDR.len() + nl + 1;
+            let payload = len
+                .and_then(|n| payload_start.checked_add(n))
+                .and_then(|end| bytes.get(payload_start..end));
+            if let (Some(payload), Some(sha)) = (payload, sha) {
+                if std::str::from_utf8(sha).is_ok_and(|s| s == crate::ops::sha256_hex(payload)) {
+                    out.push(payload);
+                }
+            }
+            // Advance by one byte past this header, not past the
+            // claimed payload: a damaged length field must not be
+            // able to skip over the following slot's header.
+            search = hdr_start + 1;
         }
         out
     }
 
-    /// Parse an ON-DISK catalog file. Accepts the two-slot file
-    /// from [`Self::serialize_file`]: returns the highest-version
-    /// catalog among slots whose frame AND payload `CHECKSUM`
-    /// verify (slot payloads of one published file are identical,
-    /// so this is exact-generation recovery, never a stale copy).
-    /// A truncated/torn/edited/pre-checksum file with no valid
-    /// slot returns `None` (issue #616: refuse, never start empty).
-    pub(crate) fn parse_file(text: &str) -> Option<RoleCatalog> {
-        Self::file_slots(text)
-            .iter()
-            .filter(|p| p.contains("\nCHECKSUM\t"))
-            .filter_map(|p| Self::parse(p))
+    /// Parse an ON-DISK catalog file (raw bytes, issue #656).
+    /// Accepts the two-slot file from [`Self::serialize_file`]:
+    /// returns the highest-version catalog among slots whose frame
+    /// AND payload `CHECKSUM` verify (slot payloads of one
+    /// published file are identical, so this is exact-generation
+    /// recovery, never a stale copy). Only a payload whose frame
+    /// SHA-256 verified is decoded as UTF-8 and parsed. A
+    /// truncated/torn/edited/pre-checksum file with no valid slot
+    /// returns `None` (issue #616: refuse, never start empty).
+    pub(crate) fn parse_file(bytes: &[u8]) -> Option<RoleCatalog> {
+        Self::file_slots(bytes)
+            .into_iter()
+            .filter(|p| Self::find_subslice(p, b"\nCHECKSUM\t").is_some())
+            .filter_map(|p| std::str::from_utf8(p).ok())
+            .filter_map(Self::parse)
             .max_by_key(|c| c.version)
     }
 
-    /// Whether `text` is a completely intact on-disk file: valid
+    /// Whether `bytes` is a completely intact on-disk file: valid
     /// `END` trailer over all preceding bytes and two valid slots.
     /// `load_roles` rewrites the file when this is false but a slot
     /// still recovered (damaged duplicate / missing trailer).
-    pub(crate) fn file_is_whole(text: &str) -> bool {
-        let Some(pos) = text.rfind("\nEND\t") else {
+    pub(crate) fn file_is_whole(bytes: &[u8]) -> bool {
+        let Some(pos) = Self::rfind_subslice(bytes, b"\nEND\t") else {
             return false;
         };
-        let trailer = text[pos + 1..].trim_end_matches('\n');
-        if trailer.contains('\n') {
+        let mut trailer = &bytes[pos + 1..];
+        while trailer.last() == Some(&b'\n') {
+            trailer = &trailer[..trailer.len() - 1];
+        }
+        if trailer.contains(&b'\n') {
             return false;
         }
-        let Some(expected) = trailer.strip_prefix("END\t") else {
+        let Some(expected) = trailer.strip_prefix(b"END\t") else {
             return false;
         };
-        if crate::ops::sha256_hex(&text.as_bytes()[..pos + 1]) != expected {
+        if crate::ops::sha256_hex(&bytes[..pos + 1]).as_bytes() != expected {
             return false;
         }
-        let slots = Self::file_slots(text);
+        let slots = Self::file_slots(bytes);
         slots.len() == 2
-            && slots
-                .iter()
-                .all(|p| p.contains("\nCHECKSUM\t") && Self::parse(p).is_some())
+            && slots.iter().all(|p| {
+                Self::find_subslice(p, b"\nCHECKSUM\t").is_some()
+                    && std::str::from_utf8(p).is_ok_and(|s| Self::parse(s).is_some())
+            })
     }
 
     /// Backfill grantor records for merged grants that predate them

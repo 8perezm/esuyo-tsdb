@@ -318,6 +318,11 @@ where
     if let Some(lc) = &q.limit_clause {
         walk_limit_read(lc, f)?;
     }
+    if let Some(fetch) = &q.fetch {
+        if let Some(qty) = &fetch.quantity {
+            walk_expr_read(qty, f)?;
+        }
+    }
     Ok(())
 }
 
@@ -842,6 +847,11 @@ where
     }
     if let Some(lc) = &mut q.limit_clause {
         walk_limit_mut(lc, f)?;
+    }
+    if let Some(fetch) = &mut q.fetch {
+        if let Some(qty) = &mut fetch.quantity {
+            walk_expr_mut(qty, f)?;
+        }
     }
     Ok(())
 }
