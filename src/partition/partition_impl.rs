@@ -281,22 +281,34 @@ impl Partition {
         if pi.body_rows() > self.metadata_row_count()? {
             return Ok(None);
         }
-        // Verify against the live slice before serving (issue #560).
-        // An index that cannot be read back (no such symbol column,
-        // undecodable column) cannot be verified, so it is ignored
-        // rather than trusted; the scan fallback surfaces any real
-        // column error itself. A mismatching-but-clustered body is
-        // rebuilt from the slice; a mismatching unclustered body is
-        // ignored.
-        let Ok(slice) = self.symbol_column(column) else {
-            return Ok(None);
-        };
-        let pi = if pi.matches_slice(slice) {
+        // Fast path (issue #560 round 2): a writer-stamped file
+        // whose stamp names this directory/column and whose content
+        // hash matches its offsets payload is served without reading
+        // the column slice at all. Otherwise verify against the live
+        // slice before serving (round 1): an index that cannot be
+        // read back (no such symbol column, undecodable column)
+        // cannot be verified, so it is ignored rather than trusted;
+        // the scan fallback surfaces any real column error itself. A
+        // mismatching-but-clustered body is rebuilt from the slice;
+        // a mismatching unclustered body is ignored. A slice-valid
+        // unstamped file on a closed partition is re-stamped
+        // best-effort so later loads take the fast path.
+        let pi = if pi.stamp_valid_for(&self.storage_dir, column) {
             pi
         } else {
-            match PartedIndex::derive_from_slice(slice, pi.body_rows()) {
-                Some(rebuilt) => rebuilt,
-                None => return Ok(None),
+            let Ok(slice) = self.symbol_column(column) else {
+                return Ok(None);
+            };
+            if pi.matches_slice(slice) {
+                if self.is_closed() {
+                    let _ = pi.save(&self.storage_dir, column);
+                }
+                pi
+            } else {
+                match PartedIndex::derive_from_slice(slice, pi.body_rows()) {
+                    Some(rebuilt) => rebuilt,
+                    None => return Ok(None),
+                }
             }
         };
         let arc = Arc::new(pi);
@@ -651,19 +663,39 @@ impl Partition {
         let closed = self.is_closed();
         let loaded = if closed {
             // Structural load is O(header + offsets); the O(rows)
-            // validation walk happens here, at first use (once per
-            // cached index), not at open/recovery. The walk checks
-            // the permutation AND that every position names a row
-            // carrying its group's symbol (`validate_against`, issue
-            // #560): a foreign-generation `.gidx` with the same row
-            // count and a valid permutation must never decide which
-            // rows are returned. Anything failing validation (or
+            // permutation walk happens here, at first use (once per
+            // cached index), not at open/recovery.
+            //
+            // Fast path (issue #560 round 2): a writer-stamped file
+            // whose identity stamp names this exact storage
+            // directory/column AND whose header/offsets content
+            // hash matches is served after main's existing
+            // permutation walk (no slice reads, no per-position
+            // hashing — measured over the +2% budget at 20M rows).
+            // A foreign-generation `.gidx` copied here carries
+            // another directory's stamp and never reaches it.
+            //
+            // Fallback (unstamped pre-stamp files, stamp mismatch,
+            // hash mismatch): full slice validation
+            // (`validate_against`) exactly as round 1; a file that
+            // passes is re-stamped best-effort so later cold loads
+            // take the fast path. Anything failing validation (or
             // unverifiable because the slice cannot be read) rebuilds
             // (and re-persists) below instead of being trusted.
             GroupIndex::load(&self.storage_dir, column, rows).and_then(|gi| {
+                if gi.stamp_matches(&self.storage_dir, column)
+                    && gi.validate_positions_with_hash(gi.content_hash())
+                {
+                    return Some(gi);
+                }
                 let slice = self.symbol_column(column).ok()?;
                 let slice = &slice[..rows.min(slice.len())];
-                gi.validate_against(slice).then_some(gi)
+                if gi.validate_against(slice) {
+                    let _ = gi.save(&self.storage_dir, column);
+                    Some(gi)
+                } else {
+                    None
+                }
             })
         } else {
             None

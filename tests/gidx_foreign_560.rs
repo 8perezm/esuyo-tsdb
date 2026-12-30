@@ -243,12 +243,17 @@ fn damaged_parted_is_ignored_not_an_error() {
 fn damaged_gidx_rebuilds_and_open_succeeds() {
     let (dir, date_b, aaa, bbb) = planted_foreign_gidx();
     // Damage nature doc: truncate the planted file too.
+    // Round-2 note: recovery now discards a stamp-mismatched
+    // (foreign) `.gidx` at open, so after this first open the
+    // planted file may already be gone — truncating is conditional,
+    // the rebuild-and-answer correctly assertions below are not.
     let db = Database::open(dir.path()).expect("open");
     let table = db.table("t").expect("table");
     let part = table.partition(date_b).expect("partition B");
     let path = part.storage_dir().join("sym.gidx");
-    let bytes = std::fs::read(&path).expect("read planted gidx");
-    std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("truncate gidx");
+    if let Ok(bytes) = std::fs::read(&path) {
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("truncate gidx");
+    }
     drop(part);
     drop(table);
     drop(db);
@@ -360,5 +365,112 @@ fn foreign_sidx_is_rejected_and_rebuilt() {
         rows,
         vec![vec![Value::Long(200_989)]],
         "foreign sidx must not decide B's rows"
+    );
+}
+
+/// Round 2 (issue #560): build a closed partition whose persisted
+/// `.gidx` is writer-stamped; returns (dir, date, aaa, bbb,
+/// gidx_path) with all handles dropped.
+fn stamped_gidx_setup() -> (tempfile::TempDir, Date, u32, u32, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let date = Date::new(2026, 1, 2).expect("date");
+    let aaa;
+    let bbb;
+    let gidx_path;
+    {
+        let db = Database::open(dir.path()).expect("open db");
+        let mut table = db.create_table("t", schema()).expect("create table");
+        // B: AAA AAA BBB BBB -> storage positions [0,1,2,3].
+        append_syms(&mut table, date, &["AAA", "AAA", "BBB", "BBB"]);
+        aaa = table.intern_symbol("AAA").expect("intern AAA");
+        bbb = table.intern_symbol("BBB").expect("intern BBB");
+        table.close_partition(date).expect("close B");
+        let part = table.partition(date).expect("partition B");
+        let gi = part.group_index("sym").expect("group_index B");
+        assert_eq!(gi.positions(aaa), &[0, 1], "setup AAA");
+        assert_eq!(gi.positions(bbb), &[2, 3], "setup BBB");
+        gidx_path = esuyo_tsdb::GroupIndex::file_path(part.storage_dir(), "sym");
+        drop(gi);
+        // Stamp sanity: the persisted file must carry a stamp for
+        // this directory (round-2 format).
+        let on_disk =
+            esuyo_tsdb::GroupIndex::load(part.storage_dir(), "sym", 4).expect("load persisted");
+        assert_ne!(on_disk.stamp(), 0, "saved index must be stamped");
+        assert!(
+            on_disk.stamp_matches(part.storage_dir(), "sym"),
+            "saved stamp must name this directory"
+        );
+        drop(on_disk);
+        // As in the #560 probe, no certification sidecar may vouch
+        // for bytes tampered below.
+        let _ = std::fs::remove_file(part.storage_dir().join(".checksums"));
+        drop(part);
+    }
+    (dir, date, aaa, bbb, gidx_path)
+}
+
+/// Round 2 (issue #560): a pre-stamp (zero stamp+hash) but otherwise
+/// valid `.gidx` — the upgrade path for files written by main — is
+/// slice-validated once, served without a rebuild, and re-stamped
+/// best-effort so later cold loads take the O(1) fast path.
+#[test]
+fn unstamped_valid_gidx_is_validated_and_restamped_without_rebuild() {
+    let (dir, date, aaa, bbb, gidx_path) = stamped_gidx_setup();
+    let mut bytes = std::fs::read(&gidx_path).expect("read gidx");
+    bytes[32..48].copy_from_slice(&[0u8; 16]);
+    std::fs::write(&gidx_path, &bytes).expect("zero stamp+hash");
+
+    let db = Database::open(dir.path()).expect("reopen with unstamped gidx");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date).expect("partition B");
+    let gi = part.group_index("sym").expect("group_index B");
+    let builds = part.group_index_build_count();
+    let storage = part.storage_dir().to_path_buf();
+    eprintln!(
+        "PROBE560 unstamped_valid_gidx builds={builds} pos_aaa={:?} pos_bbb={:?}",
+        gi.positions(aaa),
+        gi.positions(bbb)
+    );
+    assert_eq!(gi.positions(aaa), &[0, 1]);
+    assert_eq!(gi.positions(bbb), &[2, 3]);
+    assert_eq!(
+        builds, 0,
+        "slice-valid unstamped index must be served, not rebuilt"
+    );
+    drop(gi);
+    // Re-stamped best-effort on the fallback path.
+    let restamped = esuyo_tsdb::GroupIndex::load(&storage, "sym", 4).expect("load after restamp");
+    assert_ne!(restamped.stamp(), 0, "fallback must re-stamp the file");
+    assert!(restamped.stamp_matches(&storage, "sym"));
+}
+
+/// Round 2 (issue #560): a stamped `.gidx` whose offsets table was
+/// damaged after saving (boundary moved, still monotone/structural
+/// and still a valid permutation) fails the header/offsets hash on
+/// the fast path, falls back to slice validation, and is rebuilt.
+#[test]
+fn tampered_offsets_gidx_falls_back_to_rebuild() {
+    let (dir, date, aaa, bbb, gidx_path) = stamped_gidx_setup();
+    // Offsets at 64.. : [0, 2, 4, 4] (num_symbols=2). Move the first
+    // boundary 2 -> 3: AAA would claim rows [0,1,2], but row 2 is BBB.
+    let mut bytes = std::fs::read(&gidx_path).expect("read gidx");
+    bytes[64 + 8..64 + 16].copy_from_slice(&3u64.to_le_bytes());
+    std::fs::write(&gidx_path, &bytes).expect("write tampered offsets");
+
+    let db = Database::open(dir.path()).expect("reopen with tampered offsets gidx");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date).expect("partition B");
+    let gi = part.group_index("sym").expect("group_index B");
+    let builds = part.group_index_build_count();
+    eprintln!(
+        "PROBE560 tampered_offsets_gidx builds={builds} pos_aaa={:?} pos_bbb={:?}",
+        gi.positions(aaa),
+        gi.positions(bbb)
+    );
+    assert_eq!(gi.positions(aaa), &[0, 1], "tampered gidx must not serve");
+    assert_eq!(gi.positions(bbb), &[2, 3], "tampered gidx must not serve");
+    assert!(
+        builds >= 1,
+        "hash-mismatched stamped gidx must be rebuilt (builds={builds})"
     );
 }

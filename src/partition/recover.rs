@@ -1151,6 +1151,14 @@ pub(crate) fn recover_partition_dir_with_sweep(
 /// verdict otherwise. Mirrors the audit walk in
 /// `parted_and_coverage_issues`.
 fn parted_matches_raw_column(storage: &Path, column: &str, pi: &PartedIndex) -> bool {
+    // Fast path (issue #560 round 2): a writer-stamped file naming
+    // this storage directory whose content hash matches its offsets
+    // payload is trusted without streaming the raw column. Foreign
+    // (stamp mismatch), pre-stamp (stamp 0) and hash-damaged files
+    // fall through to the streaming slice check below.
+    if pi.stamp_valid_for(storage, column) {
+        return true;
+    }
     use std::io::Read as _;
     let col_path = storage.join(crate::types::column_file_name(column));
     let Ok(file) = File::open(&col_path) else {
@@ -1777,7 +1785,21 @@ fn recover_partition_dir_inner(
     // real dotted column file can never sit at these paths (#566).
     for column in schema.iter().filter(|c| c.ty == ColumnType::Symbol) {
         let gidx_path = GroupIndex::file_path(&storage, &column.name);
-        if gidx_path.exists() && GroupIndex::load(&storage, &column.name, min_rows).is_none() {
+        // Structurally invalid files are discarded (existing rule).
+        // A stamped file naming a *different* directory/generation
+        // (issue #560 round 2) is foreign by construction — discard
+        // it here instead of paying slice validation at first use;
+        // the serving path rebuilds. Unstamped (pre-stamp) files are
+        // kept: the serving path slice-validates and re-stamps them.
+        // A stamp-matching file is kept even if its content hash
+        // would fail — recovery does not walk positions; the serving
+        // path's fused hash check owns that verdict.
+        let discard_gidx = gidx_path.exists()
+            && match GroupIndex::load(&storage, &column.name, min_rows) {
+                None => true,
+                Some(gi) => gi.stamp() != 0 && !gi.stamp_matches(&storage, &column.name),
+            };
+        if discard_gidx {
             let _ = fs::remove_file(&gidx_path);
             report.discarded_gidx.push(column.name.clone());
         }

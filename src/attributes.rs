@@ -419,6 +419,135 @@ pub(crate) fn checked_position(pos: usize) -> Result<u32> {
     })
 }
 
+/// FNV-1a step shared by the derived-index stamps below.
+fn stamp_mix(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    h
+}
+
+/// Writer-side identity stamp for derived index files (issue #560
+/// round 2): a hash of the storage directory's identity —
+/// `(date, table, generation, column)` — stamped into the file
+/// header at save time and compared in O(1) at load. A `.gidx` /
+/// `.parted` copied from another partition or another generation
+/// carries a different stamp and is rejected without reading the
+/// column slice; the expensive slice validation remains only as
+/// the fallback for unstamped (pre-stamp) files. The generation
+/// component is the trailing `gen-<seq>` number when the last path
+/// component carries one (live `gen-000003`, staging
+/// `.seal-tmp-gen-000003`, `.vacuum-tmp-gen-000003` all map to the
+/// same key), so files saved into a staging directory stamp
+/// identically to the generation they publish into. Root moves
+/// (snapshot/restore to a different data root) preserve the last
+/// components, so legitimate copies keep their stamp.
+pub(crate) fn derived_index_stamp(dir: &Path, col: &str) -> u64 {
+    let comps: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let last = comps.last().map(String::as_str).unwrap_or("");
+    let gen_seq: Option<&str> = last.rfind("gen-").and_then(|idx| {
+        let tail = &last[idx + 4..];
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            Some(tail)
+        } else {
+            None
+        }
+    });
+    let (date, table, gen_key): (&str, &str, String) = if let Some(seq) = gen_seq {
+        let table = comps
+            .get(comps.len().saturating_sub(2))
+            .map(String::as_str)
+            .unwrap_or("");
+        let date = comps
+            .get(comps.len().saturating_sub(3))
+            .map(String::as_str)
+            .unwrap_or("");
+        (date, table, format!("g{seq}"))
+    } else {
+        let date = comps
+            .get(comps.len().saturating_sub(2))
+            .map(String::as_str)
+            .unwrap_or("");
+        (date, last, format!("raw:{last}"))
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [date, table, gen_key.as_str(), col] {
+        for &b in part.as_bytes() {
+            h = stamp_mix(h, b as u64);
+        }
+        h = stamp_mix(h, 0xff);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Content hash over a group index's header fields + offsets
+/// table (NOT the positions payload). Computed at save time and
+/// stored in the header; at load it is recomputed over the
+/// already-loaded offsets in O(num_symbols).
+///
+/// The positions payload is deliberately excluded: measured on
+/// latitude at 20M rows/process, fusing any per-position hash
+/// into the permutation walk cost +5.3% (serial FNV chain) to
+/// +6.6% (four-lane) over main — over the +2% cold budget, since
+/// main's walk is memory-bound at ~2 ns/row. Positions integrity
+/// on the fast path is the permutation walk itself (main's
+/// existing check: range, per-group ascending, exact cover);
+/// provenance (foreign/stale copy) is the identity stamp. A
+/// same-directory adversary who swaps positions keeping a valid
+/// permutation *and* forges the stamp is outside the accidental
+/// corruption class this design targets — slice validation
+/// remains the fallback for every unstamped/mismatched file.
+fn group_content_hash(offsets: &[u64], row_count: usize, num_symbols: usize) -> u64 {
+    let mut lanes = HASH_LANE_SEEDS;
+    lanes[0] = stamp_mix(lanes[0], row_count as u64);
+    lanes[1] = stamp_mix(lanes[1], num_symbols as u64);
+    for (i, &o) in offsets.iter().enumerate() {
+        lanes[i & 3] = stamp_mix(lanes[i & 3], o);
+    }
+    combine_hash_lanes(&lanes)
+}
+
+/// Per-lane FNV seeds for `group_content_hash` (distinct so lane
+/// permutations cannot collide trivially).
+const HASH_LANE_SEEDS: [u64; 4] = [
+    0xcbf2_9ce4_8422_2325,
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+    0x1656_6773_19e3_7799,
+];
+
+fn combine_hash_lanes(lanes: &[u64; 4]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &lane in lanes {
+        h = stamp_mix(h, lane);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Content hash over a parted index's offsets table (its entire
+/// payload), stored in the header at save time.
+pub(crate) fn parted_offsets_hash(offsets: &[u64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &o in offsets {
+        h = stamp_mix(h, o);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GroupIndex {
     /// Cumulative counts: `offsets[s]..offsets[s+1]` are symbol `s`'s
@@ -430,6 +559,12 @@ pub struct GroupIndex {
     row_count: usize,
     /// Number of distinct symbol ids spanned (max symbol id + 1).
     num_symbols: usize,
+    /// Writer-side identity stamp from the file header (0 when this
+    /// index was built in memory or loaded from a pre-stamp file).
+    stamp: u64,
+    /// Content hash (offsets+positions) from the file header
+    /// (0 likewise).
+    content_hash: u64,
 }
 
 impl GroupIndex {
@@ -506,6 +641,8 @@ impl GroupIndex {
             positions: PosStorage::Owned(positions),
             row_count: symbols.len(),
             num_symbols,
+            stamp: 0,
+            content_hash: 0,
         })
     }
 
@@ -611,6 +748,8 @@ impl GroupIndex {
             positions: PosStorage::Owned(positions),
             row_count: self.row_count + appended.len(),
             num_symbols,
+            stamp: 0,
+            content_hash: 0,
         })
     }
 
@@ -660,7 +799,30 @@ impl GroupIndex {
         dir.join(format!("{}.gidx", crate::types::column_file_name(col)))
     }
 
+    /// Writer-side identity stamp read from the file header
+    /// (0 for in-memory builds and pre-stamp files).
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// Content hash read from the file header (0 likewise).
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    /// Whether this index carries a stamp matching `dir`/`col`
+    /// (issue #560 round 2 fast path gate, part 1 of 2; the caller
+    /// must still run the permutation walk + offsets-hash check
+    /// via [`Self::validate_positions_with_hash`]).
+    pub fn stamp_matches(&self, dir: &Path, col: &str) -> bool {
+        self.stamp != 0 && self.stamp == derived_index_stamp(dir, col)
+    }
+
     /// Persist to `<dir>/<col>.gidx` atomically (temp + rename).
+    /// Stamps the header (bytes 32..40 identity stamp for `dir`/
+    /// `col`, 40..48 content hash over header fields + offsets) so
+    /// the next cold load can trust the file in O(1) + the existing
+    /// permutation walk instead of validating every slice.
     pub fn save(&self, dir: &Path, col: &str) -> Result<()> {
         let mut bytes: Vec<u8> =
             Vec::with_capacity(GIDX_HEADER_LEN + self.offsets.len() * 8 + self.positions.len() * 4);
@@ -670,6 +832,10 @@ impl GroupIndex {
         header[12..16].copy_from_slice(&(GIDX_HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(self.row_count as u64).to_le_bytes());
         header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
+        header[32..40].copy_from_slice(&derived_index_stamp(dir, col).to_le_bytes());
+        header[40..48].copy_from_slice(
+            &group_content_hash(&self.offsets, self.row_count, self.num_symbols).to_le_bytes(),
+        );
         bytes.extend_from_slice(&header);
         for &o in &self.offsets {
             bytes.extend_from_slice(&o.to_le_bytes());
@@ -750,6 +916,8 @@ impl GroupIndex {
             return None;
         }
         let pos_at = GIDX_HEADER_LEN + offsets_len * 8;
+        let stamp = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
+        let content_hash = u64::from_le_bytes(bytes.get(40..48)?.try_into().ok()?);
         Some(GroupIndex {
             offsets,
             positions: PosStorage::Mapped {
@@ -759,6 +927,8 @@ impl GroupIndex {
             },
             row_count,
             num_symbols,
+            stamp,
+            content_hash,
         })
     }
 
@@ -778,6 +948,25 @@ impl GroupIndex {
     /// relative to the build that produced it.
     pub fn validate_positions(&self) -> bool {
         self.validate_inner(None)
+    }
+
+    /// Fast-path check for a stamped, identity-matching file
+    /// (issue #560 round 2): main's existing permutation walk
+    /// ([`Self::validate_positions`]) plus recomputation of the
+    /// header/offsets content hash in O(num_symbols). No slice
+    /// reads and no per-position ALU beyond main's walk — measured
+    /// per-position hashing cost +5.3%..+6.6% at 20M rows/process,
+    /// over the +2% budget (see `group_content_hash`). `expected`
+    /// must be the header `content_hash` (nonzero); returns false
+    /// on any permutation failure or hash mismatch. Does NOT
+    /// check slice values — provenance is the writer-side stamp
+    /// (checked by the caller via [`Self::stamp_matches`]).
+    pub fn validate_positions_with_hash(&self, expected: u64) -> bool {
+        if expected == 0 {
+            return false;
+        }
+        self.validate_positions()
+            && group_content_hash(&self.offsets, self.row_count, self.num_symbols) == expected
     }
 
     /// Full validation against the column slice this index claims to
@@ -1002,15 +1191,32 @@ pub const PARTED_HEADER_LEN: usize = 64;
 ///                | body_rows u64 | num_symbols u64 | (zero padding)
 /// offsets: (num_symbols + 2) u64 — last group is NULL symbols,
 ///          offsets[num_symbols + 1] == body_rows.
+/// header[32..40]: writer-side identity stamp (see
+/// [`derived_index_stamp`]); header[40..48]: content hash over the
+/// offsets table ([`parted_offsets_hash`]).
 /// ```
 /// Validated exactly on load; any mismatch/missing-bytes is
 /// [`Error::CorruptColumnFile`] (never a panic, never silent wrong
 /// results). Size is O(num_symbols), so loads scale to 1M symbols.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct PartedIndex {
     offsets: Vec<u64>,
     body_rows: usize,
     num_symbols: usize,
+    /// Identity stamp from the file header (0 for in-memory builds
+    /// and pre-stamp files). Excluded from equality: it is
+    /// provenance metadata, not payload.
+    stamp: u64,
+    /// Content hash from the file header (0 likewise).
+    content_hash: u64,
+}
+
+impl PartialEq for PartedIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.offsets == other.offsets
+            && self.body_rows == other.body_rows
+            && self.num_symbols == other.num_symbols
+    }
 }
 
 impl PartedIndex {
@@ -1030,6 +1236,8 @@ impl PartedIndex {
             offsets,
             body_rows,
             num_symbols,
+            stamp: 0,
+            content_hash: 0,
         })
     }
 
@@ -1044,6 +1252,27 @@ impl PartedIndex {
     /// Symbol-id span covered.
     pub fn num_symbols(&self) -> usize {
         self.num_symbols
+    }
+    /// Identity stamp read from the file header (0 for in-memory
+    /// builds and pre-stamp files).
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+    /// Content hash read from the file header (0 likewise).
+    pub fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+    /// Fast-path gate (issue #560 round 2): the header stamp must
+    /// name this exact storage directory/column AND the header
+    /// content hash must match the offsets payload in hand. Both
+    /// are O(num_symbols) at worst (the hash) with no column reads;
+    /// a foreign/pre-stamp/damaged file fails and callers fall back
+    /// to slice validation (`matches_slice`).
+    pub fn stamp_valid_for(&self, dir: &Path, col: &str) -> bool {
+        self.stamp != 0
+            && self.stamp == derived_index_stamp(dir, col)
+            && self.content_hash != 0
+            && self.content_hash == parted_offsets_hash(&self.offsets)
     }
     /// Contiguous body slice for `symbol` (empty when absent).
     pub fn slice(&self, symbol: u32) -> Range<usize> {
@@ -1169,6 +1398,8 @@ impl PartedIndex {
         header[12..16].copy_from_slice(&(PARTED_HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(self.body_rows as u64).to_le_bytes());
         header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
+        header[32..40].copy_from_slice(&derived_index_stamp(dir, col).to_le_bytes());
+        header[40..48].copy_from_slice(&parted_offsets_hash(&self.offsets).to_le_bytes());
         bytes.extend_from_slice(&header);
         for &o in &self.offsets {
             bytes.extend_from_slice(&o.to_le_bytes());
@@ -1234,7 +1465,14 @@ impl PartedIndex {
             let at = PARTED_HEADER_LEN + i * 8;
             offsets.push(u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()));
         }
+        let stamp = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let content_hash = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
         PartedIndex::new(offsets, body_rows, num_symbols)
+            .map(|mut pi| {
+                pi.stamp = stamp;
+                pi.content_hash = content_hash;
+                pi
+            })
             .map(Some)
             .ok_or_else(|| corrupt("offsets are not a monotone 0..body_rows partition"))
     }
@@ -1573,6 +1811,91 @@ mod tests {
         assert!(!empty.validate_against_blocked(&[0], 2));
     }
 
+    /// Issue #560 round 2: the writer-side identity stamp is stable
+    /// across staging-dir renames (`.seal-tmp-gen-N` /
+    /// `.vacuum-tmp-gen-N` publish into `gen-N`) and sensitive to
+    /// date, table, generation and column; the header/offsets
+    /// content hash round-trips through save/load and is sensitive
+    /// to the offsets table.
+    #[test]
+    fn derived_stamp_stability_and_content_hash() {
+        let live = Path::new("/data/root/2026.12.29/trades/gen-000007");
+        let seal_tmp = Path::new("/data/root/2026.12.29/trades/.seal-tmp-gen-000007");
+        let vacuum_tmp = Path::new("/data/root/2026.12.29/trades/.vacuum-tmp-gen-000007");
+        let s = derived_index_stamp(live, "sym");
+        assert_eq!(s, derived_index_stamp(seal_tmp, "sym"));
+        assert_eq!(s, derived_index_stamp(vacuum_tmp, "sym"));
+        assert_ne!(
+            s,
+            derived_index_stamp(Path::new("/data/root/2026.12.29/trades/gen-000008"), "sym")
+        );
+        assert_ne!(
+            s,
+            derived_index_stamp(Path::new("/data/root/2026.12.30/trades/gen-000007"), "sym")
+        );
+        assert_ne!(
+            s,
+            derived_index_stamp(Path::new("/data/root/2026.12.29/quotes/gen-000007"), "sym")
+        );
+        assert_ne!(s, derived_index_stamp(live, "other"));
+
+        // Round-trip: stamped file loads with matching stamp + hash.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let gi = GroupIndex::build(&[0, 1, 0, 1]).expect("build");
+        gi.save(dir.path(), "sym").expect("save");
+        let loaded = GroupIndex::load(dir.path(), "sym", 4).expect("load");
+        assert!(loaded.stamp_matches(dir.path(), "sym"));
+        assert!(
+            loaded.validate_positions_with_hash(loaded.content_hash()),
+            "offsets hash must match a freshly saved index"
+        );
+        let saved_hash = loaded.content_hash();
+        drop(loaded);
+
+        // The header hash covers header+offsets only (per-position
+        // hashing measured +5.3%..+6.6% cold at 20M rows — over
+        // budget): two indexes differing only in offsets must hash
+        // differently, and a zero expected hash never validates.
+        let other = GroupIndex::build(&[0, 0, 0, 1]).expect("build other");
+        assert_ne!(
+            group_content_hash(&other.offsets, other.row_count, other.num_symbols),
+            saved_hash,
+            "different offsets must hash differently"
+        );
+
+        // Swap positions across groups keeping permutation +
+        // per-group ascending ([0,2,1,3] -> [0,1,2,3]): passes the
+        // permutation walk (and the offsets hash — accepted
+        // tradeoff, see `group_content_hash`), but slice
+        // validation — the fallback for unstamped/mismatched
+        // files — still rejects it.
+        let path = GroupIndex::file_path(dir.path(), "sym");
+        let num_symbols = gi.num_symbols();
+        let pos_at = GIDX_HEADER_LEN + (num_symbols + 2) * 8;
+        let mut bytes = std::fs::read(&path).expect("read gidx");
+        let get = |bytes: &[u8], idx: usize| {
+            u32::from_le_bytes(
+                bytes[pos_at + idx * 4..pos_at + idx * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let (p1, p2) = (get(&bytes, 1), get(&bytes, 2));
+        bytes[pos_at + 4..pos_at + 8].copy_from_slice(&p2.to_le_bytes());
+        bytes[pos_at + 8..pos_at + 12].copy_from_slice(&p1.to_le_bytes());
+        std::fs::write(&path, &bytes).expect("write tampered");
+        let tampered = GroupIndex::load(dir.path(), "sym", 4).expect("structural load");
+        assert!(tampered.validate_positions(), "swap keeps a permutation");
+        assert!(
+            tampered.validate_positions_with_hash(tampered.content_hash()),
+            "offsets hash does not cover positions (accepted tradeoff)"
+        );
+        assert!(
+            !tampered.validate_against(&[0, 1, 0, 1]),
+            "slice validation (the unstamped fallback) rejects the swap"
+        );
+    }
+
     /// Issue #560 (`.parted` analogue): shifted boundaries fail
     /// `matches_slice`; `derive_from_slice` rebuilds the true offsets
     /// for a clustered body and refuses an unclustered prefix.
@@ -1608,6 +1931,8 @@ mod tests {
             offsets: vec![0, 2, 2, 2, 3],
             body_rows: 3,
             num_symbols: 3,
+            stamp: 0,
+            content_hash: 0,
         };
         assert_eq!(pi.slice(0), 0..2);
         assert_eq!(pi.slice(1), 2..2); // empty slice at the shared boundary
