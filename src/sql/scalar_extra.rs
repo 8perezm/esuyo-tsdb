@@ -2108,7 +2108,16 @@ pub(crate) fn apply_extra(
             if arg(args, 0).is_null() {
                 Value::Null
             } else {
-                Value::Date(start_of_day_ns(ts_arg(arg(args, 0))?))
+                // date(timestamptz) is the session-zone calendar
+                // day; date(timestamp/date/text) keeps the written
+                // day (#638 class).
+                let ns = ts_arg(arg(args, 0))?;
+                let day_ns = if matches!(arg_tys.first(), Some(SqlType::TimestampTz)) {
+                    start_of_day_ns(super::tz::current_zone().utc_to_wall(ns))
+                } else {
+                    start_of_day_ns(ns)
+                };
+                Value::Date(day_ns)
             }
         }
         "time_bucket" => {
@@ -2152,16 +2161,29 @@ pub(crate) fn apply_extra(
                 let tstz_mode = ty1 == SqlType::TimestampTz
                     || ty2 == SqlType::TimestampTz
                     || (ty1 != SqlType::Timestamp && ty2 != SqlType::Timestamp);
-                let parse_bin_arg = |s: ScalarRef<'_>| -> Result<i64> {
+                // In timestamptz mode every argument becomes an
+                // instant (#639): text parses as timestamptz, typed
+                // timestamptz is already an instant, and typed
+                // timestamp/date wall readings convert from the
+                // session zone (PostgreSQL's implicit casts).
+                let zone = super::tz::current_zone();
+                let parse_bin_arg = |s: ScalarRef<'_>, ty: SqlType| -> Result<i64> {
                     match s {
                         ScalarRef::Text(t) if tstz_mode => {
-                            super::value::parse_timestamptz_ns(t, super::tz::current_zone())
+                            super::value::parse_timestamptz_ns(t, zone.clone())
                         }
-                        _ => ts_arg(s),
+                        _ => {
+                            let ns = ts_arg(s)?;
+                            Ok(if tstz_mode && ty != SqlType::TimestampTz {
+                                zone.wall_to_utc(ns)
+                            } else {
+                                ns
+                            })
+                        }
                     }
                 };
-                let ts = parse_bin_arg(arg(args, 1))? as i128;
-                let origin = parse_bin_arg(arg(args, 2))? as i128;
+                let ts = parse_bin_arg(arg(args, 1), ty1)? as i128;
+                let origin = parse_bin_arg(arg(args, 2), ty2)? as i128;
                 checked_timestamp(origin + (ts - origin).div_euclid(stride) * stride, name)?
             }
         }

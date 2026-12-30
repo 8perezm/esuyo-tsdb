@@ -1593,10 +1593,16 @@ impl<'a> ExprPlanner<'a> {
                     return type_error("date_trunc zone must be text");
                 } else if arg_tys[1] == SqlType::TimestampTz
                     || arg_tys[1] == SqlType::Text
+                    || arg_tys[1] == SqlType::Date
+                    || (arg_tys[1] == SqlType::Timestamp && arg_tys.len() == 3)
                 {
-                    // The 3-argument form exists only for timestamptz
-                    // in PostgreSQL, so an untyped literal resolves
-                    // there (offset applied).
+                    // Timestamptz result in PostgreSQL for: a typed
+                    // timestamptz; an untyped literal in the 3-arg
+                    // form (only the timestamptz overload takes a
+                    // zone); a DATE argument (date -> timestamptz is
+                    // the preferred cast); and a plain timestamp
+                    // with an explicit zone (read in that zone, then
+                    // truncated as timestamptz).
                     SqlType::TimestampTz
                 } else {
                     SqlType::Timestamp
@@ -1608,9 +1614,11 @@ impl<'a> ExprPlanner<'a> {
                     return type_error("timezone zone must be text");
                 }
                 match arg_tys[1] {
-                    SqlType::TimestampTz => SqlType::Timestamp,
+                    // DATE resolves as timestamptz (preferred cast),
+                    // like an untyped literal (#638 class).
+                    SqlType::TimestampTz | SqlType::Date => SqlType::Timestamp,
                     SqlType::Time => SqlType::Time,
-                    SqlType::Timestamp | SqlType::Date => SqlType::TimestampTz,
+                    SqlType::Timestamp => SqlType::TimestampTz,
                     // Untyped literal: PostgreSQL resolves it as
                     // timestamptz (preferred), yielding a plain
                     // timestamp result with the offset applied (#627).

@@ -152,13 +152,15 @@ pub(super) fn gen_series(
     if args.len() != 3 {
         return Ok(None);
     }
-    // PostgreSQL resolves two untyped bounds to the timestamptz
-    // overload (preferred type); a typed plain timestamp/date bound
-    // selects the timestamp overload, so its text partner's offset
-    // is ignored there (#603 class).
+    // PostgreSQL overload resolution: timestamptz is preferred —
+    // a typed timestamptz bound, or DATE/untyped bounds with no
+    // typed plain timestamp bound, select it; a typed plain
+    // timestamp bound selects the timestamp overload (its text
+    // partner's offset is then ignored) (#603/#638 class).
     let is_tz = matches!(args[0], ConstVal::TimestampTz(_))
         || matches!(args[1], ConstVal::TimestampTz(_))
-        || (matches!(args[0], ConstVal::Text(_)) && matches!(args[1], ConstVal::Text(_)));
+        || (!matches!(args[0], ConstVal::Timestamp(_))
+            && !matches!(args[1], ConstVal::Timestamp(_)));
     let ts_args_ok = matches!(
         args[0],
         ConstVal::Timestamp(_)

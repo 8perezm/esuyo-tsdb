@@ -213,13 +213,17 @@ fn timestamp_series_spines() {
             "2024-04-29 00:00:00",
         ]
     );
-    // Date bounds cast to timestamp, as in PostgreSQL.
+    // Date bounds resolve to the timestamptz overload in
+    // PostgreSQL (date -> timestamptz preferred; PG 18.7 oracle:
+    // `2024-01-15 00:00:00+05:30` under Asia/Kolkata). Was plain
+    // `2026-12-10 00:00:00`: the pre-fix series treated DATE
+    // bounds as plain timestamps (#638 class).
     let rows = text_rows(
         &e,
         "SELECT r FROM generate_series(DATE '2026-12-10', DATE '2026-12-12', INTERVAL '1 day') s(r) ORDER BY r",
     );
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 00:00:00"));
+    assert_eq!(rows[0][0].as_deref(), Some("2026-12-10 00:00:00+00"));
     // Descending timestamp spine.
     let rows = text_rows(
         &e,

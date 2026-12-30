@@ -855,16 +855,24 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
                     };
                     if non_null {
                         let zone = tz::parse_zone_explicit(zone_name)?;
+                        // DATE input resolved as timestamptz (#638
+                        // class): its midnight wall reading is a
+                        // session-zone wall time, converted to the
+                        // instant before the named-zone reading.
+                        let input_is_date = matches!(args[1].ty(), SqlType::Date);
+                        let session_zone = tz::current_zone();
                         let convert = |ns: i64| -> i64 {
                             if *ty == SqlType::TimestampTz {
                                 zone.wall_to_utc(ns)
+                            } else if input_is_date {
+                                zone.utc_to_wall(session_zone.wall_to_utc(ns))
                             } else {
                                 zone.utc_to_wall(ns)
                             }
                         };
                         match ts_vec {
                             Vector::TimestampSlice(slice) => {
-                                if *ty == SqlType::Timestamp {
+                                if *ty == SqlType::Timestamp && !input_is_date {
                                     return Ok(Vector::TimestampVec(
                                         zone.utc_to_wall_slice(slice, TIMESTAMP_NULL),
                                     ));
