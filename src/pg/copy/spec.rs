@@ -767,6 +767,17 @@ fn parse_one_option(
         "csv" => {
             spec.format = CopyFormat::Csv;
         }
+        // Legacy bare spelling (`COPY t FROM STDIN BINARY`), sent by
+        // pgx's CopyFrom (#604). PostgreSQL's grammar has CSV and
+        // BINARY as old-style options, but not TEXT: a bare TEXT is a
+        // syntax error, matching oracle-probed PG 18.7 (`syntax error
+        // at or near "TEXT"`, 42601).
+        "binary" => {
+            spec.format = CopyFormat::Binary;
+        }
+        "text" => {
+            return Err(spec_err("42601", "syntax error at or near \"text\""));
+        }
         "header" => {
             spec.header = true;
             spec.header_match = false;

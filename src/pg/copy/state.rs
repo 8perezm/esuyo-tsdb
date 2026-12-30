@@ -225,6 +225,7 @@ impl CopyInState {
                 skip_lf: false,
                 eol_style: None,
                 cr_pending: false,
+                finished: false,
             }),
             CopyFormat::Binary => CopyParser::Binary(BinaryParser {
                 buffer: Vec::new(),

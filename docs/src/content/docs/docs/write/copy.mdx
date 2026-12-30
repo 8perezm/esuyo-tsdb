@@ -48,6 +48,9 @@ psql -h 127.0.0.1 -U esuyo -d esuyo \
   -c "\copy readings FROM pstdin WITH (FORMAT csv, HEADER match)" < readings.csv
 ```
 
+When the data comes from a psql script after `COPY ... FROM STDIN`, a line
+containing only `\.` ends the data — in CSV format as well as text.
+
 Drivers use `COPY ... FROM STDIN` through their own copy functions. See the
 [client guides](/docs/connect/).
 
