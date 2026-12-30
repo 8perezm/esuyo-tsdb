@@ -100,6 +100,17 @@ pub(super) fn collect_tree(root: &Path) -> OpsResult<(Vec<String>, Vec<String>)>
             ) {
                 continue;
             }
+            // #586: the retired `.repair-intent` marker is never
+            // data (no current code honours it): a leftover or
+            // planted file in a generation directory must not be
+            // carried into a backup (and from there into a
+            // restored tree) by name.
+            if ft.is_file()
+                && path.file_name().and_then(|n| n.to_str())
+                    == Some(crate::partition::REPAIR_INTENT_FILE)
+            {
+                continue;
+            }
             let rel = rel_slash_string(root, &path)?;
             if ft.is_dir() {
                 dirs.push(rel);
