@@ -446,6 +446,10 @@ async fn setval_and_nextval_replicate_in_log_order_to_manual_follower() {
 
     rnode.shutdown();
     lnode.shutdown();
+    // #617: release the writer claim before reopening this root as
+    // the promoted leader (detached net tasks may still hold
+    // Arc<Engine> clones).
+    follower.abandon_replication();
     drop(follower);
     drop(rstate);
     drop(leader);

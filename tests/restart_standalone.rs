@@ -133,6 +133,9 @@ async fn run(steps: &[Step], tables: &[&str]) {
             Copy(table, data) => copy(&engine, &state, table, data).await,
             Restart => {
                 let before = contents(&engine, tables);
+                // #617: pg session tasks are detached by shutdown();
+                // hand the writer claim over before reopening.
+                engine.abandon_replication();
                 drop(state);
                 drop(engine);
                 (engine, state) = open(dir.path());
@@ -599,6 +602,9 @@ async fn restarts_after_changes_during_a_copy(into: &str, statements: &[&str]) {
         .filter(|t| engine.execute(&format!("SELECT * FROM {t}")).is_ok())
         .collect();
     let before = contents(&engine, &tables);
+    // #617: pg session tasks are detached by shutdown(); hand the
+    // writer claim over before reopening.
+    engine.abandon_replication();
     drop(state);
     drop(engine);
     for _ in 0..2 {
@@ -715,6 +721,9 @@ async fn copy_target_dropped_and_recreated() {
         .filter(|t| engine.execute(&format!("SELECT * FROM {t}")).is_ok())
         .collect();
     let before = contents(&engine, &tables);
+    // #617: pg session tasks are detached by shutdown(); hand the
+    // writer claim over before reopening.
+    engine.abandon_replication();
     drop(state);
     drop(engine);
     for _ in 0..2 {

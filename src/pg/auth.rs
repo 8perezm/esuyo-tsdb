@@ -626,6 +626,20 @@ impl StartupHandler for EnumStartupHandler {
             PgWireFrontendMessage::Startup(startup) => startup.parameters.get("user").cloned(),
             _ => None,
         };
+        // #631: a StartupMessage with no `user` (or an empty one) has
+        // no authenticated identity and must be refused here, in
+        // every auth mode and catalog state — never defaulted to
+        // the bootstrap superuser downstream (the gateway already
+        // refuses this shape with 28000). Real drivers always
+        // present a user in the startup packet.
+        if matches!(message, PgWireFrontendMessage::Startup(_))
+            && matches!(startup_user.as_deref(), None | Some(""))
+        {
+            return Err(PgWireError::UserError(Box::new(err_info(
+                "28000",
+                "role \"\" does not exist".to_string(),
+            ))));
+        }
         if let Some(user) = &startup_user {
             if matches!(self.inner.startup, StartupKind::Trust(_))
                 && self.inner.engine.has_roles()

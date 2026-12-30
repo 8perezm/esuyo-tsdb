@@ -1104,6 +1104,11 @@ impl ManualNode {
     /// reopen from the same root, restart the node task.
     async fn cold_restart(&mut self, role: Role, node: &str, listen: bool, follow: Option<String>) {
         self.stop().await;
+        // #617: release the writer claim before drop/reopen
+        // (detached node tasks may still hold Arc<Engine>).
+        if let Some(e) = &self.engine {
+            e.abandon_replication();
+        }
         drop(self.engine.take());
         drop(self.state.take());
         // Let node tasks holding Arc clones actually retire before
@@ -1116,6 +1121,11 @@ impl ManualNode {
     }
     async fn shutdown_all(&mut self) {
         self.stop().await;
+        // #617: release the writer claim before drop/reopen
+        // (detached node tasks may still hold Arc<Engine>).
+        if let Some(e) = &self.engine {
+            e.abandon_replication();
+        }
         drop(self.engine.take());
         drop(self.state.take());
     }
@@ -1546,7 +1556,11 @@ impl RCluster {
         };
         {
             let node = &mut self.nodes[idx];
-            drop(node.engine.take());
+            let old_engine = node.engine.take();
+            if let Some(e) = &old_engine {
+                e.abandon_replication();
+            }
+            drop(old_engine);
             drop(node.state.take());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

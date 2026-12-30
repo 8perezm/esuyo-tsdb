@@ -146,6 +146,7 @@ async fn follower_matches_after_update_restart_and_catchup() {
     // Restart the follower from its own tree: WAL replay reproduces the
     // overlay with no help from the leader.
     fnode.shutdown();
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
     let (follower2, fstate2) = repl_engine(rdir.path(), Role::Replica, "replica");
@@ -166,6 +167,7 @@ async fn follower_matches_after_update_restart_and_catchup() {
     // Catch up from behind: follower down while the leader inserts and
     // updates again; on reconnect it must converge exactly.
     fnode2.shutdown();
+    follower2.abandon_replication();
     drop(follower2);
     drop(fstate2);
     leader
@@ -331,6 +333,7 @@ fn update_vacuum_then_compress_replay_converges() {
     }
 
     // Restart the replica from its own tree: baked image persists.
+    replica.abandon_replication();
     drop(replica);
     let (replica2, _rstate2) = repl_engine(rdir.path(), Role::Replica, "replica");
     assert_eq!(snapshot(&replica2), expected, "restart lost baked values");

@@ -45,7 +45,7 @@ Options:
   --idle-session-timeout-ms <n> Terminate (FATAL 57P05) a session idle outside a transaction longer than n ms; 0 disables (default 0); overridable per session via SET idle_session_timeout
   --max-message-bytes <n>  Maximum query message size in bytes (default 16777216)
   --copy-chunk-rows <n>    Rows per invisible chunk during COPY FROM STDIN (default 100000; the whole COPY is atomic — a failed COPY lands zero rows)
-  --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
+  --copy-dir <dir>         Enable server-side COPY FROM/TO '<path>' under <dir> (Linux only, superuser sessions only — table privileges alone never reach a server file). Paths are confined to this directory: symlinks, escapes, devices and FIFOs are refused. Must not be, contain, or be inside the data dir. Without this flag both statements are refused
   --copy-file-max-bytes <n>  Hard size limit for one server-side COPY file (default 1073741824)
   --result-memory-limit-bytes <n>  Per-query result-memory guard for shapes that must materialise: REJECTS an oversized result with SQLSTATE 53200 after building it (does not bound memory). Default 0 = off; overridable per session via SET esuyo_result_memory_limit (non-superusers may only lower an operator-set limit, else 42501)
   --query-memory-limit-bytes <n>  Per-statement materialisation budget (bytes, 0 = off, default min(1/8 of physical memory, 4 GiB)). Oversized sorts/GROUP BY/windows/joins fail with SQLSTATE 53200 while building, leaving the server and concurrent INSERTs unaffected. Env ESUYO_QUERY_MEMORY_LIMIT_BYTES; per session SET esuyo_query_memory_limit (non-superusers may only lower an operator-set limit; raising or 0 needs superuser, else 42501)
@@ -2060,17 +2060,15 @@ async fn run() -> ExitCode {
             std::path::PathBuf::from(&data_dir)
         };
         match ReplState::new(root, rcfg) {
-            Ok(s) => {
-                if let Some(r) = args.role {
-                    let _ = s.set_role(r);
-                } else if args.follow.is_some() {
-                    let _ = s.set_role(Role::Replica);
-                }
-                if let Some(id) = &args.node_id {
-                    let _ = s.set_node_id(id.clone());
-                }
-                Some(s)
-            }
+            // #617 advisor follow-up: the CLI role/node_id writes
+            // (`set_role`/`set_node_id`, each a `.repl_state`
+            // rewrite) must NOT run here — they would land before
+            // `Engine::open_with_options` takes `<root>/.lock`, so
+            // a second server start on a live root could rewrite
+            // the running server's state before being refused.
+            // They are applied after engine open + the read-only
+            // refusal below instead.
+            Ok(s) => Some(s),
             Err(e) => {
                 esuyo_tsdb::log_line!("esuyo-server: cannot init replication state: {e}");
                 return ExitCode::from(1);
@@ -2153,6 +2151,20 @@ async fn run() -> ExitCode {
              by another process; stop the other server first"
         );
         return ExitCode::from(1);
+    }
+
+    // #617: now that the engine holds `<root>/.lock` (and the
+    // writer claim, for a replicated disk engine), apply the CLI
+    // role/node_id — see the note at `ReplState::new` above.
+    if let Some(s) = &repl_state {
+        if let Some(r) = args.role {
+            let _ = s.set_role(r);
+        } else if args.follow.is_some() {
+            let _ = s.set_role(Role::Replica);
+        }
+        if let Some(id) = &args.node_id {
+            let _ = s.set_node_id(id.clone());
+        }
     }
 
     // Continuous WAL archiving (--archive-wal): a detached thread
