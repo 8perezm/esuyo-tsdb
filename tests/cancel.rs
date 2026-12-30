@@ -1321,7 +1321,10 @@ mod wire {
 
         idle_cancel(addr, pid, secret).await;
 
-        let msgs = raw_extended(&mut stream, "w", "p1", "SELECT COUNT(*) FROM trades").await;
+        // A fresh statement name: re-Parsing "w" would be 42P05
+        // on PostgreSQL (and here); the idle-cancel behaviour is
+        // what this test measures, not name reuse.
+        let msgs = raw_extended(&mut stream, "w2", "p1", "SELECT COUNT(*) FROM trades").await;
         assert_eq!(
             error_code(&msgs),
             None,

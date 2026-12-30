@@ -1,19 +1,21 @@
 //! Compute `ESUYO_VERSION` (semantic `X.Y.Z`) from git tags.
 //!
-//! Scheme (issue #196): tags are plain `X.Y.0` (no `v` prefix) on
-//! `main` at a major/minor change. The patch number is the number of
-//! commits reachable from `HEAD` since the latest such tag, so every
-//! commit on `main` gets a distinct version (`0.1.37`, ...). A build
-//! from a commit past the tag carries build metadata
-//! (`0.1.37+<short sha>`); a dirty tracked tree adds `-dirty` before
-//! the metadata (`0.1.37-dirty+<short sha>`, and `0.1.0-dirty` exactly
-//! on a tag). Without usable git metadata (source tarball, `git`
-//! missing from `PATH`, a shallow clone, no reachable `X.Y.0` tag, or
-//! a tag that does not parse) the build falls back to the `version`
-//! field of `Cargo.toml` and says so in a `cargo:warning`; the build
-//! itself never fails for version reasons.
+//! Scheme (issues #196, #637): tags are plain `X.Y.Z` (no `v`
+//! prefix, no leading zeroes). A clean build exactly on such a tag
+//! reports exactly that version (`1.2.3`). Commits past a tag stay
+//! distinguishable from every release version by construction: the
+//! core stays the tag and a `-dev.<commits-since-tag>` pre-release
+//! plus `+<short sha>` metadata is added (`1.2.3-dev.4+abc1234`), so
+//! a past-tag build can never read as a plain `X.Y.Z` release; a
+//! dirty tracked tree adds `.dirty` to the pre-release past a tag
+//! (`1.2.3-dev.4.dirty+abc1234`) or `-dirty` exactly on a tag
+//! (`1.2.3-dirty`). Without usable git metadata (source tarball,
+//! `git` missing from `PATH`, a shallow clone, no reachable plain
+//! `X.Y.Z` tag, or a tag that does not parse) the build falls back
+//! to the `version` field of `Cargo.toml` and says so in a
+//! `cargo:warning`; the build itself never fails for version reasons.
 //!
-//! The pure parsing/formatting helpers below (`parse_baseline_tag`,
+//! The pure parsing/formatting helpers below (`parse_version_tag`,
 //! `parse_describe`, `format_version`, `compute_version`) have no I/O
 //! and are unit-tested directly; `compute_for_dir` is the thin `git`
 //! caller over them and is unit-tested against temporary repositories
@@ -23,31 +25,34 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A parsed `git describe` result against an `X.Y.0` baseline tag.
+/// A parsed `git describe` result against a plain `X.Y.Z` tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Described {
     major: u64,
     minor: u64,
+    patch: u64,
     /// Commits reachable from HEAD since the tag (0 at the tag).
     ahead: u64,
     /// Short commit id from `git describe` (`-g<sha>`), when past it.
     short: Option<String>,
 }
 
-/// Parse a baseline tag of exactly the form `X.Y.0`: three
-/// dot-separated decimal components, the third equal to 0, no `v`
-/// prefix, no suffix. Anything else (`v1.2.0`, `1.2`, `1.2.3`,
-/// `release-1`, `1.2.0-rc1`) is not a baseline tag.
-fn parse_baseline_tag(s: &str) -> Option<(u64, u64)> {
+/// Parse a release tag of exactly the form `X.Y.Z`: three
+/// dot-separated decimal components, no `v` prefix, no suffix, no
+/// leading zeroes. Anything else (`v1.2.3`, `1.2`, `1.2.3.4`,
+/// `01.2.3`, `release-1`, `1.2.3-rc1`) is not a release tag.
+fn parse_version_tag(s: &str) -> Option<(u64, u64, u64)> {
     let s = s.trim();
     let mut parts = s.split('.');
-    let major = parse_digits(parts.next()?)?;
-    let minor = parse_digits(parts.next()?)?;
-    let patch = parse_digits(parts.next()?)?;
-    if parts.next().is_some() || patch != 0 {
+    let raw = [parts.next()?, parts.next()?, parts.next()?];
+    if parts.next().is_some() || raw.iter().any(|p| p.len() > 1 && p.starts_with('0')) {
         return None;
     }
-    Some((major, minor))
+    Some((
+        parse_digits(raw[0])?,
+        parse_digits(raw[1])?,
+        parse_digits(raw[2])?,
+    ))
 }
 
 fn parse_digits(s: &str) -> Option<u64> {
@@ -57,24 +62,25 @@ fn parse_digits(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-/// Parse `git describe --tags --match '[0-9]*.[0-9]*.0'` output:
-/// either the tag itself (`0.1.0`) or `<tag>-<ahead>-g<short>`
-/// (`0.1.0-37-gabc1234`). A trailing `-dirty` (present only if a
+/// Parse `git describe --tags --match '[0-9]*.[0-9]*.[0-9]*'` output:
+/// either the tag itself (`1.2.3`) or `<tag>-<ahead>-g<short>`
+/// (`1.2.3-4-gabc1234`). A trailing `-dirty` (present only if a
 /// caller adds `--dirty`; this build script detects dirtiness
 /// itself) is tolerated and ignored here.
 fn parse_describe(s: &str) -> Option<Described> {
     let s = s.trim().strip_suffix("-dirty").unwrap_or_else(|| s.trim());
-    if let Some((major, minor)) = parse_baseline_tag(s) {
+    if let Some((major, minor, patch)) = parse_version_tag(s) {
         return Some(Described {
             major,
             minor,
+            patch,
             ahead: 0,
             short: None,
         });
     }
     let mut it = s.split('-');
     let tag = it.next()?;
-    let (major, minor) = parse_baseline_tag(tag)?;
+    let (major, minor, patch) = parse_version_tag(tag)?;
     let ahead = parse_digits(it.next()?)?;
     let g = it.next()?;
     if it.next().is_some() {
@@ -87,25 +93,32 @@ fn parse_describe(s: &str) -> Option<Described> {
     Some(Described {
         major,
         minor,
+        patch,
         ahead,
         short: Some(short.to_string()),
     })
 }
 
-/// Format the version string for one described state: the patch
-/// number is the commit count past the `X.Y.0` tag; past-tag builds
-/// carry `+<short sha>` build metadata and a dirty tree carries the
-/// `-dirty` pre-release marker ahead of any metadata.
+/// Format the version string for one described state: exactly on a
+/// tag the core is the tag (`1.2.3`, plus `-dirty` when dirty);
+/// past a tag the core stays the tag and `-dev.<ahead>` (plus
+/// `.dirty` when dirty) and `+<short sha>` metadata make the build
+/// distinguishable from any plain `X.Y.Z` release.
 fn format_version(d: &Described, dirty: bool) -> String {
-    let mut out = format!("{}.{}.{}", d.major, d.minor, d.ahead);
-    if dirty {
-        out.push_str("-dirty");
-    }
-    if d.ahead > 0 {
-        if let Some(short) = &d.short {
-            out.push('+');
-            out.push_str(short);
+    let mut out = format!("{}.{}.{}", d.major, d.minor, d.patch);
+    if d.ahead == 0 {
+        if dirty {
+            out.push_str("-dirty");
         }
+        return out;
+    }
+    out.push_str(&format!("-dev.{}", d.ahead));
+    if dirty {
+        out.push_str(".dirty");
+    }
+    if let Some(short) = &d.short {
+        out.push('+');
+        out.push_str(short);
     }
     out
 }
@@ -125,6 +138,13 @@ struct Computed {
     version: String,
     /// Human-readable reason when the fallback was used.
     warning: Option<String>,
+}
+
+/// Highest plain `X.Y.Z` tag in a newline-separated tag list (the
+/// output of `git tag --points-at HEAD`), or None when none parses.
+/// Numeric comparison, so `1.10.0` beats `1.9.9`.
+fn highest_version_tag(list: &str) -> Option<(u64, u64, u64)> {
+    list.lines().filter_map(parse_version_tag).max()
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
@@ -160,7 +180,7 @@ fn compute_for_dir(dir: &Path, fallback: &str) -> Computed {
         Some(v) if v == "true" => {
             return warn(format!(
                 "shallow git checkout: cannot count commits since the latest \
-                 X.Y.0 tag; falling back to Cargo.toml version {fallback}"
+                 X.Y.Z tag; falling back to Cargo.toml version {fallback}"
             ));
         }
         Some(_) => {}
@@ -172,29 +192,38 @@ fn compute_for_dir(dir: &Path, fallback: &str) -> Computed {
         }
     }
 
-    let describe = git_output(
-        dir,
-        &[
-            "describe",
-            "--tags",
-            "--match",
-            "[0-9]*.[0-9]*.0",
-            "--abbrev=7",
-            "HEAD",
-        ],
-    );
+    // Exactly on a tag: report that tag verbatim. `git describe`
+    // may pick between several tags on one commit by its own rules,
+    // so take the highest plain X.Y.Z tag pointing at HEAD instead;
+    // a missing `tag` answer simply falls through to describe.
+    let describe = git_output(dir, &["tag", "--points-at", "HEAD"])
+        .and_then(|tags| highest_version_tag(&tags))
+        .map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
+        .or_else(|| {
+            git_output(
+                dir,
+                &[
+                    "describe",
+                    "--tags",
+                    "--match",
+                    "[0-9]*.[0-9]*.[0-9]*",
+                    "--abbrev=7",
+                    "HEAD",
+                ],
+            )
+        });
     let describe = match describe {
         Some(d) => d,
         None => {
             return warn(format!(
-                "no X.Y.0 tag reachable from HEAD; falling back to \
+                "no X.Y.Z tag reachable from HEAD; falling back to \
                  Cargo.toml version {fallback}"
             ));
         }
     };
     if parse_describe(&describe).is_none() {
         return warn(format!(
-            "nearest X.Y.0 tag {describe:?} does not parse; falling back \
+            "nearest X.Y.Z tag {describe:?} does not parse; falling back \
              to Cargo.toml version {fallback}"
         ));
     }
@@ -337,21 +366,23 @@ mod tests {
     // --- pure parsing/formatting (N cases counted in the harness) ---
 
     #[test]
-    fn parse_baseline_tag_cases() {
-        let good: [(&str, (u64, u64)); 4] = [
-            ("0.1.0", (0, 1)),
-            ("1.0.0", (1, 0)),
-            ("0.12.0", (0, 12)),
-            (" 2.3.0\r\n", (2, 3)),
+    fn parse_version_tag_cases() {
+        let good: [(&str, (u64, u64, u64)); 5] = [
+            ("0.1.0", (0, 1, 0)),
+            ("1.0.0", (1, 0, 0)),
+            ("0.12.0", (0, 12, 0)),
+            ("1.2.3", (1, 2, 3)),
+            (" 2.3.4\r\n", (2, 3, 4)),
         ];
         for (s, want) in good {
-            assert_eq!(parse_baseline_tag(s), Some(want), "tag {s:?}");
+            assert_eq!(parse_version_tag(s), Some(want), "tag {s:?}");
         }
         let bad = [
             "v1.0.0",
             "1.0",
-            "1.0.1",
             "1.0.0.0",
+            "01.0.0",
+            "1.02.0",
             "a.b.0",
             "1..0",
             "-1.0.0",
@@ -361,26 +392,39 @@ mod tests {
             "99999999999999999999999.0.0",
         ];
         for s in bad {
-            assert_eq!(parse_baseline_tag(s), None, "tag {s:?} must not parse");
+            assert_eq!(parse_version_tag(s), None, "tag {s:?} must not parse");
         }
+        // Highest exact tag is numeric, not lexical.
+        assert_eq!(
+            highest_version_tag("1.9.9\n1.10.0\nv9.9.9\n1.2\n"),
+            Some((1, 10, 0))
+        );
+        assert_eq!(highest_version_tag("v1.2.3\nrelease-x\n"), None);
     }
 
     #[test]
     fn parse_describe_and_format_cases() {
-        let d = parse_describe("0.1.0").expect("exact");
+        let d = parse_describe("1.2.3").expect("exact");
+        assert_eq!(format_version(&d, false), "1.2.3");
+        assert_eq!(format_version(&d, true), "1.2.3-dirty");
+
+        let d = parse_describe("0.1.0").expect("exact zero patch");
         assert_eq!(format_version(&d, false), "0.1.0");
-        assert_eq!(format_version(&d, true), "0.1.0-dirty");
 
+        // Past a tag the core stays the tag: `-dev.<ahead>+<sha>`
+        // can never be mistaken for a plain X.Y.Z release.
         let d = parse_describe("0.1.0-37-gabc1234").expect("ahead");
-        assert_eq!(format_version(&d, false), "0.1.37+abc1234");
-        assert_eq!(format_version(&d, true), "0.1.37-dirty+abc1234");
+        assert_eq!(format_version(&d, false), "0.1.0-dev.37+abc1234");
+        assert_eq!(format_version(&d, true), "0.1.0-dev.37.dirty+abc1234");
 
-        let d = parse_describe("1.0.0-1-gdeadbee-dirty\r\n").expect("dirty suffix tolerated");
-        assert_eq!(format_version(&d, true), "1.0.1-dirty+deadbee");
+        let d = parse_describe("1.2.3-1-gdeadbee-dirty\r\n").expect("dirty suffix tolerated");
+        assert_eq!(format_version(&d, true), "1.2.3-dev.1.dirty+deadbee");
+        assert_eq!(format_version(&d, false), "1.2.3-dev.1+deadbee");
 
         for s in [
             "v0.1.0-3-gabc1234",
-            "0.1.1-3-gabc1234",
+            "0.1-3-gabc1234",
+            "01.2.3-3-gabc1234",
             "0.1.0-x-gabc1234",
             "0.1.0-3-abc1234",
             "0.1.0-3-gxyz",
@@ -399,8 +443,10 @@ mod tests {
         assert_eq!(compute_version("0.1.0", Some("nonsense"), true), "0.1.0");
         assert_eq!(
             compute_version("0.1.0", Some("0.1.0-2-g00aa11b"), false),
-            "0.1.2+00aa11b"
+            "0.1.0-dev.2+00aa11b"
         );
+        assert_eq!(compute_version("9.9.9", Some("1.2.3"), false), "1.2.3");
+        assert_eq!(compute_version("9.9.9", Some("1.2.3"), true), "1.2.3-dirty");
         assert_eq!(compute_version(" 9.9.0 ", None, false), "9.9.0");
     }
 
@@ -468,18 +514,26 @@ mod tests {
         assert_eq!(c.version, "0.1.0");
         assert_eq!(c.warning, None);
 
+        // A non-zero-patch tag on HEAD is reported exactly, and
+        // commits after it carry -dev.<ahead> (never a plain release).
+        commit(&dir, "f.txt", "two\n", "two");
+        git(&dir, &["tag", "1.2.3"]);
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert_eq!(c.version, "1.2.3");
+        assert_eq!(c.warning, None);
+
         for i in 0..3 {
             commit(&dir, "f.txt", &format!("c{i}\n"), &format!("c{i}"));
         }
         let c = compute_for_dir(&dir, "0.1.0");
         assert!(
-            c.version.starts_with("0.1.3+"),
-            "3 commits past 0.1.0 must give 0.1.3+<sha>, got {}",
+            c.version.starts_with("1.2.3-dev.3+"),
+            "3 commits past 1.2.3 must give 1.2.3-dev.3+<sha>, got {}",
             c.version
         );
         assert_eq!(
             c.version.len(),
-            "0.1.3+".len() + 7,
+            "1.2.3-dev.3+".len() + 7,
             "short sha: {}",
             c.version
         );
@@ -488,24 +542,43 @@ mod tests {
     }
 
     #[test]
+    fn repo_multiple_exact_tags_pick_highest() {
+        let dir = init_repo("multi-exact");
+        commit(&dir, "f.txt", "one\n", "one");
+        git(&dir, &["tag", "1.9.9"]);
+        git(&dir, &["tag", "1.10.0"]);
+        git(&dir, &["tag", "v9.9.9"]);
+        let c = compute_for_dir(&dir, "0.1.0");
+        assert_eq!(c.version, "1.10.0", "highest plain tag on HEAD wins");
+        assert_eq!(c.warning, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn repo_dirty_tree() {
         let dir = init_repo("dirty");
         commit(&dir, "f.txt", "one\n", "one");
-        git(&dir, &["tag", "0.2.0"]);
+        git(&dir, &["tag", "1.2.3"]);
+        // Dirty exactly on a tag: tag plus -dirty, no metadata.
+        std::fs::write(dir.join("f.txt"), "dirty\n").expect("dirty write");
+        let c = compute_for_dir(&dir, "0.2.0");
+        assert_eq!(c.version, "1.2.3-dirty");
+        git(&dir, &["checkout", "-q", "--", "f.txt"]);
+
         commit(&dir, "f.txt", "two\n", "two");
         std::fs::write(dir.join("f.txt"), "three\n").expect("dirty write");
-        let c = compute_for_dir(&dir, "0.2.0");
+        let c = compute_for_dir(&dir, "1.2.3");
         assert!(
-            c.version.starts_with("0.2.1-dirty+"),
-            "dirty past-tag build must be 0.2.1-dirty+<sha>, got {}",
+            c.version.starts_with("1.2.3-dev.1.dirty+"),
+            "dirty past-tag build must be 1.2.3-dev.1.dirty+<sha>, got {}",
             c.version
         );
         // An untracked file alone is NOT dirtiness.
         git(&dir, &["checkout", "-q", "--", "f.txt"]);
         std::fs::write(dir.join("untracked.txt"), "u\n").expect("untracked");
-        let c = compute_for_dir(&dir, "0.2.0");
+        let c = compute_for_dir(&dir, "1.2.3");
         assert!(
-            c.version.starts_with("0.2.1+") && !c.version.contains("-dirty"),
+            c.version.starts_with("1.2.3-dev.1+") && !c.version.contains("dirty"),
             "untracked-only tree must stay clean, got {}",
             c.version
         );
@@ -516,13 +589,14 @@ mod tests {
     fn repo_unparsable_tag_is_skipped() {
         let dir = init_repo("badtag");
         commit(&dir, "f.txt", "one\n", "one");
-        git(&dir, &["tag", "0.1.0"]);
+        git(&dir, &["tag", "1.2.3"]);
         commit(&dir, "f.txt", "two\n", "two");
         git(&dir, &["tag", "release-foo"]);
+        git(&dir, &["tag", "v9.9.9"]);
         let c = compute_for_dir(&dir, "0.1.0");
         assert!(
-            c.version.starts_with("0.1.1+"),
-            "unparsable nearer tag must be skipped for the 0.1.0 baseline, got {}",
+            c.version.starts_with("1.2.3-dev.1+"),
+            "unparsable nearer tags must be skipped for the 1.2.3 baseline, got {}",
             c.version
         );
         assert_eq!(c.warning, None);
@@ -533,13 +607,13 @@ mod tests {
     fn repo_detached_head() {
         let dir = init_repo("detached");
         commit(&dir, "f.txt", "one\n", "one");
-        git(&dir, &["tag", "0.1.0"]);
+        git(&dir, &["tag", "1.0.0"]);
         commit(&dir, "f.txt", "two\n", "two");
         let sha = git_output(&dir, &["rev-parse", "HEAD"]).expect("head sha");
         git(&dir, &["checkout", "-q", "--detach", &sha]);
         let c = compute_for_dir(&dir, "0.1.0");
         assert!(
-            c.version.starts_with("0.1.1+"),
+            c.version.starts_with("1.0.0-dev.1+"),
             "detached HEAD must still describe, got {}",
             c.version
         );
@@ -550,7 +624,7 @@ mod tests {
     fn repo_shallow_clone_falls_back() {
         let dir = init_repo("shallow-src");
         commit(&dir, "f.txt", "one\n", "one");
-        git(&dir, &["tag", "0.1.0"]);
+        git(&dir, &["tag", "1.0.0"]);
         commit(&dir, "f.txt", "two\n", "two");
         commit(&dir, "f.txt", "three\n", "three");
         let dest = tempdir("shallow-dest");
@@ -584,7 +658,7 @@ mod tests {
     fn repo_worktree_dot_git_file() {
         let dir = init_repo("wt-main");
         commit(&dir, "f.txt", "one\n", "one");
-        git(&dir, &["tag", "0.1.0"]);
+        git(&dir, &["tag", "2.0.0"]);
         commit(&dir, "f.txt", "two\n", "two");
         let wt = tempdir("wt-linked");
         let _ = std::fs::remove_dir_all(&wt);
@@ -605,7 +679,7 @@ mod tests {
         );
         let c = compute_for_dir(&wt, "0.1.0");
         assert!(
-            c.version.starts_with("0.1.1+"),
+            c.version.starts_with("2.0.0-dev.1+"),
             "worktree (.git file) must describe like the main checkout, got {}",
             c.version
         );

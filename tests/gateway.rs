@@ -1648,7 +1648,9 @@ async fn prepared_replay_portal_and_describe_errors() {
     assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("1"));
 
     // Portal suspension pins subsequent Execute batches to the same
-    // backend even after a consistency change in between.
+    // backend even after a consistency change in between. Inside
+    // an explicit transaction: portals are transaction-owned and
+    // die at an autocommit Sync on PostgreSQL (#622 rule).
     let msgs = raw
         .roundtrip(&[query_frame("SET esuyo.consistency = 'eventual'")])
         .await;
@@ -1660,6 +1662,8 @@ async fn prepared_replay_portal_and_describe_errors() {
         ])
         .await;
     assert!(error_code(&msgs).is_none(), "parse sp: {msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
     let msgs = raw
         .roundtrip(&[
             bind_frame("pp", "sp", &[], &[], &[]),
@@ -1691,6 +1695,9 @@ async fn prepared_replay_portal_and_describe_errors() {
     got.sort();
     got.dedup();
     assert_eq!(got.len(), 3, "each row exactly once: {got:?}");
+
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
 
     // Describe-before-Bind on a fresh connection: backend error is
     // relayed, and the connection recovers at the next Sync.
@@ -3040,9 +3047,12 @@ async fn describe_statement_replayed_on_other_backend() {
     // statement prepared earlier on the leader only.
     raw_set_consistency(&mut raw, "eventual").await;
     for round in 0..10 {
+        // Fresh filler-statement name per round: re-Parsing "sd"
+        // would be 42P05 on PostgreSQL; the Describe replay is
+        // what this test measures, not name reuse.
         let msgs = raw
             .roundtrip(&[
-                parse_frame("sd", "SELECT COUNT(*) FROM trades", &[]),
+                parse_frame(&format!("sd{round}"), "SELECT COUNT(*) FROM trades", &[]),
                 describe_frame(b'S', "s1"),
                 sync_frame(),
             ])
@@ -3096,6 +3106,11 @@ async fn portal_execute_and_describe_pin_to_bound_node() {
 
     raw_set_consistency(&mut raw, "leader").await;
     raw_parse_ok(&mut raw, "sp", "SELECT px FROM trades").await;
+    // Explicit transaction: portals are (sub)transaction-owned
+    // and die at an autocommit Sync on PostgreSQL (#622 rule) —
+    // the pinning measured here happens inside the block.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
     // Bind only (portal created on the leader, not yet executed).
     let msgs = raw
         .roundtrip(&[bind_frame("pp", "sp", &[], &[], &[]), sync_frame()])
@@ -3134,6 +3149,8 @@ async fn portal_execute_and_describe_pin_to_bound_node() {
     got.dedup();
     assert_eq!(got.len(), 3, "each row exactly once: {got:?}");
 
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
