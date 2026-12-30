@@ -149,6 +149,15 @@ pub enum Error {
     #[error("operator does not exist: {0}")]
     UndefinedFunction(String),
 
+    /// An ambiguous function call: overload resolution found more
+    /// than one candidate, e.g. `date_trunc(unknown, unknown)` or
+    /// `to_char(unknown, unknown)`. Mapped to PostgreSQL's `42725`
+    /// (`ambiguous_function`) on the wire; the payload is the full
+    /// PostgreSQL message (`function ... is not unique`), surfaced
+    /// unchanged with no `operator does not exist:` prefix.
+    #[error("{0}")]
+    AmbiguousFunction(String),
+
     /// Division (or modulo) by zero, integer and float alike
     /// (PostgreSQL raises `22012` for float division by zero too,
     /// except `NaN / 0` which yields NaN).
