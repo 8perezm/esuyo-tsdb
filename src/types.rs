@@ -103,7 +103,14 @@ pub const NAME_MAX_LEN: usize = 255;
 /// quarantine files (`<stem>~var.quarantine-<pid>-<stamp>`), index
 /// and schema sidecars (`.gidx.tmp`, `.parted.tmp`, `.sidx.tmp`,
 /// `.primarykey.tmp`, `.cluster.alter-tmp`, `.tid`/`.tdict`/`.tgi`,
-/// `.cz`), and repair staging (`.repair-<stem>.tmp`). Dynamic
+/// `.cz`), DROP markers and trash generations (`.drop-<stem>`,
+/// `.drop-<stem>.tmp`, `.drop-trash-<stem>-<pid>-<counter>`; these
+/// used to hex-encode the name at 2x expansion — #581 round 2 —
+/// and now use the bounded stem, 44 bytes overhead at type
+/// maxima), constraint sidecars (`.constraints.tmp`), var-merge
+/// offset staging (`.varmerge-<txid>--<stem>`), alter rollback
+/// staging (`<stem>.cluster.rollback-tmp`), and repair staging
+/// (`.repair-<stem>.tmp`). Dynamic
 /// numbers are bounded by their types: txid / nonce / counters are
 /// `u64` (at most 20 decimal digits), a pid is `u32` (at most 10),
 /// and the quarantine stamp is epoch milliseconds (at most 20
@@ -3556,8 +3563,21 @@ mod tests {
             // `.seg-{txid}--{stem}` (+ `~var` blob half)
             format!(".seg-{txid}--{stem}", txid = u64::MAX),
             format!(".seg-{txid}--{stem}~var", txid = u64::MAX),
-            // `.varmerge-{txid}--{stem}.redo`
+            // `.varmerge-{txid}--{stem}.redo` marker and the
+            // `partition/segment.rs` offset-staging twin (no `.redo`)
             format!(".varmerge-{txid}--{stem}.redo", txid = u64::MAX),
+            format!(".varmerge-{txid}--{stem}", txid = u64::MAX),
+            // DROP marker / trash generation / marker staging
+            // (#581 round 2: escaped stem, not hex — at type maxima
+            // the trash shape is 12+208+1+10+1+20 = 252 bytes)
+            format!(".drop-{stem}"),
+            format!(".drop-{stem}.tmp"),
+            format!(".drop-trash-{stem}-{pid}-{n}", pid = u32::MAX, n = u64::MAX),
+            // table constraint sidecar + staging
+            format!("{stem}.constraints"),
+            format!("{stem}.constraints.tmp"),
+            // schema-alter rollback staging on a `.cluster` file
+            format!("{stem}.cluster.rollback-tmp"),
             // compressed container staging: with_extension("cz-tmp-{pid}-{nonce}") on `{stem}.cz`
             format!(
                 "{stem}.cz-tmp-{pid}-{nonce}",
@@ -3614,6 +3634,12 @@ mod tests {
         );
         assert_eq!(widest.len(), NAME_MAX_LEN);
         assert_eq!(MAX_DERIVED_NAME_OVERHEAD, 47);
+        // View names bypass `validate_name` but `store_view` refuses
+        // raw names whose `.sql.tmp` staging file would exceed
+        // NAME_MAX (#581 round 2), so the widest legal view file is
+        // exactly 255 bytes.
+        let widest_view = format!("{}.sql.tmp", "v".repeat(NAME_MAX_LEN - ".sql.tmp".len()));
+        assert_eq!(widest_view.len(), NAME_MAX_LEN);
     }
 
     #[test]
