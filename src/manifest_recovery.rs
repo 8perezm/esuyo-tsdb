@@ -60,8 +60,9 @@
 //! replay: rule 6 forbids certification then).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::manifest::{ManifestColumnKind, ManifestState, PartitionManifest};
@@ -576,6 +577,56 @@ pub(crate) fn wal_covers_applied(root: &Path, applied_seq: u64) -> bool {
     false
 }
 
+/// Identity of one `[bootcut]` informational condition (#590): the
+/// values the log line itself prints. A new publish (new live
+/// generation), a recertified manifest (new `lsn`/generation), or a
+/// moved replay floor yields a new key and is logged again; the
+/// identical condition is not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BootcutLogKey {
+    /// Which `[bootcut]` line: 1 = lags replay floor, 2 = superseded
+    /// generation, 3 = stale schema, 4 = compressed stale generation.
+    kind: u8,
+    path: PathBuf,
+    lsn: u64,
+    schema_version: u64,
+    generation: Option<String>,
+    storage: PathBuf,
+    floor: u64,
+}
+
+static BOOTCUT_LOGGED: OnceLock<Mutex<HashSet<BootcutLogKey>>> = OnceLock::new();
+
+fn bootcut_logged() -> &'static Mutex<HashSet<BootcutLogKey>> {
+    BOOTCUT_LOGGED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Emit a `[bootcut]` informational line at most once per distinct
+/// condition in this process (#590). Returns whether it emitted.
+///
+/// `prepare_boot_cut` runs on the live access paths (writer-open
+/// recovery, the partition-open strict-manifest check), not only at
+/// boot, and a superseded-generation manifest is a
+/// permanent-by-design transitional state in Stage 1: the publish
+/// that flipped the generation owns recertification (Step 2b, not
+/// yet built), the checkpoint deliberately skips partitions whose
+/// generation changed (#413), and the stale manifest's `lsn` remains
+/// valid for piece-skip either way. Nothing settles it, so an
+/// unconditional log line repeated on every statement touching the
+/// partition (~87k identical lines per server in the #316 soak).
+/// Deduping the *log* changes no classification: every caller still
+/// gets the same `Ok(None)`/cut/error verdict on every access, so
+/// genuine damage (the `Err` refusals) is reported exactly as
+/// before, and a genuinely new condition logs anew. The set grows
+/// by one entry per distinct condition (one per seal at most).
+fn log_bootcut_once(key: BootcutLogKey, args: std::fmt::Arguments<'_>) -> bool {
+    let first = crate::lock(bootcut_logged()).insert(key);
+    if first {
+        crate::logging::emit(args);
+    }
+    first
+}
+
 /// Load `.manifest` at `path` and classify it against the resolved
 /// `storage` generation and the partition's `schema` (§5.2 steps 1–2).
 /// `Ok(None)` = no manifest; legacy recovery applies unchanged.
@@ -599,11 +650,22 @@ pub(crate) fn prepare_boot_cut(
     // record ≤ lsn is piece-skipped or floor-skipped, everything
     // above replays. Legacy recovery + guards own the lagging case.
     if manifest.lsn < replay_floor {
-        crate::log_line!(
-            "[bootcut] {}: manifest lsn {} lags replay floor {}; leaving legacy recovery",
-            path.display(),
-            manifest.lsn,
-            replay_floor
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 1,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: 0,
+                generation: None,
+                storage: PathBuf::new(),
+                floor: replay_floor,
+            },
+            format_args!(
+                "[bootcut] {}: manifest lsn {} lags replay floor {}; leaving legacy recovery",
+                path.display(),
+                manifest.lsn,
+                replay_floor
+            ),
         );
         return Ok(None);
     }
@@ -653,24 +715,46 @@ pub(crate) fn prepare_boot_cut(
         // cut can keep later records' rows and replay duplicates
         // them. Legacy recovery + the TxCommit surplus path own
         // this partition; piece-skip still uses the manifest lsn.
-        crate::log_line!(
-            "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) names a superseded \
-             generation vs live storage {}; leaving legacy recovery",
-            path.display(),
-            manifest.lsn,
-            manifest.schema_version,
-            manifest.generation,
-            storage.display()
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 2,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: manifest.schema_version,
+                generation: manifest.generation.clone(),
+                storage: storage.to_path_buf(),
+                floor: 0,
+            },
+            format_args!(
+                "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) names a superseded \
+                 generation vs live storage {}; leaving legacy recovery",
+                path.display(),
+                manifest.lsn,
+                manifest.schema_version,
+                manifest.generation,
+                storage.display()
+            ),
         );
         return Ok(None);
     } else {
-        crate::log_line!(
-            "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) is stale vs live \
-             schema; applying certified row count only",
-            path.display(),
-            manifest.lsn,
-            manifest.schema_version,
-            manifest.generation,
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 3,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: manifest.schema_version,
+                generation: manifest.generation.clone(),
+                storage: storage.to_path_buf(),
+                floor: 0,
+            },
+            format_args!(
+                "[bootcut] {}: manifest (lsn={}, schema_v={}, gen={:?}) is stale vs live \
+                 schema; applying certified row count only",
+                path.display(),
+                manifest.lsn,
+                manifest.schema_version,
+                manifest.generation,
+            ),
         );
     }
     let target_rows = usize::try_from(manifest.rows).map_err(|_| {
@@ -1112,9 +1196,20 @@ pub(crate) fn verify_compressed_manifest(
         None => storage == path,
     };
     if !generation_matches {
-        crate::log_line!(
-            "[bootcut] {}: compressed manifest names another generation; ignoring stale record",
-            path.display()
+        log_bootcut_once(
+            BootcutLogKey {
+                kind: 4,
+                path: path.to_path_buf(),
+                lsn: manifest.lsn,
+                schema_version: manifest.schema_version,
+                generation: manifest.generation.clone(),
+                storage: storage.to_path_buf(),
+                floor: replay_floor,
+            },
+            format_args!(
+                "[bootcut] {}: compressed manifest names another generation; ignoring stale record",
+                path.display()
+            ),
         );
         return Ok(());
     }
@@ -1416,6 +1511,63 @@ mod tests {
         assert_eq!(cached_manifest_lsn(&part_root, 7), Some((42, 3)));
         // Wrong incarnation never skips.
         assert_eq!(cached_manifest_lsn(&part_root, 8), None);
+    }
+
+    /// #590: the superseded-generation `[bootcut]` line must emit
+    /// once per distinct condition, not per access. The identical
+    /// key dedups; a new live generation or a recertified manifest
+    /// (`lsn` moved) is a new condition and emits again. Classification
+    /// (`Ok(None)` for stale generation) is unchanged — see
+    /// `stale_generation_manifest_never_cuts`.
+    #[test]
+    fn bootcut_log_once_dedups_identical_condition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part_root = dir.path().join("2026.12.11").join("trades-590");
+        let mk = |lsn: u64, gen: &str, live: &str| BootcutLogKey {
+            kind: 2,
+            path: part_root.clone(),
+            lsn,
+            schema_version: 1,
+            generation: Some(gen.to_string()),
+            storage: part_root.join(live),
+            floor: 0,
+        };
+        let msg = |lsn: u64, gen: &str, live: &str| {
+            format!(
+                "[bootcut] {}: manifest (lsn={lsn}, gen={gen:?}) names a superseded generation vs live storage {}",
+                part_root.display(),
+                part_root.join(live).display()
+            )
+        };
+        assert!(
+            log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "first sighting of the condition emits"
+        );
+        assert!(
+            !log_bootcut_once(
+                mk(3, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000003"))
+            ),
+            "identical condition on the next access must not re-emit (#590)"
+        );
+        assert!(
+            log_bootcut_once(
+                mk(3, "gen-000001", "gen-000004"),
+                format_args!("{}", msg(3, "gen-000001", "gen-000004"))
+            ),
+            "a new live generation is a new condition and emits"
+        );
+        assert!(
+            log_bootcut_once(
+                mk(9, "gen-000001", "gen-000003"),
+                format_args!("{}", msg(9, "gen-000001", "gen-000003"))
+            ),
+            "a recertified manifest (lsn moved) is a new condition and emits"
+        );
+        eprintln!("bootcut_log_once cases examined: N=4 (first, repeat, new live gen, new lsn)");
     }
 
     /// Seed 3017 regression: a manifest naming a superseded
