@@ -25,8 +25,9 @@ QUERIES = [
      "FROM trades GROUP BY h"),
 ]
 
-s = R.Server("/home/agent/bench/fa/bin/esuyo-server",
-             "/home/agent/bench/fa/data/1m", 19811)
+_bench = Path.home() / "bench" / "fa"
+s = R.Server(str(_bench / "bin" / "esuyo-server"),
+             str(_bench / "data" / "1m"), 19811)
 s.start()
 try:
     c = psycopg.connect(s.dsn, autocommit=True)

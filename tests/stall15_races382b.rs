@@ -44,7 +44,7 @@ fn rows_text(engine: &Engine, sql: &str) -> Vec<String> {
 }
 
 fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    // 60 s (was 20 s): dev-02 load spikes starve winner threads
+    // 60 s (was 20 s): bench-host load spikes starve winner threads
     // past the old bound (see stall15_publication.rs note).
     let deadline = Instant::now() + Duration::from_secs(60);
     while !cond() {

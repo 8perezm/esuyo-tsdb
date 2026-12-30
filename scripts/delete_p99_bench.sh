@@ -8,7 +8,7 @@
 # exclusive flock -x is reserved for a single short spot-check (see the
 # commented example below), not for a whole batch.
 #
-#   ssh miguel@192.168.5.40
+#   ssh <user>@<bench-host>
 #   bash ~/bench/wt-delete-p99/src/scripts/delete_p99_bench.sh run1
 #
 # Env knobs (forwarded to the build/run) for A/B of the scan mitigation:

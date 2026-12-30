@@ -1261,7 +1261,7 @@ fn numeric_var_unconstrained_ddl_insert_select_aggregate() {
 /// and "after" is the scanner column.
 ///
 /// Run (release, exclusive lock):
-///   flock -x ~/bench/bench.lock cargo test --release --all-features \
+///   flock -x <bench-lock> cargo test --release --all-features \
 ///     --lib select_stream_read_speed_50m -- --ignored --nocapture
 #[test]
 #[ignore = "manual 50M-row read-speed benchmark"]

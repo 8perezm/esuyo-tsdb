@@ -339,8 +339,9 @@ def minimize(pg_cur, es_cur, ds: G.Dataset, q: G.Query, storage: str,
 class Campaign:
     def __init__(self, args):
         self.args = args
+        pg_user = os.environ.get("ESUYO_ORACLE_USER", "postgres")
         self.pg_dsn = (f"host=127.0.0.1 port={args.pg_port} "
-                       f"dbname=postgres user=miguel")
+                       f"dbname=postgres user={pg_user}")
         self.es = EsServer(args.esuyo_bin, args.esuyo_port, "mem")
         self.report = {
             "args": {k: str(v) for k, v in vars(args).items()},
@@ -497,7 +498,9 @@ class Campaign:
         self.es.start()
         pg_raw = es_raw = None
         try:
-            pg_raw = RawClient("127.0.0.1", args.pg_port, "miguel", "postgres")
+            pg_raw = RawClient("127.0.0.1", args.pg_port,
+                               os.environ.get("ESUYO_ORACLE_USER", "postgres"),
+                               "postgres")
             es_raw = RawClient("127.0.0.1", args.esuyo_port, "esuyo", "esuyo")
         except Exception as ex:
             print(f"raw clients unavailable ({ex}); raw-text checks skipped",

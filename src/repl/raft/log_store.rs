@@ -245,7 +245,7 @@ impl RaftMetaFile {
     /// a burst of vote/term-leader/commit persists parked each
     /// core-awaited storage join behind N sequential waves and
     /// starved election ticks cluster-wide (round-3 trace: single
-    /// waves measured 0.8–10.4 s on dev-02). Now the first caller
+    /// waves measured 0.8–10.4 s on a bench host). Now the first caller
     /// becomes the persister for one wave; concurrent callers take
     /// a seq and wait on `persist_cond` for a wave covering it.
     /// One wave snapshots the newest in-memory meta, so the file

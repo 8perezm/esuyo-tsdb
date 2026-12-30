@@ -6,7 +6,7 @@
 //! decimal aggregates interpolate exactly as before.
 //!
 //! Expected values are the reference engine B's answers (probed on
-//! dev-03 under `suite-d3.lock`, harness
+//! a bench host under its suite lock, harness
 //! `jobs/sql/fill-linear-312-harness/probe_b.py` in the private
 //! repo), stored here as literals. B shows `count(*)`/`sum(LONG)`
 //! as int8; ours follows PostgreSQL result types without the fill
