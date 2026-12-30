@@ -1141,6 +1141,97 @@ pub(crate) fn recover_partition_dir_with_sweep(
     recover_partition_dir_inner(path, schema, true, None, sweep_cow_temps)
 }
 
+/// Pending var-merge publishes (#543): columns whose live blob is
+/// the NEW blob of a committed segment publish that crashed
+/// between the blob rename and the offsets rename. Authority is
+/// the durable `.varmerge-<txid>--<col>.redo` marker in the
+/// partition root (fsynced file + dir BEFORE any rename in
+/// `merge_var_segment_in_place`): it exists, parses as the 7-field
+/// publish record, and its new-blob length (field 7) equals the
+/// live blob length. Returns encoded column stems; the blob file
+/// name is `<stem>~var`. Anything else (no marker, unparsable
+/// marker, length matching neither layout) is ordinary torn-tail
+/// or damage handling — the guard never applies.
+fn pending_var_publish_cols(
+    partition_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for def in schema.iter().filter(|c| c.is_var_blob_storage()) {
+        let col = crate::types::column_file_name(&def.name);
+        let blob_path = crate::types::var_blob_path(&storage.join(&col));
+        let Ok(blob_len) = fs::metadata(&blob_path).map(|m| m.len()) else {
+            continue;
+        };
+        let suffix = format!("--{col}.redo");
+        let Ok(entries) = fs::read_dir(partition_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().into_string().ok() else {
+                continue;
+            };
+            if !name.starts_with(".varmerge-") || !name.ends_with(&suffix) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let v: Vec<u64> = text
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if v.len() == 7 && v[6] == blob_len {
+                out.insert(col.as_str().to_string());
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Encoded `~var` blob file names for a pending-publish column set
+/// (the name shape manifest/checksum records carry).
+fn pending_blob_names(
+    pending_cols: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    pending_cols.iter().map(|c| format!("{c}~var")).collect()
+}
+
+/// `verify_partition_checksums` with pending var-merge publishes
+/// (#543) exempted: a checkpoint sidecar describing the pre-publish
+/// blob legitimately mismatches the new blob of a publish that
+/// crashed mid-pair. Exemption is per-column — every mismatching
+/// file must be a pending column's blob, the sidecar itself must
+/// parse, and any strict-manifest issue is still re-verified
+/// per-column by the guarded boot-cut prefix check in the caller
+/// (a mismatch on any other file refuses there).
+fn verify_partition_checksums_pending_aware(
+    storage: &Path,
+    schema: &[ColumnDef],
+    pending_cols: &std::collections::HashSet<String>,
+) -> Result<()> {
+    if pending_cols.is_empty() {
+        return verify_partition_checksums(storage, schema);
+    }
+    let report = verify_partition_checksums_report(storage, schema)?;
+    let Some(corruption) = report.corruption() else {
+        return Ok(());
+    };
+    if matches!(report.sidecar, ChecksumsSidecarState::Corrupt(_)) {
+        return Err(Error::CorruptColumnFile(corruption));
+    }
+    let blobs = pending_blob_names(pending_cols);
+    for (name, status) in &report.columns {
+        if matches!(status, ColumnChecksumStatus::Mismatch { .. }) && !blobs.contains(name.as_str())
+        {
+            return Err(Error::CorruptColumnFile(corruption));
+        }
+    }
+    Ok(())
+}
+
 fn recover_partition_dir_inner(
     path: &Path,
     schema: &[ColumnDef],
@@ -1333,10 +1424,14 @@ fn recover_partition_dir_inner(
             Err(e) => return Err(Error::Io(e)),
         }
     }
+    // #543: pending var-merge publishes (marker + new blob live,
+    // offsets rename outstanding) are preserved for the segment
+    // redo below — never capped/trimmed/refused as torn tails.
+    let mut pending_cols = pending_var_publish_cols(path, &storage, schema);
     // #381: a blob shorter than its offsets claim (or non-monotonic
     // offsets from a torn flush) caps the var column at its honest
     // prefix before `min_rows` is derived below.
-    apply_var_effective_rows(&storage, schema, &mut row_counts);
+    apply_var_effective_rows(&storage, schema, &mut row_counts, &pending_cols);
     if any_missing && any_nonempty_present {
         return Err(Error::CorruptColumnFile(format!(
             "partition {} has a missing column file beside nonempty columns; \
@@ -1382,7 +1477,8 @@ fn recover_partition_dir_inner(
                     Err(e) => return Err(Error::Io(e)),
                 }
             }
-            apply_var_effective_rows(&storage, schema, &mut row_counts);
+            pending_cols = pending_var_publish_cols(path, &storage, schema);
+            apply_var_effective_rows(&storage, schema, &mut row_counts, &pending_cols);
             if any_missing && any_nonempty_present {
                 return Err(Error::CorruptColumnFile(format!(
                     "partition {} has a missing column file beside nonempty columns; \
@@ -1414,7 +1510,12 @@ fn recover_partition_dir_inner(
             // manifests keep legacy behavior exactly.
             match crate::manifest_recovery::prepare_boot_cut(path, &storage, schema, 0)? {
                 Some(cut) if cut.strict => {
-                    crate::manifest_recovery::verify_boot_cut_prefix(&cut, &storage, schema)?;
+                    crate::manifest_recovery::verify_boot_cut_prefix_guarded(
+                        &cut,
+                        &storage,
+                        schema,
+                        &pending_blob_names(&pending_cols),
+                    )?;
                     None
                 }
                 _ => None,
@@ -1427,7 +1528,7 @@ fn recover_partition_dir_inner(
     // checkpointed state (bit rot), refused loudly with the live
     // files still untouched. No sidecar (pre-F3 directory) reads
     // as unverified and recovery proceeds exactly as before.
-    verify_partition_checksums(&storage, schema)?;
+    verify_partition_checksums_pending_aware(&storage, schema, &pending_cols)?;
     // #388: remember whether a sidecar exists before recovery
     // truncates anything, so a recovery cut can rewrite it
     // (trusted) below instead of leaving a stale longer sidecar
@@ -1442,7 +1543,12 @@ fn recover_partition_dir_inner(
     // vacuum/publish may legitimately hold fewer).
     let min_rows = match &boot_cut {
         Some(cut) if cut.strict => {
-            crate::manifest_recovery::verify_boot_cut_prefix(cut, &storage, schema)?;
+            crate::manifest_recovery::verify_boot_cut_prefix_guarded(
+                cut,
+                &storage,
+                schema,
+                &pending_blob_names(&pending_cols),
+            )?;
             if torn_min_rows != cut.target_rows {
                 crate::log_line!(
                     "[bootcut] {}: strict manifest (lsn={}, gen={:?}) cutting {} torn rows to certified {}",
@@ -1508,9 +1614,15 @@ fn recover_partition_dir_inner(
                 recovery_changed_any = true;
             }
         }
-        if column.is_var_blob_storage() {
+        if column.is_var_blob_storage()
+            && !pending_cols.contains(crate::types::column_file_name(&column.name).as_str())
+        {
             // After the offsets are aligned, trim the blob to the
             // surviving prefix (`offsets[min_rows]`, design §5.4).
+            // Pending publishes (#543) skip the trim: the live blob
+            // is the finished new blob the segment redo verifies
+            // and keeps — trimming it to the old offsets' prefix
+            // would destroy kept-tail bytes no other source holds.
             let blob_path = crate::types::var_blob_path(&file_path);
             if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, min_rows as u64) {
                 if let Ok(bmeta) = fs::metadata(&blob_path) {
@@ -1562,7 +1674,11 @@ fn recover_partition_dir_inner(
     } else {
         false
     };
-    if (recovery_changed_any || sidecar_stale_short) && sidecar_existed {
+    // #543: with a pending var publish outstanding the redo (and
+    // its trailing checkpoint) owns the sidecar rewrite — certifying
+    // the not-yet-verified new blob here would bless bytes the
+    // segment window check has not confirmed yet.
+    if (recovery_changed_any || sidecar_stale_short) && sidecar_existed && pending_cols.is_empty() {
         write_partition_checksums_trusted(&storage, schema)?;
     }
     // #397 Step 1c strict restore (§5.2 step 3): certified overlay

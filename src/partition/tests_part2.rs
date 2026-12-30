@@ -3760,6 +3760,552 @@ fn atomicpub_var_overwrite_blob_only_redo_exact() {
     );
 }
 
+/// #543: every crash point of the zero-copy TEXT transform must
+/// redo to the exact committed bytes through the REAL boot order
+/// (per-partition recovery first, then the segment redo merge).
+/// Crash states are painted by hand (the atomicpub precedent):
+/// live bytes from a completed merge, rewound to the instant after
+/// a named syscall of the transform publish. Boot recovery runs
+/// BEFORE the redo, exactly as `Database::recover_all` +
+/// journal/WAL replay do.
+#[test]
+fn copy543_transform_crash_states_redo_exact() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    assert!(schema[1].is_text_var_column());
+
+    fn write_text_seg(root: &Path, txid: u64, ts: &[i64], vals: &[&str]) {
+        let tsb: Vec<u8> = ts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--ts")), tsb).expect("seg ts");
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in vals {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        let offb: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--txt")), offb).expect("seg offsets");
+        std::fs::write(root.join(format!(".seg-{txid}--txt~var")), blob).expect("seg blob");
+    }
+    fn read_u64s(path: &Path) -> Vec<u64> {
+        let raw = std::fs::read(path).expect("read u64s");
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect()
+    }
+    fn live_bytes(root: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let storage = resolve_storage_dir(root);
+        (
+            std::fs::read(storage.join("ts")).expect("live ts"),
+            std::fs::read(storage.join("txt")).expect("live offsets"),
+            std::fs::read(storage.join("txt~var")).expect("live blob"),
+        )
+    }
+    fn paint_marker(
+        root: &Path,
+        txid: u64,
+        start: u64,
+        rows: u64,
+        old_off: &[u64],
+        want_off: &[u64],
+        old_blob_len: usize,
+        want_blob_len: usize,
+    ) {
+        let base = old_off[start as usize];
+        let end = (start + rows) as usize;
+        let seg_eff = want_off[end] - base;
+        let old_span = old_off.get(end).copied().unwrap_or(base) - base;
+        std::fs::write(
+            root.join(format!(".varmerge-{txid}--txt.redo")),
+            format!(
+                "{start} {rows} {base} {seg_eff} {old_span} {old_blob_len} {want_blob_len}\n"
+            ),
+        )
+        .expect("marker");
+    }
+    fn boot_then_redo(
+        root: &Path,
+        schema: &[ColumnDef],
+        txid: u64,
+        start: u64,
+        rows: u64,
+    ) -> Result<()> {
+        // Real boot order: per-partition recovery (may truncate /
+        // refuse), then the committed segment redo merge.
+        recover_partition_dir(root, schema)?;
+        let mut noop = || Ok(());
+        merge_segment_into_live(root, schema, txid, start, rows, true, &mut noop)
+    }
+    fn assert_exact(
+        root: &Path,
+        schema: &[ColumnDef],
+        want: &(Vec<u8>, Vec<u8>, Vec<u8>),
+        want_rows: u64,
+        tag: &str,
+    ) {
+        let got = live_bytes(root);
+        assert_eq!(&got.0, &want.0, "{tag}: ts exact");
+        assert_eq!(&got.1, &want.1, "{tag}: txt offsets exact");
+        assert_eq!(&got.2, &want.2, "{tag}: txt blob exact");
+        let storage = resolve_storage_dir(root);
+        let offs = read_u64s(&storage.join("txt"));
+        assert_eq!(
+            offs.len() as u64,
+            want_rows + 1,
+            "{tag}: row count from offsets"
+        );
+        assert_eq!(
+            offs.last().copied(),
+            Some(got.2.len() as u64),
+            "{tag}: blob ends at last offset"
+        );
+        // A second boot pass must be a no-op (rows_dropped == 0).
+        let report = recover_partition_dir(root, schema).expect("second recovery");
+        assert_eq!(report.rows_dropped, 0, "{tag}: second boot drops nothing");
+        assert_eq!(
+            report.row_count as u64, want_rows,
+            "{tag}: second boot keeps rows"
+        );
+    }
+    let mut cases = 0usize;
+
+    // ---- B4 kept-tail, blob grows: kill after blob rename, before
+    // offsets rename (marker present). Recovery must not trim the
+    // new blob to the old offsets' last entry.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20, 30, 40], &["head", "aa", "bb", "tail"]);
+        merge_segment_into_live(&root, &schema, 1, 0, 4, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let (old_ts, old_off_b, old_blob) = live_bytes(&root);
+        let old_off = read_u64s(&storage.join("txt"));
+        write_text_seg(&root, 2, &[21, 31], &["longer-value", "z"]);
+        merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        let want_off = read_u64s(&storage.join("txt"));
+        assert!(
+            want.2.len() > old_blob.len(),
+            "case setup: blob must grow (old {} want {})",
+            old_blob.len(),
+            want.2.len()
+        );
+        // Paint B4: old offsets + old ts, NEW blob, marker.
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        boot_then_redo(&root, &schema, 2, 1, 2).expect("B4 kept-tail grow redo");
+        assert_exact(&root, &schema, &want, 4, "B4 kept-tail grow");
+        cases += 1;
+    }
+
+    // ---- B4 kept-tail, blob shrinks below old offsets' last
+    // entry: kill after blob rename. Recovery must not cap the
+    // var column at its honest prefix and cut the tail rows away.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(
+            &root,
+            1,
+            &[10, 20, 30, 40],
+            &["head", "longer-value", "another-long", "tail"],
+        );
+        merge_segment_into_live(&root, &schema, 1, 0, 4, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let (old_ts, old_off_b, old_blob) = live_bytes(&root);
+        let old_off = read_u64s(&storage.join("txt"));
+        write_text_seg(&root, 2, &[21, 31], &["a", "b"]);
+        merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        let want_off = read_u64s(&storage.join("txt"));
+        assert!(
+            want.2.len() < old_blob.len(),
+            "case setup: blob must shrink (old {} want {})",
+            old_blob.len(),
+            want.2.len()
+        );
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        boot_then_redo(&root, &schema, 2, 1, 2).expect("B4 kept-tail shrink redo");
+        assert_exact(&root, &schema, &want, 4, "B4 kept-tail shrink");
+        cases += 1;
+    }
+
+    // ---- B4 kept-tail, same total blob length, different per-row
+    // spans (delta 0): kill after blob rename. Recovery sees a
+    // healthy-length pair; redo must rebuild from the segment.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20, 30, 40], &["h", "aaa", "bbb", "t"]);
+        merge_segment_into_live(&root, &schema, 1, 0, 4, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let (old_ts, old_off_b, old_blob) = live_bytes(&root);
+        let old_off = read_u64s(&storage.join("txt"));
+        write_text_seg(&root, 2, &[21, 31], &["a", "bbbbb"]);
+        merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        let want_off = read_u64s(&storage.join("txt"));
+        assert_eq!(
+            want.2.len(),
+            old_blob.len(),
+            "case setup: delta-0 total length"
+        );
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        boot_then_redo(&root, &schema, 2, 1, 2).expect("B4 kept-tail delta0 redo");
+        assert_exact(&root, &schema, &want, 4, "B4 kept-tail delta0");
+        cases += 1;
+    }
+
+    // ---- B4 append with a checkpoint sidecar: kill after blob
+    // rename, before offsets rename. The sidecar describes the
+    // pre-COPY blob; recovery must not register the partition
+    // damaged for the pending publish (that fences WAL replay),
+    // and the fixed columns (already merged to the new row count)
+    // truncate back to the append start for the redo.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20], &["head", "alpha"]);
+        merge_segment_into_live(&root, &schema, 1, 0, 2, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        write_partition_checksums(&storage, &schema).expect("checkpoint sidecar");
+        let (old_ts, old_off_b, old_blob) = live_bytes(&root);
+        let old_off = read_u64s(&storage.join("txt"));
+        write_text_seg(&root, 2, &[30, 40], &["new-value", "alpha"]);
+        merge_segment_into_live(&root, &schema, 2, 2, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        let want_off = read_u64s(&storage.join("txt"));
+        // Paint B4 append: NEW ts (merged first), old offsets,
+        // NEW blob (head prefix + transformed segment), marker.
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        let _ = old_ts;
+        paint_marker(&root, 2, 2, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        boot_then_redo(&root, &schema, 2, 2, 2).expect("B4 append sidecar redo");
+        assert_exact(&root, &schema, &want, 4, "B4 append sidecar");
+        cases += 1;
+    }
+
+    // ---- B4 append without sidecar and without marker (the
+    // pre-fix product state): recovery trims the blob to the head
+    // prefix and the redo rebuilds from the segment.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20], &["head", "alpha"]);
+        merge_segment_into_live(&root, &schema, 1, 0, 2, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let (_old_ts, old_off_b, _old_blob) = live_bytes(&root);
+        write_text_seg(&root, 2, &[30, 40], &["new-value", "alpha"]);
+        merge_segment_into_live(&root, &schema, 2, 2, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        // No marker painted: the old product wrote none for appends.
+        boot_then_redo(&root, &schema, 2, 2, 2).expect("B4 append nomarker redo");
+        assert_exact(&root, &schema, &want, 4, "B4 append nomarker");
+        cases += 1;
+    }
+
+    // ---- M1 append, kill after the fixed column merged but
+    // before the var publish started (old blob + old offsets,
+    // new ts): recovery truncates ts to the append start, redo
+    // merges exactly.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20], &["head", "alpha"]);
+        merge_segment_into_live(&root, &schema, 1, 0, 2, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let (old_ts, _old_off_b, _old_blob) = live_bytes(&root);
+        write_text_seg(&root, 2, &[30, 40], &["new-value", "alpha"]);
+        merge_segment_into_live(&root, &schema, 2, 2, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        std::fs::write(storage.join("txt"), &_old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("txt~var"), &_old_blob).expect("rewind blob");
+        // ts back to NEW (the merged-first column), var pair old:
+        std::fs::write(storage.join("ts"), &{
+            let mut b = old_ts.clone();
+            b.extend_from_slice(&want.0[old_ts.len()..]);
+            b
+        })
+        .expect("ts merged only");
+        boot_then_redo(&root, &schema, 2, 2, 2).expect("M1 redo");
+        assert_exact(&root, &schema, &want, 4, "M1 fixed-only merged");
+        cases += 1;
+    }
+
+    // ---- M2 append, kill after the var pair published but
+    // before a later fixed column: here ts precedes txt, so paint
+    // the mirror (old ts, new var pair) — recovery cuts the var
+    // offsets to the ts row count and the redo rebuilds exactly.
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20], &["head", "alpha"]);
+        merge_segment_into_live(&root, &schema, 1, 0, 2, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let (old_ts, _o, _b) = live_bytes(&root);
+        write_text_seg(&root, 2, &[30, 40], &["new-value", "alpha"]);
+        merge_segment_into_live(&root, &schema, 2, 2, 2, true, &mut noop).expect("want merge");
+        let want = live_bytes(&root);
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        boot_then_redo(&root, &schema, 2, 2, 2).expect("M2 redo");
+        assert_exact(&root, &schema, &want, 4, "M2 var-only merged");
+        cases += 1;
+    }
+
+    // ---- A-path start-0 TEXT staging crash states (the #543
+    // shape): staging partial, staging complete unmarked,
+    // staging complete + marker, stray renamed generation.
+    // Reference bytes come from a clean merge of the same segs.
+    let (ref_ts, ref_off, ref_blob) = {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 9, &[1, 2, 3], &["alpha", "beta", "alpha"]);
+        merge_segment_into_live(&root, &schema, 9, 0, 3, true, &mut noop).expect("ref merge");
+        live_bytes(&root)
+    };
+    let want_a = (ref_ts, ref_off, ref_blob);
+    for variant in ["partial-staging", "complete-nomarker", "complete-marker", "stray-gen"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        write_text_seg(&root, 9, &[1, 2, 3], &["alpha", "beta", "alpha"]);
+        match variant {
+            "partial-staging" => {
+                let staging = root.join(".copy-tmp-9");
+                std::fs::create_dir_all(&staging).expect("staging");
+                std::fs::write(staging.join("txt~var"), &want_a.2[..4]).expect("partial blob");
+            }
+            "complete-nomarker" => {
+                let staging = root.join(".copy-tmp-9");
+                std::fs::create_dir_all(&staging).expect("staging");
+                std::fs::write(staging.join("ts"), &want_a.0).expect("staging ts");
+                std::fs::write(staging.join("txt"), &want_a.1).expect("staging offsets");
+                std::fs::write(staging.join("txt~var"), &want_a.2).expect("staging blob");
+            }
+            "complete-marker" => {
+                let staging = root.join(".copy-tmp-9");
+                std::fs::create_dir_all(&staging).expect("staging");
+                std::fs::write(staging.join("ts"), &want_a.0).expect("staging ts");
+                std::fs::write(staging.join("txt"), &want_a.1).expect("staging offsets");
+                std::fs::write(staging.join("txt~var"), &want_a.2).expect("staging blob");
+                std::fs::write(staging.join(".copy-published-9"), b"9 3\n").expect("marker");
+            }
+            _ => {
+                let gen = root.join("gen-000007");
+                std::fs::create_dir_all(&gen).expect("gen");
+                std::fs::write(gen.join("ts"), &want_a.0).expect("gen ts");
+                std::fs::write(gen.join("txt"), &want_a.1).expect("gen offsets");
+                std::fs::write(gen.join("txt~var"), &want_a.2).expect("gen blob");
+                std::fs::write(gen.join(".copy-published-9"), b"9 3\n").expect("marker");
+            }
+        }
+        boot_then_redo(&root, &schema, 9, 0, 3)
+            .unwrap_or_else(|e| panic!("A-path {variant} redo: {e}"));
+        assert_exact(&root, &schema, &want_a, 3, &format!("A-path {variant}"));
+        cases += 1;
+    }
+
+    eprintln!("copy543_transform_crash_states_redo_exact: N={cases} cases exact");
+    assert_eq!(cases, 11);
+}
+
+/// #543 negative controls: the pending-publish guard must never
+/// bless real damage. A flipped byte inside the pending window
+/// refuses at the redo window check; a flipped byte in a fixed
+/// column still refuses at boot recovery even with a pending
+/// marker present; a torn blob (length matching neither the old
+/// nor the new layout) is never preserved silently.
+#[test]
+fn copy543_transform_damage_still_refused() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    fn write_text_seg(root: &Path, txid: u64, ts: &[i64], vals: &[&str]) {
+        let tsb: Vec<u8> = ts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--ts")), tsb).expect("seg ts");
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in vals {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        let offb: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--txt")), offb).expect("seg offsets");
+        std::fs::write(root.join(format!(".seg-{txid}--txt~var")), blob).expect("seg blob");
+    }
+    fn read_u64s(path: &Path) -> Vec<u64> {
+        let raw = std::fs::read(path).expect("read u64s");
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect()
+    }
+    /// Seed 4 rows, checkpoint, apply tx2 overwrite [1,3), return
+    /// (dir, root, want_blob) paused at the B4 blob-rename state
+    /// (old offsets, new blob, marker painted).
+    fn paint_b4_tail(schema: &[ColumnDef]) -> (tempfile::TempDir, PathBuf, Vec<u8>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20, 30, 40], &["head", "aa", "bb", "tail"]);
+        merge_segment_into_live(&root, schema, 1, 0, 4, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        write_partition_checksums(&storage, schema).expect("sidecar");
+        let old_ts = std::fs::read(storage.join("ts")).expect("old ts");
+        let old_off_b = std::fs::read(storage.join("txt")).expect("old offsets");
+        let old_blob = std::fs::read(storage.join("txt~var")).expect("old blob");
+        let old_off = read_u64s(&storage.join("txt"));
+        write_text_seg(&root, 2, &[21, 31], &["longer-value", "z"]);
+        merge_segment_into_live(&root, schema, 2, 1, 2, true, &mut noop).expect("want merge");
+        let want_blob = std::fs::read(storage.join("txt~var")).expect("want blob");
+        let want_off = read_u64s(&storage.join("txt"));
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        let base = old_off[1];
+        std::fs::write(
+            root.join(".varmerge-2--txt.redo"),
+            format!(
+                "1 2 {base} {} {} {} {}\n",
+                want_off[3] - base,
+                old_off[3] - base,
+                old_blob.len(),
+                want_blob.len()
+            ),
+        )
+        .expect("marker");
+        (dir, root, want_blob)
+    }
+
+    let mut cases = 0usize;
+
+    // Flipped byte inside the pending window: recovery may pass
+    // (length matches the marker), but the redo window check
+    // against the segment must refuse — never publish wrong bytes.
+    {
+        let (_dir, root, _want_blob) = paint_b4_tail(&schema);
+        let storage = resolve_storage_dir(&root);
+        let blob_path = storage.join("txt~var");
+        let mut blob = std::fs::read(&blob_path).expect("blob");
+        let offs = read_u64s(&storage.join("txt"));
+        blob[offs[1] as usize] ^= 0xFF;
+        std::fs::write(&blob_path, &blob).expect("flip window byte");
+        recover_partition_dir(&root, &schema).expect("recovery passes guarded publish");
+        let mut noop = || Ok(());
+        let err = merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop)
+            .expect_err("flipped window byte must refuse redo");
+        assert!(
+            err.to_string().contains("Corrupt") || format!("{err:?}").contains("Corrupt"),
+            "refusal names corruption: {err:?}"
+        );
+        cases += 1;
+    }
+
+    // Flipped byte in a FIXED column's checkpointed prefix, with a
+    // pending marker present: boot recovery must still refuse
+    // (the guard covers only the pending var blob).
+    {
+        let (_dir, root, want_blob) = paint_b4_tail(&schema);
+        let storage = resolve_storage_dir(&root);
+        let mut ts = std::fs::read(storage.join("ts")).expect("ts");
+        ts[0] ^= 0xFF;
+        std::fs::write(storage.join("ts"), &ts).expect("flip ts");
+        let blob_before = std::fs::read(storage.join("txt~var")).expect("blob");
+        let err = recover_partition_dir(&root, &schema)
+            .expect_err("flipped fixed column must refuse recovery");
+        assert!(
+            format!("{err:?}").contains("Corrupt"),
+            "refusal is corruption: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(storage.join("txt~var")).expect("blob"),
+            blob_before,
+            "refused recovery leaves files untouched"
+        );
+        assert_eq!(blob_before, want_blob, "case setup: blob is the new blob");
+        cases += 1;
+    }
+
+    // Torn blob: length matches neither marker layout. Recovery
+    // must not preserve it as a pending publish; the outcome is
+    // refusal or a redo that does not reproduce the want bytes
+    // silently (never exact-by-luck).
+    {
+        let (_dir, root, want_blob) = paint_b4_tail(&schema);
+        let storage = resolve_storage_dir(&root);
+        let blob_path = storage.join("txt~var");
+        let mut blob = std::fs::read(&blob_path).expect("blob");
+        blob.truncate(blob.len() - 3);
+        std::fs::write(&blob_path, &blob).expect("tear blob");
+        let recovered = recover_partition_dir(&root, &schema);
+        let redone = recovered.and_then(|_| {
+            let mut noop = || Ok(());
+            merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop)
+        });
+        if let Ok(()) = redone {
+            let got = std::fs::read(storage.join("txt~var")).expect("blob after redo");
+            assert_ne!(got, want_blob, "torn blob must not redo to exact bytes");
+        }
+        cases += 1;
+    }
+
+    eprintln!("copy543_transform_damage_still_refused: N={cases} cases refused/guarded");
+    assert_eq!(cases, 3);
+}
+
 /// #568 regression through the boot-recovery (user) path: a
 /// standalone COPY journal COMMIT rolls forward at boot by
 /// re-merging its segment at the recorded `[start, end)` window.

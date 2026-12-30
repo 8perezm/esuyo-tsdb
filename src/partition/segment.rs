@@ -637,16 +637,22 @@ fn merge_var_segment_in_place(
     let seg_bytes: &[u8] = seg_transformed
         .as_ref()
         .map_or(&seg_blob_bytes[..], |(v, _)| &v[..]);
-    // Redo marker for the kept-tail publish (#556): when rows beyond
-    // `end` survive, the blob-first rename pair is NOT recomputable
-    // after the blob rename (the old offsets the tail copy reads are
-    // gone). A marker fsynced (file + dir) BEFORE any rename records
-    // the old/new blob lengths and the overwritten span, so redo can
+    // Redo marker for the blob-first rename pair publish (#556,
+    // extended to every publish by #543): after the blob rename the
+    // pair is NOT recomputable from the live files alone (the old
+    // offsets a kept-tail copy reads are gone, and boot recovery's
+    // torn-tail trim would cut the new blob to the old offsets).
+    // A marker fsynced (file + dir) BEFORE any rename records the
+    // old/new blob lengths and the overwritten span, so redo can
     // tell blob-old from blob-new by length and finish exactly:
     // blob-new redo keeps the live blob verbatim and only renames the
     // offsets; blob-old redo rebuilds from the intact old blob.
-    // Pure appends (no tail) need no marker: the rebuild recomputes
-    // head+segment from the retained segment in either state.
+    // Boot recovery likewise treats a marker whose new length
+    // matches the live blob as a pending publish to preserve for
+    // that redo, never as torn-tail damage to trim (recover.rs);
+    // appends need the marker for the same reason when a checkpoint
+    // sidecar would otherwise register the partition damaged and
+    // fence its WAL replay.
     let marker_path = partition_root.join(format!(
         ".varmerge-{txid}--{}.redo",
         crate::types::column_file_name(&def.name)
@@ -832,7 +838,7 @@ fn merge_var_segment_in_place(
     // staged pair is synced before its renames whenever a tail is
     // kept — the append path keeps the existing sync_live behavior.
     let force_sync = sync_live || tail_now;
-    if tail_now && marker.is_none() {
+    if marker.is_none() {
         let overwritten_hi_old = live_offsets.get(end as usize).copied().unwrap_or(base_u64);
         let old_span = overwritten_hi_old.saturating_sub(base_u64);
         let mut mf = OpenOptions::new()
