@@ -80,8 +80,17 @@ fn parse_real_client_copy_option_spellings() {
             .format,
         CopyFormat::Binary
     );
-    // A genuinely unknown format is still rejected.
-    assert!(parse_copy_spec("COPY t FROM STDIN (FORMAT 'bogus')").is_err());
+    // A genuinely unknown format is rejected the way PG 18.7 does
+    // (22023, `COPY format "bogus" not recognized`).
+    let err = parse_copy_spec("COPY t FROM STDIN (FORMAT 'bogus')").unwrap_err();
+    assert_eq!(err.code, "22023", "{err:?}");
+    assert!(err.message.contains("\"bogus\""), "{err:?}");
+    assert!(err.message.contains("not recognized"), "{err:?}");
+    // A bare format option may not be followed by a WITH group
+    // (PG 18.7: syntax error at WITH, 42601).
+    let err = parse_copy_spec("COPY t FROM STDIN BINARY WITH (HEADER true)").unwrap_err();
+    assert_eq!(err.code, "42601", "{err:?}");
+    assert!(err.message.contains("\"WITH\""), "{err:?}");
 
     // Legacy bare BINARY spelling (#604): pgx's CopyFrom sends
     // `COPY t FROM STDIN BINARY`; PostgreSQL accepts both that and
@@ -98,7 +107,7 @@ fn parse_real_client_copy_option_spellings() {
     }
     let err = parse_copy_spec("COPY t FROM STDIN TEXT").unwrap_err();
     assert_eq!(err.code, "42601", "{err:?}");
-    assert!(err.message.contains("\"text\""), "{err:?}");
+    assert!(err.message.contains("\"TEXT\""), "{err:?}");
 }
 
 struct Rng(u64);
@@ -530,91 +539,80 @@ fn text_continuation_line_and_embedded_dot_marker() {
 }
 
 #[test]
-fn csv_dot_marker_ends_copy() {
-    // #597: psql 16 sends a lone `\.` line as CopyData even for
-    // FORMAT csv (psql 18 strips it client-side), so the marker
-    // ends a CSV COPY too, exactly as in text format. Quoted,
-    // embedded or doubled-backslash `\.` stays ordinary data.
+fn csv_backslash_dot_is_data() {
+    // PG 18.7 CSV has no server-side `\.` EOF marker (round-2 review,
+    // blockers B1-B3): a lone `\.` line is ordinary CSV data -- stored
+    // for TEXT, a type error for INT -- in raw CopyData, in `\copy`
+    // file loads and when it is the last line. (psql strips `\.` itself
+    // for COPY FROM STDIN scripts, so those keep working unchanged.)
     let engine = fuzz_engine();
-    let csv = "COPY fuzz_t FROM STDIN WITH (FORMAT csv)";
-    let row = b"2026-12-11 10:00:00,AAPL,1.5,3\n";
+    engine
+        .execute("CREATE TABLE dot_t (s TEXT)")
+        .expect("create dot_t");
+    engine
+        .execute("CREATE TABLE doti_t (a INT)")
+        .expect("create doti_t");
 
-    // Marker in the same chunk as the row.
-    let mut state = make_state(engine.clone(), csv, 100);
-    let mut payload = row.to_vec();
-    payload.extend_from_slice(b"\\.\n");
-    state.feed(&engine, &payload);
-    assert_eq!(state.finish(&engine), 1);
+    // Lone `\.` between rows (and as the last line, split across
+    // chunks) is stored as the two-character value.
+    let mut state = make_state(
+        engine.clone(),
+        "COPY dot_t FROM STDIN WITH (FORMAT csv)",
+        100,
+    );
+    state.feed(&engine, b"a\n\\");
+    state.feed(&engine, b".\nb\n\\.\n");
+    assert_eq!(state.finish(&engine), 4);
     assert!(state.error.is_none(), "{:?}", state.error);
-    assert_eq!(row_count(&engine, "fuzz_t"), 1);
+    let rows = text_rows(&engine, "SELECT s FROM dot_t");
+    let vals: Vec<Option<String>> = rows.into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        vals,
+        vec![
+            Some("a".to_string()),
+            Some("\\.".to_string()),
+            Some("b".to_string()),
+            Some("\\.".to_string()),
+        ]
+    );
 
-    // Marker split across chunks (backslash, then dot+LF).
-    let mut state = make_state(engine.clone(), csv, 100);
-    state.feed(&engine, row);
-    state.feed(&engine, b"\\");
-    state.feed(&engine, b".\n");
-    assert_eq!(state.finish(&engine), 1);
+    // CRLF form is data too.
+    let mut state = make_state(
+        engine.clone(),
+        "COPY dot_t FROM STDIN WITH (FORMAT csv)",
+        100,
+    );
+    state.feed(&engine, b"x\r\n\\.\r\n");
+    assert_eq!(state.finish(&engine), 2);
     assert!(state.error.is_none(), "{:?}", state.error);
-    assert_eq!(row_count(&engine, "fuzz_t"), 2);
 
-    // Marker at EOF with no newline (CopyDone right after `\.`).
-    let mut state = make_state(engine.clone(), csv, 100);
-    let mut payload = row.to_vec();
-    payload.extend_from_slice(b"\\.");
-    state.feed(&engine, &payload);
-    assert_eq!(state.finish(&engine), 1);
-    assert!(state.error.is_none(), "{:?}", state.error);
-    assert_eq!(row_count(&engine, "fuzz_t"), 3);
-
-    // CRLF rows, marker split at the CR of the data row's CRLF.
-    let mut state = make_state(engine.clone(), csv, 100);
-    state.feed(&engine, b"2026-12-11 10:00:00,AAPL,1.5,3\r");
-    state.feed(&engine, b"\n\\.\r\n");
-    assert_eq!(state.finish(&engine), 1);
-    assert!(state.error.is_none(), "{:?}", state.error);
-    assert_eq!(row_count(&engine, "fuzz_t"), 4);
-
-    // Data after the marker, in a later chunk: 22P04, atomic discard.
-    let mut state = make_state(engine.clone(), csv, 100);
-    state.feed(&engine, row);
-    state.feed(&engine, b"\\.\n");
-    state.feed(&engine, row);
+    // INT column: `\.` is a value error (22P02) and the whole COPY
+    // is discarded -- rows after it do not rescue it (atomicity).
+    let mut state = make_state(
+        engine.clone(),
+        "COPY doti_t FROM STDIN WITH (FORMAT csv)",
+        100,
+    );
+    state.feed(&engine, b"1\n\\.\n2\n");
     assert_eq!(state.finish(&engine), 0);
-    let err = state.error.as_ref().expect("after-EOF error");
-    assert_eq!(err.code, "22P04", "{err:?}");
-    assert!(err.message.contains("after EOF"), "{err:?}");
-    assert_eq!(row_count(&engine, "fuzz_t"), 4);
-
-    // Data after the marker in the same chunk: same.
-    let mut state = make_state(engine.clone(), csv, 100);
-    let mut payload = row.to_vec();
-    payload.extend_from_slice(b"\\.\n");
-    payload.extend_from_slice(row);
-    state.feed(&engine, &payload);
-    assert_eq!(state.finish(&engine), 0);
-    let err = state.error.as_ref().expect("after-EOF error");
-    assert_eq!(err.code, "22P04", "{err:?}");
-    assert_eq!(row_count(&engine, "fuzz_t"), 4);
-
-    // Only the marker: an empty, successful COPY.
-    let mut state = make_state(engine.clone(), csv, 100);
-    state.feed(&engine, b"\\.\n");
-    assert_eq!(state.finish(&engine), 0);
-    assert!(state.error.is_none(), "{:?}", state.error);
+    let err = state.error.as_ref().expect("dot-as-int error");
+    assert_eq!(err.code, "22P02", "{err:?}");
+    assert_eq!(row_count(&engine, "doti_t"), 0);
 
     // Quoted `"\."`, a `\.` field inside a wider row, and `\\.`
-    // are all ordinary CSV data, not the marker.
-    let mut state = make_state(engine.clone(), csv, 100);
+    // are ordinary CSV data as well.
+    let mut state = make_state(
+        engine.clone(),
+        "COPY fuzz_t FROM STDIN WITH (FORMAT csv)",
+        100,
+    );
     state.feed(
         &engine,
-        b"2026-12-11 10:01:00,\"\\.\",1.5,4\n2026-12-11 10:01:01,\\.,1.5,5\n2026-12-11 10:01:02,\\\\.,1.5,6\n\\.\n",
+        b"2026-12-11 10:01:00,\"\\.\",1.5,4\n2026-12-11 10:01:01,\\.,1.5,5\n2026-12-11 10:01:02,\\\\.,1.5,6\n",
     );
     assert_eq!(state.finish(&engine), 3);
     assert!(state.error.is_none(), "{:?}", state.error);
-    let rows = text_rows(
-        &engine,
-        "SELECT sym FROM fuzz_t WHERE qty >= 4 ORDER BY qty",
-    );
+    let rows = text_rows(&engine, "SELECT sym FROM fuzz_t ORDER BY qty");
     let syms: Vec<Option<String>> = rows.into_iter().map(|r| r[0].clone()).collect();
     assert_eq!(
         syms,
@@ -625,29 +623,34 @@ fn csv_dot_marker_ends_copy() {
         ]
     );
 
-    // HEADER match: the marker first is EOF where the header should
-    // be (an error, as in text format); after a good header it is
-    // a clean empty COPY.
+    // HEADER match: a lone `\.` first line is a (wrong) header
+    // line, not EOF -- PG 18.7 compares it as a field name. After a
+    // good header, `\.` is a stored row.
+    let engine2 = fuzz_engine();
+    engine2
+        .execute("CREATE TABLE dot_t (s TEXT)")
+        .expect("create dot_t 2");
     let mut state = make_state(
-        engine.clone(),
-        "COPY fuzz_t FROM STDIN WITH (FORMAT csv, HEADER match)",
+        engine2.clone(),
+        "COPY dot_t FROM STDIN WITH (FORMAT csv, HEADER match)",
         100,
     );
-    state.feed(&engine, b"\\.\n");
-    assert_eq!(state.finish(&engine), 0);
-    let err = state.error.as_ref().expect("missing-header error");
+    state.feed(&engine2, b"\\.\n");
+    assert_eq!(state.finish(&engine2), 0);
+    let err = state.error.as_ref().expect("header mismatch error");
     assert_eq!(err.code, "22P04", "{err:?}");
     assert!(err.message.contains("header line"), "{err:?}");
 
     let mut state = make_state(
-        engine.clone(),
-        "COPY fuzz_t FROM STDIN WITH (FORMAT csv, HEADER match)",
+        engine2.clone(),
+        "COPY dot_t FROM STDIN WITH (FORMAT csv, HEADER match)",
         100,
     );
-    state.feed(&engine, b"ts,sym,px,qty\n\\.\n");
-    assert_eq!(state.finish(&engine), 0);
+    state.feed(&engine2, b"s\n\\.\n");
+    assert_eq!(state.finish(&engine2), 1);
     assert!(state.error.is_none(), "{:?}", state.error);
-    assert_eq!(row_count(&engine, "fuzz_t"), 7);
+    let rows = text_rows(&engine2, "SELECT s FROM dot_t");
+    assert_eq!(rows, vec![vec![Some("\\.".to_string())]]);
 }
 
 #[test]

@@ -45,11 +45,6 @@ pub(crate) struct CsvParser {
     /// was a bare CR or half of a CRLF is decided by the next byte
     /// (or EOF, for a bare CR), which also settles the style check.
     pub(super) cr_pending: bool,
-    /// A lone `\.` line ended the COPY (#597): psql 16 sends the
-    /// end-of-data marker as CopyData in CSV format too (psql 18+
-    /// strips it client-side), and PostgreSQL 16's server accepted
-    /// it as EOF there. Data after it is 22P04, as in text format.
-    pub(super) finished: bool,
 }
 
 // --- text -------------------------------------------------------------------
@@ -727,27 +722,9 @@ impl CsvParser {
         }
     }
 
-    /// True when the completed row is exactly the unquoted `\.`
-    /// end-of-data marker (#597). A quoted `"\."`, a `\.` in any
-    /// field of a multi-field row, or `\\.` is ordinary data, as
-    /// in text format.
-    fn is_end_marker(&self) -> bool {
-        self.row.len() == 1 && !self.row[0].1 && self.row[0].0.as_slice() == b"\\."
-    }
-
     fn end_row(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
         state.line_no += 1;
         self.end_field();
-        if self.is_end_marker() {
-            self.clear_row_buffers();
-            if self.header_pending && state.spec.header_match {
-                // EOF where the header line should be (text-format
-                // behaviour): no header at all.
-                return check_header_fields(state, &[]);
-            }
-            self.finished = true;
-            return Ok(());
-        }
         if self.header_pending {
             self.header_pending = false;
             if state.spec.header_match {
@@ -798,13 +775,6 @@ impl CsvParser {
     }
 
     pub(super) fn feed(&mut self, data: &[u8], state: &mut CopyInState) -> Result<(), ErrorInfo> {
-        if self.finished {
-            return if data.is_empty() {
-                Ok(())
-            } else {
-                Err(after_eof_err())
-            };
-        }
         let delim = state
             .spec
             .delimiter
@@ -848,12 +818,6 @@ impl CsvParser {
                     i += 1;
                     continue;
                 }
-            }
-            // A `\.` marker ended an earlier row in this chunk:
-            // anything left (beyond the CRLF pairing LF consumed
-            // above) is data after EOF.
-            if self.finished {
-                return Err(after_eof_err());
             }
             match self.state {
                 CsvState::StartField => {
@@ -1006,9 +970,6 @@ impl CsvParser {
     }
 
     pub(super) fn finish(&mut self, state: &mut CopyInState) -> Result<(), ErrorInfo> {
-        if self.finished {
-            return Ok(());
-        }
         if self.cr_pending {
             // The stream ended right after CR: a bare-CR terminator.
             self.classify_cr(false)?;
