@@ -90,6 +90,12 @@ pub struct EngineOptions {
     /// When present on a disk engine, opening replays the WAL after
     /// torn-append recovery; writes are logged before apply (leader) or
     /// rejected (replica). `None` keeps the pre-Phase-5 behaviour.
+    ///
+    /// #617: opening claims exclusive write ownership of the
+    /// root's `.repl_state` for this engine — a SECOND replicated
+    /// engine on the same root (shared or separate state) is
+    /// refused with an error. Plain non-replicated same-process
+    /// re-opens are unaffected.
     pub replication: Option<std::sync::Arc<crate::repl::ReplState>>,
     /// Power-loss durability for a disk engine WITHOUT replication
     /// (embedded/library use): when `true` (the default), every
@@ -194,6 +200,11 @@ impl Default for EngineOptions {
 ///
 /// `Engine` is `Send + Sync` and may be shared across threads.
 pub struct Engine {
+    /// #617 writer claim on the replication root; MUST stay the
+    /// first field: field drop order drops it (retire + release)
+    /// before `backend` releases `<root>/.lock`. `None` for
+    /// in-memory engines and non-replicated disk engines.
+    pub(super) repl_claim: Option<crate::repl::state::WriterClaim>,
     pub(super) catalog: RwLock<BTreeMap<String, Arc<TableHandle>>>,
     /// Named views (`CREATE VIEW`): normalized name -> defining query
     /// SQL text. Expanded at plan time (`plan::plan_table_factor`);
@@ -347,6 +358,19 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Test-only (#617): retire and release this engine's
+    /// replication writer claim without dropping the engine —
+    /// for crash-simulation tests that leak the engine with
+    /// `mem::forget` and reopen the root in-process (a leaked
+    /// claim would otherwise refuse the reopen forever). The
+    /// stored claim's later drop is a no-op for a superseded id.
+    #[doc(hidden)]
+    pub fn abandon_replication(&self) {
+        if let Some(claim) = &self.repl_claim {
+            claim.release();
+        }
+    }
+
     /// An engine holding tables in memory only.
     pub fn in_memory() -> Self {
         Self::in_memory_with_options(EngineOptions::default())
@@ -358,6 +382,7 @@ impl Engine {
         mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let sequences = Arc::new(sequences::SequenceAllocator::new(None));
         Engine {
+            repl_claim: None,
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
             functions: RwLock::new(BTreeMap::new()),
@@ -414,6 +439,17 @@ impl Engine {
         crate::partition::set_decoded_cache_limit(options.decoded_cache_bytes);
         mem_budget::set_total_limit(options.total_memory_limit_bytes);
         let root_buf = root.as_ref().to_path_buf();
+        // #617: claim exclusive `.repl_state` write ownership
+        // FIRST — before `Database::open` recovery (which
+        // truncates), so a refused second replicated engine on
+        // this root never touches recovery or the WAL. A failed
+        // open drops this local claim, releasing the slot for a
+        // retry with the same `Arc`. Skipped for an empty root
+        // (in-memory state never writes the file).
+        let repl_claim = match &options.replication {
+            Some(state) if !state.root().as_os_str().is_empty() => Some(state.claim_writer()?),
+            _ => None,
+        };
         // #397 Step 1c: the manifest boot cut may run at Database
         // open only when WAL replay follows it in this same open
         // (replication configured — `init_replication` replays
@@ -473,6 +509,7 @@ impl Engine {
         }
         let sequences = Arc::new(sequences::SequenceAllocator::new(Some(root_buf.clone())));
         let engine = Engine {
+            repl_claim,
             catalog: RwLock::new(BTreeMap::new()),
             views: RwLock::new(BTreeMap::new()),
             functions: RwLock::new(BTreeMap::new()),
@@ -513,7 +550,7 @@ impl Engine {
             matview_auto_backoff: std::sync::Mutex::new(std::collections::HashMap::new()),
             row_locks: Arc::new(locks::LockManager::default()),
         };
-        engine.load_roles();
+        engine.load_roles()?;
         // Load durable sequence high-water before WAL replay: replay's
         // max-set observations can only advance it, never reuse a value.
         engine.sequences.load()?;
@@ -866,7 +903,7 @@ impl Engine {
         self.load_views();
         // Same for user-defined functions (`.functions/`).
         self.load_functions();
-        self.load_roles();
+        self.load_roles()?;
         // Same for secondary indexes (`.indexes/`).
         self.load_indexes();
         Ok(())

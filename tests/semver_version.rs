@@ -63,28 +63,39 @@ fn version_constant_shape() {
     let v = esuyo_tsdb::VERSION;
     let (core, pre, meta) =
         parse_version(v).unwrap_or_else(|| panic!("VERSION {v:?} must be X.Y.Z[-pre][+meta]"));
-    // Positive control: a known-good string parses with the same helper.
+    // Positive controls: a known-good string parses with the same helper.
     assert_eq!(
-        parse_version("0.1.37-dirty+abc1234"),
-        Some(([0, 1, 37], Some("dirty"), Some("abc1234")))
+        parse_version("1.2.3-dev.4+abc1234"),
+        Some(([1, 2, 3], Some("dev.4"), Some("abc1234")))
+    );
+    assert_eq!(
+        parse_version("1.2.3-dev.4.dirty+abc1234"),
+        Some(([1, 2, 3], Some("dev.4.dirty"), Some("abc1234")))
     );
     // Negative controls: malformed strings must NOT parse.
     for bad in ["v0.1.0", "0.1", "0.1.0.1", "0.1.x", "0.1.0+", "0.1.0-", ""] {
         assert_eq!(parse_version(bad), None, "{bad:?} must not parse");
     }
-    // Only `-dirty` ever appears as a pre-release marker, and build
-    // metadata is a bare short sha (past a tag) — never both absent
-    // markers smuggled in any other spelling.
+    // The only pre-release markers are `-dirty` (exactly on a tag)
+    // and `-dev.<ahead>[.dirty]` past a tag; build metadata is a bare
+    // short sha and appears only past a tag, alongside `-dev.…`.
     if let Some(p) = pre {
-        assert_eq!(p, "dirty", "unexpected pre-release marker in {v:?}");
+        assert!(
+            p == "dirty" || p.starts_with("dev."),
+            "unexpected pre-release marker in {v:?}"
+        );
     }
     if let Some(m) = meta {
         assert!(
             (4..=40).contains(&m.len()) && m.bytes().all(|b| b.is_ascii_hexdigit()),
             "build metadata must be a git short sha, got {m:?} in {v:?}"
         );
-        assert_ne!(core[2], 0, "past-tag metadata implies patch > 0: {v:?}");
+        assert!(
+            pre.is_some_and(|p| p.starts_with("dev.")),
+            "past-tag metadata implies a -dev pre-release: {v:?}"
+        );
     }
+    let _ = core;
 }
 
 #[test]

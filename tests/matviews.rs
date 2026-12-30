@@ -1695,12 +1695,14 @@ mod replication {
                 &engine,
                 "INSERT INTO __mvstage_src_424242_0 VALUES ('2026-12-11 10:00:00', 7)",
             );
-            drop(engine);
             // A crash leaves the persisted applied watermark behind the
             // WAL, so reopen replays every record including the orphan.
+            // Rewind while the engine still owns the writer claim
+            // (#617: after drop(engine) the state is retired).
             state
                 .force_set_applied_persisted(0)
                 .expect("rewind applied");
+            drop(engine);
             drop(state);
         }
         let (engine, _state) = repl_engine(dir.path(), Role::Leader, "replay-leader");

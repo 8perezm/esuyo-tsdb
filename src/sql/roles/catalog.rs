@@ -430,17 +430,50 @@ impl RoleCatalog {
         if self.schema_public_usage_revoked {
             out.push_str("SCHEMAUSAGEREVOKED\t1\n");
         }
+        // #616: trailing integrity line over every preceding byte, so
+        // a truncated/torn catalog file (even one cut at a line
+        // boundary, which would otherwise parse as a smaller
+        // catalog) is detected instead of silently losing the
+        // roles/grants past the cut.
+        let digest = crate::ops::sha256_hex(out.as_bytes());
+        out.push_str(&format!("CHECKSUM\t{digest}\n"));
         out
     }
 
-    /// Parse a serialized catalog. Returns `None` on any malformed line
-    /// (callers warn and start empty, mirroring `.views/` loading).
+    /// Parse a serialized catalog. Returns `None` on any malformed
+    /// line or checksum mismatch. A `CHECKSUM` trailer line (written
+    /// by [`Self::serialize`]) is verified when present; legacy
+    /// checksum-less texts (WAL fixtures) still parse here — the
+    /// on-disk loaders use [`Self::parse_file`], which requires it.
+    /// Callers must NOT fall back to an empty catalog on `None`
+    /// (issue #616): the WAL apply path already errors, and
+    /// `load_roles` refuses or recovers from a valid `.roles` slot.
     pub fn parse(text: &str) -> Option<RoleCatalog> {
+        let body: &str = match text.rfind("\nCHECKSUM\t") {
+            Some(pos) => {
+                let trailer = text[pos + 1..].trim_end_matches('\n');
+                if trailer.contains('\n') {
+                    return None;
+                }
+                let expected = trailer.strip_prefix("CHECKSUM\t")?;
+                let body = &text[..pos + 1];
+                if crate::ops::sha256_hex(body.as_bytes()) != expected {
+                    return None;
+                }
+                body
+            }
+            None => {
+                if text.starts_with("CHECKSUM\t") {
+                    return None;
+                }
+                text
+            }
+        };
         let mut cat = RoleCatalog {
             next_oid: 11,
             ..Default::default()
         };
-        let mut lines = text.lines();
+        let mut lines = body.lines();
         if lines.next()? != "ESUYO-ROLES-V1" {
             return None;
         }
@@ -641,6 +674,104 @@ impl RoleCatalog {
         }
         cat.synthesize_legacy_grantors();
         Some(cat)
+    }
+
+    /// Serialize the ON-DISK `.roles` file (issues #616/#649): ONE
+    /// file carrying TWO identical slots of this catalog, each
+    /// length- + SHA-256-framed, plus an `END` trailer SHA over the
+    /// whole file. The file is published by a single temp-write +
+    /// fsync + rename + dir-sync, so at every observable instant
+    /// both slots belong to the same generation: a power cut can
+    /// leave the previous generation or this one, never a mixture
+    /// (the round-1 two-file design could leave `.roles.bak` one
+    /// version behind `.roles` and resurrect a revoked grant).
+    pub fn serialize_file(&self) -> String {
+        let payload = self.serialize();
+        let digest = crate::ops::sha256_hex(payload.as_bytes());
+        let mut out = String::from("ESUYO-ROLES-FILE-V1\n");
+        for _ in 0..2 {
+            out.push_str(&format!("SLOT\t{}\t{digest}\n", payload.len()));
+            out.push_str(&payload);
+        }
+        let whole = crate::ops::sha256_hex(out.as_bytes());
+        out.push_str(&format!("END\t{whole}\n"));
+        out
+    }
+
+    /// The slot payloads of an on-disk file whose length + SHA-256
+    /// frame verifies, in file order. Stops at the first malformed
+    /// or truncated slot header/payload.
+    #[allow(clippy::while_let_loop)] // rest is reassigned from hdr each round
+    fn file_slots(text: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = match text.strip_prefix("ESUYO-ROLES-FILE-V1\n") {
+            Some(r) => r,
+            None => return out,
+        };
+        loop {
+            let Some(hdr) = rest.strip_prefix("SLOT\t") else {
+                break;
+            };
+            let Some(nl) = hdr.find('\n') else { break };
+            let mut fields = hdr[..nl].split('\t');
+            let len: usize = match fields.next().and_then(|s| s.parse().ok()) {
+                Some(n) => n,
+                None => break,
+            };
+            let sha = match fields.next() {
+                Some(s) => s,
+                None => break,
+            };
+            let start = nl + 1;
+            let Some(payload) = hdr.get(start..start + len) else {
+                break;
+            };
+            if crate::ops::sha256_hex(payload.as_bytes()) == sha {
+                out.push(payload);
+            }
+            rest = &hdr[start + len..];
+        }
+        out
+    }
+
+    /// Parse an ON-DISK catalog file. Accepts the two-slot file
+    /// from [`Self::serialize_file`]: returns the highest-version
+    /// catalog among slots whose frame AND payload `CHECKSUM`
+    /// verify (slot payloads of one published file are identical,
+    /// so this is exact-generation recovery, never a stale copy).
+    /// A truncated/torn/edited/pre-checksum file with no valid
+    /// slot returns `None` (issue #616: refuse, never start empty).
+    pub(crate) fn parse_file(text: &str) -> Option<RoleCatalog> {
+        Self::file_slots(text)
+            .iter()
+            .filter(|p| p.contains("\nCHECKSUM\t"))
+            .filter_map(|p| Self::parse(p))
+            .max_by_key(|c| c.version)
+    }
+
+    /// Whether `text` is a completely intact on-disk file: valid
+    /// `END` trailer over all preceding bytes and two valid slots.
+    /// `load_roles` rewrites the file when this is false but a slot
+    /// still recovered (damaged duplicate / missing trailer).
+    pub(crate) fn file_is_whole(text: &str) -> bool {
+        let Some(pos) = text.rfind("\nEND\t") else {
+            return false;
+        };
+        let trailer = text[pos + 1..].trim_end_matches('\n');
+        if trailer.contains('\n') {
+            return false;
+        }
+        let Some(expected) = trailer.strip_prefix("END\t") else {
+            return false;
+        };
+        if crate::ops::sha256_hex(&text.as_bytes()[..pos + 1]) != expected {
+            return false;
+        }
+        let slots = Self::file_slots(text);
+        slots.len() == 2
+            && slots
+                .iter()
+                .all(|p| p.contains("\nCHECKSUM\t") && Self::parse(p).is_some())
     }
 
     /// Backfill grantor records for merged grants that predate them

@@ -405,6 +405,7 @@ fn install_then_restart_mid_catchup_replays_from_snapshot_base() {
     // Apply only the first tail record, persist, and restart.
     replay_range(&follower, &fx.lstate, fx.snap_seq + 1, fx.snap_seq + 1);
     fstate.persist_state().expect("persist mid-catchup");
+    follower.abandon_replication();
     drop(follower);
     drop(fstate);
 
