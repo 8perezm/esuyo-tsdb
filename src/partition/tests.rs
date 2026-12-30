@@ -153,6 +153,129 @@ fn text_var_dense_cache_degrades_on_inplace_growth() {
     expect_dense_none(&snap, "snapshot clone sharing the cell");
 }
 
+/// #285: a same-length in-place rewrite of `txt~var` under a primed
+/// cached pair must refuse loudly on the next read — not silently
+/// decode the patched dictionary reference. N=3 cases: clean read,
+/// valid in-place retarget to another exact literal (served), and
+/// corrupt in-place retarget to an interior `0x01` byte of a literal
+/// (refused `CorruptColumnFile`). The valid-retarget case is the
+/// control proving the stamp change alone does not false-refuse.
+#[test]
+fn text_var_cached_pair_revalidates_after_same_length_inplace_edit_285() {
+    use std::io::{Seek, SeekFrom, Write as _};
+
+    // Rows: lit "a\x01b" (interior 0x01 at blob offset 2), ref(0, 3),
+    // lit "bb" (at blob offset 13).
+    fn build() -> (tempfile::TempDir, Partition) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        fs::create_dir_all(&root).expect("mkdir");
+        let schema = vec![
+            ColumnDef {
+                name: "ts".to_string(),
+                ty: ColumnType::Timestamp,
+                id: 0,
+                default: None,
+                typmod: -1,
+            },
+            ColumnDef {
+                name: "txt".to_string(),
+                ty: ColumnType::Symbol,
+                id: 0,
+                default: None,
+                typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+            },
+        ];
+        assert!(schema[1].is_text_var_column());
+        let mut blob: Vec<u8> = Vec::new();
+        crate::types::text_var_encode(Some("a\u{1}b"), &mut blob);
+        crate::types::text_var_encode_ref(0, 3, &mut blob);
+        crate::types::text_var_encode(Some("bb"), &mut blob);
+        assert_eq!(blob.len(), 16);
+        fs::write(root.join("txt~var"), &blob).expect("write blob");
+        let offsets: Vec<u64> = vec![0, 4, 13, 16];
+        let off_bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        fs::write(root.join("txt"), &off_bytes).expect("write offsets");
+        let part = Partition::new(
+            root,
+            Date::new(2026, 12, 11).expect("date"),
+            "t".to_string(),
+            schema,
+        );
+        (dir, part)
+    }
+
+    fn decode_row1(part: &Partition) -> Result<Option<String>> {
+        match part.column("txt")? {
+            ColumnSlice::TextVar { offsets, blob, .. } => {
+                let span = &blob[offsets[1] as usize..offsets[2] as usize];
+                crate::types::text_var_decode_at(span, blob)
+            }
+            other => panic!("expected TextVar slice, got {other:?}"),
+        }
+    }
+
+    fn patch_ref(part_root: &Path, target: u32, len: u32) {
+        // Same-length in-place rewrite of the row-1 reference record
+        // (blob offset 4: tag + target + len), seek-write like any
+        // external writer; sleep first so mtime separates even on
+        // coarse-timestamp filesystems.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let path = part_root.join("txt~var");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open blob for patch");
+        f.seek(SeekFrom::Start(4 + 1)).expect("seek ref");
+        f.write_all(&target.to_le_bytes()).expect("write target");
+        f.write_all(&len.to_le_bytes()).expect("write len");
+        f.sync_all().expect("sync patch");
+    }
+
+    // Case 0 (clean control): primed read decodes the reference.
+    let (_dir, part) = build();
+    assert_eq!(
+        decode_row1(&part).expect("clean decode"),
+        Some("a\u{1}b".to_string()),
+        "case 0 clean control"
+    );
+
+    // Case 1 (valid edit): retarget the reference at the other exact
+    // literal ("bb" at 13, len 2). The stamp moved, revalidation
+    // passes, and the new exact value is served.
+    let (_dir, part) = build();
+    assert_eq!(
+        decode_row1(&part).expect("prime read"),
+        Some("a\u{1}b".to_string())
+    );
+    patch_ref(&part.path, 13, 2);
+    assert_eq!(
+        decode_row1(&part).expect("valid retarget must serve"),
+        Some("bb".to_string()),
+        "case 1 valid in-place retarget"
+    );
+
+    // Case 2 (corrupt edit, #285): retarget at the interior 0x01 byte
+    // of the first literal (blob offset 2, len 1) — the live probe's
+    // silent-'b' patch. The next read must refuse, not decode 'b'.
+    let (_dir, part) = build();
+    assert_eq!(
+        decode_row1(&part).expect("prime read"),
+        Some("a\u{1}b".to_string())
+    );
+    patch_ref(&part.path, 2, 1);
+    match decode_row1(&part) {
+        Err(Error::CorruptColumnFile(msg)) => {
+            assert!(
+                msg.contains("changed in place") || msg.contains("exact literal"),
+                "case 2 refusal must name the in-place change: {msg}"
+            );
+        }
+        other => panic!("case 2: expected CorruptColumnFile after in-place patch, got {other:?}"),
+    }
+    eprintln!("text_var_cached_pair_revalidates_after_same_length_inplace_edit_285: N=3 cases");
+}
+
 /// #458/#464/#470 registry protocol: the atomic check-and-mark,
 /// the mapper-side conflict for a pin reaching past an in-flight
 /// cut, and pin release when the last `Arc<PinnedMmap>` clone

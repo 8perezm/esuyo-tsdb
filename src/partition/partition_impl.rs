@@ -1,12 +1,70 @@
 use super::*;
 
+/// File stamp captured at pair validation for the cached-pair
+/// currency check (#285): `(dev, ino, len, mtime)` per file. Length
+/// alone misses a same-length in-place rewrite of the mapped files
+/// (an external writer, a redo/append rewrite, or any other
+/// `write()`-based edit bumps mtime on the same inode); the stamp
+/// separates those from an untouched pair at zero hot-path cost
+/// (the two stats already happen per cached-pair hit). A rewrite
+/// that preserves mtime (media bit-rot, a timestamp-resetting
+/// writer) is still only caught at cold open / `verify-data` /
+/// checksummed generations, exactly as before — see
+/// [`Partition::var_pair_stamp_state`]. Zero on non-Unix except
+/// `len` (v1 is Linux-only; the length gate still applies there).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct VarPairFileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+}
+
+fn var_pair_file_stamp(meta: &fs::Metadata) -> VarPairFileStamp {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        VarPairFileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec() as u32,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        VarPairFileStamp {
+            len: meta.len(),
+            ..VarPairFileStamp::default()
+        }
+    }
+}
+
+/// Currency verdict for a cached mmap pair (see
+/// [`Partition::var_pair_stamp_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VarPairStampState {
+    /// Stamps unchanged since validation: serve the pair (and its
+    /// dense cache) as-is.
+    Current,
+    /// Same inodes, stamps moved: mapped bytes were rewritten in
+    /// place — revalidate the cached content before serving (#285).
+    ChangedInPlace,
+    /// Generation/inode changed (or a file vanished): keep the old
+    /// self-consistent snapshot, dense cache degraded (round 3).
+    ChangedOther,
+}
+
 /// Cached mmap pair for one variable numeric column: `(offsets, blob)`.
 /// The blob is `None` for an empty (all-NULL / zero-row) blob, which
 /// cannot be memory-mapped. `dense` is the round-3 dense-id cache
 /// (text columns only, `None` past the distinct cap): built during
 /// the validation walk in `var_pair_for_index` and keyed by this
-/// handle's generation (`storage_dir`) plus the file lengths
-/// captured at validation (`offsets_len`/`blob_len` below).
+/// handle's generation (`storage_dir`) plus the file stamps
+/// captured at validation (`offsets_stamp`/`blob_stamp` below;
+/// lengths ride along inside the stamps).
 #[derive(Debug, Clone)]
 pub(super) struct VarPairMmap {
     pub(super) offsets: Arc<PinnedMmap>,
@@ -14,8 +72,8 @@ pub(super) struct VarPairMmap {
     dense: Option<Arc<crate::types::TextVarDenseOwned>>,
     /// Generation directory the pair was validated against.
     storage_dir: PathBuf,
-    offsets_len: u64,
-    blob_len: u64,
+    offsets_stamp: VarPairFileStamp,
+    blob_stamp: VarPairFileStamp,
 }
 
 /// Per-schema-index decoded column cells for encoded columns
@@ -1870,18 +1928,40 @@ impl Partition {
                 self.record_opened(&column.name);
             }
             return Ok(Some(match cached {
-                Some(pair) if self.var_pair_key_current(idx, pair) => pair.clone(),
-                // Round 3 (#226): the files under this handle grew or
-                // were replaced since validation (append growth in
-                // place, external rewrite). The mmap snapshot itself
-                // is the pre-existing per-handle semantics, but the
-                // dense cache must never serve stale ids: degrade to
-                // the span kernels for this call. Engine paths never
-                // hit this: appends/seals/tier moves refresh the
-                // catalog template (fresh cells) first.
-                Some(pair) => VarPairMmap {
-                    dense: None,
-                    ..pair.clone()
+                Some(pair) => match self.var_pair_stamp_state(idx, pair) {
+                    VarPairStampState::Current => pair.clone(),
+                    // #285: same inodes, different stamps — the mapped
+                    // files were rewritten in place since validation
+                    // (same-length edits included; the shared mmap
+                    // already shows the new bytes). Re-run the pair
+                    // validation walk over the cached mmap before
+                    // serving anything: a reference record patched to
+                    // a non-exact-literal target (or any other torn
+                    // record) refuses loudly instead of silently
+                    // decoding to a wrong string. A rewrite whose
+                    // bytes still validate (a legitimate append
+                    // prefix, an exact-literal retarget) serves
+                    // normally, with the dense cache degraded below.
+                    VarPairStampState::ChangedInPlace => {
+                        self.validate_cached_var_pair(idx, pair)?;
+                        VarPairMmap {
+                            dense: None,
+                            ..pair.clone()
+                        }
+                    }
+                    // Round 3 (#226): the files under this handle grew
+                    // or were replaced (new inodes) since validation
+                    // (append growth, external rewrite). The mmap
+                    // snapshot itself is the pre-existing per-handle
+                    // semantics, but the dense cache must never serve
+                    // stale ids: degrade to the span kernels for this
+                    // call. Engine paths never hit this:
+                    // appends/seals/tier moves refresh the catalog
+                    // template (fresh cells) first.
+                    VarPairStampState::ChangedOther => VarPairMmap {
+                        dense: None,
+                        ..pair.clone()
+                    },
                 },
                 None => return Ok(None),
             }));
@@ -1928,6 +2008,13 @@ impl Partition {
                         // only an early width/zero check; the slice
                         // cast revalidates the actual mapping.)
                         let file = File::open(&offsets_path)?;
+                        // #285: stamp from the OPENED descriptor (the
+                        // mapped inode), never path metadata — a
+                        // same-length in-place rewrite after this
+                        // point moves mtime on this inode and the
+                        // cached-pair check below separates it.
+                        let offsets_stamp =
+                            var_pair_file_stamp(&file.metadata().map_err(Error::Io)?);
                         let raw_mmap =
                             unsafe { Mmap::map(&file) }.map_err(|e| Error::Mmap(e.to_string()))?;
                         let mmap = match pin_mapping(
@@ -1963,6 +2050,7 @@ impl Partition {
                             }
                             prev = off;
                         }
+                        let mut blob_stamp = VarPairFileStamp::default();
                         let blob_mmap = if blen == 0 {
                             None
                         } else {
@@ -1976,6 +2064,7 @@ impl Partition {
                             let raw_bmap = unsafe { Mmap::map(&blob_file) }
                                 .map_err(|e| Error::Mmap(e.to_string()))?;
                             let bmeta_now = blob_file.metadata().map_err(Error::Io)?;
+                            blob_stamp = var_pair_file_stamp(&bmeta_now);
                             match pin_mapping(raw_bmap, mapping_key(&bmeta_now)) {
                                 Some(pinned) => Some(Arc::new(pinned)),
                                 None => continue 'attempt,
@@ -2043,9 +2132,9 @@ impl Partition {
                         }
                         // Round 3 (#226): build the dense-id cache now
                         // that every span validated, keyed by this
-                        // generation (`storage_dir`) and the file lengths
-                        // captured above (`olen`/`blen`). `None` past the
-                        // distinct cap (span kernels serve the column).
+                        // generation (`storage_dir`) and the file stamps
+                        // captured above. `None` past the distinct cap
+                        // (span kernels serve the column).
                         let dense = if column.is_text_var_column() {
                             let blob_bytes: &[u8] = blob_mmap.as_ref().map_or(&[], |b| &b[..]);
                             crate::types::text_var_build_dense(offsets, blob_bytes).map(Arc::new)
@@ -2057,8 +2146,8 @@ impl Partition {
                             blob: blob_mmap,
                             dense,
                             storage_dir: self.storage_dir.clone(),
-                            offsets_len: olen,
-                            blob_len: blen,
+                            offsets_stamp,
+                            blob_stamp,
                         })
                     }
                 }
@@ -2087,25 +2176,107 @@ impl Partition {
         Ok(cell.get_or_init(|| initialized).clone())
     }
 
-    /// Whether the cached pair for `idx` still matches this handle's
-    /// generation directory and the offsets/blob file lengths
-    /// captured at validation time (round 3, #226). Two metadata
-    /// probes; used only to gate the dense cache (see the hit path
-    /// in `var_pair_for_index`).
-    fn var_pair_key_current(&self, idx: usize, pair: &VarPairMmap) -> bool {
+    /// Currency of the cached pair for `idx` against this handle's
+    /// generation directory and the file stamps captured at
+    /// validation time (round 3, #226, extended by #285). Two
+    /// metadata probes — the same stats the old length-only key
+    /// already paid per cached-pair hit, so the steady-state read
+    /// path gains no syscall and no walk.
+    fn var_pair_stamp_state(&self, idx: usize, pair: &VarPairMmap) -> VarPairStampState {
         if pair.storage_dir != self.storage_dir {
-            return false;
+            return VarPairStampState::ChangedOther;
         }
         let Some(column) = self.schema.get(idx) else {
-            return false;
+            return VarPairStampState::ChangedOther;
         };
         let offsets_path = self
             .storage_dir
             .join(crate::types::column_file_name(&column.name));
         let blob_path = crate::types::var_blob_path(&offsets_path);
-        let olen = fs::metadata(&offsets_path).map_or(u64::MAX, |m| m.len());
-        let blen = fs::metadata(&blob_path).map_or(0, |m| m.len());
-        olen == pair.offsets_len && blen == pair.blob_len
+        let offsets_now = fs::metadata(&offsets_path)
+            .map(|m| var_pair_file_stamp(&m))
+            .unwrap_or(VarPairFileStamp {
+                len: u64::MAX,
+                ..VarPairFileStamp::default()
+            });
+        let blob_now = fs::metadata(&blob_path)
+            .map(|m| var_pair_file_stamp(&m))
+            .unwrap_or_default();
+        if offsets_now == pair.offsets_stamp && blob_now == pair.blob_stamp {
+            return VarPairStampState::Current;
+        }
+        // Same inodes, different stamps: the mapped files were
+        // rewritten in place (same-length edits included) and the
+        // shared mmap shows the new bytes — the caller revalidates
+        // the cached content before serving it (#285). A replaced
+        // inode (rename publish, append growth past a fresh file)
+        // keeps the old self-consistent snapshot semantics.
+        let same_offsets_inode =
+            offsets_now.dev == pair.offsets_stamp.dev && offsets_now.ino == pair.offsets_stamp.ino;
+        let same_blob_inode =
+            blob_now.dev == pair.blob_stamp.dev && blob_now.ino == pair.blob_stamp.ino;
+        if same_offsets_inode && same_blob_inode {
+            VarPairStampState::ChangedInPlace
+        } else {
+            VarPairStampState::ChangedOther
+        }
+    }
+
+    /// #285: re-run the pair validation walk over a cached pair
+    /// whose files were rewritten in place since validation. The
+    /// checks mirror the first-validation walk in
+    /// `var_pair_for_index` (exact-literal pair gate for text-var
+    /// columns, then the per-record canonical check); any bad row
+    /// refuses with `CorruptColumnFile` instead of serving a
+    /// silently wrong decoded value. Runs only on the
+    /// stamp-changed path — never on a clean cached hit.
+    fn validate_cached_var_pair(&self, idx: usize, pair: &VarPairMmap) -> Result<()> {
+        let column = self
+            .schema
+            .get(idx)
+            .ok_or_else(|| Error::UnknownColumn(format!("#{idx}")))?;
+        let offsets: &[u64] = unsafe { Self::cast_slice(&pair.offsets, &column.name)? };
+        let blob: &[u8] = pair.blob.as_ref().map_or(&[], |b| &b[..]);
+        if column.is_text_var_column() {
+            if let Some(row) = crate::types::text_var_pair_first_bad_row(offsets, blob) {
+                let lo = offsets.get(row).copied().unwrap_or(0);
+                let hi = offsets.get(row + 1).copied().unwrap_or(lo);
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: var record for row {row} at {lo}..{hi} is torn or \
+                     malformed (text-var reference does not point at an \
+                     exact literal record); the mapped column file changed \
+                     in place since validation",
+                    column.name
+                )));
+            }
+        }
+        for (i, w) in offsets.windows(2).enumerate() {
+            let (lo, hi) = (w[0], w[1]);
+            if lo == hi {
+                continue; // NULL
+            }
+            let span = blob.get(lo as usize..hi as usize).ok_or_else(|| {
+                Error::CorruptColumnFile(format!(
+                    "{}: numeric-var span {lo}..{hi} for row {i} exceeds blob; \
+                     the mapped column file changed in place since validation",
+                    column.name
+                ))
+            })?;
+            let record_ok = if column.is_text_var_column() {
+                crate::types::text_var_record_ok_at(span, blob)
+            } else {
+                crate::decimal::Decimal::var_blob_record_len(span) == Some(span.len())
+            };
+            if !record_ok {
+                return Err(Error::CorruptColumnFile(format!(
+                    "{}: var record for row {i} at {lo}..{hi} is torn or \
+                     malformed; the mapped column file changed in place \
+                     since validation",
+                    column.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The `(offsets, blob)` slices backing a variable numeric column,
