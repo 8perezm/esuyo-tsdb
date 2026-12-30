@@ -778,8 +778,10 @@ pub(crate) fn verify_boot_cut_prefix(
 /// (#543) exempted: `pending_blob_names` holds encoded `~var` blob
 /// file names whose live bytes are the NEW blob of a committed
 /// segment publish that crashed between the blob rename and the
-/// offsets rename (durable `.varmerge-*` marker, live blob length
-/// == the marker's new length; see `partition::recover`). Their
+/// offsets rename (fully validated durable `.varmerge-*` marker:
+/// txid segment present, pre-publish offsets layout, length
+/// arithmetic, new-blob CRC and segment window all verified; see
+/// `partition::recover`). Their
 /// certified-prefix divergence is the legal pending state the
 /// segment redo finishes and verifies against the segment bytes,
 /// so the prefix CRC and the offsets-implied length check skip

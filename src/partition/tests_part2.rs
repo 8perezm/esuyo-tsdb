@@ -3985,7 +3985,7 @@ fn copy543_transform_crash_states_redo_exact() {
         old_off: &[u64],
         want_off: &[u64],
         old_blob_len: usize,
-        want_blob_len: usize,
+        want_blob: &[u8],
     ) {
         let base = old_off[start as usize];
         let end = (start + rows) as usize;
@@ -3994,7 +3994,9 @@ fn copy543_transform_crash_states_redo_exact() {
         std::fs::write(
             root.join(format!(".varmerge-{txid}--txt.redo")),
             format!(
-                "{start} {rows} {base} {seg_eff} {old_span} {old_blob_len} {want_blob_len}\n"
+                "{start} {rows} {base} {seg_eff} {old_span} {old_blob_len} {} {}\n",
+                want_blob.len(),
+                crc32c_fast(want_blob) as u64
             ),
         )
         .expect("marker");
@@ -4071,7 +4073,7 @@ fn copy543_transform_crash_states_redo_exact() {
         // Paint B4: old offsets + old ts, NEW blob, marker.
         std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
         std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
-        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), &want.2);
         boot_then_redo(&root, &schema, 2, 1, 2).expect("B4 kept-tail grow redo");
         assert_exact(&root, &schema, &want, 4, "B4 kept-tail grow");
         cases += 1;
@@ -4107,7 +4109,7 @@ fn copy543_transform_crash_states_redo_exact() {
         );
         std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
         std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
-        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), &want.2);
         boot_then_redo(&root, &schema, 2, 1, 2).expect("B4 kept-tail shrink redo");
         assert_exact(&root, &schema, &want, 4, "B4 kept-tail shrink");
         cases += 1;
@@ -4137,7 +4139,7 @@ fn copy543_transform_crash_states_redo_exact() {
         );
         std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
         std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
-        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        paint_marker(&root, 2, 1, 2, &old_off, &want_off, old_blob.len(), &want.2);
         boot_then_redo(&root, &schema, 2, 1, 2).expect("B4 kept-tail delta0 redo");
         assert_exact(&root, &schema, &want, 4, "B4 kept-tail delta0");
         cases += 1;
@@ -4168,7 +4170,7 @@ fn copy543_transform_crash_states_redo_exact() {
         // NEW blob (head prefix + transformed segment), marker.
         std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
         let _ = old_ts;
-        paint_marker(&root, 2, 2, 2, &old_off, &want_off, old_blob.len(), want.2.len());
+        paint_marker(&root, 2, 2, 2, &old_off, &want_off, old_blob.len(), &want.2);
         boot_then_redo(&root, &schema, 2, 2, 2).expect("B4 append sidecar redo");
         assert_exact(&root, &schema, &want, 4, "B4 append sidecar");
         cases += 1;
@@ -4310,10 +4312,12 @@ fn copy543_transform_crash_states_redo_exact() {
 
 /// #543 negative controls: the pending-publish guard must never
 /// bless real damage. A flipped byte inside the pending window
-/// refuses at the redo window check; a flipped byte in a fixed
-/// column still refuses at boot recovery even with a pending
-/// marker present; a torn blob (length matching neither the old
-/// nor the new layout) is never preserved silently.
+/// refuses at boot recovery (round 2: the marker CRC disarms the
+/// guard; round 1 refused at the redo window check instead); a
+/// flipped byte in a fixed column still refuses at boot recovery
+/// even with a pending marker present; a torn blob (length
+/// matching neither the old nor the new layout) is never
+/// preserved silently.
 #[test]
 fn copy543_transform_damage_still_refused() {
     let schema = vec![
@@ -4379,11 +4383,12 @@ fn copy543_transform_damage_still_refused() {
         std::fs::write(
             root.join(".varmerge-2--txt.redo"),
             format!(
-                "1 2 {base} {} {} {} {}\n",
+                "1 2 {base} {} {} {} {} {}\n",
                 want_off[3] - base,
                 old_off[3] - base,
                 old_blob.len(),
-                want_blob.len()
+                want_blob.len(),
+                crc32c_fast(&want_blob) as u64
             ),
         )
         .expect("marker");
@@ -4392,9 +4397,12 @@ fn copy543_transform_damage_still_refused() {
 
     let mut cases = 0usize;
 
-    // Flipped byte inside the pending window: recovery may pass
-    // (length matches the marker), but the redo window check
-    // against the segment must refuse — never publish wrong bytes.
+    // Flipped byte inside the pending window: round-1 expectation
+    // was refusal at the redo window check after recovery passed;
+    // round 2 strengthens this — the marker's new-blob CRC no
+    // longer matches, the guard never arms, and boot recovery
+    // itself refuses on the checkpoint mismatch. Stronger
+    // refusal (earlier, louder), same never-publish guarantee.
     {
         let (_dir, root, _want_blob) = paint_b4_tail(&schema);
         let storage = resolve_storage_dir(&root);
@@ -4403,12 +4411,10 @@ fn copy543_transform_damage_still_refused() {
         let offs = read_u64s(&storage.join("txt"));
         blob[offs[1] as usize] ^= 0xFF;
         std::fs::write(&blob_path, &blob).expect("flip window byte");
-        recover_partition_dir(&root, &schema).expect("recovery passes guarded publish");
-        let mut noop = || Ok(());
-        let err = merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop)
-            .expect_err("flipped window byte must refuse redo");
+        let err = recover_partition_dir(&root, &schema)
+            .expect_err("flipped window byte must refuse recovery (CRC disarms)");
         assert!(
-            err.to_string().contains("Corrupt") || format!("{err:?}").contains("Corrupt"),
+            format!("{err:?}").contains("Corrupt"),
             "refusal names corruption: {err:?}"
         );
         cases += 1;
@@ -4464,6 +4470,315 @@ fn copy543_transform_damage_still_refused() {
 
     eprintln!("copy543_transform_damage_still_refused: N={cases} cases refused/guarded");
     assert_eq!(cases, 3);
+}
+
+/// #543 round 2 (review NO-GO): a stale or forged `.varmerge-*.redo`
+/// marker must never exempt certified bytes from verification.
+/// Only a genuinely pending publish — live txid segment, offsets
+/// exactly in the pre-publish layout, blob bound by the marker's
+/// CRC and by the segment window — may arm the recovery guard,
+/// and spent markers are removed by recovery. Every damaged
+/// variant below must refuse at boot recovery.
+#[test]
+fn copy543_stale_or_forged_marker_never_exempts_damage() {
+    let schema = vec![
+        ColumnDef {
+            name: "ts".to_string(),
+            ty: ColumnType::Timestamp,
+            id: 0,
+            default: None,
+            typmod: -1,
+        },
+        ColumnDef {
+            name: "txt".to_string(),
+            ty: ColumnType::Symbol,
+            id: 0,
+            default: None,
+            typmod: crate::types::SYMBOL_TEXT_TYPMOD,
+        },
+    ];
+    fn write_text_seg(root: &Path, txid: u64, ts: &[i64], vals: &[&str]) {
+        let tsb: Vec<u8> = ts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--ts")), tsb).expect("seg ts");
+        let mut blob: Vec<u8> = Vec::new();
+        let mut offsets: Vec<u64> = vec![0];
+        for v in vals {
+            crate::types::text_var_encode(Some(v), &mut blob);
+            offsets.push(blob.len() as u64);
+        }
+        let offb: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(root.join(format!(".seg-{txid}--txt")), offb).expect("seg offsets");
+        std::fs::write(root.join(format!(".seg-{txid}--txt~var")), blob).expect("seg blob");
+    }
+    fn read_u64s(path: &Path) -> Vec<u64> {
+        let raw = std::fs::read(path).expect("read u64s");
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect()
+    }
+    /// Seed 4 rows (tx1), apply tx2 overwrite [1,3); return
+    /// (dir, root, want_blob, old_off, want_off, old_blob_len,
+    /// old_ts, old_blob). Live state is the completed want state.
+    #[allow(clippy::type_complexity)]
+    fn seed_want(
+        schema: &[ColumnDef],
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        Vec<u8>,
+        Vec<u64>,
+        Vec<u64>,
+        usize,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("t");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut noop = || Ok(());
+        write_text_seg(&root, 1, &[10, 20, 30, 40], &["head", "aa", "bb", "tail"]);
+        merge_segment_into_live(&root, schema, 1, 0, 4, true, &mut noop).expect("seed");
+        let storage = resolve_storage_dir(&root);
+        let old_off = read_u64s(&storage.join("txt"));
+        let old_blob = std::fs::read(storage.join("txt~var")).expect("old blob");
+        let old_blob_len = old_blob.len();
+        let old_ts = std::fs::read(storage.join("ts")).expect("old ts");
+        write_text_seg(&root, 2, &[21, 31], &["longer-value", "z"]);
+        merge_segment_into_live(&root, schema, 2, 1, 2, true, &mut noop).expect("want merge");
+        let want_blob = std::fs::read(storage.join("txt~var")).expect("want blob");
+        let want_off = read_u64s(&storage.join("txt"));
+        (
+            dir,
+            root,
+            want_blob,
+            old_off,
+            want_off,
+            old_blob_len,
+            old_ts,
+            old_blob,
+        )
+    }
+    /// Rewind live files to the pre-tx2 state, certify THAT state
+    /// (the checkpoint a B4 crash leaves behind), then restore the
+    /// new blob: the genuine B4 crash instant.
+    fn rewind_and_certify_old(
+        root: &Path,
+        schema: &[ColumnDef],
+        old_ts: &[u8],
+        old_off: &[u64],
+        old_blob: &[u8],
+        want_blob: &[u8],
+    ) {
+        let storage = resolve_storage_dir(root);
+        std::fs::write(storage.join("ts"), old_ts).expect("rewind ts");
+        let old_off_b: Vec<u8> = old_off.iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("txt~var"), old_blob).expect("rewind blob");
+        certify(root, schema);
+        std::fs::write(storage.join("txt~var"), want_blob).expect("new blob live");
+    }
+    fn certify(root: &Path, schema: &[ColumnDef]) {
+        write_partition_checksums_trusted(&resolve_storage_dir(root), schema).expect("certify");
+    }
+    fn flip_blob(root: &Path, at: usize) -> Vec<u8> {
+        let storage = resolve_storage_dir(root);
+        let mut blob = std::fs::read(storage.join("txt~var")).expect("blob");
+        blob[at] ^= 0xFF;
+        std::fs::write(storage.join("txt~var"), &blob).expect("flip");
+        blob
+    }
+
+    let mut cases = 0usize;
+
+    // C1 (reviewer A4): stale 7-field marker for the finished tx1,
+    // field7 == live blob length, certified blob bit-flipped.
+    // Recovery must refuse and remove the dead marker.
+    {
+        let (_dir, root, _want_blob, _old_off, want_off, _old_len, _old_ts, _old_blob) =
+            seed_want(&schema);
+        certify(&root, &schema);
+        let storage = resolve_storage_dir(&root);
+        let blob_len = std::fs::metadata(storage.join("txt~var")).expect("blob len").len();
+        let marker = root.join(".varmerge-1--txt.redo");
+        std::fs::write(
+            &marker,
+            format!("0 4 0 {} {} {} {}\n", want_off[4], want_off[4], 0, blob_len),
+        )
+        .expect("stale marker");
+        flip_blob(&root, want_off[1] as usize);
+        let err = recover_partition_dir(&root, &schema)
+            .expect_err("C1 stale marker must not exempt bit rot");
+        assert!(format!("{err:?}").contains("Corrupt"), "C1 err={err:?}");
+        assert!(!marker.exists(), "C1 dead marker removed by recovery");
+        cases += 1;
+    }
+
+    // C2: stale marker forged with a CRC over the flipped blob
+    // (8 fields), still txid1 with no segment and inconsistent
+    // offsets fields. Must refuse; dead marker removed.
+    {
+        let (_dir, root, _want_blob, _old_off, want_off, _old_len, _old_ts, _old_blob) =
+            seed_want(&schema);
+        certify(&root, &schema);
+        let flipped = flip_blob(&root, want_off[1] as usize);
+        let blob_len = flipped.len() as u64;
+        let marker = root.join(".varmerge-1--txt.redo");
+        std::fs::write(
+            &marker,
+            format!(
+                "0 4 0 {} {} {} {} {}\n",
+                want_off[4],
+                want_off[4],
+                0,
+                blob_len,
+                crc32c_fast(&flipped) as u64
+            ),
+        )
+        .expect("forged marker");
+        let err = recover_partition_dir(&root, &schema)
+            .expect_err("C2 forged-CRC stale marker must not exempt bit rot");
+        assert!(format!("{err:?}").contains("Corrupt"), "C2 err={err:?}");
+        assert!(!marker.exists(), "C2 dead marker removed by recovery");
+        cases += 1;
+    }
+
+    // C3: genuine-shaped B4 state (tx2 segment live, old offsets,
+    // new blob) with an old-format 7-field marker, head byte
+    // (untouched prefix) flipped. The untouched bytes are not
+    // covered by any length-only guard: recovery must refuse.
+    {
+        let (_dir, root, want_blob, old_off, want_off, old_blob_len, old_ts, old_blob) =
+            seed_want(&schema);
+        rewind_and_certify_old(&root, &schema, &old_ts, &old_off, &old_blob, &want_blob);
+        let base = old_off[1];
+        let marker = root.join(".varmerge-2--txt.redo");
+        std::fs::write(
+            &marker,
+            format!(
+                "1 2 {base} {} {} {} {}\n",
+                want_off[3] - base,
+                old_off[3] - base,
+                old_blob_len,
+                want_blob.len()
+            ),
+        )
+        .expect("marker");
+        flip_blob(&root, 1); // first head literal byte, outside the window
+        let err = recover_partition_dir(&root, &schema)
+            .expect_err("C3 flipped untouched head byte must refuse");
+        assert!(format!("{err:?}").contains("Corrupt"), "C3 err={err:?}");
+        cases += 1;
+    }
+
+    // C4: genuine B4 shape, window byte flipped, marker field8
+    // CRC forged to match the flipped blob. The segment window
+    // check must catch what the CRC no longer can.
+    {
+        let (_dir, root, want_blob, old_off, want_off, old_blob_len, old_ts, old_blob) =
+            seed_want(&schema);
+        rewind_and_certify_old(&root, &schema, &old_ts, &old_off, &old_blob, &want_blob);
+        let flipped = flip_blob(&root, old_off[1] as usize);
+        let base = old_off[1];
+        let marker = root.join(".varmerge-2--txt.redo");
+        std::fs::write(
+            &marker,
+            format!(
+                "1 2 {base} {} {} {} {} {}\n",
+                want_off[3] - base,
+                old_off[3] - base,
+                old_blob_len,
+                want_blob.len(),
+                crc32c_fast(&flipped) as u64
+            ),
+        )
+        .expect("forged crc marker");
+        let err = recover_partition_dir(&root, &schema)
+            .expect_err("C4 forged-CRC window flip must refuse");
+        assert!(format!("{err:?}").contains("Corrupt"), "C4 err={err:?}");
+        cases += 1;
+    }
+
+    // C5: B5 pair-complete with a genuine pending marker still
+    // present (crash before marker removal), no sidecar: recovery
+    // is a no-op and removes the spent marker; redo stays exact.
+    {
+        let (_dir, root, want_blob, old_off, want_off, old_blob_len, _old_ts, _old_blob) =
+            seed_want(&schema);
+        let base = old_off[1];
+        let marker = root.join(".varmerge-2--txt.redo");
+        std::fs::write(
+            &marker,
+            format!(
+                "1 2 {base} {} {} {} {} {}\n",
+                want_off[3] - base,
+                old_off[3] - base,
+                old_blob_len,
+                want_blob.len(),
+                crc32c_fast(&want_blob) as u64
+            ),
+        )
+        .expect("marker");
+        let rep = recover_partition_dir(&root, &schema).expect("C5 recovery");
+        assert_eq!(rep.row_count, 4, "C5 rows kept");
+        assert_eq!(rep.rows_dropped, 0, "C5 nothing dropped");
+        assert!(!marker.exists(), "C5 spent marker removed by recovery");
+        let mut noop = || Ok(());
+        merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("C5 redo");
+        let storage = resolve_storage_dir(&root);
+        assert_eq!(
+            std::fs::read(storage.join("txt~var")).expect("blob"),
+            want_blob,
+            "C5 blob exact after redo"
+        );
+        cases += 1;
+    }
+
+    // C6: B3 marker durable but blob rename lost (old blob live):
+    // recovery keeps the marker for the redo, redo exact, marker
+    // spent by the redo itself.
+    {
+        let (_dir, root, want_blob, old_off, want_off, old_blob_len, old_ts, old_blob) =
+            seed_want(&schema);
+        let storage = resolve_storage_dir(&root);
+        // Rewind everything to the pre-tx2 live state and certify it
+        // (the B3 instant: marker durable, blob rename lost).
+        std::fs::write(storage.join("ts"), &old_ts).expect("rewind ts");
+        let old_off_b: Vec<u8> = old_off.iter().flat_map(|o| o.to_le_bytes()).collect();
+        std::fs::write(storage.join("txt"), &old_off_b).expect("rewind offsets");
+        std::fs::write(storage.join("txt~var"), &old_blob).expect("rewind blob");
+        certify(&root, &schema);
+        let mut noop = || Ok(());
+        let base = old_off[1];
+        let marker = root.join(".varmerge-2--txt.redo");
+        std::fs::write(
+            &marker,
+            format!(
+                "1 2 {base} {} {} {} {} {}\n",
+                want_off[3] - base,
+                old_off[3] - base,
+                old_blob_len,
+                want_blob.len(),
+                crc32c_fast(&want_blob) as u64
+            ),
+        )
+        .expect("marker");
+        let rep = recover_partition_dir(&root, &schema).expect("C6 recovery");
+        assert_eq!(rep.rows_dropped, 0, "C6 nothing dropped");
+        assert!(marker.exists(), "C6 genuine B3 marker kept for redo");
+        merge_segment_into_live(&root, &schema, 2, 1, 2, true, &mut noop).expect("C6 redo");
+        assert_eq!(
+            std::fs::read(storage.join("txt~var")).expect("blob"),
+            want_blob,
+            "C6 blob exact after redo"
+        );
+        assert!(!marker.exists(), "C6 marker spent by redo");
+        cases += 1;
+    }
+
+    eprintln!("copy543_stale_or_forged_marker_never_exempts_damage: N={cases} cases refused/cleaned");
+    assert_eq!(cases, 6);
 }
 
 /// #568 regression through the boot-recovery (user) path: a

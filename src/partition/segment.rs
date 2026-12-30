@@ -541,6 +541,13 @@ pub(super) fn read_var_offsets(path: &Path) -> Result<Vec<u64>> {
         .collect())
 }
 
+/// Parsed `.varmerge-*.redo` publish record: the 7-field core
+/// `(start, row_count, base, seg_effective_len, old_span,
+/// old_blob_len, new_blob_len)` plus the optional 8th field, the
+/// CRC32C of the new blob (#543 round 2; absent in pre-round-2
+/// 7-field records).
+type VarMergeMarker = ([u64; 7], Option<u64>);
+
 /// Overwrite-in-place merge of a variable numeric segment (offsets +
 /// blob pair) into a live column holding `start_row` rows. The new
 /// blob is spliced between the head and tail record bytes and all
@@ -658,8 +665,13 @@ fn merge_var_segment_in_place(
         crate::types::column_file_name(&def.name)
     ));
     // (start, row_count, base, seg_effective_len, old_span,
-    //  old_blob_len, new_blob_len)
-    let mut marker: Option<[u64; 7]> = fs::read_to_string(&marker_path)
+    //  old_blob_len, new_blob_len, crc32c(new_blob))
+    // The CRC field (8th, #543 round 2) binds the whole new blob:
+    // pre-round-2 7-field markers still drive this in-process redo
+    // (guarded by the segment window check below), but boot
+    // recovery arms its pending-publish guard only for 8-field
+    // markers it can fully validate (recover.rs).
+    let parsed_marker: Option<VarMergeMarker> = fs::read_to_string(&marker_path)
         .ok()
         .and_then(|text| {
             let v: Vec<u64> = text
@@ -667,14 +679,19 @@ fn merge_var_segment_in_place(
                 .filter_map(|s| s.parse().ok())
                 .collect();
             if v.len() == 7 {
-                Some(v.try_into().expect("7 fields"))
+                Some((v.try_into().expect("7 fields"), None))
+            } else if v.len() == 8 {
+                let crc = v[7];
+                Some((v[..7].try_into().expect("7 fields"), Some(crc)))
             } else {
                 None
             }
         })
-        .filter(|m: &[u64; 7]| {
+        .filter(|(m, _): &VarMergeMarker| {
             m[0] == start_row && m[1] == row_count && m[2] == base && m[3] == seg_effective_len
         });
+    let mut marker: Option<[u64; 7]> = parsed_marker.as_ref().map(|(m, _)| *m);
+    let marker_new_crc: Option<u64> = parsed_marker.and_then(|(_, crc)| crc);
     if fs::metadata(&marker_path).is_ok() && marker.is_none() {
         let _ = fs::remove_file(&marker_path);
     }
@@ -721,6 +738,22 @@ fn merge_var_segment_in_place(
              {window_end}, but the segment window bytes do not match \
              the segment (torn blob publish)",
             live_blob.display()
+        )));
+    }
+    // #543 round 2: an 8-field marker binds the WHOLE new blob by
+    // CRC (fsynced before any rename, over the exact bytes about to
+    // publish). A live blob at the new length whose CRC disagrees
+    // is torn/damaged publish output — refuse instead of keeping
+    // it verbatim and publishing offsets over wrong head/tail bytes
+    // the window check cannot see.
+    if blob_is_new && marker_new_crc.is_some_and(|crc| crc32c_fast(&live_blob_bytes) as u64 != crc)
+    {
+        return Err(Error::CorruptColumnFile(format!(
+            "{}: var-merge redo marker present and blob at new length {}, \
+             but its CRC does not match the marker's new-blob CRC \
+             (torn or damaged blob publish)",
+            live_blob.display(),
+            live_blob_bytes.len()
         )));
     }
 
@@ -849,9 +882,10 @@ fn merge_var_segment_in_place(
         mf.write_all(
             format!(
                 "{start_row} {row_count} {base_u64} {seg_effective_len} \
-                 {old_span} {} {}\n",
+                 {old_span} {} {} {}\n",
                 live_blob_bytes.len(),
-                new_blob.len()
+                new_blob.len(),
+                crc32c_fast(&new_blob) as u64
             )
             .as_bytes(),
         )?;

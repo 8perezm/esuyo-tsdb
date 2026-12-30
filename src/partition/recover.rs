@@ -1141,17 +1141,43 @@ pub(crate) fn recover_partition_dir_with_sweep(
     recover_partition_dir_inner(path, schema, true, None, sweep_cow_temps)
 }
 
-/// Pending var-merge publishes (#543): columns whose live blob is
-/// the NEW blob of a committed segment publish that crashed
-/// between the blob rename and the offsets rename. Authority is
-/// the durable `.varmerge-<txid>--<col>.redo` marker in the
-/// partition root (fsynced file + dir BEFORE any rename in
-/// `merge_var_segment_in_place`): it exists, parses as the 7-field
-/// publish record, and its new-blob length (field 7) equals the
-/// live blob length. Returns encoded column stems; the blob file
-/// name is `<stem>~var`. Anything else (no marker, unparsable
-/// marker, length matching neither layout) is ordinary torn-tail
-/// or damage handling — the guard never applies.
+/// Pending var-merge publishes (#543, hardened in round 2 after
+/// the review NO-GO): columns whose live blob is the NEW blob of a
+/// committed segment publish that crashed between the blob rename
+/// and the offsets rename. The recovery guard (checksum /
+/// boot-cut / torn-tail exemption for exactly this column's blob)
+/// arms ONLY for a marker that proves a genuinely pending publish
+/// — a stale or forged marker whose field 7 merely equals the
+/// live blob length must never exempt certified bytes:
+///
+/// - the filename txid parses and the marker is the durable
+///   8-field publish record (field 8 = CRC32C of the new blob,
+///   fsynced before any rename in `merge_var_segment_in_place`);
+/// - the txid's segment pair (offsets + blob) is still present in
+///   the partition root, complete and self-consistent — it is the
+///   redo source journal roll-forward re-merges;
+/// - the live offsets are exactly the pre-publish layout for that
+///   record (first entry 0, monotonic, `entries[start] == base`,
+///   `entries[end] == base + old_span` — or, append-shaped,
+///   `old_span == 0` at the tail — and the last entry is the old
+///   blob length);
+/// - the length arithmetic balances:
+///   `new_len + old_span == old_len + seg_effective_len`;
+/// - the live blob is exactly the marker's new blob (length AND
+///   CRC), and its segment window recomputes byte-for-byte from
+///   the segment (TEXT via the same deterministic transform the
+///   publish used, seeded from the live head).
+///
+/// Dead markers are removed best-effort here: unparseable names /
+/// records (including pre-round-2 7-field records, which cannot
+/// bind the blob), markers whose txid segment is gone, and spent
+/// pair-complete records (the offsets rename already landed — the
+/// publish finished, only the marker removal was lost). A marker
+/// that is segment-backed but fails validation is KEPT (disarmed):
+/// recovery then refuses or trims by the ordinary rules and the
+/// segment redo refuses loudly, instead of anything silently
+/// publishing over damaged bytes. Returns encoded column stems;
+/// the blob file name is `<stem>~var`.
 fn pending_var_publish_cols(
     partition_root: &Path,
     storage: &Path,
@@ -1160,32 +1186,186 @@ fn pending_var_publish_cols(
     let mut out = std::collections::HashSet::new();
     for def in schema.iter().filter(|c| c.is_var_blob_storage()) {
         let col = crate::types::column_file_name(&def.name);
-        let blob_path = crate::types::var_blob_path(&storage.join(&col));
-        let Ok(blob_len) = fs::metadata(&blob_path).map(|m| m.len()) else {
-            continue;
-        };
         let suffix = format!("--{col}.redo");
         let Ok(entries) = fs::read_dir(partition_root) else {
             continue;
         };
+        let mut marker_paths: Vec<PathBuf> = Vec::new();
         for entry in entries.flatten() {
-            let Some(name) = entry.file_name().into_string().ok() else {
-                continue;
-            };
-            if !name.starts_with(".varmerge-") || !name.ends_with(&suffix) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".varmerge-") && name.ends_with(&suffix) {
+                marker_paths.push(entry.path());
+            }
+        }
+        if marker_paths.is_empty() {
+            continue;
+        }
+        let live_path = storage.join(&col);
+        let blob_path = crate::types::var_blob_path(&live_path);
+        let Ok(live_offsets) = read_var_offsets(&live_path) else {
+            continue;
+        };
+        if live_offsets.is_empty() {
+            continue;
+        }
+        let Ok(blob) = fs::read(&blob_path) else {
+            continue;
+        };
+        let blob_len = blob.len() as u64;
+        let blob_crc = crc32c_fast(&blob) as u64;
+        let live_rows = live_offsets.len() as u64 - 1;
+        let mut armed = false;
+        for marker_path in &marker_paths {
+            let name = marker_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // Dead marker, class 1: the filename carries no txid.
+            let txid: u64 = name
+                .strip_prefix(".varmerge-")
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .and_then(|digits| digits.parse().ok())
+                .unwrap_or_else(|| {
+                    let _ = fs::remove_file(marker_path);
+                    0
+                });
+            if txid == 0 && !name.starts_with(".varmerge-0--") {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(entry.path()) else {
+            // Dead marker, class 2: not the exact 8-field record.
+            // (A 7-field record predates the new-blob CRC and
+            // cannot bind the blob — it proves nothing in boot
+            // recovery; the in-process redo still accepts it
+            // behind its segment window check.)
+            let m: [u64; 8] = match fs::read_to_string(marker_path).ok().and_then(|text| {
+                let tokens: Vec<&str> = text.split_whitespace().collect();
+                if tokens.len() != 8 {
+                    return None;
+                }
+                let mut v = [0u64; 8];
+                for (i, tok) in tokens.iter().enumerate() {
+                    v[i] = tok.parse().ok()?;
+                }
+                Some(v)
+            }) {
+                Some(m) => m,
+                None => {
+                    let _ = fs::remove_file(marker_path);
+                    continue;
+                }
+            };
+            let (start, rows, base, seg_eff, old_span, old_len, new_len, new_crc) =
+                (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+            // Dead marker, class 3: the txid's segment pair is
+            // gone, so no redo can ever consume this marker.
+            let seg_path = partition_root.join(seg_file_name(txid, &col));
+            let seg_blob_path = crate::types::var_blob_path(&seg_path);
+            if !seg_path.is_file() || !seg_blob_path.is_file() {
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            let Ok(seg_offsets) = read_var_offsets(&seg_path) else {
                 continue;
             };
-            let v: Vec<u64> = text
-                .split_whitespace()
-                .filter_map(|s| s.parse().ok())
+            let Ok(seg_blob) = fs::read(&seg_blob_path) else {
+                continue;
+            };
+            if seg_offsets.len() as u64 != rows.saturating_add(1) {
+                // The marker does not even describe this segment:
+                // a stale/forged record, dead by construction.
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            if seg_offsets.first() != Some(&0)
+                || seg_offsets.last() != Some(&(seg_blob.len() as u64))
+                || !seg_offsets.windows(2).all(|w| w[0] <= w[1])
+            {
+                // Segment-backed but internally inconsistent: keep
+                // the marker disarmed (redo refuses loudly).
+                continue;
+            }
+            // Recompute the publish's segment window exactly as
+            // `merge_var_segment_in_place` built it.
+            if start > live_rows || (start as usize) >= live_offsets.len() {
+                continue;
+            }
+            if base > blob_len || base as usize > blob.len() {
+                continue;
+            }
+            let seg_transformed: Option<(Vec<u8>, Vec<u64>)> = if def.is_text_var_column() {
+                let mut dict = crate::types::TextLocalDict::new();
+                if start > 0 {
+                    dict.seed_from(
+                        &live_offsets[..(start as usize).saturating_add(1)],
+                        &blob[..base as usize],
+                    );
+                }
+                Some(transform_text_segment(
+                    &seg_offsets,
+                    &seg_blob,
+                    &mut dict,
+                    base,
+                ))
+            } else {
+                None
+            };
+            let (seg_bytes, seg_out_offsets): (&[u8], &[u64]) = match &seg_transformed {
+                Some((v, outs)) => (v, outs),
+                None => (&seg_blob, &seg_offsets),
+            };
+            let seg_actual_len = seg_bytes.len() as u64;
+            if seg_actual_len != seg_eff {
+                // The marker's claimed segment window disagrees
+                // with the segment its txid names: not this
+                // publish's record (stale/forged) — dead, remove.
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            let end = start.saturating_add(rows);
+            // Spent pair-complete marker: the offsets rename
+            // already landed (live window == want window, blob is
+            // the CRC-bound new blob). The publish finished; only
+            // the marker removal was lost. Remove and never arm.
+            let want_window: Vec<u64> = seg_out_offsets
+                .iter()
+                .map(|&o| base.saturating_add(o))
                 .collect();
-            if v.len() == 7 && v[6] == blob_len {
-                out.insert(col.as_str().to_string());
-                break;
+            let pair_complete = live_rows >= end
+                && (end as usize) < live_offsets.len()
+                && live_offsets[start as usize..=end as usize] == want_window[..]
+                && blob_len == new_len
+                && blob_crc == new_crc;
+            if pair_complete {
+                let _ = fs::remove_file(marker_path);
+                continue;
             }
+            // Genuine pending publish (crash between the renames):
+            // every check below must hold before the guard arms.
+            let layout_ok = live_offsets.first() == Some(&0)
+                && live_offsets.windows(2).all(|w| w[0] <= w[1])
+                && live_offsets.get(start as usize) == Some(&base)
+                && live_offsets.last() == Some(&old_len)
+                && if live_rows >= end {
+                    live_offsets.get(end as usize) == Some(&base.saturating_add(old_span))
+                } else {
+                    // Append-shaped: the old offsets end at `start`
+                    // and nothing was overwritten.
+                    live_rows == start && old_span == 0
+                };
+            let arith_ok = new_len
+                .checked_add(old_span)
+                .is_some_and(|lhs| lhs == old_len.saturating_add(seg_actual_len));
+            let window_end = base.saturating_add(seg_actual_len);
+            let window_ok = seg_actual_len == seg_eff
+                && window_end <= blob_len
+                && &blob[base as usize..window_end as usize] == seg_bytes;
+            if layout_ok && arith_ok && window_ok && blob_len == new_len && blob_crc == new_crc {
+                armed = true;
+            }
+            // Otherwise: segment-backed marker kept, disarmed.
+        }
+        if armed {
+            out.insert(col.as_str().to_string());
         }
     }
     out
