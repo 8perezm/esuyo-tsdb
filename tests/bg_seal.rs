@@ -290,7 +290,22 @@ fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
         names
             .into_iter()
             .map(|n| {
-                let bytes = std::fs::read(gen.join(&n)).expect("read gen file");
+                let mut bytes = std::fs::read(gen.join(&n)).expect("read gen file");
+                if n == "sym.parted" {
+                    // Why (issue #560 round 4): the .parted header
+                    // stamp (bytes 32..48) binds the publishing
+                    // generation identity, and the twins publish
+                    // different generation numbers by design (see
+                    // above) — same publish-count-dependent class
+                    // as the excluded `.layout`/`.checksums`. Mask
+                    // it; body bytes and the offsets payload hash
+                    // remain byte-compared. (Leader/replica seals
+                    // publish the SAME generation and stay fully
+                    // byte-identical, stamp included.)
+                    for b in &mut bytes[32..48] {
+                        *b = 0;
+                    }
+                }
                 (n, bytes)
             })
             .collect()

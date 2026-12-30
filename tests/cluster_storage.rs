@@ -236,27 +236,15 @@ fn seals_are_byte_identical_across_roots() {
         let storage = part.storage_dir().to_path_buf();
         let mut bytes = Vec::new();
         for f in ["ts", "sym", "px", "qty", "sym.parted"] {
-            let mut data = std::fs::read(storage.join(f)).expect("read file");
-            if f == "sym.parted" {
-                // Why (expectation changed, issue #560 round 3):
-                // the .parted header stamp (bytes 32..48) now binds
-                // the random per-database identity, so it differs
-                // across roots BY DESIGN (review NO-GO). Mask it;
-                // every other byte — columns, .parted header fields
-                // and offsets payload — must still be identical.
-                for b in &mut data[32..48] {
-                    *b = 0;
-                }
-            }
-            bytes.extend_from_slice(&data);
+            bytes.extend_from_slice(&std::fs::read(storage.join(f)).expect("read file"));
             bytes.extend_from_slice(b"|");
         }
         digests.push(bytes);
     }
-    assert_eq!(
-        digests[0], digests[1],
-        "column + .parted bytes identical (identity stamp masked)"
-    );
+    // Round 4 (issue #560): the .parted stamp is dictionary-derived
+    // (replicated content), so byte-identity across roots with the
+    // same dictionary/data holds in full again — no masking.
+    assert_eq!(digests[0], digests[1], "column + .parted bytes identical");
 }
 
 #[test]

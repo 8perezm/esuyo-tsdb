@@ -2109,20 +2109,6 @@ impl Database {
             swap_old_dir_lock: Box::new(Mutex::new(None)),
         };
         if !read_only {
-            // Issue #560 round 3: mint the random per-database
-            // identity (`.esuyo-db-id`) in the hot root and every
-            // tier root before recovery runs any stamp check, so
-            // derived-index stamps bind this database (see
-            // `attributes::derived_index_stamp`). Whole-tree copies,
-            // backups and replication snapshots carry the file with
-            // the data; pre-existing roots get one minted here and
-            // their round-2 indexes re-stamp via the fallback path.
-            // Best-effort: a failure leaves the sentinel identity,
-            // which is safe (fallback validation), never wrong.
-            crate::attributes::ensure_db_identity(&root);
-            for (_, tier_root) in db.tiers.tiers() {
-                crate::attributes::ensure_db_identity(&tier_root);
-            }
             // #515: move recovery (journal roll-forward, `.tmp-tier`
             // and `.tier-staging` sweeps) runs only for roots whose
             // guard this open took fresh.

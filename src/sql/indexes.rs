@@ -735,7 +735,10 @@ impl SecondaryIndex {
     /// happen to match. Payload integrity remains the header
     /// checksum, which now also covers the stamp.
     fn sidecar_stamp(dir: &std::path::Path, index_name: &str, generation: &str) -> u64 {
-        let mut h = crate::attributes::derived_index_stamp(dir, index_name);
+        // `usize::MAX` span: sidecar entries may encode any symbol
+        // IDs, so the stamp binds the whole dictionary prefix
+        // (issue #560 round 4 — dictionary-derived, replica-stable).
+        let mut h = crate::attributes::derived_index_stamp(dir, index_name, usize::MAX);
         for &b in generation.as_bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);

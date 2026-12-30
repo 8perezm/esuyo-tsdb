@@ -135,21 +135,12 @@ fn disk_cluster_config_survives_reopen_and_files_are_deterministic() {
         let gen = current.trim();
         let mut bytes = Vec::new();
         for f in ["ts", "sym", "px", "qty", "sym.parted"] {
-            let mut data = std::fs::read(part_root.join(gen).join(f)).expect("read");
-            if f == "sym.parted" {
-                // Why (expectation changed, issue #560 round 3):
-                // the .parted header stamp (bytes 32..48) binds the
-                // random per-database identity and differs across
-                // roots BY DESIGN (review NO-GO). Mask it; all other
-                // file bytes must still be deterministic.
-                for b in &mut data[32..48] {
-                    *b = 0;
-                }
-            }
-            bytes.extend_from_slice(&data);
+            bytes.extend_from_slice(&std::fs::read(part_root.join(gen).join(f)).expect("read"));
         }
         digests.push(bytes);
     }
+    // Round 4 (issue #560): .parted stamps are dictionary-derived
+    // (replicated content), so full byte-identity holds again.
     assert_eq!(digests[0], digests[1]);
 }
 

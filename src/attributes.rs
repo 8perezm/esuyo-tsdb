@@ -426,111 +426,202 @@ fn stamp_mix(mut h: u64, v: u64) -> u64 {
     h
 }
 
-/// File name of the random per-database identity at a data root
-/// (issue #560 round 3): 32 lowercase hex chars (16 random bytes)
-/// minted once by [`ensure_db_identity`] at `Database` open and
-/// mixed into every derived-index stamp (see
-/// [`derived_index_stamp`]). It is ordinary root data: whole-tree
-/// copies, backups and replication snapshots carry it with the
-/// data, so legitimate copies keep their indexes' stamps while a
-/// `.gidx` planted from a *different* database at the same
-/// relative path (`<rootB>/2026.01.02/t/gen-000001/sym.gidx`
-/// byte-copied from rootA) is rejected. Round-2 stamps (path-only)
-/// never match the round-3 computation (the identity is always
-/// mixed, with a distinct sentinel when no identity file exists),
-/// so pre-existing stamped indexes take the slice-validation
-/// fallback once and are re-stamped.
-pub(crate) const DB_ID_FILE_NAME: &str = ".esuyo-db-id";
-
-/// Parse the identity file at `root`, if present and well-formed
-/// (32 hex chars, non-zero).
-fn read_db_id_at(root: &Path) -> Option<[u8; 16]> {
-    let text = std::fs::read_to_string(root.join(DB_ID_FILE_NAME)).ok()?;
-    let text = text.trim();
-    if text.len() != 32 {
-        return None;
+/// Per-entry prefix hashes of a symbol dictionary file
+/// (`<root>/sym`): `out[i]` is the FNV hash of the magic plus the
+/// raw bytes of entries `0..i` (entry bytes exactly as persisted:
+/// length+payload+CRC for v3, length+payload for v2, line plus
+/// newline for legacy). Torn trailing entries are excluded (boundary walk
+/// stops at the first incomplete entry, mirroring
+/// `parse_sym_bytes`). This is the round-4 identity source for
+/// derived-index stamps (issue #560): the dictionary is replicated
+/// data — replicas converge to byte-identical `sym` files — so a
+/// stamp mixed with a dictionary-prefix hash stays byte-identical
+/// across leader/replicas exactly where main's index files are,
+/// while an index copied from a database whose symbol-ID assignment
+/// differs (the review NO-GO shape) stamps differently. The prefix
+/// for the index's own `num_symbols` is append-stable: later
+/// interning appends entries beyond it and cannot change it.
+fn sym_prefix_hashes(bytes: &[u8]) -> Vec<u64> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut out: Vec<u64> = Vec::new();
+    let mix_bytes = |h: &mut u64, chunk: &[u8]| {
+        for &b in chunk {
+            *h = stamp_mix(*h, b as u64);
+        }
+    };
+    if bytes.starts_with(crate::symbol::SYM_MAGIC_V3) {
+        let magic = crate::symbol::SYM_MAGIC_V3.len();
+        mix_bytes(&mut h, &bytes[..magic]);
+        out.push(h);
+        let mut offset = magic;
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            if remaining.len() < 8 {
+                break;
+            }
+            let len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+            if len > remaining.len() - 8 {
+                break;
+            }
+            mix_bytes(&mut h, &remaining[..8 + len]);
+            out.push(h);
+            offset += 8 + len;
+        }
+        return out;
     }
-    let mut id = [0u8; 16];
-    for (slot, pair) in id.iter_mut().zip(text.as_bytes().chunks(2)) {
-        *slot = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    if bytes.starts_with(crate::symbol::SYM_MAGIC) {
+        let magic = crate::symbol::SYM_MAGIC.len();
+        mix_bytes(&mut h, &bytes[..magic]);
+        out.push(h);
+        let mut offset = magic;
+        while offset < bytes.len() {
+            let remaining = &bytes[offset..];
+            if remaining.len() < 4 {
+                break;
+            }
+            let len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
+            if len > remaining.len() - 4 {
+                break;
+            }
+            mix_bytes(&mut h, &remaining[..4 + len]);
+            out.push(h);
+            offset += 4 + len;
+        }
+        return out;
     }
-    if id == [0u8; 16] {
-        return None;
-    }
-    Some(id)
-}
-
-/// The database identity governing `dir`: the nearest
-/// `.esuyo-db-id` at `dir` itself or any ancestor (storage dirs
-/// nest as `<root>/<date>/<table>[/gen-N]`, staging dirs likewise,
-/// so the owning root is found by walking up). `None` when no
-/// ancestor carries one (bare directories outside a `Database`,
-/// e.g. direct unit-test saves): stamps then mix a sentinel
-/// identity, which never collides with a minted one.
-pub(crate) fn db_identity_for_dir(dir: &Path) -> Option<[u8; 16]> {
-    for ancestor in dir.ancestors() {
-        if let Some(id) = read_db_id_at(ancestor) {
-            return Some(id);
+    // Legacy line format: one entry per line (boundary at each
+    // newline, plus a final unterminated line as the last entry).
+    out.push(h);
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            mix_bytes(&mut h, &bytes[start..=i]);
+            out.push(h);
+            start = i + 1;
         }
     }
-    None
+    if start < bytes.len() {
+        mix_bytes(&mut h, &bytes[start..]);
+        out.push(h);
+    }
+    out
 }
 
-/// Ensure `root` carries a database identity, minting one when
-/// absent (or malformed). Best-effort by design: every failure
-/// path returns `None` and stamps fall back to the sentinel,
-/// which is safe (fallback validation) rather than wrong. The
-/// create is `create_new` so concurrent openers converge on one
-/// identity; the loser re-reads the winner's file. Called from
-/// `Database` open (writer mode only) for the hot root and each
-/// tier root; read-only opens never write.
-pub(crate) fn ensure_db_identity(root: &Path) -> Option<[u8; 16]> {
-    if let Some(id) = read_db_id_at(root) {
-        return Some(id);
-    }
-    let uuid = crate::uuid::Uuid::gen_random().ok()?;
-    let id: [u8; 16] = *uuid.as_bytes();
-    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let path = root.join(DB_ID_FILE_NAME);
-    use std::io::Write as _;
-    let mut created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path);
-    if created.is_err() {
-        // Lost a create race (or a malformed file pre-exists):
-        // keep a well-formed winner, otherwise rewrite ours.
-        if let Some(existing) = read_db_id_at(root) {
-            return Some(existing);
+struct DictIdentityCache {
+    len: u64,
+    modified: std::time::SystemTime,
+    prefixes: Vec<u64>,
+}
+
+static DICT_IDENTITY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, DictIdentityCache>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Dictionary identity governing `dir` for an index spanning
+/// `num_symbols` symbol IDs: the nearest ancestor carrying a
+/// `sym` dictionary file defines the root; the returned hash is
+/// the prefix hash over entries `0..min(num_symbols, entries)`
+/// (over ALL entries when `num_symbols == 0`, the degenerate
+/// all-NULL index, so an all-NULL foreign index cannot hide
+/// behind an empty prefix in a database that has symbols).
+/// Cached per dictionary path keyed by (len, mtime) — appends
+/// change the length, so a cached prefix never survives a changed
+/// file. `None` when no ancestor carries a dictionary (bare
+/// directories outside a `Database`): stamps then mix a sentinel
+/// identity, which never collides with a dictionary-derived one.
+fn dictionary_identity(dir: &Path, num_symbols: usize) -> Option<(u64, u64, bool)> {
+    // The dictionary is `<root>/sym`, but a partition/generation
+    // directory ALSO contains a `sym` column file (raw symbol IDs).
+    // Taking the nearest `sym` file would hash 20MB of column data
+    // per partition per process (measured +356% cold load, round 4)
+    // and bind stamps to the wrong content. Accept the first
+    // ancestor candidate carrying a dictionary magic (v2/v3); for
+    // legacy line-format dictionaries (no magic), fall back to the
+    // topmost candidate, which is the root's dictionary — column
+    // files only ever sit at the two lowest levels.
+    let candidates: Vec<PathBuf> = dir
+        .ancestors()
+        .map(|a| a.join("sym"))
+        .filter(|p| p.is_file())
+        .collect();
+    let has_dict_magic = |p: &Path| -> bool {
+        use std::io::Read;
+        let mut head = [0u8; 16];
+        let Ok(mut f) = std::fs::File::open(p) else {
+            return false;
+        };
+        let Ok(n) = f.read(&mut head) else {
+            return false;
+        };
+        head[..n].starts_with(crate::symbol::SYM_MAGIC_V3)
+            || head[..n].starts_with(crate::symbol::SYM_MAGIC)
+    };
+    let sym_path = candidates
+        .iter()
+        .find(|p| has_dict_magic(p))
+        .cloned()
+        .or_else(|| candidates.last().cloned())?;
+    let meta = std::fs::metadata(&sym_path).ok()?;
+    let (len, modified) = (
+        meta.len(),
+        meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+    );
+    let mut cache = DICT_IDENTITY_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let hit = cache
+        .get(&sym_path)
+        .is_some_and(|c| c.len == len && c.modified == modified);
+    if !hit {
+        let bytes = std::fs::read(&sym_path).ok()?;
+        let prefixes = sym_prefix_hashes(&bytes);
+        if cache.len() >= 128 {
+            cache.clear();
         }
-        created = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&path);
+        cache.insert(
+            sym_path.clone(),
+            DictIdentityCache {
+                len,
+                modified,
+                prefixes,
+            },
+        );
     }
-    let mut f = created.ok()?;
-    let _ = writeln!(f, "{hex}");
-    let _ = f.sync_all();
-    read_db_id_at(root)
+    let prefixes = &cache.get(&sym_path)?.prefixes;
+    let entries = prefixes.len() - 1;
+    if num_symbols == 0 {
+        Some((prefixes[entries], entries as u64, true))
+    } else {
+        let eff = num_symbols.min(entries);
+        Some((prefixes[eff], eff as u64, false))
+    }
 }
 
 /// Writer-side identity stamp for derived index files (issue #560
-/// rounds 2–3): a hash of `(database identity, date, table,
-/// generation, column)` stamped into the file header at save time
-/// and compared in O(1) at load. A `.gidx` / `.parted` copied from
-/// another partition, another generation, or another database
-/// (same relative path, different root) carries a different stamp
-/// and is rejected without reading the column slice; the expensive
-/// slice validation remains only as the fallback for
-/// unstamped/mismatched files. The generation component is the
-/// trailing `gen-<seq>` number when the last path component
-/// carries one (live `gen-000003`, staging
+/// rounds 2-4): a hash of `(dictionary-prefix identity, date,
+/// table, generation, column)` stamped into the file header at
+/// save time and compared in O(1) (plus one cached dictionary
+/// stat/lookup) at load. A `.gidx` / `.parted` copied from another
+/// partition, another generation, or another database whose
+/// symbol-ID assignment differs (same relative path, different
+/// root) carries a different stamp and is rejected without reading
+/// the column slice; the expensive slice validation remains only
+/// as the fallback for unstamped/mismatched files. The generation
+/// component is the trailing `gen-<seq>` number when the last path
+/// component carries one (live `gen-000003`, staging
 /// `.seal-tmp-gen-000003`, `.vacuum-tmp-gen-000003` all map to the
 /// same key), so files saved into a staging directory stamp
-/// identically to the generation they publish into. Whole-tree
-/// copies and restores carry the identity file with the data, so
-/// legitimate copies keep their stamp at any root.
-pub(crate) fn derived_index_stamp(dir: &Path, col: &str) -> u64 {
+/// identically to the generation they publish into. Round 3 bound
+/// a random per-database identity file instead; that made replica
+/// files differ byte-for-byte where main's are identical (merge
+/// check NO-GO), so round 4 derives identity from the replicated
+/// dictionary content, which replicas share byte-for-byte.
+/// Residual: a foreign index from a database with an identical
+/// dictionary prefix and identical offsets but different row
+/// assignment still collides (positions are not hashed — measured
+/// over the +2% budget); slice validation covers every
+/// unstamped/mismatched file.
+pub(crate) fn derived_index_stamp(dir: &Path, col: &str, num_symbols: usize) -> u64 {
     let comps: Vec<String> = dir
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -568,17 +659,15 @@ pub(crate) fn derived_index_stamp(dir: &Path, col: &str) -> u64 {
         }
         h = stamp_mix(h, 0xff);
     }
-    // Round 3: bind the owning database (issue #560 review NO-GO:
-    // same relative path under a different root hashed identically
-    // under the round-2 path-only stamp). The marker distinguishes
-    // "minted identity" from "no identity file" (sentinel), and
-    // both from the round-2 computation, which mixed neither.
-    match db_identity_for_dir(dir) {
-        Some(id) => {
+    // Round 4: bind the replicated dictionary prefix (see
+    // `dictionary_identity`). The marker distinguishes
+    // "dictionary-derived" from "no dictionary" (sentinel).
+    match dictionary_identity(dir, num_symbols) {
+        Some((dict_hash, eff, full)) => {
             h = stamp_mix(h, 0xdb01);
-            for &b in &id {
-                h = stamp_mix(h, b as u64);
-            }
+            h = stamp_mix(h, dict_hash);
+            h = stamp_mix(h, eff);
+            h = stamp_mix(h, full as u64);
         }
         None => {
             h = stamp_mix(h, 0xdb00);
@@ -920,7 +1009,7 @@ impl GroupIndex {
     /// must still run the permutation walk + offsets-hash check
     /// via [`Self::validate_positions_with_hash`]).
     pub fn stamp_matches(&self, dir: &Path, col: &str) -> bool {
-        self.stamp != 0 && self.stamp == derived_index_stamp(dir, col)
+        self.stamp != 0 && self.stamp == derived_index_stamp(dir, col, self.num_symbols)
     }
 
     /// Persist to `<dir>/<col>.gidx` atomically (temp + rename).
@@ -937,7 +1026,8 @@ impl GroupIndex {
         header[12..16].copy_from_slice(&(GIDX_HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(self.row_count as u64).to_le_bytes());
         header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
-        header[32..40].copy_from_slice(&derived_index_stamp(dir, col).to_le_bytes());
+        header[32..40]
+            .copy_from_slice(&derived_index_stamp(dir, col, self.num_symbols).to_le_bytes());
         header[40..48].copy_from_slice(
             &group_content_hash(&self.offsets, self.row_count, self.num_symbols).to_le_bytes(),
         );
@@ -1375,7 +1465,7 @@ impl PartedIndex {
     /// to slice validation (`matches_slice`).
     pub fn stamp_valid_for(&self, dir: &Path, col: &str) -> bool {
         self.stamp != 0
-            && self.stamp == derived_index_stamp(dir, col)
+            && self.stamp == derived_index_stamp(dir, col, self.num_symbols)
             && self.content_hash != 0
             && self.content_hash == parted_offsets_hash(&self.offsets)
     }
@@ -1503,7 +1593,8 @@ impl PartedIndex {
         header[12..16].copy_from_slice(&(PARTED_HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(self.body_rows as u64).to_le_bytes());
         header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
-        header[32..40].copy_from_slice(&derived_index_stamp(dir, col).to_le_bytes());
+        header[32..40]
+            .copy_from_slice(&derived_index_stamp(dir, col, self.num_symbols).to_le_bytes());
         header[40..48].copy_from_slice(&parted_offsets_hash(&self.offsets).to_le_bytes());
         bytes.extend_from_slice(&header);
         for &o in &self.offsets {
@@ -1916,68 +2007,83 @@ mod tests {
         assert!(!empty.validate_against_blocked(&[0], 2));
     }
 
-    /// Issue #560 round 3 (review NO-GO): the stamp binds the
-    /// random per-database identity (`.esuyo-db-id` at the data
-    /// root), so the same relative path under two different roots
-    /// stamps differently, while a whole-tree copy carrying the
-    /// identity file keeps the stamp. `ensure_db_identity` is
-    /// stable across calls and repairs a malformed file.
+    /// Issue #560 rounds 3-4: the stamp binds the replicated
+    /// symbol dictionary prefix. Same relative path under two
+    /// roots whose dictionaries assign IDs differently stamps
+    /// differently (review NO-GO); identical dictionary content
+    /// stamps identically at any root (replica byte-identity);
+    /// appending new symbols beyond the index span does not
+    /// change its stamp (prefix stability).
     #[test]
     fn db_identity_binds_stamp_across_roots() {
+        fn dict_with(root: &Path, syms: &[&str]) -> crate::symbol::SymbolDictionary {
+            let mut d = crate::symbol::SymbolDictionary::open(root).expect("dict open");
+            for s in syms {
+                d.intern(s).expect("intern");
+            }
+            d.flush().expect("flush");
+            d
+        }
         let root_a = tempfile::tempdir().expect("rootA");
         let root_b = tempfile::tempdir().expect("rootB");
         let suffix = "2026.01.02/t/gen-000001";
-        // Explicit identities (deterministic): A != B.
-        std::fs::write(
-            root_a.path().join(DB_ID_FILE_NAME),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-        )
-        .expect("write id A");
-        std::fs::write(
-            root_b.path().join(DB_ID_FILE_NAME),
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
-        )
-        .expect("write id B");
+        let _da = dict_with(root_a.path(), &["AAA", "BBB"]);
+        let _db = dict_with(root_b.path(), &["BBB", "AAA"]);
         let dir_a = root_a.path().join(suffix);
         let dir_b = root_b.path().join(suffix);
-        let stamp_a = derived_index_stamp(&dir_a, "sym");
-        assert_eq!(stamp_a, derived_index_stamp(&dir_a, "sym"), "stable");
-        assert_ne!(
-            stamp_a,
-            derived_index_stamp(&dir_b, "sym"),
-            "same relative path, different database must stamp differently"
-        );
-        // Whole-copy carry: give B A's identity file (as a tree
-        // copy/backup/restore does) and the stamps converge.
-        std::fs::copy(
-            root_a.path().join(DB_ID_FILE_NAME),
-            root_b.path().join(DB_ID_FILE_NAME),
-        )
-        .expect("copy id file");
+        let stamp_a = derived_index_stamp(&dir_a, "sym", 2);
         assert_eq!(
             stamp_a,
-            derived_index_stamp(&dir_b, "sym"),
-            "copied identity file must carry the stamp"
+            derived_index_stamp(&dir_a, "sym", 2),
+            "stable across calls"
         );
-        // No identity anywhere: sentinel stamp differs from minted.
+        assert_ne!(
+            stamp_a,
+            derived_index_stamp(&dir_b, "sym", 2),
+            "same relative path, different dictionary assignment must stamp differently"
+        );
+        // Replica/whole-copy carry: give B A's dictionary file
+        // (as snapshot/backup/tree-copy does) and stamps converge.
+        std::fs::copy(root_a.path().join("sym"), root_b.path().join("sym"))
+            .expect("copy dict file");
+        assert_eq!(
+            stamp_a,
+            derived_index_stamp(&dir_b, "sym", 2),
+            "copied dictionary must carry the stamp"
+        );
+        // Append stability: interning beyond the span (id 2) must
+        // not change the span-2 stamp, but changes a full-span one.
+        let mut da2 = crate::symbol::SymbolDictionary::open(root_a.path()).expect("reopen dict");
+        da2.intern("CCC").expect("intern CCC");
+        da2.flush().expect("flush CCC");
+        assert_eq!(
+            stamp_a,
+            derived_index_stamp(&dir_a, "sym", 2),
+            "append beyond span must not change the stamp"
+        );
+        assert_ne!(
+            derived_index_stamp(&dir_a, "sym", usize::MAX),
+            derived_index_stamp(&dir_b, "sym", usize::MAX),
+            "full-span stamp sees the appended entry"
+        );
+        // Regression (round-4 timing, +356%): a partition directory
+        // ALSO contains a `sym` column file (raw IDs). It must never
+        // be mistaken for the dictionary — the stamp is unchanged
+        // when such a column file appears in the partition dir.
+        std::fs::create_dir_all(&dir_a).expect("mkdir partition");
+        std::fs::write(dir_a.join("sym"), [7u8; 4096]).expect("write column file");
+        assert_eq!(
+            stamp_a,
+            derived_index_stamp(&dir_a, "sym", 2),
+            "partition-local sym column file must not become the dictionary identity"
+        );
+        // No dictionary anywhere: sentinel differs from derived.
         let root_c = tempfile::tempdir().expect("rootC");
         assert_ne!(
-            derived_index_stamp(&root_c.path().join(suffix), "sym"),
+            derived_index_stamp(&root_c.path().join(suffix), "sym", 2),
             stamp_a,
-            "sentinel (no identity) must not collide with a minted identity"
+            "sentinel (no dictionary) must not collide with a dictionary-derived stamp"
         );
-        // ensure_db_identity: mints once, then stable.
-        let id1 = ensure_db_identity(root_c.path()).expect("mint");
-        let id2 = ensure_db_identity(root_c.path()).expect("re-read");
-        assert_eq!(id1, id2, "identity must be stable across calls");
-        assert_ne!(id1, [0u8; 16]);
-        // Malformed file is repaired with a well-formed identity.
-        let root_d = tempfile::tempdir().expect("rootD");
-        std::fs::write(root_d.path().join(DB_ID_FILE_NAME), "garbage\n").expect("write garbage");
-        assert!(read_db_id_at(root_d.path()).is_none());
-        let id3 = ensure_db_identity(root_d.path()).expect("repair");
-        assert_ne!(id3, [0u8; 16]);
-        assert_eq!(read_db_id_at(root_d.path()), Some(id3));
     }
 
     /// Issue #560 round 2: the writer-side identity stamp is stable
@@ -1991,22 +2097,34 @@ mod tests {
         let live = Path::new("/data/root/2026.12.29/trades/gen-000007");
         let seal_tmp = Path::new("/data/root/2026.12.29/trades/.seal-tmp-gen-000007");
         let vacuum_tmp = Path::new("/data/root/2026.12.29/trades/.vacuum-tmp-gen-000007");
-        let s = derived_index_stamp(live, "sym");
-        assert_eq!(s, derived_index_stamp(seal_tmp, "sym"));
-        assert_eq!(s, derived_index_stamp(vacuum_tmp, "sym"));
+        let s = derived_index_stamp(live, "sym", 2);
+        assert_eq!(s, derived_index_stamp(seal_tmp, "sym", 2));
+        assert_eq!(s, derived_index_stamp(vacuum_tmp, "sym", 2));
         assert_ne!(
             s,
-            derived_index_stamp(Path::new("/data/root/2026.12.29/trades/gen-000008"), "sym")
+            derived_index_stamp(
+                Path::new("/data/root/2026.12.29/trades/gen-000008"),
+                "sym",
+                2
+            )
         );
         assert_ne!(
             s,
-            derived_index_stamp(Path::new("/data/root/2026.12.30/trades/gen-000007"), "sym")
+            derived_index_stamp(
+                Path::new("/data/root/2026.12.30/trades/gen-000007"),
+                "sym",
+                2
+            )
         );
         assert_ne!(
             s,
-            derived_index_stamp(Path::new("/data/root/2026.12.29/quotes/gen-000007"), "sym")
+            derived_index_stamp(
+                Path::new("/data/root/2026.12.29/quotes/gen-000007"),
+                "sym",
+                2
+            )
         );
-        assert_ne!(s, derived_index_stamp(live, "other"));
+        assert_ne!(s, derived_index_stamp(live, "other", 2));
 
         // Round-trip: stamped file loads with matching stamp + hash.
         let dir = tempfile::tempdir().expect("tempdir");

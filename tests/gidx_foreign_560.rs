@@ -481,7 +481,8 @@ fn tampered_offsets_gidx_falls_back_to_rebuild() {
 /// AAA first (AAA=0 → [0,1]); root B interns BBB first (BBB=0,
 /// AAA=1 → AAA=[0,1], BBB=[2,3]). Both offsets tables are
 /// `[0, 2, 4, 4]`, so the round-2 stamp+hash collide; the
-/// per-database identity in the round-3 stamp must separate them.
+/// dictionary-derived identity in the stamp must separate them
+/// (round 4: replicated-content identity, replica-stable).
 #[test]
 fn cross_root_foreign_gidx_is_rejected_not_served() {
     let date = Date::new(2026, 1, 2).expect("date");
@@ -524,7 +525,7 @@ fn cross_root_foreign_gidx_is_rejected_not_served() {
     let loaded_a = esuyo_tsdb::GroupIndex::load(&storage_a, "sym", 4).expect("load A gidx bytes");
     assert!(
         !loaded_a.stamp_matches(&storage_b, "sym"),
-        "cross-root stamp must differ (per-database identity)"
+        "cross-root stamp must differ (different dictionary assignment)"
     );
     drop(loaded_a);
     // Plant A's index over B's at the same relative path.
@@ -569,18 +570,20 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-/// Round 3 (issue #560): a whole-tree copy of a database (the
-/// backup/restore and snapshot shape) carries `.esuyo-db-id` with
-/// the data, so its stamped indexes stay fast-path valid at the
-/// new root — builds=0, correct rows.
+/// Round 3/4 (issue #560): a whole-tree copy of a database (the
+/// backup/restore and snapshot shape) carries the symbol
+/// dictionary with the data, so its stamped indexes stay
+/// fast-path valid at the new root — builds=0, correct rows.
+/// (Round 4: identity is dictionary-derived, so the copy's stamps
+/// are also byte-identical to the source's.)
 #[test]
 fn whole_db_copy_keeps_stamped_index_valid() {
     let (dir, date, aaa, bbb, _gidx_path) = stamped_gidx_setup();
     let copy_root = tempfile::tempdir().expect("copy root");
     copy_dir_all(dir.path(), copy_root.path());
     assert!(
-        copy_root.path().join(".esuyo-db-id").exists(),
-        "identity file must travel with a whole-tree copy"
+        copy_root.path().join("sym").exists(),
+        "dictionary must travel with a whole-tree copy"
     );
     let db = Database::open(copy_root.path()).expect("open copy");
     let table = db.table("t").expect("table in copy");
@@ -596,6 +599,6 @@ fn whole_db_copy_keeps_stamped_index_valid() {
     assert_eq!(gi.positions(bbb), &[2, 3]);
     assert_eq!(
         builds, 0,
-        "copied database identity must keep the stamped index valid"
+        "copied dictionary must keep the stamped index valid"
     );
 }
