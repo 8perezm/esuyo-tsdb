@@ -1150,17 +1150,43 @@ pub(crate) fn recover_partition_dir_with_sweep(
 /// (other recovery checks own that verdict), and the slice-content
 /// verdict otherwise. Mirrors the audit walk in
 /// `parted_and_coverage_issues`.
-fn parted_matches_raw_column(storage: &Path, column: &str, pi: &PartedIndex) -> bool {
-    // Fast path (issue #560 round 2): a writer-stamped file naming
-    // this storage directory whose content hash matches its offsets
-    // payload is trusted without streaming the raw column. Foreign
-    // (stamp mismatch), pre-stamp (stamp 0) and hash-damaged files
-    // fall through to the streaming slice check below.
-    if pi.stamp_valid_for(storage, column) {
-        return true;
+fn parted_matches_raw_column(
+    storage: &Path,
+    column: &str,
+    pi: &PartedIndex,
+    certified: &crate::partition::integrity::CertifiedCrcs,
+) -> bool {
+    // Fast path (issue #560 round 5): a file whose stored
+    // source-column CRC matches a streaming CRC32C over the raw
+    // column's first `body_rows * 4` bytes is trusted directly —
+    // the index was built from exactly these bytes, wherever the
+    // file came from. Files without a round-5 CRC stamp
+    // (pre-stamp) fall through to the streaming boundary check
+    // below, which decides on the recovered bytes alone.
+    let col_path = storage.join(crate::types::column_file_name(column));
+    // Certified fast path (issue #560 round 5): when the sidecar
+    // certifies exactly the body bytes, compare in O(1) — cold
+    // recovery must not stream the column here (the checksum gate
+    // above already CRCed it; this reuses that verdict via the
+    // memo). Falls through to the streaming compare when no
+    // certified entry covers the body (uncertified partitions).
+    if let Some(want_crc) = pi.source_crc() {
+        let stem = crate::types::column_file_name(column);
+        if let Some(&(_, _, certified_crc)) = certified
+            .iter()
+            .find(|(name, len, _)| *name == stem && *len == pi.body_rows() as u64 * 4)
+        {
+            return certified_crc == want_crc;
+        }
+        return match crc32c_of_prefix(&col_path, pi.body_rows() as u64 * 4) {
+            Ok(crc) => crc == want_crc,
+            // Unreadable/short raw column: cannot verify — keep
+            // the file (the serving path decides; a missing/short
+            // column is recovery's row-count reconciliation).
+            Err(_) => true,
+        };
     }
     use std::io::Read as _;
-    let col_path = storage.join(crate::types::column_file_name(column));
     let Ok(file) = File::open(&col_path) else {
         return true;
     };
@@ -1454,7 +1480,7 @@ fn pending_blob_names(
     pending_cols.iter().map(|c| format!("{c}~var")).collect()
 }
 
-/// Recovery checksum gate (`verify_partition_checksums_recovery`,
+/// Recovery checksum gate (report-based recovery verdict,
 /// #536 — stale-short/recorded-missing tolerated for boot recovery
 /// to complete, malformed sidecar / strict-manifest / CRC mismatch
 /// refused) with pending var-merge publishes (#543) additionally
@@ -1469,13 +1495,23 @@ fn verify_partition_checksums_pending_aware(
     storage: &Path,
     schema: &[ColumnDef],
     pending_cols: &std::collections::HashSet<String>,
-) -> Result<()> {
+) -> Result<crate::partition::integrity::CertifiedCrcs> {
     if pending_cols.is_empty() {
-        return verify_partition_checksums_recovery(storage, schema);
+        let report = verify_partition_checksums_report(storage, schema)?;
+        match report.recovery_corruption() {
+            Some(corruption) => {
+                return Err(Error::CorruptColumnFile(corruption));
+            }
+            None => {
+                let entries = certified_entries_from_report(storage, &report);
+                return Ok(entries);
+            }
+        }
     }
     let report = verify_partition_checksums_report(storage, schema)?;
     let Some(corruption) = report.recovery_corruption() else {
-        return Ok(());
+        let entries = certified_entries_from_report(storage, &report);
+        return Ok(entries);
     };
     if matches!(report.sidecar, ChecksumsSidecarState::Corrupt(_)) {
         return Err(Error::CorruptColumnFile(corruption));
@@ -1487,7 +1523,7 @@ fn verify_partition_checksums_pending_aware(
             return Err(Error::CorruptColumnFile(corruption));
         }
     }
-    Ok(())
+    Ok(certified_entries_from_report(storage, &report))
 }
 
 fn recover_partition_dir_inner(
@@ -1792,7 +1828,7 @@ fn recover_partition_dir_inner(
     // completion below finishes it; live open/scan and every other
     // strict consumer refuse the shape). #543: pending-aware form
     // additionally exempts exactly a pending publish's blob.
-    verify_partition_checksums_pending_aware(&storage, schema, &pending_cols)?;
+    let certified_crcs = verify_partition_checksums_pending_aware(&storage, schema, &pending_cols)?;
     // #388: remember whether a sidecar exists before recovery
     // truncates anything, so a recovery cut can rewrite it
     // (trusted) below instead of leaving a stale longer sidecar
@@ -1908,7 +1944,7 @@ fn recover_partition_dir_inner(
     }
     // #388: recovery itself just truncated/quarantined bytes
     // whose checkpointed prefix it verified above
-    // (`verify_partition_checksums_recovery` gate). Rewrite an existing
+    // (recovery checksum gate above). Rewrite an existing
     // sidecar from the surviving bytes now, under that trusted
     // provenance, so the next checkpoint verifies against the
     // post-recovery lengths instead of refusing the shrinkage
@@ -1981,6 +2017,9 @@ fn recover_partition_dir_inner(
     // (a missing `.attrs` with a complete temp is exactly the case
     // the repair's `exists()` gate would otherwise skip forever).
     attributes::recover_attrs_tmp(path)?;
+    // `certified_crcs` (from the checksum gate's report above)
+    // lets the `.parted` checks below compare CRCs in O(1)
+    // instead of streaming (issue #560 round 5).
     let attrs_path = path.join(".attrs");
     let live_cluster_pi: Option<(String, PartedIndex)> = schema
         .iter()
@@ -1990,7 +2029,7 @@ fn recover_partition_dir_inner(
             // must not derive cluster/sorted attrs state either.
             Ok(Some(pi))
                 if pi.body_rows() <= min_rows
-                    && parted_matches_raw_column(&storage, &column.name, &pi) =>
+                    && parted_matches_raw_column(&storage, &column.name, &pi, &certified_crcs) =>
             {
                 Some((column.name.clone(), pi))
             }
@@ -2014,7 +2053,12 @@ fn recover_partition_dir_inner(
                         && matches!(
                             PartedIndex::load(&storage, name),
                             Ok(Some(pi)) if pi.body_rows() <= min_rows
-                                && parted_matches_raw_column(&storage, name, &pi)
+                                && parted_matches_raw_column(
+                                    &storage,
+                                    name,
+                                    &pi,
+                                    &certified_crcs,
+                                )
                         )
                 }),
             };
@@ -2091,19 +2135,13 @@ fn recover_partition_dir_inner(
     for column in schema.iter().filter(|c| c.ty == ColumnType::Symbol) {
         let gidx_path = GroupIndex::file_path(&storage, &column.name);
         // Structurally invalid files are discarded (existing rule).
-        // A stamped file naming a *different* directory/generation
-        // (issue #560 round 2) is foreign by construction — discard
-        // it here instead of paying slice validation at first use;
-        // the serving path rebuilds. Unstamped (pre-stamp) files are
-        // kept: the serving path slice-validates and re-stamps them.
-        // A stamp-matching file is kept even if its content hash
-        // would fail — recovery does not walk positions; the serving
-        // path's fused hash check owns that verdict.
-        let discard_gidx = gidx_path.exists()
-            && match GroupIndex::load(&storage, &column.name, min_rows) {
-                None => true,
-                Some(gi) => gi.stamp() != 0 && !gi.stamp_matches(&storage, &column.name),
-            };
+        // Provenance is no longer recovery's call (issue #560
+        // round 5): a structurally valid file — foreign, stale or
+        // pre-stamp — is kept here, and the serving gate's
+        // source-column CRC check rebuilds it at first use.
+        // Recovery still does not walk positions.
+        let discard_gidx =
+            gidx_path.exists() && GroupIndex::load(&storage, &column.name, min_rows).is_none();
         if discard_gidx {
             let _ = fs::remove_file(&gidx_path);
             report.discarded_gidx.push(column.name.clone());
@@ -2118,7 +2156,7 @@ fn recover_partition_dir_inner(
             let invalid = match PartedIndex::load(&storage, &column.name) {
                 Ok(Some(pi)) => {
                     pi.body_rows() > min_rows
-                        || !parted_matches_raw_column(&storage, &column.name, &pi)
+                        || !parted_matches_raw_column(&storage, &column.name, &pi, &certified_crcs)
                 }
                 _ => true,
             };

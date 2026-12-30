@@ -391,14 +391,14 @@ fn stamped_gidx_setup() -> (tempfile::TempDir, Date, u32, u32, std::path::PathBu
         assert_eq!(gi.positions(bbb), &[2, 3], "setup BBB");
         gidx_path = esuyo_tsdb::GroupIndex::file_path(part.storage_dir(), "sym");
         drop(gi);
-        // Stamp sanity: the persisted file must carry a stamp for
-        // this directory (round-2 format).
+        // Stamp sanity: the persisted file must carry a round-5
+        // source-CRC stamp (issue #560).
         let on_disk =
             esuyo_tsdb::GroupIndex::load(part.storage_dir(), "sym", 4).expect("load persisted");
         assert_ne!(on_disk.stamp(), 0, "saved index must be stamped");
         assert!(
-            on_disk.stamp_matches(part.storage_dir(), "sym"),
-            "saved stamp must name this directory"
+            on_disk.source_crc().is_some(),
+            "saved stamp must carry the source-column CRC"
         );
         drop(on_disk);
         // As in the #560 probe, no certification sidecar may vouch
@@ -409,12 +409,13 @@ fn stamped_gidx_setup() -> (tempfile::TempDir, Date, u32, u32, std::path::PathBu
     (dir, date, aaa, bbb, gidx_path)
 }
 
-/// Round 2 (issue #560): a pre-stamp (zero stamp+hash) but otherwise
-/// valid `.gidx` — the upgrade path for files written by main — is
-/// slice-validated once, served without a rebuild, and re-stamped
-/// best-effort so later cold loads take the O(1) fast path.
+/// Round 5 (issue #560): a pre-stamp (zero stamp+hash) `.gidx` —
+/// the upgrade path for files written by main or rounds 2-4 —
+/// carries no source CRC, so the serving gate rebuilds it once
+/// (correct rows throughout) and the rebuild re-stamps the file
+/// with the live column CRC for later cold loads.
 #[test]
-fn unstamped_valid_gidx_is_validated_and_restamped_without_rebuild() {
+fn unstamped_gidx_is_rebuilt_once_and_restamped() {
     let (dir, date, aaa, bbb, gidx_path) = stamped_gidx_setup();
     let mut bytes = std::fs::read(&gidx_path).expect("read gidx");
     bytes[32..48].copy_from_slice(&[0u8; 16]);
@@ -434,14 +435,17 @@ fn unstamped_valid_gidx_is_validated_and_restamped_without_rebuild() {
     assert_eq!(gi.positions(aaa), &[0, 1]);
     assert_eq!(gi.positions(bbb), &[2, 3]);
     assert_eq!(
-        builds, 0,
-        "slice-valid unstamped index must be served, not rebuilt"
+        builds, 1,
+        "unstamped index has no source CRC: rebuilt exactly once (builds={builds})"
     );
     drop(gi);
-    // Re-stamped best-effort on the fallback path.
+    // The rebuild re-stamps the file with the live CRC.
     let restamped = esuyo_tsdb::GroupIndex::load(&storage, "sym", 4).expect("load after restamp");
-    assert_ne!(restamped.stamp(), 0, "fallback must re-stamp the file");
-    assert!(restamped.stamp_matches(&storage, "sym"));
+    assert_ne!(restamped.stamp(), 0, "rebuild must re-stamp the file");
+    assert!(
+        restamped.source_crc().is_some(),
+        "rebuilt file must carry the source CRC"
+    );
 }
 
 /// Round 2 (issue #560): a stamped `.gidx` whose offsets table was
@@ -480,9 +484,9 @@ fn tampered_offsets_gidx_falls_back_to_rebuild() {
 /// with identical offsets must not pass the stamp. Root A interns
 /// AAA first (AAA=0 → [0,1]); root B interns BBB first (BBB=0,
 /// AAA=1 → AAA=[0,1], BBB=[2,3]). Both offsets tables are
-/// `[0, 2, 4, 4]`, so the round-2 stamp+hash collide; the
-/// dictionary-derived identity in the stamp must separate them
-/// (round 4: replicated-content identity, replica-stable).
+/// `[0, 2, 4, 4]`, so path/dictionary/count-based stamps collide;
+/// the round-5 source-column CRC separates them because the
+/// column bytes themselves differ.
 #[test]
 fn cross_root_foreign_gidx_is_rejected_not_served() {
     let date = Date::new(2026, 1, 2).expect("date");
@@ -521,13 +525,19 @@ fn cross_root_foreign_gidx_is_rejected_not_served() {
         drop(gi);
         drop(part);
     }
-    // Direct stamp evidence: A's stamp must not match B's directory.
+    // Direct stamp evidence (round 5): the two files' source
+    // CRCs differ because the symbol-ID assignment differs, so
+    // the columns' bytes differ.
     let loaded_a = esuyo_tsdb::GroupIndex::load(&storage_a, "sym", 4).expect("load A gidx bytes");
-    assert!(
-        !loaded_a.stamp_matches(&storage_b, "sym"),
-        "cross-root stamp must differ (different dictionary assignment)"
+    let loaded_b = esuyo_tsdb::GroupIndex::load(&storage_b, "sym", 4).expect("load B gidx bytes");
+    assert_ne!(
+        loaded_a.source_crc(),
+        loaded_b.source_crc(),
+        "cross-root source CRCs must differ (different dictionary assignment)"
     );
+    assert!(loaded_a.source_crc().is_some() && loaded_b.source_crc().is_some());
     drop(loaded_a);
+    drop(loaded_b);
     // Plant A's index over B's at the same relative path.
     std::fs::write(
         esuyo_tsdb::GroupIndex::file_path(&storage_b, "sym"),
@@ -554,6 +564,285 @@ fn cross_root_foreign_gidx_is_rejected_not_served() {
         builds >= 1,
         "cross-root foreign gidx must be rebuilt (builds={builds})"
     );
+}
+
+/// Seed one root with primed dictionary order AAA,BBB,CCC,DDD and
+/// the given row order; returns (dir, date, storage, gidx bytes,
+/// aaa_id). Counts per symbol are the caller's to keep equal.
+fn seed_primed_root(order: &[&str]) -> (tempfile::TempDir, Date, std::path::PathBuf, Vec<u8>, u32) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let date = Date::new(2026, 1, 2).expect("date");
+    let aaa;
+    let storage;
+    let gidx;
+    {
+        let db = Database::open(dir.path()).expect("open db");
+        let mut table = db.create_table("t", schema()).expect("create table");
+        // Prime the dictionary in the SAME order in every root, so
+        // the dictionary files are byte-identical across roots.
+        for s in ["AAA", "BBB", "CCC", "DDD"] {
+            table.intern_symbol(s).expect("prime dictionary");
+        }
+        append_syms(&mut table, date, order);
+        aaa = table.intern_symbol("AAA").expect("AAA id");
+        table.close_partition(date).expect("close");
+        let part = table.partition(date).expect("partition");
+        let gi = part.group_index("sym").expect("materialize gidx");
+        drop(gi);
+        storage = part.storage_dir().to_path_buf();
+        gidx = std::fs::read(esuyo_tsdb::GroupIndex::file_path(&storage, "sym"))
+            .expect("read own gidx");
+        drop(part);
+    }
+    (dir, date, storage, gidx, aaa)
+}
+
+/// Review3 (issue #560 round 5): two databases with IDENTICAL
+/// dictionaries and IDENTICAL per-symbol counts (hence identical
+/// offsets tables) but different row order. Planting A's `.gidx`
+/// over B's must not serve wrong rows — with the `.checksums`
+/// sidecar removed (the #560 probe shape) and with it left in
+/// place when present (certified path). Negative control: on the
+/// round-4 tree both variants return 0 AAA rows instead of 4.
+#[test]
+fn same_dictionary_foreign_gidx_is_rejected() {
+    let mut order_a: Vec<&str> = Vec::new();
+    order_a.extend(["AAA"; 4]);
+    order_a.extend(["BBB"; 4]);
+    order_a.extend(["CCC"; 16]);
+    order_a.extend(["DDD"; 16]);
+    let mut order_b: Vec<&str> = Vec::new();
+    order_b.extend(["BBB"; 4]);
+    order_b.extend(["AAA"; 4]);
+    order_b.extend(["CCC"; 16]);
+    order_b.extend(["DDD"; 16]);
+    let (_dir_a, _date_a, storage_a, gidx_a, _aaa_a) = seed_primed_root(&order_a);
+    let (dir_b, date_b, storage_b, gidx_b, aaa_b) = seed_primed_root(&order_b);
+
+    // Evidence: identical offsets/hash shape, different source CRCs
+    // and different positions payloads.
+    let loaded_a = esuyo_tsdb::GroupIndex::load(&storage_a, "sym", 40).expect("load A");
+    let loaded_b = esuyo_tsdb::GroupIndex::load(&storage_b, "sym", 40).expect("load B");
+    assert_eq!(
+        loaded_a.content_hash(),
+        loaded_b.content_hash(),
+        "setup: offsets tables identical (the round-4 collision shape)"
+    );
+    assert_ne!(
+        loaded_a.source_crc(),
+        loaded_b.source_crc(),
+        "setup: source CRCs must differ (different row order)"
+    );
+    assert_ne!(gidx_a, gidx_b, "setup: positions payloads differ");
+    drop(loaded_a);
+    drop(loaded_b);
+
+    for remove_sidecar in [true, false] {
+        // (Re)plant A's index over B's.
+        std::fs::write(
+            esuyo_tsdb::GroupIndex::file_path(&storage_b, "sym"),
+            &gidx_a,
+        )
+        .expect("plant A gidx over B");
+        if remove_sidecar {
+            let _ = std::fs::remove_file(storage_b.join(".checksums"));
+        }
+        let db = Database::open(dir_b.path()).expect("reopen B");
+        let table = db.table("t").expect("table B");
+        let part = table.partition(date_b).expect("partition B");
+        let gi = part.group_index("sym").expect("group_index B");
+        let builds = part.group_index_build_count();
+        eprintln!(
+            "PROBE560 same_dict_foreign remove_sidecar={remove_sidecar} builds={builds} pos_aaa={:?} expected=[4, 5, 6, 7]",
+            gi.positions(aaa_b)
+        );
+        assert_eq!(
+            gi.positions(aaa_b),
+            &[4, 5, 6, 7],
+            "same-dictionary foreign gidx must not hide B's AAA rows (remove_sidecar={remove_sidecar})"
+        );
+        assert!(
+            builds >= 1,
+            "foreign gidx must be rebuilt (builds={builds}, remove_sidecar={remove_sidecar})"
+        );
+        drop(gi);
+    }
+}
+
+/// Review3 whole-copy variant: a recursive copy of A with B's
+/// stamped `.gidx` planted at the same relative path must answer
+/// A's rows. Negative control: fails on the round-4 tree.
+#[test]
+fn whole_copy_with_foreign_gidx_is_rejected() {
+    let mut order_a: Vec<&str> = Vec::new();
+    order_a.extend(["AAA"; 4]);
+    order_a.extend(["BBB"; 4]);
+    order_a.extend(["CCC"; 16]);
+    order_a.extend(["DDD"; 16]);
+    let mut order_b: Vec<&str> = Vec::new();
+    order_b.extend(["BBB"; 4]);
+    order_b.extend(["AAA"; 4]);
+    order_b.extend(["CCC"; 16]);
+    order_b.extend(["DDD"; 16]);
+    let (dir_a, date_a, _storage_a, _gidx_a, aaa_a) = seed_primed_root(&order_a);
+    let (_dir_b, _date_b, _storage_b, gidx_b, _aaa_b) = seed_primed_root(&order_b);
+
+    let copy_root = tempfile::tempdir().expect("copy root");
+    copy_dir_all(dir_a.path(), copy_root.path());
+    let copy_storage = copy_root
+        .path()
+        .join("2026.01.02")
+        .join("t")
+        .join("gen-000001");
+    // The live generation dir name is discovered, not assumed:
+    // find the planted target by locating A's own sym.gidx.
+    let target = find_file_named(&copy_root.path().join("2026.01.02"), "sym.gidx")
+        .expect("copied gidx present");
+    let _ = copy_storage;
+    std::fs::write(&target, &gidx_b).expect("plant B gidx into A copy");
+    let _ = std::fs::remove_file(target.parent().expect("parent").join(".checksums"));
+
+    let db = Database::open(copy_root.path()).expect("open A copy");
+    let table = db.table("t").expect("table");
+    let part = table.partition(date_a).expect("partition");
+    let gi = part.group_index("sym").expect("group_index copy");
+    let builds = part.group_index_build_count();
+    eprintln!(
+        "PROBE560 whole_copy_foreign builds={builds} pos_aaa={:?} expected=[0, 1, 2, 3]",
+        gi.positions(aaa_a)
+    );
+    assert_eq!(
+        gi.positions(aaa_a),
+        &[0, 1, 2, 3],
+        "whole-copy foreign gidx must not hide A's AAA rows"
+    );
+    assert!(
+        builds >= 1,
+        "whole-copy foreign gidx must be rebuilt (builds={builds})"
+    );
+}
+
+/// Replica identity under the round-5 stamp: identical columns
+/// (same dictionary, same rows) in two independent roots produce
+/// byte-identical `.gidx` files — no path/generation/random bits.
+#[test]
+fn identical_columns_produce_byte_identical_gidx_across_roots() {
+    let order: Vec<&str> = vec!["AAA", "BBB", "AAA", "CCC", "BBB", "AAA"];
+    let (_d1, _dt1, _s1, g1, _) = seed_primed_root(&order);
+    let (_d2, _dt2, _s2, g2, _) = seed_primed_root(&order);
+    assert_eq!(
+        g1, g2,
+        "same column bytes must produce byte-identical .gidx anywhere"
+    );
+}
+
+/// `.parted` analogue of the review3 case: two clustered roots
+/// with the same dictionary but different per-symbol counts seal
+/// to different bodies; planting A's `.parted` over B's must not
+/// serve A's slices for B's rows.
+#[test]
+fn same_dictionary_foreign_parted_is_rejected() {
+    fn clustered_root(
+        order: &[&str],
+    ) -> (
+        tempfile::TempDir,
+        Date,
+        std::path::PathBuf,
+        Vec<u8>,
+        u32,
+        u32,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let date = Date::new(2026, 1, 1).expect("date");
+        let aaa;
+        let bbb;
+        let storage;
+        let parted;
+        {
+            let db = Database::open(dir.path()).expect("open db");
+            let mut table = db
+                .create_table_with_options("trades", schema(), Some("sym".to_string()))
+                .expect("create clustered");
+            for s in ["AAA", "BBB"] {
+                table.intern_symbol(s).expect("prime dictionary");
+            }
+            append_syms(&mut table, date, order);
+            aaa = table.intern_symbol("AAA").expect("AAA id");
+            bbb = table.intern_symbol("BBB").expect("BBB id");
+            table.seal_partition(date).expect("seal");
+            let part = table.partition(date).expect("partition");
+            storage = part.storage_dir().to_path_buf();
+            parted = std::fs::read(storage.join("sym.parted")).expect("read own parted");
+            drop(part);
+        }
+        (dir, date, storage, parted, aaa, bbb)
+    }
+    // A: AAAx3 BBBx1 -> AAA slice 0..3. B: AAAx1 BBBx3 -> AAA 0..1, BBB 1..4.
+    let (_da, _dta, _sa, parted_a, _aaa_a, _bbb_a) = clustered_root(&["AAA", "AAA", "AAA", "BBB"]);
+    let (dir_b, date_b, storage_b, _parted_b, aaa_b, bbb_b) =
+        clustered_root(&["AAA", "BBB", "BBB", "BBB"]);
+
+    std::fs::write(storage_b.join("sym.parted"), &parted_a).expect("plant A parted over B");
+    let db = Database::open(dir_b.path()).expect("reopen B");
+    let table = db.table("trades").expect("table B");
+    let part = table.partition(date_b).expect("partition B");
+    let served = part
+        .parted_index("sym")
+        .expect("parted load must not refuse");
+    match served {
+        Some(pi) => {
+            eprintln!(
+                "PROBE560 same_dict_foreign_parted slices=({:?}, {:?}) expected AAA 0..1 BBB 1..4",
+                pi.slice(aaa_b),
+                pi.slice(bbb_b)
+            );
+            assert_eq!(
+                pi.slice(aaa_b),
+                0..1,
+                "foreign parted AAA slice must not serve"
+            );
+            assert_eq!(
+                pi.slice(bbb_b),
+                1..4,
+                "foreign parted BBB slice must not serve"
+            );
+        }
+        None => {
+            // Ignoring the foreign index (scan fallback) is also safe.
+        }
+    }
+    let slice = part.symbol_column("sym").expect("sym slice");
+    assert_eq!(slice, &[aaa_b, bbb_b, bbb_b, bbb_b], "B true slice");
+}
+
+/// Tail beyond the sealed body: appends after clustering extend
+/// the unordered tail; the `.parted` body slices and the grouped
+/// index over all rows must stay correct.
+#[test]
+fn parted_body_and_tail_stay_correct_after_append() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(dir.path()).expect("open db");
+    let mut table = db
+        .create_table_with_options("trades", schema(), Some("sym".to_string()))
+        .expect("create clustered");
+    let date = Date::new(2026, 1, 1).expect("date");
+    append_syms(&mut table, date, &["AAA", "AAA", "BBB", "BBB"]);
+    let aaa = table.intern_symbol("AAA").expect("AAA id");
+    let bbb = table.intern_symbol("BBB").expect("BBB id");
+    table.seal_partition(date).expect("seal");
+    // Append a tail (BBB, AAA) after the clustered body.
+    append_syms(&mut table, date, &["BBB", "AAA"]);
+    let part = table.partition(date).expect("partition");
+    let pi = part
+        .parted_index("sym")
+        .expect("parted load")
+        .expect("parted present");
+    assert_eq!(pi.body_rows(), 4, "body stays the sealed prefix");
+    assert_eq!(pi.slice(aaa), 0..2, "AAA body slice");
+    assert_eq!(pi.slice(bbb), 2..4, "BBB body slice");
+    let gi = part.group_index("sym").expect("group_index over body+tail");
+    assert_eq!(gi.positions(aaa), &[0, 1, 5], "AAA positions incl. tail");
+    assert_eq!(gi.positions(bbb), &[2, 3, 4], "BBB positions incl. tail");
 }
 
 fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {

@@ -122,6 +122,14 @@ pub struct Partition {
     /// (dir, sidecar version) at construction; compressed
     /// generations are CRC-validated by their containers instead.
     checksum_error: Option<String>,
+    /// Certified sidecar `(stem, len, crc)` entries captured at
+    /// construction from the same memoized verification pass as
+    /// `checksum_error` (issue #560 round 5). Empty for compressed
+    /// generations and uncertified partitions. The derived-index
+    /// gates compare stored source CRCs against these in O(1);
+    /// entries stay valid under appends (certified prefixes are
+    /// never rewritten in place by engine paths).
+    certified_crcs: Vec<(crate::types::FileStem, u64, u32)>,
     /// #468 damaged verdict pinned by `Table::partition` when the
     /// owning database's recovery skipped this partition: surfaced
     /// by `row_count`/`live_row_count`/column reads as
@@ -143,6 +151,11 @@ impl Partition {
         } else {
             None
         };
+        let certified_crcs = if compression.plan.is_none() {
+            partition_certified_crcs(&storage_dir, &schema)
+        } else {
+            Vec::new()
+        };
         Partition {
             path,
             storage_dir,
@@ -155,6 +168,7 @@ impl Partition {
             decoded: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             cz_mmaps: Arc::new((0..column_count).map(|_| OnceLock::new()).collect()),
             checksum_error,
+            certified_crcs,
             opened: Mutex::new(Vec::new()),
             attrs_cache: Arc::new(Mutex::new(None)),
             gidx_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -281,25 +295,34 @@ impl Partition {
         if pi.body_rows() > self.metadata_row_count()? {
             return Ok(None);
         }
-        // Fast path (issue #560 round 2): a writer-stamped file
-        // whose stamp names this directory/column and whose content
-        // hash matches its offsets payload is served without reading
-        // the column slice at all. Otherwise verify against the live
-        // slice before serving (round 1): an index that cannot be
-        // read back (no such symbol column, undecodable column)
-        // cannot be verified, so it is ignored rather than trusted;
-        // the scan fallback surfaces any real column error itself. A
-        // mismatching-but-clustered body is rebuilt from the slice;
-        // a mismatching unclustered body is ignored. A slice-valid
-        // unstamped file on a closed partition is re-stamped
-        // best-effort so later loads take the fast path.
-        let pi = if pi.stamp_valid_for(&self.storage_dir, column) {
+        // Fast path (issue #560 round 5): a file whose stored
+        // source-column CRC (over the first `body_rows * 4` bytes)
+        // equals the certified/expected CRC AND whose content hash
+        // matches its offsets payload is served without reading
+        // the column slice when the CRC is certified. Otherwise
+        // verify against the live slice before serving: an index
+        // that cannot be read back (no such symbol column,
+        // undecodable column) cannot be verified, so it is ignored
+        // rather than trusted; the scan fallback surfaces any real
+        // column error itself. A mismatching-but-clustered body is
+        // rebuilt from the slice; a mismatching unclustered body
+        // is ignored. A slice-valid file without a usable CRC
+        // stamp on a closed partition is re-saved with the live
+        // CRC so later loads take the fast path.
+        let body_rows = pi.body_rows();
+        let certified = self.certified_crc(column, body_rows * 4);
+        let pi = if certified.is_some_and(|crc| pi.stamp_valid_for_crc(crc)) {
             pi
         } else {
             let Ok(slice) = self.symbol_column(column) else {
                 return Ok(None);
             };
             if pi.matches_slice(slice) {
+                let mut pi = pi;
+                let crc = certified.unwrap_or_else(|| {
+                    attributes::symbol_slice_crc(&slice[..body_rows.min(slice.len())])
+                });
+                pi.set_source_crc(crc);
                 if self.is_closed() {
                     let _ = pi.save(&self.storage_dir, column);
                 }
@@ -383,6 +406,7 @@ impl Partition {
             cz_mmaps: Arc::clone(&self.cz_mmaps),
             tier_pin: self.tier_pin.clone(),
             checksum_error: self.checksum_error.clone(),
+            certified_crcs: self.certified_crcs.clone(),
             damaged_error: self.damaged_error.clone(),
         }
     }
@@ -666,32 +690,28 @@ impl Partition {
             // permutation walk happens here, at first use (once per
             // cached index), not at open/recovery.
             //
-            // Fast path (issue #560 round 2): a writer-stamped file
-            // whose identity stamp names this exact storage
-            // directory/column AND whose header/offsets content
-            // hash matches is served after main's existing
-            // permutation walk (no slice reads, no per-position
-            // hashing — measured over the +2% budget at 20M rows).
-            // A foreign-generation `.gidx` copied here carries
-            // another directory's stamp and never reaches it.
+            // Fast path (issue #560 round 5): a file whose stored
+            // source-column CRC equals the expected CRC for THIS
+            // column's live bytes (certified sidecar entry when
+            // its recorded length covers exactly `rows * 4` bytes,
+            // else CRC32C over the slice in hand) AND whose
+            // header/offsets content hash matches is served after
+            // main's existing permutation walk — no slice
+            // validation, no per-position hashing (measured over
+            // the +2% budget at 20M rows in round 2). A foreign
+            // `.gidx` built from different row→symbol assignment
+            // carries a different source CRC and never reaches it,
+            // whatever directory or dictionary it came from.
             //
-            // Fallback (unstamped pre-stamp files, stamp mismatch,
-            // hash mismatch): full slice validation
-            // (`validate_against`) exactly as round 1; a file that
-            // passes is re-stamped best-effort so later cold loads
-            // take the fast path. Anything failing validation (or
-            // unverifiable because the slice cannot be read) rebuilds
-            // (and re-persists) below instead of being trusted.
+            // Anything else (pre-round-5 stamp, CRC mismatch,
+            // hash mismatch) rebuilds (and re-persists) below:
+            // `build` stamps the fresh CRC, so one rebuild heals
+            // the file for later cold loads.
             GroupIndex::load(&self.storage_dir, column, rows).and_then(|gi| {
-                if gi.stamp_matches(&self.storage_dir, column)
+                let expected = self.expected_symbol_crc(column, rows)?;
+                if gi.source_crc_matches(expected)
                     && gi.validate_positions_with_hash(gi.content_hash())
                 {
-                    return Some(gi);
-                }
-                let slice = self.symbol_column(column).ok()?;
-                let slice = &slice[..rows.min(slice.len())];
-                if gi.validate_against(slice) {
-                    let _ = gi.save(&self.storage_dir, column);
                     Some(gi)
                 } else {
                     None
@@ -725,6 +745,43 @@ impl Partition {
         }
         cache.insert(column.to_string(), Arc::clone(&arc));
         Ok(arc)
+    }
+
+    /// Certified sidecar CRC for `column`'s file when a verified
+    /// entry covers exactly `len` bytes (issue #560 round 5).
+    pub(crate) fn certified_crc(&self, column: &str, len: usize) -> Option<u32> {
+        let stem = crate::types::column_file_name(column);
+        self.certified_crc_for_stem(&stem, len as u64)
+    }
+
+    /// Certified sidecar CRC for an exact file stem (e.g. a
+    /// variable column's `~var` blob) covering exactly `len`
+    /// bytes — the stem-keyed form of [`Self::certified_crc`].
+    pub(crate) fn certified_crc_for_stem(
+        &self,
+        stem: &crate::types::FileStem,
+        len: u64,
+    ) -> Option<u32> {
+        self.certified_crcs
+            .iter()
+            .find(|(name, recorded_len, _)| name == stem && *recorded_len == len)
+            .map(|(_, _, crc)| *crc)
+    }
+
+    /// Expected source-column CRC for a `.gidx` over `rows` rows
+    /// of `column` (issue #560 round 5): the certified sidecar
+    /// CRC when it covers exactly `rows * 4` bytes, else CRC32C
+    /// over the live slice (the fallback for uncertified / legacy
+    /// / compressed generations). `None` when the slice cannot
+    /// be read at exactly `rows` — the caller then rebuilds from
+    /// the slice below, which surfaces the real error.
+    fn expected_symbol_crc(&self, column: &str, rows: usize) -> Option<u32> {
+        if let Some(crc) = self.certified_crc(column, rows * 4) {
+            return Some(crc);
+        }
+        let slice = self.symbol_column(column).ok()?;
+        let slice = slice.get(..rows)?;
+        Some(attributes::symbol_slice_crc(slice))
     }
 
     /// Number of group indexes actually built (not loaded from disk)

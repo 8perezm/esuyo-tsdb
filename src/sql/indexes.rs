@@ -721,44 +721,89 @@ impl SecondaryIndex {
         Some(out)
     }
 
-    /// Writer-side identity stamp for a sidecar (issue #560
-    /// round 2): binds the partition directory identity (date/
-    /// table, via `derived_index_stamp`), the index name and the
-    /// generation name. Checked in `load_sidecar` in O(1) — this
-    /// replaces round 1's per-entry re-encoding of every loaded
-    /// entry from the live slices, which cost an O(rows) slice
-    /// read + key encode on every cold sidecar load. A sidecar
-    /// copied from another partition or another generation of the
-    /// same partition carries a different stamp and is treated as
-    /// absent (faithful rebuild), even when its generation name
-    /// (`gen-000001`, reused by every partition) and row count
-    /// happen to match. Payload integrity remains the header
-    /// checksum, which now also covers the stamp.
-    fn sidecar_stamp(dir: &std::path::Path, index_name: &str, generation: &str) -> u64 {
-        // `usize::MAX` span: sidecar entries may encode any symbol
-        // IDs, so the stamp binds the whole dictionary prefix
-        // (issue #560 round 4 — dictionary-derived, replica-stable).
-        let mut h = crate::attributes::derived_index_stamp(dir, index_name, usize::MAX);
-        for &b in generation.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    /// Content stamp for a sidecar (issue #560 round 5): FNV
+    /// over the index definition, the covered row count, and the
+    /// CRC32C of every source column file's covered prefix
+    /// (variable columns contribute their offsets prefix and the
+    /// blob prefix it bounds), plus the dictionary identity when
+    /// a key column is a symbol column (sidecar keys encode
+    /// symbol TEXT, so the same IDs under a different dictionary
+    /// assignment must not validate). A sidecar is a function of
+    /// the bytes its entries were encoded from — wherever the
+    /// file came from, it loads only against those exact bytes
+    /// (certified sidecar CRCs make sealed partitions O(1);
+    /// uncertified ones stream the covered prefixes once).
+    /// `None` when a needed CRC cannot be produced (missing /
+    /// short source file): loads reject, writes skip.
+    fn sidecar_stamp(
+        &self,
+        partition: &crate::Partition,
+        schema: &[ColumnDef],
+        rows: usize,
+    ) -> Option<u64> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let storage = partition.storage_dir();
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        parts.push(self.def.definition_sql().into_bytes());
+        parts.push((rows as u64).to_le_bytes().to_vec());
+        let col_indexes = self.def.column_indexes(schema)?;
+        let mut any_symbol = false;
+        for &idx in &col_indexes {
+            let def = &schema[idx];
+            any_symbol |= def.ty == ColumnType::Symbol;
+            let stem = crate::types::column_file_name(&def.name);
+            let file_crc = |stem: &crate::types::FileStem, len: u64| -> Option<u32> {
+                partition.certified_crc_for_stem(stem, len).or_else(|| {
+                    crate::partition::crc32c_of_prefix(&storage.join(stem.as_str()), len).ok()
+                })
+            };
+            if def.is_var_blob_storage() {
+                // Offsets file: first `rows + 1` entries; blob:
+                // the prefix the covered offsets bound.
+                let off_len = (rows as u64 + 1) * 8;
+                let off_crc = file_crc(&stem, off_len)?;
+                let mut f = std::fs::File::open(storage.join(stem.as_str())).ok()?;
+                f.seek(SeekFrom::Start(rows as u64 * 8)).ok()?;
+                let mut raw = [0u8; 8];
+                f.read_exact(&mut raw).ok()?;
+                let blob_len = u64::from_le_bytes(raw);
+                let blob_stem = crate::types::FileStem::from_encoded(&stem.var_blob_name());
+                let blob_crc = file_crc(&blob_stem, blob_len)?;
+                parts.push(def.name.as_bytes().to_vec());
+                parts.push(off_crc.to_le_bytes().to_vec());
+                parts.push(blob_crc.to_le_bytes().to_vec());
+            } else {
+                let len = rows as u64 * def.width() as u64;
+                let crc = file_crc(&stem, len)?;
+                parts.push(def.name.as_bytes().to_vec());
+                parts.push(crc.to_le_bytes().to_vec());
+            }
         }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        if h == 0 {
-            1
-        } else {
-            h
+        if any_symbol {
+            // Symbol keys encode dictionary TEXT: bind the whole
+            // dictionary (replicated content, `usize::MAX` span)
+            // so the same IDs under another assignment reject.
+            match crate::attributes::dictionary_identity(storage, usize::MAX) {
+                Some((dict_hash, eff, full)) => {
+                    parts.push(dict_hash.to_le_bytes().to_vec());
+                    parts.push(eff.to_le_bytes().to_vec());
+                    parts.push((full as u64).to_le_bytes().to_vec());
+                }
+                None => parts.push(vec![0xdb, 0x00]),
+            }
         }
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let h = Self::fnv1a64(&refs);
+        Some(if h == 0 { 1 } else { h })
     }
 
     // -- sidecar persistence -------------------------------------
     //
     // `<partition-dir>/<index>.sidx`, mirroring `.gidx`: atomic
     // temp-file + rename + fsync-file + fsync-dir publish. Layout
-    // (little-endian): magic `ESUYOIX1` (8) | version u32 (=3;
-    // v1 keys carried styled interval text and v2 had no identity
-    // stamp — both rejected on sight) |
+    // (little-endian): magic `ESUYOIX1` (8) | version u32 (=4;
+    // v1 keys carried styled interval text, v2 had no stamp, v3
+    // stamped path/generation identity — all rejected on sight) |
     // header_len u32 (=52+gen_len) | rows_covered u64 |
     // gen_len u32 | checksum u64 | payload_len u64 | stamp u64 |
     // generation bytes | payload (per entry: key_len u32, key
@@ -789,28 +834,36 @@ impl SecondaryIndex {
     }
 
     /// Persist `entries` (must be sorted by (key, pos)) for
-    /// generation `generation` covering `rows` rows into `dir`.
-    /// Best-effort durability ordering mirrors `.gidx` save.
+    /// generation `generation` covering `rows` rows into the
+    /// partition's directory. Best-effort durability ordering
+    /// mirrors `.gidx` save. When the content stamp cannot be
+    /// produced (missing/short source file) nothing is written —
+    /// the in-memory entries still serve this process.
     fn write_sidecar(
-        dir: &std::path::Path,
-        index_name: &str,
+        &self,
+        partition: &crate::Partition,
+        schema: &[ColumnDef],
         generation: &str,
         rows: usize,
         entries: &[(Vec<u8>, u32)],
     ) -> Result<()> {
+        let dir = partition.path();
+        let index_name = &self.def.name;
         let mut payload: Vec<u8> = Vec::new();
         for (key, pos) in entries {
             payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
             payload.extend_from_slice(key);
             payload.extend_from_slice(&pos.to_le_bytes());
         }
-        let stamp = Self::sidecar_stamp(dir, index_name, generation);
+        let Some(stamp) = self.sidecar_stamp(partition, schema, rows) else {
+            return Ok(());
+        };
         let stamp_bytes = stamp.to_le_bytes();
         let checksum = Self::fnv1a64(&[&stamp_bytes, generation.as_bytes(), &payload]);
         let header_len = 52u32 + generation.len() as u32;
         let mut bytes: Vec<u8> = Vec::with_capacity(header_len as usize + payload.len());
         bytes.extend_from_slice(b"ESUYOIX1");
-        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
         bytes.extend_from_slice(&header_len.to_le_bytes());
         bytes.extend_from_slice(&(rows as u64).to_le_bytes());
         bytes.extend_from_slice(&(generation.len() as u32).to_le_bytes());
@@ -840,11 +893,14 @@ impl SecondaryIndex {
     /// coverage mismatch, unsorted or out-of-range entries).
     #[allow(clippy::type_complexity)]
     fn load_sidecar(
-        dir: &std::path::Path,
-        index_name: &str,
+        &self,
+        partition: &crate::Partition,
+        schema: &[ColumnDef],
         generation: &str,
         avail_rows: usize,
     ) -> Option<(usize, Vec<(Vec<u8>, u32)>)> {
+        let dir = partition.path();
+        let index_name = &self.def.name;
         let bytes = std::fs::read(Self::sidecar_path(dir, index_name)).ok()?;
         if bytes.len() < 52 || bytes.get(0..8)? != b"ESUYOIX1" {
             return None;
@@ -856,14 +912,16 @@ impl SecondaryIndex {
         let checksum = u64::from_le_bytes(bytes.get(28..36)?.try_into().ok()?);
         let payload_len = u64::from_le_bytes(bytes.get(36..44)?.try_into().ok()?) as usize;
         let stamp = u64::from_le_bytes(bytes.get(44..52)?.try_into().ok()?);
-        if version != 3 || header_len != 52 + gen_len {
+        if version != 4 || header_len != 52 + gen_len {
             return None;
         }
-        // O(1) identity gate (issue #560 round 2): the stamp must
-        // name this exact directory/index/generation written by
-        // `write_sidecar`. Foreign or pre-stamp (v2) sidecars are
-        // rejected here without touching the column slices.
-        if stamp == 0 || stamp != Self::sidecar_stamp(dir, index_name, generation) {
+        // Content gate (issue #560 round 5): the stamp must match
+        // the index definition + covered rows + source-column
+        // CRCs of THIS partition's live bytes. Foreign, stale or
+        // pre-v4 sidecars are rejected here; sealed partitions
+        // resolve the CRCs from the certified sidecar in O(1).
+        let expected = self.sidecar_stamp(partition, schema, rows)?;
+        if stamp == 0 || stamp != expected {
             return None;
         }
         let gen_end = header_len;
@@ -1059,9 +1117,9 @@ impl SecondaryIndex {
                     // writer-side identity stamp in O(1); a foreign
                     // sidecar is rejected there and falls through to
                     // the faithful rebuild (and rewrite) below.
-                    if let Some((covered, entries)) = Self::load_sidecar(
-                        snap.partition.path(),
-                        &self.def.name,
+                    if let Some((covered, entries)) = self.load_sidecar(
+                        &snap.partition,
+                        schema,
                         &snap.partition.generation_name(),
                         snap.row_count,
                     ) {
@@ -1089,9 +1147,9 @@ impl SecondaryIndex {
                 };
                 entries.sort();
                 if free {
-                    let _ = Self::write_sidecar(
-                        snap.partition.path(),
-                        &self.def.name,
+                    let _ = self.write_sidecar(
+                        &snap.partition,
+                        schema,
                         &snap.partition.generation_name(),
                         snap.row_count,
                         &entries,
@@ -1247,9 +1305,9 @@ impl SecondaryIndex {
         // directory/index/generation and is verified inside
         // `load_sidecar`; a foreign sidecar falls back to the
         // background rebuild below.
-        let Some((covered, entries)) = Self::load_sidecar(
-            partition.path(),
-            &self.def.name,
+        let Some((covered, entries)) = self.load_sidecar(
+            partition,
+            schema,
             &partition.generation_name(),
             source.row_count(),
         ) else {

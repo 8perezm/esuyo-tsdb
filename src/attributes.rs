@@ -529,7 +529,7 @@ static DICT_IDENTITY_CACHE: std::sync::LazyLock<
 /// file. `None` when no ancestor carries a dictionary (bare
 /// directories outside a `Database`): stamps then mix a sentinel
 /// identity, which never collides with a dictionary-derived one.
-fn dictionary_identity(dir: &Path, num_symbols: usize) -> Option<(u64, u64, bool)> {
+pub(crate) fn dictionary_identity(dir: &Path, num_symbols: usize) -> Option<(u64, u64, bool)> {
     // The dictionary is `<root>/sym`, but a partition/generation
     // directory ALSO contains a `sym` column file (raw symbol IDs).
     // Taking the nearest `sym` file would hash 20MB of column data
@@ -597,86 +597,52 @@ fn dictionary_identity(dir: &Path, num_symbols: usize) -> Option<(u64, u64, bool
     }
 }
 
-/// Writer-side identity stamp for derived index files (issue #560
-/// rounds 2-4): a hash of `(dictionary-prefix identity, date,
-/// table, generation, column)` stamped into the file header at
-/// save time and compared in O(1) (plus one cached dictionary
-/// stat/lookup) at load. A `.gidx` / `.parted` copied from another
-/// partition, another generation, or another database whose
-/// symbol-ID assignment differs (same relative path, different
-/// root) carries a different stamp and is rejected without reading
-/// the column slice; the expensive slice validation remains only
-/// as the fallback for unstamped/mismatched files. The generation
-/// component is the trailing `gen-<seq>` number when the last path
-/// component carries one (live `gen-000003`, staging
-/// `.seal-tmp-gen-000003`, `.vacuum-tmp-gen-000003` all map to the
-/// same key), so files saved into a staging directory stamp
-/// identically to the generation they publish into. Round 3 bound
-/// a random per-database identity file instead; that made replica
-/// files differ byte-for-byte where main's are identical (merge
-/// check NO-GO), so round 4 derives identity from the replicated
-/// dictionary content, which replicas share byte-for-byte.
-/// Residual: a foreign index from a database with an identical
-/// dictionary prefix and identical offsets but different row
-/// assignment still collides (positions are not hashed — measured
-/// over the +2% budget); slice validation covers every
-/// unstamped/mismatched file.
-pub(crate) fn derived_index_stamp(dir: &Path, col: &str, num_symbols: usize) -> u64 {
-    let comps: Vec<String> = dir
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let last = comps.last().map(String::as_str).unwrap_or("");
-    let gen_seq: Option<&str> = last.rfind("gen-").and_then(|idx| {
-        let tail = &last[idx + 4..];
-        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            Some(tail)
-        } else {
-            None
-        }
-    });
-    let (date, table, gen_key): (&str, &str, String) = if let Some(seq) = gen_seq {
-        let table = comps
-            .get(comps.len().saturating_sub(2))
-            .map(String::as_str)
-            .unwrap_or("");
-        let date = comps
-            .get(comps.len().saturating_sub(3))
-            .map(String::as_str)
-            .unwrap_or("");
-        (date, table, format!("g{seq}"))
+/// Source-column CRC stamp encoding for derived index headers
+/// (issue #560 round 5): a `.gidx` / `.parted` is a pure function
+/// of the symbol column it was built from, so the header stamp
+/// identifies the INPUT, not the file's provenance: bytes 32..40
+/// hold `(1 << 32) | crc32c(source column bytes)` (0 = none:
+/// in-memory extended indexes and pre-round-5 files, which the
+/// serving path rebuilds once). Rounds 2-4 stamped path /
+/// generation / dictionary identity instead; two databases with
+/// identical dictionaries and per-symbol counts but different row
+/// order then collided (review3 NO-GO: foreign `.gidx` served,
+/// 0 rows instead of 4). The CRC is over replicated bytes, so
+/// leader/replica files stay byte-identical. Collision odds are
+/// ~2^-32 per mismatched pair; forged headers stay with #663.
+pub(crate) const SOURCE_CRC_STAMP_FLAG: u64 = 1 << 32;
+
+pub(crate) fn encode_source_crc_stamp(crc: Option<u32>) -> u64 {
+    SOURCE_CRC_STAMP_FLAG | u64::from(crc.unwrap_or(0))
+}
+
+pub(crate) fn decode_source_crc_stamp(stamp: u64) -> Option<u32> {
+    if stamp & SOURCE_CRC_STAMP_FLAG != 0 {
+        Some(stamp as u32)
     } else {
-        let date = comps
-            .get(comps.len().saturating_sub(2))
-            .map(String::as_str)
-            .unwrap_or("");
-        (date, last, format!("raw:{last}"))
-    };
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [date, table, gen_key.as_str(), col] {
-        for &b in part.as_bytes() {
-            h = stamp_mix(h, b as u64);
-        }
-        h = stamp_mix(h, 0xff);
+        None
     }
-    // Round 4: bind the replicated dictionary prefix (see
-    // `dictionary_identity`). The marker distinguishes
-    // "dictionary-derived" from "no dictionary" (sentinel).
-    match dictionary_identity(dir, num_symbols) {
-        Some((dict_hash, eff, full)) => {
-            h = stamp_mix(h, 0xdb01);
-            h = stamp_mix(h, dict_hash);
-            h = stamp_mix(h, eff);
-            h = stamp_mix(h, full as u64);
-        }
-        None => {
-            h = stamp_mix(h, 0xdb00);
-        }
+}
+
+/// CRC32C over a symbol slice's on-disk (little-endian) bytes —
+/// the same bytes a certified `.checksums` sidecar entry covers
+/// for the column file. Column slices borrow the mmap directly
+/// (the codebase's LE cast), so on little-endian targets this is
+/// a zero-copy reinterpretation; big-endian hosts convert.
+pub(crate) fn symbol_slice_crc(symbols: &[u32]) -> u32 {
+    #[cfg(target_endian = "little")]
+    {
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(symbols.as_ptr().cast::<u8>(), symbols.len() * 4) };
+        crate::partition::crc32c_fast(bytes)
     }
-    if h == 0 {
-        1
-    } else {
-        h
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut bytes = Vec::with_capacity(symbols.len() * 4);
+        for &v in symbols {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        crate::partition::crc32c_fast(&bytes)
     }
 }
 
@@ -692,11 +658,11 @@ pub(crate) fn derived_index_stamp(dir: &Path, col: &str, num_symbols: usize) -> 
 /// main's walk is memory-bound at ~2 ns/row. Positions integrity
 /// on the fast path is the permutation walk itself (main's
 /// existing check: range, per-group ascending, exact cover);
-/// provenance (foreign/stale copy) is the identity stamp. A
-/// same-directory adversary who swaps positions keeping a valid
-/// permutation *and* forges the stamp is outside the accidental
-/// corruption class this design targets — slice validation
-/// remains the fallback for every unstamped/mismatched file.
+/// provenance (foreign/stale copy) is the source-column CRC
+/// stamp (round 5). A same-directory adversary who swaps
+/// positions keeping a valid permutation *and* forges the
+/// stamp is outside the accidental corruption class this
+/// design targets (#663).
 fn group_content_hash(offsets: &[u64], row_count: usize, num_symbols: usize) -> u64 {
     let mut lanes = HASH_LANE_SEEDS;
     lanes[0] = stamp_mix(lanes[0], row_count as u64);
@@ -753,9 +719,11 @@ pub struct GroupIndex {
     row_count: usize,
     /// Number of distinct symbol ids spanned (max symbol id + 1).
     num_symbols: usize,
-    /// Writer-side identity stamp from the file header (0 when this
-    /// index was built in memory or loaded from a pre-stamp file).
-    stamp: u64,
+    /// CRC32C of the source symbol column this index was built
+    /// from (`None` for extended in-memory indexes and
+    /// pre-round-5 files). The header stamp encodes it as
+    /// `(1 << 32) | crc` (issue #560 round 5).
+    source_crc: Option<u32>,
     /// Content hash (offsets+positions) from the file header
     /// (0 likewise).
     content_hash: u64,
@@ -835,7 +803,7 @@ impl GroupIndex {
             positions: PosStorage::Owned(positions),
             row_count: symbols.len(),
             num_symbols,
-            stamp: 0,
+            source_crc: Some(symbol_slice_crc(symbols)),
             content_hash: 0,
         })
     }
@@ -942,7 +910,7 @@ impl GroupIndex {
             positions: PosStorage::Owned(positions),
             row_count: self.row_count + appended.len(),
             num_symbols,
-            stamp: 0,
+            source_crc: None,
             content_hash: 0,
         })
     }
@@ -993,10 +961,19 @@ impl GroupIndex {
         dir.join(format!("{}.gidx", crate::types::column_file_name(col)))
     }
 
-    /// Writer-side identity stamp read from the file header
-    /// (0 for in-memory builds and pre-stamp files).
+    /// Encoded source-CRC stamp (issue #560 round 5): nonzero
+    /// exactly when this index knows the CRC of the column it was
+    /// built from (built in memory, or loaded from a round-5+
+    /// file). Pre-round-5 files decode to 0 here.
     pub fn stamp(&self) -> u64 {
-        self.stamp
+        encode_source_crc_stamp(self.source_crc)
+    }
+
+    /// CRC32C of the source symbol column (see the `source_crc`
+    /// field): the value the serving gate compares against the
+    /// certified/expected column CRC.
+    pub fn source_crc(&self) -> Option<u32> {
+        self.source_crc
     }
 
     /// Content hash read from the file header (0 likewise).
@@ -1004,19 +981,19 @@ impl GroupIndex {
         self.content_hash
     }
 
-    /// Whether this index carries a stamp matching `dir`/`col`
-    /// (issue #560 round 2 fast path gate, part 1 of 2; the caller
-    /// must still run the permutation walk + offsets-hash check
-    /// via [`Self::validate_positions_with_hash`]).
-    pub fn stamp_matches(&self, dir: &Path, col: &str) -> bool {
-        self.stamp != 0 && self.stamp == derived_index_stamp(dir, col, self.num_symbols)
+    /// Whether this index's source CRC equals `expected` (issue
+    /// #560 round 5 fast-path gate, part 1 of 2; the caller must
+    /// still run the permutation walk + offsets-hash check via
+    /// [`Self::validate_positions_with_hash`]).
+    pub fn source_crc_matches(&self, expected: u32) -> bool {
+        self.source_crc == Some(expected)
     }
 
     /// Persist to `<dir>/<col>.gidx` atomically (temp + rename).
-    /// Stamps the header (bytes 32..40 identity stamp for `dir`/
-    /// `col`, 40..48 content hash over header fields + offsets) so
-    /// the next cold load can trust the file in O(1) + the existing
-    /// permutation walk instead of validating every slice.
+    /// Stamps the header (bytes 32..40 = source-column CRC,
+    /// issue #560 round 5; 40..48 content hash over header fields
+    /// + offsets) so the next cold load can trust the file given
+    ///   the existing permutation walk, without slice validation.
     pub fn save(&self, dir: &Path, col: &str) -> Result<()> {
         let mut bytes: Vec<u8> =
             Vec::with_capacity(GIDX_HEADER_LEN + self.offsets.len() * 8 + self.positions.len() * 4);
@@ -1026,8 +1003,7 @@ impl GroupIndex {
         header[12..16].copy_from_slice(&(GIDX_HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(self.row_count as u64).to_le_bytes());
         header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
-        header[32..40]
-            .copy_from_slice(&derived_index_stamp(dir, col, self.num_symbols).to_le_bytes());
+        header[32..40].copy_from_slice(&encode_source_crc_stamp(self.source_crc).to_le_bytes());
         header[40..48].copy_from_slice(
             &group_content_hash(&self.offsets, self.row_count, self.num_symbols).to_le_bytes(),
         );
@@ -1112,6 +1088,7 @@ impl GroupIndex {
         }
         let pos_at = GIDX_HEADER_LEN + offsets_len * 8;
         let stamp = u64::from_le_bytes(bytes.get(32..40)?.try_into().ok()?);
+        let source_crc = decode_source_crc_stamp(stamp);
         let content_hash = u64::from_le_bytes(bytes.get(40..48)?.try_into().ok()?);
         Some(GroupIndex {
             offsets,
@@ -1122,7 +1099,7 @@ impl GroupIndex {
             },
             row_count,
             num_symbols,
-            stamp,
+            source_crc,
             content_hash,
         })
     }
@@ -1145,17 +1122,17 @@ impl GroupIndex {
         self.validate_inner(None)
     }
 
-    /// Fast-path check for a stamped, identity-matching file
-    /// (issue #560 round 2): main's existing permutation walk
+    /// Fast-path check for a source-CRC-matching file
+    /// (issue #560 round 5): main's existing permutation walk
     /// ([`Self::validate_positions`]) plus recomputation of the
     /// header/offsets content hash in O(num_symbols). No slice
     /// reads and no per-position ALU beyond main's walk — measured
     /// per-position hashing cost +5.3%..+6.6% at 20M rows/process,
     /// over the +2% budget (see `group_content_hash`). `expected`
     /// must be the header `content_hash` (nonzero); returns false
-    /// on any permutation failure or hash mismatch. Does NOT
-    /// check slice values — provenance is the writer-side stamp
-    /// (checked by the caller via [`Self::stamp_matches`]).
+    /// on any permutation failure or hash mismatch. Slice values
+    /// are covered by the source-CRC comparison (checked by the
+    /// caller via [`Self::source_crc_matches`]).
     pub fn validate_positions_with_hash(&self, expected: u64) -> bool {
         if expected == 0 {
             return false;
@@ -1386,9 +1363,10 @@ pub const PARTED_HEADER_LEN: usize = 64;
 ///                | body_rows u64 | num_symbols u64 | (zero padding)
 /// offsets: (num_symbols + 2) u64 — last group is NULL symbols,
 ///          offsets[num_symbols + 1] == body_rows.
-/// header[32..40]: writer-side identity stamp (see
-/// [`derived_index_stamp`]); header[40..48]: content hash over the
-/// offsets table ([`parted_offsets_hash`]).
+/// header[32..40]: source-column CRC stamp (issue #560 round 5,
+/// see [`encode_source_crc_stamp`]) over the first
+/// `body_rows * 4` bytes of the column; header[40..48]: content
+/// hash over the offsets table ([`parted_offsets_hash`]).
 /// ```
 /// Validated exactly on load; any mismatch/missing-bytes is
 /// [`Error::CorruptColumnFile`] (never a panic, never silent wrong
@@ -1398,10 +1376,11 @@ pub struct PartedIndex {
     offsets: Vec<u64>,
     body_rows: usize,
     num_symbols: usize,
-    /// Identity stamp from the file header (0 for in-memory builds
-    /// and pre-stamp files). Excluded from equality: it is
-    /// provenance metadata, not payload.
-    stamp: u64,
+    /// CRC32C of the first `body_rows * 4` source column bytes
+    /// (`None` for in-memory builds without one and pre-round-5
+    /// files). Excluded from equality: provenance metadata, not
+    /// payload.
+    source_crc: Option<u32>,
     /// Content hash from the file header (0 likewise).
     content_hash: u64,
 }
@@ -1431,7 +1410,7 @@ impl PartedIndex {
             offsets,
             body_rows,
             num_symbols,
-            stamp: 0,
+            source_crc: None,
             content_hash: 0,
         })
     }
@@ -1448,24 +1427,36 @@ impl PartedIndex {
     pub fn num_symbols(&self) -> usize {
         self.num_symbols
     }
-    /// Identity stamp read from the file header (0 for in-memory
-    /// builds and pre-stamp files).
+    /// Source-column CRC stamp read from the file header
+    /// (encoded; 0 for in-memory builds without one and
+    /// pre-round-5 files).
     pub fn stamp(&self) -> u64 {
-        self.stamp
+        encode_source_crc_stamp(self.source_crc)
+    }
+    /// CRC32C of the first `body_rows * 4` source column bytes.
+    pub fn source_crc(&self) -> Option<u32> {
+        self.source_crc
+    }
+    /// Record the source-column CRC (seal savers pass the CRC of
+    /// the bytes they just wrote; `derive_from_slice` sets it
+    /// from the body slice).
+    pub fn set_source_crc(&mut self, crc: u32) {
+        self.source_crc = Some(crc);
     }
     /// Content hash read from the file header (0 likewise).
     pub fn content_hash(&self) -> u64 {
         self.content_hash
     }
-    /// Fast-path gate (issue #560 round 2): the header stamp must
-    /// name this exact storage directory/column AND the header
-    /// content hash must match the offsets payload in hand. Both
-    /// are O(num_symbols) at worst (the hash) with no column reads;
-    /// a foreign/pre-stamp/damaged file fails and callers fall back
-    /// to slice validation (`matches_slice`).
-    pub fn stamp_valid_for(&self, dir: &Path, col: &str) -> bool {
-        self.stamp != 0
-            && self.stamp == derived_index_stamp(dir, col, self.num_symbols)
+    /// Fast-path gate (issue #560 round 5): the stored
+    /// source-column CRC must equal `expected_crc` (certified or
+    /// computed over the live body prefix) AND the header content
+    /// hash must match the offsets payload in hand. Both are
+    /// O(num_symbols) at worst (the hash) with no column reads
+    /// when the expected CRC comes from the certified sidecar;
+    /// a foreign/pre-round-5/damaged file fails and callers fall
+    /// back to slice validation (`matches_slice`).
+    pub fn stamp_valid_for_crc(&self, expected_crc: u32) -> bool {
+        self.source_crc == Some(expected_crc)
             && self.content_hash != 0
             && self.content_hash == parted_offsets_hash(&self.offsets)
     }
@@ -1575,7 +1566,10 @@ impl PartedIndex {
             running += c;
         }
         offsets.push(running);
-        PartedIndex::new(offsets, body_rows, num_symbols)
+        PartedIndex::new(offsets, body_rows, num_symbols).map(|mut pi| {
+            pi.source_crc = Some(symbol_slice_crc(body));
+            pi
+        })
     }
 
     /// Path of the `.parted` file for `col` inside partition `dir`
@@ -1593,8 +1587,7 @@ impl PartedIndex {
         header[12..16].copy_from_slice(&(PARTED_HEADER_LEN as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(self.body_rows as u64).to_le_bytes());
         header[24..32].copy_from_slice(&(self.num_symbols as u64).to_le_bytes());
-        header[32..40]
-            .copy_from_slice(&derived_index_stamp(dir, col, self.num_symbols).to_le_bytes());
+        header[32..40].copy_from_slice(&encode_source_crc_stamp(self.source_crc).to_le_bytes());
         header[40..48].copy_from_slice(&parted_offsets_hash(&self.offsets).to_le_bytes());
         bytes.extend_from_slice(&header);
         for &o in &self.offsets {
@@ -1665,7 +1658,7 @@ impl PartedIndex {
         let content_hash = u64::from_le_bytes(bytes[40..48].try_into().unwrap());
         PartedIndex::new(offsets, body_rows, num_symbols)
             .map(|mut pi| {
-                pi.stamp = stamp;
+                pi.source_crc = decode_source_crc_stamp(stamp);
                 pi.content_hash = content_hash;
                 pi
             })
@@ -2007,13 +2000,13 @@ mod tests {
         assert!(!empty.validate_against_blocked(&[0], 2));
     }
 
-    /// Issue #560 rounds 3-4: the stamp binds the replicated
-    /// symbol dictionary prefix. Same relative path under two
-    /// roots whose dictionaries assign IDs differently stamps
-    /// differently (review NO-GO); identical dictionary content
-    /// stamps identically at any root (replica byte-identity);
-    /// appending new symbols beyond the index span does not
-    /// change its stamp (prefix stability).
+    /// Issue #560 rounds 3-5: `dictionary_identity` (now used only
+    /// by `.sidx` stamps) binds the replicated symbol dictionary
+    /// prefix: different assignments resolve differently, identical
+    /// content identically (replica/whole-copy carry), appends
+    /// beyond the span are stable. A partition-local `sym` column
+    /// file must never be mistaken for the dictionary (round-4
+    /// timing regression).
     #[test]
     fn db_identity_binds_stamp_across_roots() {
         fn dict_with(root: &Path, syms: &[&str]) -> crate::symbol::SymbolDictionary {
@@ -2031,107 +2024,110 @@ mod tests {
         let _db = dict_with(root_b.path(), &["BBB", "AAA"]);
         let dir_a = root_a.path().join(suffix);
         let dir_b = root_b.path().join(suffix);
-        let stamp_a = derived_index_stamp(&dir_a, "sym", 2);
+        let id_a = dictionary_identity(&dir_a, 2).expect("identity A");
         assert_eq!(
-            stamp_a,
-            derived_index_stamp(&dir_a, "sym", 2),
+            id_a,
+            dictionary_identity(&dir_a, 2).expect("identity A again"),
             "stable across calls"
         );
         assert_ne!(
-            stamp_a,
-            derived_index_stamp(&dir_b, "sym", 2),
-            "same relative path, different dictionary assignment must stamp differently"
+            id_a,
+            dictionary_identity(&dir_b, 2).expect("identity B"),
+            "same relative path, different dictionary assignment must differ"
         );
         // Replica/whole-copy carry: give B A's dictionary file
-        // (as snapshot/backup/tree-copy does) and stamps converge.
+        // (as snapshot/backup/tree-copy does) and identities converge.
         std::fs::copy(root_a.path().join("sym"), root_b.path().join("sym"))
             .expect("copy dict file");
         assert_eq!(
-            stamp_a,
-            derived_index_stamp(&dir_b, "sym", 2),
-            "copied dictionary must carry the stamp"
+            id_a,
+            dictionary_identity(&dir_b, 2).expect("identity B copied"),
+            "copied dictionary must carry the identity"
         );
         // Append stability: interning beyond the span (id 2) must
-        // not change the span-2 stamp, but changes a full-span one.
+        // not change the span-2 identity, but changes a full-span one.
         let mut da2 = crate::symbol::SymbolDictionary::open(root_a.path()).expect("reopen dict");
         da2.intern("CCC").expect("intern CCC");
         da2.flush().expect("flush CCC");
         assert_eq!(
-            stamp_a,
-            derived_index_stamp(&dir_a, "sym", 2),
-            "append beyond span must not change the stamp"
+            id_a,
+            dictionary_identity(&dir_a, 2).expect("identity A appended"),
+            "append beyond span must not change the identity"
         );
         assert_ne!(
-            derived_index_stamp(&dir_a, "sym", usize::MAX),
-            derived_index_stamp(&dir_b, "sym", usize::MAX),
-            "full-span stamp sees the appended entry"
+            dictionary_identity(&dir_a, usize::MAX),
+            dictionary_identity(&dir_b, usize::MAX),
+            "full-span identity sees the appended entry"
         );
         // Regression (round-4 timing, +356%): a partition directory
         // ALSO contains a `sym` column file (raw IDs). It must never
-        // be mistaken for the dictionary — the stamp is unchanged
-        // when such a column file appears in the partition dir.
+        // be mistaken for the dictionary (magic check).
         std::fs::create_dir_all(&dir_a).expect("mkdir partition");
         std::fs::write(dir_a.join("sym"), [7u8; 4096]).expect("write column file");
         assert_eq!(
-            stamp_a,
-            derived_index_stamp(&dir_a, "sym", 2),
+            id_a,
+            dictionary_identity(&dir_a, 2).expect("identity A with column file"),
             "partition-local sym column file must not become the dictionary identity"
         );
         // No dictionary anywhere: sentinel differs from derived.
         let root_c = tempfile::tempdir().expect("rootC");
         assert_ne!(
-            derived_index_stamp(&root_c.path().join(suffix), "sym", 2),
-            stamp_a,
-            "sentinel (no dictionary) must not collide with a dictionary-derived stamp"
+            dictionary_identity(&root_c.path().join(suffix), 2),
+            Some(id_a),
+            "sentinel (no dictionary) must not collide with a dictionary-derived identity"
         );
     }
 
-    /// Issue #560 round 2: the writer-side identity stamp is stable
-    /// across staging-dir renames (`.seal-tmp-gen-N` /
-    /// `.vacuum-tmp-gen-N` publish into `gen-N`) and sensitive to
-    /// date, table, generation and column; the header/offsets
-    /// content hash round-trips through save/load and is sensitive
+    /// Issue #560 round 5: the header stamp is the CRC32C of the
+    /// source symbol column. Two permutations with equal symbol
+    /// counts (identical offsets tables — the review3 collision)
+    /// stamp DIFFERENTLY; identical columns in different
+    /// directories produce byte-identical files; the
+    /// header/offsets content hash round-trips and stays sensitive
     /// to the offsets table.
     #[test]
-    fn derived_stamp_stability_and_content_hash() {
-        let live = Path::new("/data/root/2026.12.29/trades/gen-000007");
-        let seal_tmp = Path::new("/data/root/2026.12.29/trades/.seal-tmp-gen-000007");
-        let vacuum_tmp = Path::new("/data/root/2026.12.29/trades/.vacuum-tmp-gen-000007");
-        let s = derived_index_stamp(live, "sym", 2);
-        assert_eq!(s, derived_index_stamp(seal_tmp, "sym", 2));
-        assert_eq!(s, derived_index_stamp(vacuum_tmp, "sym", 2));
-        assert_ne!(
-            s,
-            derived_index_stamp(
-                Path::new("/data/root/2026.12.29/trades/gen-000008"),
-                "sym",
-                2
-            )
+    fn source_crc_stamp_and_content_hash() {
+        let slice = [0u32, 1, 0, 1];
+        let gi = GroupIndex::build(&slice).expect("build");
+        let mut le_bytes = Vec::new();
+        for v in slice {
+            le_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let want_crc = crate::partition::crc32c_fast(&le_bytes);
+        assert_eq!(
+            gi.source_crc(),
+            Some(want_crc),
+            "build stamps the slice CRC"
         );
-        assert_ne!(
-            s,
-            derived_index_stamp(
-                Path::new("/data/root/2026.12.30/trades/gen-000007"),
-                "sym",
-                2
-            )
-        );
-        assert_ne!(
-            s,
-            derived_index_stamp(
-                Path::new("/data/root/2026.12.29/quotes/gen-000007"),
-                "sym",
-                2
-            )
-        );
-        assert_ne!(s, derived_index_stamp(live, "other", 2));
+        assert_eq!(gi.stamp(), (1u64 << 32) | u64::from(want_crc));
+        assert!(gi.source_crc_matches(want_crc));
+        assert!(!gi.source_crc_matches(want_crc ^ 1));
 
-        // Round-trip: stamped file loads with matching stamp + hash.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let gi = GroupIndex::build(&[0, 1, 0, 1]).expect("build");
-        gi.save(dir.path(), "sym").expect("save");
-        let loaded = GroupIndex::load(dir.path(), "sym", 4).expect("load");
-        assert!(loaded.stamp_matches(dir.path(), "sym"));
+        // Equal counts, different row order: same offsets, different
+        // source CRC (the round-4 collision class).
+        let permuted = GroupIndex::build(&[1, 0, 1, 0]).expect("build permuted");
+        assert_eq!(permuted.offsets, gi.offsets, "same histogram");
+        assert_ne!(
+            permuted.source_crc(),
+            gi.source_crc(),
+            "different row order must stamp differently"
+        );
+
+        // Identical columns in different directories: byte-identical
+        // files (replica identity — no path/generation in the stamp).
+        let dir_a = tempfile::tempdir().expect("dirA");
+        let dir_b = tempfile::tempdir().expect("dirB");
+        gi.save(dir_a.path(), "sym").expect("save A");
+        gi.save(dir_b.path(), "sym").expect("save B");
+        assert_eq!(
+            std::fs::read(GroupIndex::file_path(dir_a.path(), "sym")).expect("read A"),
+            std::fs::read(GroupIndex::file_path(dir_b.path(), "sym")).expect("read B"),
+            "same column bytes must produce byte-identical .gidx anywhere"
+        );
+
+        // Round-trip: loaded index carries the CRC stamp + hash.
+        let loaded = GroupIndex::load(dir_a.path(), "sym", 4).expect("load");
+        assert_eq!(loaded.source_crc(), Some(want_crc));
         assert!(
             loaded.validate_positions_with_hash(loaded.content_hash()),
             "offsets hash must match a freshly saved index"
@@ -2154,9 +2150,9 @@ mod tests {
         // per-group ascending ([0,2,1,3] -> [0,1,2,3]): passes the
         // permutation walk (and the offsets hash — accepted
         // tradeoff, see `group_content_hash`), but slice
-        // validation — the fallback for unstamped/mismatched
-        // files — still rejects it.
-        let path = GroupIndex::file_path(dir.path(), "sym");
+        // validation — kept for audit — still rejects it. Forged
+        // positions under a valid stamp stay with #663.
+        let path = GroupIndex::file_path(dir_a.path(), "sym");
         let num_symbols = gi.num_symbols();
         let pos_at = GIDX_HEADER_LEN + (num_symbols + 2) * 8;
         let mut bytes = std::fs::read(&path).expect("read gidx");
@@ -2171,7 +2167,7 @@ mod tests {
         bytes[pos_at + 4..pos_at + 8].copy_from_slice(&p2.to_le_bytes());
         bytes[pos_at + 8..pos_at + 12].copy_from_slice(&p1.to_le_bytes());
         std::fs::write(&path, &bytes).expect("write tampered");
-        let tampered = GroupIndex::load(dir.path(), "sym", 4).expect("structural load");
+        let tampered = GroupIndex::load(dir_a.path(), "sym", 4).expect("structural load");
         assert!(tampered.validate_positions(), "swap keeps a permutation");
         assert!(
             tampered.validate_positions_with_hash(tampered.content_hash()),
@@ -2179,7 +2175,7 @@ mod tests {
         );
         assert!(
             !tampered.validate_against(&[0, 1, 0, 1]),
-            "slice validation (the unstamped fallback) rejects the swap"
+            "slice validation (audit) rejects the swap"
         );
     }
 
@@ -2218,7 +2214,7 @@ mod tests {
             offsets: vec![0, 2, 2, 2, 3],
             body_rows: 3,
             num_symbols: 3,
-            stamp: 0,
+            source_crc: None,
             content_hash: 0,
         };
         assert_eq!(pi.slice(0), 0..2);
