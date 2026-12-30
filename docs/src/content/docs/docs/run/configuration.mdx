@@ -67,8 +67,10 @@ A good start ends with a line like this:
 ## Listen address and network security
 
 The default, `127.0.0.1:5432`, only accepts clients on the same machine. To
-accept other machines, listen on a private address such as
-`--listen 10.0.0.5:5432` and limit who can reach the port with your firewall.
+accept other machines, listen on an address such as `--listen 192.0.2.5:5432`
+(example addresses use the documentation range `192.0.2.0/24` — substitute an
+address from your own network) and limit who can reach the port with your
+firewall.
 
 To connect across a network, use a VPN or an SSH tunnel, for example
 `ssh -L 5432:127.0.0.1:5432 you@dbhost`, and `sslmode=disable` in the client. Login

@@ -840,7 +840,7 @@ fn checksums_write_skips_storage_removed_mid_write() {
 
 /// #562: `storage_dir_identity` must change when a directory is
 /// removed and recreated under the same name — on ext4 the
-/// recreation reuses the same inode number (measured on dev-02
+/// recreation reuses the same inode number (measured on a bench host
 /// disk: ino 7747067 three recreations running), so `(dev, ino)`
 /// alone compared equal and `storage_superseded` missed the new
 /// generation. The birth-time component separates them. N=3

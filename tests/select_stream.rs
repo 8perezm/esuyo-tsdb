@@ -142,13 +142,13 @@ impl RawConn {
     }
 
     /// Cap the client receive buffer well below the autotuned
-    /// maximum (slowcpu1). The stalled-stream tests stop reading and rely on
+    /// maximum (on a slow host). The stalled-stream tests stop reading and rely on
     /// the producer blocking in `send_chunk` once in-flight capacity
     /// (8-chunk channel + socket buffers) is exhausted. With the
     /// default autotuned receive buffer (up to 32 MB via
     /// `tcp_rmem` on some hosts) a 100k-row result fits entirely in
     /// buffers and the producer *completes* before the 200 ms
-    /// statement timeout fires — observed on dev-02 as a full
+    /// statement timeout fires — observed on a bench host as a full
     /// successful SELECT where 57014 was expected. An explicit
     /// `SO_RCVBUF` also disables autotuning. Combined with the wide
     /// `seed_padded` rows, in-flight capacity (~channel 32768 rows +
@@ -157,7 +157,7 @@ impl RawConn {
     /// poll the cancel token — on any machine speed. The cap is
     /// 1 MiB rather than the kernel minimum because a sub-MSS
     /// window makes the post-stall drain crawl under delayed ACKs
-    /// (observed: 20 s drain timeout on dev-02 at 4096).
+    /// (observed: 20 s drain timeout on a bench host at 4096).
     fn shrink_recv_buffer(&self) {
         #[cfg(unix)]
         {

@@ -19,7 +19,7 @@ use esuyo_tsdb::{
 /// `release_update_pause` in `src/sql/exec.rs`): armed_for is one
 /// table name, and every test here uses table `t`. Running these
 /// tests in parallel lets one test arm/consume/release another
-/// test's pause — observed on dev-03 as RETURNING including the
+/// test's pause — observed on a bench host as RETURNING including the
 /// concurrent-insert row (pause released early by a sibling test)
 /// and as `wait_paused` timeouts (pause stolen). Serialise the
 /// whole binary's tests on one lock; each test's logic is unchanged.
