@@ -1294,7 +1294,7 @@ async fn handle_conn(
         let reply = if secret.is_none()
             && matches!(
                 op.as_str(),
-                "promote" | "demote" | "compact" | "add-node" | "remove-node"
+                "promote" | "demote" | "compact" | "add-node" | "remove-node" | "snapshot"
             ) {
             format!(
                 "error: admin operation {op:?} requires a cluster secret; \
@@ -3136,7 +3136,14 @@ mod tests {
         .await
         .expect("insecure-loopback opt-in starts");
         let addr = handle.repl_addr().expect("repl addr").to_string();
-        for op in ["promote", "demote", "compact", "add-node", "remove-node"] {
+        for op in [
+            "promote",
+            "demote",
+            "compact",
+            "add-node",
+            "remove-node",
+            "snapshot",
+        ] {
             let reply = admin_command(&addr, &None, "test-node", op, "1")
                 .await
                 .expect("admin reply");

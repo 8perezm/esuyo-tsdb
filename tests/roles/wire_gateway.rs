@@ -883,3 +883,337 @@ fn unprivileged_statement_shapes_denied() {
     e.execute_as_user("INSERT INTO t VALUES (3, 'z', 3.5)", 9901, "mallory")
         .unwrap();
 }
+
+// ---------------------------------------------------------------------
+// #620: every server-path operation keys on the executing session's
+// real client identity, on every route. BACKUP TO (the #620 bypass:
+// engine dispatch skipped its privilege check and the pg layer
+// compared the startup login, which through the gateway is the
+// bootstrap backend user) and the tier statements (operator tier
+// roots; owner-or-superuser rule) are locked here at engine level;
+// the gateway route is locked by `gateway_backup_requires_superuser_client`.
+// ---------------------------------------------------------------------
+
+#[test]
+fn server_path_ops_follow_real_client_identity() {
+    use esuyo_tsdb::EngineOptions;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hot = dir.path().join("hot");
+    let warm = dir.path().join("warm");
+    std::fs::create_dir_all(&warm).expect("warm dir");
+    // Replication state attached so online BACKUP TO can run
+    // (a plain library engine refuses it with E42804).
+    use esuyo_tsdb::repl::state::Role;
+    use esuyo_tsdb::{ReplConfig, ReplState};
+    let rcfg = ReplConfig {
+        node_id: "path-ops-test".to_string(),
+        initial_role: Some(Role::Leader),
+        ack_mode: esuyo_tsdb::AckMode::Local,
+        ..Default::default()
+    };
+    let rstate = ReplState::new(hot.clone(), rcfg).expect("repl state");
+    let _ = rstate.set_role(Role::Leader);
+    let e = Engine::open_with_options(
+        &hot,
+        EngineOptions {
+            tiers: vec![("warm".to_string(), warm)],
+            replication: Some(Arc::clone(&rstate)),
+            ..Default::default()
+        },
+    )
+    .expect("tiered engine");
+    e.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .unwrap();
+    e.execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 'A', 1.5)")
+        .unwrap();
+    e.execute("CREATE ROLE analyst LOGIN PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("CREATE ROLE boss LOGIN SUPERUSER PASSWORD 'Str0ng!Passw0rd'")
+        .unwrap();
+    e.execute("GRANT SELECT, INSERT ON t TO analyst").unwrap();
+
+    let parent = dir.path().join("backups");
+    std::fs::create_dir_all(&parent).expect("backup parent");
+    let lit = |p: &std::path::Path| format!("'{}'", p.display());
+
+    // BACKUP TO as analyst (embedded as-user): refused 42501 at the
+    // engine, destination never created. Pre-#620 the dispatch
+    // branch skipped check_plan_privileges and this succeeded.
+    let dest = parent.join("analyst-dest");
+    let err = e
+        .execute_as_user(&format!("BACKUP TO {}", lit(&dest)), 9911, "analyst")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "analyst BACKUP: {err}");
+    assert!(!dest.exists(), "analyst BACKUP created its destination");
+
+    // #631: an absent identity (registered as "") is unprivileged —
+    // never the bootstrap superuser — at the engine too.
+    let anon_dest = parent.join("anon-dest");
+    let err = e
+        .execute_as_user(&format!("BACKUP TO {}", lit(&anon_dest)), 9913, "")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "absent-identity BACKUP: {err}");
+    assert!(
+        !anon_dest.exists(),
+        "absent-identity BACKUP created its destination"
+    );
+
+    // Bootstrap (embedded, owns the process) and a SUPERUSER catalog
+    // role both still back up: identity, not the login name.
+    let boot_dest = parent.join("boot-dest");
+    e.execute(&format!("BACKUP TO {}", lit(&boot_dest)))
+        .unwrap();
+    assert!(boot_dest.join(".esuyo-backup-manifest").exists());
+    let boss_dest = parent.join("boss-dest");
+    e.execute_as_user(&format!("BACKUP TO {}", lit(&boss_dest)), 9912, "boss")
+        .unwrap();
+    assert!(boss_dest.join(".esuyo-backup-manifest").exists());
+
+    // Tier roots: MOVE PARTITION writes under the operator's tier
+    // root. The owner of every table on the date may move it;
+    // a non-owner (even with table privileges) may not, and the
+    // global tier statements are superuser-only.
+    e.execute("ALTER TABLE t OWNER TO analyst").unwrap();
+    e.execute_as_user("MOVE PARTITION '2026-12-11' TO TIER warm", 9911, "analyst")
+        .unwrap();
+    e.execute("CREATE TABLE u (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .unwrap();
+    e.execute("INSERT INTO u VALUES ('2026-12-11 11:00:00', 'B', 2.5)")
+        .unwrap();
+    let err = e
+        .execute_as_user("MOVE PARTITION '2026-12-11' TO TIER warm", 9911, "analyst")
+        .unwrap_err();
+    assert_eq!(sqlstate(&err), "42501", "non-owner move: {err}");
+    for sql in ["SHOW TIERS", "SET TIER POLICY warm AFTER '30 days'"] {
+        let err = e.execute_as_user(sql, 9911, "analyst").unwrap_err();
+        assert_eq!(sqlstate(&err), "42501", "{sql}: {err}");
+    }
+    // Superuser still sees tiers.
+    e.execute_as_user("SHOW TIERS", 9912, "boss").unwrap();
+}
+
+/// #620 gateway route: a non-superuser catalog client authenticated
+/// through esuyo-gateway (backend login = bootstrap superuser,
+/// client identity via FLOOR rebase) must not BACKUP TO a server
+/// path, while the bootstrap superuser through the same gateway
+/// still can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_backup_requires_superuser_client() {
+    use esuyo_tsdb::gateway::{start as gw_start, GatewayConfig, NodeSpec};
+    use esuyo_tsdb::repl::net::{start_node, NodeConfig};
+    use esuyo_tsdb::repl::state::Role;
+    use esuyo_tsdb::{AckMode, EngineOptions, ReplConfig, ReplState};
+
+    let secret = b"roles-gw620-secret".to_vec();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let rcfg = ReplConfig {
+        node_id: "leader".to_string(),
+        initial_role: Some(Role::Leader),
+        wal_segment_bytes: 1 << 20,
+        ack_mode: AckMode::Local,
+        ack_timeout_ms: 400,
+        ..Default::default()
+    };
+    let state = Arc::new(ReplState::new(root.clone(), rcfg).expect("state"));
+    let _ = state.set_role(Role::Leader);
+    let opts = EngineOptions {
+        replication: Some(Arc::clone(&state)),
+        ..EngineOptions::default()
+    };
+    let engine = Arc::new(Engine::open_with_options(&root, opts).expect("engine"));
+    engine.execute("CREATE TABLE t (a LONG)").unwrap();
+    engine.execute("INSERT INTO t VALUES (1)").unwrap();
+    engine
+        .execute("CREATE ROLE writer LOGIN PASSWORD 'Writer!Passw0rd1'")
+        .unwrap();
+    engine
+        .execute("GRANT SELECT, INSERT ON t TO writer")
+        .unwrap();
+    engine
+        .execute("CREATE ROLE reader LOGIN PASSWORD 'Reader!Passw0rd1'")
+        .unwrap();
+    engine.execute("GRANT SELECT ON t TO reader").unwrap();
+
+    let node = start_node(
+        Arc::clone(&engine),
+        Arc::clone(&state),
+        NodeConfig {
+            secret: Some(secret.clone()),
+            listen_addr: Some("127.0.0.1:0".into()),
+            follow_addr: None,
+            allow_insecure_loopback: false,
+        },
+    )
+    .await
+    .expect("leader node");
+    let repl_addr = node.repl_addr().expect("repl addr");
+    let pg_cfg = PgConfig {
+        listen: "127.0.0.1:0".parse().expect("loopback"),
+        user: "esuyo".to_string(),
+        password: None,
+        auth: AuthMode::Trust,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        statement_timeout_ms: 0,
+        max_message_bytes: 16 * 1024 * 1024,
+        log_queries: false,
+        replication: Some(Arc::clone(&state)),
+        copy_chunk_rows: 100_000,
+        result_memory_limit_bytes: 0,
+        ..Default::default()
+    };
+    let pg = pg_start(Arc::clone(&engine), pg_cfg)
+        .await
+        .expect("pg start");
+    let pg_addr = pg.local_addr();
+    let gw_cfg = GatewayConfig {
+        listen: "127.0.0.1:0".parse().expect("loopback"),
+        user: "esuyo".to_string(),
+        password: Some("gwbootpw".to_string()),
+        auth: AuthMode::Cleartext,
+        nodes: vec![NodeSpec { pg_addr, repl_addr }],
+        cluster_secret: Some(secret),
+        backend_user: "esuyo".to_string(),
+        backend_password: None,
+        backend_auth: AuthMode::Trust,
+        max_lag_records: 1000,
+        max_lag_ms: 0,
+        poll_interval_ms: 100,
+        wait_for_seq_timeout_ms: 600,
+        max_connections: 50,
+        idle_timeout_secs: 0,
+        log_routing: false,
+        max_frame_bytes: esuyo_tsdb::gateway::proto::MAX_FRAME_BYTES,
+    };
+    let gw = gw_start(gw_cfg).await.expect("gateway start");
+    let gw_addr = gw.local_addr();
+
+    let bdir = tempfile::tempdir().expect("backup parent");
+    let lit = |p: &std::path::Path| format!("'{}'", p.display());
+    let mut cases = 0u32;
+
+    // Writer (has write privilege, so the gateway forwards):
+    // BACKUP TO and COPY TO a file both refused 42501 at the
+    // executing node, no destination created.
+    let writer = connect_as(gw_addr, "writer", "Writer!Passw0rd1")
+        .await
+        .expect("writer login");
+    for (label, sql, dest) in [
+        (
+            "writer BACKUP",
+            format!("BACKUP TO {}", lit(&bdir.path().join("w-bkp"))),
+            bdir.path().join("w-bkp"),
+        ),
+        (
+            "writer COPY TO file",
+            format!("COPY t TO {}", lit(&bdir.path().join("w-copy.csv"))),
+            bdir.path().join("w-copy.csv"),
+        ),
+    ] {
+        cases += 1;
+        let err = writer.simple_query(&sql).await.unwrap_err();
+        assert_eq!(
+            err.code().map(|c| c.code()),
+            Some("42501"),
+            "{label}: {err}"
+        );
+        assert!(!dest.exists(), "{label} created {dest:?}");
+    }
+    drop(writer);
+
+    // Reader (no write privilege): BACKUP refused 42501 as well
+    // (gateway read-only refusal or backend superuser check).
+    let reader = connect_as(gw_addr, "reader", "Reader!Passw0rd1")
+        .await
+        .expect("reader login");
+    cases += 1;
+    let rdest = bdir.path().join("r-bkp");
+    let err = reader
+        .simple_query(&format!("BACKUP TO {}", lit(&rdest)))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code().map(|c| c.code()), Some("42501"), "{err}");
+    assert!(!rdest.exists(), "reader BACKUP created its destination");
+    drop(reader);
+
+    // Bootstrap superuser through the same gateway: BACKUP works.
+    cases += 1;
+    let boot_dest = bdir.path().join("boot-bkp");
+    let boot = connect_as(gw_addr, "esuyo", "gwbootpw")
+        .await
+        .expect("gateway bootstrap login");
+    boot.simple_query(&format!("BACKUP TO {}", lit(&boot_dest)))
+        .await
+        .expect("bootstrap BACKUP via gateway");
+    assert!(
+        boot_dest.join(".esuyo-backup-manifest").exists(),
+        "bootstrap BACKUP manifest missing"
+    );
+    drop(boot);
+
+    // #631: a startup packet with no `user` is refused at the
+    // gateway too (28000), never defaulted to a superuser.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        cases += 1;
+        let mut stream = tokio::net::TcpStream::connect(gw_addr)
+            .await
+            .expect("raw connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(b"database\0esuyo\0\0");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        pkt.extend_from_slice(&body);
+        stream.write_all(&pkt).await.expect("raw startup write");
+        // Cleartext gateway: first an AuthenticationCleartextPassword
+        // request ('R'), then the gateway refuses the empty role
+        // (28000) after the password round — never a default user.
+        let mut head = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+            .await
+            .expect("raw reply timeout")
+            .expect("raw reply read");
+        assert_eq!(head[0], b'R', "expected cleartext auth request");
+        let alen = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+        let mut abody = vec![0u8; alen.saturating_sub(4)];
+        if !abody.is_empty() {
+            stream.read_exact(&mut abody).await.expect("auth body read");
+        }
+        let mut pw = Vec::new();
+        pw.extend_from_slice(b"anything\0");
+        let mut ppkt = vec![b'p'];
+        ppkt.extend_from_slice(&((pw.len() + 4) as i32).to_be_bytes());
+        ppkt.extend_from_slice(&pw);
+        stream.write_all(&ppkt).await.expect("password write");
+        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut head))
+            .await
+            .expect("raw reply timeout")
+            .expect("raw reply read");
+        assert_eq!(head[0], b'E', "gateway no-user startup must be refused");
+        let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
+        let mut rest = vec![0u8; len.saturating_sub(4)];
+        if !rest.is_empty() {
+            stream.read_exact(&mut rest).await.expect("raw body read");
+        }
+        // The gateway's cleartext auth-failure template is 28P01
+        // (indistinguishable from a wrong password); the refusal
+        // itself — never a default identity — is the contract.
+        let text = String::from_utf8_lossy(&rest);
+        assert!(
+            text.contains("28P01") || text.contains("28000"),
+            "gateway no-user refusal must be an auth failure: {text:?}"
+        );
+        assert!(
+            text.contains("user \"\""),
+            "refusal must name no user: {text:?}"
+        );
+    }
+
+    eprintln!("620 gateway cases examined: N={cases}");
+    assert_eq!(cases, 5);
+    gw.shutdown().await;
+    drop(pg);
+}

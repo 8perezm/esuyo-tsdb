@@ -32,6 +32,13 @@ one the gateway uses to log in to the nodes (`--backend-user`, default `esuyo`).
 Roles you create with SQL can also connect, with their own passwords and
 privileges. A role without write privileges is read-only.
 
+Statements that use a path on a server follow your own role, not the gateway's
+backend login. The gateway logs in to the nodes as `--backend-user` (default
+`esuyo`), but server-side `COPY ... FROM 'file'` and `COPY ... TO 'file'` (the
+node also needs `--copy-dir`) and `BACKUP TO 'dir'` need your client role to be
+a superuser. A non-superuser client is refused for them; a superuser client
+can run them through the gateway.
+
 Keep the gateway on loopback or a private network, as for the
 [server](/docs/run/configuration/).
 
