@@ -2282,27 +2282,121 @@ fn r35_trig_infinity_and_range_errors() {
         one_value(&engine, "SELECT atan('Infinity'::float8)"),
         Value::Float(x) if (x - std::f64::consts::FRAC_PI_2).abs() < 1e-15
     ));
-    // Column path: an infinite stored value errors the same way.
-    ok(&engine, "CREATE TABLE tt (id INT, f DOUBLE PRECISION)");
+    // Column path (review round 2): the 22003 fires only for rows
+    // that reach the result. The same chunk holds finite rows that a
+    // WHERE clause selects and infinite rows it excludes; PostgreSQL
+    // (and the pre-fix tree, which returned NaN for the infinite
+    // rows) return the finite values, and so must we.
+    ok(&engine, "CREATE TABLE t_trig (id INT, f DOUBLE PRECISION)");
     ok(
         &engine,
-        "INSERT INTO tt VALUES (1, 'Infinity'::double precision), (2, 0.0)",
+        "INSERT INTO t_trig VALUES (1, 0.0), (2, 1.0), \
+         (3, 'Infinity'::double precision), (4, '-Infinity'::double precision)",
     );
+    // An unfiltered scan still errors on the infinite rows.
     assert!(matches!(
-        engine.execute("SELECT sin(f) FROM tt WHERE id = 1"),
+        engine.execute("SELECT sin(f) FROM t_trig"),
         Err(Error::Overflow(_))
     ));
-    // A finite-only table evaluates normally. (Filtering the Inf
-    // row out with WHERE still errors on this chunk path: scalar
-    // functions here evaluate over the whole chunk before the
-    // predicate — a pre-existing residual, see the fuzzres-35
-    // report.)
-    ok(&engine, "CREATE TABLE tf (id INT, f DOUBLE PRECISION)");
-    ok(&engine, "INSERT INTO tf VALUES (1, 0.0), (2, 1.0)");
     assert_eq!(
-        one_value(&engine, "SELECT sin(f) FROM tf WHERE id = 1"),
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 1"),
         Value::Float(0.0)
     );
+    assert_eq!(
+        one_value(&engine, "SELECT cos(f) FROM t_trig WHERE id = 1"),
+        Value::Float(1.0)
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT tan(f) FROM t_trig WHERE id = 1"),
+        Value::Float(0.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 2"),
+        Value::Float(x) if (x - 1.0f64.sin()).abs() < 1e-15
+    ));
+    assert_eq!(
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE f = 0.0"),
+        Value::Float(0.0)
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT sin(f) FROM t_trig WHERE id <= 2 ORDER BY id"
+        ),
+        vec![vec![some("0")], vec![some("0.8414709848078965")]]
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 1 LIMIT 1"),
+        Value::Float(0.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT sum(sin(f)) FROM t_trig WHERE id <= 2"),
+        Value::Float(x) if (x - 1.0f64.sin()).abs() < 1e-15
+    ));
+    assert_eq!(
+        text_rows(&engine, "SELECT sin(f) FROM t_trig WHERE false"),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    // asin/acos on the same filtered table: row 1 (f = 0) is in domain.
+    assert_eq!(
+        one_value(&engine, "SELECT asin(f) FROM t_trig WHERE id = 1"),
+        Value::Float(0.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT acos(f) FROM t_trig WHERE id = 1"),
+        Value::Float(x) if (x - std::f64::consts::FRAC_PI_2).abs() < 1e-15
+    ));
+    // AND short-circuits in the predicate: guard first is fine,
+    // trig first reaches the infinite rows and errors.
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id FROM t_trig WHERE id = 1 AND sin(f) > -1"
+        ),
+        vec![vec![some("1")]]
+    );
+    assert!(matches!(
+        engine.execute("SELECT id FROM t_trig WHERE sin(f) > -1 AND id = 1"),
+        Err(Error::Overflow(_))
+    ));
+    // COALESCE evaluates lazily per row: the finite row reaches
+    // sin(f) = 0 without the excluded infinite rows erroring.
+    assert_eq!(
+        one_value(
+            &engine,
+            "SELECT coalesce(NULL::float8, sin(f)) FROM t_trig WHERE id = 1"
+        ),
+        Value::Float(0.0)
+    );
+    // Neighbours with the same executed-rows rule: sqrt/ln domain
+    // errors and float-to-int cast overflow on excluded rows.
+    ok(&engine, "CREATE TABLE tn (id INT, f DOUBLE PRECISION)");
+    ok(&engine, "INSERT INTO tn VALUES (1, 4.0), (2, -1.0)");
+    assert_eq!(
+        one_value(&engine, "SELECT sqrt(f) FROM tn WHERE id = 1"),
+        Value::Float(2.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT ln(f) FROM tn WHERE id = 1"),
+        Value::Float(x) if (x - 4.0f64.ln()).abs() < 1e-15
+    ));
+    assert!(matches!(
+        engine.execute("SELECT sqrt(f) FROM tn WHERE id = 2"),
+        Err(Error::FloatDomain(_))
+    ));
+    assert_eq!(
+        one_value(&engine, "SELECT CAST(f AS bigint) FROM t_trig WHERE id = 1"),
+        Value::Long(0)
+    );
+    // Window aggregate over the filtered rows only.
+    assert!(matches!(
+        one_value(
+            &engine,
+            "SELECT sum(sin(f)) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) \
+             FROM t_trig WHERE id = 2"
+        ),
+        Value::Float(x) if (x - 1.0f64.sin()).abs() < 1e-15
+    ));
 }
 
 /// fuzzres-35 residuals (PostgreSQL 18.7): jsonb `?` on a scalar
@@ -2353,6 +2447,12 @@ fn r35_jsonb_exists_scalar_and_rhs_type() {
         "integer rhs column must error, got {:?}",
         engine.execute("SELECT j ? n FROM jj WHERE id = 2")
     );
+    // The refusal is at analysis time, as in PostgreSQL: it fires
+    // even when no row would execute the operator.
+    assert!(matches!(
+        engine.execute("SELECT j ? 1 FROM jj WHERE false"),
+        Err(Error::UndefinedFunction(_))
+    ));
     // NULL right operand stays NULL (untyped and text-typed nulls).
     assert_eq!(
         one_value(&engine, "SELECT '{\"a\":1}'::jsonb ? NULL::text"),
@@ -2383,6 +2483,16 @@ fn r35_div_mod_float_overloads_error() {
             engine.execute(sql)
         );
     }
+    // The refusal is at analysis time, as in PostgreSQL: it fires
+    // even when no row would execute the function.
+    assert!(matches!(
+        engine.execute("SELECT div(5.0::float8, 2.0::float8) WHERE false"),
+        Err(Error::UndefinedFunction(_))
+    ));
+    assert!(matches!(
+        engine.execute("SELECT div(f, 2) FROM (VALUES (1.0::float8)) v(f) WHERE false"),
+        Err(Error::UndefinedFunction(_))
+    ));
     // Valid neighbours: integer and numeric (untyped decimal
     // literals are numeric in PostgreSQL).
     assert_eq!(one_value(&engine, "SELECT div(5, 2)"), Value::Long(2));

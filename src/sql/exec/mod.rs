@@ -69,7 +69,7 @@ use super::compensated::CompensatedSum;
 
 use super::expr::{
     bool_col, compare_values, eval_expr, eval_expr_for_rows, eval_group_expr, eval_tri,
-    eval_tri_for_rows, f64_col, i64_col, is_division_by_zero, sub_slice, AggFunc, BinaryOp,
+    eval_tri_for_rows, f64_col, i64_col, is_deferrable_row_error, sub_slice, AggFunc, BinaryOp,
     BoolCol, ChunkCol, ChunkView, Expr, F64Col, I64Col, ScalarRef, UnaryOp, Vector,
 };
 
