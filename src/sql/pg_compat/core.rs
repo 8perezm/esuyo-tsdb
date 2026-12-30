@@ -120,8 +120,8 @@ impl crate::Engine {
         // (correlated CASE subqueries + recursive CTE over pg_type), but
         // its result shape is fixed: answer Describe from the recognised
         // query's known columns and let the execute hook answer the rows.
-        // Recognition is marker-based and requires the single `$1::oid[]`
-        // bind, so no other statement changes shape.
+        // Recognition is exact-text (whitespace-normalised) and requires
+        // the single `$1::oid[]` bind, so no other statement changes shape.
         if param_count == 1 && is_asyncpg_intro_query(sql) {
             return Ok(Prepared {
                 param_count,

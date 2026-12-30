@@ -2311,79 +2311,51 @@ fn execute_in_any_limit_params_605() {
     assert!(e.execute("SELECT a FROM t LIMIT 2::text").is_err());
 }
 
-/// asyncpg 0.32's `INTRO_LOOKUP_TYPES` introspection query (what asyncpg
-/// sends, with `$1::oid[]`, when a parameter/result type has no built-in
-/// codec). Kept verbatim in markers and structure; whitespace condensed.
-const ASYNCPG_INTRO_SQL: &str = r##"
-WITH RECURSIVE typeinfo_tree(
-    oid, ns, name, kind, basetype, elemtype, elemdelim,
-    range_subtype, attrtypoids, attrnames, depth)
-AS (
-    SELECT ti.oid, ti.ns, ti.name, ti.kind, ti.basetype,
-        ti.elemtype, ti.elemdelim, ti.range_subtype,
-        ti.attrtypoids, ti.attrnames, 0
-    FROM (
-        SELECT
-            t.oid AS oid, ns.nspname AS ns, t.typname AS name,
-            t.typtype AS kind,
-            (CASE WHEN t.typtype = 'd' THEN
-                (WITH RECURSIVE typebases(oid, depth) AS (
-                    SELECT t2.typbasetype AS oid, 0 AS depth
-                    FROM pg_type t2 WHERE t2.oid = t.oid
-                    UNION ALL
-                    SELECT t2.typbasetype AS oid, tb.depth + 1 AS depth
-                    FROM pg_type t2, typebases tb
-                    WHERE tb.oid = t2.oid AND t2.typbasetype != 0
-               ) SELECT oid FROM typebases ORDER BY depth DESC LIMIT 1)
-               ELSE NULL
-            END) AS basetype,
-            t.typelem AS elemtype,
-            elem_t.typdelim AS elemdelim,
-            COALESCE(range_t.rngsubtype, multirange_t.rngsubtype) AS range_subtype,
-            (CASE WHEN t.typtype = 'c' THEN
-                (SELECT array_agg(ia.atttypid ORDER BY ia.attnum)
-                FROM pg_attribute ia INNER JOIN pg_class c ON (ia.attrelid = c.oid)
-                WHERE ia.attnum > 0 AND NOT ia.attisdropped AND c.reltype = t.oid)
-                ELSE NULL
-            END) AS attrtypoids,
-            (CASE WHEN t.typtype = 'c' THEN
-                (SELECT array_agg(ia.attname::text ORDER BY ia.attnum)
-                FROM pg_attribute ia INNER JOIN pg_class c ON (ia.attrelid = c.oid)
-                WHERE ia.attnum > 0 AND NOT ia.attisdropped AND c.reltype = t.oid)
-                ELSE NULL
-            END) AS attrnames
-        FROM pg_catalog.pg_type AS t
-            INNER JOIN pg_catalog.pg_namespace ns ON (ns.oid = t.typnamespace)
-            LEFT JOIN pg_type elem_t ON (t.typlen = -1 AND t.typelem != 0 AND t.typelem = elem_t.oid)
-            LEFT JOIN pg_range range_t ON (t.oid = range_t.rngtypid)
-            LEFT JOIN pg_range multirange_t ON (t.oid = multirange_t.rngmultitypid)
-    ) AS ti
-    WHERE ti.oid = any($1::oid[])
-    UNION ALL
-    SELECT ti.oid, ti.ns, ti.name, ti.kind, ti.basetype,
-        ti.elemtype, ti.elemdelim, ti.range_subtype,
-        ti.attrtypoids, ti.attrnames, tt.depth + 1
-    FROM (SELECT t.oid AS oid FROM pg_catalog.pg_type t) ti, typeinfo_tree tt
-    WHERE (tt.elemtype IS NOT NULL AND ti.oid = tt.elemtype)
-        OR (tt.attrtypoids IS NOT NULL AND ti.oid = any(tt.attrtypoids))
-        OR (tt.range_subtype IS NOT NULL AND ti.oid = tt.range_subtype)
-        OR (tt.basetype IS NOT NULL AND ti.oid = tt.basetype)
-)
-SELECT DISTINCT *,
-    basetype::regtype::text AS basetype_name,
-    elemtype::regtype::text AS elemtype_name,
-    range_subtype::regtype::text AS range_subtype_name
-FROM typeinfo_tree
-ORDER BY depth DESC
-"##;
+/// asyncpg 0.32's `INTRO_LOOKUP_TYPES` introspection statement (>= 14
+/// variant), whitespace-normalised exactly as the generated texts in
+/// `asyncpg_intro_texts.rs` store it. Recognition is exact-text (#665
+/// round 2), so the tests below exercise this form plus a whitespace-
+/// reflowed copy and near-miss variants that must fall through.
+const ASYNCPG_INTRO_SQL: &str = super::asyncpg_intro_texts::INTRO14_NORMALIZED;
 
 #[test]
 fn asyncpg_intro_query_665() {
-    // Recognition gates on the asyncpg markers only.
+    // Recognition is exact-text (#665 round 2): both asyncpg variants,
+    // a whitespace-reflowed copy and a trailing-semicolon copy match;
+    // look-alikes that merely carry the marker names do not.
     assert!(is_asyncpg_intro_query(ASYNCPG_INTRO_SQL));
+    assert!(is_asyncpg_intro_query(
+        super::asyncpg_intro_texts::INTRO13_NORMALIZED
+    ));
+    let reflowed = ASYNCPG_INTRO_SQL.replace(' ', "\n  ");
+    assert!(is_asyncpg_intro_query(&reflowed));
+    assert!(is_asyncpg_intro_query(&format!("{ASYNCPG_INTRO_SQL};\n")));
     assert!(!is_asyncpg_intro_query(
         "SELECT typname FROM pg_type WHERE oid = 1007"
     ));
+    // Review blockers: marker substrings in an unrelated WITH query, a
+    // CTE merely named typeinfo_tree, and one-token edits of the real
+    // statement must all fall through to the planner.
+    for lookalike in [
+        "WITH x AS (SELECT 1 AS k) SELECT 'typeinfo_tree typebases attrtypoids oid[]'::text AS t, $1::oid[] AS a FROM x",
+        "WITH typeinfo_tree AS (SELECT 1 AS oid) SELECT 'typebases attrtypoids oid[]'::text AS t, $1::oid[] AS a FROM typeinfo_tree",
+        &ASYNCPG_INTRO_SQL.replace(
+            "ti.oid = any($1::oid[])",
+            "ti.oid = any($1::oid[]) AND false",
+        ),
+        &ASYNCPG_INTRO_SQL.replace(
+            "ti.oid = any($1::oid[])",
+            "ti.oid = any($1::oid[]) OR ti.oid = 23",
+        ),
+        &ASYNCPG_INTRO_SQL.replace("SELECT DISTINCT *,", "SELECT DISTINCT oid, ns, name,"),
+        &ASYNCPG_INTRO_SQL.replace("ORDER BY depth DESC", "ORDER BY depth ASC"),
+    ] {
+        assert!(
+            !is_asyncpg_intro_query(lookalike),
+            "look-alike must not be recognised: {}",
+            &lookalike[..lookalike.len().min(80)]
+        );
+    }
 
     let e = crate::Engine::in_memory();
     e.execute("CREATE TABLE t (ts TIMESTAMP, a INT, b BIGINT, x TEXT, y TIMESTAMP)")
@@ -2508,9 +2480,11 @@ fn asyncpg_intro_query_665() {
         let got = rows_of_params(ASYNCPG_INTRO_SQL, &[param], &[Some(1028)]);
         assert!(got.is_empty(), "expected no rows, got {got:?}");
     }
-    // Negative control: the same query without the typebases marker is
-    // NOT recognised and still fails in the planner (unchanged behaviour
-    // for every non-asyncpg statement shape).
+    // Negative controls (#665 round 2): one-token edits of the real
+    // statement are NOT recognised and fall through to the planner
+    // (which rejects the recursive-CASE shape, as on main), while a
+    // look-alike WITH query that worked on main runs for real — 2 cols,
+    // 1 row — instead of receiving the canned 14-column answer.
     let renamed = ASYNCPG_INTRO_SQL.replace("typebases", "bases_walk");
     assert!(!is_asyncpg_intro_query(&renamed));
     assert!(
@@ -2521,6 +2495,16 @@ fn asyncpg_intro_query_665() {
         )
         .is_err(),
         "unrecognised recursive-CASE query must still be refused"
+    );
+    let lookalike = "WITH x AS (SELECT 1 AS k) \
+        SELECT 'typeinfo_tree typebases attrtypoids oid[]'::text AS t, \
+        $1::oid[] AS a FROM x";
+    let got = rows_of_params(lookalike, &[Value::Text("{23}".to_string())], &[Some(1028)]);
+    assert_eq!(got.len(), 1, "look-alike WITH query rows: {got:?}");
+    assert_eq!(got[0].len(), 2, "look-alike WITH query cols: {got:?}");
+    assert_eq!(
+        got[0][0].to_text().as_deref(),
+        Some("typeinfo_tree typebases attrtypoids oid[]")
     );
 
     // End to end: `= ANY($1)` with a list per element type (the asyncpg

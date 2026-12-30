@@ -28,6 +28,7 @@ use super::plan::LogicalPlan;
 
 use super::value::{format_float, format_timestamp_ns, QueryResult, SqlType, Value};
 mod asyncpg_intro;
+mod asyncpg_intro_texts;
 mod core;
 mod correlated;
 mod expand;

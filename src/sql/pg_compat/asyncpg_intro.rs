@@ -27,8 +27,11 @@ use super::*;
 // reproducing the query's semantics exactly for the rows this catalog
 // publishes (all built-in types are `typtype = 'b'`; domains, composites
 // and ranges are still computed from the catalog rows when present).
-// Anything not matching the recognition markers falls through to the
-// normal parse/rewrite/plan path unchanged.
+// Recognition is exact-text (#665 round 2): only the two statement texts
+// asyncpg 0.32 sends (server >= 14 and pre-14 variants, whitespace
+// normalised) are answered here; any difference — an added conjunct, a
+// changed projection, a look-alike CTE — falls through to the normal
+// parse/rewrite/plan path unchanged.
 // ---------------------------------------------------------------------------
 
 /// Column names of the introspection result, in order (the outer
@@ -83,34 +86,50 @@ pub(super) fn asyncpg_intro_result_columns() -> Vec<ResultColumnDesc> {
         .collect()
 }
 
-fn contains_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return false;
+/// Whitespace normalisation for the exact-text comparison: trim, collapse
+/// whitespace runs to one space, strip one trailing `;`. Case and every
+/// other character must match the recognised text exactly.
+fn normalize_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
     }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    let trimmed = out.trim_end();
+    match trimmed.strip_suffix(';') {
+        Some(stripped) => stripped.trim_end().to_string(),
+        None => trimmed.to_string(),
+    }
 }
 
-/// Whether `sql` is asyncpg's `INTRO_LOOKUP_TYPES` introspection query
-/// (either the >= 14 or the pre-14 variant; both carry the same markers:
-/// the `typeinfo_tree` recursive CTE, the `typebases` domain walk inside
-/// its CASE, the `attrtypoids` projection and the `$1::oid[]` bind).
-/// One cheap scan gates the rest, so ordinary statements pay a single
-/// failed substring search.
+/// Whether `sql` is exactly asyncpg's `INTRO_LOOKUP_TYPES` introspection
+/// statement (either the >= 14 or the pre-14 variant asyncpg 0.32 sends),
+/// up to whitespace normalisation. Anything else — including queries that
+/// merely contain the asyncpg marker names — returns false and takes the
+/// normal planner path (#665 round 2).
 pub(super) fn is_asyncpg_intro_query(sql: &str) -> bool {
-    // Cheap gate first: both asyncpg variants start with WITH RECURSIVE,
-    // so the common SELECT/INSERT/UPDATE shapes this is consulted on
-    // (every Parse/Describe/Execute) pay one 4-byte prefix compare.
+    // Cheap gates first: both asyncpg variants start with WITH RECURSIVE
+    // and are ~6.5-6.8 KB long, so the common SELECT/INSERT/UPDATE shapes
+    // this is consulted on (every Parse/Describe/Execute) pay one 4-byte
+    // prefix compare and a length check.
     let trimmed = sql.trim_start();
     if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"with") {
         return false;
     }
-    contains_ci(sql, "typeinfo_tree")
-        && contains_ci(sql, "typebases")
-        && contains_ci(sql, "attrtypoids")
-        && contains_ci(sql, "$1")
-        && contains_ci(sql, "oid[]")
+    if !(1000..=20_000).contains(&sql.len()) {
+        return false;
+    }
+    let normalized = normalize_ws(sql);
+    normalized == super::asyncpg_intro_texts::INTRO14_NORMALIZED
+        || normalized == super::asyncpg_intro_texts::INTRO13_NORMALIZED
 }
 
 /// The requested type OIDs from the bound `$1` parameter: a Postgres
