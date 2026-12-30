@@ -1000,8 +1000,11 @@ fn checksums_create_io_error_propagates_on_live_storage() {
 }
 
 /// F3 edges: appends past the recorded length verify by prefix
-/// CRC; a file shortened after the sidecar (truncate) is
-/// skipped; a malformed sidecar is hard corruption.
+/// CRC; a file shortened after the sidecar (truncate) is hard
+/// corruption at the strict gate (#536 — expectation changed with
+/// this fix: shorter-than-recorded used to be skipped until the
+/// next checkpoint; boot recovery alone still tolerates and
+/// completes that shape); a malformed sidecar is hard corruption.
 #[test]
 fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1030,9 +1033,10 @@ fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
     );
     verify_partition_checksums(&part, &schema).expect("prefix-verified passes");
 
-    // Truncate below the recorded length (rollback / F4 heal /
-    // reconciliation): stale sidecar, skipped until the next
-    // checkpoint rewrites it.
+    // Truncate below the recorded length: checkpointed bytes
+    // lost after certification. The strict gate (live open/scan,
+    // presync, supersession) refuses (#536); only boot recovery
+    // tolerates the shape (its reconciliation completes it).
     let f = OpenOptions::new()
         .write(true)
         .open(part.join("px"))
@@ -1050,7 +1054,22 @@ fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
         ),
         "{report:?}"
     );
-    verify_partition_checksums(&part, &schema).expect("shorter-than-recorded skipped");
+    let err = verify_partition_checksums(&part, &schema)
+        .expect_err("shorter-than-recorded must refuse at the strict gate (#536)");
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("shorter than recorded in .checksums")),
+        "{err:?}"
+    );
+    assert!(
+        report.corruption().is_some(),
+        "strict corruption verdict must name the short file: {report:?}"
+    );
+    assert!(
+        report.recovery_corruption().is_none(),
+        "recovery gate alone tolerates stale-short for completion: {report:?}"
+    );
+    verify_partition_checksums_recovery(&part, &schema)
+        .expect("recovery gate tolerates stale-short shape");
 
     // Malformed sidecar: hard corruption, loud refusal.
     std::fs::write(part.join(CHECKSUMS_FILE), b"garbage\n").expect("corrupt sidecar");
@@ -1059,6 +1078,135 @@ fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
         matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
         "{err:?}"
     );
+}
+
+/// #536: a sidecar that was published for a file must fail
+/// closed at the strict (live open/scan) gate when the file is
+/// missing or shorter than recorded, torn sidecars already
+/// refuse, and the by-design unverified shapes stay open:
+/// absent sidecar (never checkpointed), appends past the
+/// recorded prefix, and boot recovery completing an engine-cut
+/// crash window (all columns consistently cut, sidecar stale).
+/// N=6 cases; the shorter/missing cases are the negative
+/// controls (they passed the gate before this fix).
+#[test]
+fn checksums_536_recorded_missing_or_short_fails_closed() {
+    let schema = schema();
+    let mut n = 0usize;
+
+    // Case 1 (negative control): recorded file deleted after
+    // publication -> strict gate refuses naming the file.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+    std::fs::remove_file(part.join("px")).expect("delete recorded px");
+    let err = verify_partition_checksums(&part, &schema)
+        .expect_err("recorded-missing must refuse (#536)");
+    n += 1;
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("px") && m.contains(".checksums")),
+        "case 1: {err:?}"
+    );
+
+    // Case 2 (negative control): recorded file truncated ->
+    // strict gate refuses; the scan verdict (`corruption()`)
+    // agrees, so live open/scan cannot serve the short file.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+    let f = OpenOptions::new()
+        .write(true)
+        .open(part.join("ts"))
+        .expect("ts open");
+    f.set_len(8).expect("truncate ts below recorded");
+    drop(f);
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    n += 1;
+    assert!(
+        matches!(&report.corruption(), Some(m) if m.contains("ts") && m.contains("shorter than recorded")),
+        "case 2: {report:?}"
+    );
+    assert!(
+        verify_partition_checksums(&part, &schema).is_err(),
+        "case 2: strict gate must refuse"
+    );
+
+    // Case 3 (healthy control): no sidecar at all (never
+    // checkpointed / written without one by design) still opens
+    // unverified — fail-closed must not refuse healthy trees.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    let report = verify_partition_checksums_report(&part, &schema).expect("report");
+    n += 1;
+    assert!(
+        report.sidecar == ChecksumsSidecarState::Absent
+            && report.corruption().is_none(),
+        "case 3: absent sidecar stays unverified: {report:?}"
+    );
+    verify_partition_checksums(&part, &schema).expect("case 3 gate passes");
+
+    // Case 4 (healthy control): appends past the recorded
+    // prefix (crash between column write and next sidecar write)
+    // still verify by prefix CRC.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+    OpenOptions::new()
+        .append(true)
+        .open(part.join("px"))
+        .expect("px open")
+        .write_all(&9.5f64.to_le_bytes())
+        .expect("append px row");
+    n += 1;
+    verify_partition_checksums(&part, &schema).expect("case 4 prefix passes");
+
+    // Case 5 (healthy control): engine-cut crash window — every
+    // column consistently cut to 1 row, sidecar stale at 2 rows.
+    // Boot recovery reconciles (all counts agree at 1), completes
+    // the trusted sidecar rewrite, and the strict gate is clean
+    // afterwards. One-column-only truncation is recovery's
+    // pre-existing torn-tail salvage and is NOT blessed here.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+    for (name, len) in [("ts", 8u64), ("sym", 4), ("px", 8)] {
+        let f = OpenOptions::new()
+            .write(true)
+            .open(part.join(name))
+            .expect("col open");
+        f.set_len(len).expect("engine-cut truncate");
+        drop(f);
+    }
+    let report = recover_partition_dir(&part, &schema).expect("case 5 recovery completes");
+    n += 1;
+    assert_eq!(report.row_count, 1, "case 5: reconciled to the cut count");
+    let after = verify_partition_checksums_report(&part, &schema).expect("report");
+    assert!(
+        after.corruption().is_none() && after.is_clean(),
+        "case 5: completed sidecar verifies clean: {after:?}"
+    );
+    verify_partition_checksums(&part, &schema).expect("case 5 strict gate clean");
+
+    // Case 6 (negative control): torn sidecar (valid bytes,
+    // flipped trailer) refuses at the strict gate — the shape
+    // that was already closed, kept as a regression pin.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let part = write_raw_partition(&dir.path().join("2026.12.11").join("t"));
+    write_partition_checksums(&part, &schema).expect("write sidecar");
+    let sidecar = part.join(CHECKSUMS_FILE);
+    let mut bytes = std::fs::read(&sidecar).expect("read sidecar");
+    let last = bytes.len() - 2;
+    bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&sidecar, bytes).expect("tear sidecar trailer");
+    let err = verify_partition_checksums(&part, &schema)
+        .expect_err("torn sidecar must refuse");
+    n += 1;
+    assert!(
+        matches!(&err, Error::CorruptColumnFile(m) if m.contains("sidecar corrupt")),
+        "case 6: {err:?}"
+    );
+
+    eprintln!("checksums_536_recorded_missing_or_short_fails_closed: N={n} cases");
 }
 
 /// #382: the in-memory pre-sync watermark covers exactly the
@@ -1863,6 +2011,18 @@ fn verify_reports_missing_raw_column_without_sidecar_and_skips_compressed() {
         ColumnChecksumStatus::MissingFile { recorded_len: 16 }
     ));
     assert!(!report.is_clean(), "{report:?}");
+    // #536: a recorded file gone missing is hard corruption at
+    // the strict gate (expectation changed with this fix: it used
+    // to ride recovery's missing-file logic only); recovery's
+    // gate still tolerates it for its own reconciliation.
+    assert!(
+        matches!(&report.corruption(), Some(m) if m.contains("recorded in .checksums")),
+        "{report:?}"
+    );
+    assert!(
+        report.recovery_corruption().is_none(),
+        "recovery gate tolerates recorded-missing: {report:?}"
+    );
 
     // Compressed generation marker: no raw column files is expected,
     // so absence is NOT reported as missing-file.
