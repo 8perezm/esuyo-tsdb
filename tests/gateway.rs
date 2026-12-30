@@ -2860,6 +2860,167 @@ async fn close_deallocate_discard_reprepare_no_e26000() {
     cluster.proxy.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_duplicate_named_parse_42p05_and_original_survives() {
+    // #654 (PostgreSQL 18.7): a second named Parse of a live logical
+    // statement is 42P05 and the ORIGINAL definition survives,
+    // whatever backend the duplicate lands on. The internal replay
+    // scrub is unchanged: Close-then-Parse and DEALLOCATE-then-
+    // Parse still recreate the name, and unnamed re-Parses replace.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    // First Parse on the leader, duplicate under eventual routing
+    // (may land on a backend that never saw "dup").
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_parse_ok(&mut raw, "dup", "SELECT 1").await;
+    raw_set_consistency(&mut raw, "eventual").await;
+    let msgs = raw
+        .roundtrip(&[parse_frame("dup", "SELECT 2", &[]), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    assert!(
+        !msgs.iter().any(|(t, _)| *t == b'1'),
+        "duplicate Parse must not ParseComplete: {msgs:?}"
+    );
+    // The original definition still binds and executes.
+    raw_bind_count(&mut raw, "dup", "1").await;
+    raw_set_consistency(&mut raw, "leader").await;
+    raw_bind_count(&mut raw, "dup", "1").await;
+
+    // Same-batch duplicate: first Parse completes, second is 42P05.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("dup2", "SELECT 1", &[]),
+            parse_frame("dup2", "SELECT 2", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert_eq!(
+        msgs.iter().filter(|(t, _)| *t == b'1').count(),
+        1,
+        "{msgs:?}"
+    );
+    assert_eq!(error_code(&msgs).as_deref(), Some("42P05"), "{msgs:?}");
+    raw_bind_count(&mut raw, "dup2", "1").await;
+
+    // Close releases the name: re-Parse recreates it (scrub healing).
+    let msgs = raw
+        .roundtrip(&[close_frame(b'S', "dup"), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "close dup: {msgs:?}");
+    raw_parse_ok(&mut raw, "dup", "SELECT 2").await;
+    raw_bind_count(&mut raw, "dup", "2").await;
+
+    // Unnamed re-Parse still replaces freely.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("", "SELECT 1", &[]),
+            bind_frame("", "", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "unnamed 1: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("", "SELECT 2", &[]),
+            bind_frame("", "", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "unnamed 2: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_deallocate_all_keeps_suspended_portal() {
+    // #655 (PostgreSQL 18.7): DEALLOCATE ALL removes statements
+    // only; a suspended portal bound to one keeps streaming its
+    // bound result for the rest of the transaction, the name can
+    // be re-Parsed immediately, and the portal dies at COMMIT.
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE t655 (id LONG); \
+             INSERT INTO t655 VALUES (1), (2), (3)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    raw_parse_ok(&mut raw, "s", "SELECT id FROM t655 ORDER BY id").await;
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("p", "s", &[], &[], &[]),
+            execute_frame("p", 1),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "first slice: {msgs:?}");
+    assert!(
+        msgs.iter().any(|(t, _)| *t == b's'),
+        "expected PortalSuspended: {msgs:?}"
+    );
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("1"));
+
+    let msgs = raw.roundtrip(&[query_frame("DEALLOCATE ALL")]).await;
+    assert!(error_code(&msgs).is_none(), "deallocate all: {msgs:?}");
+
+    // The suspended portal keeps streaming its bound result.
+    let msgs = raw.roundtrip(&[execute_frame("p", 0), sync_frame()]).await;
+    assert!(error_code(&msgs).is_none(), "rest of portal: {msgs:?}");
+    let rest: Vec<String> = data_rows(&msgs)
+        .iter()
+        .filter_map(|r| r[0].clone())
+        .collect();
+    assert_eq!(
+        rest,
+        vec!["2".to_string(), "3".to_string()],
+        "portal must keep streaming after DEALLOCATE ALL: {msgs:?}"
+    );
+
+    // The deallocated name re-Parses cleanly inside the same tx.
+    raw_parse_ok(&mut raw, "s", "SELECT 99").await;
+    let msgs = raw
+        .roundtrip(&[
+            bind_frame("", "s", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "reparsed s: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("99"));
+
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+
+    // The portal died at transaction end like any other portal.
+    let msgs = raw.roundtrip(&[execute_frame("p", 0), sync_frame()]).await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 /// #176 through the gateway: a literal
 /// `SELECT set_config('name', 'value', false)` is session state —
 /// visible to the same gateway client afterwards, invisible to a

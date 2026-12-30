@@ -256,6 +256,24 @@ struct BatchPlan {
     /// user (refused at the gateway with 42501; the gateway owns
     /// client identity). Holds the offending target label.
     identity_violation: Option<String>,
+    /// Named Parses in this batch that duplicate a statement already
+    /// in the logical registry at their Parse point (#654): the
+    /// backend scrub must NOT close them away, so the backend
+    /// answers PostgreSQL's 42P05 and the original definition
+    /// survives (the registry keeps the original entry).
+    dup_named_parses: HashSet<String>,
+    /// Subset of `dup_named_parses` whose original definition
+    /// predates this batch (not parsed earlier in the same batch):
+    /// that original must exist on the chosen backend before the
+    /// batch is forwarded, or a backend that never saw the first
+    /// Parse would wrongly accept the duplicate.
+    preexisting_dup_parses: HashSet<String>,
+    /// A duplicate named Parse involving a gateway-virtual
+    /// statement (either definition): the batch must reach a
+    /// backend (where the original was replayed physically) so
+    /// the duplicate answers 42P05 instead of a virtual
+    /// ParseComplete.
+    dup_virtual_parse: bool,
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1851,6 +1869,10 @@ impl Session {
         // lands; portals bound earlier pin Execute/Describe to
         // their recorded node (see b'E'/b'D' below).
         let mut bound_portals: HashSet<String> = HashSet::new();
+        // Named Parses already seen in this batch (#654): a second
+        // Parse of the same name duplicates the first even though
+        // the first insert is what put the name in the registry.
+        let mut parsed_in_batch: HashSet<String> = HashSet::new();
 
         for msg in msgs {
             match msg.tag {
@@ -1863,27 +1885,58 @@ impl Session {
                         }
                         let hint = extract_hint(&query);
                         let virtual_kind = detect_virtual(&query);
-                        if virtual_kind.is_none()
-                            && (matches!(class, Class::Session)
-                                || (query.len() < 512
-                                    && query.to_ascii_lowercase().contains("set_config")))
-                        {
-                            self.record_session_set(&query);
+                        // #654: a named Parse duplicating a live logical
+                        // statement is rejected 42P05 by PostgreSQL and
+                        // the original definition survives. Record the
+                        // duplicate for the scrub gate, and keep the
+                        // ORIGINAL registry entry: no overwrite, no
+                        // session-set recording and no invalidation
+                        // effect from the rejected query. (A Close
+                        // earlier in this batch removes the name from
+                        // the registry first, so Close-then-Parse is
+                        // not a duplicate; the unnamed Parse replaces
+                        // freely, as in PostgreSQL.)
+                        let dup_named = !name.is_empty() && self.statements.contains_key(&name);
+                        if dup_named {
+                            plan.dup_named_parses.insert(name.clone());
+                            if !parsed_in_batch.contains(&name) {
+                                plan.preexisting_dup_parses.insert(name.clone());
+                            }
+                            let orig_virtual = self
+                                .statements
+                                .get(&name)
+                                .and_then(|r| r.virtual_kind.clone())
+                                .is_some();
+                            if orig_virtual || virtual_kind.is_some() {
+                                plan.dup_virtual_parse = true;
+                            }
                         }
-                        let invalidation = stmt_invalidation(&query);
-                        self.statements.insert(
-                            name.clone(),
-                            RecordedStmt {
-                                frame: msg.raw.clone(),
-                                hash: hash_str(&query),
-                                class,
-                                hint,
-                                virtual_kind,
-                                sql: query,
-                            },
-                        );
-                        if let Some(eff) = invalidation {
-                            self.apply_stmt_invalidation(&eff);
+                        if !name.is_empty() {
+                            parsed_in_batch.insert(name.clone());
+                        }
+                        if !dup_named {
+                            if virtual_kind.is_none()
+                                && (matches!(class, Class::Session)
+                                    || (query.len() < 512
+                                        && query.to_ascii_lowercase().contains("set_config")))
+                            {
+                                self.record_session_set(&query);
+                            }
+                            let invalidation = stmt_invalidation(&query);
+                            self.statements.insert(
+                                name.clone(),
+                                RecordedStmt {
+                                    frame: msg.raw.clone(),
+                                    hash: hash_str(&query),
+                                    class,
+                                    hint,
+                                    virtual_kind,
+                                    sql: query,
+                                },
+                            );
+                            if let Some(eff) = invalidation {
+                                self.apply_stmt_invalidation(&eff);
+                            }
                         }
                         plan.decision = combine(plan.decision, class);
                         if plan.hint.is_none() {
@@ -2385,6 +2438,7 @@ impl Session {
         node: usize,
         conn: &mut BackendConn,
         msgs: &[FrontendMsg],
+        plan: &BatchPlan,
     ) -> Result<(), StatementStateError> {
         let mut parsed_here: HashSet<String> = HashSet::new();
         for m in msgs {
@@ -2414,11 +2468,22 @@ impl Session {
                 }
             }
         }
+        // #654: a duplicate named Parse whose original predates this
+        // batch needs the ORIGINAL definition physically present on
+        // this backend, or a backend that never saw the first Parse
+        // would accept the duplicate instead of answering 42P05.
+        // (Duplicates of a Parse earlier in the same batch need no
+        // replay: the forwarded first Parse creates it there.)
+        for stmt in &plan.preexisting_dup_parses {
+            if !binds.contains(stmt) {
+                binds.push(stmt.clone());
+            }
+        }
         for stmt in binds {
             let Some(rec) = self.statements.get(&stmt).cloned() else {
                 continue; // unknown here: backend will error, as direct
             };
-            if rec.virtual_kind.is_some() {
+            if rec.virtual_kind.is_some() && !plan.preexisting_dup_parses.contains(&stmt) {
                 continue; // virtual batches never reach a backend
             }
             let known = self
@@ -2525,7 +2590,10 @@ impl Session {
                 };
             }
         };
-        match self.ensure_batch_statements(node, &mut conn, msgs).await {
+        match self
+            .ensure_batch_statements(node, &mut conn, msgs, plan)
+            .await
+        {
             Ok(()) => {}
             Err(StatementStateError::Stale) => {
                 // This backend holds a different definition under a
@@ -2535,7 +2603,10 @@ impl Session {
                 self.backend_stmt_hashes.remove(&node);
                 match self.get_backend(node).await {
                     Ok(mut fresh) => {
-                        match self.ensure_batch_statements(node, &mut fresh, msgs).await {
+                        match self
+                            .ensure_batch_statements(node, &mut fresh, msgs, plan)
+                            .await
+                        {
                             Ok(()) => {
                                 conn = fresh;
                             }
@@ -2593,11 +2664,23 @@ impl Session {
         // internal Close makes the forwarded Parse recreate the
         // statement instead of failing it. Unnamed Parses replace
         // freely and are never scrubbed.
+        //
+        // #654 exception: a client-originated duplicate named Parse
+        // (already in the logical registry at plan time) is NOT
+        // scrubbed: the logical session, not the physical backend,
+        // decides, and PostgreSQL rejects the duplicate with
+        // 42P05 leaving the original definition in place. The
+        // internal replay scrub in `BackendConn::ensure_statement`
+        // is unchanged, so Bind-replay/DEALLOCATE healing on
+        // another backend still overwrites freely.
         let mut scrub_failed = false;
         for m in msgs.iter() {
             if m.tag == b'P' {
                 if let Some((name, _)) = parse_parse(&m.payload) {
-                    if !name.is_empty() && conn.close_statement(&name).await.is_err() {
+                    if !name.is_empty()
+                        && !plan.dup_named_parses.contains(&name)
+                        && conn.close_statement(&name).await.is_err()
+                    {
                         scrub_failed = true;
                         break;
                     }
@@ -3118,7 +3201,9 @@ impl Session {
         }
 
         // --- gateway-virtual batches ---
-        if plan.virtual_batch {
+        // (#654: a duplicate named Parse involving a virtual
+        // statement goes to a backend below so it answers 42P05.)
+        if plan.virtual_batch && !plan.dup_virtual_parse {
             let is_simple = msgs.iter().any(|m| m.tag == b'Q');
             if is_simple {
                 if let Some(m) = msgs.iter().find(|m| m.tag == b'Q') {
