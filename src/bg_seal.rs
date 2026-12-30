@@ -1557,6 +1557,27 @@ fn mark_done(signal: &DoneSignal, error: Option<(std::io::ErrorKind, String)>) {
     cv.notify_all();
 }
 
+/// Settle `job` successfully: release its seal-watermark clamp share
+/// BEFORE signalling done (#525). The done signal is the settle
+/// contract every barrier waits on (`wait_all_settled`,
+/// `wait_for_seal`): a waiter woken by it must be able to run a
+/// checkpoint whose `mark_synced_to` advances `seal_synced_seq` past
+/// this record. Releasing only after `process_job` returned (the
+/// worker-loop fallback) left a window — widened under full-lib
+/// parallel load, when this single worker thread can be descheduled
+/// for a whole checkpoint — in which the publish had landed and the
+/// signal had fired but the clamp still held, so the checkpoint
+/// stayed clamped below the seal record (seal_synced=3, seal_seq=4
+/// in #525). Exactly one release per job: the flag keeps the worker
+/// fallback from releasing a second time (#492).
+fn mark_done_success(job: &mut Job) {
+    if job.record_seq > 0 && !job.clamp_released {
+        note_seal_published_for(&job.root, job.record_seq);
+        job.clamp_released = true;
+    }
+    mark_done(&job.done, None);
+}
+
 /// Like [`wait_for_seal`], but reports a failed explicit build/publish.
 pub fn wait_seal_result(root: &Path, date: Date, timeout: Duration) -> Result<()> {
     let Some(signal) = signal_for(root, date) else {
@@ -1736,10 +1757,14 @@ fn worker(rx: Receiver<Job>, tx: Sender<Job>) {
         // from its peers silently. Keeping the clamp replays the
         // record after a restart (the dual-watermark design); the
         // seq stays pending in memory until then.
-        // #492: exactly one release per job — a job that already
-        // released at its pre-checkpoint site must not release
-        // again here (the clamp is counted per job; a second
-        // release would steal a sibling's share).
+        // #492/#525: exactly one release per job — a job that already
+        // released at its pre-signal settle (`mark_done_success`, or
+        // the pre-checkpoint vacuum site) must not release again
+        // here (the clamp is counted per job; a second release would
+        // steal a sibling's share). This fallback only covers a
+        // successful settle that somehow bypassed those sites; the
+        // normal success paths release BEFORE the done signal so a
+        // woken waiter can certify past the record at once (#525).
         if job.record_seq > 0 && !job.clamp_released && settled_ok(&job.done) {
             note_seal_published_for(&job.root, job.record_seq);
         }
@@ -2029,7 +2054,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
     }
     loop {
         if target_retired(job) {
-            mark_done(&job.done, None);
+            mark_done_success(job);
             return;
         }
         // Record-fenced job whose publish already landed (restart
@@ -2042,7 +2067,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         if let Some(expected) = job.fence.expected_epoch {
             if let Ok(desc) = crate::partition::current_layout_desc(&job.root) {
                 if desc.epoch >= expected {
-                    mark_done(&job.done, None);
+                    mark_done_success(job);
                     return;
                 }
             }
@@ -2057,7 +2082,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                 &job.fence,
                 expected,
             ) {
-                mark_done(&job.done, None);
+                mark_done_success(job);
                 return;
             }
         }
@@ -2119,7 +2144,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         // explicit seals always rewrite (see `publish`): publish
         // counts must stay a deterministic function of the log.
         if !job.fail_fast && matches!(job.target, Target::Table(_)) && already_sealed(job) {
-            mark_done(&job.done, None);
+            mark_done_success(job);
             return;
         }
         // Compressed already-sealed-clean partitions settle
@@ -2127,7 +2152,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         // no publish, no epoch bump — for record jobs too, whose
         // replay then re-settles identically.
         if compressed_already_sealed(&job.root, &job.schema, &job.cluster_col, &job.fence) {
-            mark_done(&job.done, None);
+            mark_done_success(job);
             return;
         }
         // #307: a zero-row fence (no partition, or a partition with
@@ -2140,7 +2165,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
         // node settles identically; the worker releases the seal
         // watermark clamp on this successful settle.
         if job.fence.rows == 0 {
-            mark_done(&job.done, None);
+            mark_done_success(job);
             return;
         }
         let t0 = Instant::now();
@@ -2200,7 +2225,7 @@ fn process_job(job: &mut Job, tx: &Sender<Job>) {
                     s.last_publish_ms = o.elapsed_ms;
                     s.max_publish_ms = s.max_publish_ms.max(o.elapsed_ms);
                 });
-                mark_done(&job.done, None);
+                mark_done_success(job);
                 return;
             }
             Err(PublishError::Fence) => {
