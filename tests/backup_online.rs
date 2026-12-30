@@ -114,17 +114,39 @@ fn online_backup_refusal_names_missing_variable_numeric_offsets_file() {
     }
     // Find and delete the live offsets file for column `n` of `vn`.
     fn find_file(dir: &Path, pred: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
-        for entry in fs::read_dir(dir).ok()? {
-            let p = entry.ok()?.path();
-            if p.is_dir() {
-                if let Some(found) = find_file(&p, pred) {
-                    return Some(found);
+        // Collect every match instead of returning the first the
+        // directory lists (#679): on disk that is often the empty
+        // 1970.01.01 schema-stamp partition. The predicate already
+        // requires a non-empty file; among matches prefer a real
+        // partition over the stamp, then the greatest path.
+        fn walk(dir: &Path, pred: &dyn Fn(&Path) -> bool, out: &mut Vec<PathBuf>) {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(&p, pred, out);
+                } else if pred(&p) {
+                    out.push(p);
                 }
-            } else if pred(&p) {
-                return Some(p);
             }
         }
-        None
+        let mut matches = Vec::new();
+        walk(dir, pred, &mut matches);
+        matches.sort();
+        let stamp = std::ffi::OsStr::new("1970.01.01");
+        let non_stamp: Vec<PathBuf> = matches
+            .iter()
+            .filter(|p| !p.components().any(|c| c.as_os_str() == stamp))
+            .cloned()
+            .collect();
+        let pool = if non_stamp.is_empty() {
+            matches
+        } else {
+            non_stamp
+        };
+        pool.into_iter().last()
     }
     let offsets = find_file(&data, &|p: &Path| {
         p.file_name().is_some_and(|n| n == "n")

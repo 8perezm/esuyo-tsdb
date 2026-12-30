@@ -266,7 +266,15 @@ fn damaged_gidx_rebuilds_and_open_succeeds() {
     assert_eq!(gi.positions(bbb), &[2, 3]);
 }
 
+/// Find `name` under `dir` (callers scope it to one partition).
+///
+/// Deterministic pick (#679, same fix as `text_storage.rs`):
+/// collect every match, then prefer a non-empty file over a
+/// zero-length one and the greatest path (newest generation)
+/// among the rest — never the first entry the directory
+/// happens to list, which on disk may be an empty stale copy.
 fn find_file_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut matches: Vec<std::path::PathBuf> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else {
@@ -277,11 +285,25 @@ fn find_file_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathB
             if path.is_dir() {
                 stack.push(path);
             } else if path.file_name().and_then(|n| n.to_str()) == Some(name) {
-                return Some(path);
+                matches.push(path);
             }
         }
     }
-    None
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort();
+    let non_empty: Vec<std::path::PathBuf> = matches
+        .iter()
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .cloned()
+        .collect();
+    let pool = if non_empty.is_empty() {
+        matches
+    } else {
+        non_empty
+    };
+    pool.into_iter().last()
 }
 
 #[test]
