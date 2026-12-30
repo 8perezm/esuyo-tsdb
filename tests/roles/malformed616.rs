@@ -300,6 +300,165 @@ fn torn_roles_tmp_leftover_still_boots_616() {
     eprintln!("malformed-616 cases examined: N=1 torn-tmp-boots");
 }
 
+/// #656 helpers: byte offsets into the (valid, pre-damage) file.
+fn slot_payload_start_656(text: &str, which: usize) -> usize {
+    let mut from = 0;
+    let mut header = 0;
+    for _ in 0..=which {
+        let rel = text[from..]
+            .find("SLOT\t")
+            .unwrap_or_else(|| panic!("SLOT header {which} present"));
+        header = from + rel;
+        from = header + 5;
+    }
+    text[header..]
+        .find('\n')
+        .map(|p| header + p + 1)
+        .expect("slot header newline")
+}
+
+fn damage_byte_656(root: &std::path::Path, offset: usize) {
+    let mut bytes = std::fs::read(root.join(".roles")).unwrap();
+    assert!(offset < bytes.len(), "#656 damage offset in file");
+    bytes[offset] = 0xFF;
+    std::fs::write(root.join(".roles"), &bytes).unwrap();
+}
+
+/// Heal check: a writer open must rewrite `.roles` whole (valid
+/// UTF-8 text again, END trailer present), and a second open sees
+/// the same recovered catalog.
+fn assert_healed_656(root: &std::path::Path, ctx: &str, assert_cat: &dyn Fn(&Engine)) {
+    let healed = std::fs::read_to_string(root.join(".roles"))
+        .unwrap_or_else(|e| panic!("{ctx}: healed .roles must be valid UTF-8 text: {e}"));
+    assert!(
+        healed.contains("\nEND\t"),
+        "{ctx}: healed .roles rewritten whole with END trailer"
+    );
+    let e = Engine::open(root).unwrap();
+    assert_cat(&e);
+}
+
+/// Seed alice616 + grant, then REVOKE (the acked post state). The
+/// #656 damage must recover exactly this post-revoke catalog —
+/// never the pre-revoke grant, and never a refusal while a valid
+/// slot remains.
+fn seed_post_revoke_656(root: &std::path::Path) {
+    seed_disk_616(root);
+    let e = Engine::open(root).unwrap();
+    e.execute("REVOKE SELECT ON t FROM alice616").unwrap();
+}
+
+fn assert_revoked_656(e: &Engine, ctx: &str) {
+    assert!(e.role_can_login("alice616"), "{ctx}: role present");
+    assert!(
+        e.execute_as_user("SELECT a FROM t", 16101, "alice616")
+            .is_err(),
+        "{ctx}: revoked SELECT must stay revoked (no resurrection)"
+    );
+}
+
+#[test]
+fn utf8_byte_in_slot0_payload_recovers_slot1_656() {
+    // The review2 diagnostic shape (`utf8_slot0_damage`): one
+    // non-UTF-8 byte in slot 0's payload, slot 1 byte-exact.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_post_revoke_656(root);
+    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let start = slot_payload_start_656(&text, 0);
+    let at = start + text[start..].find("alice616").unwrap();
+    damage_byte_656(root, at);
+    let e = Engine::open(root).unwrap();
+    assert_revoked_656(&e, "slot0 non-UTF8 recovery");
+    drop(e);
+    assert_healed_656(root, "slot0 non-UTF8 heal", &|e| {
+        assert_revoked_656(e, "slot0 healed reopen");
+    });
+    eprintln!("malformed-656 cases examined: N=1 slot0-payload-utf8-recovery");
+}
+
+#[test]
+fn utf8_byte_in_slot1_payload_recovers_slot0_656() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_post_revoke_656(root);
+    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let start = slot_payload_start_656(&text, 1);
+    let at = start + text[start..].find("alice616").unwrap();
+    damage_byte_656(root, at);
+    let e = Engine::open(root).unwrap();
+    assert_revoked_656(&e, "slot1 non-UTF8 recovery");
+    drop(e);
+    assert_healed_656(root, "slot1 non-UTF8 heal", &|e| {
+        assert_revoked_656(e, "slot1 healed reopen");
+    });
+    eprintln!("malformed-656 cases examined: N=1 slot1-payload-utf8-recovery");
+}
+
+#[test]
+fn utf8_byte_in_slot0_header_recovers_slot1_656() {
+    // A non-UTF-8 byte in slot 0's length field: that slot's frame
+    // is unverifiable and must be rejected alone; slot 1 (same
+    // generation) recovers and heals the file.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_post_revoke_656(root);
+    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let header = text.find("SLOT\t").unwrap() + 5;
+    damage_byte_656(root, header);
+    let e = Engine::open(root).unwrap();
+    assert_revoked_656(&e, "slot0-header non-UTF8 recovery");
+    drop(e);
+    assert_healed_656(root, "slot0-header heal", &|e| {
+        assert_revoked_656(e, "slot0-header healed reopen");
+    });
+    eprintln!("malformed-656 cases examined: N=1 slot0-header-utf8-recovery");
+}
+
+#[test]
+fn utf8_bytes_in_both_slots_refuse_656() {
+    // Fail-closed guard: with BOTH slots damaged the open must
+    // refuse (never an empty catalog, never a resurrected grant).
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_post_revoke_656(root);
+    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let mut offsets = Vec::new();
+    for which in 0..2 {
+        let start = slot_payload_start_656(&text, which);
+        offsets.push(start + text[start..].find("alice616").unwrap());
+    }
+    for at in offsets {
+        damage_byte_656(root, at);
+    }
+    let err = open_err_616(root);
+    assert!(
+        err.to_string().contains(".roles") && err.to_string().contains("refusing"),
+        "#656: both slots damaged must refuse, got: {err}"
+    );
+    eprintln!("malformed-656 cases examined: N=1 both-slots-utf8-refusal");
+}
+
+#[test]
+fn utf8_byte_in_end_trailer_recovers_and_heals_656() {
+    // Damage only the END trailer's SHA hex: both slots are still
+    // valid, so the catalog recovers exactly and the writer open
+    // rewrites the file whole.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    seed_post_revoke_656(root);
+    let text = std::fs::read_to_string(root.join(".roles")).unwrap();
+    let end = text.rfind("\nEND\t").expect("END trailer") + 5;
+    damage_byte_656(root, end);
+    let e = Engine::open(root).unwrap();
+    assert_revoked_656(&e, "END-trailer non-UTF8 recovery");
+    drop(e);
+    assert_healed_656(root, "END-trailer heal", &|e| {
+        assert_revoked_656(e, "END-trailer healed reopen");
+    });
+    eprintln!("malformed-656 cases examined: N=1 end-trailer-utf8-recovery");
+}
+
 #[test]
 fn fresh_dir_without_roles_file_still_opens_616() {
     let dir = tempfile::tempdir().unwrap();

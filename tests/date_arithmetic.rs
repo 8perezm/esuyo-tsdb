@@ -220,9 +220,13 @@ fn date_trunc_extract_and_casts_both_ways() {
         one(&e, "SELECT extract(year from ts::date) FROM t WHERE id = 1"),
         "2024"
     );
+    // PG 18.7 (oracle): date_trunc on a DATE resolves to the
+    // timestamptz overload (date -> timestamptz preferred), so the
+    // result carries the session offset. Was plain `2024-01-10
+    // 00:00:00` before the #638-class fix.
     assert_eq!(
         one(&e, "SELECT date_trunc('day', ts::date) FROM t WHERE id = 1"),
-        "2024-01-10 00:00:00"
+        "2024-01-10 00:00:00+00"
     );
     for (sql, want) in [
         ("SELECT '2024-01-01'::date", "2024-01-01"),

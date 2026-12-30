@@ -57,6 +57,9 @@ Floats accept `'Infinity'` and `'-Infinity'`.
 | `'10:30'` | time of day |
 | `INTERVAL '1 day 2 hours'`, `'1h30m'`, `'P1D'` | a length of time, for arithmetic only |
 
+An offset or zone ending is applied for `TIMESTAMPTZ`; read as `TIMESTAMP`
+or `DATE`, the written wall-clock time or calendar day is kept.
+
 Results show six decimal places of seconds. For all nine:
 
 ```sql

@@ -13,15 +13,28 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  # The audit / engine-only compile / psycopg checks ported from the
+  # old Azure pipeline (bench.yml is intentionally not part of this
+  # gate: hosted-runner bench noise must not block a release). A
+  # failure here fails this job and so blocks the release job below.
+  checks:
     if: github.server_url == 'https://github.com'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: checks
+    if: github.server_url == 'https://github.com'
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:

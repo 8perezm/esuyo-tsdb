@@ -1,0 +1,201 @@
+# CI checks ported from the old Azure pipeline (azure-pipelines.yml on
+# main before its removal): cargo audit, the engine-only compile check
+# (`cargo check --no-default-features --all-targets`), and the psycopg
+# real-client check. The benchmark regression gate lives in bench.yml;
+# it runs on the same events but is deliberately NOT part of this
+# reusable workflow, so a noisy hosted-runner bench failure cannot
+# block a release (see bench.yml for the noise numbers). A failure of
+# audit, engine-check or psycopg here blocks the Release workflow's
+# release job, which calls this workflow with `uses:` and needs it.
+#
+# Runs on pushes to main and on pull requests. Least privilege: every
+# job gets contents: read only, and no secrets are used (the psycopg
+# job generates a throwaway password inside its own run). Every
+# third-party action is pinned to a full commit SHA. The Rust
+# toolchain is the pinned one from rust-toolchain.toml, installed the
+# same way as in release.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # Called by release.yml so a red audit/engine-check/psycopg blocks
+  # the release job there. The bench workflow is not called from
+  # Release (see the header comment).
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache cargo registry and git sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Install the pinned Rust toolchain and a C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc perl
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          toolchain=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      # Pinned cargo-audit version (see crates.io: cargo-audit 0.23.0,
+      # MSRV Rust 1.88, well under the pinned toolchain). Bump
+      # deliberately together with a review of any new advisories.
+      - name: Install pinned cargo-audit and audit Cargo.lock
+        env:
+          CARGO_AUDIT_VERSION: "0.23.0"
+        run: |
+          cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
+          cargo audit
+
+  engine-check:
+    name: engine-only compile check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Cache cargo registry and git sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Install the pinned Rust toolchain and a C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc perl
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          toolchain=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: cargo check --no-default-features --all-targets
+        run: cargo check --no-default-features --all-targets
+
+  psycopg:
+    name: psycopg client check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Cache cargo registry and git sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Install the pinned Rust toolchain and a C compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc perl
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          toolchain=$(awk -F'"' '/^channel/ {print $2; exit}' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+          cargo --version
+
+      - name: Build esuyo-server (release)
+        run: cargo build --release --bin esuyo-server
+
+      - name: Use Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install psycopg
+        run: python -m pip install --upgrade pip "psycopg[binary]>=3.2,<4"
+
+      # The server password is generated fresh inside this run (hex
+      # only, so it is safe unquoted in a DSN) and is never printed;
+      # it is not a repository secret. The server listens on loopback
+      # only. SCRAM is on because ESUYO_PASSWORD is set (as in the
+      # old Azure job).
+      - name: Run scripts/check_psycopg.py against a loopback server
+        run: |
+          set -euo pipefail
+          BIN=./target/release/esuyo-server
+          DATA_DIR="$(mktemp -d)"
+          PW="$(openssl rand -hex 16)"
+          ESUYO_PASSWORD="$PW" "$BIN" \
+            --data-dir "$DATA_DIR/db" --listen 127.0.0.1:15433 \
+            > server.log 2>&1 &
+          SRV=$!
+          cleanup() {
+            kill "$SRV" 2>/dev/null || true
+            wait "$SRV" 2>/dev/null || true
+            rm -rf "$DATA_DIR"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 100); do
+            grep -q "listening on" server.log && break
+            kill -0 "$SRV" 2>/dev/null || break
+            sleep 0.2
+          done
+          grep -q "listening on" server.log || { cat server.log; exit 1; }
+          ESUYO_PASSWORD="$PW" python scripts/check_psycopg.py \
+            "host=127.0.0.1 port=15433 dbname=esuyo user=esuyo password=$PW"
