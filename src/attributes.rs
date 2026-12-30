@@ -132,6 +132,21 @@ pub fn format_attrs_full(
     grouped: &BTreeMap<String, bool>,
     cluster: Option<&str>,
 ) -> String {
+    format_attrs_full_text(flags, grouped, cluster, &[])
+}
+
+/// Render `.attrs` contents with sorted flags, grouped flags, an
+/// optional `cluster <col>` line and the optional
+/// `text_dict <c1,c2>` line recording which TEXT columns carry a
+/// persisted dense-id sidecar in the live generation (#273/#289).
+/// The column list is comma-joined with no spaces, and the line is
+/// emitted only when the list is non-empty.
+pub fn format_attrs_full_text(
+    flags: &BTreeMap<String, bool>,
+    grouped: &BTreeMap<String, bool>,
+    cluster: Option<&str>,
+    text_dict: &[String],
+) -> String {
     let mut out = String::from("# esuyo-tsdb partition attributes v1\n");
     for (col, sorted) in flags {
         out.push_str(&format!("sorted {col} {}\n", if *sorted { 1 } else { 0 }));
@@ -141,6 +156,9 @@ pub fn format_attrs_full(
     }
     if let Some(col) = cluster {
         out.push_str(&format!("cluster {col}\n"));
+    }
+    if !text_dict.is_empty() {
+        out.push_str(&format!("text_dict {}\n", text_dict.join(",")));
     }
     // Integrity trailer: CRC32C over every preceding byte. The
     // `.attrs.tmp` recovery (`attrs_text_well_formed`) requires it,
@@ -178,6 +196,39 @@ pub fn read_cluster(dir: &Path) -> Option<String> {
     parse_cluster(&text)
 }
 
+/// TEXT columns recorded in `.attrs` text (`text_dict <c1,c2>` line,
+/// issue #273/#289), if the line is present at all.
+pub fn parse_text_dict(text: &str) -> Option<Vec<String>> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some("text_dict"), Some(cols)) = (parts.next(), parts.next()) {
+            if !cols.is_empty() {
+                let cols: Vec<String> = cols
+                    .split(',')
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !cols.is_empty() {
+                    return Some(cols);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read the recorded TEXT sidecar columns from `dir/.attrs`, if
+/// recorded in a complete CRC-valid rendering (`None` when the line
+/// is absent or the file is not trusted at open).
+pub fn read_text_dict(dir: &Path) -> Option<Vec<String>> {
+    let text = read_attrs_text(dir)?;
+    parse_text_dict(&text)
+}
+
 /// Read the `.attrs` flags in `dir` (`None` when the file is absent or
 /// not a complete CRC-valid rendering).
 pub fn read_attrs(dir: &Path) -> Option<BTreeMap<String, bool>> {
@@ -188,23 +239,40 @@ pub fn read_attrs(dir: &Path) -> Option<BTreeMap<String, bool>> {
 /// Write `.attrs` in `dir` atomically (temp file + rename, so a crash
 /// mid-write cannot leave a torn file behind). A pre-existing
 /// `cluster <col>` line is preserved (sorted-flag maintenance must
-/// not silently un-mark a clustered partition).
+/// not silently un-mark a clustered partition), as is a pre-existing
+/// `text_dict <cols>` line (#289: flag maintenance must not silently
+/// drop the sealed-TEXT sidecar record).
 pub fn write_attrs_atomic(dir: &Path, flags: &BTreeMap<String, bool>) -> Result<()> {
     let cluster = read_cluster(dir);
     write_attrs_atomic_cluster(dir, flags, cluster.as_deref())
 }
 
-/// Write `.attrs` atomically with an explicit cluster column.
+/// Write `.attrs` atomically with an explicit cluster column. A
+/// pre-existing `text_dict` line is preserved (#289).
 pub fn write_attrs_atomic_cluster(
     dir: &Path,
     flags: &BTreeMap<String, bool>,
     cluster: Option<&str>,
 ) -> Result<()> {
+    let text_dict = read_text_dict(dir).unwrap_or_default();
+    write_attrs_atomic_cluster_text(dir, flags, cluster, &text_dict)
+}
+
+/// Write `.attrs` atomically with explicit cluster + `text_dict`
+/// lines (seal publishes set the record authoritatively).
+pub fn write_attrs_atomic_cluster_text(
+    dir: &Path,
+    flags: &BTreeMap<String, bool>,
+    cluster: Option<&str>,
+    text_dict: &[String],
+) -> Result<()> {
     let tmp = dir.join(".attrs.tmp");
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(format_attrs_cluster(flags, cluster).as_bytes())?;
+        f.write_all(
+            format_attrs_full_text(flags, &BTreeMap::new(), cluster, text_dict).as_bytes(),
+        )?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join(".attrs"))?;
@@ -216,7 +284,9 @@ pub fn write_attrs_atomic_cluster(
 
 /// Write `.attrs` atomically with sorted + grouped flags and an
 /// explicit cluster column (design §4.4; ALTER publish rewrites
-/// attributes from the final schema, so every line kind is explicit).
+/// attributes from the final schema, so every line kind is explicit
+/// — including the absence of a `text_dict` line: the rebuilt
+/// generation carries no certified TEXT sidecar record here).
 pub fn write_attrs_atomic_full(
     dir: &Path,
     flags: &BTreeMap<String, bool>,
@@ -242,8 +312,9 @@ pub fn write_attrs_atomic_full(
 }
 
 /// Strict shape check for a complete `.attrs` rendering: exact
-/// header line, then only complete `sorted`/`grouped`/`cluster`
-/// record lines, each newline-terminated, then the `#end <crc>`
+/// header line, then only complete `sorted`/`grouped`/`cluster`/
+/// `text_dict` record lines, each newline-terminated, then the
+/// `#end <crc>`
 /// integrity trailer over all preceding bytes (see
 /// `format_attrs_full`). The trailer is what separates a complete
 /// temp from a torn write that happens to end at a line boundary:
@@ -280,15 +351,19 @@ fn attrs_text_well_formed(text: &str) -> bool {
     }
     body.lines().all(|line| {
         let mut p = line.split_whitespace();
-        matches!(
-            (p.next(), p.next(), p.next(), p.next()),
-            (
-                Some("sorted" | "grouped"),
-                Some(_col),
-                Some("0" | "1"),
-                None
-            ) | (Some("cluster"), Some(_col), None, None)
-        )
+        match (p.next(), p.next(), p.next(), p.next()) {
+            (Some("sorted" | "grouped"), Some(_col), Some("0" | "1"), None) => true,
+            (Some("cluster"), Some(_col), None, None) => true,
+            // #289: the sealed-TEXT writer's record — one
+            // comma-joined token whose entries are all non-empty
+            // (a bare `text_dict`, an empty entry from a leading,
+            // trailing or doubled comma, or a second
+            // space-separated token is not a writer shape).
+            (Some("text_dict"), Some(cols), None, None) => {
+                !cols.is_empty() && cols.split(',').all(|c| !c.is_empty())
+            }
+            _ => false,
+        }
     })
 }
 
@@ -1080,6 +1155,77 @@ mod tests {
         );
         assert_eq!(read_grouped(p), None);
         assert_eq!(read_cluster(p), None);
+    }
+
+    /// Issue #289: a `text_dict <c1,c2>` record (the sealed-TEXT
+    /// writer's sidecar record) is a well-formed `.attrs` line
+    /// kind end to end — rendered, read back through the CRC-valid
+    /// readers, preserved by flag maintenance, and recovered from
+    /// a complete `.attrs.tmp` — while damaged shapes (empty
+    /// comma entry, space-separated token, bare keyword) are not
+    /// well-formed even with a recomputed trailer. N = 7 cases.
+    #[test]
+    fn text_dict_record_round_trips_and_damaged_shapes_distrusted_289() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = dir.path();
+        let flags: BTreeMap<String, bool> = [("ts".to_string(), true)].into_iter().collect();
+        let text_dict: Vec<String> = vec!["txt".to_string(), "vc".to_string()];
+        let mut n = 0usize;
+
+        // Render + authoritative write: read back exactly.
+        n += 1;
+        write_attrs_atomic_cluster_text(p, &flags, Some("sym"), &text_dict)
+            .expect("write attrs with text_dict");
+        assert_eq!(read_text_dict(p), Some(text_dict.clone()));
+        assert_eq!(read_cluster(p), Some("sym".to_string()));
+        assert_eq!(read_attrs(p).and_then(|f| f.get("ts").copied()), Some(true));
+
+        // Flag maintenance preserves cluster + text_dict lines.
+        n += 1;
+        let flags2: BTreeMap<String, bool> = [("ts".to_string(), false)].into_iter().collect();
+        write_attrs_atomic(p, &flags2).expect("maintenance rewrite");
+        assert_eq!(
+            read_text_dict(p),
+            Some(text_dict.clone()),
+            "sorted-flag maintenance must preserve the text_dict record"
+        );
+        assert_eq!(read_cluster(p), Some("sym".to_string()));
+
+        // Explicit-cluster maintenance preserves text_dict too.
+        n += 1;
+        write_attrs_atomic_cluster(p, &flags, Some("sym")).expect("cluster rewrite");
+        assert_eq!(read_text_dict(p), Some(text_dict.clone()));
+
+        // A complete `.attrs.tmp` carrying text_dict recovers.
+        n += 1;
+        std::fs::write(
+            p.join(".attrs.tmp"),
+            format_attrs_full_text(&flags, &BTreeMap::new(), Some("sym"), &text_dict),
+        )
+        .expect("write complete tmp");
+        recover_attrs_tmp(p).expect("recover tmp");
+        assert!(!p.join(".attrs.tmp").exists());
+        assert_eq!(read_text_dict(p), Some(text_dict));
+
+        // Damaged shapes with a *correct* CRC are still not
+        // well-formed (the shape check, not the trailer, refuses).
+        let render_raw = |line: &str| -> String {
+            let mut out = String::from("# esuyo-tsdb partition attributes v1\n");
+            out.push_str(line);
+            out.push('\n');
+            let crc = crate::partition::crc32c_fast(out.as_bytes());
+            out.push_str(&format!("#end {crc:08x}\n"));
+            out
+        };
+        for bad in ["text_dict txt,,vc", "text_dict txt vc", "text_dict"] {
+            n += 1;
+            assert!(
+                !attrs_text_well_formed(&render_raw(bad)),
+                "damaged shape {bad:?} must not be well-formed"
+            );
+        }
+        eprintln!("attrs text_dict well-formed cases examined: N={n}");
+        assert_eq!(n, 7);
     }
 
     #[test]

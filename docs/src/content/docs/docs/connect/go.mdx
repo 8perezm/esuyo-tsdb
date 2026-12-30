@@ -60,18 +60,20 @@ Call `.UTC()` on a `time.Time` before you write it to a `TIMESTAMP` column.
 
 ## Lists as parameters
 
-For numbers and slices in `IN (...)` and `= ANY(...)`, add a cast to the
-placeholder:
+Numbers and slices need no cast: the server reports the parameter types
+from the query context (the column type for `IN (...)` values, the array
+type for `= ANY(...)`, and `bigint` for `LIMIT`), so pgx encodes Go values
+to match:
 
 ```go
 var count int64
 err = conn.QueryRow(ctx,
-	"SELECT count(*) FROM readings WHERE temperature = ANY($1::float8[])",
+	"SELECT count(*) FROM readings WHERE temperature = ANY($1)",
 	[]float64{70}).Scan(&count)
 ```
 
-For single values, write `IN ($1::float8, $2::float8)`. Write a `LIMIT` as a
-number in the SQL text.
+Single values work the same way (`IN ($1, $2)`), and `LIMIT $1` takes an
+integer argument.
 
 ## Transactions
 

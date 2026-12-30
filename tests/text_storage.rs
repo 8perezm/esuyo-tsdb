@@ -1430,6 +1430,177 @@ fn planted_text_sidecars_without_checksums_never_serve_wrong_rows_290() {
 }
 
 #[test]
+fn sealed_text_dict_attrs_verify_and_backup_289() {
+    // Issue #289: a sealed low-cardinality TEXT partition whose
+    // `.attrs` carries a `text_dict <cols>` line (the record the
+    // sealed-TEXT writer publishes) must pass verify-data and be
+    // backup-able; a `text_dict` line naming a non-TEXT column, or
+    // one whose `#end` CRC trailer is stale, must still be refused
+    // by both. N = 3 scenarios (valid, wrong-type, bad-CRC).
+    fn build(root: &std::path::Path) {
+        let engine = Engine::open(root).expect("open engine");
+        engine
+            .execute(
+                "CREATE TABLE tt (ts TIMESTAMP, col TEXT, vc VARCHAR(100), sym SYMBOL, n LONG) \
+                 CLUSTER BY (sym)",
+            )
+            .expect("create");
+        let mut tuples = String::new();
+        for i in 0..40i64 {
+            if i > 0 {
+                tuples.push(',');
+            }
+            tuples.push_str(&format!(
+                "('2026-12-11 10:00:{:02}', 'v{}', 'w{}', 'S{}', {i})",
+                i % 60,
+                i % 4,
+                i % 3,
+                i % 2
+            ));
+        }
+        engine
+            .execute(&format!("INSERT INTO tt VALUES {tuples}"))
+            .expect("insert");
+        engine
+            .execute("SEAL TABLE tt FOR DATE '2026-12-11'")
+            .expect("seal");
+        drop(engine);
+    }
+
+    fn inject_text_dict(root: &std::path::Path, token: &str, recompute_crc: bool) {
+        let files = find_files(root, ".attrs");
+        assert!(
+            !files.is_empty(),
+            "sealed partition has .attrs under {root:?}"
+        );
+        for path in &files {
+            let text = std::fs::read_to_string(path).expect("read .attrs");
+            let (body, trailer) = match text.rfind("\n#end ") {
+                Some(idx) => (&text[..idx + 1], text[idx + 6..].trim().to_string()),
+                None => (text.as_str(), String::new()),
+            };
+            let mut out = format!("{body}text_dict {token}\n");
+            if recompute_crc {
+                let crc = esuyo_tsdb::ops::crc32c(out.as_bytes());
+                out.push_str(&format!("#end {crc:08x}\n"));
+            } else {
+                out.push_str(&format!("#end {trailer}\n"));
+            }
+            std::fs::write(path, out).expect("write .attrs with text_dict");
+        }
+    }
+
+    fn unlock(root: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match esuyo_tsdb::Database::lock_data_dir(root) {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "data dir stayed locked"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    let mut cases = 0usize;
+
+    // Valid record: verify clean, backup + restore succeed and
+    // the restored copy answers exactly.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        inject_text_dict(&root, "col,vc", true);
+        unlock(&root);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        assert!(
+            reports.iter().all(|(_, r)| r.is_clean()),
+            "valid text_dict .attrs must verify clean: {reports:?}"
+        );
+        let backup = dir.path().join("backup");
+        esuyo_tsdb::ops::backup_data_dir(&root, &backup)
+            .expect("backup must accept a valid text_dict .attrs");
+        let restored = dir.path().join("restored");
+        esuyo_tsdb::ops::restore_backup(&backup, &restored).expect("restore");
+        let engine = Engine::open(&restored).expect("open restored");
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM tt WHERE col = 'v1'").as_deref(),
+            Some("10"),
+            "restored answers exact"
+        );
+        assert_eq!(
+            one(&engine, "SELECT COUNT(*) FROM tt WHERE vc = 'w2'").as_deref(),
+            Some("13"),
+            "restored vc answers exact"
+        );
+        drop(engine);
+    }
+
+    // Damaged semantics: the record names a LONG column. Verify
+    // must flag it and backup must refuse.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        inject_text_dict(&root, "col,n", true);
+        unlock(&root);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        let flagged = reports.iter().any(|(_, r)| {
+            r.meta_issues
+                .iter()
+                .any(|m| m.contains("text_dict") && m.contains("not a text column"))
+        });
+        assert!(
+            flagged,
+            "text_dict naming a LONG column must flag in verify-data: {reports:?}"
+        );
+        let dest = dir.path().join("backup");
+        let err = esuyo_tsdb::ops::backup_data_dir(&root, &dest)
+            .expect_err("backup must refuse a text_dict naming a non-TEXT column");
+        assert!(
+            format!("{err}").contains("text_dict") || format!("{err:?}").contains("text_dict"),
+            "backup refusal must name text_dict: {err:?}"
+        );
+    }
+
+    // Damaged bytes: valid-looking record, stale `#end` trailer.
+    {
+        cases += 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        build(&root);
+        inject_text_dict(&root, "col,vc", false);
+        unlock(&root);
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+        let flagged = reports.iter().any(|(_, r)| {
+            r.meta_issues
+                .iter()
+                .any(|m| m.contains(".attrs") && m.contains("CRC"))
+        });
+        assert!(
+            flagged,
+            "CRC-stale text_dict .attrs must flag in verify-data: {reports:?}"
+        );
+        let dest = dir.path().join("backup");
+        assert!(
+            esuyo_tsdb::ops::backup_data_dir(&root, &dest).is_err(),
+            "backup must refuse a CRC-stale text_dict .attrs"
+        );
+    }
+    eprintln!("text_dict verify/backup scenarios examined: N={cases}");
+    assert_eq!(cases, 3);
+}
+
+#[test]
 fn dotted_column_names_are_not_text_sidecars_565() {
     // Issue #565 (review of #290): legal quoted dotted column names
     // (`"col.tid"` etc. next to `col TEXT`) are real column files,
