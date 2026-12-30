@@ -2169,3 +2169,144 @@ fn inferred_types_parsed_matches_sql_version() {
         assert_eq!(&by_ast, want, "parsed inference: {sql}");
     }
 }
+
+/// #605: parameter types in IN lists, `= ANY(...)`/`<> ALL(...)`,
+/// BETWEEN bounds and LIMIT/OFFSET/FETCH must be reported like
+/// PostgreSQL 18.7 (verified against the oracle: IN -> element
+/// type, ANY -> array type, LIMIT/OFFSET/FETCH -> int8), instead
+/// of OID 705 unknown. N=19 inference cases.
+#[test]
+fn inferred_types_in_any_limit_605() {
+    let e = crate::Engine::in_memory();
+    e.execute("CREATE TABLE t (ts TIMESTAMP, a INT, b TEXT, c LONG)")
+        .expect("create t");
+    let cases: Vec<(&str, Vec<Option<u32>>)> = vec![
+        ("SELECT a FROM t WHERE a = $1", vec![Some(23)]),
+        (
+            "SELECT a FROM t WHERE a IN ($1, $2)",
+            vec![Some(23), Some(23)],
+        ),
+        (
+            "SELECT a FROM t WHERE a NOT IN ($1, $2)",
+            vec![Some(23), Some(23)],
+        ),
+        (
+            "SELECT a FROM t WHERE ts IN ($1, $2)",
+            vec![Some(1114), Some(1114)],
+        ),
+        ("SELECT a FROM t WHERE b IN ($1)", vec![Some(25)]),
+        ("SELECT a FROM t WHERE a IN (1, $1)", vec![Some(23)]),
+        ("SELECT a FROM t WHERE a = ANY($1)", vec![Some(1007)]),
+        ("SELECT a FROM t WHERE a < ANY($1)", vec![Some(1007)]),
+        ("SELECT a FROM t WHERE a <> ALL($1)", vec![Some(1007)]),
+        ("SELECT a FROM t WHERE ts = ANY($1)", vec![Some(1115)]),
+        ("SELECT a FROM t WHERE b = ANY($1)", vec![Some(1009)]),
+        ("SELECT a FROM t WHERE c = ANY($1)", vec![Some(1016)]),
+        ("SELECT a FROM t LIMIT $1", vec![Some(20)]),
+        ("SELECT a FROM t LIMIT $1::int", vec![Some(23)]),
+        ("SELECT a FROM t LIMIT $1::bigint", vec![Some(20)]),
+        ("SELECT a FROM t LIMIT 10 OFFSET $1", vec![Some(20)]),
+        (
+            "SELECT a FROM t LIMIT $1 OFFSET $2",
+            vec![Some(20), Some(20)],
+        ),
+        ("SELECT a FROM t FETCH FIRST $1 ROWS ONLY", vec![Some(20)]),
+        (
+            "SELECT a FROM t WHERE a BETWEEN $1 AND $2",
+            vec![Some(23), Some(23)],
+        ),
+    ];
+    assert_eq!(cases.len(), 19, "N cases examined");
+    for (sql, want) in &cases {
+        let got = e
+            .inferred_param_count_types(sql, &[None; 4])
+            .unwrap_or_else(|| panic!("inference failed: {sql}"));
+        assert_eq!(got.1, *want, "inferred types: {sql}");
+        // `prepare` (the Describe path) must also succeed and agree.
+        let p = e
+            .prepare(sql)
+            .unwrap_or_else(|err| panic!("prepare {sql}: {err:?}"));
+        assert_eq!(p.param_count, want.len(), "prepare count: {sql}");
+        assert_eq!(&p.param_types, want, "prepare types: {sql}");
+    }
+    // An explicit client hint still wins over inference.
+    let got = e
+        .inferred_param_count_types("SELECT a FROM t WHERE a IN ($1, $2)", &[Some(20), None])
+        .expect("hint case");
+    assert_eq!(got.1, vec![Some(20), Some(23)]);
+    // A cast element keeps its own type beside an inferred one.
+    let got = e
+        .inferred_param_count_types("SELECT a FROM t WHERE a IN ($1::int, $2)", &[None, None])
+        .expect("cast case");
+    assert_eq!(got.1, vec![Some(23), Some(23)]);
+    // `ANY(ARRAY[$1, $2])` params stay unknown: PostgreSQL types
+    // them text and rejects `integer = text` (42883 on 18.7).
+    let got = e
+        .inferred_param_count_types(
+            "SELECT a FROM t WHERE a = ANY(ARRAY[$1, $2])",
+            &[None, None],
+        )
+        .expect("array case");
+    assert_eq!(got.1, vec![None, None]);
+}
+
+/// #605 execution: a `LIMIT $1::int` bind must run (was 42804),
+/// as must bare LIMIT/FETCH binds typed int8, IN binds and
+/// `= ANY($1)` array binds under their inferred types.
+#[test]
+fn execute_in_any_limit_params_605() {
+    let e = crate::Engine::in_memory();
+    e.execute("CREATE TABLE t (ts TIMESTAMP, a INT, b TEXT)")
+        .expect("create t");
+    e.execute(
+        "INSERT INTO t VALUES ('2026-01-01 10:00:00', 1, 'x'), \
+         ('2026-01-02 10:00:00', 2, 'y'), ('2026-01-03 10:00:00', 3, 'z')",
+    )
+    .expect("insert");
+    let run = |sql: &str, params: &[Value]| -> Vec<Vec<Option<String>>> {
+        let (_, hints) = e
+            .inferred_param_count_types(sql, &[])
+            .unwrap_or_else(|| panic!("inference: {sql}"));
+        match e.execute_params_typed(sql, params, &hints) {
+            Ok(QueryResult::Rows(rs)) => rs.to_text_rows(),
+            other => panic!("{sql}: expected rows, got {other:?}"),
+        }
+    };
+    let one = |v: i64| Some(v.to_string());
+    assert_eq!(
+        run(
+            "SELECT a FROM t WHERE a IN ($1, $2) ORDER BY a",
+            &[Value::Long(1), Value::Long(3)]
+        ),
+        vec![vec![one(1)], vec![one(3)]]
+    );
+    assert_eq!(
+        run(
+            "SELECT a FROM t WHERE a = ANY($1) ORDER BY a",
+            &[Value::Text("{1,2}".to_string())]
+        ),
+        vec![vec![one(1)], vec![one(2)]]
+    );
+    assert_eq!(
+        run("SELECT a FROM t LIMIT $1", &[Value::Long(2)]),
+        vec![vec![one(1)], vec![one(2)]]
+    );
+    assert_eq!(
+        run("SELECT a FROM t LIMIT $1::int", &[Value::Long(2)]),
+        vec![vec![one(1)], vec![one(2)]],
+        "LIMIT $1::int bind was 42804"
+    );
+    assert_eq!(
+        run(
+            "SELECT a FROM t FETCH FIRST $1 ROWS ONLY",
+            &[Value::Long(1)]
+        ),
+        vec![vec![one(1)]]
+    );
+    // Literal integer-cast LIMIT runs; a text cast still errors.
+    match e.execute("SELECT a FROM t LIMIT 2::int") {
+        Ok(QueryResult::Rows(rs)) => assert_eq!(rs.row_count(), 2),
+        other => panic!("LIMIT 2::int: {other:?}"),
+    }
+    assert!(e.execute("SELECT a FROM t LIMIT 2::text").is_err());
+}
