@@ -1216,6 +1216,280 @@ fn parted_matches_raw_column(storage: &Path, column: &str, pi: &PartedIndex) -> 
     expected_num == num_symbols
 }
 
+/// Pending var-merge publishes (#543, hardened in round 2 after
+/// the review NO-GO): columns whose live blob is the NEW blob of a
+/// committed segment publish that crashed between the blob rename
+/// and the offsets rename. The recovery guard (checksum /
+/// boot-cut / torn-tail exemption for exactly this column's blob)
+/// arms ONLY for a marker that proves a genuinely pending publish
+/// — a stale or forged marker whose field 7 merely equals the
+/// live blob length must never exempt certified bytes:
+///
+/// - the filename txid parses and the marker is the durable
+///   8-field publish record (field 8 = CRC32C of the new blob,
+///   fsynced before any rename in `merge_var_segment_in_place`);
+/// - the txid's segment pair (offsets + blob) is still present in
+///   the partition root, complete and self-consistent — it is the
+///   redo source journal roll-forward re-merges;
+/// - the live offsets are exactly the pre-publish layout for that
+///   record (first entry 0, monotonic, `entries[start] == base`,
+///   `entries[end] == base + old_span` — or, append-shaped,
+///   `old_span == 0` at the tail — and the last entry is the old
+///   blob length);
+/// - the length arithmetic balances:
+///   `new_len + old_span == old_len + seg_effective_len`;
+/// - the live blob is exactly the marker's new blob (length AND
+///   CRC), and its segment window recomputes byte-for-byte from
+///   the segment (TEXT via the same deterministic transform the
+///   publish used, seeded from the live head).
+///
+/// Dead markers are removed best-effort here: unparseable names /
+/// records (including pre-round-2 7-field records, which cannot
+/// bind the blob), markers whose txid segment is gone, and spent
+/// pair-complete records (the offsets rename already landed — the
+/// publish finished, only the marker removal was lost). A marker
+/// that is segment-backed but fails validation is KEPT (disarmed):
+/// recovery then refuses or trims by the ordinary rules and the
+/// segment redo refuses loudly, instead of anything silently
+/// publishing over damaged bytes. Returns encoded column stems;
+/// the blob file name is `<stem>~var`.
+fn pending_var_publish_cols(
+    partition_root: &Path,
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for def in schema.iter().filter(|c| c.is_var_blob_storage()) {
+        let col = crate::types::column_file_name(&def.name);
+        let suffix = format!("--{col}.redo");
+        let Ok(entries) = fs::read_dir(partition_root) else {
+            continue;
+        };
+        let mut marker_paths: Vec<PathBuf> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".varmerge-") && name.ends_with(&suffix) {
+                marker_paths.push(entry.path());
+            }
+        }
+        if marker_paths.is_empty() {
+            continue;
+        }
+        let live_path = storage.join(&col);
+        let blob_path = crate::types::var_blob_path(&live_path);
+        let Ok(live_offsets) = read_var_offsets(&live_path) else {
+            continue;
+        };
+        if live_offsets.is_empty() {
+            continue;
+        }
+        let Ok(blob) = fs::read(&blob_path) else {
+            continue;
+        };
+        let blob_len = blob.len() as u64;
+        let blob_crc = crc32c_fast(&blob) as u64;
+        let live_rows = live_offsets.len() as u64 - 1;
+        let mut armed = false;
+        for marker_path in &marker_paths {
+            let name = marker_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // Dead marker, class 1: the filename carries no txid.
+            let txid: u64 = name
+                .strip_prefix(".varmerge-")
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .and_then(|digits| digits.parse().ok())
+                .unwrap_or_else(|| {
+                    let _ = fs::remove_file(marker_path);
+                    0
+                });
+            if txid == 0 && !name.starts_with(".varmerge-0--") {
+                continue;
+            }
+            // Dead marker, class 2: not the exact 8-field record.
+            // (A 7-field record predates the new-blob CRC and
+            // cannot bind the blob — it proves nothing in boot
+            // recovery; the in-process redo still accepts it
+            // behind its segment window check.)
+            let m: [u64; 8] = match fs::read_to_string(marker_path).ok().and_then(|text| {
+                let tokens: Vec<&str> = text.split_whitespace().collect();
+                if tokens.len() != 8 {
+                    return None;
+                }
+                let mut v = [0u64; 8];
+                for (i, tok) in tokens.iter().enumerate() {
+                    v[i] = tok.parse().ok()?;
+                }
+                Some(v)
+            }) {
+                Some(m) => m,
+                None => {
+                    let _ = fs::remove_file(marker_path);
+                    continue;
+                }
+            };
+            let (start, rows, base, seg_eff, old_span, old_len, new_len, new_crc) =
+                (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+            // Dead marker, class 3: the txid's segment pair is
+            // gone, so no redo can ever consume this marker.
+            let seg_path = partition_root.join(seg_file_name(txid, &col));
+            let seg_blob_path = crate::types::var_blob_path(&seg_path);
+            if !seg_path.is_file() || !seg_blob_path.is_file() {
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            let Ok(seg_offsets) = read_var_offsets(&seg_path) else {
+                continue;
+            };
+            let Ok(seg_blob) = fs::read(&seg_blob_path) else {
+                continue;
+            };
+            if seg_offsets.len() as u64 != rows.saturating_add(1) {
+                // The marker does not even describe this segment:
+                // a stale/forged record, dead by construction.
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            if seg_offsets.first() != Some(&0)
+                || seg_offsets.last() != Some(&(seg_blob.len() as u64))
+                || !seg_offsets.windows(2).all(|w| w[0] <= w[1])
+            {
+                // Segment-backed but internally inconsistent: keep
+                // the marker disarmed (redo refuses loudly).
+                continue;
+            }
+            // Recompute the publish's segment window exactly as
+            // `merge_var_segment_in_place` built it.
+            if start > live_rows || (start as usize) >= live_offsets.len() {
+                continue;
+            }
+            if base > blob_len || base as usize > blob.len() {
+                continue;
+            }
+            let seg_transformed: Option<(Vec<u8>, Vec<u64>)> = if def.is_text_var_column() {
+                let mut dict = crate::types::TextLocalDict::new();
+                if start > 0 {
+                    dict.seed_from(
+                        &live_offsets[..(start as usize).saturating_add(1)],
+                        &blob[..base as usize],
+                    );
+                }
+                Some(transform_text_segment(
+                    &seg_offsets,
+                    &seg_blob,
+                    &mut dict,
+                    base,
+                ))
+            } else {
+                None
+            };
+            let (seg_bytes, seg_out_offsets): (&[u8], &[u64]) = match &seg_transformed {
+                Some((v, outs)) => (v, outs),
+                None => (&seg_blob, &seg_offsets),
+            };
+            let seg_actual_len = seg_bytes.len() as u64;
+            if seg_actual_len != seg_eff {
+                // The marker's claimed segment window disagrees
+                // with the segment its txid names: not this
+                // publish's record (stale/forged) — dead, remove.
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            let end = start.saturating_add(rows);
+            // Spent pair-complete marker: the offsets rename
+            // already landed (live window == want window, blob is
+            // the CRC-bound new blob). The publish finished; only
+            // the marker removal was lost. Remove and never arm.
+            let want_window: Vec<u64> = seg_out_offsets
+                .iter()
+                .map(|&o| base.saturating_add(o))
+                .collect();
+            let pair_complete = live_rows >= end
+                && (end as usize) < live_offsets.len()
+                && live_offsets[start as usize..=end as usize] == want_window[..]
+                && blob_len == new_len
+                && blob_crc == new_crc;
+            if pair_complete {
+                let _ = fs::remove_file(marker_path);
+                continue;
+            }
+            // Genuine pending publish (crash between the renames):
+            // every check below must hold before the guard arms.
+            let layout_ok = live_offsets.first() == Some(&0)
+                && live_offsets.windows(2).all(|w| w[0] <= w[1])
+                && live_offsets.get(start as usize) == Some(&base)
+                && live_offsets.last() == Some(&old_len)
+                && if live_rows >= end {
+                    live_offsets.get(end as usize) == Some(&base.saturating_add(old_span))
+                } else {
+                    // Append-shaped: the old offsets end at `start`
+                    // and nothing was overwritten.
+                    live_rows == start && old_span == 0
+                };
+            let arith_ok = new_len
+                .checked_add(old_span)
+                .is_some_and(|lhs| lhs == old_len.saturating_add(seg_actual_len));
+            let window_end = base.saturating_add(seg_actual_len);
+            let window_ok = seg_actual_len == seg_eff
+                && window_end <= blob_len
+                && &blob[base as usize..window_end as usize] == seg_bytes;
+            if layout_ok && arith_ok && window_ok && blob_len == new_len && blob_crc == new_crc {
+                armed = true;
+            }
+            // Otherwise: segment-backed marker kept, disarmed.
+        }
+        if armed {
+            out.insert(col.as_str().to_string());
+        }
+    }
+    out
+}
+
+/// Encoded `~var` blob file names for a pending-publish column set
+/// (the name shape manifest/checksum records carry).
+fn pending_blob_names(
+    pending_cols: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
+    pending_cols.iter().map(|c| format!("{c}~var")).collect()
+}
+
+/// Recovery checksum gate (`verify_partition_checksums_recovery`,
+/// #536 — stale-short/recorded-missing tolerated for boot recovery
+/// to complete, malformed sidecar / strict-manifest / CRC mismatch
+/// refused) with pending var-merge publishes (#543) additionally
+/// exempted: a checkpoint sidecar describing the pre-publish blob
+/// legitimately mismatches the new blob of a publish that crashed
+/// mid-pair. Exemption is per-column — every mismatching file must
+/// be a pending column's blob, the sidecar itself must parse, and
+/// any strict-manifest issue is still re-verified per-column by
+/// the guarded boot-cut prefix check in the caller (a mismatch on
+/// any other file refuses there).
+fn verify_partition_checksums_pending_aware(
+    storage: &Path,
+    schema: &[ColumnDef],
+    pending_cols: &std::collections::HashSet<String>,
+) -> Result<()> {
+    if pending_cols.is_empty() {
+        return verify_partition_checksums_recovery(storage, schema);
+    }
+    let report = verify_partition_checksums_report(storage, schema)?;
+    let Some(corruption) = report.recovery_corruption() else {
+        return Ok(());
+    };
+    if matches!(report.sidecar, ChecksumsSidecarState::Corrupt(_)) {
+        return Err(Error::CorruptColumnFile(corruption));
+    }
+    let blobs = pending_blob_names(pending_cols);
+    for (name, status) in &report.columns {
+        if matches!(status, ColumnChecksumStatus::Mismatch { .. }) && !blobs.contains(name.as_str())
+        {
+            return Err(Error::CorruptColumnFile(corruption));
+        }
+    }
+    Ok(())
+}
+
 fn recover_partition_dir_inner(
     path: &Path,
     schema: &[ColumnDef],
@@ -1408,10 +1682,14 @@ fn recover_partition_dir_inner(
             Err(e) => return Err(Error::Io(e)),
         }
     }
+    // #543: pending var-merge publishes (marker + new blob live,
+    // offsets rename outstanding) are preserved for the segment
+    // redo below — never capped/trimmed/refused as torn tails.
+    let mut pending_cols = pending_var_publish_cols(path, &storage, schema);
     // #381: a blob shorter than its offsets claim (or non-monotonic
     // offsets from a torn flush) caps the var column at its honest
     // prefix before `min_rows` is derived below.
-    apply_var_effective_rows(&storage, schema, &mut row_counts);
+    apply_var_effective_rows(&storage, schema, &mut row_counts, &pending_cols);
     if any_missing && any_nonempty_present {
         return Err(Error::CorruptColumnFile(format!(
             "partition {} has a missing column file beside nonempty columns; \
@@ -1457,7 +1735,8 @@ fn recover_partition_dir_inner(
                     Err(e) => return Err(Error::Io(e)),
                 }
             }
-            apply_var_effective_rows(&storage, schema, &mut row_counts);
+            pending_cols = pending_var_publish_cols(path, &storage, schema);
+            apply_var_effective_rows(&storage, schema, &mut row_counts, &pending_cols);
             if any_missing && any_nonempty_present {
                 return Err(Error::CorruptColumnFile(format!(
                     "partition {} has a missing column file beside nonempty columns; \
@@ -1489,7 +1768,12 @@ fn recover_partition_dir_inner(
             // manifests keep legacy behavior exactly.
             match crate::manifest_recovery::prepare_boot_cut(path, &storage, schema, 0)? {
                 Some(cut) if cut.strict => {
-                    crate::manifest_recovery::verify_boot_cut_prefix(&cut, &storage, schema)?;
+                    crate::manifest_recovery::verify_boot_cut_prefix_guarded(
+                        &cut,
+                        &storage,
+                        schema,
+                        &pending_blob_names(&pending_cols),
+                    )?;
                     None
                 }
                 _ => None,
@@ -1502,15 +1786,13 @@ fn recover_partition_dir_inner(
     // checkpointed state (bit rot), refused loudly with the live
     // files still untouched. No sidecar (pre-F3 directory) reads
     // as unverified and recovery proceeds exactly as before.
-    // #536: recovery uses its own gate form — malformed sidecar,
-    // strict-manifest and CRC-mismatch refusals are identical,
-    // but a recorded file now shorter/missing does not refuse
-    // here: that stale-short shape is an engine cut that crashed
-    // before its trusted sidecar rewrite, which the row-count
-    // reconciliation + completion below finishes (a recorded file
-    // missing beside nonempty columns still refuses there). Live
-    // open/scan and every other strict consumer refuse the shape.
-    verify_partition_checksums_recovery(&storage, schema)?;
+    // #536: the recovery gate form tolerates the stale-short /
+    // recorded-missing shape (an engine cut that crashed before
+    // its trusted sidecar rewrite — row-count reconciliation +
+    // completion below finishes it; live open/scan and every other
+    // strict consumer refuse the shape). #543: pending-aware form
+    // additionally exempts exactly a pending publish's blob.
+    verify_partition_checksums_pending_aware(&storage, schema, &pending_cols)?;
     // #388: remember whether a sidecar exists before recovery
     // truncates anything, so a recovery cut can rewrite it
     // (trusted) below instead of leaving a stale longer sidecar
@@ -1525,7 +1807,12 @@ fn recover_partition_dir_inner(
     // vacuum/publish may legitimately hold fewer).
     let min_rows = match &boot_cut {
         Some(cut) if cut.strict => {
-            crate::manifest_recovery::verify_boot_cut_prefix(cut, &storage, schema)?;
+            crate::manifest_recovery::verify_boot_cut_prefix_guarded(
+                cut,
+                &storage,
+                schema,
+                &pending_blob_names(&pending_cols),
+            )?;
             if torn_min_rows != cut.target_rows {
                 crate::log_line!(
                     "[bootcut] {}: strict manifest (lsn={}, gen={:?}) cutting {} torn rows to certified {}",
@@ -1591,9 +1878,15 @@ fn recover_partition_dir_inner(
                 recovery_changed_any = true;
             }
         }
-        if column.is_var_blob_storage() {
+        if column.is_var_blob_storage()
+            && !pending_cols.contains(crate::types::column_file_name(&column.name).as_str())
+        {
             // After the offsets are aligned, trim the blob to the
             // surviving prefix (`offsets[min_rows]`, design §5.4).
+            // Pending publishes (#543) skip the trim: the live blob
+            // is the finished new blob the segment redo verifies
+            // and keeps — trimming it to the old offsets' prefix
+            // would destroy kept-tail bytes no other source holds.
             let blob_path = crate::types::var_blob_path(&file_path);
             if let Ok(blob_len) = var_blob_len_at(&file_path, &blob_path, min_rows as u64) {
                 if let Ok(bmeta) = fs::metadata(&blob_path) {
@@ -1645,7 +1938,11 @@ fn recover_partition_dir_inner(
     } else {
         false
     };
-    if (recovery_changed_any || sidecar_stale_short) && sidecar_existed {
+    // #543: with a pending var publish outstanding the redo (and
+    // its trailing checkpoint) owns the sidecar rewrite — certifying
+    // the not-yet-verified new blob here would bless bytes the
+    // segment window check has not confirmed yet.
+    if (recovery_changed_any || sidecar_stale_short) && sidecar_existed && pending_cols.is_empty() {
         write_partition_checksums_trusted(&storage, schema)?;
     }
     // #397 Step 1c strict restore (§5.2 step 3): certified overlay

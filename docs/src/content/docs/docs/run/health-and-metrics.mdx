@@ -27,7 +27,7 @@ ready
 | Path | 200 means | Otherwise |
 |---|---|---|
 | `/health` | The process is up and the data folder is writable | 503 |
-| `/ready` | The node accepts queries. A gateway knows a leader | 503 `not ready` |
+| `/ready` | The node accepts queries. A gateway knows a leader. In a Raft cluster a leader also needs a recent quorum acknowledgement: a leader that has lost contact with a voting majority answers 503 even though it still calls itself leader | 503 `not ready` |
 | `/metrics` | Metrics in Prometheus text format | |
 
 To listen on another address than loopback, add `--metrics-allow-non-loopback`. Do
