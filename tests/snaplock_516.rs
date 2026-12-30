@@ -325,6 +325,71 @@ fn second_process_refused_during_snapshot_install_dir_locks() {
     );
 }
 
+/// Round-2 regression (merge check, #516 branch): dropping a
+/// replicated engine (and its `ReplState`) must release everything
+/// that makes a second replicated open on the same root refuse -
+/// the #617 writer claim and the data-directory lock - so a fresh
+/// replicated engine on the same root, in the same process, opens
+/// as writer. Exercises the shape that failed in
+/// `move_cold_dml_339` (tiered root, MOVE, reopen) without pgwire,
+/// looped on one root so a lingering holder is caught: N=40
+/// drop-then-reopen cycles, each must claim writer and see the row.
+#[cfg(all(feature = "server", unix))]
+#[test]
+fn drop_then_reopen_replicated_engine_same_process() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hot = tmp.path().join("db");
+    let warm = tmp.path().join("warm");
+    let tiers = || vec![("warm".to_string(), warm.clone())];
+    let open = |hot: &Path, tiers: Vec<(String, PathBuf)>| {
+        let state = ReplState::new(
+            hot.to_path_buf(),
+            ReplConfig {
+                node_id: "drop-reopen".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        let engine = Engine::open_with_options(
+            hot,
+            EngineOptions {
+                tiers,
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("open replicated engine after drop");
+        (Arc::new(engine), state)
+    };
+
+    let (engine, state) = open(&hot, tiers());
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute("INSERT INTO t VALUES ('2026-12-11 10:00:00', 1.5)")
+        .expect("insert");
+    engine
+        .execute("MOVE PARTITION '2026-12-11' TO TIER warm")
+        .expect("move to warm");
+    drop(engine);
+    drop(state);
+
+    const N: usize = 40;
+    for iter in 0..N {
+        let (engine, state) = open(&hot, tiers());
+        assert_eq!(count(&engine), 1, "row survives reopen iter {iter}");
+        engine
+            .execute("UPDATE t SET px = 2.5")
+            .expect("write after reopen");
+        drop(engine);
+        drop(state);
+    }
+    eprintln!("drop-then-reopen cycles examined N={N}");
+}
+
 #[cfg(all(feature = "server", unix, feature = "fault-inject"))]
 #[test]
 fn second_process_refused_during_snapshot_install_lock_file_fallback() {
