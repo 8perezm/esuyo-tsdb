@@ -76,7 +76,7 @@ fn seed(engine: &Engine) {
 }
 
 fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    // 60 s (was 15 s): dev-02 load spikes (loadavg 25+) starve the
+    // 60 s (was 15 s): bench-host load spikes (loadavg 25+) starve the
     // winner thread past 15 s occasionally — observed flake in
     // alter/drop tests while every assertion passed alone.
     let deadline = Instant::now() + Duration::from_secs(60);

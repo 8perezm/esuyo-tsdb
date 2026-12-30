@@ -149,7 +149,7 @@ impl Cluster {
     /// Start `n` pristine nodes (ids 1..=n) as one Raft cluster whose
     /// initial membership is exactly those nodes.
     ///
-    /// Ports are allocated by binding port 0 (slowcpu1): every repl
+    /// Ports are allocated by binding port 0 (slow host): every repl
     /// listener is started FIRST on `127.0.0.1:0`, the OS-assigned
     /// address is learned from the handle, and only then are the Raft
     /// runtimes started with the real peer addresses. The previous
@@ -195,7 +195,7 @@ impl Cluster {
 
     /// Bind this node's repl listener on port 0 and record the
     /// OS-assigned address as its Raft address. Binding port 0 can
-    /// never collide with another suite's listener (slowcpu1: the
+    /// never collide with another suite's listener (slow host: the
     /// old probe-drop-rebind scheme could, when two suites ran on
     /// one machine).
     async fn start_listener(&mut self, idx: usize) {

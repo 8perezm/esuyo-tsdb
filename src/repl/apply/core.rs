@@ -1760,7 +1760,7 @@ impl VacuumChainState {
 /// `#[inline(never)]` (round 2, speed): this runs only on the
 /// superseded-vacuum replay arm; inlining it into the apply path
 /// bloats that function and shifts hot boot-path code layout
-/// (measured +12.3% restart on dev-03 for the round-1 binary).
+/// (measured +12.3% restart on a bench host for the round-1 binary).
 #[inline(never)]
 pub(super) fn wal_vacuum_chain_explains(
     wal: &crate::repl::log::Wal,

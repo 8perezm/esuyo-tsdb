@@ -95,8 +95,9 @@ PIVOT trades ON sym IN ('ACME', 'ZETA') USING sum(qty) GROUP BY ts;
 ```
 
 List the values that become columns in `IN`. A cell with no matching rows is `NULL`
-for `sum` and 0 for `count`. To pivot the first or last value, calculate it in a
-`SAMPLE BY` query first, as in [Pivot time buckets](#pivot-time-buckets).
+for `sum` and 0 for `count`. Every aggregate is computed over only the rows of its
+own value: `first(price)` in a pivot column is the first price among that value's
+rows, even when another value's row comes first in the group.
 
 ## UNPIVOT
 

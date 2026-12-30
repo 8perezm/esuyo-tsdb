@@ -919,6 +919,31 @@ impl crate::Engine {
             }
         }
         let seal_floor = state.seal_replay_floor().min(floor);
+        // #613: the persisted applied watermark can run ahead of
+        // the synced data floor (lazy `.repl_state` persists from
+        // role/epoch/checkpoint paths carry applied with no column
+        // sync; the power-loss reconstruction seed 4001 shape:
+        // applied=15, synced=11, lost COPY rows in the window).
+        // Tx/positional records in (floor, applied] were judged
+        // on-disk against the applied floor + settled set, so a
+        // settled TxCommit there was skipped whole and its column
+        // landing — never fsynced past the data floor — was lost
+        // silently at boot. Their applies are positional and land
+        // at absolute start rows (overlap-verified in
+        // `apply_append`), and replay runs in seq order, so
+        // re-applying the window is the safe direction: clamp the
+        // applied replay floor to the data floor. The settled-tx
+        // scan above still covers the full persisted-applied
+        // range, so records at/below the data floor keep the
+        // settled filter; the #509 repair lowering composes (min).
+        if applied_floor > floor {
+            eprintln!(
+                "[repl] #613: persisted applied replay floor {applied_floor} is ahead of \
+                 the synced data floor {floor}; clamping the applied replay floor to \
+                 {floor} so replay re-lands window records from the retained WAL"
+            );
+            applied_floor = floor;
+        }
         state.set_replay_scope(floor, seal_floor, applied_floor, settled);
         // #397 Step 2a remainder: derive the manifest floor for
         // `applied_state`/retention at the same startup point.
@@ -1786,10 +1811,14 @@ impl crate::Engine {
                             let storage = crate::partition::resolve_storage_dir(&part_root);
                             // Hard `.checksums` corruption (malformed
                             // sidecar / checkpointed bytes no longer
-                            // matching it) is never a justified
-                            // supersession. Absent/short/prefix-only
-                            // sidecars report Ok (unverified), exactly
-                            // as the recovery gate treats them.
+                            // matching it, or a recorded file now
+                            // missing/shorter — #536) is never a
+                            // justified supersession. Absent sidecars
+                            // and prefix-only (append-tail) sidecars
+                            // report Ok (unverified), exactly as the
+                            // recovery gate treats them; only boot
+                            // recovery's stale-short completion
+                            // tolerates the short shape.
                             if crate::partition::verify_partition_checksums(&storage, &schema)
                                 .is_err()
                             {

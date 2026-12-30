@@ -60,7 +60,7 @@
    P-sample-having cold 0.541s rows=3919 rss=13040.6328125 
          P-fill-1h cold 0.184s rows=6152 rss=13040.69921875 
     P-notional-run cold 0.02s rows=44215 rss=13040.69921875 
-wrote /home/agent/bench/fa/timing_20m_rows.json
+wrote <bench-dir>/fa/timing_20m_rows.json
               B-1s warm 20.926s rows=15165685 rss=13070.796875 
               B-1m warm 2.4s rows=1519335 rss=13070.796875 
    B-fill-null-15m warm 0.086s rows=5174 rss=13070.859375 

@@ -58,14 +58,18 @@ fn compute_window_columns(
     let mut identity_cache = WindowIdentityCache::new();
     for (wi, def) in plan.windows.iter().enumerate() {
         let t0 = exec_profile_enabled().then(std::time::Instant::now);
-        let col = compute_window_column_fast(
-            def,
-            rel,
-            dict,
-            &mut perm_cache,
-            &mut identity_cache,
-            cancel,
-        );
+        // FILTERed first/last value windows ride the flag on
+        // `arg2`; the typed kernels have no flag input, so they
+        // decline here (in the caller, keeping
+        // `compute_window_column_fast` itself main-identical)
+        // to the generic kernel which honours it (#598/#626).
+        let col = if matches!(def.func, WindowFunc::FirstValue | WindowFunc::LastValue)
+            && def.arg2.is_some()
+        {
+            None
+        } else {
+            compute_window_column_fast(def, rel, dict, &mut perm_cache, &mut identity_cache, cancel)
+        };
         // The fast path reports cancellation as a decline (`None`);
         // surface it here instead of falling through to generic.
         check_token(cancel)?;
@@ -974,6 +978,7 @@ fn window_exclude_direct(
     exclude: WindowExclude,
     sorted: &[usize],
     arg_vals: &[Value],
+    flag_vals: &[Value],
     result: &mut [Value],
     frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
     peer_start: &[usize],
@@ -1057,14 +1062,21 @@ fn window_exclude_direct(
             result[row] = finalize_agg(&st, a, dict)?;
             continue;
         }
+        // FILTER flag on first/last value (see the regular kernel):
+        // excluded and filter-rejected rows never compete. The
+        // flag presence is decided once, outside the row loop
+        // (#626).
+        let has_flag = def.arg2.is_some();
+        let passes =
+            |p: usize| -> bool { !has_flag || matches!(flag_vals[sorted[p]], Value::Bool(true)) };
         result[row] = match def.func {
             WindowFunc::FirstValue => (l..=r)
-                .find(|&p| !is_excluded(p))
+                .find(|&p| !is_excluded(p) && passes(p))
                 .map(|p| arg_vals[sorted[p]].clone())
                 .unwrap_or(Value::Null),
             WindowFunc::LastValue => (l..=r)
                 .rev()
-                .find(|&p| !is_excluded(p))
+                .find(|&p| !is_excluded(p) && passes(p))
                 .map(|p| arg_vals[sorted[p]].clone())
                 .unwrap_or(Value::Null),
             WindowFunc::NthValue => {
@@ -1088,6 +1100,44 @@ fn window_exclude_direct(
         };
     }
     Ok(true)
+}
+
+/// FILTERed `first_value`/`last_value` over one partition's
+/// sorted rows: only rows whose flag (`arg2` values) is TRUE
+/// compete for the frame edge (#598). Cold path, kept out of the
+/// generic kernel so unfiltered windows keep main's exact loops
+/// (#626).
+#[inline(never)]
+fn window_first_last_value_filtered(
+    arg_vals: &[Value],
+    flag_vals: &[Value],
+    sorted: &[usize],
+    result: &mut [Value],
+    frame_range: &dyn Fn(usize) -> Option<(usize, usize)>,
+    first: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    for (pos, &row) in sorted.iter().enumerate() {
+        if pos & (CHUNK_ROWS - 1) == 0 {
+            check_token(cancel)?;
+        }
+        result[row] = match frame_range(pos) {
+            Some((l, r)) => {
+                let picked = if first {
+                    (l..=r).find(|&p| matches!(flag_vals[sorted[p]], Value::Bool(true)))
+                } else {
+                    (l..=r)
+                        .rev()
+                        .find(|&p| matches!(flag_vals[sorted[p]], Value::Bool(true)))
+                };
+                picked
+                    .map(|p| arg_vals[sorted[p]].clone())
+                    .unwrap_or(Value::Null)
+            }
+            None => Value::Null,
+        };
+    }
+    Ok(())
 }
 
 fn compute_window_columns_generic(
@@ -1415,6 +1465,7 @@ fn compute_window_columns_generic(
                     exclude_mode,
                     &sorted,
                     &arg_vals,
+                    &arg2_vals,
                     &mut result,
                     &frame_range,
                     &peer_start,
@@ -1546,25 +1597,54 @@ fn compute_window_columns_generic(
                         }
                     }
                     WindowFunc::FirstValue => {
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                        // FILTER (rides on `arg2`): only passing
+                        // rows compete for the frame edge (#598).
+                        // The unfiltered case keeps main's O(1)
+                        // edge-read loop verbatim; the filtered
+                        // scan is a cold helper (#626).
+                        if def.arg2.is_some() {
+                            window_first_last_value_filtered(
+                                &arg_vals,
+                                &arg2_vals,
+                                &sorted,
+                                &mut result,
+                                &frame_range,
+                                true,
+                                cancel,
+                            )?;
+                        } else {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((l, _)) => arg_vals[sorted[l]].clone(),
+                                    None => Value::Null,
+                                };
                             }
-                            result[row] = match frame_range(pos) {
-                                Some((l, _)) => arg_vals[sorted[l]].clone(),
-                                None => Value::Null,
-                            };
                         }
                     }
                     WindowFunc::LastValue => {
-                        for (pos, &row) in sorted.iter().enumerate() {
-                            if pos & (CHUNK_ROWS - 1) == 0 {
-                                check_token(cancel)?;
+                        if def.arg2.is_some() {
+                            window_first_last_value_filtered(
+                                &arg_vals,
+                                &arg2_vals,
+                                &sorted,
+                                &mut result,
+                                &frame_range,
+                                false,
+                                cancel,
+                            )?;
+                        } else {
+                            for (pos, &row) in sorted.iter().enumerate() {
+                                if pos & (CHUNK_ROWS - 1) == 0 {
+                                    check_token(cancel)?;
+                                }
+                                result[row] = match frame_range(pos) {
+                                    Some((_, r)) => arg_vals[sorted[r]].clone(),
+                                    None => Value::Null,
+                                };
                             }
-                            result[row] = match frame_range(pos) {
-                                Some((_, r)) => arg_vals[sorted[r]].clone(),
-                                None => Value::Null,
-                            };
                         }
                     }
                     WindowFunc::Agg(func) => match func {

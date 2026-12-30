@@ -192,7 +192,7 @@ impl TableHandle {
                 // holds every opened column mmap (plus grouped
                 // indexes) resident; the seal then re-mmaps the
                 // same source files column by column, double-
-                // counting resident pages toward peak RSS (dev-02
+                // counting resident pages toward peak RSS (a bench host
                 // @100M rows: 3.58 GB scan-warmed SQL seal vs
                 // 1.16 GB offline). Dropping the cache entry first
                 // bounds the seal to its own streaming mmaps (one
