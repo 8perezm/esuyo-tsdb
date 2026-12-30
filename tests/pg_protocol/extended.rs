@@ -1536,6 +1536,225 @@ async fn end_and_chain_and_describe_aborted_623_624() {
     handle.shutdown().await;
 }
 
+/// #670 (PostgreSQL 18.7 measured): Describe of unnamed targets
+/// in an aborted transaction — an unnamed INSERT portal bound
+/// in the block describes as NoData, an unnamed SELECT portal
+/// as 25P02, and an unnamed statement destroyed by its own
+/// plan-error execute as 26000/34000 — and COMMIT/ROLLBACK/END
+/// (and SET LOCAL) with no transaction block warn 25P01, not
+/// 25001 (25001 is BEGIN inside a block, unchanged).
+#[tokio::test(flavor = "multi_thread")]
+async fn unnamed_describe_aborted_and_no_tx_warnings_670() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(&mut observer, "CREATE TABLE t670 (id LONG)").await;
+
+    fn notice_code(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+        msgs.iter()
+            .find(|(kind, _)| *kind == b'N')
+            .and_then(|(_, payload)| parse_fields(payload).get(&b'C').cloned())
+    }
+    fn error_message(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+        msgs.iter()
+            .find(|(kind, _)| *kind == b'E')
+            .and_then(|(_, payload)| parse_fields(payload).get(&b'M').cloned())
+    }
+    // Abort the block with a NAMED statement's plan error, so
+    // the unnamed objects under test are untouched by the
+    // aborting cycle itself.
+    async fn abort_via_named_bad(stream: &mut TcpStream) {
+        ext_parse_named(stream, "bad670", "SELECT * FROM t670_nope").await;
+        let out = ext_bind_execute_named(stream, "pbad670", "bad670").await;
+        assert!(error_code(&out).is_some(), "abort cycle: {out:?}");
+        assert_eq!(ready_status(&out), Some(b'E'), "{out:?}");
+    }
+
+    // No-transaction warnings, both protocols: PG 18.7 warns
+    // 25P01 (before: 25001 — that code is BEGIN-inside-a-block).
+    for proto in [TxProto::Simple, TxProto::Extended] {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        for (sql, tag) in [
+            ("COMMIT", "COMMIT"),
+            ("ROLLBACK", "ROLLBACK"),
+            ("END", "COMMIT"),
+            ("SET LOCAL timezone TO 'UTC'", "SET"),
+        ] {
+            let msgs = match proto {
+                TxProto::Simple => raw_simple(&mut stream, sql).await,
+                TxProto::Extended => ext_cycle(&mut stream, sql).await,
+            };
+            assert_eq!(
+                notice_code(&msgs).as_deref(),
+                Some("25P01"),
+                "{sql} no-tx warning via {proto:?}: {msgs:?}"
+            );
+            assert!(
+                msgs.iter()
+                    .any(|(k, p)| *k == b'C'
+                        && String::from_utf8_lossy(p).trim_end_matches('\0') == tag),
+                "{sql} tag via {proto:?}: {msgs:?}"
+            );
+            assert_eq!(ready_status(&msgs), Some(b'I'), "{sql}: {msgs:?}");
+        }
+        // Control: BEGIN inside a block still warns 25001.
+        match proto {
+            TxProto::Simple => {
+                let _ = raw_simple(&mut stream, "BEGIN").await;
+                let msgs = raw_simple(&mut stream, "BEGIN").await;
+                assert_eq!(notice_code(&msgs).as_deref(), Some("25001"), "{msgs:?}");
+                let _ = raw_simple(&mut stream, "ROLLBACK").await;
+            }
+            TxProto::Extended => {
+                let _ = ext_cycle(&mut stream, "BEGIN").await;
+                let msgs = ext_cycle(&mut stream, "BEGIN").await;
+                assert_eq!(notice_code(&msgs).as_deref(), Some("25001"), "{msgs:?}");
+                let _ = ext_cycle(&mut stream, "ROLLBACK").await;
+            }
+        }
+    }
+
+    // #670 D12/D16: unnamed portal + statement bound inside the
+    // block, aborted by another statement's error.
+    for (kind, sql, abort_p_code, abort_s_code) in [
+        // INSERT-shaped: NoData describe succeeds in aborted tx.
+        ("insert", "INSERT INTO t670 VALUES (1)", "", ""),
+        // SELECT-shaped: 25P02 in aborted tx.
+        ("select", "SELECT 1", "25P02", "25P02"),
+    ] {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "", sql).await;
+        ext_bind_only(&mut stream, "", "").await;
+        // In-tx (not aborted) the bound unnamed portal describes.
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "{kind} in-tx describe portal: {msgs:?}"
+        );
+        abort_via_named_bad(&mut stream).await;
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        if abort_p_code.is_empty() {
+            assert_eq!(
+                count_kind(&msgs, b'n'),
+                1,
+                "{kind} aborted portal NoData: {msgs:?}"
+            );
+            assert!(error_code(&msgs).is_none(), "{kind}: {msgs:?}");
+        } else {
+            assert_eq!(
+                error_code(&msgs).as_deref(),
+                Some(abort_p_code),
+                "{kind}: {msgs:?}"
+            );
+        }
+        assert_eq!(ready_status(&msgs), Some(b'E'), "{kind}: {msgs:?}");
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        if abort_s_code.is_empty() {
+            assert_eq!(
+                count_kind(&msgs, b'n'),
+                1,
+                "{kind} aborted stmt NoData: {msgs:?}"
+            );
+            assert!(error_code(&msgs).is_none(), "{kind}: {msgs:?}");
+        } else {
+            assert_eq!(
+                error_code(&msgs).as_deref(),
+                Some(abort_s_code),
+                "{kind}: {msgs:?}"
+            );
+        }
+        assert_eq!(ready_status(&msgs), Some(b'E'), "{kind}: {msgs:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+        // The portal died at the block's end; the statement is
+        // session-owned and describes cleanly again.
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "{kind} after rollback: {msgs:?}"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert!(
+            error_code(&msgs).is_none(),
+            "{kind} stmt after rollback: {msgs:?}"
+        );
+    }
+
+    // #670 D13: an unnamed statement destroyed by its own
+    // plan-error execute (missing relation) is gone in the
+    // aborted block: 26000 / 34000, not 25P02.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        let out = tx_outcome(&ext_cycle(&mut stream, "SELECT * FROM t670_nope").await);
+        assert_eq!(out.ready, Some(b'E'), "{out:?}");
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("26000"), "{msgs:?}");
+        assert_eq!(
+            error_message(&msgs).as_deref(),
+            Some("unnamed prepared statement does not exist"),
+            "{msgs:?}"
+        );
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("34000"), "{msgs:?}");
+        assert_eq!(
+            error_message(&msgs).as_deref(),
+            Some("portal \"\" does not exist"),
+            "{msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // Named analogues in the aborted block: an INSERT-shaped
+    // named statement/portal describes as NoData, a
+    // SELECT-shaped named statement is 25P02.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "ins670", "INSERT INTO t670 VALUES (7)").await;
+        ext_bind_only(&mut stream, "pins670", "ins670").await;
+        ext_parse_named(&mut stream, "sel670", "SELECT 1").await;
+        abort_via_named_bad(&mut stream).await;
+        let msgs = ext_describe_stmt(&mut stream, "ins670").await;
+        assert_eq!(
+            count_kind(&msgs, b'n'),
+            1,
+            "named INSERT stmt NoData: {msgs:?}"
+        );
+        assert!(error_code(&msgs).is_none(), "{msgs:?}");
+        let msgs = ext_describe_portal(&mut stream, "pins670").await;
+        assert_eq!(
+            count_kind(&msgs, b'n'),
+            1,
+            "named INSERT portal NoData: {msgs:?}"
+        );
+        assert!(error_code(&msgs).is_none(), "{msgs:?}");
+        let msgs = ext_describe_stmt(&mut stream, "sel670").await;
+        assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Round 3 (#632/#633, review 2 NO-GO): the single lifetime rule,
 // measured against PostgreSQL 18.7 — portals/cursors are owned

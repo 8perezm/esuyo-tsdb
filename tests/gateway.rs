@@ -4359,6 +4359,136 @@ async fn pgerr_635_describe_and_end_chain_through_gateway() {
     cluster.proxy.shutdown().await;
 }
 
+/// #670 through the gateway (PostgreSQL 18.7 measured on the
+/// direct server): an unnamed INSERT portal/statement bound
+/// inside a block describes as NoData in the aborted block,
+/// an unnamed SELECT portal as 25P02, and COMMIT with no
+/// block warns 25P01 (not 25001).
+#[tokio::test(flavor = "multi_thread")]
+async fn pgabort_670_describe_and_no_tx_warning_through_gateway() {
+    fn ready_byte(msgs: &[(u8, Vec<u8>)]) -> Option<u8> {
+        msgs.iter()
+            .rev()
+            .find(|(t, _)| *t == b'Z')
+            .and_then(|(_, p)| p.first().copied())
+    }
+    fn notice_code(msgs: &[(u8, Vec<u8>)]) -> Option<String> {
+        msgs.iter().find(|(t, _)| *t == b'N').and_then(|(_, p)| {
+            let mut pos = 0usize;
+            while pos < p.len() && p[pos] != 0 {
+                let field = p[pos];
+                pos += 1;
+                let start = pos;
+                while pos < p.len() && p[pos] != 0 {
+                    pos += 1;
+                }
+                if field == b'C' {
+                    return Some(String::from_utf8_lossy(&p[start..pos]).into_owned());
+                }
+                pos += 1;
+            }
+            None
+        })
+    }
+    fn no_data_count(msgs: &[(u8, Vec<u8>)]) -> usize {
+        msgs.iter().filter(|(t, _)| *t == b'n').count()
+    }
+
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    // No-transaction COMMIT warns 25P01 through the gateway.
+    let msgs = raw.roundtrip(&[query_frame("COMMIT")]).await;
+    assert_eq!(notice_code(&msgs).as_deref(), Some("25P01"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'I'), "{msgs:?}");
+
+    // Unnamed INSERT bound inside a block, aborted by a named
+    // statement's plan error: NoData describes, both targets.
+    let msgs = raw
+        .roundtrip(&[query_frame("CREATE TABLE t670gw (id LONG)")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create: {msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("", "INSERT INTO t670gw VALUES (1)", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse unnamed: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[bind_frame("", "", &[], &[], &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "bind unnamed: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("bad670", "SELECT * FROM missing_gw_670", &[]),
+            bind_frame("pbad670", "bad670", &[], &[], &[]),
+            execute_frame("pbad670", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_some(), "abort cycle: {msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'P', ""), sync_frame()])
+        .await;
+    assert_eq!(
+        no_data_count(&msgs),
+        1,
+        "unnamed INSERT portal NoData: {msgs:?}"
+    );
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'S', ""), sync_frame()])
+        .await;
+    assert_eq!(
+        no_data_count(&msgs),
+        1,
+        "unnamed INSERT stmt NoData: {msgs:?}"
+    );
+    assert!(error_code(&msgs).is_none(), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback: {msgs:?}");
+
+    // Unnamed SELECT portal bound inside a block: 25P02 aborted.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin2: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("", "SELECT 1", &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse sel: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[bind_frame("", "", &[], &[], &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "bind sel: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("bad671", "SELECT * FROM missing_gw_670", &[]),
+            bind_frame("pbad671", "bad671", &[], &[], &[]),
+            execute_frame("pbad671", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_some(), "abort cycle2: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'P', ""), sync_frame()])
+        .await;
+    assert_eq!(error_code(&msgs).as_deref(), Some("25P02"), "{msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback2: {msgs:?}");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 /// Read frames until the next `ReadyForQuery`, returning their tags.
 /// Bounded, so a swallowed request fails the test instead of hanging.
 /// Asynchronous ParameterStatus (`S`) and NoticeResponse (`N`) frames
