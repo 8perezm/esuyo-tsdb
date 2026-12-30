@@ -150,6 +150,7 @@ pub use self::metrics::gateway_readiness;
 pub use self::metrics::gateway_snapshot;
 pub use self::metrics::parse_request_head;
 pub use self::metrics::readiness;
+pub use self::metrics::readiness_with_quorum_fresh;
 pub use self::metrics::render_prometheus;
 pub use self::metrics::sanitize_label;
 #[cfg(feature = "server")]

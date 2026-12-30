@@ -150,6 +150,8 @@ use self::runtime::fence_can_lift;
 #[cfg(test)]
 use self::runtime::fenced_may_vote;
 #[cfg(test)]
+use self::runtime::leader_quorum_fresh;
+#[cfg(test)]
 use self::runtime::leader_replication_stalled;
 #[cfg(test)]
 use self::runtime::raft_write_batch_quiet;

@@ -110,6 +110,22 @@ pub struct RaftStatusInfo {
     pub last_election_unix_ms: u128,
     pub failed: Option<String>,
     pub read_mode: String,
+    /// Milliseconds since a quorum last acknowledged this leader's
+    /// AppendEntries (`None` off-leader or before the first quorum
+    /// ack in this term); copied from Openraft's metrics by the
+    /// watcher (#602).
+    pub millis_since_quorum_ack: Option<u64>,
+    /// Voters in the current membership config (watcher-published;
+    /// a single-voter leader needs no peer ack).
+    pub voter_count: usize,
+    /// Leader quorum freshness: for a multi-voter leader, the
+    /// quorum acked within the election-timeout lease
+    /// (`election_timeout_max`); `true` off-leader and for
+    /// single-voter leaders. `/ready` refuses a stale leader
+    /// (#602) — Openraft itself keeps the `leader` state string
+    /// until it hears of a higher term, so the state alone cannot
+    /// express "partitioned from a majority".
+    pub leader_quorum_fresh: bool,
 }
 
 /// Default WAL retention budget (#591): with the default 64 MiB
