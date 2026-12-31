@@ -234,7 +234,8 @@ async fn set_config_is_per_session_and_cleared_by_discard_reset() {
 }
 
 /// #182: a wire `SET LOCAL <custom>` outside a transaction block is
-/// a no-op for the value (25001 warning), but the custom (dotted)
+/// a no-op for the value (25P01 warning, #670: PostgreSQL 18.7
+/// measured 25P01 here, not 25001), but the custom (dotted)
 /// placeholder becomes DEFINED at its boot value `""`, so
 /// `current_setting(x, true)` reads `''`, not NULL — matching
 /// PostgreSQL 18.7. A truly unknown name still reads NULL, and an

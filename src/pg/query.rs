@@ -595,7 +595,8 @@ where
                 return Response::Error(Box::new(e));
             }
             // PostgreSQL SET LOCAL outside a transaction block is a
-            // no-op with a 25001 warning; inside one it applies for
+            // no-op with a 25P01 warning (#670, PG 18.7 measured);
+            // inside one it applies for
             // the block only and reverts at COMMIT/ROLLBACK alike
             // (review N21).
             let sid = lock_session(&session).seq_session_id;
@@ -612,7 +613,7 @@ where
                 }
                 send_notice(
                     client,
-                    "25001",
+                    "25P01",
                     "SET LOCAL can only be used in transaction blocks",
                 )
                 .await;
@@ -878,7 +879,9 @@ where
                         "COMMIT AND CHAIN can only be used in transaction blocks".to_string(),
                     )));
                 }
-                send_notice(client, "25001", "there is no transaction in progress").await;
+                // #670: PG 18.7 warns 25P01 (no_active_sql_transaction)
+                // for COMMIT/END with no block, not 25001.
+                send_notice(client, "25P01", "there is no transaction in progress").await;
                 lock_session(&session).wrote_in_tx = false;
                 end_tx_params(&session, false);
                 return Response::TransactionEnd(Tag::new("COMMIT"));
@@ -1023,7 +1026,8 @@ where
                 )));
             }
             if tx_status == TransactionStatus::Idle && !was_active {
-                send_notice(client, "25001", "there is no transaction in progress").await;
+                // #670: PG 18.7 warns 25P01 for ROLLBACK with no block.
+                send_notice(client, "25P01", "there is no transaction in progress").await;
             } else if !effects.is_empty() {
                 send_notice(
                     client,

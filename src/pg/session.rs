@@ -294,6 +294,14 @@ pub(super) struct SessionState {
     /// are pushed in nondecreasing execute-seq order, so taking
     /// a seq's markers is a front pop, never a scan.
     pub(super) deferred_no_data: std::collections::VecDeque<usize>,
+    /// A deferred INSERT batch failed with a class-42
+    /// (analysis) error (#670 round 2): the unnamed portal
+    /// (and the unnamed statement when bound from it) must be
+    /// destroyed at the next Sync/Describe, mirroring
+    /// `do_query`'s plan-failure rule — deferred executes
+    /// never reach `do_query`, and `flush_deferred` has no
+    /// portal-store access.
+    pub(super) deferred_plan_error: bool,
     /// Pending deferred ParseComplete responses (Bug #22): a
     /// pipelined client that re-Parses the unnamed statement per
     /// row (`Parse/Bind/Execute` repeated, one Sync per N) must not

@@ -217,7 +217,8 @@ async fn pgwire_set_local_time_zone_scoping() {
 
     simple_text_rows(&mut client, "SET TIME ZONE 'UTC'").await;
     // Outside a transaction block: no-op (PostgreSQL also emits a
-    // 25001 notice, which tokio-postgres does not surface here).
+    // 25P01 notice — #670 measured, was 25001 here — which
+    // tokio-postgres does not surface here).
     simple_text_rows(&mut client, "SET LOCAL TIME ZONE 'America/New_York'").await;
     assert_eq!(
         simple_text_rows(&mut client, "SHOW TIME ZONE").await,
