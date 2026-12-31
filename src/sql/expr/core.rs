@@ -2469,23 +2469,14 @@ pub(super) fn row_chunk<'a>(chunk: &ChunkView<'a>, i: usize) -> ChunkView<'a> {
     }
 }
 
-/// Whether `e` is a row-local domain/range error PostgreSQL raises
-/// only when the expression actually executes for a row that reaches
-/// the result: division by zero (22012), float domain errors
-/// (2201E/2201F from sqrt/ln/log/power), and numeric overflow
-/// (22003 from trig infinities, exp, casts and arithmetic). The
-/// vectorised kernels evaluate a whole chunk before the executor
-/// applies its WHERE mask, so the mask-aware entry points below
-/// re-evaluate per surviving row instead of propagating the
-/// chunk-wide error (review F-5-1 for 22012; the same executed-rows
-/// rule covers the other members of this class). Type, name and
-/// shape errors are not deferrable: PostgreSQL raises those at
-/// analysis time, before any row is considered.
-pub(crate) fn is_deferrable_row_error(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::DivisionByZero | Error::Overflow(_) | Error::FloatDomain(_)
-    )
+/// Whether `e` is the deferrable division-by-zero error (`22012`).
+/// PostgreSQL raises it only when the division actually executes for
+/// a row that reaches the result; the vectorised kernels evaluate a
+/// whole chunk before the executor applies its WHERE mask, so the
+/// mask-aware entry points below re-evaluate per surviving row instead
+/// of propagating the chunk-wide error (review F-5-1).
+pub(crate) fn is_division_by_zero(e: &Error) -> bool {
+    matches!(e, Error::DivisionByZero)
 }
 
 /// Null-safe distinctness: both NULL => not distinct; exactly one NULL

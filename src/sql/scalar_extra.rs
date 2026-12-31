@@ -1769,25 +1769,19 @@ pub(crate) fn apply_extra(
                 Value::Null
             } else {
                 let x = num(arg(args, 0))?;
-                // PostgreSQL: sin/cos/tan of ±Inf is 22003 ("input is
-                // out of range"), and asin/acos outside [-1, 1] is
-                // 22003 too; NaN propagates through all of them.
-                if matches!(name, "sin" | "cos" | "tan") && x.is_infinite() {
-                    return Err(Error::Overflow("input is out of range".into()));
-                }
                 let r = match name {
                     "sin" => x.sin(),
                     "cos" => x.cos(),
                     "tan" => x.tan(),
                     "asin" => {
-                        if !x.is_nan() && !(-1.0..=1.0).contains(&x) {
-                            return Err(Error::Overflow("input is out of range".into()));
+                        if !(-1.0..=1.0).contains(&x) {
+                            return Err(Error::TypeError("asin input is out of range".into()));
                         }
                         x.asin()
                     }
                     "acos" => {
-                        if !x.is_nan() && !(-1.0..=1.0).contains(&x) {
-                            return Err(Error::Overflow("input is out of range".into()));
+                        if !(-1.0..=1.0).contains(&x) {
+                            return Err(Error::TypeError("acos input is out of range".into()));
                         }
                         x.acos()
                     }

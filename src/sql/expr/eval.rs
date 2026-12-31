@@ -810,7 +810,7 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
             let arg_vecs = match arg_result {
                 Ok(v) => v,
                 Err(e)
-                    if is_deferrable_row_error(&e)
+                    if is_division_by_zero(&e)
                         && matches!(name.as_str(), "coalesce" | "ifnull") =>
                 {
                     // PostgreSQL evaluates COALESCE arguments lazily, in
@@ -1246,15 +1246,14 @@ pub fn eval_expr<'a>(expr: &Expr, chunk: &ChunkView<'a>) -> Result<Vector<'a>> {
 }
 
 /// Evaluate `expr` over `chunk`, but only *commit* rows for which
-/// `keep(i)` holds: when the vectorised evaluation fails with a
-/// deferrable row error ([`is_deferrable_row_error`]), fall back to
-/// per-row evaluation of the surviving rows (exactly PostgreSQL's
-/// row-at-a-time semantics for the rows that reach the result) and
-/// leave the other lanes NULL. Used by the executor choke points
-/// that compute a WHERE mask before evaluating projections, group
-/// keys, aggregate arguments and ORDER BY keys, so
+/// `keep(i)` holds: when the vectorised evaluation fails with division
+/// by zero, fall back to per-row evaluation of the surviving rows
+/// (exactly PostgreSQL's row-at-a-time semantics for the rows that
+/// reach the result) and leave the other lanes NULL. Used by the
+/// executor choke points that compute a WHERE mask before evaluating
+/// projections, group keys, aggregate arguments and ORDER BY keys, so
 /// `SELECT a/b FROM p WHERE b <> 0` no longer errors on a discarded
-/// row. The fast path is untouched when no such error occurs.
+/// row. The fast path is untouched when no division by zero occurs.
 pub fn eval_expr_for_rows<'a>(
     expr: &Expr,
     chunk: &ChunkView<'a>,
@@ -1262,7 +1261,7 @@ pub fn eval_expr_for_rows<'a>(
 ) -> Result<Vector<'a>> {
     match eval_expr(expr, chunk) {
         Ok(v) => Ok(v),
-        Err(e) if is_deferrable_row_error(&e) => {
+        Err(e) if is_division_by_zero(&e) => {
             let mut values = vec![Value::Null; chunk.len];
             for (i, slot) in values.iter_mut().enumerate() {
                 if !keep(i) {
@@ -1282,7 +1281,7 @@ pub fn eval_expr_for_rows<'a>(
 /// the right operand of `AND` is not evaluated for a row the left
 /// operand already rejects (and symmetrically for `OR`), so a guarded
 /// division (`b <> 0 AND a/b > 1`) only errors on rows that reach it.
-/// Only used as the deferrable-error fallback of [`eval_tri_for_rows`].
+/// Only used as the division-by-zero fallback of [`eval_tri_for_rows`].
 fn tri_eval_row(expr: &Expr, row: &ChunkView<'_>) -> Result<i8> {
     match expr {
         Expr::Binary {
@@ -1352,7 +1351,7 @@ fn tri_eval_row(expr: &Expr, row: &ChunkView<'_>) -> Result<i8> {
     }
 }
 
-/// [`eval_tri`] with the deferrable-row-error deferral of
+/// [`eval_tri`] with the division-by-zero deferral of
 /// [`eval_expr_for_rows`]: rows `keep(i)` rejects are never evaluated
 /// (their lanes read NULL, which the WHERE mask treats as dropped),
 /// and AND/OR short-circuit per evaluated row. Used for WHERE masks,
@@ -1365,7 +1364,7 @@ pub fn eval_tri_for_rows(
 ) -> Result<Vec<i8>> {
     match eval_tri(expr, chunk) {
         Ok(t) => Ok(t),
-        Err(e) if is_deferrable_row_error(&e) => {
+        Err(e) if is_division_by_zero(&e) => {
             let mut out = vec![-1i8; chunk.len];
             for (i, slot) in out.iter_mut().enumerate() {
                 if !keep(i) {

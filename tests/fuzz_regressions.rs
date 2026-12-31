@@ -2238,10 +2238,18 @@ fn signed_zero_literal_and_grouping() {
     );
 }
 
-/// fuzzres-35 residuals (PostgreSQL 18.7): sin/cos/tan of ±Inf and
-/// asin/acos outside [-1, 1] are 22003, not NaN or a type error.
+/// fuzzres-35 round 3: sin/cos/tan of ±Inf keep main's behaviour
+/// (NaN, no error). PostgreSQL 18.7 raises 22003 there, but making
+/// that exact for rows excluded by WHERE, correlated EXISTS and
+/// LIMIT needs executed-rows evaluation on every path plus a
+/// vectorised (not per-row) fallback; the per-row deferral measured
+/// +72% on the fallback path and still missed three paths (review2,
+/// `jobs/sql/review2-fuzzres-35.md`). Per the leader's round-3
+/// decision the trig change is removed and this remaining
+/// difference is documented here instead. asin/acos outside
+/// [-1, 1] keep main's type error.
 #[test]
-fn r35_trig_infinity_and_range_errors() {
+fn r35_trig_infinity_keeps_main_behaviour() {
     let engine = Engine::in_memory();
     for sql in [
         "SELECT sin('Infinity'::float8)",
@@ -2250,28 +2258,30 @@ fn r35_trig_infinity_and_range_errors() {
         "SELECT cos('-Infinity'::float8)",
         "SELECT tan('Infinity'::float8)",
         "SELECT tan(-'Infinity'::float8)",
+        "SELECT sin('NaN'::float8)",
+        "SELECT cos('NaN'::float8)",
+        "SELECT tan('NaN'::float8)",
+    ] {
+        assert!(
+            matches!(one_value(&engine, sql), Value::Float(x) if x.is_nan()),
+            "{sql} must be NaN (main behaviour)"
+        );
+    }
+    for sql in [
         "SELECT asin(2.0::float8)",
         "SELECT asin('Infinity'::float8)",
         "SELECT acos(2.0::float8)",
         "SELECT acos('-Infinity'::float8)",
-    ] {
-        assert!(
-            matches!(engine.execute(sql), Err(Error::Overflow(ref m)) if m.contains("input is out of range")),
-            "{sql} must error Overflow(22003), got {:?}",
-            engine.execute(sql)
-        );
-    }
-    // NaN propagates; finite edges stay finite.
-    for sql in [
-        "SELECT sin('NaN'::float8)",
-        "SELECT cos('NaN'::float8)",
-        "SELECT tan('NaN'::float8)",
         "SELECT asin('NaN'::float8)",
         "SELECT acos('NaN'::float8)",
     ] {
         assert!(
-            matches!(one_value(&engine, sql), Value::Float(x) if x.is_nan()),
-            "{sql} must be NaN"
+            matches!(
+                engine.execute(sql),
+                Err(Error::TypeError(ref m)) if m.contains("input is out of range")
+            ),
+            "{sql} must keep main's TypeError, got {:?}",
+            engine.execute(sql)
         );
     }
     assert_eq!(
@@ -2282,120 +2292,46 @@ fn r35_trig_infinity_and_range_errors() {
         one_value(&engine, "SELECT atan('Infinity'::float8)"),
         Value::Float(x) if (x - std::f64::consts::FRAC_PI_2).abs() < 1e-15
     ));
-    // Column path (review round 2): the 22003 fires only for rows
-    // that reach the result. The same chunk holds finite rows that a
-    // WHERE clause selects and infinite rows it excludes; PostgreSQL
-    // (and the pre-fix tree, which returned NaN for the infinite
-    // rows) return the finite values, and so must we.
+    assert!(matches!(
+        one_value(&engine, "SELECT asin(0.5::float8)"),
+        Value::Float(x) if (x - 0.5f64.asin()).abs() < 1e-15
+    ));
+    // The reviewer's excluded-row shapes return rows on main and
+    // must keep doing so (no error can fire for excluded rows when
+    // the functions do not error at all).
     ok(&engine, "CREATE TABLE t_trig (id INT, f DOUBLE PRECISION)");
     ok(
         &engine,
         "INSERT INTO t_trig VALUES (1, 0.0), (2, 1.0), \
          (3, 'Infinity'::double precision), (4, '-Infinity'::double precision)",
     );
-    // An unfiltered scan still errors on the infinite rows.
-    assert!(matches!(
-        engine.execute("SELECT sin(f) FROM t_trig"),
-        Err(Error::Overflow(_))
-    ));
     assert_eq!(
         one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 1"),
         Value::Float(0.0)
     );
     assert_eq!(
-        one_value(&engine, "SELECT cos(f) FROM t_trig WHERE id = 1"),
-        Value::Float(1.0)
-    );
-    assert_eq!(
-        one_value(&engine, "SELECT tan(f) FROM t_trig WHERE id = 1"),
-        Value::Float(0.0)
-    );
-    assert!(matches!(
-        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 2"),
-        Value::Float(x) if (x - 1.0f64.sin()).abs() < 1e-15
-    ));
-    assert_eq!(
-        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE f = 0.0"),
-        Value::Float(0.0)
-    );
-    assert_eq!(
         text_rows(
             &engine,
-            "SELECT sin(f) FROM t_trig WHERE id <= 2 ORDER BY id"
+            "SELECT id FROM t_trig WHERE sin(f) > -1 AND id = 1"
         ),
-        vec![vec![some("0")], vec![some("0.8414709848078965")]]
+        vec![vec![some("1")]]
     );
-    assert_eq!(
-        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 1 LIMIT 1"),
-        Value::Float(0.0)
-    );
-    assert!(matches!(
-        one_value(&engine, "SELECT sum(sin(f)) FROM t_trig WHERE id <= 2"),
-        Value::Float(x) if (x - 1.0f64.sin()).abs() < 1e-15
-    ));
     assert_eq!(
         text_rows(&engine, "SELECT sin(f) FROM t_trig WHERE false"),
         Vec::<Vec<Option<String>>>::new()
     );
-    // asin/acos on the same filtered table: row 1 (f = 0) is in domain.
     assert_eq!(
-        one_value(&engine, "SELECT asin(f) FROM t_trig WHERE id = 1"),
+        one_value(&engine, "SELECT sin(f) FROM t_trig LIMIT 1"),
         Value::Float(0.0)
     );
-    assert!(matches!(
-        one_value(&engine, "SELECT acos(f) FROM t_trig WHERE id = 1"),
-        Value::Float(x) if (x - std::f64::consts::FRAC_PI_2).abs() < 1e-15
-    ));
-    // AND short-circuits in the predicate: guard first is fine,
-    // trig first reaches the infinite rows and errors.
     assert_eq!(
-        text_rows(
-            &engine,
-            "SELECT id FROM t_trig WHERE id = 1 AND sin(f) > -1"
-        ),
-        vec![vec![some("1")]]
+        text_rows(&engine, "SELECT sin(f) FROM t_trig LIMIT 2"),
+        vec![vec![some("0")], vec![some("0.8414709848078965")]]
     );
+    // An infinite row that does execute yields NaN, as on main.
     assert!(matches!(
-        engine.execute("SELECT id FROM t_trig WHERE sin(f) > -1 AND id = 1"),
-        Err(Error::Overflow(_))
-    ));
-    // COALESCE evaluates lazily per row: the finite row reaches
-    // sin(f) = 0 without the excluded infinite rows erroring.
-    assert_eq!(
-        one_value(
-            &engine,
-            "SELECT coalesce(NULL::float8, sin(f)) FROM t_trig WHERE id = 1"
-        ),
-        Value::Float(0.0)
-    );
-    // Neighbours with the same executed-rows rule: sqrt/ln domain
-    // errors and float-to-int cast overflow on excluded rows.
-    ok(&engine, "CREATE TABLE tn (id INT, f DOUBLE PRECISION)");
-    ok(&engine, "INSERT INTO tn VALUES (1, 4.0), (2, -1.0)");
-    assert_eq!(
-        one_value(&engine, "SELECT sqrt(f) FROM tn WHERE id = 1"),
-        Value::Float(2.0)
-    );
-    assert!(matches!(
-        one_value(&engine, "SELECT ln(f) FROM tn WHERE id = 1"),
-        Value::Float(x) if (x - 4.0f64.ln()).abs() < 1e-15
-    ));
-    assert!(matches!(
-        engine.execute("SELECT sqrt(f) FROM tn WHERE id = 2"),
-        Err(Error::FloatDomain(_))
-    ));
-    assert_eq!(
-        one_value(&engine, "SELECT CAST(f AS bigint) FROM t_trig WHERE id = 1"),
-        Value::Long(0)
-    );
-    // Window aggregate over the filtered rows only.
-    assert!(matches!(
-        one_value(
-            &engine,
-            "SELECT sum(sin(f)) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) \
-             FROM t_trig WHERE id = 2"
-        ),
-        Value::Float(x) if (x - 1.0f64.sin()).abs() < 1e-15
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 3"),
+        Value::Float(x) if x.is_nan()
     ));
 }
 

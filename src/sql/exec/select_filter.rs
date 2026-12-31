@@ -374,13 +374,12 @@ pub(super) fn where_mask_pred<'a>(
                 op, left, right, ..
             } = expr
             {
-                // A deferrable row error while probing for a fused
-                // form declines the fusion (the tri path below
-                // re-evaluates per surviving row and raises there, as
-                // PostgreSQL).
+                // A division by zero while probing for a fused form
+                // declines the fusion (the tri path below re-evaluates
+                // per surviving row and raises there, as PostgreSQL).
                 let fused = match fused_cmp_pred(*op, left, right, chunk) {
                     Ok(p) => p,
-                    Err(e) if is_deferrable_row_error(&e) => None,
+                    Err(e) if is_division_by_zero(&e) => None,
                     Err(e) => return Err(e),
                 };
                 if let Some(pred) = fused {
@@ -412,7 +411,7 @@ pub(super) fn where_mask_pred<'a>(
     {
         let fused = match fused_cmp_pred(*op, left, right, chunk) {
             Ok(p) => p,
-            Err(e) if is_deferrable_row_error(&e) => None,
+            Err(e) if is_division_by_zero(&e) => None,
             Err(e) => return Err(e),
         };
         if let Some(pred) = fused {
