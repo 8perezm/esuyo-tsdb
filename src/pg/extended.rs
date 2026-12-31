@@ -476,6 +476,21 @@ pub(super) fn apply_deferred_plan_removal<C>(
     }
 }
 
+/// Whether a raw token scan of `sql` (word-splitting for a
+/// RETURNING token) can be trusted (#684): false whenever the
+/// SQL contains a comment starter (`--`, `/*`), a string
+/// literal (`'`), a quoted identifier (`"`), or a dollar sign
+/// (`$` — dollar-quoted strings and placeholders), any of
+/// which could hide or fake a RETURNING token. Unsafe SQL
+/// takes the prepare-based `get_result_schema` fallback.
+fn sql_token_scan_safe(sql: &str) -> bool {
+    !sql.contains('\'')
+        && !sql.contains('"')
+        && !sql.contains('$')
+        && !sql.contains("--")
+        && !sql.contains("/*")
+}
+
 /// #670 round 2 speed fix: the NoData test for an aborted
 /// Describe must not re-prepare the statement on the common
 /// shapes (a prepare per aborted Describe measured +11% on an
@@ -490,11 +505,17 @@ fn aborted_describe_no_data(
     stmt: &PgStatement,
     column_format: Option<&Format>,
 ) -> bool {
-    // Fast path by first word (no quotes that could hide a
-    // RETURNING keyword): DML without RETURNING is NoData,
-    // SELECT-shaped statements are row-producing. Everything
-    // else falls through to the classify-based decision.
-    if !stmt.sql.contains('\'') && !stmt.sql.contains('"') {
+    // Fast path by first word, only for SQL whose raw token
+    // scan cannot be fooled (#684): a RETURNING-shaped token
+    // inside a comment (`--` / `/*`), a string literal (`'`),
+    // a quoted identifier (`"`), or a dollar-quoted string /
+    // placeholder (`$`) must not count. Such SQL falls through
+    // to the prepare-based result schema below, which parses
+    // comments, literals and quoted identifiers correctly.
+    // DML without RETURNING is NoData, SELECT-shaped
+    // statements are row-producing. Everything else falls
+    // through to the classify-based decision.
+    if sql_token_scan_safe(&stmt.sql) {
         let first = first_word(strip_leading_comments(&stmt.sql)).0;
         if first.eq_ignore_ascii_case("INSERT")
             || first.eq_ignore_ascii_case("UPDATE")
@@ -543,7 +564,7 @@ fn aborted_describe_no_data(
             if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
                 return true;
             }
-            if !stmt.sql.contains('\'') && !stmt.sql.contains('"') {
+            if sql_token_scan_safe(&stmt.sql) {
                 let first = first_word(strip_leading_comments(&stmt.sql)).0;
                 let upper = first.to_ascii_uppercase();
                 match upper.as_str() {

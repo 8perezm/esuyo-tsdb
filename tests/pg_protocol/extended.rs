@@ -2001,6 +2001,112 @@ async fn unnamed_execute_in_aborted_keeps_portal_670r2() {
     handle.shutdown().await;
 }
 
+/// #684 (round 3): a RETURNING-shaped token inside a comment,
+/// a string literal, a quoted identifier, or a dollar-quoted
+/// literal is not a RETURNING clause. In an aborted block such
+/// DML describes as NoData (PG 18.7 probe6); a real RETURNING
+/// (with or without a trailing comment) is 25P02.
+#[tokio::test(flavor = "multi_thread")]
+async fn aborted_describe_returning_in_comment_684() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(&mut observer, "CREATE TABLE t670r3 (id LONG, note TEXT)").await;
+    observer_exec(
+        &mut observer,
+        "CREATE TABLE t670r3q (id LONG, \"returning\" LONG)",
+    )
+    .await;
+
+    async fn abort_via_named_bad(stream: &mut TcpStream) {
+        ext_parse_named(stream, "bad670r3", "SELECT * FROM t670r3_nope").await;
+        let out = ext_bind_execute_named(stream, "pbad670r3", "bad670r3").await;
+        assert!(error_code(&out).is_some(), "abort cycle: {out:?}");
+        assert_eq!(ready_status(&out), Some(b'E'), "{out:?}");
+    }
+    // (sql, expect_no_data_in_aborted_block)
+    let cases: &[(&str, bool)] = &[
+        ("INSERT INTO t670r3 (id) VALUES (1) -- returning", true),
+        ("INSERT INTO t670r3 (id) VALUES (1) /* returning */", true),
+        ("/* returning */ INSERT INTO t670r3 (id) VALUES (1)", true),
+        ("-- returning\nINSERT INTO t670r3 (id) VALUES (1)", true),
+        (
+            "INSERT INTO t670r3 (id) VALUES (1) /* outer /* returning */ outer returning */",
+            true,
+        ),
+        ("INSERT INTO t670r3 (note) VALUES ('returning')", true),
+        ("INSERT INTO t670r3 (note) VALUES ('it''s returning')", true),
+        (
+            "INSERT INTO t670r3q (id, \"returning\") VALUES (1, 2)",
+            true,
+        ),
+        ("INSERT INTO t670r3 (note) VALUES ($$returning$$)", true),
+        ("DELETE FROM t670r3 WHERE id = 999 -- returning", true),
+        (
+            "UPDATE t670r3 SET id = id /* returning */ WHERE id = 999",
+            true,
+        ),
+        ("INSERT INTO t670r3 (id) VALUES (1) RETURNING id", false),
+        (
+            "INSERT INTO t670r3 (id) VALUES (1) RETURNING id -- returning",
+            false,
+        ),
+        (
+            "INSERT INTO t670r3 (id, note) VALUES (1, 'x') RETURNING id -- returning",
+            false,
+        ),
+        (
+            "INSERT INTO t670r3q (id, \"returning\") VALUES (1, 2) RETURNING id",
+            false,
+        ),
+    ];
+    for (sql, expect_no_data) in cases {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "", sql).await;
+        ext_bind_only(&mut stream, "", "").await;
+        abort_via_named_bad(&mut stream).await;
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        if *expect_no_data {
+            assert_eq!(
+                count_kind(&msgs, b'n'),
+                1,
+                "portal NoData for {sql:?}: {msgs:?}"
+            );
+            assert!(error_code(&msgs).is_none(), "portal {sql:?}: {msgs:?}");
+        } else {
+            assert_eq!(
+                error_code(&msgs).as_deref(),
+                Some("25P02"),
+                "portal 25P02 for real RETURNING {sql:?}: {msgs:?}"
+            );
+        }
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        if *expect_no_data {
+            assert_eq!(
+                count_kind(&msgs, b'n'),
+                1,
+                "statement NoData for {sql:?}: {msgs:?}"
+            );
+            assert!(error_code(&msgs).is_none(), "statement {sql:?}: {msgs:?}");
+        } else {
+            assert_eq!(
+                error_code(&msgs).as_deref(),
+                Some("25P02"),
+                "statement 25P02 for real RETURNING {sql:?}: {msgs:?}"
+            );
+        }
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Round 3 (#632/#633, review 2 NO-GO): the single lifetime rule,
 // measured against PostgreSQL 18.7 — portals/cursors are owned
