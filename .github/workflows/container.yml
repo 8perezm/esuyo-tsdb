@@ -125,9 +125,10 @@ jobs:
           set -euo pipefail
           bash scripts/container-merge.sh localhost:5000/esuyo-tsdb-smoke "$VERSION" "$DIGEST"
           bash scripts/container-merge.sh localhost:5000/esuyo-tsdb-smoke "$VERSION" "$DIGEST"
+          # One source digest is pushed as itself, not wrapped in an index.
           first=$(docker buildx imagetools inspect \
-            --format '{{ (index .Manifest.Manifests 0).Digest }}' \
-            localhost:5000/esuyo-tsdb-smoke:latest)
+            --format '{{ json .Manifest }}' \
+            localhost:5000/esuyo-tsdb-smoke:latest | jq -r .digest)
           test "$first" = "$DIGEST"
           echo "merge logic OK twice; :latest -> $first"
 
