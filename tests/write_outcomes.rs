@@ -2681,7 +2681,10 @@ mod cluster {
         eprintln!(
             "GATEWAY_F7 completes_before_error={completes_before_error} code={code} class={class:?} msg={msg}"
         );
-        assert_eq!(class, RetryClass::RetrySafe, "25006 is retry-safe");
+        // stmt1 is already committed, so the refusal must not be
+        // reported as safe to retry: the batch would apply stmt1 twice.
+        assert_eq!(code, "40003", "committed prefix must be unknown: {msg}");
+        assert_eq!(class, RetryClass::Unknown, "40003 is not retry-safe");
         assert!(
             completes_before_error >= 1,
             "stmt1 CommandComplete must reach the client before stmt2 fails: {msgs:?}"
