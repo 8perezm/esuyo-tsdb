@@ -1,5 +1,5 @@
 # The website: product page at / and documentation at /docs.
-#   docker build -t esuyo-tsdb-site docs
+#   docker build -t esuyo-tsdb-site services/website
 #   docker run -d --restart unless-stopped -p 8080:8080 esuyo-tsdb-site
 # It serves plain HTTP on port 8080. Put your HTTPS proxy in front of it.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run the product page's example queries against a live server and save the
-real results to docs/src/data/showcase.json.
+real results to services/website/src/data/showcase.json.
 
 Use a fresh throwaway server: the script creates the tables it needs.
 
@@ -128,7 +128,7 @@ def main():
             "queries": {k: {"sql": q, "rows": run(k, q)} for k, q in QUERIES.items()},
             "inputs": {k: run(k, q) for k, q in INPUTS.items()},
         }
-    path = pathlib.Path(__file__).resolve().parents[1] / "docs" / "src" / "data" / "showcase.json"
+    path = pathlib.Path(__file__).resolve().parents[1] / "services" / "website" / "src" / "data" / "showcase.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(out, separators=(",", ":")) + "\n", encoding="utf-8", newline="\n")
 

@@ -32,11 +32,12 @@ when behaviour changes.
 
 ## Change the documentation
 
-The website is in `docs/`. [docs/AUTHORING.md](docs/AUTHORING.md) describes how
+The website is in `services/website/`.
+[services/website/AUTHORING.md](services/website/AUTHORING.md) describes how
 pages are written and how their examples are tested.
 
 ```sh
-cd docs
+cd services/website
 npm install
 npm run dev
 ```

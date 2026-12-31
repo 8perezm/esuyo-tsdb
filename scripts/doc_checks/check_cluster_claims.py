@@ -3,7 +3,7 @@
 
 Starts its OWN loopback clusters (3-node Raft + gateway, a manual
 leader/replica pair, single-node protocol/seal servers), exercises
-the behaviours the documentation pages in docs/src/content/docs/docs/run/
+the behaviours the documentation pages in services/website/src/content/docs/docs/run/
 claim for clusters, replication and the gateway,
 records real timings/codes/output, tears everything down by the
 PIDs it started, and exits non-zero if any claim fails.
