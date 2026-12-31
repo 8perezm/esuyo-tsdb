@@ -245,6 +245,8 @@ pub(crate) use self::overlay::publish_staged_deleted_bitmap;
 pub(crate) use self::overlay::publish_staged_updated_patch_file;
 #[cfg(test)]
 pub(crate) use self::overlay::read_deleted_bitmap;
+pub(crate) use self::overlay::remove_deleted_bitmap_if_unreferenced;
+pub(crate) use self::overlay::remove_updated_patch_if_unreferenced;
 pub(crate) use self::overlay::rename_staged_deleted_bitmap;
 pub(crate) use self::overlay::rename_staged_updated_patch_file;
 pub(crate) use self::overlay::stage_deleted_bitmap;

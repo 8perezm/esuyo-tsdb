@@ -2068,7 +2068,9 @@ fn execute_update_once(
     for f in &staged_files {
         if let Some(prev_txid) = f.prev_txid {
             if prev_txid != txid {
-                let _ = std::fs::remove_file(f.part_root.join(updated_patch_file_name(prev_txid)));
+                // #676: never unlink a payload the live pointer
+                // still names.
+                crate::partition::remove_updated_patch_if_unreferenced(&f.part_root, prev_txid);
             }
         }
     }

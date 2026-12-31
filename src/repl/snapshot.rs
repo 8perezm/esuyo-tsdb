@@ -1019,14 +1019,21 @@ pub fn create_snapshot_opts(
         if f.file_name()
             .is_some_and(|n| n == crate::partition::DELETED_POINTER_FILE)
         {
-            if let Ok(Some(ptr)) =
-                crate::partition::DeletedPointer::read_from(f.parent().unwrap_or(&root))
-            {
-                if ptr.bitmap_len > 0 {
-                    referenced_bitmaps.insert(
-                        f.with_file_name(crate::partition::deleted_bitmap_file_name(ptr.txid)),
-                    );
+            // #676: an unreadable pointer is corruption, not "no
+            // reference" — refusing the snapshot here stops a
+            // dangling pointer from being shipped payload-less
+            // (the old `if let Ok(..)` silently treated a parse
+            // failure as unreferenced and skipped its bitmap).
+            match crate::partition::DeletedPointer::read_from(f.parent().unwrap_or(&root)) {
+                Ok(Some(ptr)) => {
+                    if ptr.bitmap_len > 0 {
+                        referenced_bitmaps.insert(
+                            f.with_file_name(crate::partition::deleted_bitmap_file_name(ptr.txid)),
+                        );
+                    }
                 }
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1038,11 +1045,16 @@ pub fn create_snapshot_opts(
         if f.file_name()
             .is_some_and(|n| n == crate::partition::UPDATED_POINTER_FILE)
         {
-            if let Ok(Some(ptr)) =
-                crate::partition::UpdatedPointer::read_from(f.parent().unwrap_or(&root))
-            {
-                referenced_patches
-                    .insert(f.with_file_name(crate::partition::updated_patch_file_name(ptr.txid)));
+            // #676: unreadable pointer refuses the snapshot (see
+            // the `.deleted` twin above).
+            match crate::partition::UpdatedPointer::read_from(f.parent().unwrap_or(&root)) {
+                Ok(Some(ptr)) => {
+                    referenced_patches.insert(
+                        f.with_file_name(crate::partition::updated_patch_file_name(ptr.txid)),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1344,6 +1356,89 @@ pub fn create_snapshot_opts(
                  refusing to ship a snapshot missing a column",
                 missing.join(", ")
             )));
+        }
+        // #676: a LIVE overlay pointer captured without its payload
+        // would ship a dangling pointer and spread the corruption
+        // to every follower (a snapshot must never be the vector
+        // that installs a live pointer naming a missing bitmap).
+        // Refuse the capture instead — the source tree is already
+        // corrupt for this partition and must be repaired (boot
+        // replay) before it can serve snapshots. Inert pointers
+        // (gen/layout superseded) do not block: their payload is
+        // legitimately GC'd with the flip that superseded them.
+        // Skipped only in ALLOW CORRUPT backup mode, which ships
+        // damage marked (`allow_missing_columns`).
+        if !copy_opts.allow_missing_columns {
+            let mut dangling: Vec<String> = Vec::new();
+            for item in &plan {
+                let Some(fname) = item
+                    .rel
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let is_deleted = fname == crate::partition::DELETED_POINTER_FILE;
+                let is_updated = fname == crate::partition::UPDATED_POINTER_FILE;
+                if !is_deleted && !is_updated {
+                    continue;
+                }
+                let CopyBytes::Captured(bytes) = &item.bytes else {
+                    continue;
+                };
+                let Some(parent) = item.src.parent() else {
+                    continue;
+                };
+                let live_gen = crate::partition::live_generation_name(parent);
+                let live_layout = crate::partition::current_layout_desc(parent).ok();
+                let dir_rel = item
+                    .rel_s
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_default();
+                let payload_rel = |name: &str| {
+                    if dir_rel.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{dir_rel}/{name}")
+                    }
+                };
+                let needed = if is_deleted {
+                    crate::partition::DeletedPointer::parse_line(
+                        std::str::from_utf8(bytes).unwrap_or_default(),
+                    )
+                    .ok()
+                    .filter(|ptr| {
+                        ptr.bitmap_len > 0
+                            && ptr.gen_name == live_gen
+                            && live_layout.as_ref() == Some(&ptr.layout)
+                    })
+                    .map(|ptr| payload_rel(&crate::partition::deleted_bitmap_file_name(ptr.txid)))
+                } else {
+                    crate::partition::UpdatedPointer::parse_line(
+                        std::str::from_utf8(bytes).unwrap_or_default(),
+                    )
+                    .ok()
+                    .filter(|ptr| {
+                        ptr.gen_name == live_gen && live_layout.as_ref() == Some(&ptr.layout)
+                    })
+                    .map(|ptr| payload_rel(&crate::partition::updated_patch_file_name(ptr.txid)))
+                };
+                if let Some(rel) = needed {
+                    if !planned.contains(rel.as_str()) {
+                        dangling.push(item.rel_s.clone());
+                    }
+                }
+            }
+            dangling.sort();
+            if !dangling.is_empty() {
+                return Err(Error::CorruptLog(format!(
+                    "snapshot capture: live overlay pointer(s) name payload file(s) \
+                     absent from the live tree ({}): refusing to ship a snapshot \
+                     with a dangling live pointer (#676)",
+                    dangling.join(", ")
+                )));
+            }
         }
         missing
     };
@@ -2043,6 +2138,59 @@ fn validate_rel_path(p: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// #676: refuse a snapshot tree whose LIVE overlay pointer names a
+/// missing payload file. A snapshot taken by an older/corrupt source
+/// can carry a `.deleted`/`.updated` pointer without its
+/// `.del-*.bm`/`.upd-*.bin` payload; installing it (and resetting
+/// the WAL past the records that could rebuild the payload) would
+/// brick the receiver with the same dangling-pointer corruption
+/// instead of healing it. Inert pointers (gen/layout superseded)
+/// are exempt — a flip may legitimately GC their payload first.
+/// Runs on the incoming tree before any root swap or WAL reset.
+fn verify_live_overlay_payloads(root: &Path) -> Result<()> {
+    for f in walk_files(root)? {
+        let Some(fname) = f.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Some(parent) = f.parent() else {
+            continue;
+        };
+        if fname == crate::partition::DELETED_POINTER_FILE {
+            if let Some(ptr) = crate::partition::DeletedPointer::read_from(parent)? {
+                if ptr.bitmap_len > 0
+                    && ptr.gen_name == crate::partition::live_generation_name(parent)
+                    && crate::partition::current_layout_desc(parent).ok().as_ref()
+                        == Some(&ptr.layout)
+                    && !ptr.bitmap_path(parent).is_file()
+                {
+                    return Err(Error::CorruptLog(format!(
+                        "snapshot install refused: live .deleted pointer in {} names \
+                         missing bitmap {} (#676)",
+                        parent.display(),
+                        crate::partition::deleted_bitmap_file_name(ptr.txid)
+                    )));
+                }
+            }
+        } else if fname == crate::partition::UPDATED_POINTER_FILE {
+            if let Some(ptr) = crate::partition::UpdatedPointer::read_from(parent)? {
+                if ptr.gen_name == crate::partition::live_generation_name(parent)
+                    && crate::partition::current_layout_desc(parent).ok().as_ref()
+                        == Some(&ptr.layout)
+                    && !ptr.patch_path(parent).is_file()
+                {
+                    return Err(Error::CorruptLog(format!(
+                        "snapshot install refused: live .updated pointer in {} names \
+                         missing patch {} (#676)",
+                        parent.display(),
+                        crate::partition::updated_patch_file_name(ptr.txid)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Install `incoming_dir` (a downloaded snapshot tree) as the engine's
 /// root. `preserve_diverged`: keep the old root as `<root>.diverged-<ts>`
 /// instead of deleting it.
@@ -2058,6 +2206,11 @@ pub fn install_snapshot(
         .ok_or_else(|| Error::Repl("snapshot install requires an on-disk engine".into()))?
         .to_path_buf();
     verify_dir_against_manifest(incoming_dir, manifest)?;
+    // #676: a snapshot carrying a dangling live overlay pointer
+    // must not replace this node's tree (or reset its WAL past the
+    // rebuilding records) — refuse before any lock/rename so the
+    // caller keeps the old root and can retry from a fixed source.
+    verify_live_overlay_payloads(incoming_dir)?;
     // Journal the incoming tree's directory entries before the
     // swap (F-03 secondary): receiver files are fsynced
     // individually, but their sub-directories were not.
@@ -2753,6 +2906,46 @@ mod tests {
             !is_skipped_rel(Path::new("2026.12.11/trades/.roles.tmp"), &open),
             "nested look-alike not covered by the root-name proof"
         );
+    }
+
+    /// #676: snapshot install verification refuses a tree whose LIVE
+    /// tombstone pointer names a missing bitmap (the soak-316b
+    /// node-3 shape — a snapshot must not install, or reset the WAL
+    /// past, a dangling pointer), accepts the same tree once the
+    /// payload is present, and exempts inert (gen-superseded)
+    /// pointers whose payload a flip legitimately GC'd first.
+    #[test]
+    fn verify_live_overlay_payloads_refuses_dangling_676() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("2026.12.11").join("t");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        // Live pointer (gen `-`, default layout), payload absent.
+        let bm = crate::partition::DeletedBitmap::from_bytes(vec![0b0000_0010], 3).expect("bitmap");
+        let ptr = crate::partition::DeletedPointer::from_bitmap(
+            9,
+            "-".to_string(),
+            crate::partition::LayoutDesc::default(),
+            &bm,
+        );
+        ptr.write_atomic(&root).expect("write pointer");
+        let err = verify_live_overlay_payloads(dir.path())
+            .expect_err("dangling live pointer must refuse install");
+        assert!(
+            err.to_string().contains("missing bitmap"),
+            "refusal must name the missing payload: {err}"
+        );
+        // Payload present: accepted.
+        std::fs::write(root.join(".del-9.bm"), bm.as_bytes()).expect("write bitmap");
+        verify_live_overlay_payloads(dir.path()).expect("payload present installs");
+        // Inert pointer (gen mismatch) with payload GC'd: accepted.
+        let inert = crate::partition::DeletedPointer {
+            gen_name: "gen-000007".to_string(),
+            ..ptr.clone()
+        };
+        inert.write_atomic(&root).expect("write inert pointer");
+        std::fs::remove_file(root.join(".del-9.bm")).expect("drop payload");
+        verify_live_overlay_payloads(dir.path()).expect("inert pointer exempt");
+        eprintln!("verify_live_overlay_payloads_refuses_dangling_676 cases examined: N=3");
     }
 
     /// Task 10 / §14.1: a fenced follower (layout diverged from the log)
