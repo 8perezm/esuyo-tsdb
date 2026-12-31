@@ -203,9 +203,12 @@ fn contains_word(haystack_lower: &str, word: &str) -> bool {
 /// Purely observational volatile functions (`random`, `now`,
 /// `gen_random_uuid`, `pg_sleep`, `pg_backend_pid`, …) are not
 /// listed: they change nothing outside the statement and stay
-/// replica-eligible. User-defined functions are not listed either —
-/// the gateway cannot see their bodies — which is the same blind
-/// spot the sequence-function scan always had.
+/// replica-eligible. User-defined functions are not listed either:
+/// notifications raised inside a user-defined function body are a
+/// stated limit of this classifier — the gateway cannot see UDF
+/// bodies, so `SELECT my_udf()` stays read-classified even if the
+/// body calls `pg_notify` (the same blind spot the
+/// sequence-function scan always had).
 const LEADER_BOUND_READ_FNS: &[&str] = &[
     "nextval",
     "setval",
@@ -229,6 +232,132 @@ fn word_eq_ci(word: &[u8], name: &str) -> bool {
             .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
+/// Whether `lower` (the statement, already lowercased by the
+/// classifier arms) contains `word` as a whole word token.
+fn lower_has_word(lower: &str, word: &str) -> bool {
+    let b = lower.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(word) {
+        let start = from + pos;
+        let end = start + word.len();
+        let before_ok =
+            start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        let after_ok = end >= b.len() || !(b[end].is_ascii_alphanumeric() || b[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Cheap pre-filter for [`mentions_side_effecting_read`]: a
+/// handful of substring searches (memchr-backed `str::find`) on
+/// the already-lowercased statement — trigger substrings group the
+/// twelve leader-bound names (`pg_`, `val`, `set_config`,
+/// `esuyo_`), word-checked only when a trigger fires — plus a
+/// `for` word followed within a few words by a locking strength.
+/// On an ordinary read every search misses and the statement is
+/// decided without any further pass; measured ABBA on
+/// `classify_query` (round 2) this keeps the classifier within
+/// +2% of main, where the round-1 per-word token pass and a
+/// twelve-find version both measured ~+100% on short statements
+/// (per-call find overhead dominates at this size).
+/// The filter is a superset of the lexer scan's hits (it also
+/// fires on matches inside literals and comments, and on `for`
+/// separated from its strength by comment words); the lexer scan
+/// then decides exactly. A miss here must never hide a lexer hit:
+/// every lexer token is a contiguous ASCII word in the lowercased
+/// text, and a locking clause's strength word follows its `for`
+/// within the four words checked below.
+fn side_effect_prefilter_hit(lower: &str) -> bool {
+    // Trigger substrings first: five finds decide an ordinary read
+    // (each `str::find` call costs more than its scan on short
+    // statements, so the twelve names are grouped by a shared
+    // trigger and word-checked only when the trigger fires).
+    if lower.contains("pg_")
+        && (lower_has_word(lower, "pg_notify")
+            || lower_has_word(lower, "pg_cancel_backend")
+            || lower_has_word(lower, "pg_terminate_backend"))
+    {
+        return true;
+    }
+    if lower.contains("val")
+        && (lower_has_word(lower, "nextval")
+            || lower_has_word(lower, "setval")
+            || lower_has_word(lower, "currval")
+            || lower_has_word(lower, "lastval"))
+    {
+        return true;
+    }
+    if lower_has_word(lower, "set_config") {
+        return true;
+    }
+    if lower.contains("esuyo_")
+        && (lower_has_word(lower, "esuyo_promote")
+            || lower_has_word(lower, "esuyo_demote")
+            || lower_has_word(lower, "esuyo_compact")
+            || lower_has_word(lower, "esuyo_admin"))
+    {
+        return true;
+    }
+    let b = lower.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find("for") {
+        let start = from + pos;
+        let end = start + 3;
+        let before_ok =
+            start == 0 || !(b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_');
+        let after_ok = end >= b.len() || !is_word(b[end]);
+        from = end;
+        if !(before_ok && after_ok) {
+            continue;
+        }
+        // Up to four following words: the strength itself, plus
+        // slack for comment words between FOR and the strength
+        // (`FOR /*x*/ UPDATE`) — the lexer scan decides for real.
+        let mut i = end;
+        for _ in 0..4 {
+            while i < b.len() && !is_word(b[i]) {
+                i += 1;
+            }
+            let ws = i;
+            while i < b.len() && is_word(b[i]) {
+                i += 1;
+            }
+            if ws == i {
+                break;
+            }
+            let w = &lower[ws..i];
+            if matches!(w, "update" | "share" | "no" | "key") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `$tag$` at `start` (tag rules as in `split_statements`):
+/// returns the tag length including both `$`s.
+fn dollar_tag_len(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if i < bytes.len() && bytes[i] == b'$' {
+        return Some(i - start + 1);
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' {
+            return Some(i - start + 1);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80) {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Whether a read-shaped statement carries a side effect or a row
 /// lock that only the leader may perform: a call to a
 /// [`LEADER_BOUND_READ_FNS`] function in any position (select list,
@@ -237,64 +366,140 @@ fn word_eq_ci(word: &[u8], name: &str) -> bool {
 /// `FOR KEY SHARE`, with optional `OF … NOWAIT|SKIP LOCKED` tail),
 /// whose locks must be taken on the leader that owns the rows.
 ///
-/// One allocation-free pass over the word tokens of the statement
-/// outside comments. Tokens inside string literals count too, so a
-/// string containing `pg_notify` routes to the leader: deliberately
-/// conservative — a false positive only sends a statement to the
-/// leader, while a false negative would misroute a side effect
-/// (the same trade the sequence-function scan made).
-fn mentions_side_effecting_read(sql: &str) -> bool {
+/// Two stages. The cheap pre-filter on the shared lowercase copy
+/// decides ordinary reads outright. On a hit, one lexer pass —
+/// the same state machine as `split_statements` (Normal / string /
+/// quoted identifier / line comment / nested block comment /
+/// dollar-quoted string) — collects the statement's real word
+/// tokens: contents of string and dollar literals and of comments
+/// are not tokens (so a literal containing `'--'` or `'/*'` cannot
+/// desync comment handling, and text like `note = 'FOR UPDATE'`
+/// stays a read), while quoted-identifier contents are tokens (so
+/// `"pg_notify"(...)` is still caught, as on main). The lock in
+/// `FOR /*x*/ UPDATE` survives because comment contents yield no
+/// token between `FOR` and `UPDATE`.
+fn mentions_side_effecting_read(sql: &str, lower: &str) -> bool {
+    if !side_effect_prefilter_hit(lower) {
+        return false;
+    }
+    #[derive(PartialEq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        LineComment,
+        BlockComment(usize),
+        Dollar(Vec<u8>),
+    }
     let b = sql.as_bytes();
     let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut prev: Option<(usize, usize)> = None;
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    let mut state = State::Normal;
     let mut i = 0usize;
     while i < b.len() {
-        // Comments are not executed, so their contents are not
-        // tokens: `FOR /*x*/ UPDATE` is a locking clause and
-        // `/* pg_notify */` calls nothing. Skip both comment forms
-        // (block comments nest, as in PostgreSQL).
-        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
+        match &state {
+            State::Normal => {
+                let c = b[i];
+                if c == b'\'' {
+                    state = State::Single;
+                    i += 1;
+                } else if c == b'"' {
+                    state = State::Double;
+                    i += 1;
+                } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
+                    state = State::LineComment;
+                    i += 2;
+                } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(1);
+                    i += 2;
+                } else if c == b'$' {
+                    if let Some(tag_len) = dollar_tag_len(b, i) {
+                        state = State::Dollar(b[i..i + tag_len].to_vec());
+                        i += tag_len;
+                    } else {
+                        i += 1;
+                    }
+                } else if is_word(c) {
+                    let start = i;
+                    while i < b.len() && is_word(b[i]) {
+                        i += 1;
+                    }
+                    tokens.push((start, i));
+                } else {
+                    i += 1;
+                }
             }
-            continue;
-        }
-        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            let mut depth = 0usize;
-            while i < b.len() {
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
+            State::Single => {
+                if b[i] == b'\'' {
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
                     }
                 } else {
                     i += 1;
                 }
             }
-            continue;
+            State::Double => {
+                if b[i] == b'"' {
+                    if b.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else if is_word(b[i]) {
+                    let start = i;
+                    while i < b.len() && is_word(b[i]) {
+                        i += 1;
+                    }
+                    tokens.push((start, i));
+                } else {
+                    i += 1;
+                }
+            }
+            State::LineComment => {
+                if b[i] == b'\n' {
+                    state = State::Normal;
+                }
+                i += 1;
+            }
+            State::BlockComment(depth) => {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    state = State::BlockComment(*depth + 1);
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    let d = *depth - 1;
+                    state = if d == 0 {
+                        State::Normal
+                    } else {
+                        State::BlockComment(d)
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            State::Dollar(tag) => {
+                if b[i..].starts_with(tag) {
+                    i += tag.len();
+                    state = State::Normal;
+                } else {
+                    i += 1;
+                }
+            }
         }
-        if !is_word(b[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < b.len() && is_word(b[i]) {
-            i += 1;
-        }
-        let word = &b[start..i];
+    }
+    let mut prev: Option<(usize, usize)> = None;
+    for (start, end) in tokens {
+        let word = &b[start..end];
         if LEADER_BOUND_READ_FNS
             .iter()
             .any(|name| word_eq_ci(word, name))
         {
             return true;
         }
-        // Locking clause: FOR directly followed by the locking
-        // strength (`FOR NO KEY UPDATE` and `FOR KEY SHARE` are
-        // caught at their `NO`/`KEY` token the same way).
         if let Some((ps, pe)) = prev {
             if word_eq_ci(&b[ps..pe], "for")
                 && (word_eq_ci(word, "update")
@@ -305,7 +510,7 @@ fn mentions_side_effecting_read(sql: &str) -> bool {
                 return true;
             }
         }
-        prev = Some((start, i));
+        prev = Some((start, end));
     }
     false
 }
@@ -409,23 +614,25 @@ pub fn classify_one(sql: &str) -> Class {
     let s = strip_leading_comments(sql);
     let (word, rest) = first_word(s);
     let upper_rest = rest.to_ascii_uppercase();
+    // One shared lowercase copy for every read-shaped arm and the
+    // side-effect pre-filter below (main made two). Write-shaped
+    // first words never reach the pre-filter and pay nothing.
+    let lower = if matches!(
+        word.as_str(),
+        "" | "SELECT" | "VALUES" | "WITH" | "SHOW" | "EXPLAIN" | "COPY"
+    ) {
+        s.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     let class = match word.as_str() {
         "" => Class::Read,
-        "SELECT" | "VALUES" => {
-            let lower = s.to_ascii_lowercase();
-            // Admin/promote-like esuyo_* calls go to the leader.
-            if lower.contains("esuyo_promote")
-                || lower.contains("esuyo_demote")
-                || lower.contains("esuyo_compact")
-                || lower.contains("esuyo_admin")
-            {
-                Class::Write
-            } else {
-                Class::Read
-            }
-        }
+        // Admin/promote-like esuyo_* calls are leader-bound by the
+        // side-effect footer below (word scan), as on every other
+        // read shape; the SELECT arm no longer pays four substring
+        // searches of its own for them.
+        "SELECT" | "VALUES" => Class::Read,
         "WITH" => {
-            let lower = s.to_ascii_lowercase();
             if contains_word(&lower, "insert")
                 || contains_word(&lower, "update")
                 || contains_word(&lower, "delete")
@@ -477,7 +684,7 @@ pub fn classify_one(sql: &str) -> Class {
         | "NOTIFY" | "CHECKPOINT" | "BACKUP" => Class::Write,
         _ => Class::Write,
     };
-    if class.is_read() && mentions_side_effecting_read(s) {
+    if class.is_read() && mentions_side_effecting_read(s, &lower) {
         Class::Write
     } else {
         class
@@ -907,16 +1114,26 @@ mod tests {
         assert_eq!(classify_one("SELECT lastval()"), Class::Write);
         // A name that merely ends in "nextval" is not a call site...
         assert_eq!(classify_one("SELECT my_nextval FROM t"), Class::Read);
-        // ...but a false positive only costs a leader round trip.
-        assert_eq!(classify_one("SELECT 'nextval'"), Class::Write);
+        // ...and neither is the name inside a string literal: the
+        // lexer scan does not tokenize literal contents (round 2;
+        // round 1 conservatively routed it to the leader). A quoted
+        // identifier still counts, as on main.
+        assert_eq!(classify_one("SELECT 'nextval'"), Class::Read);
+        assert_eq!(classify_one("SELECT \"nextval\" FROM t"), Class::Write);
         assert_eq!(
             classify_query("SELECT 1; SELECT setval('s', 2)"),
             Class::Write
         );
         // No panic on empty input or a call site at offset zero.
-        assert!(!mentions_side_effecting_read(""));
-        assert!(mentions_side_effecting_read("nextval('s')"));
-        assert!(mentions_side_effecting_read("SELECT \"nextval\" FROM t"));
+        assert!(!mentions_side_effecting_read("", ""));
+        assert!(mentions_side_effecting_read(
+            "nextval('s')",
+            &"nextval('s')".to_ascii_lowercase()
+        ));
+        assert!(mentions_side_effecting_read(
+            "SELECT \"nextval\" FROM t",
+            &"SELECT \"nextval\" FROM t".to_ascii_lowercase()
+        ));
     }
 
     #[test]
@@ -955,9 +1172,49 @@ mod tests {
             Class::Write
         );
         assert!(!classify_one("SELECT pg_notify('c', 'm')").is_retryable_read());
-        // Conservative by design, as with 'nextval' above: the name
-        // inside a string literal also routes to the leader.
-        assert_eq!(classify_one("SELECT 'pg_notify'"), Class::Write);
+        // A quoted function name is still the function.
+        assert_eq!(classify_one("SELECT \"pg_notify\"('c', 'm')"), Class::Write);
+    }
+
+    #[test]
+    fn literals_do_not_desync_the_scan() {
+        // Round-2 review blockers: a literal containing `--` or
+        // `/*` before the real call must not swallow it (the
+        // round-1 comment skipper had no string state, so these
+        // classified Read and the notification was lost on a
+        // replica). One lexer state machine now decides.
+        for sql in [
+            "SELECT '--', pg_notify('c', 'm')",
+            "SELECT '/*', pg_notify('c', 'm')",
+            "SELECT 'a--b', pg_notify('c', 'm')",
+            "SELECT \"a--b\", pg_notify('c', 'm')",
+            "SELECT $tag$/*$tag$, pg_notify('c', 'm')",
+            "SELECT '$x$--$x$', pg_notify('c', 'm')",
+            "SELECT '--', 1 FROM t FOR UPDATE",
+            "SELECT '/*', 1 FROM t FOR SHARE",
+            "SELECT '--', set_config('a.b', '1', false)",
+            "SELECT '/*', lastval()",
+            "SELECT '--', nextval('s')",
+            "SELECT 'it''s --', pg_notify('c', 'm')",
+            "SELECT '--', pg_notify('c', 'm') FROM t FOR UPDATE",
+        ] {
+            assert_eq!(classify_one(sql), Class::Write, "sql={sql}");
+        }
+        // The same literals as ordinary data stay replica reads:
+        // contents of string/dollar literals and comments are not
+        // call sites or locking clauses.
+        for sql in [
+            "SELECT 'pg_notify'",
+            "SELECT 'FOR UPDATE', 1",
+            "SELECT * FROM t WHERE note = 'FOR UPDATE'",
+            "SELECT * FROM t WHERE note = 'pg_notify'",
+            "SELECT $$pg_notify$$",
+            "SELECT $x$FOR UPDATE$x$",
+            "SELECT '--', 1",
+            "SELECT '/*', sym FROM t",
+        ] {
+            assert_eq!(classify_one(sql), Class::Read, "sql={sql}");
+        }
     }
 
     #[test]

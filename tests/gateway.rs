@@ -5051,7 +5051,24 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
         "case {examined}: pg_notify through the gateway must reach leader listeners"
     );
 
-    // Case 2: pg_notify in per-row position over a table scan.
+    // Case 2 (round 2): a string literal containing `--` before
+    // the call must not desync the classifier's comment handling
+    // (round-1 review blocker: this spelling classified Read and
+    // the notification was published on a replica and lost).
+    let msgs = sender
+        .roundtrip(&[query_frame(
+            "SELECT '--', pg_notify('gw680chan', 'desync680')",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "desync pg_notify: {msgs:?}");
+    examined += 1;
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_secs(5)).await,
+        Some(("gw680chan".to_string(), "desync680".to_string())),
+        "case {examined}: literal-desync pg_notify must reach leader listeners"
+    );
+
+    // Case 3: pg_notify in per-row position over a table scan.
     let msgs = sender
         .roundtrip(&[query_frame(
             "SELECT pg_notify('gw680chan', note) FROM ev680 ORDER BY id",
@@ -5069,7 +5086,7 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
     }
     assert_eq!(got, ["a".to_string(), "b".to_string()], "case {examined}");
 
-    // Case 3: pg_notify via the extended protocol (Parse/Bind/Execute).
+    // Case 4: pg_notify via the extended protocol (Parse/Bind/Execute).
     raw_parse_ok(
         &mut sender,
         "n680",
@@ -5091,7 +5108,7 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
         "case {examined}: extended-protocol pg_notify must reach leader listeners"
     );
 
-    // Case 4: lastval() reads session allocator state, like currval:
+    // Case 5: lastval() reads session allocator state, like currval:
     // it must stay on the leader backend that served nextval.
     let msgs = sender
         .roundtrip(&[query_frame("SELECT nextval('ev680_id_seq')")])
@@ -5110,7 +5127,7 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
         "case {examined}: lastval must equal the nextval just taken"
     );
 
-    // Case 5: a non-literal set_config is session state the gateway
+    // Case 6: a non-literal set_config is session state the gateway
     // cannot replay; executed on the leader it is visible to a later
     // leader read on this client.
     let msgs = sender
@@ -5140,8 +5157,8 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
     assert!(error_code(&msgs).is_none(), "ordinary read: {msgs:?}");
     assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
 
-    // 1 control (direct leader) + 5 gateway-routed cases.
-    assert_eq!(examined, 6, "examined N={examined} cases");
+    // 1 control (direct leader) + 6 gateway-routed cases.
+    assert_eq!(examined, 7, "examined N={examined} cases");
 
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
