@@ -144,6 +144,7 @@ pub use self::integrity::CHECKSUMS_FILE;
 pub(crate) use self::integrity::CHECKSUMS_HEADER;
 #[cfg(test)]
 pub use self::integrity::HEAL_PROOF_FILE;
+pub use self::integrity::REPAIR_INTENT_FILE;
 pub(crate) use self::journal::journal_append_record;
 pub(crate) use self::journal::journal_encode_begin;
 pub(crate) use self::journal::journal_encode_commit;

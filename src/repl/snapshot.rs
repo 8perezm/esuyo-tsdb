@@ -413,6 +413,13 @@ fn is_skipped_rel(rel: &Path, open_txids: &HashSet<u64>) -> bool {
         if s.ends_with(".sidx.tmp") || s.ends_with(".gidx.tmp") {
             return true;
         }
+        // #586: the retired `.repair-intent` marker is never
+        // snapshot data (no current code honours it): skip it so a
+        // leftover or planted file is never replicated into an
+        // installed follower tree by name.
+        if s == crate::partition::REPAIR_INTENT_FILE {
+            return true;
+        }
         // Detached DROP generations awaiting deferred removal
         // (issue #240): never snapshot data — the DROP already
         // applied; copying the bytes would only resurrect garbage
