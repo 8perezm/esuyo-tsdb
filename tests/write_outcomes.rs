@@ -2720,7 +2720,7 @@ mod cluster {
             "gateway-extended-pipeline",
             "gateway",
             "stmt2-poisoned-25006-after-stmt1",
-            code == "25006" && completes_before_error >= 1,
+            msg.contains("write-outcomes F7 poison") && completes_before_error >= 1,
         );
 
         drop(leader_client);
