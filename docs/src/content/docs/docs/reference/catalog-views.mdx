@@ -95,14 +95,14 @@ To stop a statement or connection that you own, use the `pid` with
 | `information_schema.role_table_grants`, `.table_privileges` | table privileges |
 | `information_schema.role_column_grants`, `.column_privileges` | column privileges |
 
-See [Users and privileges](/docs/run/users-and-privileges/).
+See [Users and privileges](/tsdb/docs/run/users-and-privileges/).
 
 ## Replication
 
 `SELECT * FROM esuyo_replication` returns the node's status: `role`, `term`,
 `leader`, `applied_seq`, `last_write_seq`, `ack_mode`, `replica_count` and the
 log positions. `SHOW esuyo_role` returns `standalone`, `leader` or `replica`.
-See [Replication](/docs/run/replication/).
+See [Replication](/tsdb/docs/run/replication/).
 
 ## Settings
 

@@ -5,7 +5,7 @@ description: Add rows with INSERT, from values or from a query, and get the stor
 import { Aside } from '@astrojs/starlight/components';
 
 `INSERT` adds rows to a table. For large loads, use
-[`COPY`](/docs/write/copy/).
+[`COPY`](/tsdb/docs/write/copy/).
 
 ```sql
 CREATE TABLE readings (ts TIMESTAMP, sensor SYMBOL, temperature DOUBLE,
@@ -96,14 +96,14 @@ SELECT * FROM alerts ORDER BY ts;
 
 Use your driver's parameters, never string building, and send rows in batches
 (for example `executemany` in Python) instead of one request per row. See the
-[client guides](/docs/connect/).
+[client guides](/tsdb/docs/connect/).
 
 ```text
 INSERT INTO readings (ts, sensor, temperature) VALUES ($1, $2, $3)
 ```
 
 To insert or update by key, see
-[Upsert](/docs/model/keys-and-constraints/#upsert).
+[Upsert](/tsdb/docs/model/keys-and-constraints/#upsert).
 
 <Aside type="tip">
 With a primary key and `ON CONFLICT DO NOTHING` you can safely send rows again, for

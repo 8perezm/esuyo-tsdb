@@ -78,7 +78,7 @@ session's current role to be a superuser:
 Table privileges do not substitute for this. `INSERT` and `SELECT` still govern
 `COPY ... FROM STDIN`, `COPY ... TO STDOUT` and a client's `\copy`; they never
 reach a server file. For server-side `COPY`, the server also needs
-`--copy-dir` (see [Command line](/docs/reference/command-line/)).
+`--copy-dir` (see [Command line](/tsdb/docs/reference/command-line/)).
 
 It is the current role that counts, after any `SET ROLE` or
 `SET SESSION AUTHORIZATION`. A superuser who switches to a non-superuser role
@@ -86,7 +86,7 @@ loses server-path access until the current role is a superuser again. Creating
 a role named `pg_read_server_files` or `pg_write_server_files` grants nothing:
 only being a superuser counts here.
 
-Through the [gateway](/docs/run/gateway/), your own login counts in the same
+Through the [gateway](/tsdb/docs/run/gateway/), your own login counts in the same
 way. The gateway's backend login to the nodes does not lend its authority to
 your session, so a non-superuser client is refused for these statements and a
 superuser client can use them.
@@ -117,12 +117,12 @@ SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname;
 In `psql`, `\du` lists roles and `\dp` lists privileges.
 
 <Aside type="tip" title="Roles and grants are carried with your data">
-An online or offline [backup](/docs/run/backup-and-restore/), a replica, and a
+An online or offline [backup](/tsdb/docs/run/backup-and-restore/), a replica, and a
 server whose old log files have been removed all carry the same roles and
 grants. A restored or promoted server starts with the same users. Keep your
 `CREATE ROLE` and `GRANT` statements in a file as your record of who should
 have what.
 </Aside>
 
-Through the [gateway](/docs/run/gateway/), roles log in with their own
+Through the [gateway](/tsdb/docs/run/gateway/), roles log in with their own
 passwords and keep their privileges.

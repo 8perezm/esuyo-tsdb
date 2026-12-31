@@ -6,7 +6,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 A leader takes writes and sends them to replicas. Replicas answer reads and are
 ready to take over. You decide when to fail over. For automatic failover use a
-[three-node cluster](/docs/run/automatic-failover/).
+[three-node cluster](/tsdb/docs/run/automatic-failover/).
 
 ## Secure the replication port
 
@@ -74,7 +74,7 @@ ERROR:  replication error: ack-mode replicas=1 timeout after 2000ms waiting for 
 
 The write **is stored on the leader** and reaches replicas when they return. Do
 not run it again without checking. See
-[Durability](/docs/run/durability/).
+[Durability](/tsdb/docs/run/durability/).
 
 ## Check the nodes
 
@@ -108,7 +108,7 @@ esuyo-server admin --addr 127.0.0.1:5443 --cluster-secret-file cluster.secret pr
 promoted term=2
 ```
 
-4. Point your applications at it, or use the [gateway](/docs/run/gateway/).
+4. Point your applications at it, or use the [gateway](/tsdb/docs/run/gateway/).
 5. Restart every other replica with `--follow` set to the new leader.
 6. Bring the old leader back as a replica:
 

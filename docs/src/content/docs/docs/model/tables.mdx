@@ -23,7 +23,7 @@ SELECT * FROM readings ORDER BY ts;
 (2 rows)
 ```
 
-See [Data types](/docs/model/data-types/) for the column types.
+See [Data types](/tsdb/docs/model/data-types/) for the column types.
 
 ## The time column
 
@@ -101,7 +101,7 @@ DROP TABLE warm;
 DROP TABLE IF EXISTS warm;
 ```
 
-`DROP TABLE ... CASCADE` also drops the [views](/docs/model/views/) that read
+`DROP TABLE ... CASCADE` also drops the [views](/tsdb/docs/model/views/) that read
 the table.
 
 ## Look at your tables
@@ -109,6 +109,6 @@ the table.
 In `psql`, `\dt` lists tables and `\d readings` shows the columns of one. All
 tables are in the `public` schema.
 
-Related: [Keys and constraints](/docs/model/keys-and-constraints/),
-[Indexes](/docs/model/indexes/),
-[Clustered partitions](/docs/model/clustered-partitions/).
+Related: [Keys and constraints](/tsdb/docs/model/keys-and-constraints/),
+[Indexes](/tsdb/docs/model/indexes/),
+[Clustered partitions](/tsdb/docs/model/clustered-partitions/).

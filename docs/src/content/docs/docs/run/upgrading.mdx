@@ -45,7 +45,7 @@ Save your `CREATE ROLE` and `GRANT` statements and your table definitions.
    ```
 
 7. Start your applications, then take and verify a new
-   [backup](/docs/run/backup-and-restore/).
+   [backup](/tsdb/docs/run/backup-and-restore/).
 
 To go back, stop the new build and use the old binaries with the backup you took
 in step 2.
@@ -67,4 +67,4 @@ Start the new build on an **empty** data folder, create the tables, then load:
 
 Then create views, indexes, roles and grants again, and set the next value of
 any auto-numbered column with `setval`. Compare row counts and totals before you
-delete the old folder. See [Copy](/docs/write/copy/).
+delete the old folder. See [Copy](/tsdb/docs/write/copy/).
